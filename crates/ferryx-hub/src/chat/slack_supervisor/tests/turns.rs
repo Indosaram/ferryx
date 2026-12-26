@@ -795,6 +795,77 @@ async fn a_thread_reply_with_the_question_id_answers_the_threads_question() {
     assert_eq!(status, "answered");
 }
 
+/// Slack runs a cut-off turn again with the same message (`Resume::Slack`). One that stopped
+/// after marking the question answered finishes that answer once, whether it replied to the
+/// question message or in its thread; another message's answer to it stays refused.
+#[tokio::test]
+async fn a_slack_answer_cut_off_before_admission_is_finished_once() {
+    for (channel, to_question) in [("D12", true), ("D13", false)] {
+        let (pool, _, _, _) = multi_project_pool().await;
+        let config = slack_config(false);
+        let (base, _) = serve_scripted("UBOT", Vec::new()).await;
+        let root = "8301.000001";
+        let turn = |ts: &'static str, thread: String, text: &'static str| {
+            let event = thread_message("UOWNER", channel, ts, &thread, text);
+            let admitted = admit(&config, &event, "UBOT", true).unwrap();
+            let fake = FakeConversation::new(&pool, true, "Starting.");
+            let (base, pool, config) = (base.clone(), &pool, &config);
+            async move {
+                with_test_api(base, "xoxb-test".into(), async {
+                    try_handle(config, pool, &admitted, text, None, fake.as_ref()).await
+                })
+                .await
+                .expect("supervised")
+            }
+        };
+        turn("8301.000002", root.to_owned(), "오타 고쳐줘").await;
+        let (question_id, question_ts): (String, String) = sqlx::query_as(
+            "SELECT question_id, question_message_ts FROM supervisor_questions WHERE status = 'open'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let thread = if to_question {
+            question_ts
+        } else {
+            root.to_owned()
+        };
+
+        // The first run got as far as marking the question answered.
+        let actor = ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::Slack,
+            source_message_id: format!("{channel}/8301.000003"),
+            source_body: "1".into(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        };
+        let answered =
+            crate::supervisor::questions::answer_question(&pool, &actor, &question_id, "1")
+                .await
+                .unwrap()
+                .expect("option 1 answers the question");
+        assert_eq!(goals(&pool).await, 0);
+
+        if to_question {
+            let other = turn("8301.000004", thread.clone(), "2").await;
+            assert!(other.contains("SUPERVISOR_QUESTION_INVALID"), "{other}");
+            assert_eq!(goals(&pool).await, 0);
+        }
+        for _ in 0..2 {
+            let text = turn("8301.000003", thread.clone(), "1").await;
+            assert!(!text.contains("SUPERVISOR_QUESTION_INVALID"), "{text}");
+            assert_eq!(goals(&pool).await, 1, "{text}");
+        }
+        let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(project, answered.selected);
+    }
+}
+
 /// A question the turn asked and the model recommended an option for is not sent to the
 /// owner: the recommendation is taken, the work registered, and the reply names the pick.
 #[tokio::test]

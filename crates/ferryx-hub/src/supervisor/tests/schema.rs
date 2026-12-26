@@ -3788,7 +3788,7 @@ async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing(
     );
 }
 
-/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0945+`) and
+/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0946+`) and
 /// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
 /// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.
 #[tokio::test]

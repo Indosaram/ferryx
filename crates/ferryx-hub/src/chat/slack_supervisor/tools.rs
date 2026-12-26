@@ -1,4 +1,5 @@
 use super::*;
+use crate::supervisor::questions;
 
 impl SlackWorkTools {
     pub(super) async fn answer_question(
@@ -8,21 +9,16 @@ impl SlackWorkTools {
         answer: &str,
         engine_corrects: bool,
     ) -> Result<SubmitOutcome, WorkToolRejection> {
-        let Some(answered) = crate::supervisor::questions::answer_question(
-            &self.pool,
-            &actor.principal,
-            question_id,
-            answer,
-        )
-        .await
-        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+        let Some(answered) = questions::answer_question(&self.pool, actor, question_id, answer)
+            .await
+            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
         else {
             return Err(WorkToolRejection::new(
                 "SUPERVISOR_QUESTION_INVALID",
                 "That clarification is stale or the answer is invalid.",
             ));
         };
-        let crate::supervisor::questions::Answered {
+        let questions::Answered {
             mut draft,
             selected,
             by_typo,
@@ -99,45 +95,80 @@ impl WorkToolHandler for SlackWorkTools {
                 "no authenticated owner message is in flight for this conversation turn",
             ));
         };
-        if let Some(reference) = reply_reference_for(&request.scope, turn) {
-            match referenced_question(&self.pool, &actor, &request.scope, &reference).await {
-                Ok(Some((question_id, answer, explicitly))) => {
-                    match self
-                        .answer_question(&actor, &question_id, &answer, request.engine_corrects)
-                        .await
-                    {
-                        Ok(outcome) => {
-                            update_record(&request.scope, turn, |record| {
-                                record.outcomes.push(outcome.clone());
-                            });
-                            return serde_json::to_value(&outcome).map_err(|error| {
-                                WorkToolRejection::new(
-                                    "SUPERVISOR_WORK_INVALID",
-                                    &error.to_string(),
-                                )
-                            });
-                        }
-                        // A thread message that names no option is not an answer: it goes on
-                        // as the request it is.
-                        Err(rejection)
-                            if !explicitly && rejection.code == "SUPERVISOR_QUESTION_INVALID" => {}
-                        Err(rejection) => {
-                            let code = rejection.code.clone();
-                            update_record(&request.scope, turn, |record| {
-                                record.rejected.push(code);
-                            });
-                            return Err(rejection);
-                        }
-                    }
+        let submits = matches!(request.call, WorkToolCall::Submit { .. });
+        if submits {
+            // A turn run again gets the goal its first run admitted, whatever else that run had
+            // already settled (an answered question, a confirmation).
+            match admission::admitted_before(&self.pool, &actor).await {
+                Ok(Some(outcome)) => {
+                    update_record(&request.scope, turn, |record| {
+                        record.outcomes.push(outcome.clone());
+                    });
+                    return serde_json::to_value(&outcome).map_err(|error| {
+                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                    });
                 }
                 Ok(None) => {}
-                Err(rejection) => {
-                    let code = rejection.code.clone();
+                Err(error) => {
                     update_record(&request.scope, turn, |record| {
-                        record.rejected.push(code);
+                        record.rejected.push(error.code().into());
                     });
-                    return Err(rejection);
+                    return Err(WorkToolRejection::new(error.code(), &error.to_string()));
                 }
+            }
+        }
+        // A question this message answered before it admitted anything is finished by the first
+        // submit of its next run; every other call of the turn stands on its own.
+        let question = match questions::answered_by(&self.pool, &actor).await {
+            Ok(Some(question_id)) => {
+                let mut unfinished = false;
+                update_record(&request.scope, turn, |record| {
+                    unfinished = submits && record.outcomes.is_empty();
+                });
+                Ok(unfinished.then(|| (question_id, actor.source_body.clone(), true)))
+            }
+            Ok(None) => match reply_reference_for(&request.scope, turn) {
+                Some(reference) => {
+                    referenced_question(&self.pool, &actor, &request.scope, &reference).await
+                }
+                None => Ok(None),
+            },
+            Err(error) => Err(WorkToolRejection::new(error.code(), &error.to_string())),
+        };
+        match question {
+            Ok(Some((question_id, answer, explicitly))) => {
+                match self
+                    .answer_question(&actor, &question_id, &answer, request.engine_corrects)
+                    .await
+                {
+                    Ok(outcome) => {
+                        update_record(&request.scope, turn, |record| {
+                            record.outcomes.push(outcome.clone());
+                        });
+                        return serde_json::to_value(&outcome).map_err(|error| {
+                            WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                        });
+                    }
+                    // A thread message that names no option is not an answer: it goes on
+                    // as the request it is.
+                    Err(rejection)
+                        if !explicitly && rejection.code == "SUPERVISOR_QUESTION_INVALID" => {}
+                    Err(rejection) => {
+                        let code = rejection.code.clone();
+                        update_record(&request.scope, turn, |record| {
+                            record.rejected.push(code);
+                        });
+                        return Err(rejection);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(rejection) => {
+                let code = rejection.code.clone();
+                update_record(&request.scope, turn, |record| {
+                    record.rejected.push(code);
+                });
+                return Err(rejection);
             }
         }
         match request.call {
@@ -219,6 +250,7 @@ impl WorkToolHandler for SlackWorkTools {
                             sessions: self.sessions.as_deref(),
                             answering: question_id.is_some(),
                             question_id: question_id.as_deref(),
+                            actor: Some(&actor),
                             thread: Some((channel_id, thread_id)),
                         };
                         if let Some(resolved) = crate::supervisor::app_work::resolve_project(
@@ -349,9 +381,9 @@ impl WorkToolHandler for SlackWorkTools {
                             .split(':')
                             .nth(4)
                             .unwrap_or_default();
-                        let (question_id, question) = crate::supervisor::questions::ask(
+                        let (question_id, question) = questions::ask(
                             &self.pool,
-                            &crate::supervisor::questions::QuestionDraft {
+                            &questions::QuestionDraft {
                                 work: work.clone(),
                                 supervisor_id: identity.supervisor_id,
                                 owner_principal: actor.principal.clone(),
@@ -458,7 +490,7 @@ impl WorkToolHandler for SlackWorkTools {
                 option_index,
                 reason,
             } => {
-                let (shown, now) = crate::supervisor::questions::recommend(
+                let (shown, now) = questions::recommend(
                     &self.pool,
                     &actor.principal,
                     &question_id,
@@ -489,7 +521,7 @@ impl WorkToolHandler for SlackWorkTools {
                             request.engine_corrects,
                         )
                         .await;
-                    let picked = crate::supervisor::questions::rendered_option(&now, option_index)
+                    let picked = questions::rendered_option(&now, option_index)
                         .map(|option| format!("Picked the {missing} {option}: {}. Say so if it should be another one.", reason.trim()));
                     update_record(&request.scope, turn, |record| {
                         record.outcomes.retain(|outcome| !asked(outcome));
@@ -507,11 +539,7 @@ impl WorkToolHandler for SlackWorkTools {
                     );
                 }
                 update_record(&request.scope, turn, |record| {
-                    crate::supervisor::questions::show_recommendation(
-                        &mut record.outcomes,
-                        &shown,
-                        &now,
-                    );
+                    questions::show_recommendation(&mut record.outcomes, &shown, &now);
                 });
                 Ok(
                     json!({ "questionId": question_id, "recommended": option_index, "question": now }),

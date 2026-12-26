@@ -22,6 +22,8 @@ pub struct TurnContext<'a> {
     pub answering: bool,
     /// The open question row of that project question, whose option numbers the answer may use.
     pub question_id: Option<&'a str>,
+    /// The owner message that answers it.
+    pub actor: Option<&'a ActorContext>,
     /// The Slack channel and thread the turn came from.
     pub thread: Option<(&'a str, &'a str)>,
 }
@@ -60,9 +62,7 @@ pub async fn resolve_project(
     // answered) runs only without one.
     let mentioned = project_of_mentions(pool, supervisor_id, turn.mentions, turn.sessions).await;
     let answering = match (&mentioned, turn.answering) {
-        (None, true) => {
-            project_of_answer(pool, supervisor_id, owner_text, turn.question_id).await?
-        }
+        (None, true) => project_of_answer(pool, supervisor_id, owner_text, turn).await?,
         _ => None,
     };
     let found = match (mentioned, answering) {
@@ -107,34 +107,35 @@ async fn named_or_inferred(
 }
 
 /// The project the owner's reply to a project question names, and whether the hub inferred it:
-/// an option number or a confirmation (`yes`, `네`) of the open question `question_id` (which
-/// answers that question), else the single project the reply names as a word, else (inferred)
-/// the single one it names with a typo, else (inferred) the single one whose name of four or
-/// more characters it contains or that contains it. Several are refused.
+/// an option number or a confirmation (`yes`, `네`) of the open question
+/// [`TurnContext::question_id`] (which answers that question), else the single project the reply
+/// names as a word, else (inferred) the single one it names with a typo, else (inferred) the
+/// single one whose name of four or more characters it contains or that contains it. Several are
+/// refused.
 pub(super) async fn project_of_answer(
     pool: &SqlitePool,
     supervisor_id: &str,
     owner_text: &str,
-    question_id: Option<&str>,
+    turn: &TurnContext<'_>,
 ) -> Result<Option<(String, bool)>, AdmissionError> {
     let reply = owner_text.trim();
     let number = reply.trim_end_matches('.').parse::<usize>().is_ok();
     if number || questions::is_affirmative(reply) {
-        let Some(question_id) = question_id else {
+        let (Some(question_id), Some(actor)) = (turn.question_id, turn.actor) else {
             return Ok(None);
         };
-        let owner: Option<String> = sqlx::query_scalar(
-            "SELECT owner_principal FROM supervisor_questions
-              WHERE question_id = ? AND supervisor_id = ? AND missing = 'project'",
+        let asked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_questions
+              WHERE question_id = ? AND supervisor_id = ? AND missing = 'project')",
         )
         .bind(question_id)
         .bind(supervisor_id)
-        .fetch_optional(pool)
+        .fetch_one(pool)
         .await?;
-        let Some(owner) = owner else {
+        if !asked {
             return Ok(None);
-        };
-        let answered = questions::answer_question(pool, &owner, question_id, reply).await?;
+        }
+        let answered = questions::answer_question(pool, actor, question_id, reply).await?;
         return Ok(answered.map(|answered| (answered.selected, answered.by_typo)));
     }
     if let Some(project_id) = project_of_names(pool, supervisor_id, reply, "").await? {

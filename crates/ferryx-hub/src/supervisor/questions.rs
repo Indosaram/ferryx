@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::admission::{AdmissionError, SubmitWork};
+use super::admission::{ActorContext, AdmissionError, SubmitWork};
 use super::{ChannelProvider, SupervisorError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -345,30 +345,78 @@ pub struct Answered {
     pub by_typo: bool,
 }
 
+/// What `answered_by` stores for a question `actor`'s message answered.
+fn answer_source(actor: &ActorContext) -> String {
+    let adapter = actor.source_adapter.as_str();
+    format!("{adapter}:{}", actor.source_message_id)
+}
+
+/// The question `actor`'s message answered last, when it answered one: a turn run again finds
+/// here what its first run answered.
+pub async fn answered_by(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+) -> Result<Option<String>, AdmissionError> {
+    let question_id: Option<String> = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions
+          WHERE owner_principal = ? AND answered_by = ? AND status = 'answered'
+          ORDER BY answered_at DESC LIMIT 1",
+    )
+    .bind(&actor.principal)
+    .bind(answer_source(actor))
+    .fetch_optional(pool)
+    .await?;
+    Ok(question_id)
+}
+
 /// Answers the owner's open question `question_id` with `answer_text`: an option number, an
 /// option name, a confirmation (`yes`, `네`) of the recommended option, or a typo of exactly
 /// one option's name ([`names_closely`]). `None` when the question is not open or the answer
 /// picks nothing; the question is marked answered otherwise.
+///
+/// The question is marked before its goal is admitted, so a turn may be cut off in between. The
+/// same message (`actor`'s source id and body) then answers it again with the option it took the
+/// first time, and admission, which is keyed by the same source id, admits the goal once. Any
+/// other message is a second answer and gets `None`.
 pub async fn answer_question(
     pool: &SqlitePool,
-    owner_principal: &str,
+    actor: &ActorContext,
     question_id: &str,
     answer_text: &str,
 ) -> Result<Option<Answered>, AdmissionError> {
-    let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
-        "SELECT status, draft_json, options_json, recommended_index FROM supervisor_questions
-         WHERE question_id = ? AND owner_principal = ?",
+    type Row = (
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT status, draft_json, options_json, recommended_index, answered_by, answered_body,
+                answered_option
+           FROM supervisor_questions
+          WHERE question_id = ? AND owner_principal = ?",
     )
     .bind(question_id)
-    .bind(owner_principal)
+    .bind(&actor.principal)
     .fetch_optional(pool)
     .await?;
-    let Some((status, draft_json, options_json, recommended)) = row else {
+    let Some((status, draft_json, options_json, recommended, by, body, option)) = row else {
         return Ok(None);
     };
-    if status != "open" {
-        return Ok(None);
-    }
+    let source = answer_source(actor);
+    let taken = match status.as_str() {
+        "open" => None,
+        "answered"
+            if by.as_deref() == Some(source.as_str())
+                && body.as_deref() == Some(actor.source_body.as_str()) =>
+        {
+            option
+        }
+        _ => return Ok(None),
+    };
     let draft: QuestionDraft = serde_json::from_str(&draft_json)
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
     let options: Vec<QuestionOption> = serde_json::from_str(&options_json)
@@ -383,6 +431,56 @@ pub async fn answer_question(
         .collect::<Vec<_>>()
         .join(" ");
     let answer = answer.trim();
+    let selected = match &taken {
+        Some(taken) => options
+            .iter()
+            .find(|option| option.id == *taken)
+            .map(|option| (option, names_closely(answer, &option.name))),
+        None => pick_option(&options, recommended, answer),
+    };
+    let Some((selected, by_typo)) = selected else {
+        return Ok(None);
+    };
+    // A repository found on disk becomes a project when the owner picks it.
+    let selected_id = if draft.missing == "project" {
+        super::discovery::project_of_option(pool, &draft.supervisor_id, &selected.id).await?
+    } else {
+        selected.id.clone()
+    };
+    if taken.is_none() {
+        let changed = sqlx::query(
+            "UPDATE supervisor_questions
+                SET status = 'answered', answered_at = ?, answered_by = ?, answered_body = ?,
+                    answered_option = ?
+              WHERE question_id = ? AND owner_principal = ? AND status = 'open'",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(source)
+        .bind(&actor.source_body)
+        .bind(&selected.id)
+        .bind(question_id)
+        .bind(&actor.principal)
+        .execute(pool)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Ok(None);
+        }
+        // An answered question no longer keeps the lead awake.
+        crate::meta::mhc_supervisor::poke_installed_lead();
+    }
+    Ok(Some(Answered {
+        draft,
+        selected: selected_id,
+        by_typo,
+    }))
+}
+
+/// The option `answer` picks, and whether it named it with a typo.
+fn pick_option<'a>(
+    options: &'a [QuestionOption],
+    recommended: Option<i64>,
+    answer: &str,
+) -> Option<(&'a QuestionOption, bool)> {
     let selected = answer
         .parse::<usize>()
         .ok()
@@ -410,44 +508,15 @@ pub async fn answer_question(
                 None
             }
         });
-    let (selected, by_typo) = match selected {
-        Some(selected) => (selected, false),
-        None => {
-            // A typo of exactly one option's name (`feryx` for `ferryx`); several are refused.
-            let mut close = options
-                .iter()
-                .filter(|option| names_closely(answer, &option.name));
-            match (close.next(), close.next()) {
-                (Some(only), None) => (only, true),
-                _ => return Ok(None),
-            }
-        }
-    };
-    // A repository found on disk becomes a project when the owner picks it.
-    let selected_id = if draft.missing == "project" {
-        super::discovery::project_of_option(pool, &draft.supervisor_id, &selected.id).await?
-    } else {
-        selected.id.clone()
-    };
-    let mut tx = pool.begin().await?;
-    let changed = sqlx::query(
-        "UPDATE supervisor_questions SET status = 'answered', answered_at = ?
-         WHERE question_id = ? AND owner_principal = ? AND status = 'open'",
-    )
-    .bind(chrono::Utc::now().to_rfc3339())
-    .bind(question_id)
-    .bind(owner_principal)
-    .execute(&mut *tx)
-    .await?;
-    if changed.rows_affected() != 1 {
-        return Ok(None);
+    if let Some(selected) = selected {
+        return Some((selected, false));
     }
-    tx.commit().await?;
-    // An answered question no longer keeps the lead awake.
-    crate::meta::mhc_supervisor::poke_installed_lead();
-    Ok(Some(Answered {
-        draft,
-        selected: selected_id,
-        by_typo,
-    }))
+    // A typo of exactly one option's name (`feryx` for `ferryx`); several are refused.
+    let mut close = options
+        .iter()
+        .filter(|option| names_closely(answer, &option.name));
+    match (close.next(), close.next()) {
+        (Some(only), None) => Some((only, true)),
+        _ => None,
+    }
 }

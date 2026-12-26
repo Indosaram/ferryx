@@ -270,6 +270,17 @@ impl WorkToolHandler for AppWorkTools {
             } => {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
+                // A turn run again gets the goal its first run admitted, whatever else that run
+                // had already settled (an answered question, a confirmation).
+                if let Some(outcome) = admission::admitted_before(&self.pool, &actor)
+                    .await
+                    .map_err(|error| refused(&error))?
+                {
+                    turns.push_outcome(turn, &outcome);
+                    return serde_json::to_value(outcome).map_err(|error| {
+                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                    });
+                }
                 if let Some(identity) = identity_of(&self.pool, &owner)
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
@@ -287,13 +298,22 @@ impl WorkToolHandler for AppWorkTools {
                         work.cwd = cwd;
                     }
                 }
-                let question = turn.and_then(|token| {
-                    turns
-                        .lock()
-                        .live
-                        .get(&token)
-                        .and_then(|live| live.question.clone())
-                });
+                let (asked, first_submit) = turn
+                    .and_then(|token| {
+                        let turns = turns.lock();
+                        let live = turns.live.get(&token)?;
+                        Some((live.question.clone(), live.outcomes.is_empty()))
+                    })
+                    .unwrap_or_default();
+                // A question this message answered before it admitted anything is finished by the
+                // first submit of its next run; a later submit of the turn is the model's own.
+                let question = match super::questions::answered_by(&self.pool, &actor)
+                    .await
+                    .map_err(|error| refused(&error))?
+                {
+                    Some(id) => first_submit.then_some(QuestionAnswer::Named(id)),
+                    None => asked,
+                };
                 let answered = match &question {
                     Some(question) => {
                         let question_id = question.id();
@@ -302,7 +322,7 @@ impl WorkToolHandler for AppWorkTools {
                         let answer = answer.trim().trim_start_matches([':', '-', ',']).trim();
                         let answered = super::questions::answer_question(
                             &self.pool,
-                            &owner,
+                            &actor,
                             question_id,
                             answer,
                         )
@@ -312,24 +332,10 @@ impl WorkToolHandler for AppWorkTools {
                         })?;
                         match (answered, question) {
                             (None, QuestionAnswer::Named(_)) => {
-                                // A turn run again after its first run answered the question
-                                // gets the goal that run admitted.
-                                let Some(outcome) = admission::admitted_before(&self.pool, &actor)
-                                    .await
-                                    .map_err(|error| refused(&error))?
-                                else {
-                                    return Err(WorkToolRejection::new(
-                                        "SUPERVISOR_QUESTION_INVALID",
-                                        "That clarification is stale or the answer is invalid.",
-                                    ));
-                                };
-                                turns.push_outcome(turn, &outcome);
-                                return serde_json::to_value(outcome).map_err(|error| {
-                                    WorkToolRejection::new(
-                                        "SUPERVISOR_WORK_INVALID",
-                                        &error.to_string(),
-                                    )
-                                });
+                                return Err(WorkToolRejection::new(
+                                    "SUPERVISOR_QUESTION_INVALID",
+                                    "That clarification is stale or the answer is invalid.",
+                                ));
                             }
                             // A bare number that picks none of the options answers nothing: the
                             // model's own submit stands.

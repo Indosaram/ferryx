@@ -172,6 +172,7 @@ pub(super) async fn resolve_for_turn(
                 sessions,
                 answering: asked.is_some(),
                 question_id: question_id.as_deref(),
+                actor: Some(actor),
                 thread: None,
             };
             let Some(resolved) = resolve_project(
