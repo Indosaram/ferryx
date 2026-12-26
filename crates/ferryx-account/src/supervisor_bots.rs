@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(slug("  Home!!  Lab "), "home-lab");
         assert_eq!(slug("42"), "bot-42");
         assert_eq!(slug("회사"), "bot");
-        assert!(slug(&"x".repeat(80)).len() <= MAX_SUPERVISOR_ID_LEN - SUFFIX_LEN - 1);
+        assert!(slug(&"x".repeat(80)).len() < MAX_SUPERVISOR_ID_LEN - SUFFIX_LEN);
         for name in ["Work PC", "42", "회사", &"x".repeat(64)] {
             assert!(is_valid_supervisor_id(&slug(name)), "{name}");
         }
