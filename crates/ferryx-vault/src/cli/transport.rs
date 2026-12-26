@@ -19,7 +19,7 @@ use keyferryx_core::service::{Envelope, Reply};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
-use ferryx_daemon_client::daemon::client::DaemonClient;
+use ferryx_daemon_client::daemon::client::{ConnectOnlyLifecycle, DaemonClient};
 use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse};
 use ferryx_foundation::runtime_paths::{get_runtime_dir, get_socket_path};
 #[cfg(unix)]
@@ -137,7 +137,10 @@ pub async fn call_owner(
     method: &str,
     params: Value,
 ) -> Result<Value, OwnerCallError> {
-    let client = DaemonClient::existing_only_at(daemon_socket.to_path_buf(), Duration::ZERO);
+    let client = DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(
+        daemon_socket.to_path_buf(),
+        Duration::ZERO,
+    );
     let op = json!({ "method": method, "params": params });
     match client
         .send_request_one_shot(DaemonRequest::VaultOwnerV1 { op })
@@ -174,8 +177,10 @@ impl FerryxVaultTransport {
 
     /// Queries `VaultStatusV1` directly from the running Ferryx daemon without spawning one.
     pub async fn query_daemon_status(&self) -> Result<Value, CliError> {
-        let client =
-            DaemonClient::existing_only_at(self.endpoints.daemon_socket.clone(), Duration::ZERO);
+        let client = DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(
+            self.endpoints.daemon_socket.clone(),
+            Duration::ZERO,
+        );
         match client
             .send_request_one_shot(DaemonRequest::VaultStatusV1)
             .await

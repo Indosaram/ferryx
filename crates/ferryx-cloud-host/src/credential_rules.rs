@@ -473,7 +473,9 @@ async fn vault_item(
             "ttl_seconds": ttl.as_secs(),
         },
     });
-    let reply = ferryx_daemon_client::daemon::client::DaemonClient::new()
+    let reply = ferryx_daemon_client::daemon::client::DaemonClient::<
+        ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+    >::new()
         .send_request_one_shot(DaemonRequest::VaultOwnerV1 { op })
         .await
         .map_err(|error| error.message)?;

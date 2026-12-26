@@ -1409,7 +1409,7 @@ async fn vault_provider_statuses() -> Result<Option<Vec<secrets::ProviderStatus>
     }
 }
 
-async fn cloud_vault_client() -> Result<Option<ferryx_daemon_client::daemon::client::DaemonClient>, String> {
+async fn cloud_vault_client() -> Result<Option<ferryx_daemon_client::daemon::client::DaemonClient<ferryx_daemon_client::daemon::client::RegisteredLifecycle>>, String> {
     ferryx_foundation::blocking::run_blocking(|| {
         cloud_vault_client_at(&ferryx_vault::vault_home())
             .map_err(ferryx_foundation::ipc_error::IpcError::internal)
@@ -1421,9 +1421,9 @@ async fn cloud_vault_client() -> Result<Option<ferryx_daemon_client::daemon::cli
 /// Inspect only broker-owned state; clients never open the vault or load its identity.
 fn cloud_vault_client_at(
     home: &Path,
-) -> Result<Option<ferryx_daemon_client::daemon::client::DaemonClient>, String> {
+) -> Result<Option<ferryx_daemon_client::daemon::client::DaemonClient<ferryx_daemon_client::daemon::client::RegisteredLifecycle>>, String> {
     match std::fs::symlink_metadata(home) {
-        Ok(_) => Ok(Some(ferryx_daemon_client::daemon::client::DaemonClient::new())),
+        Ok(_) => Ok(Some(ferryx_daemon_client::daemon::client::DaemonClient::<ferryx_daemon_client::daemon::client::RegisteredLifecycle>::new())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!(
             "cannot inspect vault home {}: {error}",

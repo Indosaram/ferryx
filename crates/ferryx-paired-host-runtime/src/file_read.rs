@@ -1,7 +1,7 @@
 //! Paired-host file read: host-side range serving and desktop-side chunked fetch into the
 //! remote-file cache. The peer already holds terminal control of the host, so this adds no
 //! authority beyond what the terminal grants; admission matches paste-upload.
-use ferryx_daemon_client::daemon::client::DaemonClient;
+use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 use crate::client::{ClientError, Operation, OperationRequest, OperationResult};
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -343,7 +343,9 @@ fn client_error(error: ClientError) -> IpcError {
 }
 
 /// Refuses before paging when the running daemon predates the FileRead proxy operation.
-async fn ensure_daemon_proxies_file_read(daemon: &DaemonClient) -> Result<(), IpcError> {
+async fn ensure_daemon_proxies_file_read<L: DaemonLifecycle>(
+    daemon: &DaemonClient<L>,
+) -> Result<(), IpcError> {
     let capabilities = daemon.paired_daemon_capabilities().await.map_err(|error| {
         IpcError::new(
             IpcErrorCode::from_code_str(&error.code),
@@ -368,8 +370,8 @@ async fn ensure_daemon_proxies_file_read(daemon: &DaemonClient) -> Result<(), Ip
 
 /// Fetches `path` from the paired host behind `workspace_id` into the remote-files cache.
 /// `session_id` must already be the HOST-side session id. Returns (local, remote, length).
-pub async fn fetch_paired_file(
-    daemon: &Arc<DaemonClient>,
+pub async fn fetch_paired_file<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
     data_dir: &Path,
     cache_root: &Path,
     workspace_id: &str,
@@ -440,8 +442,8 @@ pub async fn fetch_paired_file(
 
 /// Reads a regular file directly from a paired host by `(host_id, generation)` without needing a
 /// workspace record (used by Remote Desktop file download).
-pub async fn read_paired_file_bytes_by_host(
-    daemon: &Arc<DaemonClient>,
+pub async fn read_paired_file_bytes_by_host<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
     host_id: &str,
     generation: Epoch,
     path: &str,
@@ -604,7 +606,11 @@ mod tests {
     #[cfg(unix)]
     async fn fake_daemon(
         capabilities: Vec<&'static str>,
-    ) -> (tempfile::TempDir, DaemonClient, tokio::task::JoinHandle<()>) {
+    ) -> (
+        tempfile::TempDir,
+        DaemonClient<ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DAEMON_PROTOCOL_VERSION};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let root = tempfile::tempdir().unwrap();
@@ -636,7 +642,7 @@ mod tests {
                 });
             }
         });
-        let client = DaemonClient::new_with_socket(socket);
+        let client = DaemonClient::<ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle>::new_with_socket(socket);
         (root, client, task)
     }
 

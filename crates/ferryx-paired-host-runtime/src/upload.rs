@@ -1,4 +1,4 @@
-use ferryx_daemon_client::daemon::client::DaemonClient;
+use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 use crate::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::inventory::HostView;
 use ferryx_daemon_client::remote::machine_protocol as m;
@@ -13,8 +13,8 @@ pub const UPLOAD_CHUNK_BYTES: usize = 32 * 1024;
 pub const PAIRED_UPLOAD_PARALLELISM: usize = 4;
 pub const MAX_CHUNK_RETRIES: usize = 3;
 
-pub async fn resolve_paired_host_by_id(
-    daemon: &Arc<DaemonClient>,
+pub async fn resolve_paired_host_by_id<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
     host_id: &str,
 ) -> Result<HostView, IpcError> {
     let hosts = daemon
@@ -37,8 +37,8 @@ pub async fn resolve_paired_host_by_id(
     Ok(host)
 }
 
-pub async fn resolve_paired_host(
-    daemon: &Arc<DaemonClient>,
+pub async fn resolve_paired_host<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
     data_dir: &Path,
     workspace_id: &str,
 ) -> Result<HostView, IpcError> {
@@ -69,8 +69,8 @@ pub async fn resolve_paired_host(
     resolve_paired_host_by_id(daemon, &host_id).await
 }
 
-pub async fn upload_temp_bytes(
-    daemon: &Arc<DaemonClient>,
+pub async fn upload_temp_bytes<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
     data_dir: &Path,
     workspace_id: &str,
     file_name: &str,
@@ -79,8 +79,8 @@ pub async fn upload_temp_bytes(
     upload_temp_bytes_with_progress(daemon, data_dir, workspace_id, file_name, bytes, |_| {}).await
 }
 
-pub async fn upload_temp_bytes_with_progress<F>(
-    daemon: &Arc<DaemonClient>,
+pub async fn upload_temp_bytes_with_progress<L: DaemonLifecycle, F>(
+    daemon: &Arc<DaemonClient<L>>,
     data_dir: &Path,
     workspace_id: &str,
     file_name: &str,
@@ -94,8 +94,8 @@ where
     upload_temp_bytes_to_host(daemon, &host, file_name, bytes, progress).await
 }
 
-pub async fn upload_temp_bytes_to_host<F>(
-    daemon: &Arc<DaemonClient>,
+pub async fn upload_temp_bytes_to_host<L: DaemonLifecycle, F>(
+    daemon: &Arc<DaemonClient<L>>,
     host: &HostView,
     file_name: &str,
     bytes: Vec<u8>,
@@ -149,8 +149,8 @@ where
     }
 }
 
-async fn upload_sequential_legacy<F>(
-    daemon: &Arc<DaemonClient>,
+async fn upload_sequential_legacy<L: DaemonLifecycle, F>(
+    daemon: &Arc<DaemonClient<L>>,
     host: &HostView,
     upload_id: &str,
     file_name: &str,
@@ -253,8 +253,8 @@ pub fn is_retryable_client_error(err: &ClientError) -> bool {
     ) || err.ambiguous
 }
 
-async fn upload_parallel_v2<F>(
-    daemon: &Arc<DaemonClient>,
+async fn upload_parallel_v2<L: DaemonLifecycle, F>(
+    daemon: &Arc<DaemonClient<L>>,
     host: &HostView,
     upload_id: &str,
     file_name: &str,

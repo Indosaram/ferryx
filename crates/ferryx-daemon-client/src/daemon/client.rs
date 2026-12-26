@@ -1964,6 +1964,127 @@ pub trait DaemonLifecycle: Clone + Send + Sync + Sized + 'static {
     );
 }
 
+/// Connect-only lifecycle: connects to an existing daemon socket without spawning or upgrading.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectOnlyLifecycle;
+
+impl DaemonLifecycle for ConnectOnlyLifecycle {
+    async fn connect_or_spawn(client: &DaemonClient<Self>) -> Result<DaemonStream, IpcError> {
+        DaemonClient::<Self>::connect_socket(&client.socket_path)
+            .await
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
+    }
+    async fn classify_silent_handshake(_socket_path: &Path) -> IpcError {
+        IpcError::new(IpcErrorCode::DaemonBusy, "Handshake timed out")
+    }
+    async fn report_daemon_busy(_error: &IpcError) {}
+    async fn enter_update_pending(
+        _client: &DaemonClient<Self>,
+        _running_version: Option<String>,
+    ) -> IpcError {
+        IpcError::new(
+            IpcErrorCode::DaemonUpgradeRequired,
+            "Daemon protocol upgrade required",
+        )
+    }
+    fn trigger_upgrade_if_stale(
+        _client: &DaemonClient<Self>,
+        _daemon_version: Option<String>,
+        _daemon_mtime_ms: Option<u64>,
+    ) {
+    }
+}
+
+pub type BoxLifecycleFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Object-safe bridge allowing higher crates to use `DaemonClient<RegisteredLifecycle>` while the
+/// binary registers `ServerLifecycle` at startup (falling back to `ConnectOnlyLifecycle` in unit
+/// tests).
+pub trait DynDaemonLifecycle: Send + Sync + 'static {
+    fn connect_or_spawn<'a>(
+        &'a self,
+        client: &'a DaemonClient<RegisteredLifecycle>,
+    ) -> BoxLifecycleFuture<'a, Result<DaemonStream, IpcError>>;
+    fn classify_silent_handshake<'a>(
+        &'a self,
+        socket_path: &'a Path,
+    ) -> BoxLifecycleFuture<'a, IpcError>;
+    fn report_daemon_busy<'a>(&'a self, error: &'a IpcError) -> BoxLifecycleFuture<'a, ()>;
+    fn enter_update_pending<'a>(
+        &'a self,
+        client: &'a DaemonClient<RegisteredLifecycle>,
+        running_version: Option<String>,
+    ) -> BoxLifecycleFuture<'a, IpcError>;
+    fn trigger_upgrade_if_stale(
+        &self,
+        client: &DaemonClient<RegisteredLifecycle>,
+        daemon_version: Option<String>,
+        daemon_mtime_ms: Option<u64>,
+    );
+}
+
+static REGISTERED_LIFECYCLE: std::sync::OnceLock<Arc<dyn DynDaemonLifecycle>> =
+    std::sync::OnceLock::new();
+
+pub fn register_daemon_lifecycle(lifecycle: Arc<dyn DynDaemonLifecycle>) {
+    let _ = REGISTERED_LIFECYCLE.set(lifecycle);
+}
+
+/// Lifecycle that delegates to the process-registered `DynDaemonLifecycle` when installed, or
+/// falls back to `ConnectOnlyLifecycle`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RegisteredLifecycle;
+
+impl DaemonLifecycle for RegisteredLifecycle {
+    async fn connect_or_spawn(client: &DaemonClient<Self>) -> Result<DaemonStream, IpcError> {
+        if let Some(reg) = REGISTERED_LIFECYCLE.get() {
+            reg.connect_or_spawn(client).await
+        } else {
+            ConnectOnlyLifecycle::connect_or_spawn(&client.with_lifecycle()).await
+        }
+    }
+    async fn classify_silent_handshake(socket_path: &Path) -> IpcError {
+        if let Some(reg) = REGISTERED_LIFECYCLE.get() {
+            reg.classify_silent_handshake(socket_path).await
+        } else {
+            ConnectOnlyLifecycle::classify_silent_handshake(socket_path).await
+        }
+    }
+    async fn report_daemon_busy(error: &IpcError) {
+        if let Some(reg) = REGISTERED_LIFECYCLE.get() {
+            reg.report_daemon_busy(error).await
+        } else {
+            ConnectOnlyLifecycle::report_daemon_busy(error).await
+        }
+    }
+    async fn enter_update_pending(
+        client: &DaemonClient<Self>,
+        running_version: Option<String>,
+    ) -> IpcError {
+        if let Some(reg) = REGISTERED_LIFECYCLE.get() {
+            reg.enter_update_pending(client, running_version).await
+        } else {
+            ConnectOnlyLifecycle::enter_update_pending(&client.with_lifecycle(), running_version)
+                .await
+        }
+    }
+    fn trigger_upgrade_if_stale(
+        client: &DaemonClient<Self>,
+        daemon_version: Option<String>,
+        daemon_mtime_ms: Option<u64>,
+    ) {
+        if let Some(reg) = REGISTERED_LIFECYCLE.get() {
+            reg.trigger_upgrade_if_stale(client, daemon_version, daemon_mtime_ms);
+        } else {
+            ConnectOnlyLifecycle::trigger_upgrade_if_stale(
+                &client.with_lifecycle(),
+                daemon_version,
+                daemon_mtime_ms,
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonClient<L> {
     pub socket_path: PathBuf,
@@ -2003,6 +2124,25 @@ impl<L: DaemonLifecycle> Default for DaemonClient<L> {
 
 /// Budgets independent of the lifecycle.
 impl<L> DaemonClient<L> {
+    /// Returns a handle sharing all underlying connections/caches with a different lifecycle type.
+    pub fn with_lifecycle<M>(&self) -> DaemonClient<M> {
+        DaemonClient {
+            socket_path: self.socket_path.clone(),
+            connection: Arc::clone(&self.connection),
+            interactive_connection: Arc::clone(&self.interactive_connection),
+            spawn_connections: Arc::clone(&self.spawn_connections),
+            remote_connections: Arc::clone(&self.remote_connections),
+            local_connections: Arc::clone(&self.local_connections),
+            epoch: Arc::clone(&self.epoch),
+            capability_cache: Arc::clone(&self.capability_cache),
+            upgrade_requested: Arc::clone(&self.upgrade_requested),
+            upgrade_retry_after: Arc::clone(&self.upgrade_retry_after),
+            local_control_verified: Arc::clone(&self.local_control_verified),
+            spawn_lock: Arc::clone(&self.spawn_lock),
+            existing_only: self.existing_only,
+            lifecycle: std::marker::PhantomData,
+        }
+    }
     /// Upper bound on a single JSON-line `DaemonRequest` sent to the local daemon for paired-host
     /// operations. Covers the largest valid paired-host request body (`EXCHANGE_BODY_MAX` = 2 MiB
     /// for `SupervisorPeerMemorySync`, plus `MACHINE_JSON_MAX_BYTES` = 64 KiB for chunked uploads

@@ -4686,6 +4686,7 @@ pub fn run() {
 
 #[cfg(feature = "desktop")]
 pub fn run_with_options(options: GuiRunOptions) {
+    crate::daemon::client::ensure_server_lifecycle_registered();
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(tracing::Level::INFO)

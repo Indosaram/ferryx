@@ -18,7 +18,9 @@ impl DaemonOwner {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            socket: ferryx_daemon_client::daemon::client::DaemonClient::resolve_default_socket_path(),
+            socket: ferryx_daemon_client::daemon::client::DaemonClient::<
+                ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+            >::resolve_default_socket_path(),
         }
     }
 }

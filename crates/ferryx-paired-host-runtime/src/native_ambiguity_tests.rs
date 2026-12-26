@@ -1,7 +1,7 @@
 //! Exercise the real connect-only IPC boundary, without a daemon or remote mutation.
 use super::client::{Operation, OperationRequest};
 use ferryx_daemon_client::daemon::{
-    client::DaemonClient,
+    client::{ConnectOnlyLifecycle, DaemonClient},
     protocol::{DaemonRequest, DAEMON_PROTOCOL_VERSION},
 };
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -19,7 +19,7 @@ async fn failed_exchange(
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("ipc.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let client = DaemonClient::new_with_socket(socket);
+    let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let peer = async {
         let (stream, _) = listener.accept().await.unwrap();
@@ -54,7 +54,7 @@ async fn failed_exchange(
             // Exact receipt is the signal: the native request is now in flight.
             // Virtual time proves the outer mutation deadline without wall-clock waits.
             tokio::time::pause();
-            tokio::time::advance(DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT).await;
+            tokio::time::advance(DaemonClient::<ConnectOnlyLifecycle>::PAIRED_MUTATION_OUTER_TIMEOUT).await;
             done_rx.await.unwrap();
             tokio::time::resume();
         } else if let Some(bytes) = response {

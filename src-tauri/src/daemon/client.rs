@@ -624,6 +624,60 @@ impl DaemonLifecycle for ServerLifecycle {
     }
 }
 
+impl ferryx_daemon_client::daemon::client::DynDaemonLifecycle for ServerLifecycle {
+    fn connect_or_spawn<'a>(
+        &'a self,
+        client: &'a ferryx_daemon_client::daemon::client::DaemonClient<
+            ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+        >,
+    ) -> ferryx_daemon_client::daemon::client::BoxLifecycleFuture<'a, Result<DaemonStream, IpcError>>
+    {
+        let client: DaemonClient = client.with_lifecycle();
+        Box::pin(async move { client.connect_or_spawn().await })
+    }
+    fn classify_silent_handshake<'a>(
+        &'a self,
+        socket_path: &'a Path,
+    ) -> ferryx_daemon_client::daemon::client::BoxLifecycleFuture<'a, IpcError> {
+        Box::pin(classify_silent_handshake(socket_path))
+    }
+    fn report_daemon_busy<'a>(
+        &'a self,
+        error: &'a IpcError,
+    ) -> ferryx_daemon_client::daemon::client::BoxLifecycleFuture<'a, ()> {
+        Box::pin(report_daemon_busy(error))
+    }
+    fn enter_update_pending<'a>(
+        &'a self,
+        client: &'a ferryx_daemon_client::daemon::client::DaemonClient<
+            ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+        >,
+        running_version: Option<String>,
+    ) -> ferryx_daemon_client::daemon::client::BoxLifecycleFuture<'a, IpcError> {
+        let client: DaemonClient = client.with_lifecycle();
+        Box::pin(async move { client.enter_update_pending(running_version).await })
+    }
+    fn trigger_upgrade_if_stale(
+        &self,
+        client: &ferryx_daemon_client::daemon::client::DaemonClient<
+            ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+        >,
+        daemon_version: Option<String>,
+        daemon_mtime_ms: Option<u64>,
+    ) {
+        let client: DaemonClient = client.with_lifecycle();
+        client.maybe_trigger_upgrade_if_stale(daemon_version, daemon_mtime_ms);
+    }
+}
+
+/// Registers [`ServerLifecycle`] as the process-wide default lifecycle for higher crates using
+/// `DaemonClient<RegisteredLifecycle>`.
+pub fn ensure_server_lifecycle_registered() {
+    ferryx_daemon_client::daemon::client::register_daemon_lifecycle(std::sync::Arc::new(
+        ServerLifecycle,
+    ));
+}
+
 impl DaemonOwner for DaemonClient {
     async fn connect_or_spawn(&self) -> Result<DaemonStream, IpcError> {
         // Fast path: if daemon is already running, connect immediately without sleep or spawn lock.
