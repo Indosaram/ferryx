@@ -676,6 +676,9 @@ async fn merge_attached(
     if let Some(decision) = others_decision(conn, definitions).await? {
         let merged = owner_decision::merge(conn, decision, definitions).await?;
         changed += u64::from(merged.moved);
+        if !definitions && merged.decision == decision {
+            owner_decision::carry_unheard(conn).await?;
+        }
     }
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
@@ -1221,11 +1224,12 @@ mod tests {
         let resumed = stop_state(&holder).await.unwrap();
         let resume = copy(&holder, &dir.0, "resume.sqlite").await;
 
-        assert_eq!(take_holder_stop(&local, stopped).await.unwrap(), None);
+        let newer = take_holder_stop(&local, stopped, None).await.unwrap();
+        assert_eq!(newer, None);
         assert!(merge(&before).await, "the checkpoint is older than it");
         assert!(!merge(&resume).await);
         assert!(!merge(&stop).await, "the checkpoint is older than it");
-        let newer = take_holder_stop(&local, stopped).await.unwrap();
+        let newer = take_holder_stop(&local, stopped, None).await.unwrap();
         assert_eq!(newer, Some(resumed), "an older answer changes nothing");
         assert!(!is_stopped(&local).await.unwrap());
         crate::storage::close_fully(&holder).await;
@@ -1233,10 +1237,11 @@ mod tests {
     }
 
     /// A take-over replaces this machine's database with the last checkpoint the relay knows: the
-    /// owner's newest decision of the two stays, whichever has it.
+    /// owner's newest decision of the two stays, whichever has it. One said on this machine stays
+    /// marked as that; a checkpoint brings no mark.
     #[tokio::test]
     async fn a_take_over_keeps_the_owners_last_decision() {
-        use crate::supervisor::owner_commands::{is_stopped, resume, stop_all};
+        use crate::supervisor::owner_commands::{is_stopped, resume, stop_all, stop_state};
         let dir = ScratchDir::new();
         let (holder, _) = file_db(&dir.0, "holder.sqlite").await;
         let mut said = vec![copy(&holder, &dir.0, "never.sqlite").await];
@@ -1250,9 +1255,16 @@ mod tests {
                 let live = dir.0.join(format!("hub-{checkpoint}-{heard}.sqlite"));
                 std::fs::copy(imported, &live).unwrap();
                 let pool = crate::storage::connect(&live).await.unwrap();
+                sqlx::query("DELETE FROM supervisor_stop_unheard")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                 settle_opened(&pool, Some(previous), &Pinning::of(Some("m-s")))
                     .await
                     .unwrap();
+                let last = stop_state(&pool).await.unwrap();
+                let clock = owner_decision::holder_clock(&pool, &last).await.unwrap();
+                assert_eq!(clock.said_ms.is_some(), heard > 0 && heard >= checkpoint);
                 let last_is_stop = checkpoint.max(heard) == 1;
                 assert_eq!(
                     is_stopped(&pool).await.unwrap(),

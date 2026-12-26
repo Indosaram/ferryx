@@ -450,7 +450,7 @@ fn an_owner_stop_is_read_on_its_change_and_on_connect() {
 #[tokio::test]
 async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
     use crate::hub_runtime::holder_link::tests::{host, FakeAccount, FakeHosts};
-    use ferryx_hub::supervisor::owner_commands::{is_stopped, resume, stop_state};
+    use ferryx_hub::supervisor::owner_commands::{is_stopped, resume, stop_all, stop_state};
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let link = holder_link::HolderLink::new();
     let hosts = FakeHosts::default();
@@ -473,7 +473,7 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
     let answers = |snapshot: Value| hosts.replies.lock().push_back(Ok(snapshot));
 
     // A holder of an older build says nothing of it.
-    answers(json!({}));
+    answers(json!({ "hub": { "available": true } }));
     agree_on_owner_stop(&pool, &route, || true).await.unwrap();
     // Another machine took the lease during the read.
     answers(json!({ "ownerStop": stop }));
@@ -494,4 +494,24 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
         OwnerDecision::deserialize(&handed).unwrap(),
         stop_state(&pool).await.unwrap()
     );
+
+    // One is said here, and a minute later the opposite on a holder whose clock is ten minutes off.
+    for ahead_ms in [-600_000, 600_000] {
+        for stopped in [true, false] {
+            let pool = ferryx_hub::storage::memory().await.unwrap();
+            if stopped {
+                stop_all(&pool).await.unwrap();
+            } else {
+                resume(&pool).await.unwrap();
+            }
+            let now_ms = crate::hub_runtime::panel::unix_ms() + ahead_ms;
+            let said_ms = now_ms + 60_000;
+            answers(json!({
+                "ownerStop": {"saidAtMs": said_ms, "stopped": !stopped, "counted": true},
+                "ownerStopClock": {"nowMs": now_ms, "saidMs": said_ms},
+            }));
+            agree_on_owner_stop(&pool, &route, || true).await.unwrap();
+            assert_eq!(is_stopped(&pool).await.unwrap(), !stopped, "{ahead_ms}");
+        }
+    }
 }

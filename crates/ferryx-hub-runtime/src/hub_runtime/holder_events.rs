@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferryx_hub::supervisor::owner_commands::{stop_changes, take_holder_stop};
-use ferryx_hub::supervisor::owner_decision::OwnerDecision;
+use ferryx_hub::supervisor::owner_decision::{holder_took, HolderClock, OwnerDecision};
 use ferryx_hub::supervisor::request::RequestFailure;
 use futures_util::stream::BoxStream;
 use futures_util::{SinkExt, StreamExt};
@@ -163,31 +163,47 @@ async fn follow_owner_stop(
 }
 
 /// Takes the last stop or resume of the holder `route` leads to, or hands it the one kept in `pool`
-/// when that is newer. A holder older than the `ownerStop` snapshot field still brings its stop with
-/// its checkpoints, and is remembered as [`super::OLDER_HOLDER`]. `leads`: whether that machine is
-/// the holder still.
+/// when that is newer. The clock the holder sends beside its answer converts one said here to its
+/// time; without a clock the recorded times decide. A holder older than the `ownerStop`
+/// snapshot field still brings its stop with its checkpoints, and is remembered as
+/// [`super::OLDER_HOLDER`]; one whose hub is not open has to be asked again. `leads`: whether that
+/// machine is the holder still.
 pub(super) async fn agree_on_owner_stop(
     pool: &ferryx_hub::goals::SqlitePool,
     route: &HolderRoute<'_>,
     leads: impl Fn() -> bool,
 ) -> Result<(), String> {
+    let sent_ms = super::panel::unix_ms();
     let seen = read_holder_snapshot(route)
         .await
         .map_err(|failure| failure.code)?;
+    let received_ms = super::panel::unix_ms();
     let Some(stop) = seen.snapshot.get("ownerStop") else {
         // A holder whose hub is not open leaves the field out too.
         let older = seen.snapshot["hub"]["available"] == true;
         super::slot_set(&super::OLDER_HOLDER, older.then(|| route.holder.clone()));
-        return Ok(());
+        return if older {
+            Ok(())
+        } else {
+            Err("the holder's hub is not open".to_owned())
+        };
     };
     super::slot_set(&super::OLDER_HOLDER, None);
     let holders = OwnerDecision::deserialize(stop)
         .map_err(|error| format!("the holder did not read its stop: {error}"))?;
+    let clock = match seen.snapshot.get("ownerStopClock") {
+        Some(clock) => Some(
+            HolderClock::deserialize(clock)
+                .map_err(|error| format!("the holder's clock was not read: {error}"))?
+                .measured(sent_ms, received_ms),
+        ),
+        None => None,
+    };
     // The lease may have moved during the read.
     if !leads() {
         return Ok(());
     }
-    let newer = take_holder_stop(pool, holders)
+    let newer = take_holder_stop(pool, holders, clock)
         .await
         .map_err(|error| error.to_string())?;
     let Some(newer) = newer else {
@@ -205,11 +221,12 @@ pub(super) async fn agree_on_owner_stop(
         )
         .await
         .map_err(|failure| failure.code)?;
-    if answer["ok"] == true {
-        Ok(())
-    } else {
-        Err("the holder did not take the owner's stop".to_owned())
+    if answer["ok"] != true {
+        return Err("the holder did not take the owner's stop".to_owned());
     }
+    holder_took(pool, &newer)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// The holder this standby follows, from the lease client's role (the role [`super::standby_holder`]

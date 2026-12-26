@@ -1,3 +1,5 @@
+use ferryx_hub::supervisor::owner_decision::{HolderClock, OwnerDecision};
+
 use super::*;
 
 /// Supervisor input lines the snapshot carries, newest first.
@@ -53,11 +55,11 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
         .map(|launch| launch.config.clone())
         .unwrap_or_default();
     let telegram = snapshot_telegram(&hub.pool, &config).await;
-    let owner_stop = match ferryx_hub::supervisor::owner_commands::stop_state(&hub.pool).await {
-        Ok(state) => json!(state),
+    let (owner_stop, owner_stop_clock) = match owner_stop(&hub.pool).await {
+        Ok((state, clock)) => (json!(state), json!(clock)),
         Err(error) => {
             tracing::warn!(%error, "the owner's stop was not read for the snapshot");
-            Value::Null
+            (Value::Null, Value::Null)
         }
     };
     json!({
@@ -67,9 +69,19 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
         "actions": actions,
         "supervisor": unified_snapshot(&hub.pool).await,
         "setup": snapshot_setup_unless_standby(&hub.pool).await,
-        // The owner's last stop or resume, for a standby (`holder_events`); no view shows it.
+        // The owner's last stop or resume and this computer's clock beside it, for a standby
+        // (`holder_events`); no view shows them.
         "ownerStop": owner_stop,
+        "ownerStopClock": owner_stop_clock,
     })
+}
+
+async fn owner_stop(
+    pool: &ferryx_hub::goals::SqlitePool,
+) -> ferryx_hub::error::Result<(OwnerDecision, HolderClock)> {
+    let state = ferryx_hub::supervisor::owner_commands::stop_state(pool).await?;
+    let clock = ferryx_hub::supervisor::owner_decision::holder_clock(pool, &state).await?;
+    Ok((state, clock))
 }
 
 /// The snapshot's `hub.telegram` object (camelCase), which apps older than `hub.messengers` read:

@@ -512,6 +512,9 @@ async fn the_owners_stop_is_taken_from_a_standby_and_shown_to_the_others() {
     assert!(is_stopped(&pool).await.unwrap());
     let after = supervisor_snapshot(server.remote_state()).await;
     assert_eq!(after["ownerStop"], json!(said));
+    // Said on another computer, so only this one's current time goes with it.
+    assert!(after["ownerStopClock"]["nowMs"].is_i64());
+    assert_eq!(after["ownerStopClock"]["saidMs"], Value::Null);
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
 }
@@ -557,23 +560,22 @@ async fn a_stop_an_older_holder_cannot_lift_names_the_computer_to_update() {
     };
     let reads = async |snapshot: Value| {
         hosts.replies.lock().push_back(Ok(snapshot));
-        holder_events::agree_on_owner_stop(&pool, &route, || true)
-            .await
-            .unwrap();
-        live_lease(Some(&pool)).await.jobs_stopped
+        let agreed = holder_events::agree_on_owner_stop(&pool, &route, || true).await;
+        (agreed.is_ok(), live_lease(Some(&pool)).await.jobs_stopped)
     };
     let older = json!({ "hub": { "available": true } });
-    assert_eq!(reads(older.clone()).await, None, "nothing is stopped here");
+    let nothing_stopped = reads(older.clone()).await;
+    assert_eq!(nothing_stopped, (true, None));
     ferryx_hub::supervisor::owner_commands::stop_all(&pool)
         .await
         .unwrap();
-    // A holder whose hub is closed says nothing either, whatever its release.
+    // A holder whose hub is closed says nothing either, whatever its release: it is asked again.
     let closed = json!({ "hub": { "available": false } });
-    assert_eq!(reads(closed).await, None);
-    let told = reads(older).await.expect("the owner is told");
+    assert_eq!(reads(closed).await, (false, None));
+    let told = reads(older).await.1.expect("the owner is told");
     assert!(told.contains("Laptop B"), "{told}");
     let updated = json!({"saidAtMs": 0, "stopped": false, "counted": false});
-    assert_eq!(reads(json!({ "ownerStop": updated })).await, None);
+    assert_eq!(reads(json!({ "ownerStop": updated })).await, (true, None));
     let handed = hosts.sent.lock().last().unwrap().1.clone();
     assert_eq!(handed["kind"], holder_events::OWNER_DECISION);
     set_lease_gate(None);

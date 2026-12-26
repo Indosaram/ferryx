@@ -47,9 +47,10 @@ pub use crate::archive::{
     ARCHIVE_DATABASE, ARCHIVE_ENV, ARCHIVE_MANIFEST, ARCHIVE_MEMORY_BUNDLE, ARCHIVE_PROFILE,
 };
 
-/// Regenerable bulk tables emptied in the copy (schema kept). Measured with dbstat on the
-/// owner's hub DB: inbox_digests ~30 MiB, messages ~20 MiB of 80 MB.
-pub const EXCLUDED_TABLES: &[&str] = &["inbox_digests", "messages"];
+/// Tables emptied in the copy (schema kept): regenerable bulk (measured with dbstat on the owner's
+/// hub DB: inbox_digests ~30 MiB, messages ~20 MiB of 80 MB), and what only this computer's clock
+/// tells (`supervisor_stop_unheard`).
+pub const EXCLUDED_TABLES: &[&str] = &["inbox_digests", "messages", "supervisor_stop_unheard"];
 /// Tables whose `host_id` column is rewritten to machine-scoped ids (when the column exists).
 pub use crate::archive::HOST_ID_TABLES;
 

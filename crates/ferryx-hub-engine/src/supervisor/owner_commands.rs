@@ -16,7 +16,7 @@ use super::autonomy_rules::{self, Action, Decision};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
 use super::orchestration::AgentHost;
-use super::owner_decision::{self, OwnerDecision};
+use super::owner_decision::{self, MeasuredClock, OwnerDecision};
 use super::questions;
 use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
@@ -427,13 +427,16 @@ pub async fn stop_state(pool: &SqlitePool) -> Result<OwnerDecision> {
 }
 
 /// Takes the decision the holder answered to this standby ([`stop_state`]) unless the owner's last
-/// one is known here. Returns that one when the holder has yet to hear it.
+/// one is known here. Returns that one when the holder has yet to hear it; tell
+/// [`owner_decision::holder_took`] once it has. `clock` is the holder's, which an older one does
+/// not answer.
 pub async fn take_holder_stop(
     pool: &SqlitePool,
     holders: OwnerDecision,
+    clock: Option<MeasuredClock>,
 ) -> Result<Option<OwnerDecision>> {
     let mut tx = pool.begin_write().await?;
-    let merged = owner_decision::merge(&mut tx, holders, true).await?;
+    let merged = owner_decision::agree(&mut tx, holders, clock).await?;
     tx.commit().await?;
     if merged.changed {
         announce_stop_change();
@@ -450,6 +453,9 @@ pub async fn take_holder_stop(
 pub async fn take_standby_stop(pool: &SqlitePool, standbys: OwnerDecision) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let merged = owner_decision::merge(&mut tx, standbys, false).await?;
+    if merged.changed {
+        owner_decision::clear_unheard(&mut tx).await?;
+    }
     tx.commit().await?;
     if merged.changed {
         announce_stop_change();
@@ -1110,14 +1116,14 @@ mod tests {
         let holder = crate::storage::memory().await.unwrap();
         stop_all(&former).await.unwrap();
         let unheard = stop_state(&holder).await.unwrap();
-        let newer = take_holder_stop(&former, unheard).await.unwrap();
+        let newer = take_holder_stop(&former, unheard, None).await.unwrap();
         assert!(is_stopped(&former).await.unwrap());
         take_standby_stop(&holder, newer.expect("the holder has yet to hear it"))
             .await
             .unwrap();
         assert!(is_stopped(&holder).await.unwrap());
         let heard = stop_state(&holder).await.unwrap();
-        assert_eq!(take_holder_stop(&former, heard).await.unwrap(), None);
+        assert_eq!(take_holder_stop(&former, heard, None).await.unwrap(), None);
         assert!(is_stopped(&former).await.unwrap());
     }
 
@@ -1131,7 +1137,8 @@ mod tests {
         assert!(is_stopped(&former).await.unwrap());
         assert!(!resume(&holder).await.unwrap(), "nothing was stopped there");
         let resumed = stop_state(&holder).await.unwrap();
-        assert_eq!(take_holder_stop(&former, resumed).await.unwrap(), None);
+        let newer = take_holder_stop(&former, resumed, None).await.unwrap();
+        assert_eq!(newer, None);
         assert!(!is_stopped(&former).await.unwrap());
         // Offered late, the old stop changes nothing.
         take_standby_stop(&holder, stop_said(1)).await.unwrap();
@@ -1157,7 +1164,7 @@ mod tests {
             take_standby_stop(&holder, later).await.unwrap();
             let heard = stop_state(&holder).await.unwrap();
             assert_eq!(heard, later);
-            assert_eq!(take_holder_stop(&former, heard).await.unwrap(), None);
+            assert_eq!(take_holder_stop(&former, heard, None).await.unwrap(), None);
             for pool in [&former, &holder] {
                 assert_eq!(is_stopped(pool).await.unwrap(), stops);
             }
@@ -1171,12 +1178,13 @@ mod tests {
         let standby = crate::storage::memory().await.unwrap();
         let ahead = stop_said(-60);
         for pool in [&holder, &standby] {
-            assert_eq!(take_holder_stop(pool, ahead).await.unwrap(), None);
+            assert_eq!(take_holder_stop(pool, ahead, None).await.unwrap(), None);
             assert!(is_stopped(pool).await.unwrap());
         }
         assert!(resume(&holder).await.unwrap());
         let resumed = stop_state(&holder).await.unwrap();
-        assert_eq!(take_holder_stop(&standby, resumed).await.unwrap(), None);
+        let newer = take_holder_stop(&standby, resumed, None).await.unwrap();
+        assert_eq!(newer, None);
         assert!(!is_stopped(&standby).await.unwrap());
     }
 
