@@ -72,5 +72,3 @@ axum = "0.8"
 ferryx-browser-import = { path = "../ferryx-browser-import", features = ["testing"] }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 tokio = { version = "1.53", features = ["macros", "net", "rt-multi-thread", "test-util"] }
-
-[workspace]

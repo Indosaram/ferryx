@@ -1,4 +1,9 @@
 import "@testing-library/jest-dom/vitest";
+import { cleanup as cleanupRenderedTrees } from "@testing-library/react";
+import { afterEach as setupAfterEach, beforeEach as setupBeforeEach, vi } from "vitest";
+import { setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
+import { clearHmrWorkspaceState } from "../state/hmrWorkspaceState";
+import { clearWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 
 // Unit tests must explicitly supply their network responses. Never let an incomplete
 // component mock contact an account/relay server (including through jsdom's XHR).
@@ -221,29 +226,40 @@ if (typeof window !== "undefined") {
   Object.defineProperty(globalThis, "WebSocket", { configurable: true, writable: true, value: OfflineWebSocket });
 }
 
-const { afterEach: setupAfterEach, beforeEach: setupBeforeEach } = await import("vitest");
-
 // React Testing Library only registers its automatic cleanup when it finds a *global*
 // `afterEach`, and this config runs without `globals: true`. Nothing called it, so every
 // test inherited the previous test's mounted tree: duplicated `screen` matches, stale
 // portals, and handlers firing twice. Register it here, where the suite's lifecycle lives.
-const { cleanup: cleanupRenderedTrees } = await import("@testing-library/react");
+let historyDirty = false;
+if (typeof window !== "undefined" && window.history) {
+  for (const method of ["pushState", "replaceState", "back", "forward", "go"] as const) {
+    const orig = window.history[method];
+    if (typeof orig === "function") {
+      Object.defineProperty(window.history, method, {
+        configurable: true,
+        writable: true,
+        value: function (...args: unknown[]) {
+          historyDirty = true;
+          return (orig as (...a: unknown[]) => unknown).apply(this, args);
+        },
+      });
+    }
+  }
+}
+
 setupAfterEach(async () => {
   cleanupRenderedTrees();
   // Unmounting an open phone sheet pops the history entry it owns (useOverlayHistory pops from a
-  // microtask), and jsdom runs that traversal as a queued task. Let the microtask queue it, then let
-  // the traversal land here, not in the next test, where its popstate would move that test's phone
-  // screen. The next test then starts from a current entry that names no phone screen or overlay.
+  // microtask), and jsdom runs that traversal as a queued task. Only pay the macrotask flush when
+  // the test actually touched window.history (saves ~16,000 unnecessary setTimeout(0) ticks).
   if (typeof window === "undefined") return;
+  if (!historyDirty && window.history.state === null && window.history.length <= 1) return;
   await Promise.resolve();
   // Under a test's fake clock a timer never fires on its own; that test drove its own timers.
-  const { vi } = await import("vitest");
   if (!vi.isFakeTimers()) await new Promise<void>((settled) => setTimeout(settled, 0));
   window.history.replaceState(null, "");
+  historyDirty = false;
 });
-const { clearHmrWorkspaceState } = await import("../state/hmrWorkspaceState");
-const { clearWorkspaceSnapshot } = await import("../state/workspaceSnapshotCache");
-const { setAdvancedFeaturesFallbackForTests } = await import("../lib/advancedFeatures");
 
 // jsdom can expose a `localStorage` accessor whose getter returns undefined (measured on the
 // Linux bun runtime, jsdom 26.1.0, url http://localhost:3000). Suites that persist settings then

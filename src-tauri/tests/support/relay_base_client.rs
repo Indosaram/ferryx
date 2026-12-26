@@ -10,8 +10,8 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
 
-use crate::clients::{Live, Phone};
-use crate::suite::{refusal, DIAL};
+use super::relay_clients::{Live, Phone};
+use super::relay_suite::{refusal, DIAL};
 
 const ALLOCATE: &str = "\
 POST /api/v1/attach/session?e2e=1 HTTP/1.1

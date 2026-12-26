@@ -30,9 +30,9 @@ if [ "$(os)" != linux ]; then
   ensure_windows_toolchain_env
 fi
 if [ "$BUILD_PROFILE" = release ]; then
-  cargo build --manifest-path src-tauri/Cargo.toml --release -j "$(build_jobs)"; out=src-tauri/target/release
+  cargo build --manifest-path src-tauri/Cargo.toml --release -j "$(build_jobs)"; out="${CARGO_TARGET_DIR:-target}/release"
 else
-  cargo build --manifest-path src-tauri/Cargo.toml -j "$(build_jobs)"; out=src-tauri/target/debug
+  cargo build --manifest-path src-tauri/Cargo.toml -j "$(build_jobs)"; out="${CARGO_TARGET_DIR:-target}/debug"
 fi
 ls -la "$out" | grep -E ' ferryx[-a-z]*(\.exe)?$'
 
@@ -50,7 +50,7 @@ build_headless() {
   cargo zigbuild --manifest-path src-tauri/Cargo.toml --release --locked \
     --target x86_64-unknown-linux-gnu.2.31 --no-default-features \
     --bin ferryx-cli -j "$(build_jobs)"
-  local out="${CARGO_TARGET_DIR:-src-tauri/target}/x86_64-unknown-linux-gnu/release/ferryx-cli"
+  local out="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release/ferryx-cli"
   test -s "$out"
   local extra
   extra=$(objdump -p "$out" | awk '$1 == "NEEDED" { print $2 }' \

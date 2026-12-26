@@ -1,6 +1,5 @@
-#![cfg(unix)]
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::terminal::{
     output_hub::{machine_output::*, TerminalOutputHub},
     pty::PtyManager,

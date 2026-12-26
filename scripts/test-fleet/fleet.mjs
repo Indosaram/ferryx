@@ -47,7 +47,7 @@ const GATE = {
   check: "cargo check --locked --manifest-path src-tauri/Cargo.toml",
   // The unit tests inside the src-tauri binaries (`ferryx`, `ferryx-cli`).
   bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --bins --no-fail-fast",
-  fmt: `printf "%s\\n" src-tauri/Cargo.toml crates/*/Cargo.toml | xargs -P "\${FERRYX_FMT_JOBS:-8}" -I{} sh -c 'cargo fmt --manifest-path "$1" --all -- --check || { echo "fmt failed: $1" >&2; exit 1; }' _ {}`,
+  fmt: `{ if [ -f Cargo.toml ]; then printf "%s\\n" Cargo.toml crates/ferryx-rd/Cargo.toml crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml; else printf "%s\\n" src-tauri/Cargo.toml crates/*/Cargo.toml; fi; } | xargs -P "\${FERRYX_FMT_JOBS:-8}" -I{} sh -c '[ ! -f "$1" ] || cargo fmt --manifest-path "$1" --all -- --check || { echo "fmt failed: $1" >&2; exit 1; }' _ {}`,
   ui: "bun run --cwd ui build && bun run --cwd ui typecheck:test",
   policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs && python3 scripts/ci_native_tests_test.py",
 };
@@ -60,9 +60,9 @@ const CRATE_UNDER = { "crates/ferryx-rd/Cargo.toml": "$(command -v wireplumber >
 function crateCommand(manifest) {
   const lock = manifest.replace(/Cargo\.toml$/, "Cargo.lock");
   // The features src-tauri builds the crate with: tests behind one would silently not exist.
-  // cargo-test-run.sh uses cargo-nextest (process-per-test parallelism across all cores) when
-  // installed and falls back cleanly to `cargo test --no-fail-fast ... -- --test-threads=1`.
-  const test = `f=$(bun scripts/lib/crate-features.mjs ${manifest}) && ${CRATE_UNDER[manifest] ?? ""}bash scripts/lib/cargo-test-run.sh $([ -f ${lock} ] && echo --locked) --manifest-path ${manifest} $f`;
+  // Workspace members share root Cargo.lock (--locked); excluded standalone sub-workspaces use
+  // their own Cargo.lock when present. cargo-test-run.sh runs cargo-nextest across all cores.
+  const test = `f=$(bun scripts/lib/crate-features.mjs ${manifest}) && ${CRATE_UNDER[manifest] ?? ""}bash scripts/lib/cargo-test-run.sh $({ [ -f ${lock} ] || { [ -f Cargo.lock ] && ! grep -q '^\\[workspace\\]' ${manifest}; }; } && echo --locked) --manifest-path ${manifest} $f`;
   return CRATE_ALSO[manifest] ? `${test} && ${CRATE_ALSO[manifest]}` : test;
 }
 
@@ -898,7 +898,8 @@ async function main() {
   // What the verdict holds the run to, taken from the request and the revision, not from the jobs.
   const groups = o.only ? o.only.split(",") : o.os === "linux" ? [...Object.keys(GATE), "crates", "integration", "lib"] : ["integration", "lib"];
   // Off Linux only what gates on that OS runs, so the Linux run is the one held to every target.
-  const targets = o.os !== "linux" ? [] : testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]));
+  const integrationRs = o.os === "linux" ? await sh(["git", "show", `${sha}:src-tauri/tests/integration.rs`], false) : "";
+  const targets = o.os !== "linux" ? [] : testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]), integrationRs);
   const table = { sha, os: o.os, shards: o.shards, groups, targets, jobs };
   let files = 0;
   const record = results => {

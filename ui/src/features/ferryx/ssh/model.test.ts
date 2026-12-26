@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { resolveRunTarget, validateHost, type HostConfig } from "./model";
 export const host: HostConfig = { id: "qa", name: "QA", hostname: "localhost", user: "indo", port: 22222, identityFile: "/key", proxyJump: "jump@host:2200", knownHostsFile: "/trust" };

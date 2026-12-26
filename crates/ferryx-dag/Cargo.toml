@@ -19,5 +19,3 @@ tokio = { version = "1.53", features = ["macros", "rt", "sync", "time"] }
 [dev-dependencies]
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "time"] }
-
-[workspace]

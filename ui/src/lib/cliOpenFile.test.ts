@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { CLI_OPEN_FILE_EVENT, parseCliOpenFilePayload } from "./cliOpenFile";

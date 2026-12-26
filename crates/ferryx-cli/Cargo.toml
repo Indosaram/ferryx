@@ -136,5 +136,3 @@ ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
 axum = { version = "0.8", features = ["ws"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 tokio = { version = "1.53", features = ["test-util"] }
-
-[workspace]

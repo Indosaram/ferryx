@@ -1,6 +1,5 @@
-#![cfg(windows)]
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::worktree::WorktreeManager;
 
 #[test]

@@ -10,10 +10,8 @@
 //! every prerequisite must hold; a missing one fails. Only labels this run minted are bootstrapped or
 //! booted out; the shipped labels are refused by `is_private_label` before any `launchctl` call.
 
-#![cfg(target_os = "macos")]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;

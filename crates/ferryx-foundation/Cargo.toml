@@ -41,5 +41,3 @@ windows-sys = { version = "0.59", default-features = false, features = [
 [dev-dependencies]
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["rt", "macros", "rt-multi-thread"] }
-
-[workspace]

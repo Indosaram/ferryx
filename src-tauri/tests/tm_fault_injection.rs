@@ -11,10 +11,8 @@
 //! 4. Human draft versus injected input under the per-pane step and the send-queue worker.
 //! 5. Schema major gate and workload-window serialization.
 //! 6. Multi-device triage, `mutation.failed`, send-queue CAS and receipted git writes.
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

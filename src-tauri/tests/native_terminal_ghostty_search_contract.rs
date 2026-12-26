@@ -2,8 +2,8 @@
 //! `search_grid` where both give identical results. These tests pin that identity on mixed
 //! ASCII/CJK/emoji/combining text and pin which queries must stay on `search_grid`.
 
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::native_terminal::{ghostty_search_eligible, NativeTerminal, TerminalEngine};
 
 fn mixed_terminal() -> NativeTerminal {

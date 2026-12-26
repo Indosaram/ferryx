@@ -66,5 +66,3 @@ ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
-
-[workspace]

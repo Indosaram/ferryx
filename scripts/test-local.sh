@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Fast parallel single-machine verification runner for Ferryx (Linux/macOS).
-# Applies the exact same compile-time and test-parallelism optimizations as farm-test:
-#   - CI debug=0 + codegen-units=256 profile (unless --dev-debug) + clang/mold linker on Linux
-#   - Shared sccache (respecting the host's RUSTC_WRAPPER)
-#   - Multi-worker Vitest (`ui/vitest.config.ts`)
-#   - Process-per-test cargo-nextest via `scripts/lib/cargo-test-run.sh` across all cores
-#   - Single compile + concurrent isolated shards for `src-tauri` lib and integration tests
+# Exploits every structural optimization:
+#   - Unified root Cargo workspace (1 dependency graph, 1 Cargo.lock, 1 profile truth)
+#   - CI debug=0 + codegen-units=256 + clang/mold linker on Linux (unified R2 sccache keys)
+#   - 1-pass `cargo fmt --all` across the 60-crate workspace
+#   - 3-project multi-worker Vitest (`node` pure-logic + `app` + `mail`)
+#   - Single parallel workspace build + process-per-test cargo-nextest across all cores
+#   - Consolidated `integration` test binary (1 link instead of 95) run in parallel via nextest
 #
 # Usage:
 #   bash scripts/test-local.sh [--only fmt,policy,ui,crates,lib,integration,bins,check,clippy]
@@ -24,7 +25,7 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS="$2"; shift 2 ;;
     --dev-debug) DEV_DEBUG=1; shift ;;
     -h|--help)
-      sed -n '2,12p' "$0"
+      sed -n '2,14p' "$0"
       exit 0 ;;
     *) echo "test-local: unknown option $1" >&2; exit 2 ;;
   esac
@@ -32,7 +33,7 @@ done
 
 CPUS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)
 if [ -z "$JOBS" ]; then
-  JOBS=$(( CPUS > 8 ? 8 : CPUS ))
+  JOBS=$(( CPUS > 12 ? 12 : CPUS ))
   [ "$JOBS" -lt 1 ] && JOBS=1
 fi
 
@@ -81,7 +82,10 @@ total_start=$SECONDS
 echo "== test-local: only=$ONLY jobs=$JOBS cpus=$CPUS nextest=$(command -v cargo-nextest >/dev/null 2>&1 && echo yes || echo fallback) =="
 
 if want fmt; then
-  run_stage fmt bash -c 'printf "%s\n" src-tauri/Cargo.toml crates/*/Cargo.toml | xargs -P "${FERRYX_FMT_JOBS:-8}" -I{} sh -c '\''cargo fmt --manifest-path "$1" --all -- --check || { echo "fmt failed: $1" >&2; exit 1; }'\'' _ {}'
+  run_stage fmt bash -c '
+    printf "%s\n" Cargo.toml crates/ferryx-rd/Cargo.toml crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml \
+      | xargs -P "${FERRYX_FMT_JOBS:-8}" -I{} sh -c '\''[ ! -f "$1" ] || cargo fmt --manifest-path "$1" --all -- --check || { echo "fmt failed: $1" >&2; exit 1; }'\'' _ {}
+  '
 fi
 
 if want policy; then
@@ -116,30 +120,24 @@ fi
 if want crates; then
   run_stage crates bash -c '
     set -euo pipefail
-    crates=$(bun -e '\''
-      import { readFileSync } from "node:fs";
-      import { NOT_ON_LINUX, testedCrates, treeFiles } from "./scripts/crate-policy.mjs";
-      for (const m of testedCrates(treeFiles("."), f => readFileSync(f, "utf8"))) {
-        if (!NOT_ON_LINUX[m]) console.log(m);
-      }
-    '\'')
-    batch=$(printf "%s\n" "$crates" | bun scripts/lib/crate-features.mjs --batch)
-    while read -r m f; do
-      [ -n "$m" ] || continue
-      lock="${m%Cargo.toml}Cargo.lock"
-      lock_flag=""
-      [ -f "$lock" ] && lock_flag="--locked"
-      echo "-- crate: $m $f"
-      if [ "$m" = "crates/ferryx-rd/Cargo.toml" ] && command -v wireplumber >/dev/null 2>&1; then
-        bash crates/ferryx-rd/ferryx-rd-host/tests/support/with-pipewire.sh \
-          bash scripts/lib/cargo-test-run.sh $lock_flag --manifest-path "$m" $f
-      else
-        bash scripts/lib/cargo-test-run.sh $lock_flag --manifest-path "$m" $f
-      fi
-      if [ "$m" = "crates/ferryx-rd/Cargo.toml" ]; then
-        bash scripts/lib/cargo-test-run.sh --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract
-      fi
-    done <<< "$batch"
+    # 1. Single parallel workspace build + nextest across all 58 non-app/non-hub workspace crates.
+    bash scripts/lib/cargo-test-run.sh --locked --workspace --exclude ferryx --exclude ferryx-hub
+    # 2. ferryx-hub with all production chat connectors enabled (kept separate from ferryx dev-deps).
+    hub_f=$(bun scripts/lib/crate-features.mjs crates/ferryx-hub/Cargo.toml)
+    bash scripts/lib/cargo-test-run.sh --locked --manifest-path crates/ferryx-hub/Cargo.toml $hub_f
+    # 3. Excluded sub-workspaces (ferryx-rd under PipeWire, plus standalone prototype/engine crates).
+    if command -v wireplumber >/dev/null 2>&1; then
+      bash crates/ferryx-rd/ferryx-rd-host/tests/support/with-pipewire.sh \
+        bash scripts/lib/cargo-test-run.sh --locked --manifest-path crates/ferryx-rd/Cargo.toml
+    else
+      bash scripts/lib/cargo-test-run.sh --locked --manifest-path crates/ferryx-rd/Cargo.toml
+    fi
+    bash scripts/lib/cargo-test-run.sh --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract
+    for m in crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml; do
+      [ -f "$m" ] || continue
+      f=$(bun scripts/lib/crate-features.mjs "$m")
+      bash scripts/lib/cargo-test-run.sh --manifest-path "$m" $f
+    done
   '
 fi
 

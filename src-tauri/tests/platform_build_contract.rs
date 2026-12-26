@@ -1,5 +1,4 @@
-#[path = "../build_platform.rs"]
-mod build_platform;
+use crate::helpers::build_platform;
 
 #[test]
 fn windows_gnu_cdylib_disables_only_automatic_exports() {

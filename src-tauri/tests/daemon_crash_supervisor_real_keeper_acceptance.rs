@@ -88,10 +88,8 @@
 //! bare `libc::kill` exists outside it. A keeper-owned PTY child is a grandchild of this harness, so
 //! waiting for its death asks the kernel for liveness; the deadline keeps that bounded.
 
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};

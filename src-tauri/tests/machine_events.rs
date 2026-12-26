@@ -1,12 +1,11 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::{FutureExt, StreamExt};
 use serde_json::{json, Value};
 use std::time::Duration;
-#[path = "support/private_supervisor.rs"]
-mod supervisor;
-
+#[allow(unused_imports)]
+use crate::support::private_supervisor as supervisor;
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 async fn next_kind(socket: &mut Socket, kind: &str) -> Value {

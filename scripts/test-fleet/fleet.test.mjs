@@ -523,6 +523,12 @@ test("a selected group without a job and a suite that listed no test never pass"
 test("every integration target of the revision runs a test or has a written exception", () => {
   const targets = testTargets(["src-tauri/tests/a.rs", "src-tauri/tests/b/main.rs", "src-tauri/tests/b/part.rs", "src-tauri/tests/support/x.rs", "src-tauri/tests/keeper_adopt_real_launchd.rs"], '[[test]]\nname = "declared"\n');
   expect(targets).toEqual(["a", "b", "declared", "keeper_adopt_real_launchd"]);
+  const consolidated = testTargets(
+    [],
+    '[package]\nautotests = false\n[[test]]\nname = "integration"\n[[test]]\nname = "scoped_control"\n',
+    'pub(crate) mod support {}\nmod worktree_safety;\n#[cfg(unix)]\nmod backend_hardening;\n',
+  );
+  expect(consolidated).toEqual(["backend_hardening", "scoped_control", "worktree_safety"]);
   const slices = select(list({ integration: 1 }), "integration").map(j => ({ ...j, state: "done", ok: true }));
   const report = slice(0, { shards: 1, total: 2, tests: ["a", "b"], ran: ["a", "b"] });
   expect(verdict(slices, { sha: SHA, shards: 6, results: [], integration: [report], targets }).problems).toEqual(["integration: no test of declared ran and it has no written exception"]);

@@ -181,5 +181,3 @@ regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1.53", features = ["test-util"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
-
-[workspace]

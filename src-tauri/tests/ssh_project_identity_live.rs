@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::ipc::project_remote::{register_remote_project, RegisterRemoteProjectRequest};
 use ferryx_lib::ipc::ssh::SshHostStore;
 use ferryx_lib::ssh::{operations, runtime, SshAuthMethod, SshHost, SshHostSource};

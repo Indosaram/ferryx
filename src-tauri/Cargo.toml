@@ -9,6 +9,7 @@ homepage = "https://ferryx.app"
 edition = "2021"
 rust-version = "1.89"
 default-run = "ferryx"
+autotests = false
 
 [lib]
 name = "ferryx_lib"
@@ -39,6 +40,14 @@ required-features = ["desktop"]
 [[example]]
 name = "install_engine_e2e"
 required-features = ["desktop"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "scoped_control"
+path = "tests/scoped_control.rs"
 
 [[test]]
 name = "native_terminal_macos_background"
@@ -565,199 +574,3 @@ wry = { version = "0.55", default-features = false }
 # browser::webview2_host tests create WebView2 webviews directly with the wry tauri runs on.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 wry = { version = "0.55", default-features = false }
-
-[profile.release]
-lto = "thin"
-# Parallel LLVM codegen across 16 CGUs while ThinLTO still optimizes across units.
-# `codegen-units = 1` serialized `ferryx_lib` onto a single core (25-30 min per pass x 3 passes).
-codegen-units = 16
-strip = "symbols"
-
-# `strip = "symbols"` is also applied to proc-macro dylibs. On macOS that
-# corrupts libsqlx_macros ("mis-aligned LINKEDIT") and the notarized app
-# build fails. Build scripts and proc-macros stay unstripped.
-[profile.release.build-override]
-strip = "none"
-
-# Thin static-musl headless Linux CLI (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`).
-# Keeps `panic = "unwind"` because `crates/ferryx-native-vt` relies on `std::panic::catch_unwind`
-# across `libghostty-vt` C callbacks so malformed Kitty PNG input cannot crash the daemon.
-[profile.release-headless]
-inherits = "release"
-opt-level = "s"
-lto = "fat"
-codegen-units = 1
-strip = "symbols"
-
-[profile.release-headless.build-override]
-strip = "none"
-
-# Xcode 27.1 applies the same strip to proc-macro dylibs in dev and test
-# builds (`mis-aligned LINKEDIT` on libsqlx_macros). Keep those unstripped too.
-[profile.dev.build-override]
-strip = "none"
-
-[profile.test.build-override]
-strip = "none"
-
-# The daemon SHA-256 hashes its own executable for its generation key before it binds the
-# control endpoint and reports FERRYX_DAEMON_READY (owner_admission::current_generation_key).
-# A Linux debug binary is ~900 MB, and unoptimized sha2 takes ~14 s to hash it, past the
-# 10 s readiness bound. `test` inherits this from `dev`.
-[profile.dev.package.sha2]
-opt-level = 3
-
-# ffmpeg-sys-next (default feature `remote-desktop`) runs bindgen over the FFmpeg headers in its
-# build script. On Windows an unoptimized bindgen overflows the build script's 1 MiB main
-# thread stack (STATUS_STACK_OVERFLOW); optimized frames are small enough.
-[profile.dev.package.bindgen]
-opt-level = 3
-
-# The remote desktop viewer (default feature `remote-desktop`) converts every decoded NV12 frame to RGB
-# and encodes it as JPEG. Unoptimized, that costs over a second per desktop-sized frame, so a
-# dev build presents about one frame per second. Optimizing just these packages keeps the
-# viewer at its frame-rate cap.
-[profile.dev.package.image]
-opt-level = 3
-
-[profile.dev.package.ferryx-rd-app]
-opt-level = 3
-
-# Strip DWARF debug info from third-party dependency crates in dev/test builds.
-# Dependency crates rarely need debugger symbols, and stripping them cuts Linux/macOS
-# debug binary sizes and link times dramatically while keeping `ferryx` itself at
-# `line-tables-only` below for file:line backtraces. `test` inherits this from `dev`.
-[profile.dev.package."*"]
-debug = 0
-
-# A COFF archive addresses its members with 32-bit offsets, so MSVC link.exe cannot read a
-# library past 4 GiB: it ignores it (LNK4003) and every `ferryx_lib` symbol the `ferryx` bin
-# and the integration tests use is unresolved (LNK1120). With full debug info the Windows
-# `libferryx_lib` rlib measured 4,305,028,448 bytes on 2026-12-14. Line tables keep file:line
-# in backtraces and the debugger's stepping, and drop the type and local-variable info that
-# makes up most of that size. `test` inherits this from `dev`.
-[profile.dev.package.ferryx]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-browser]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-agent-control-proto]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-agent-detect]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-native-vt]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-terminal-types]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-terminal]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-foundation]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-chat]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-cloud-host]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-vault]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-account]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-relay]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-dag]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-power]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-session]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-mcp-server]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-theme]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-worktree]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-agent-accounts]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-scope]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-ssh]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-agent-control]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-paired-host-runtime]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-terminal-runtime]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-browser-host]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-browser-desktop]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-notify]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-native-terminal-host]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-desktop-notify]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-reference-chat]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-push]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-rd-gateway]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-relay-client]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-direct]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-ssh-server]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-gateway]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-hub-runtime]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-daemon]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-file-preview]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-rd-viewer]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-cli]
-debug = "line-tables-only"

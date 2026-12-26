@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { TERMINAL_SYMBOL_FONT_FAMILY, withSymbolFontFallback } from "./terminalFonts";

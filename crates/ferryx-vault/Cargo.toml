@@ -73,5 +73,3 @@ futures-util = "0.3"
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["rt-multi-thread", "test-util"] }
-
-[workspace]

@@ -1,4 +1,5 @@
 import react from "@vitejs/plugin-react";
+import { closeSync, openSync, readdirSync, readSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defineConfig } from "vitest/config";
@@ -10,10 +11,41 @@ function resolveMaxWorkers(): number {
     if (Number.isFinite(parsed) && parsed >= 1) return parsed;
   }
   const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
-  // Cap at ~1 worker per 2 GiB RAM (and 8 max) so jsdom workers scale across cores without OOM.
-  const byMem = Math.floor(os.totalmem() / (2 * 1024 ** 3));
-  return Math.max(1, Math.min(cpus, byMem || 1, 8));
+  // Cap at ~1 worker per 1.5 GiB RAM (and 12 max) so workers saturate cores without OOM.
+  const byMem = Math.floor(os.totalmem() / (1.5 * 1024 ** 3));
+  return Math.max(1, Math.min(cpus, byMem || 1, 12));
 }
+
+// Discover `.test.ts` files marked with `@vitest-environment node` once at config load so they
+// run in the lightweight `node` project (zero jsdom / React Testing Library startup overhead).
+function findNodeEnvTests(rootDir: string): string[] {
+  const srcRoot = path.join(rootDir, "src");
+  const out: string[] = [];
+  const buf = Buffer.alloc(256);
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "mail" || entry.name === "input-latency-soak" || entry.name === "node_modules") continue;
+        walk(full);
+      } else if (entry.name.endsWith(".test.ts")) {
+        const fd = openSync(full, "r");
+        try {
+          const n = readSync(fd, buf, 0, buf.length, 0);
+          if (buf.subarray(0, n).toString("utf8").includes("@vitest-environment node")) {
+            out.push(path.relative(rootDir, full).replaceAll("\\", "/"));
+          }
+        } finally {
+          closeSync(fd);
+        }
+      }
+    }
+  };
+  walk(srcRoot);
+  return out.sort();
+}
+
+const nodeEnvTests = findNodeEnvTests(__dirname);
 
 export default defineConfig({
   plugins: [react(), {
@@ -33,10 +65,43 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
-    // The mail client's ported suite reads rendered English copy and its own jsdom stubs.
+    // Three-project split:
+    // - `node`: pure-Node `.test.ts` files (no jsdom / RTL overhead)
+    // - `app`: DOM `.test.tsx` and DOM-dependent `.test.ts` files
+    // - `mail`: ported mail client suite with English i18n and its own jsdom stubs
     projects: [
-      { extends: true, test: { name: "app", exclude: ["src/mail/**", "**/node_modules/**", "**/dist/**", "src/remote/input-latency-soak/**"] } },
-      { extends: true, test: { name: "mail", include: ["src/mail/**/*.test.{ts,tsx}"], setupFiles: ["./src/mail/app/__tests__/setup.ts"] } },
+      ...(nodeEnvTests.length > 0
+        ? [{
+            extends: true,
+            test: {
+              name: "node",
+              environment: "node" as const,
+              include: nodeEnvTests,
+              setupFiles: ["./src/test/setup.node.ts"],
+            },
+          }]
+        : []),
+      {
+        extends: true,
+        test: {
+          name: "app",
+          exclude: [
+            "src/mail/**",
+            "**/node_modules/**",
+            "**/dist/**",
+            "src/remote/input-latency-soak/**",
+            ...nodeEnvTests,
+          ],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "mail",
+          include: ["src/mail/**/*.test.{ts,tsx}"],
+          setupFiles: ["./src/mail/app/__tests__/setup.ts"],
+        },
+      },
     ],
     clearMocks: true,
     restoreMocks: true,

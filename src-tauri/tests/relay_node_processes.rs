@@ -1,6 +1,4 @@
 //! A control relay and a data node as real processes, with a daemon and a client over real sockets.
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;

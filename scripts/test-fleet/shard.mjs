@@ -89,10 +89,18 @@ export function integrationTargets(meta, manifest) {
   })).sort((a, b) => (a.name < b.name ? -1 : 1));
 }
 
-// The same targets by name, from the revision's file list and manifest, without cargo.
-export function testTargets(files, manifestText) {
+// The same targets by name, from the revision's file list, manifest, and optional
+// consolidated `src-tauri/tests/integration.rs`, without cargo.
+export function testTargets(files, manifestText, integrationRsText = "") {
+  const parsed = Bun.TOML.parse(manifestText);
+  const declared = (parsed.test ?? []).map(t => t.name).filter(n => n !== "integration");
+  const consolidated = [...integrationRsText.matchAll(/^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;/gm)]
+    .map(m => m[1])
+    .filter(n => n !== "support" && n !== "helpers");
+  if (consolidated.length || parsed.package?.autotests === false) {
+    return [...new Set([...consolidated, ...declared])].sort();
+  }
   const found = files.map(f => f.match(/^src-tauri\/tests\/([^/]+)(?:\.rs|\/main\.rs)$/)?.[1]).filter(Boolean);
-  const declared = (Bun.TOML.parse(manifestText).test ?? []).map(t => t.name);
   return [...new Set([...found, ...declared])].sort();
 }
 
@@ -222,7 +230,7 @@ async function build(out, bundle) {
   // The keeper is a Unix program.
   if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
   mkdirSync(out, { recursive: true });
-  const target = resolve(process.env.CARGO_TARGET_DIR ?? "src-tauri/target");
+  const target = resolve(process.env.CARGO_TARGET_DIR ?? (existsSync("Cargo.toml") ? "target" : "src-tauri/target"));
   let libs = [...new Bun.Glob("debug/**/*.{so,so.*,dylib,dll}").scanSync({ cwd: target, absolute: true })].filter(f => !/[\\/](deps|incremental)[\\/]/.test(f));
   // The recipe moves the Windows target to a short path outside the checkout, and tar strips the
   // `..` of such a path, so what the shards need is copied into the checkout first.
@@ -236,8 +244,8 @@ async function build(out, bundle) {
     for (const name of Object.keys(bins)) bins[name] = copy(bins[name]);
     libs = libs.map(copy);
   }
-  // What a run elsewhere is checked against.
-  const origin = { commit: await head(), listSha: listHash(await listTests(bins.exe)), env: cargoStack() };
+  // What a run elsewhere is checked against. `checkout` allows box.sh to symlink container paths.
+  const origin = { commit: await head(), listSha: listHash(await listTests(bins.exe)), env: cargoStack(), checkout: process.cwd() };
   writeFileSync(join(out, "bins.json"), JSON.stringify({ ...bins, ...origin }));
   console.log(`fleet: test binary ${bins.exe}`);
   if (!bundle) return;
@@ -295,14 +303,53 @@ export async function runNames(bin, tests, env, limit = CHUNK_TIMEOUT_MS) {
   return r;
 }
 
-// One compile per machine and feature set, of this slice's targets only: linked against ferryx_lib
-// they are far too big to ship in the bundle. The unit that merge() counts is the target.
+// One compile per machine and feature set, of this slice's targets only. When src-tauri
+// consolidates its 95 integration suites into `tests/integration.rs`, this compiles ONE
+// `integration` binary (instead of 95) and shards the suites across `--index I --of N`,
+// preserving exact per-suite accounting in FLEET_RESULT.
 async function integration({ index, of, concurrency }) {
-  const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
-    .filter(t => osOnly(readFileSync(t.source, "utf8"), process.platform));
+  const manifest = Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8"));
+  const cargoTargets = integrationTargets(metadata(), manifest);
+  const consolidated = cargoTargets.find(t => t.name === "integration");
+  const standalone = cargoTargets.filter(t => t.name !== "integration");
+
+  if (consolidated) {
+    const intSrc = readFileSync(consolidated.source, "utf8");
+    const suiteNames = testTargets([], readFileSync("src-tauri/Cargo.toml", "utf8"), intSrc);
+    const standaloneByName = new Map(standalone.map(t => [t.name, t]));
+    const allSuites = suiteNames
+      .filter(name => {
+        const st = standaloneByName.get(name);
+        const srcPath = st ? st.source : join("src-tauri/tests", `${name}.rs`);
+        return existsSync(srcPath) ? osOnly(readFileSync(srcPath, "utf8"), process.platform) : true;
+      })
+      .sort();
+    const mine = shardOf(allSuites, of, index);
+    const jobs = totalmem() < 24 * 2 ** 30 ? ["--jobs", "2"] : [];
+    const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(allSuites), total: allSuites.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine, ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
+    const started = Date.now();
+    const mineStandalone = mine.map(n => standaloneByName.get(n)).filter(Boolean);
+    const mineConsolidated = mine.filter(n => !standaloneByName.has(n));
+
+    // Compile consolidated `integration` binary ONCE for all suites in this slice.
+    if (mineConsolidated.length) {
+      const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(consolidated.features.length ? ["--features", consolidated.features.join(",")] : []), "--test", "integration");
+      await runConsolidatedSuites(r, mineConsolidated, exe, concurrency);
+    }
+    for (const features of new Set(mineStandalone.map(t => t.features.join(",")))) {
+      const group = mineStandalone.filter(t => t.features.join(",") === features);
+      const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
+      await runTargets(r, group, exe, concurrency);
+    }
+    r.seconds = (Date.now() - started) / 1000;
+    for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
+    for (const s of r.skipped) console.log(`fleet: SKIPPED ${s.name}: ${s.reason}`);
+    console.log(`FLEET_RESULT ${gzipSync(JSON.stringify(r)).toString("base64")}`);
+    return !r.complete || r.failed.length ? 1 : 0;
+  }
+
+  const all = cargoTargets.filter(t => osOnly(readFileSync(t.source, "utf8"), process.platform));
   const mine = shardOf(all, of, index);
-  // Each target links all of ferryx_lib. Keep link fan-out bounded on <=24 GB runners so linking
-  // never starves memory; with mold this still completes rapidly.
   const jobs = totalmem() < 24 * 2 ** 30 ? ["--jobs", "2"] : [];
   const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
   const started = Date.now();
@@ -317,6 +364,82 @@ async function integration({ index, of, concurrency }) {
   for (const s of r.skipped) console.log(`fleet: SKIPPED ${s.name}: ${s.reason}`);
   console.log(`FLEET_RESULT ${gzipSync(JSON.stringify(r)).toString("base64")}`);
   return !r.complete || r.failed.length ? 1 : 0;
+}
+
+async function runConsolidatedSuites(r, suiteNames, exe, concurrency) {
+  const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
+  for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
+  if (process.platform === "darwin" && !env.A12_PROVIDER_FIXTURE_SHELL) {
+    const shell = "/opt/homebrew/bin/bash";
+    if (!existsSync(shell) && process.env.GITHUB_ACTIONS) await capture(["brew", "install", "bash"]);
+    env.A12_PROVIDER_FIXTURE_SHELL = shell;
+  }
+  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  if (suiteNames.some(name => RELAY_BIN_TARGETS.has(name))) {
+    env.FERRYX_RELAY_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
+  }
+  const bin = exe("integration", "test");
+  const list = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri", env });
+  const rawAll = listed(list.text);
+  const keptAll = parseList(list.text);
+  const bySuiteRaw = new Map(), bySuiteKept = new Map();
+  for (const n of rawAll) {
+    const suite = n.split("::")[0];
+    (bySuiteRaw.get(suite) ?? (bySuiteRaw.set(suite, []), bySuiteRaw.get(suite))).push(n);
+  }
+  for (const n of keptAll) {
+    const suite = n.split("::")[0];
+    (bySuiteKept.get(suite) ?? (bySuiteKept.set(suite, []), bySuiteKept.get(suite))).push(n);
+  }
+
+  const defaultWorkers = process.env.GITHUB_ACTIONS ? 2 : Math.min(hostCpus(), 4);
+  const workers = Math.max(1, Math.min(suiteNames.length || 1, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, defaultWorkers)));
+
+  const runOne = async suite => {
+    if (suite === "relay_mixed_versions" && !env.FERRYX_BASE_BIN_DIR) {
+      return { skipped: [{ name: suite, reason: "needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR)" }], names: [], listed: 0, passed: 0, ignored: 0, failed: [], complete: true, ran: false, log: "" };
+    }
+    const raw = bySuiteRaw.get(suite) ?? [];
+    const names = bySuiteKept.get(suite) ?? [];
+    const skipped = raw.filter(n => !names.includes(n)).map(n => ({ name: n, reason: "needs a real GPU or the omo CLI" }));
+    if (!names.length) {
+      return { skipped, names: [], listed: 0, passed: 0, ignored: 0, failed: [], complete: list.code === 0, ran: false, log: "" };
+    }
+    const execWith = async targetEnv => {
+      const done = await runNames(bin, names, targetEnv);
+      done.complete &&= list.code === 0;
+      for (const m of done.log.matchAll(/^test (\S+)(?: - should panic)? \.\.\. ignored(?:, (.*))?$/gm)) {
+        skipped.push({ name: m[1], reason: m[2] ?? "#[ignore]" });
+      }
+      return {
+        skipped,
+        names,
+        listed: names.length,
+        passed: done.passed,
+        ignored: done.ignored,
+        failed: done.failed,
+        complete: done.complete,
+        ran: done.passed + done.failed.length > 0,
+        log: done.log,
+      };
+    };
+    return workers > 1 ? withIsolatedTemp(`fx-itest-${suite}-`, env, execWith) : execWith(env);
+  };
+
+  const outcomes = await runPool(suiteNames, workers, runOne);
+  for (let idx = 0; idx < suiteNames.length; idx++) {
+    const suite = suiteNames[idx], o = outcomes[idx];
+    r.skipped.push(...o.skipped);
+    r.listed += o.listed;
+    r.names.push(...o.names);
+    r.passed += o.passed;
+    r.ignored += o.ignored;
+    r.failed.push(...o.failed);
+    if (!o.complete) console.log(o.log.slice(-3000));
+    else for (const f of o.failed) console.log(o.log.split(`---- ${f} stdout ----`)[1]?.slice(0, 1500) ?? o.log.slice(-1500));
+    r.complete &&= o.complete;
+    if (o.ran) r.ran.push(suite);
+  }
 }
 
 async function runTargets(r, targets, exe, concurrency) {

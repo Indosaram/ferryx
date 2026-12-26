@@ -94,5 +94,3 @@ ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-sup
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
 ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
 tempfile = "3.17"
-
-[workspace]
