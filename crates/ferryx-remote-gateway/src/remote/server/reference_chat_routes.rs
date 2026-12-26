@@ -388,9 +388,9 @@ pub async fn reference_chat_payload(
     }
     let identity = read.identity.clone();
     let resolved = ferryx_foundation::blocking::run_blocking(move || {
-        Ok::<_, ferryx_foundation::ipc_error::IpcError>(reference_payload::read_and_resolve_reference_payload(
-            &stream, &identity, &raw_ref,
-        ))
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(
+            reference_payload::read_and_resolve_reference_payload(&stream, &identity, &raw_ref),
+        )
     })
     .await;
     match resolved {
@@ -1952,7 +1952,9 @@ pub async fn reference_chat_delete_file(
     };
     let dir = entry.dir.clone();
     let removed = ferryx_foundation::blocking::run_blocking(move || {
-        Ok::<_, ferryx_foundation::ipc_error::IpcError>(reference_files::reference_cancel_staged_file(&dir))
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(
+            reference_files::reference_cancel_staged_file(&dir),
+        )
     })
     .await
     .unwrap_or(false);

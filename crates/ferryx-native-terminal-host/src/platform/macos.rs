@@ -32,9 +32,7 @@ use raw_window_handle::{
 };
 use tauri::{Runtime, Window};
 
-use crate::composition::{
-    CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor,
-};
+use crate::composition::{CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor};
 
 static LOGGED_FIRST_RESPONDER_ERROR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

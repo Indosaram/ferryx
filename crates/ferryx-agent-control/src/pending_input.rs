@@ -526,7 +526,11 @@ fn unavailable() -> String {
 
 /// Record that `request` is open. Idempotent on `prompt_id`; the row already there wins, except
 /// that the newest screen revision is adopted so an answer names the screen the person sees.
-pub fn open<J: PendingInputJournal>(journal: &J, request: NewPendingInput, now: u64) -> Result<PendingInput, String> {
+pub fn open<J: PendingInputJournal>(
+    journal: &J,
+    request: NewPendingInput,
+    now: u64,
+) -> Result<PendingInput, String> {
     let prompt_id = request.prompt_id.clone();
     journal.update_pending_input(&prompt_id, move |existing| {
         let before = existing.clone();
@@ -576,7 +580,10 @@ pub fn open_observed<J: PendingInputJournal>(
 }
 
 /// Read the pending input `prompt_id` names, answered or still open.
-pub fn get<J: PendingInputJournal>(journal: &J, prompt_id: &str) -> Result<Option<PendingInput>, String> {
+pub fn get<J: PendingInputJournal>(
+    journal: &J,
+    prompt_id: &str,
+) -> Result<Option<PendingInput>, String> {
     journal.pending_input(prompt_id)
 }
 
@@ -743,7 +750,11 @@ pub fn record_for_session<J: PendingInputJournal>(
 }
 
 /// Resolve a card the pane stopped showing. Leaves an answered card alone.
-pub fn resolve_gone<J: PendingInputJournal>(journal: &J, prompt_id: &str, now: u64) -> Result<(), String> {
+pub fn resolve_gone<J: PendingInputJournal>(
+    journal: &J,
+    prompt_id: &str,
+    now: u64,
+) -> Result<(), String> {
     journal.update_pending_input(prompt_id, move |existing| {
         let Some(mut record) = existing else {
             return (None, false, Ok(()));
@@ -783,7 +794,11 @@ fn dismiss_ambiguous_record(record: &mut PendingInput, now: u64) -> Result<bool,
     Ok(true)
 }
 
-pub fn dismiss_ambiguous<J: PendingInputJournal>(journal: &J, prompt_id: &str, now: u64) -> Result<(), String> {
+pub fn dismiss_ambiguous<J: PendingInputJournal>(
+    journal: &J,
+    prompt_id: &str,
+    now: u64,
+) -> Result<(), String> {
     journal.update_pending_input(prompt_id, move |existing| {
         let Some(mut record) = existing else {
             return (None, false, Err("PROMPT_NOT_FOUND".into()));

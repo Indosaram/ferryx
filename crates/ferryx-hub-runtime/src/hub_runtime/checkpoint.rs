@@ -340,9 +340,7 @@ pub async fn final_checkpoint(launch: &HubLaunch) -> Result<Option<String>, Stri
 /// Every checkpoint this machine publishes comes from here, so here alone it is decided that the
 /// hub's database may be: only once it is the state of the hold it is published under
 /// ([`crate::supervisor_takeover`]).
-pub async fn publish_checkpoint_naming(
-    launch: &HubLaunch,
-) -> Result<(String, bool), String> {
+pub async fn publish_checkpoint_naming(launch: &HubLaunch) -> Result<(String, bool), String> {
     use crate::supervisor_checkpoint as cp;
     let base = cp::shared().takeover();
     if takeover_unfinished(launch).await.is_some() {

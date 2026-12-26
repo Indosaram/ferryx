@@ -3,9 +3,9 @@
 
 #[cfg(unix)]
 use crate::daemon::keeper_session::{KeeperOutput, KeeperRuntime};
+use ferryx_terminal_runtime::service::LegacyRouteCleaner;
 #[cfg(unix)]
 use ferryx_terminal_runtime::service::{KeeperBridge, KeeperChunk, KeeperLiveStatus};
-use ferryx_terminal_runtime::service::LegacyRouteCleaner;
 
 #[cfg(unix)]
 pub(crate) fn keeper_chunk_from_output(output: KeeperOutput) -> KeeperChunk {

@@ -706,8 +706,8 @@ mod tests {
             .iter()
             .map(|id| id.to_string())
             .collect();
-        let plan = plan_move_with(|id| owners.get(id).cloned(), "main", Some("ws-test"), &ids)
-            .unwrap();
+        let plan =
+            plan_move_with(|id| owners.get(id).cloned(), "main", Some("ws-test"), &ids).unwrap();
         assert_eq!(plan.movable, vec!["mine", "unowned"]);
         assert_eq!(plan.skipped, vec!["theirs"]);
     }

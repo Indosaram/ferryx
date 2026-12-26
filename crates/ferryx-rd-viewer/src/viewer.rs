@@ -111,23 +111,23 @@ impl ViewerRuntime {
             )
         };
         let (last_w, last_h) = *self.shared.last_frame_size.lock();
-        let (width, height, active_display, codec, target_fps) =
-            match stream_state.active.as_ref() {
-                Some(active) => (
-                    if last_w > 0 { last_w } else { active.width },
-                    if last_h > 0 { last_h } else { active.height },
-                    active.display_index,
-                    Some(wire::codec_label(active.codec).to_owned()),
-                    active.fps,
-                ),
-                None => (
-                    last_w,
-                    last_h,
-                    0,
-                    requested_codec,
-                    self.shared.target_fps().min(u32::from(u16::MAX)) as u16,
-                ),
-            };
+        let (width, height, active_display, codec, target_fps) = match stream_state.active.as_ref()
+        {
+            Some(active) => (
+                if last_w > 0 { last_w } else { active.width },
+                if last_h > 0 { last_h } else { active.height },
+                active.display_index,
+                Some(wire::codec_label(active.codec).to_owned()),
+                active.fps,
+            ),
+            None => (
+                last_w,
+                last_h,
+                0,
+                requested_codec,
+                self.shared.target_fps().min(u32::from(u16::MAX)) as u16,
+            ),
+        };
         let displays = stream_state
             .displays
             .iter()
@@ -601,9 +601,7 @@ impl ViewerShared {
     /// Registers a waiter for an outgoing Secure Attention request, rejecting
     /// concurrent callers while one request is already pending.
     #[allow(clippy::result_unit_err)]
-    pub fn begin_sas(
-        &self,
-    ) -> Result<mpsc::Receiver<ferryx_rd_proto::SecureAttentionResult>, ()> {
+    pub fn begin_sas(&self) -> Result<mpsc::Receiver<ferryx_rd_proto::SecureAttentionResult>, ()> {
         let mut slot = self.sas_waiter.lock();
         if slot.is_some() {
             return Err(());
@@ -871,11 +869,7 @@ impl StreamController {
 
 /// Sends the current stream options when the host supports them. Returns true when a
 /// request went out. Blocks briefly on the control socket; call off the async reactor.
-pub fn send_stream_options(
-    session: &ClientSession,
-    shared: &ViewerShared,
-    force: bool,
-) -> bool {
+pub fn send_stream_options(session: &ClientSession, shared: &ViewerShared, force: bool) -> bool {
     let Ok(state) = session.stream_state() else {
         return false;
     };
@@ -1291,15 +1285,11 @@ fn run_session(
     // Dropped after everything below, also by an unwind.
     let _mic = MicSessionGuard::new(Arc::clone(&shared.mic), Arc::clone(&runtime.mic_reporter));
     status(frames, "connecting", None);
-    let ready = match session.connect_with_pairing_via(
-        pairing,
-        "127.0.0.1",
-        loopback_tcp,
-        loopback_udp,
-    ) {
-        Ok(ready) => ready,
-        Err(error) => return Some(format!("Remote desktop could not connect: {error}")),
-    };
+    let ready =
+        match session.connect_with_pairing_via(pairing, "127.0.0.1", loopback_tcp, loopback_udp) {
+            Ok(ready) => ready,
+            Err(error) => return Some(format!("Remote desktop could not connect: {error}")),
+        };
     tracing::info!(host = %ready.server.name, "remote desktop session ready");
     *runtime.host_name.lock() = ready.server.name.clone();
     let mut tcp_runtime = match session.spawn_tcp_runtime() {
@@ -1554,8 +1544,8 @@ fn run_session(
                 }
             }
             Ok(SessionEvent::Cursor(cursor)) => {
-                let message = cursor_encoder
-                    .encode(&cursor, |id| session.cursor_shape(id).ok().flatten());
+                let message =
+                    cursor_encoder.encode(&cursor, |id| session.cursor_shape(id).ok().flatten());
                 if frames.send(Response::new(message)).is_err() {
                     ended = Some("The viewer closed".to_owned());
                 }

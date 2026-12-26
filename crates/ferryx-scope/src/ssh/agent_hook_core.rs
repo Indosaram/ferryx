@@ -1196,89 +1196,145 @@ pub mod fixtures {
     pub fn fixture(name: &str) -> &'static str {
         match name {
             "claude-SessionStart" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-SessionStart.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-SessionStart.json"
+                )
             }
             "claude-UserPromptSubmit" => {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-UserPromptSubmit.json")
             }
             "claude-PreToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PreToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PreToolUse.json"
+                )
             }
             // Synthetic, not measured: the measured claude-PreToolUse/PostToolUse payloads with a
             // destructive command and an `Edit` tool call. Kept out of EXPECTED for that reason.
             "claude-PreToolUse-deny" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PreToolUse-deny.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PreToolUse-deny.json"
+                )
             }
             "claude-PostToolUse-edit" => {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PostToolUse-edit.json")
             }
             "claude-PostToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PostToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PostToolUse.json"
+                )
             }
             "claude-PermissionRequest" => {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-PermissionRequest.json")
             }
             "claude-Notification" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-Notification.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-Notification.json"
+                )
             }
-            "claude-Stop" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-Stop.json"),
+            "claude-Stop" => {
+                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-Stop.json")
+            }
             "claude-StopFailure" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-StopFailure.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-StopFailure.json"
+                )
             }
             "claude-SessionEnd" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-SessionEnd.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-SessionEnd.json"
+                )
             }
             "claude-SubagentStop" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/claude-SubagentStop.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/claude-SubagentStop.json"
+                )
             }
             "codex-SessionStart" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/codex-SessionStart.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/codex-SessionStart.json"
+                )
             }
             "codex-UserPromptSubmit" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/codex-UserPromptSubmit.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/codex-UserPromptSubmit.json"
+                )
             }
             "codex-PreToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/codex-PreToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/codex-PreToolUse.json"
+                )
             }
             "codex-PostToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/codex-PostToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/codex-PostToolUse.json"
+                )
             }
             "codex-PermissionRequest" => {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/codex-PermissionRequest.json")
             }
-            "codex-Stop" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/codex-Stop.json"),
+            "codex-Stop" => {
+                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/codex-Stop.json")
+            }
             "grok-SessionStart" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-SessionStart.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/grok-SessionStart.json"
+                )
             }
             "grok-UserPromptSubmit" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-UserPromptSubmit.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/grok-UserPromptSubmit.json"
+                )
             }
-            "grok-PreToolUse" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-PreToolUse.json"),
+            "grok-PreToolUse" => include_str!(
+                "../../../../src-tauri/src/cli/fixtures/agent_hook/grok-PreToolUse.json"
+            ),
             "grok-PostToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-PostToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/grok-PostToolUse.json"
+                )
             }
             "grok-Notification" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-Notification.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/grok-Notification.json"
+                )
             }
-            "grok-Stop" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-Stop.json"),
+            "grok-Stop" => {
+                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-Stop.json")
+            }
             "grok-StopCancelled" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-StopCancelled.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/grok-StopCancelled.json"
+                )
             }
-            "grok-SessionEnd" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/grok-SessionEnd.json"),
-            "cline-TaskStart" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskStart.json"),
+            "grok-SessionEnd" => include_str!(
+                "../../../../src-tauri/src/cli/fixtures/agent_hook/grok-SessionEnd.json"
+            ),
+            "cline-TaskStart" => include_str!(
+                "../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskStart.json"
+            ),
             "cline-TaskResume" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskResume.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskResume.json"
+                )
             }
             "cline-PreToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cline-PreToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/cline-PreToolUse.json"
+                )
             }
             "cline-PostToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cline-PostToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/cline-PostToolUse.json"
+                )
             }
             "cline-TaskComplete" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskComplete.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskComplete.json"
+                )
             }
-            "cline-TaskError" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskError.json"),
+            "cline-TaskError" => include_str!(
+                "../../../../src-tauri/src/cli/fixtures/agent_hook/cline-TaskError.json"
+            ),
             "antigravity-SessionStart" => {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/antigravity-SessionStart.json")
             }
@@ -1286,13 +1342,19 @@ pub mod fixtures {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/antigravity-PreInvocation.json")
             }
             "antigravity-Stop" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/antigravity-Stop.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/antigravity-Stop.json"
+                )
             }
             "crush-PreToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/crush-PreToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/crush-PreToolUse.json"
+                )
             }
             "cursor-sessionStart" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-sessionStart.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-sessionStart.json"
+                )
             }
             "cursor-beforeSubmitPrompt" => {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-beforeSubmitPrompt.json")
@@ -1301,7 +1363,9 @@ pub mod fixtures {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-afterAgentThought.json")
             }
             "cursor-preToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-preToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-preToolUse.json"
+                )
             }
             "cursor-beforeShellExecution" => {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-beforeShellExecution.json")
@@ -1310,9 +1374,13 @@ pub mod fixtures {
                 include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-afterShellExecution.json")
             }
             "cursor-postToolUse" => {
-                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-postToolUse.json")
+                include_str!(
+                    "../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-postToolUse.json"
+                )
             }
-            "cursor-stop" => include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-stop.json"),
+            "cursor-stop" => {
+                include_str!("../../../../src-tauri/src/cli/fixtures/agent_hook/cursor-stop.json")
+            }
             other => panic!("no fixture {other}"),
         }
     }

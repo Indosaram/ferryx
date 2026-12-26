@@ -10,8 +10,8 @@ use keyferryx_core::lease::{ArgSlot, ExecLeaseInput, LeasePurpose};
 use keyferryx_core::presence::ScriptedPresence;
 use uuid::Uuid;
 
-use ferryx_foundation::attach_identity::load_or_generate_attach_identity;
 use crate::broker_host::VaultBrokerHost;
+use ferryx_foundation::attach_identity::load_or_generate_attach_identity;
 
 use super::redact::encode_hex;
 use super::*;

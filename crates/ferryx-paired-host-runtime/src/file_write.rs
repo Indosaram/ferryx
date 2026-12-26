@@ -5,9 +5,9 @@
 //! that finishes the declared length renames a staging file over the destination and
 //! leaves a receipt in the daemon's runtime directory, never in the user's directory, so a
 //! retried final chunk whose staging file is gone can be answered.
-use ferryx_daemon_client::remote::machine_protocol as m;
 use base64::Engine as _;
 pub use ferryx_daemon_client::paired_host::file_write::PAIRED_FILE_WRITE_CAPABILITY;
+use ferryx_daemon_client::remote::machine_protocol as m;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

@@ -289,23 +289,25 @@ pub async fn pair_exchange(
     // Both `attach_router::serve_direct_attach` and `RelayClient::handle_session` authenticate
     // incoming Noise IK handshakes with the canonical attach identity and enrollment record, so
     // `pair_exchange` must advertise the exact same pair.
-    let (machine_attach_public_key, enrollment_epoch) = ferryx_foundation::blocking::run_blocking(|| {
-        let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
-            .ok()
-            .map(|id| id.public_key);
-        let epoch = if attach.is_some() {
-            Some(
-                crate::account::enroll_client::load_enrollment_record()
-                    .map(|record| record.enrollment_epoch)
-                    .unwrap_or_default(),
-            )
-        } else {
-            None
-        };
-        Ok((attach, epoch))
-    })
-    .await
-    .unwrap_or((None, None));
+    let (machine_attach_public_key, enrollment_epoch) =
+        ferryx_foundation::blocking::run_blocking(|| {
+            let attach =
+                crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
+                    .ok()
+                    .map(|id| id.public_key);
+            let epoch = if attach.is_some() {
+                Some(
+                    crate::account::enroll_client::load_enrollment_record()
+                        .map(|record| record.enrollment_epoch)
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            Ok((attach, epoch))
+        })
+        .await
+        .unwrap_or((None, None));
 
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -408,19 +410,21 @@ pub async fn set_device_permission(
         ));
     }
     let auth = Arc::clone(&state.auth_manager);
-    ferryx_foundation::blocking::run_blocking(move || Ok(auth.set_device_permission(&device_id, request.permission)))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map(Json)
-        .map_err(|e| match e {
-            crate::remote::auth::PermissionChangeError::NotFound => {
-                (StatusCode::NOT_FOUND, "Device not found".into())
-            }
-            crate::remote::auth::PermissionChangeError::MachineRequiresControl => {
-                (StatusCode::BAD_REQUEST, e.to_string())
-            }
-            crate::remote::auth::PermissionChangeError::Auth(e) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
-        })
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(auth.set_device_permission(&device_id, request.permission))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(|e| match e {
+        crate::remote::auth::PermissionChangeError::NotFound => {
+            (StatusCode::NOT_FOUND, "Device not found".into())
+        }
+        crate::remote::auth::PermissionChangeError::MachineRequiresControl => {
+            (StatusCode::BAD_REQUEST, e.to_string())
+        }
+        crate::remote::auth::PermissionChangeError::Auth(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    })
 }

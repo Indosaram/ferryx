@@ -8,12 +8,12 @@
 //! and a write that may or may not have happened is a terminal `OPERATION_OUTCOME_UNKNOWN` that
 //! is never re-run.
 
+use crate::git::run_git;
+use crate::model::WorktreeError;
+use ferryx_daemon_client::remote::machine_protocol::{GitWriteOp, GitWriteReceipt, GitWriteStatus};
 use ferryx_remote_core::companion_state::{
     CompanionStateError, CompanionStateStore, GitWriteReceiptRecord,
 };
-use ferryx_daemon_client::remote::machine_protocol::{GitWriteOp, GitWriteReceipt, GitWriteStatus};
-use crate::git::run_git;
-use crate::model::WorktreeError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -90,7 +90,6 @@ pub enum GitChangeError {
     #[error(transparent)]
     Worktree(#[from] WorktreeError),
 }
-
 
 impl From<GitChangeError> for ferryx_foundation::ipc_error::IpcError {
     fn from(error: GitChangeError) -> Self {
@@ -885,12 +884,11 @@ mod tests {
     fn counting<T>(verb: &'static str, work: impl FnOnce() -> T) -> (T, usize) {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&count);
-        let observer: crate::git::GitObserver =
-            Arc::new(move |_: &Path, args: &[&str]| {
-                if args.contains(&verb) {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                }
-            });
+        let observer: crate::git::GitObserver = Arc::new(move |_: &Path, args: &[&str]| {
+            if args.contains(&verb) {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
         let result = crate::git::with_git_observer(observer, work);
         (result, count.load(Ordering::SeqCst))
     }

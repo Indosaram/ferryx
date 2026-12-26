@@ -31,7 +31,8 @@ pub async fn handle_offer(
     enabled: bool,
 ) -> Response {
     let ctx: Arc<dyn DirectGatewayContext> = state;
-    ferryx_remote_direct::webrtc_direct::handle_offer_with_context(ctx, peer, headers, body, enabled)
-        .await
+    ferryx_remote_direct::webrtc_direct::handle_offer_with_context(
+        ctx, peer, headers, body, enabled,
+    )
+    .await
 }
-

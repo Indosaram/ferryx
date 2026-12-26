@@ -143,7 +143,6 @@ async fn serve(socket: WebSocket, mut tcp_stream: tokio::net::TcpStream) {
 mod tests {
     use super::*;
 
-
     #[test]
     fn preview_target_accepts_only_canonical_loopback_literals() {
         for (host, expected) in [
@@ -188,5 +187,4 @@ mod tests {
             assert!(validate_preview_target(Some(host), 8080).is_err(), "{host}");
         }
     }
-
 }

@@ -19,6 +19,8 @@ pub use ferryx_remote_core::{
     tcp_keepalive, terminal_wire, viewer_outbox,
 };
 pub use ferryx_remote_direct::discovery;
+#[cfg(feature = "remote-desktop")]
+pub use ferryx_remote_gateway::remote::remote_desktop;
 pub use ferryx_remote_gateway::remote::{
     api_catalog, attach_router, browser_command_service, cloud_socket, dag_api, device_logs,
     direct_api, endpoint_hints, exec_api, filesystem, host_guard, input_ack, machine_events,
@@ -26,8 +28,6 @@ pub use ferryx_remote_gateway::remote::{
     session_api, ssh, ssh_server, state, tcp_forward, theme_api, vault_sync_api, webrtc_direct,
     workspace_api, workspace_catalog, worktree_file_read,
 };
-#[cfg(feature = "remote-desktop")]
-pub use ferryx_remote_gateway::remote::remote_desktop;
 pub use ferryx_remote_push::{apns, push};
 pub use ferryx_remote_relay_client as relay_client;
 

@@ -5,10 +5,10 @@ pub use ferryx_browser_desktop::browser::agent::service::{
     agent_set_settings, announce_lease_changes, approval_reshow_left, attend, await_resolution,
     check_fence, controller_summary, desktop_only, desktop_touched, ensure_loaded, execute_read,
     execute_tab_lease, filter_response, frame_origin_granted, note_approval_answered,
-    origin_has_eval_grant, persist, recheck_act, request_help, settle_spent_capability,
-    tab_closed, with_resolved_tab, with_state, ActFence, Admission, Admitted, AgentOverview,
-    AgentSettings, ACT_FENCE, ADMITTED_CONTROLLER, APPROVAL_RESHOW_GRACE,
-    BROWSER_AGENT_APPROVALS_EVENT, RESOLVED, SERVICE,
+    origin_has_eval_grant, persist, recheck_act, request_help, settle_spent_capability, tab_closed,
+    with_resolved_tab, with_state, ActFence, Admission, Admitted, AgentOverview, AgentSettings,
+    ACT_FENCE, ADMITTED_CONTROLLER, APPROVAL_RESHOW_GRACE, BROWSER_AGENT_APPROVALS_EVENT, RESOLVED,
+    SERVICE,
 };
 #[cfg(all(
     test,

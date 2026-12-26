@@ -19,13 +19,13 @@ use keyferryx_core::service::{Envelope, Reply};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
-use ferryx_daemon_client::daemon::client::{ConnectOnlyLifecycle, DaemonClient};
-use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse};
-use ferryx_foundation::runtime_paths::{get_runtime_dir, get_socket_path};
 #[cfg(unix)]
 use crate::broker_host::VAULT_AGENT_SOCKET_FILE;
 #[cfg(not(unix))]
 use crate::broker_host::{VAULT_AGENT_PORT_FILE, VAULT_AGENT_TOKEN_FILE};
+use ferryx_daemon_client::daemon::client::{ConnectOnlyLifecycle, DaemonClient};
+use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse};
+use ferryx_foundation::runtime_paths::{get_runtime_dir, get_socket_path};
 
 /// Resolved endpoints and session capability for one `ferryx-cli vault` invocation.
 #[derive(Clone, Debug)]

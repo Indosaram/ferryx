@@ -189,7 +189,11 @@ fn answer(result: Result<serde_json::Value, RequestFailure>) -> Response {
 /// Runs a send in its own task so it outlives the request: past `turn_wait` the device gets
 /// `202 {status: "running", requestId}` and the turn finishes on the holder regardless. A send
 /// the dispatcher deferred (queued on a standby, still running on the holder) is also 202.
-pub async fn send_turn(dispatch: Arc<dyn DeviceDispatch>, op: ChatOp, turn_wait: Duration) -> Response {
+pub async fn send_turn(
+    dispatch: Arc<dyn DeviceDispatch>,
+    op: ChatOp,
+    turn_wait: Duration,
+) -> Response {
     let request_id = op.request_id().unwrap_or_default().to_owned();
     let admitted = crate::hub_runtime::admitted_bot();
     let mut turn = ferryx_foundation::task::spawn(async move {
@@ -618,4 +622,3 @@ fn parse_bot_and_body<T: serde::de::DeserializeOwned>(
     let parsed = serde_json::from_value::<T>(value).map_err(|_| err_msg);
     (combined, parsed)
 }
-

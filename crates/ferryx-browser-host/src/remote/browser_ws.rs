@@ -3,7 +3,6 @@
 
 use crate::browser::model::LogicalRect;
 use crate::browser::remote_input::{map_point_mainframe, validate_point_timing_and_viewport};
-use ferryx_remote_core::auth::DevicePermission;
 use crate::remote::browser_admission::{
     AdmissionController, SubscriberQueue, CONTROL_QUEUE_MAX_COUNT,
 };
@@ -14,6 +13,7 @@ use ferryx_browser::remote::browser_protocol::{
     is_decimal_u64_string, BrowserFrameMetadata, ClientMessage, ServerMessage, HEADER_BYTE_LENGTH,
     MAX_METADATA_BYTES,
 };
+use ferryx_remote_core::auth::DevicePermission;
 use ferryx_remote_core::browser_security::{
     require_permission, sanitize_public_string, sanitize_url, RequestDeduplicator, MAX_FILL_BYTES,
     MAX_REQUEST_WIRE_BYTES, MAX_SCRIPT_BYTES,

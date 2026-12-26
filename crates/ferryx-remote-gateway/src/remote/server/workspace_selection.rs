@@ -63,71 +63,71 @@ pub async fn select_workspace(
         }
     }
 
-    let (worktree_identity, worktree_slug, worktree_label, worktree_path) = if let Some(ref wt) =
-        payload.worktree
-    {
-        if payload.worktree_path.is_some() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "worktreePath cannot be combined with a managed worktree identity".into(),
-            ));
-        }
-        let (_, resolved_wt) = state
-            .workspace_registry
-            .resolve_worktree(&payload.workspace_id, wt)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let label = resolved_wt
-            .branch_short_name()
-            .map(str::to_string)
-            .or_else(|| payload.worktree_label.clone());
-        (Some(wt.clone()), Some(wt.slug.clone()), label, None)
-    } else if let Some(ref slug) = payload.worktree_slug {
-        if payload.worktree_path.is_some() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "worktreePath cannot be combined with worktreeSlug".into(),
-            ));
-        }
-        let ident = WorktreeIdentity {
-            ws_id: payload.workspace_id.clone(),
-            slug: slug.clone(),
-        };
-        let (_, resolved_wt) = state
-            .workspace_registry
-            .resolve_worktree(&payload.workspace_id, &ident)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let label = resolved_wt
-            .branch_short_name()
-            .map(str::to_string)
-            .or_else(|| payload.worktree_label.clone());
-        (Some(ident), Some(slug.clone()), label, None)
-    } else if let Some(ref raw_wt_path) = payload.worktree_path {
-        if raw_wt_path.len() > 4096
-            || raw_wt_path.chars().any(char::is_control)
-            || !std::path::Path::new(raw_wt_path).is_absolute()
-        {
-            return Err((StatusCode::BAD_REQUEST, "Invalid worktreePath".into()));
-        }
-        let mgr = state
-            .workspace_registry
-            .manager(&payload.workspace_id)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let candidate = std::path::PathBuf::from(raw_wt_path);
-        let verified =
-            ferryx_foundation::blocking::run_blocking(move || Ok(mgr.resolve_registered_worktree_path(&candidate)))
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    let (worktree_identity, worktree_slug, worktree_label, worktree_path) =
+        if let Some(ref wt) = payload.worktree {
+            if payload.worktree_path.is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "worktreePath cannot be combined with a managed worktree identity".into(),
+                ));
+            }
+            let (_, resolved_wt) = state
+                .workspace_registry
+                .resolve_worktree(&payload.workspace_id, wt)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let normalized = crate::daemon::session_service::normalize_process_cwd(&verified);
-        (
-            None,
-            None,
-            payload.worktree_label.clone(),
-            Some(normalized.to_string_lossy().into_owned()),
-        )
-    } else {
-        (None, None, payload.worktree_label.clone(), None)
-    };
+            let label = resolved_wt
+                .branch_short_name()
+                .map(str::to_string)
+                .or_else(|| payload.worktree_label.clone());
+            (Some(wt.clone()), Some(wt.slug.clone()), label, None)
+        } else if let Some(ref slug) = payload.worktree_slug {
+            if payload.worktree_path.is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "worktreePath cannot be combined with worktreeSlug".into(),
+                ));
+            }
+            let ident = WorktreeIdentity {
+                ws_id: payload.workspace_id.clone(),
+                slug: slug.clone(),
+            };
+            let (_, resolved_wt) = state
+                .workspace_registry
+                .resolve_worktree(&payload.workspace_id, &ident)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let label = resolved_wt
+                .branch_short_name()
+                .map(str::to_string)
+                .or_else(|| payload.worktree_label.clone());
+            (Some(ident), Some(slug.clone()), label, None)
+        } else if let Some(ref raw_wt_path) = payload.worktree_path {
+            if raw_wt_path.len() > 4096
+                || raw_wt_path.chars().any(char::is_control)
+                || !std::path::Path::new(raw_wt_path).is_absolute()
+            {
+                return Err((StatusCode::BAD_REQUEST, "Invalid worktreePath".into()));
+            }
+            let mgr = state
+                .workspace_registry
+                .manager(&payload.workspace_id)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let candidate = std::path::PathBuf::from(raw_wt_path);
+            let verified = ferryx_foundation::blocking::run_blocking(move || {
+                Ok(mgr.resolve_registered_worktree_path(&candidate))
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let normalized = crate::daemon::session_service::normalize_process_cwd(&verified);
+            (
+                None,
+                None,
+                payload.worktree_label.clone(),
+                Some(normalized.to_string_lossy().into_owned()),
+            )
+        } else {
+            (None, None, payload.worktree_label.clone(), None)
+        };
 
     if let Some(tab_id) = payload.tab_id.as_deref() {
         let selection = state.active_selection();

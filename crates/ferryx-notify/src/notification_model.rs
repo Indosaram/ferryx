@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub use crate::{sanitize_text, truncate_text, MAX_BODY_LEN, MAX_TITLE_LEN};
 pub use crate::badge::format_badge_label;
+pub use crate::{sanitize_text, truncate_text, MAX_BODY_LEN, MAX_TITLE_LEN};
 /// Upper bound for a custom notification sound file.
 pub const MAX_AUDIO_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Number of background notifications within [`CHATTY_WINDOW_SECS`] that marks a session chatty.
@@ -20,7 +20,6 @@ pub const CHATTY_THRESHOLD: u32 = 10;
 pub const CHATTY_WINDOW_SECS: u64 = 60;
 /// Audio extensions matching the enabled `rodio` decoder feature set.
 pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "oga", "m4a", "mp4"];
-
 
 /// Signal emitted when a background session reaches [`CHATTY_THRESHOLD`] alerts
 /// within [`CHATTY_WINDOW_SECS`], inviting the UI to offer one-click session mute.

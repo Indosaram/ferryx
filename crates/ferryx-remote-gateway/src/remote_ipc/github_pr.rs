@@ -11,8 +11,8 @@
 //! worker, with a bounded response and a wall-clock deadline, exactly as
 //! `ipc/github_issue.rs` already reads an issue. Credentials stay with `gh`: Ferryx stores none.
 
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::worktree::git::{git_remote_origin_url, run_git};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -175,7 +175,10 @@ fn gh_pr_view_args(target: &PrTarget, json_fields: &str) -> Vec<String> {
     ]
 }
 
-pub fn fetch_pr(program: &Path, target: &PrTarget) -> Result<Option<LanePullRequestView>, IpcError> {
+pub fn fetch_pr(
+    program: &Path,
+    target: &PrTarget,
+) -> Result<Option<LanePullRequestView>, IpcError> {
     let read = |json_fields| {
         run_gh(
             program,

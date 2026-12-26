@@ -15,13 +15,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use ferryx_daemon_client::daemon::resource_usage::{is_shell_wrapper, truncate_process_list};
 pub use ferryx_daemon_client::daemon::resource_usage::{
     sanitize_host_name, sanitize_process_name, HostResourceSnapshot, MemoryPressureLevel,
     ProcessListSnapshot, ProcessResourceInfo, ProcessResourceUsage, SessionResourceUsage,
     MAX_REPORTED_PROCESSES,
-};
-pub use ferryx_daemon_client::daemon::resource_usage::{
-    is_shell_wrapper, truncate_process_list,
 };
 use parking_lot::Mutex;
 
@@ -2067,7 +2065,6 @@ mod platform {
     }
 }
 
-
 impl From<KillProcessError> for ferryx_foundation::ipc_error::IpcError {
     fn from(error: KillProcessError) -> Self {
         use ferryx_foundation::ipc_error::IpcErrorCode;
@@ -2098,7 +2095,6 @@ impl From<KillProcessError> for ferryx_foundation::ipc_error::IpcError {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

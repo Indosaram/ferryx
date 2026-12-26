@@ -703,7 +703,10 @@ mod own_executable_tests {
         let text = text.to_string_lossy().into_owned();
         assert!(text.ends_with(" (deleted)"), "{text}");
         assert!(!Path::new(&text).exists(), "{text}");
-        let status = StdCommand::new(&link).args(["-c", "exit 0"]).status().unwrap();
+        let status = StdCommand::new(&link)
+            .args(["-c", "exit 0"])
+            .status()
+            .unwrap();
         assert!(status.success(), "{status:?}");
         running.kill().unwrap();
         running.wait().unwrap();

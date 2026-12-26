@@ -57,9 +57,7 @@ pub fn activity_rank(state: &str) -> u8 {
     }
 }
 
-pub fn compute_attention_rollup<'a>(
-    states: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
+pub fn compute_attention_rollup<'a>(states: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut best_rank = 0u8;
     for s in states {
         let rank = activity_rank(s);
@@ -555,11 +553,7 @@ pub async fn published_session_is_registry_live(
 
 /// A Mirror credential may discover a remote-backed pane only when the desktop exposes it.
 /// Local pane inventory and the separate Machine projection keep their existing semantics.
-pub fn mirror_lists_session(
-    state: &RemoteGatewayState,
-    id: &str,
-    selected: Option<&str>,
-) -> bool {
+pub fn mirror_lists_session(state: &RemoteGatewayState, id: &str, selected: Option<&str>) -> bool {
     let id = parse_host_scoped_session_id(id).map_or(id, |(_, raw)| raw);
     selected == Some(id)
         || (state.terminal_service.remote().details(id).is_none()

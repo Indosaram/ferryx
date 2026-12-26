@@ -22,11 +22,11 @@ use crate::vault::broker_host::{VaultBrokerHost, VaultBrokerSlot};
 use crate::vault::remote_lease::test_support::{
     allow_file_identity, exec_invocation, find_printenv, seal_test_grant, TestGrantSpec,
 };
+use crate::vault::remote_lease::VaultLeaseRequestV1;
 #[cfg(target_os = "linux")]
 use crate::vault::remote_lease::{
     now_unix_secs, run_revocation_ndjson_stream, RemoteLeaseError, RemoteVaultBroker,
 };
-use crate::vault::remote_lease::VaultLeaseRequestV1;
 
 fn issue_machine_token(
     state: &RemoteGatewayState,

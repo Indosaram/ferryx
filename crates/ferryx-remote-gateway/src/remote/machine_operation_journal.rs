@@ -1353,7 +1353,6 @@ impl MachineOperationJournal {
     }
 }
 
-
 #[cfg(test)]
 mod companion_tests {
     use super::super::companion_state::{CompanionStateStore, PendingSendRecord, RETENTION_MS};

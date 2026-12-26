@@ -81,7 +81,6 @@ impl<R: Runtime> RemotePresenceHook<R> for NoopRemotePresenceHook {
     fn acknowledge_mobile_push(&self, _app: &AppHandle<R>, _session_ref: String) {}
 }
 
-
 /// Metadata cached from daemon `agent_attention_delta` / `panel.session` so
 /// subsequent `terminal_bell` or `desktop_notification` events carry labels.
 #[derive(Debug, Clone, Default)]
@@ -531,8 +530,7 @@ async fn run_actor_loop<R, W, P>(
     app_id: String,
     window_router: Arc<W>,
     remote_presence: Arc<P>,
-)
-where
+) where
     R: Runtime,
     W: NotificationWindowRouter<R>,
     P: RemotePresenceHook<R>,
@@ -1151,8 +1149,7 @@ where
                         remote_presence.acknowledge_mobile_push(&app, sr);
                         if let Some(client) = &daemon_client {
                             let client = Arc::clone(client);
-                            let local_host =
-                                ferryx_foundation::constants::reference_host_id();
+                            let local_host = ferryx_foundation::constants::reference_host_id();
                             tauri::async_runtime::spawn(async move {
                                 if host_id == "local" || host_id == local_host {
                                     let _ = client
@@ -1982,7 +1979,8 @@ fn ingest_fleet_session(
     let prompt_action = session
         .get("promptAction")
         .and_then(|v| {
-            serde_json::from_value::<ferryx_agent_control_proto::events::PromptAction>(v.clone()).ok()
+            serde_json::from_value::<ferryx_agent_control_proto::events::PromptAction>(v.clone())
+                .ok()
         })
         .map(convert_prompt_action);
     let turn_duration_ms = session.get("turnDurationMs").and_then(|v| v.as_u64());
@@ -2121,13 +2119,16 @@ mod tests {
             pane_session_id: Option<&str>,
         ) -> Option<String> {
             let sid = pane_session_id.or_else(|| match &target {
-                NavigationTarget::Session { backend_session_id, .. } => {
-                    Some(backend_session_id.as_str())
-                }
+                NavigationTarget::Session {
+                    backend_session_id, ..
+                } => Some(backend_session_id.as_str()),
                 _ => None,
             });
             let label = sid
-                .and_then(|s| app.try_state::<TestOwners>().and_then(|o| o.0.lock().get(s).cloned()))
+                .and_then(|s| {
+                    app.try_state::<TestOwners>()
+                        .and_then(|o| o.0.lock().get(s).cloned())
+                })
                 .unwrap_or_else(|| crate::tray::MAIN_WINDOW_LABEL.to_string());
             let _ = app.emit_to(label.as_str(), TEST_ATTENTION_NAVIGATE_EVENT, &target);
             Some(label)
@@ -2211,15 +2212,13 @@ mod tests {
             .insert("bk-42".to_string(), "ws-2".to_string());
 
         let (nav_tx, nav_rx) = std::sync::mpsc::channel();
-        secondary.listen(
-            TEST_ATTENTION_NAVIGATE_EVENT,
-            move |ev| {
-                let _ = nav_tx.send(ev.payload().to_string());
-            },
-        );
+        secondary.listen(TEST_ATTENTION_NAVIGATE_EVENT, move |ev| {
+            let _ = nav_tx.send(ev.payload().to_string());
+        });
 
         actor.ingest_remote_event(DaemonRemoteEvent {
-            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                .to_string(),
             payload: serde_json::json!({
                 "sequence": 1,
                 "sessionId": "bk-42",
@@ -2299,7 +2298,8 @@ mod tests {
 
         // 2. Delta with read: true on Blocked clears existing active episode.
         actor.ingest_remote_event(DaemonRemoteEvent {
-            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                .to_string(),
             payload: serde_json::json!({
                 "sequence": 1,
                 "sessionId": "bk-rep",
@@ -2313,7 +2313,8 @@ mod tests {
         });
         assert_eq!(actor.get_snapshot().await.counts.dock_badge, 1);
         actor.ingest_remote_event(DaemonRemoteEvent {
-            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                .to_string(),
             payload: serde_json::json!({
                 "sequence": 2,
                 "sessionId": "bk-rep",
@@ -2394,7 +2395,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 1,
                     "sessionId": "bk-hook",
@@ -2426,7 +2428,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 2,
                     "sessionId": "bk-plain-idle",
@@ -2460,7 +2463,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 1,
                     "sessionId": "bk-settle-delta",
@@ -2481,7 +2485,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 2,
                     "sessionId": "bk-settle-delta",
@@ -2511,7 +2516,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 3,
                     "sessionId": "bk-settle-delta",
@@ -2573,7 +2579,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
+                    .to_string(),
                 payload: serde_json::json!({ "sessionId": "bk-bell" }),
             },
             1_000,
@@ -2582,7 +2589,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION
+                    .to_string(),
                 payload: serde_json::json!({
                     "sessionId": "bk-osc",
                     "title": "Build finished",
@@ -2595,7 +2603,8 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 1,
                     "sessionId": "bk-agent",

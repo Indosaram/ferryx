@@ -76,7 +76,9 @@ pub struct PushActor(ferryx_remote_push::push_actor::PushActor);
 
 impl PushActor {
     pub fn new(initial_muted: impl IntoIterator<Item = String>) -> Self {
-        Self(ferryx_remote_push::push_actor::PushActor::new(initial_muted))
+        Self(ferryx_remote_push::push_actor::PushActor::new(
+            initial_muted,
+        ))
     }
 
     pub async fn set_session_muted(&self, session_ref: &str, muted: bool) {

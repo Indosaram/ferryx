@@ -313,4 +313,3 @@ fn askpass_dispatch_serves_password_when_credentials_match() {
         "run_askpass must return 0 on successful credential exchange"
     );
 }
-

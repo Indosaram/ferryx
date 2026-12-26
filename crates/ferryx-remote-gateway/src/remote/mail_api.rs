@@ -78,8 +78,7 @@ fn ipc_refusal(error: ferryx_foundation::ipc_error::IpcError) -> Response {
         | Code::DirtyWorktree => StatusCode::CONFLICT,
         Code::Timeout | Code::OperationOutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
         Code::Custom(code)
-            if code == crate::mail_service::MAIL_OWNER_ONLY
-                || code == "MAIL_REMOTE_FORBIDDEN" =>
+            if code == crate::mail_service::MAIL_OWNER_ONLY || code == "MAIL_REMOTE_FORBIDDEN" =>
         {
             StatusCode::FORBIDDEN
         }
@@ -142,7 +141,10 @@ pub async fn http_call(
     if is_remote_forbidden_method(&req.method) {
         return super::server::machine_error(StatusCode::FORBIDDEN, "MAIL_REMOTE_FORBIDDEN");
     }
-    match crate::mail_service::mail_gateway_service().call(&req.method, req.args).await {
+    match crate::mail_service::mail_gateway_service()
+        .call(&req.method, req.args)
+        .await
+    {
         Ok(value) => (
             StatusCode::OK,
             Json(serde_json::json!({ "ok": true, "value": value })),
@@ -209,9 +211,14 @@ pub async fn ws_events(
 
 async fn serve_mail_events(mut socket: WebSocket, passive: bool) {
     let sender = if passive {
-        crate::mail_service::mail_gateway_service().wait_until_opened().await
+        crate::mail_service::mail_gateway_service()
+            .wait_until_opened()
+            .await
     } else {
-        match crate::mail_service::mail_gateway_service().ensure_open().await {
+        match crate::mail_service::mail_gateway_service()
+            .ensure_open()
+            .await
+        {
             Ok(sender) => sender,
             Err(_) => {
                 let _ = futures_util::SinkExt::close(&mut socket).await;

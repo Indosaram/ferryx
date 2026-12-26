@@ -651,7 +651,10 @@ mod tests {
 
         fn reason(error: BrowserError) -> Option<serde_json::Value> {
             let ipc = ferryx_foundation::ipc_error::IpcError::from(error);
-            assert_eq!(ipc.code, ferryx_foundation::ipc_error::IpcErrorCode::Unsupported);
+            assert_eq!(
+                ipc.code,
+                ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
+            );
             ipc.details
         }
 

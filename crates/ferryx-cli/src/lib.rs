@@ -28,13 +28,13 @@ pub(crate) use ferryx_agent_control as agent_control;
 #[cfg(feature = "cloud-host")]
 pub(crate) use ferryx_cloud_host as cloud_host;
 pub(crate) use ferryx_daemon::daemon;
-#[cfg(feature = "hub")]
-pub(crate) use ferryx_hub_runtime::hub_runtime;
 #[cfg(not(feature = "hub"))]
 pub(crate) use ferryx_daemon::hub_disabled as hub_runtime;
 pub(crate) use ferryx_daemon::remote;
 pub(crate) use ferryx_foundation::scoped_contracts;
 pub(crate) use ferryx_foundation::util;
+#[cfg(feature = "hub")]
+pub(crate) use ferryx_hub_runtime::hub_runtime;
 pub(crate) use ferryx_mcp_server as mcp;
 pub(crate) use ferryx_notify::permissions;
 pub(crate) use ferryx_remote_core as account;
@@ -75,12 +75,12 @@ pub(crate) mod ipc {
 }
 
 pub(crate) mod notification {
+    pub use ferryx_notify::notification_model::*;
+    pub use ferryx_notify::permission::*;
     pub use ferryx_notify::{
         activation, badge, capture_guard, diagnostics, kernel, mute, notification_model as model,
         permission, permissions, presence, settings_store,
     };
-    pub use ferryx_notify::notification_model::*;
-    pub use ferryx_notify::permission::*;
 }
 
 pub(crate) mod paired_host {
@@ -99,6 +99,8 @@ pub(crate) mod paired_host {
 pub(crate) mod ssh {
     pub use ferryx_paired_host_runtime::daemon_route;
     pub use ferryx_scope::ssh as helper_runtime;
+    #[cfg(windows)]
+    pub use ferryx_ssh::transport_windows;
     pub use ferryx_ssh::{
         bridge, browse, config, daemon_probe, direct, exec, helper_setup, manual, master,
         mux_client, operations, password, projects, remote_hooks, resources, runtime, state_bridge,
@@ -106,6 +108,4 @@ pub(crate) mod ssh {
     };
     #[cfg(unix)]
     pub use ferryx_ssh::{socket_forward, transport_unix};
-    #[cfg(windows)]
-    pub use ferryx_ssh::transport_windows;
 }

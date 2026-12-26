@@ -1,19 +1,19 @@
 //! Relay->direct upgrade of live paired streams, driven through the owner actor.
 use super::*;
-use ferryx_paired_host_runtime::{
-    direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES},
-    service::PairedHostService,
-    test_e2e_relay::{AllocationHook, MockE2eDirect, MockE2eRelay},
-};
-use ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget;
-use ferryx_remote_core::terminal_wire::{encode_frame, Metadata};
 use crate::paired_daemon::Descriptor;
-use ferryx_terminal::output_hub::TerminalOutputHub;
 use axum::{
     extract::ws::{Message, WebSocketUpgrade},
     routing::{get, post},
     Json, Router,
 };
+use ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget;
+use ferryx_paired_host_runtime::{
+    direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES},
+    service::PairedHostService,
+    test_e2e_relay::{AllocationHook, MockE2eDirect, MockE2eRelay},
+};
+use ferryx_remote_core::terminal_wire::{encode_frame, Metadata};
+use ferryx_terminal::output_hub::TerminalOutputHub;
 use serde_json::json;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},

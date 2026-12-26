@@ -10,14 +10,6 @@
 //! Every method of [`RemoteDesktopHost`] may block (disk, thread joins); callers run it on a
 //! blocking worker.
 
-use ferryx_daemon_protocol::protocol::{
-    RdHostMicSink, RdHostMicState, RdHostPending, RdHostSession, RdHostState,
-};
-use ferryx_paired_host::direct::datagram::{
-    send_datagram_checked, DatagramChannelGuard, DatagramSendOutcome, DirectDatagramPeer,
-};
-use ferryx_paired_host_runtime::client::{RD_DGRAM_ID_HEADER, RD_DGRAM_OPT_IN_HEADER};
-use ferryx_remote_core::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -28,6 +20,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use ferryx_daemon_protocol::protocol::{
+    RdHostMicSink, RdHostMicState, RdHostPending, RdHostSession, RdHostState,
+};
+use ferryx_paired_host::direct::datagram::{
+    send_datagram_checked, DatagramChannelGuard, DatagramSendOutcome, DirectDatagramPeer,
+};
+use ferryx_paired_host_runtime::client::{RD_DGRAM_ID_HEADER, RD_DGRAM_OPT_IN_HEADER};
 use ferryx_rd_host::guests::{GuestRegistry, HostEvent};
 use ferryx_rd_host::mic_hub::MicMixerHub;
 use ferryx_rd_host::worker_control::{
@@ -35,6 +34,7 @@ use ferryx_rd_host::worker_control::{
 };
 use ferryx_rd_host::{HostConfig, HostServer, PairingRecord, PairingStore};
 use ferryx_rd_proto::MicSinkState;
+use ferryx_remote_core::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -1861,10 +1861,7 @@ fn rd_error_response(error: &RdError) -> Response {
 pub trait RdGatewayAuth: Send + Sync {
     fn extract_token(&self, headers: &HeaderMap) -> Option<String>;
     async fn validate_token(&self, token: &str) -> Result<DeviceInfo, ()>;
-    fn device_revocation(
-        &self,
-        device_id: &str,
-    ) -> Result<tokio::sync::watch::Receiver<bool>, ()>;
+    fn device_revocation(&self, device_id: &str) -> Result<tokio::sync::watch::Receiver<bool>, ()>;
     fn remote_desktop(&self) -> &Arc<RemoteDesktopHost>;
     fn lookup_direct_datagram_peer(&self, peer_addr: &SocketAddr) -> Option<DirectDatagramPeer>;
 }
@@ -1901,10 +1898,7 @@ async fn authorize(
     Ok(device)
 }
 
-async fn pair_handler(
-    State(auth): State<Arc<dyn RdGatewayAuth>>,
-    headers: HeaderMap,
-) -> Response {
+async fn pair_handler(State(auth): State<Arc<dyn RdGatewayAuth>>, headers: HeaderMap) -> Response {
     let device = match authorize(&auth, &headers).await {
         Ok(device) => device,
         Err(response) => return *response,

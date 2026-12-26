@@ -1422,13 +1422,11 @@ mod tests {
             host.identity_file = None;
             host.auth_method = SshAuthMethod::Password;
             assert!(host.jump_host.is_none());
-            crate::password::set(&host, crate::password::Password::new(password))
-                .unwrap();
+            crate::password::set(&host, crate::password::Password::new(password)).unwrap();
             struct CredentialGuard(SshHost);
             impl Drop for CredentialGuard {
                 fn drop(&mut self) {
-                    crate::password::clear(&self.0)
-                        .expect("clear password fixture credential");
+                    crate::password::clear(&self.0).expect("clear password fixture credential");
                 }
             }
             let _credential = CredentialGuard(host.clone());

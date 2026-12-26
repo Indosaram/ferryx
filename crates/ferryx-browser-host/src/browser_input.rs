@@ -523,8 +523,8 @@ pub fn fill_decode_error_to_remote(
 pub fn point_click_decode_error_to_remote(
     e: crate::browser::remote_input::ActionDecodeError,
 ) -> super::remote::browser_backend::RemoteBrowserError {
-    use crate::browser::remote_input::ActionDecodeError;
     use super::remote::browser_backend::RemoteBrowserError;
+    use crate::browser::remote_input::ActionDecodeError;
     match e {
         ActionDecodeError::Refused(input_err) => {
             RemoteBrowserError::InputRefused(input_err.explanation())

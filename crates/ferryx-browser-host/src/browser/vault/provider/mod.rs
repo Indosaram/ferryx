@@ -192,8 +192,9 @@ impl CredentialSource for NativeCredentialSource {
             })?;
         let store = self.store.clone();
         ferryx_foundation::blocking::run_blocking(move || {
-            let error =
-                |error: super::VaultError| ferryx_foundation::ipc_error::IpcError::internal(error.to_string());
+            let error = |error: super::VaultError| {
+                ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+            };
             fill_for_page(
                 &store.lock().credential(&item).map_err(error)?,
                 origin.as_str(),

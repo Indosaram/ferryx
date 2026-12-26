@@ -4,12 +4,12 @@
 use crate::ipc::error::IpcError;
 use crate::ipc::run_blocking;
 use crate::worktree::WorkspaceRegistry;
+use ferryx_worktree::github_issue::{
+    gh_not_found_error, preview_github_issue, probe_star_status, star_repository, GH_PROGRAM,
+};
 pub use ferryx_worktree::github_issue::{
     GitHubIssuePreview, GitHubIssuePreviewRequest, GitHubStarStatus, GH_MAX_STDERR_BYTES,
     GH_MAX_STDOUT_BYTES, GH_TIMEOUT, ISSUE_BODY_MAX_BYTES,
-};
-use ferryx_worktree::github_issue::{
-    gh_not_found_error, preview_github_issue, probe_star_status, star_repository, GH_PROGRAM,
 };
 use std::path::PathBuf;
 use tauri::State;

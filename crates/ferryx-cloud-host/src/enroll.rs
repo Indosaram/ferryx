@@ -915,11 +915,12 @@ fn box_remote_dir(home: &str) -> String {
         "" => "/",
         trimmed => trimmed,
     };
-    let layout = ferryx_remote_core::auth::resolve_canonical_remote_dir(|variable| match variable {
-        "HOME" | "USERPROFILE" => Some(std::ffi::OsString::from(home)),
-        _ => None,
-    })
-    .expect("supplying a home directory always resolves a remote directory");
+    let layout =
+        ferryx_remote_core::auth::resolve_canonical_remote_dir(|variable| match variable {
+            "HOME" | "USERPROFILE" => Some(std::ffi::OsString::from(home)),
+            _ => None,
+        })
+        .expect("supplying a home directory always resolves a remote directory");
     // POSIX joins on the box, whatever this build targets.
     layout.to_string_lossy().replace('\\', "/")
 }
@@ -1101,9 +1102,7 @@ mod tests {
 
     use super::*;
     use crate::provider::fake::FakeProvider;
-    use crate::provider::{
-        Capabilities, CreateSandbox, ErrorKind, ListedSandbox, SandboxInfo,
-    };
+    use crate::provider::{Capabilities, CreateSandbox, ErrorKind, ListedSandbox, SandboxInfo};
     use crate::slots::{self, SlotRegistry};
 
     /// The one-use code the fake account hands out. It must never appear in a command string.
@@ -1725,7 +1724,9 @@ mod tests {
         );
         // The handshake the helper sends is the protocol this build speaks.
         assert!(
-            configure.contains(&ferryx_daemon_client::daemon::protocol::DAEMON_PROTOCOL_VERSION.to_string()),
+            configure.contains(
+                &ferryx_daemon_client::daemon::protocol::DAEMON_PROTOCOL_VERSION.to_string()
+            ),
             "{configure}"
         );
         // The helper is removed by the same command that runs it.

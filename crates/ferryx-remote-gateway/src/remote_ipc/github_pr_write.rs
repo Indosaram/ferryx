@@ -17,14 +17,14 @@
 //! The isolated Land service (`worktree::land`) shares the confirmation, the caller rules and the
 //! receipt ledger, and its Tauri command lives here beside the other remote writes.
 
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use crate::remote_ipc::github_pr::{plan_pr, run_gh, GhOutcome};
-use ferryx_foundation::blocking::run_blocking;
 use crate::remote::companion_state::CompanionStateStore;
 use crate::remote::machine_protocol::GitWriteStatus;
+use crate::remote_ipc::github_pr::{plan_pr, run_gh, GhOutcome};
 use crate::worktree::git::run_git;
 use crate::worktree::land::{land, LandRequest, LandResult, SilentLandIo};
 use crate::worktree::{WorkspaceRegistry, WorktreeIdentity, WorktreeManager};
+use ferryx_foundation::blocking::run_blocking;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_hub_proto::effect::Effect;
 pub use ferryx_worktree::write_guard::{
     authorize_write, check_head_fence, claim_write, confirmation_digest, outcome_unknown,
@@ -766,8 +766,8 @@ mod tests {
     #[cfg(unix)]
     mod fixture_gh {
         use super::*;
-        use ferryx_worktree::change_events::GIT_HEAD_MOVED;
         use crate::worktree::git::run_git;
+        use ferryx_worktree::change_events::GIT_HEAD_MOVED;
 
         struct Fixture {
             dir: tempfile::TempDir,

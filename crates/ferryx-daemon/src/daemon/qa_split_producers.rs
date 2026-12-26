@@ -80,7 +80,11 @@ async fn read_control(dir: &Path, name: &str, channel: &Arc<QaBarrierChannel>) -
     let dir = dir.to_owned();
     let name = name.to_owned();
     let channel = Arc::clone(channel);
-    match ferryx_foundation::blocking::run_blocking(move || Ok(read_control_in(&dir, &name, &channel))).await {
+    match ferryx_foundation::blocking::run_blocking(move || {
+        Ok(read_control_in(&dir, &name, &channel))
+    })
+    .await
+    {
         Ok(control) => control,
         // A read that cannot complete is "no control observed yet", never an armed control.
         Err(_) => None,
@@ -400,8 +404,7 @@ pub async fn hold_attach_handshake(
         return AttachHold::NotApplicable;
     }
 
-    let budget_ms =
-        clip_stage_budget(attempt.remaining_ms, STAGE_ATTACH_OR_LISTENER_MAX_MS).max(1);
+    let budget_ms = clip_stage_budget(attempt.remaining_ms, STAGE_ATTACH_OR_LISTENER_MAX_MS).max(1);
     qa_barrier::write_held_off_runtime(
         &channel,
         &spec,

@@ -81,10 +81,9 @@ pub fn index_roots() -> Result<HistoryRootSet, IpcError> {
 }
 
 pub fn open_index() -> Result<HistoryIndex, IpcError> {
-    let data = ferryx_worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .ok_or_else(|| {
-            IpcError::new(IpcErrorCode::IoError, "history data directory unavailable")
-        })?;
+    let data = ferryx_worktree::naming::data_dir_with_env(|key| std::env::var_os(key)).ok_or_else(
+        || IpcError::new(IpcErrorCode::IoError, "history data directory unavailable"),
+    )?;
     HistoryIndex::open(&data, IndexConfig::default()).map_err(map_search_error)
 }
 

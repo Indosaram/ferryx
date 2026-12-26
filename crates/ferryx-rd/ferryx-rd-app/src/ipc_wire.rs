@@ -1217,8 +1217,7 @@ mod tests {
         };
         let encoded_meta = encode_meta_message(&meta);
         assert_eq!(encoded_meta[0], FRAME_KIND_META);
-        let decoded: RdSessionMeta =
-            serde_json::from_slice(&encoded_meta[1..]).expect("meta json");
+        let decoded: RdSessionMeta = serde_json::from_slice(&encoded_meta[1..]).expect("meta json");
         assert_eq!(decoded, meta);
 
         let pcm = [0u8, 1, 2, 3, 4, 5, 6, 7];

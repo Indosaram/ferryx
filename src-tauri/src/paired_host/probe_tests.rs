@@ -5,7 +5,6 @@ use super::inventory::HostView;
 use super::reachability::{HostReachability, ReachabilityState};
 use super::service::PairedHostService;
 use crate::scoped_contracts::Epoch;
-use std::time::Duration;
 use axum::{response::IntoResponse, routing::get, Json, Router};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -13,6 +12,7 @@ use std::sync::{
     atomic::{AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
 
 /// The same host, now advertising a direct origin. Used to prove the probe loop adopts what a
 /// host publishes about itself between pairings.
@@ -326,10 +326,7 @@ async fn d_relay_401_revokes_and_leaves_reachability_unchanged() {
         "a rejected credential publishes no reachability"
     );
     let rows = f.service.list().await.unwrap();
-    assert_eq!(
-        rows[0].auth_status,
-        super::inventory::AuthStatus::Revoked
-    );
+    assert_eq!(rows[0].auth_status, super::inventory::AuthStatus::Revoked);
     assert!(!rows[0].online);
     f.finish().await;
 }
@@ -340,10 +337,7 @@ async fn d_relay_401_then_recheck_200_keeps_the_pairing_online() {
     f.serve(&[REJECTED, OK]);
     assert_eq!(f.probe().await, ReachabilityState::Online);
     assert_eq!(f.hits.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        f.auth_status().await,
-        super::inventory::AuthStatus::Paired
-    );
+    assert_eq!(f.auth_status().await, super::inventory::AuthStatus::Paired);
     assert_eq!(f.entry().await.state, ReachabilityState::Online);
     assert!(f.service.list().await.unwrap()[0].online);
     f.finish().await;
@@ -355,10 +349,7 @@ async fn d_relay_401_then_recheck_502_keeps_the_pairing_and_reads_offline() {
     f.serve(&[REJECTED, BAD_GATEWAY]);
     assert_eq!(f.probe().await, ReachabilityState::Offline);
     assert_eq!(f.hits.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        f.auth_status().await,
-        super::inventory::AuthStatus::Paired
-    );
+    assert_eq!(f.auth_status().await, super::inventory::AuthStatus::Paired);
     let entry = f.entry().await;
     assert_eq!(
         (entry.state, entry.last_error),
@@ -372,10 +363,7 @@ async fn d_relay_401_then_recheck_409_machine_offline_keeps_the_pairing() {
     let f = fixture().await;
     f.serve(&[REJECTED, MACHINE_OFFLINE]);
     assert_eq!(f.probe().await, ReachabilityState::Offline);
-    assert_eq!(
-        f.auth_status().await,
-        super::inventory::AuthStatus::Paired
-    );
+    assert_eq!(f.auth_status().await, super::inventory::AuthStatus::Paired);
     assert_eq!(
         f.entry().await.last_error,
         None,
@@ -419,10 +407,7 @@ async fn confirm_and_revoke_skips_the_revoke_when_the_recheck_succeeds() {
         .await;
     assert_eq!(state, ReachabilityState::Online);
     assert_eq!(f.hits.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        f.auth_status().await,
-        super::inventory::AuthStatus::Paired
-    );
+    assert_eq!(f.auth_status().await, super::inventory::AuthStatus::Paired);
     f.finish().await;
 }
 
@@ -440,10 +425,7 @@ async fn confirm_and_revoke_revokes_when_the_recheck_answers_401() {
         .await;
     assert_eq!(state, ReachabilityState::Checking);
     assert_eq!(f.hits.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        f.auth_status().await,
-        super::inventory::AuthStatus::Revoked
-    );
+    assert_eq!(f.auth_status().await, super::inventory::AuthStatus::Revoked);
     f.finish().await;
 }
 
@@ -460,10 +442,7 @@ async fn confirm_and_revoke_skips_the_revoke_when_the_recheck_is_unreachable() {
         )
         .await;
     assert_eq!(state, ReachabilityState::Offline);
-    assert_eq!(
-        f.auth_status().await,
-        super::inventory::AuthStatus::Paired
-    );
+    assert_eq!(f.auth_status().await, super::inventory::AuthStatus::Paired);
     f.finish().await;
 }
 

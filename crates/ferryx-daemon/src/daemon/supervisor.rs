@@ -854,8 +854,10 @@ mod backend {
             ) -> i32;
         }
         let mut len: u32 = 0;
-        let has_package_identity =
-            matches!(unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) }, 122 | 0);
+        let has_package_identity = matches!(
+            unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) },
+            122 | 0
+        );
         has_package_identity
             || std::env::var_os("FERRYX_STORE_BUILD").is_some()
             || std::env::current_exe()

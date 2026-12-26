@@ -609,8 +609,7 @@ fn jitter() -> Duration {
 
 /// Whether a session ref's host part names the watched host itself.
 fn names_this_host(host_id: &str, own_host_id: Option<&str>) -> bool {
-    host_id == ferryx_foundation::constants::REFERENCE_LOCAL_HOST_ID
-        || own_host_id == Some(host_id)
+    host_id == ferryx_foundation::constants::REFERENCE_LOCAL_HOST_ID || own_host_id == Some(host_id)
 }
 
 /// The session ids of a complete inventory boundary, `None` for a partial or unreadable one.

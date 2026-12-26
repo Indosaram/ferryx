@@ -155,10 +155,10 @@ impl HostJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
     use ferryx_paired_host::direct::{
         create_quic_endpoint, execute_nonce_punch, generate_ephemeral_cert, DirectRole,
     };
-    use ed25519_dalek::SigningKey;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::sync::{broadcast, oneshot};
@@ -518,12 +518,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_enrolled_host_direct_route_active_suspended_recovery_lifecycle() {
-        use ferryx_remote_core::enroll_client::AccountEnrollmentRecord;
-        use ferryx_remote_core::auth::MachineIdentity;
-        use ferryx_remote_core::direct_lease::{
-            renew_host_lease, spawn_lease_cancellation_watch, HostLeaseContext, HostLeaseState,
-            LeaseAttempt,
-        };
         use base64::Engine;
         use ferryx_account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
         use ferryx_account::billing::lemonsqueezy::LemonSqueezyConfig;
@@ -532,6 +526,12 @@ mod tests {
         use ferryx_account::origin::DeploymentMode;
         use ferryx_account::service::AccountState;
         use ferryx_account::store::{AccountStore, MachineRecord, UserRecord};
+        use ferryx_remote_core::auth::MachineIdentity;
+        use ferryx_remote_core::direct_lease::{
+            renew_host_lease, spawn_lease_cancellation_watch, HostLeaseContext, HostLeaseState,
+            LeaseAttempt,
+        };
+        use ferryx_remote_core::enroll_client::AccountEnrollmentRecord;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
 

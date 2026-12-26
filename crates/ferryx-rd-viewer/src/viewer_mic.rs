@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use crate::RdPage;
 use crate::mic::{MicUnavailable, RdMicState, RdMicUplink};
+use crate::RdPage;
 
 /// Tauri event carrying [`RdMicStateEvent`].
 pub const MIC_STATE_EVENT: &str = "rd-mic-state";

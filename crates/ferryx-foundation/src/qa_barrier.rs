@@ -39,7 +39,6 @@ pub const OPERATION_ID_ENV: &str = "FERRYX_QA_OPERATION_ID";
 /// at all.
 pub const FIXTURE_KINDS_ENV: &str = "FERRYX_QA_FIXTURE_KINDS";
 
-
 /// One fixture kind the runner can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QaFixtureKind {
@@ -154,7 +153,6 @@ pub fn parse_fixture_kinds(raw: Option<&str>) -> Result<Vec<QaFixtureKind>, Stri
     }
     Ok(kinds)
 }
-
 
 /// Release-watch cadence of the feature-gated watcher task. Never a hot path:
 /// the channel only exists when the runner installed a private barrier dir.
@@ -301,12 +299,10 @@ pub fn deactivate() {
     }
 }
 
-
 /// Async hook installed by the desktop/daemon crate so `ferryx-native-terminal-host`
 /// can observe daemon liveness facts without `ferryx-foundation` depending on `ferryx-daemon-client`.
-pub type QaDaemonLivenessObserver = Arc<
-    dyn Fn(String) -> Pin<Box<dyn Future<Output = QaDaemonLiveness> + Send>> + Send + Sync,
->;
+pub type QaDaemonLivenessObserver =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = QaDaemonLiveness> + Send>> + Send + Sync>;
 
 static QA_DAEMON_LIVENESS_OBSERVER: RwLock<Option<QaDaemonLivenessObserver>> = RwLock::new(None);
 
@@ -375,11 +371,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn write_json_atomic(
-    dir: &std::path::Path,
-    file: &str,
-    value: &Value,
-) -> std::io::Result<()> {
+pub fn write_json_atomic(dir: &std::path::Path, file: &str, value: &Value) -> std::io::Result<()> {
     let tmp = dir.join(format!(".{file}.tmp-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(value).unwrap_or_default())?;
     std::fs::rename(tmp, dir.join(file))
@@ -388,10 +380,7 @@ pub fn write_json_atomic(
 impl QaBarrierChannel {
     pub fn snapshot_listener_ready(&self, observation: &Value) -> Result<(), IpcError> {
         let _guard = NATIVE_EVENT_WRITE.lock().map_err(|_| {
-            IpcError::new(
-                IpcErrorCode::IoError,
-                "Snapshot listener writer poisoned",
-            )
+            IpcError::new(IpcErrorCode::IoError, "Snapshot listener writer poisoned")
         })?;
         if observation["qaSnapshotAction"] == "unready" {
             if self
@@ -399,12 +388,7 @@ impl QaBarrierChannel {
                 .is_some_and(|current| current["listenerId"] == observation["listenerId"])
             {
                 std::fs::remove_file(self.dir.join("native-snapshot.listener-ready.json"))
-                    .map_err(|error| {
-                        IpcError::new(
-                            IpcErrorCode::IoError,
-                            error.to_string(),
-                        )
-                    })?;
+                    .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
             }
             return Ok(());
         }
@@ -416,9 +400,7 @@ impl QaBarrierChannel {
                 "listenerId": observation["listenerId"],
             }),
         )
-        .map_err(|error| {
-            IpcError::new(IpcErrorCode::IoError, error.to_string())
-        })
+        .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
     }
 
     pub fn snapshot_response_path(&self, request: &Value) -> Option<PathBuf> {
@@ -429,12 +411,8 @@ impl QaBarrierChannel {
         Some(self.dir.join(format!("native-snapshot-{id}.response.json")))
     }
 
-    pub fn write_requested_snapshot_response(
-        &self,
-        response: Value,
-    ) -> Result<(), IpcError> {
-        let error =
-            |message: &str| IpcError::new(IpcErrorCode::IoError, message);
+    pub fn write_requested_snapshot_response(&self, response: Value) -> Result<(), IpcError> {
+        let error = |message: &str| IpcError::new(IpcErrorCode::IoError, message);
         let id = response
             .get("requestId")
             .and_then(Value::as_str)
@@ -617,8 +595,7 @@ impl QaBarrierChannel {
         let operation = self.validate_native_tuple(tuple)?;
         let focus = snapshot.get("focus");
         let component = &snapshot["producerComponent"];
-        let error =
-            |message: String| IpcError::new(IpcErrorCode::IoError, message);
+        let error = |message: String| IpcError::new(IpcErrorCode::IoError, message);
         let payload = json!({ "runId": self.run_id, "operationId": operation,
             "producer": PRODUCER_ID, "producerPid": self.pid,
             "producerComponent": component, "kind": "current-binding",
@@ -701,7 +678,6 @@ impl QaBarrierChannel {
         file.sync_all().map_err(|cause| error(cause.to_string()))?;
         Ok(json!({ "path": path, "lineIndex": line_index, "event": payload }))
     }
-
 
     pub fn append_native_binding_persisted_value(&self, tuple: &Value) -> Result<(), IpcError> {
         use std::io::Write;
@@ -1311,7 +1287,6 @@ impl QaBarrierChannel {
     }
 }
 
-
 /// Startup registration outcome for the GUI lane.
 pub struct GuiBarrierBoot {
     pub channel: Arc<QaBarrierChannel>,
@@ -1357,7 +1332,6 @@ pub struct QaFixtureSession {
     pub stop_probe_state: Option<String>,
     pub ownership_receipt: Value,
 }
-
 
 /// The real isolated-profile inventory one `fixture-setup` settlement reports.
 #[derive(Debug, Clone, Default)]
@@ -1469,7 +1443,6 @@ pub struct GuiFixtureSetupOutcome {
     pub creation: GuiFixtureCreation,
 }
 
-
 pub fn verdict_str(verdict: PaneLivenessVerdict) -> String {
     // Runner contract: the frozen scenario asserts the PascalCase variant
     // names (`BlockedInIpcWrite`, `BlockedInPresentation`, `Idle`, ...).
@@ -1526,10 +1499,9 @@ pub async fn write_held_off_runtime(
     let session_id = session_id.to_string();
     let stage = stage.to_string();
     // `write_held` returns `()` and already discards its own write error.
-    let _ = crate::task::spawn_blocking(move || {
-        channel.write_held(&spec, &session_id, &stage, extra)
-    })
-    .await;
+    let _ =
+        crate::task::spawn_blocking(move || channel.write_held(&spec, &session_id, &stage, extra))
+            .await;
 }
 
 /// Off-runtime arm binding. A failed blocking hop is reported as a refusal
@@ -1785,7 +1757,6 @@ impl QaBarrierChannel {
     }
 }
 
-
 #[cfg(test)]
 mod write_ack_hold_tests {
     use super::*;
@@ -1937,7 +1908,6 @@ mod write_ack_hold_tests {
             .unwrap();
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2527,5 +2497,4 @@ mod tests {
         assert!(!uncorrelated.emit_fixture_setup_from_sessions(&inventory, &creation));
         assert_eq!(read_lines(&dir, "fixture-setup").len(), 1);
     }
-
 }

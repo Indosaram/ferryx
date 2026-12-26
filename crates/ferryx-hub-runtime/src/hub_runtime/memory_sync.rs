@@ -524,10 +524,7 @@ pub fn store_path_in(data_dir: &Path, bot: &SupervisorId) -> PathBuf {
 }
 
 /// The memory stores in `data_dir` of bots other than `bot`: the groups this machine was in.
-pub fn other_store_paths(
-    data_dir: &Path,
-    bot: &SupervisorId,
-) -> std::io::Result<Vec<PathBuf>> {
+pub fn other_store_paths(data_dir: &Path, bot: &SupervisorId) -> std::io::Result<Vec<PathBuf>> {
     let own = store_file_name(bot);
     let mut others = Vec::new();
     for entry in std::fs::read_dir(data_dir)? {

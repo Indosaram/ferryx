@@ -11,11 +11,11 @@ use std::time::Duration;
 use ed25519_dalek::VerifyingKey;
 
 use super::direct_trust::{parse_verifying_key, DirectTrustStore, TrustError};
+use ferryx_remote_core::auth::{sign_challenge, MachineIdentity};
 use ferryx_remote_core::peer_record::{
     peer_record_auth_nonce, verify_peer_record, PEER_AUTH_MACHINE_HEADER, PEER_AUTH_SIG_HEADER,
     PEER_AUTH_TS_HEADER,
 };
-use ferryx_remote_core::auth::{sign_challenge, MachineIdentity};
 
 /// Whole budget for one fetch + verify + pin.
 pub const AUTO_TRUST_TIMEOUT: Duration = Duration::from_secs(5);

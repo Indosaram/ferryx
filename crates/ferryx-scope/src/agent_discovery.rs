@@ -634,10 +634,7 @@ fn omo_session_id_in_table(table: &str, ferryx_session_id: &str) -> Option<Strin
 /// `FERRYX_SESSION_ID`s whose `--session` argument or `PI_SESSION_FILE` names the conversation,
 /// else a descendant of a session's PTY holding that conversation's transcript open. Two owners
 /// answer `None` rather than a guess.
-pub fn omo_conversation_owner(
-    provider_id: &str,
-    sessions: &[(String, u32)],
-) -> Option<String> {
+pub fn omo_conversation_owner(provider_id: &str, sessions: &[(String, u32)]) -> Option<String> {
     if sessions.is_empty() || !is_valid_session_id(provider_id) {
         return None;
     }

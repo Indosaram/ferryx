@@ -330,7 +330,10 @@ async fn an_engine_without_forwarded_events_refuses_event_tools_before_sending()
     assert!(cdp.calls().is_empty(), "{:?}", cdp.calls());
     // Every surface gets the code and the typed reason, never a generic error.
     let ipc = ferryx_foundation::ipc_error::IpcError::from(gate.expect("refused"));
-    assert_eq!(ipc.code, ferryx_foundation::ipc_error::IpcErrorCode::Unsupported);
+    assert_eq!(
+        ipc.code,
+        ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
+    );
     assert_eq!(
         ipc.details,
         Some(json!({ "reason": "engine_update_required" }))
@@ -630,7 +633,10 @@ mod matrix {
         };
         assert_eq!(actual, limit);
         let ipc = IpcError::from(error);
-        assert_eq!(ipc.code, ferryx_foundation::ipc_error::IpcErrorCode::Unsupported);
+        assert_eq!(
+            ipc.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
+        );
         assert_eq!(ipc.details, Some(json!({ "reason": limit.as_token() })));
     }
 
@@ -833,7 +839,10 @@ mod matrix {
             AutomationLimit::InputUnconfirmed,
         ] {
             let ipc = IpcError::from(BrowserError::AutomationUnsupported(limit));
-            assert_eq!(ipc.code, ferryx_foundation::ipc_error::IpcErrorCode::Unsupported);
+            assert_eq!(
+                ipc.code,
+                ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
+            );
             assert_eq!(
                 AutomationLimit::from_details(ipc.details.as_ref()),
                 Some(limit),

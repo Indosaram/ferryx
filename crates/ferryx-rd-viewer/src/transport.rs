@@ -207,11 +207,7 @@ async fn collect_datagrams(
 }
 
 /// Hands one host datagram to the viewer's UDP socket, if it is known yet.
-async fn deliver_datagram(
-    udp: &UdpSocket,
-    udp_peer: &Mutex<Option<SocketAddr>>,
-    payload: &[u8],
-) {
+async fn deliver_datagram(udp: &UdpSocket, udp_peer: &Mutex<Option<SocketAddr>>, payload: &[u8]) {
     let peer = *udp_peer.lock();
     if let Some(peer) = peer {
         let _ = udp.send_to(payload, peer).await;
@@ -283,8 +279,7 @@ impl DatagramArm {
             return false;
         }
         self.connection.as_ref().is_some_and(|connection| {
-            send_datagram_checked(connection, self.channel_id, payload)
-                == DatagramSendOutcome::Sent
+            send_datagram_checked(connection, self.channel_id, payload) == DatagramSendOutcome::Sent
         })
     }
 }
@@ -342,10 +337,7 @@ pub enum BridgeKind {
     },
 }
 
-pub fn parse_ssh_bridge_header(
-    line: &str,
-    now_unix_ms: u64,
-) -> Result<PairingRecord, IpcError> {
+pub fn parse_ssh_bridge_header(line: &str, now_unix_ms: u64) -> Result<PairingRecord, IpcError> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).map_err(|error| {
         rd_error(
             RD_CONNECT_FAILED,
@@ -536,8 +528,7 @@ pub async fn open_ssh_rd_bridge(
         Ok(pairing) => pairing,
         Err(error) => {
             let _ = child.kill().await;
-            if matches!(&error.code, IpcErrorCode::Custom(code) if code == RD_CONNECT_FAILED)
-            {
+            if matches!(&error.code, IpcErrorCode::Custom(code) if code == RD_CONNECT_FAILED) {
                 ferryx_ssh::runtime::invalidate(host);
             }
             return Err(error);
@@ -1466,9 +1457,7 @@ mod tests {
     /// The same over an SSH stdio bridge.
     #[test]
     fn viewer_traffic_leaves_while_ssh_video_never_pauses() {
-        use ferryx_remote_rd_gateway::{
-            read_stdio_frame, write_stdio_frame, StreamChannel,
-        };
+        use ferryx_remote_rd_gateway::{read_stdio_frame, write_stdio_frame, StreamChannel};
         run_on_one_thread(async {
             let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
             let pump_udp = udp.local_addr().expect("udp addr");
@@ -1636,9 +1625,7 @@ mod tests {
     /// The same over an SSH stdio bridge.
     #[test]
     fn mic_leaves_over_ssh_while_the_viewer_reads_no_control_bytes() {
-        use ferryx_remote_rd_gateway::{
-            read_stdio_frame, write_stdio_frame, StreamChannel,
-        };
+        use ferryx_remote_rd_gateway::{read_stdio_frame, write_stdio_frame, StreamChannel};
         run_on_one_thread(async {
             let (_viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
             let (mut ssh_out, ssh_in, _pump) = spawn_ssh_pump(pump_tcp, &udp, stop_rx);
@@ -1933,8 +1920,7 @@ mod tests {
         assert_eq!(record.added_at_unix_ms, 42);
         assert_eq!(record.trust, ferryx_rd_proto::PairingTrust::Owner);
         let short = base64::engine::general_purpose::STANDARD.encode([7_u8; 16]);
-        let body =
-            serde_json::json!({ "pairingId": "p1", "keyB64": short, "hostName": "Desk" });
+        let body = serde_json::json!({ "pairingId": "p1", "keyB64": short, "hostName": "Desk" });
         assert!(pairing_record(body.to_string().as_bytes(), 0).is_err());
         assert!(pairing_record(b"not json", 0).is_err());
     }
@@ -1953,7 +1939,8 @@ mod tests {
         assert_eq!(parsed.name, "Studio Linux");
         assert_eq!(parsed.key, [0x42_u8; 32]);
 
-        let err_line = r#"{"error":{"code":"RD_HOST_DISABLED","message":"remote desktop hosting is off"}}"#;
+        let err_line =
+            r#"{"error":{"code":"RD_HOST_DISABLED","message":"remote desktop hosting is off"}}"#;
         let err = parse_ssh_bridge_header(err_line, 1234).unwrap_err();
         assert_eq!(code_of(&err), RD_HOST_DISABLED);
     }
@@ -2043,9 +2030,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ssh_stdio_pump_preserves_chunked_frames_under_concurrent_client_traffic() {
-        use ferryx_remote_rd_gateway::{
-            read_stdio_frame, write_stdio_frame, StreamChannel,
-        };
+        use ferryx_remote_rd_gateway::{read_stdio_frame, write_stdio_frame, StreamChannel};
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind tcp");
@@ -2181,9 +2166,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ssh_stdio_bridge_reopens_on_reconnect() {
-        use ferryx_remote_rd_gateway::{
-            read_stdio_frame, write_stdio_frame, StreamChannel,
-        };
+        use ferryx_remote_rd_gateway::{read_stdio_frame, write_stdio_frame, StreamChannel};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

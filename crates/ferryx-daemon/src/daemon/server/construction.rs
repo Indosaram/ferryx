@@ -613,7 +613,8 @@ impl DaemonServer {
                 }
                 let payload = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
                 let _ = inventory_sink_tx.send(DaemonRemoteEvent {
-                    event: ferryx_paired_host_runtime::service::PAIRED_HOST_INVENTORY_CHANGED_EVENT.to_string(),
+                    event: ferryx_paired_host_runtime::service::PAIRED_HOST_INVENTORY_CHANGED_EVENT
+                        .to_string(),
                     payload,
                 });
             }));
@@ -701,10 +702,7 @@ impl DaemonServer {
 
     /// Parks every later Close handler after its response flush (see close_park).
     #[cfg(all(unix, any(test, feature = "test-support")))]
-    pub fn set_close_park_for_test(
-        &self,
-        park: Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
-    ) {
+    pub fn set_close_park_for_test(&self, park: Arc<(tokio::sync::Notify, tokio::sync::Notify)>) {
         assert!(
             self.close_park.set(park).is_ok(),
             "close park installed once"

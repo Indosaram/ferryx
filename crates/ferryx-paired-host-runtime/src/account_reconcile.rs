@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
-use ferryx_remote_core::home_relay::HomeRelay;
 pub use ferryx_daemon_client::paired_host::account_reconcile::{ReconcileReport, ReconcileSkip};
+use ferryx_remote_core::home_relay::HomeRelay;
 
 const RECONCILE_CONCURRENCY: usize = 4;
 
@@ -61,7 +61,9 @@ impl AccountMachine {
             .ok()
     }
 
-    pub fn parsed_platform(&self) -> Option<ferryx_daemon_client::remote::machine_protocol::Platform> {
+    pub fn parsed_platform(
+        &self,
+    ) -> Option<ferryx_daemon_client::remote::machine_protocol::Platform> {
         use ferryx_daemon_client::remote::machine_protocol::Platform;
         match self.platform.as_deref()? {
             "macos" | "darwin" => Some(Platform::Macos),
@@ -343,9 +345,11 @@ impl ReconcileEnv {
 
     fn attach_public_key(&self) -> Option<String> {
         match self.remote_dir.as_deref() {
-            Some(dir) => ferryx_remote_core::attach_client::load_or_generate_client_attach_identity(dir)
-                .ok()
-                .map(|identity| identity.public_key),
+            Some(dir) => {
+                ferryx_remote_core::attach_client::load_or_generate_client_attach_identity(dir)
+                    .ok()
+                    .map(|identity| identity.public_key)
+            }
             None => attach_public_key(),
         }
     }
@@ -709,7 +713,9 @@ impl PairedHostService {
         let remote_dir = env.remote_dir.clone();
         let device_key_reader = env.device_key_reader;
         let enrolled = ferryx_foundation::blocking::run_blocking(move || {
-            use ferryx_remote_core::enroll_client::{enroll_machine_named, enroll_machine_named_in};
+            use ferryx_remote_core::enroll_client::{
+                enroll_machine_named, enroll_machine_named_in,
+            };
             let handle = tokio::runtime::Handle::current();
             let result = match remote_dir.as_deref() {
                 Some(dir) => handle.block_on(enroll_machine_named_in(
@@ -1746,9 +1752,7 @@ mod tests {
         let gateway = axum::Router::new()
             .route("/api/v1/pair/exchange", exchange)
             .route("/api/v1/capabilities", capabilities);
-        let relay =
-            crate::test_e2e_relay::MockE2eRelay::spawn_enrolled("a", "1", gateway)
-                .await;
+        let relay = crate::test_e2e_relay::MockE2eRelay::spawn_enrolled("a", "1", gateway).await;
         let service = PairedHostService::open_test_loopback(directory.path().join("data"));
         let claimed = pair_attached(&service, &relay.origin, "machine-claimed").await;
         let _claim = service
@@ -2075,7 +2079,9 @@ mod tests {
         }
 
         fn write_enrollment(&self, record_id: &str, epoch: &str) {
-            use ferryx_remote_core::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+            use ferryx_remote_core::enroll_client::{
+                AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE,
+            };
             let record = AccountEnrollmentRecord {
                 account_id: "user-a".into(),
                 machine_record_id: record_id.into(),
@@ -2314,7 +2320,8 @@ mod tests {
 
         let remote_dir = tmp.path().join("remote");
         std::fs::create_dir_all(&remote_dir).unwrap();
-        let local = ferryx_remote_core::auth::load_or_generate_machine_identity(&remote_dir).unwrap();
+        let local =
+            ferryx_remote_core::auth::load_or_generate_machine_identity(&remote_dir).unwrap();
         ferryx_remote_core::enroll_client::save_account_session_at(
             &remote_dir.join(ferryx_remote_core::enroll_client::ACCOUNT_SESSION_FILE),
             &origin,

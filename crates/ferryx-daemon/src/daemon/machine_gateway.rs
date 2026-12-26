@@ -130,9 +130,8 @@ where
         .as_ref()
         .map(|services| Arc::clone(&services.sessions));
     if let Some(sessions) = &sessions {
-        if let Err(error) =
-            crate::daemon::session_service::daemon_sessions(sessions.as_ref())
-                .retain_machine_request()
+        if let Err(error) = crate::daemon::session_service::daemon_sessions(sessions.as_ref())
+            .retain_machine_request()
         {
             tracing::warn!(%error, "Retiring machine gateway rejected connection");
             return;

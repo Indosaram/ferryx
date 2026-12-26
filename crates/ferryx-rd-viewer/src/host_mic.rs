@@ -344,7 +344,8 @@ mod elevated {
     use std::process::Command;
 
     /// Compiled in, so root never runs a file the user can rewrite.
-    pub(super) const SCRIPT: &str = include_str!("../../../src-tauri/src/ipc/remote_desktop_host_mic.sh");
+    pub(super) const SCRIPT: &str =
+        include_str!("../../../src-tauri/src/ipc/remote_desktop_host_mic.sh");
 
     const PRIVILEGED: &str = "do shell script shellCommand with administrator privileges";
 

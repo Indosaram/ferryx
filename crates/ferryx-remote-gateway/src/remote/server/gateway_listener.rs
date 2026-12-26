@@ -704,8 +704,7 @@ pub async fn start_remote_server_strict_with_resolver(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub static DIRECT_GATE_TEST_MUTEX: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+pub static DIRECT_GATE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The socket the external (non-loopback) listener binds for a classified interface address.
 #[cfg(not(any(test, feature = "test-support")))]

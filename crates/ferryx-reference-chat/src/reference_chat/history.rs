@@ -2449,9 +2449,7 @@ fn unreadable_page(stream: &ReferenceHistoryStream, reason: &str) -> ReferenceHi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reference_chat::types::{
-        ReferencePart, ReferenceTargetRef, ReferenceTurnRole,
-    };
+    use crate::reference_chat::types::{ReferencePart, ReferenceTargetRef, ReferenceTurnRole};
     use ferryx_foundation::scoped_contracts::{Epoch, TargetRef};
 
     /// An omo-shaped store: three human turns, each with the assistant's answer after it. Every

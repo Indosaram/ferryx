@@ -618,10 +618,7 @@ impl AccountGrants for AccountService {
 /// `dir`: this machine's enrollment record names the origin; the bearer is the environment's
 /// session (`lookup`), else the session saved in `dir`. `Err` ("not paired to holder") without
 /// an enrollment or without either session. Blocking: reads files.
-pub fn grant_bearer_in<F>(
-    dir: &std::path::Path,
-    lookup: F,
-) -> Result<(String, String), String>
+pub fn grant_bearer_in<F>(dir: &std::path::Path, lookup: F) -> Result<(String, String), String>
 where
     F: Fn(&str) -> Option<String>,
 {

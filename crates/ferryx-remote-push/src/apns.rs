@@ -715,14 +715,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({"deviceId": "d", "token": "ab".repeat(32)}))
                 .unwrap();
         assert!(stored.needs_input && stored.error_enabled);
-        assert_eq!(
-            stored.finished_mode,
-            crate::push::FinishedMode::LongTurns
-        );
-        assert_eq!(
-            stored.loudness,
-            crate::push::LoudnessOverrides::default()
-        );
+        assert_eq!(stored.finished_mode, crate::push::FinishedMode::LongTurns);
+        assert_eq!(stored.loudness, crate::push::LoudnessOverrides::default());
     }
 
     #[test]

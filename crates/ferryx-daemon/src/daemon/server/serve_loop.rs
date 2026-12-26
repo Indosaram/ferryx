@@ -50,9 +50,10 @@ impl DaemonServer {
         // draining predecessor handed its locks and listeners to the successor and leaves them.
         if self.handover_manager.holds_lock_files() {
             let artifacts = self.published_endpoints.lock().clone();
-            let removed =
-                ferryx_foundation::blocking::run_blocking(move || Ok(remove_owned_endpoint_artifacts(&artifacts)))
-                    .await;
+            let removed = ferryx_foundation::blocking::run_blocking(move || {
+                Ok(remove_owned_endpoint_artifacts(&artifacts))
+            })
+            .await;
             tracing::info!(?removed, "Removed this owner's public endpoint artifacts");
         }
     }
@@ -1177,9 +1178,9 @@ impl DaemonServer {
         recovered.dedup();
         let durable_reconcile = hub.admission_refusal().is_none();
         let reconcile_hub = Arc::clone(&hub);
-        match ferryx_foundation::blocking::run_blocking(
-            move || Ok(reconcile_hub.note_recovered_sessions(&recovered)),
-        )
+        match ferryx_foundation::blocking::run_blocking(move || {
+            Ok(reconcile_hub.note_recovered_sessions(&recovered))
+        })
         .await
         {
             Ok(Ok(accounting)) => tracing::info!(
@@ -1541,9 +1542,10 @@ impl DaemonServer {
         };
         let epoch = self.epoch;
         ferryx_foundation::task::spawn(async move {
-            let generation_key = ferryx_foundation::blocking::run_blocking(|| Ok(current_generation_key()))
-                .await
-                .unwrap_or_else(|_| env!("FERRYX_APP_VERSION").to_string());
+            let generation_key =
+                ferryx_foundation::blocking::run_blocking(|| Ok(current_generation_key()))
+                    .await
+                    .unwrap_or_else(|_| env!("FERRYX_APP_VERSION").to_string());
             publish_owner_until_published(
                 || {
                     let paths = paths.clone();

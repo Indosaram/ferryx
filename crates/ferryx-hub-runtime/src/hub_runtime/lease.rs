@@ -718,9 +718,7 @@ pub fn boot_pending_lease(
 /// The gate a relay binds to when this machine leases no bot: the same never-running pending
 /// lease, so a published relay never starts a lease client for a bot this machine does not
 /// host. The task ends at once.
-pub fn unleased_bot_gate(
-    hosted: &HostedBot,
-) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
+pub fn unleased_bot_gate(hosted: &HostedBot) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
     let gate: Arc<dyn LeaseGate> = Arc::new(PendingLease::blocked(
         hosted.not_leased(),
         Box::new(|| false),
@@ -1212,8 +1210,7 @@ pub fn stand_by_for_test(holder: Option<(&str, &str)>) {
 }
 
 /// Hook observations a standby could not apply (they belong to the holder's hub).
-pub static OBSERVE_DROPPED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub static OBSERVE_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many local pane observations this standby dropped instead of writing its own hub DB.
 pub fn observe_dropped() -> u64 {
@@ -2103,8 +2100,7 @@ pub fn lease_client_config(
 /// Wakes the checkpoint publisher when a lease client is installed.
 pub static LEASE_INSTALLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-pub fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>
-{
+pub fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle> {
     let handle = slot_get(&LEASE_HANDLE);
     // A request that lost its bot must not act on the new bot's lease.
     if !admitted_is_hosted() {

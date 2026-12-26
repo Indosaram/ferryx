@@ -296,7 +296,12 @@ async fn negotiate(
     let manager = Arc::clone(state.webrtc_direct());
     let suspended = || machine_error(StatusCode::PAYMENT_REQUIRED, "REMOTE_SUSPENDED");
     let lease_required = state.host_lease_required();
-    let lease_valid = || state.host_lease().get_valid_lease(unix_now_secs()).is_some();
+    let lease_valid = || {
+        state
+            .host_lease()
+            .get_valid_lease(unix_now_secs())
+            .is_some()
+    };
     // Lease admission and the cancellation subscription in one synchronous section (D1.8): a
     // revoke from here on reaches this session, and the lease is checked again right before
     // answering, so a revoke during gathering refuses the offer.
@@ -1118,4 +1123,3 @@ impl AsyncWrite for DataChannelByteStream {
         Poll::Ready(Ok(()))
     }
 }
-

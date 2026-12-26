@@ -436,9 +436,7 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
             let _ = sender.send(read_clipboard_image());
         })
         .map_err(|error| {
-            IpcError::internal(format!(
-                "Could not dispatch native clipboard read: {error}"
-            ))
+            IpcError::internal(format!("Could not dispatch native clipboard read: {error}"))
         })?;
         receiver.await.map_err(|_| {
             IpcError::internal("Main thread stopped before native clipboard read completed")

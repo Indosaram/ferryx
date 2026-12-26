@@ -9,16 +9,16 @@ use crate::browser::system::ZoomDirection;
 use crate::browser::BrowserManager;
 use crate::ipc::error::IpcError;
 
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-pub use ferryx_browser_desktop::ipc_browser_system::{cef_clear_find, cef_find, handle_cef_event};
+pub(crate) use ferryx_browser_desktop::ipc_browser_system::{
+    apply_download_update, download_name_from_url,
+};
 pub use ferryx_browser_desktop::ipc_browser_system::{
     apply_site_zoom, handle_page_notification, on_webview_page_loaded, push_page_permission,
     webview_download_handler, BrowserDownloadPreferences, BrowserFindResultPayload,
     BrowserPdfSavedPayload, BROWSER_FIND_RESULT_EVENT, BROWSER_PDF_SAVED_EVENT,
 };
-pub(crate) use ferryx_browser_desktop::ipc_browser_system::{
-    apply_download_update, download_name_from_url,
-};
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub use ferryx_browser_desktop::ipc_browser_system::{cef_clear_find, cef_find, handle_cef_event};
 
 #[tauri::command]
 pub async fn cmd_browser_zoom_step<R: Runtime>(

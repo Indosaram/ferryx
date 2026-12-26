@@ -7,8 +7,8 @@
 //! Any other target answers a hard-reload request with a structured `Unsupported` rather than
 //! silently degrading to the cached soft reload.
 
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 pub use ferryx_browser::browser::hard_reload::*;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 /// Reloads `webview` bypassing the HTTP cache.
 ///

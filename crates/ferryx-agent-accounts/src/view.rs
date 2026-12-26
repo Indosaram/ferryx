@@ -81,7 +81,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AccountError, AgentAccountStore, QuotaSnapshot, QuotaStatus, UpsertAccountRequest};
+    use crate::{
+        AccountError, AgentAccountStore, QuotaSnapshot, QuotaStatus, UpsertAccountRequest,
+    };
     use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
     fn hosts(ids: &[&str]) -> Vec<String> {

@@ -1,9 +1,9 @@
 use crate::ipc::IpcError;
 use crate::native_terminal::surface_host::NativeTerminalSurfaceHostState;
 
-pub use ferryx_native_terminal_host::hyperlink::NativeTerminalContextProbeReceipt;
 #[allow(unused_imports)]
 pub(crate) use ferryx_native_terminal_host::hyperlink::normalize_local_file_uri;
+pub use ferryx_native_terminal_host::hyperlink::NativeTerminalContextProbeReceipt;
 
 #[tauri::command]
 pub async fn cmd_native_terminal_context_probe(

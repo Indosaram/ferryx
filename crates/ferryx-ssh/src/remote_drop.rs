@@ -329,14 +329,9 @@ where
             aggregate_total_bytes: aggregate_total,
         });
 
-        let remote_path = operations::upload_dropped(
-            &host,
-            &environment,
-            &sub_upload_id,
-            &item.file_name,
-            bytes,
-        )
-        .await?;
+        let remote_path =
+            operations::upload_dropped(&host, &environment, &sub_upload_id, &item.file_name, bytes)
+                .await?;
 
         aggregate_sent += file_size;
 

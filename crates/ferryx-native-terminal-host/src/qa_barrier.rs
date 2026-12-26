@@ -25,8 +25,8 @@ pub fn append_native_binding_persisted(
     channel: &QaBarrierChannel,
     tuple: &PaneAttachTuple,
 ) -> Result<(), IpcError> {
-    let value =
-        serde_json::to_value(tuple).map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+    let value = serde_json::to_value(tuple)
+        .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
     channel.append_native_binding_persisted_value(&value)
 }
 
@@ -466,7 +466,8 @@ pub fn start_gui_boot_channel<R: tauri::Runtime, L: DaemonLifecycle>(
                 let ready = snapshot_channel
                     .correlated_control("native-snapshot", "listener-ready.json")
                     .is_some_and(|value| {
-                        value["producerPid"].as_u64() == Some(snapshot_channel.producer_pid() as u64)
+                        value["producerPid"].as_u64()
+                            == Some(snapshot_channel.producer_pid() as u64)
                     });
                 pending.retain(|_, (request, path, deadline, valid, dispatched)| {
                     if path.exists() {
@@ -1762,8 +1763,8 @@ mod daemon_qa_tests {
     }
 
     fn read_lines(dir: &std::path::Path, name: &str) -> Vec<Value> {
-        let text = std::fs::read_to_string(dir.join(format!("{name}.receipt.jsonl")))
-            .unwrap_or_default();
+        let text =
+            std::fs::read_to_string(dir.join(format!("{name}.receipt.jsonl"))).unwrap_or_default();
         text.lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).expect("valid receipt json"))

@@ -308,8 +308,9 @@ async fn test_serve_dag_stream_inventory_and_unsubscribe() {
     std::fs::create_dir_all(&runs_dir).expect("create runs dir");
 
     let run_file = runs_dir.join("run-1.json");
-    let run_content =
-        include_str!("../../../../crates/ferryx-dag/src/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json");
+    let run_content = include_str!(
+        "../../../../crates/ferryx-dag/src/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json"
+    );
     std::fs::write(&run_file, run_content).expect("write run");
 
     let (mut client_duplex, server_duplex) = tokio::io::duplex(4096);
@@ -3142,7 +3143,10 @@ fn ingress_proves_each_path_reporting_family_against_its_own_store() {
     use crate::scoped_contracts::CanonicalProvider;
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    let roots = ferryx_remote_gateway::remote_ipc::agent_history::provider_history_roots_with_env(home, |_| None);
+    let roots = ferryx_remote_gateway::remote_ipc::agent_history::provider_history_roots_with_env(
+        home,
+        |_| None,
+    );
     // The store layouts these agents report as their transcript path (measured fixtures in
     // cli/fixtures/agent_hook and ferryx-agent-state.ts).
     let cases = [
@@ -3290,7 +3294,10 @@ fn ingress_own_store_proves_omos_store_for_maho() {
 fn ingress_refuses_a_symlink_into_another_agents_store() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    let roots = ferryx_remote_gateway::remote_ipc::agent_history::provider_history_roots_with_env(home, |_| None);
+    let roots = ferryx_remote_gateway::remote_ipc::agent_history::provider_history_roots_with_env(
+        home,
+        |_| None,
+    );
     let id = "d49fdc31-682a-40b4-811a-eea8a17f6cf9";
     // A link spelled like a claude store file, pointing at a codex file: canonicalization
     // resolves it into the codex root, which is not claude's.

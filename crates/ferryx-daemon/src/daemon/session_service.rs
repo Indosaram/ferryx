@@ -48,8 +48,8 @@ pub use ferryx_remote_gateway::machine_backend::{
     acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
     validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
     MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
-    LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS,
-    MAX_SHARED_PANE_DEPTH, MAX_SHARED_PANE_LEAVES,
+    LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH,
+    MAX_SHARED_PANE_LEAVES,
 };
 
 /// One document's identity: the workspace, scoped to a worktree when the publisher named one.
@@ -1128,8 +1128,10 @@ impl crate::remote::backend::RemoteSessionBackend for DaemonSessionBackend {
     fn recovery<'a>(
         &'a self,
         id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<Option<crate::remote::backend::RecoveryStream>, String>>
-    {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<crate::remote::backend::RecoveryStream>, String>,
+    > {
         self.0.recovery(id)
     }
     fn write_generation<'a>(
@@ -1161,8 +1163,10 @@ impl crate::remote::backend::RemoteSessionBackend for DaemonSessionBackend {
     fn describe_session<'a>(
         &'a self,
         id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::backend::RemoteSessionDetails, String>>
-    {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::remote::backend::RemoteSessionDetails, String>,
+    > {
         self.0.describe_session(id)
     }
     fn live_cwd<'a>(&'a self, id: &'a str) -> futures_util::future::BoxFuture<'a, Option<PathBuf>> {
@@ -1184,14 +1188,16 @@ impl crate::remote::backend::RemoteSessionBackend for DaemonSessionBackend {
         &'a self,
         id: &'a str,
         after: Option<u64>,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>>
+    {
         self.0.attach_with_sequence(id, after)
     }
     fn snapshot_with_sequence<'a>(
         &'a self,
         id: &'a str,
         after: Option<u64>,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::AttachmentSnapshot, String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::AttachmentSnapshot, String>>
+    {
         self.0.snapshot_with_sequence(id, after)
     }
     fn write_input<'a>(
@@ -1384,16 +1390,20 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         &'a self,
         id: &'a str,
         epoch: crate::scoped_contracts::Epoch,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::machine_protocol::SessionDetail, String>>
-    {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::remote::machine_protocol::SessionDetail, String>,
+    > {
         Box::pin(self.0.machine_detail_routed(id, epoch))
     }
 
     fn machine_sessions_routed<'a>(
         &'a self,
         epoch: crate::scoped_contracts::Epoch,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::machine_protocol::Sessions, String>>
-    {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::remote::machine_protocol::Sessions, String>,
+    > {
         Box::pin(self.0.machine_sessions_routed(epoch))
     }
 
@@ -1614,11 +1624,7 @@ impl DaemonSessionService {
     }
 
     /// The document of one worktree bucket; `None` is the workspace-level document.
-    pub fn layout_for(
-        &self,
-        workspace_id: &str,
-        worktree_key: Option<&str>,
-    ) -> SharedLayout {
+    pub fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout {
         let key = layout_key(workspace_id, worktree_key);
         let mut layouts = self.layouts.lock();
         match layouts.get_mut(&key) {
@@ -2229,10 +2235,7 @@ impl DaemonSessionService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn publish_agent_state_for_test(
-        &self,
-        state: crate::daemon::agent_state::AgentState,
-    ) {
+    pub fn publish_agent_state_for_test(&self, state: crate::daemon::agent_state::AgentState) {
         self.agent_states.publish_canonical(state);
     }
 
@@ -3362,11 +3365,7 @@ impl DaemonSessionService {
             .map_err(|error| error.to_string())
     }
 
-    pub async fn interrupt_machine_input(
-        &self,
-        id: &str,
-        generation: u64,
-    ) -> Result<(), String> {
+    pub async fn interrupt_machine_input(&self, id: &str, generation: u64) -> Result<(), String> {
         self.validate_machine_input_generation(id, generation)?;
         if super::super::terminal::paired_runtime::Runtime::owns(id) {
             return self
@@ -4657,8 +4656,9 @@ impl DaemonSessionService {
             .await
             .map_err(SpawnError::Structured)?;
         let relative = Self::remote_spawn_relative_path(&project.repo_root, &root);
-        let startup = crate::terminal::paired_startup::paired_remote_startup(fingerprint.startup.as_ref())
-            .map_err(SpawnError::Structured)?;
+        let startup =
+            crate::terminal::paired_startup::paired_remote_startup(fingerprint.startup.as_ref())
+                .map_err(SpawnError::Structured)?;
         let is_agent_launch = matches!(
             startup,
             crate::remote::machine_protocol::Startup::AgentLaunch { .. }
@@ -4683,10 +4683,12 @@ impl DaemonSessionService {
         )
         .await
         .map_err(|error| {
-            SpawnError::Structured(crate::terminal::paired_startup::map_remote_agent_launch_error(
-                error,
-                is_agent_launch,
-            ))
+            SpawnError::Structured(
+                crate::terminal::paired_startup::map_remote_agent_launch_error(
+                    error,
+                    is_agent_launch,
+                ),
+            )
         })?;
         self.ensure_agent_sink();
         let id = match self.terminal_service.paired().get_or_rearm(
@@ -6558,10 +6560,7 @@ impl DaemonSessionService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn close_for_test(
-        &self,
-        session_id: &str,
-    ) -> Result<(), crate::terminal::PtyError> {
+    pub async fn close_for_test(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
         self.handle_close(session_id).await
     }
 
@@ -6665,7 +6664,9 @@ impl DaemonSessionService {
                     worktree: meta.as_ref().and_then(|m| m.worktree.clone()),
                     cwd: Some(
                         meta.map(|m| m.cwd.to_string_lossy().into_owned())
-                            .filter(|cwd| crate::terminal::paired_startup::is_plausible_session_cwd_text(cwd))
+                            .filter(|cwd| {
+                                crate::terminal::paired_startup::is_plausible_session_cwd_text(cwd)
+                            })
                             .unwrap_or(d.config.project_path),
                     ),
                     cols: d.cols,
@@ -7382,9 +7383,11 @@ mod tests {
         server.set_test_shell_command(command);
         *server.local_spawn_hook.lock() = Some(hook);
         // The login PATH is a one-time cost the daemon pays at boot, not part of a spawn.
-        ferryx_foundation::blocking::run_blocking(|| Ok(ferryx_scope::agent_discovery::search_paths().len()))
-            .await
-            .unwrap();
+        ferryx_foundation::blocking::run_blocking(|| {
+            Ok(ferryx_scope::agent_discovery::search_paths().len())
+        })
+        .await
+        .unwrap();
         (server, repos)
     }
 

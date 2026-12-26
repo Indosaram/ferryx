@@ -1506,7 +1506,10 @@ async fn discover(provider: &str, cwd: Option<&str>, probe: &dyn DiscoveryProbe)
 }
 
 fn provider_command(program: &str) -> tokio::process::Command {
-    provider_command_in(program, ferryx_scope::agent_discovery::resolved_search_paths())
+    provider_command_in(
+        program,
+        ferryx_scope::agent_discovery::resolved_search_paths(),
+    )
 }
 
 fn provider_command_in(program: &str, dirs: Option<&[PathBuf]>) -> tokio::process::Command {
@@ -1735,12 +1738,14 @@ mod tests {
     }
 
     fn target(session: &str) -> ReferenceTargetRef {
-        ReferenceTargetRef::without_provider_session(ferryx_foundation::scoped_contracts::TargetRef {
-            host_id: "local".into(),
-            owner_id: "owner".into(),
-            epoch: ferryx_foundation::scoped_contracts::Epoch(1),
-            backend_session_id: session.into(),
-        })
+        ReferenceTargetRef::without_provider_session(
+            ferryx_foundation::scoped_contracts::TargetRef {
+                host_id: "local".into(),
+                owner_id: "owner".into(),
+                epoch: ferryx_foundation::scoped_contracts::Epoch(1),
+                backend_session_id: session.into(),
+            },
+        )
     }
 
     struct HoldPane {

@@ -1,14 +1,14 @@
 //! Paired-host file read: host-side range serving and desktop-side chunked fetch into the
 //! remote-file cache. The peer already holds terminal control of the host, so this adds no
 //! authority beyond what the terminal grants; admission matches paste-upload.
-use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 use crate::client::{ClientError, Operation, OperationRequest, OperationResult};
-use ferryx_daemon_client::remote::machine_protocol as m;
-use ferryx_foundation::scoped_contracts::Epoch;
 use base64::Engine as _;
+use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 pub use ferryx_daemon_client::paired_host::file_read::PAIRED_FILE_READ_CAPABILITY;
+use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::blocking::run_blocking;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_foundation::scoped_contracts::Epoch;
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -170,7 +170,9 @@ pub fn serve_host_read(
     }
     let total_bytes = meta.len();
     let version = content_version(&meta);
-    if !request.copy && total_bytes > ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES as u64 {
+    if !request.copy
+        && total_bytes > ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES as u64
+    {
         return Err(HostReadError::TooLarge);
     }
     if request.offset > total_bytes {
@@ -266,7 +268,10 @@ where
         }
         match &identity {
             None => {
-                ferryx_foundation::remote_file_cache::ensure_within_limit(page.total_bytes as usize, max_bytes)?;
+                ferryx_foundation::remote_file_cache::ensure_within_limit(
+                    page.total_bytes as usize,
+                    max_bytes,
+                )?;
                 identity = Some((
                     page.resolved_path.clone(),
                     page.total_bytes,
@@ -380,8 +385,7 @@ pub async fn fetch_paired_file<L: DaemonLifecycle>(
     path: String,
 ) -> Result<(PathBuf, String, u64), IpcError> {
     let cwd = admit_paired_cwd(&path, cwd, session_id.as_deref())?;
-    let host =
-        crate::upload::resolve_paired_host(daemon, data_dir, workspace_id).await?;
+    let host = crate::upload::resolve_paired_host(daemon, data_dir, workspace_id).await?;
     ensure_daemon_proxies_file_read(daemon).await?;
     let caps = daemon
         .paired_host_operation(OperationRequest {
@@ -433,10 +437,16 @@ pub async fn fetch_paired_file<L: DaemonLifecycle>(
         ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES,
     )
     .await?;
-    let target = ferryx_foundation::remote_file_cache::remote_cache_path(cache_root, workspace_id, &remote_path);
+    let target = ferryx_foundation::remote_file_cache::remote_cache_path(
+        cache_root,
+        workspace_id,
+        &remote_path,
+    );
     let length = bytes.len() as u64;
-    let local =
-        run_blocking(move || ferryx_foundation::remote_file_cache::write_cache_file(&target, &bytes)).await?;
+    let local = run_blocking(move || {
+        ferryx_foundation::remote_file_cache::write_cache_file(&target, &bytes)
+    })
+    .await?;
     Ok((local, remote_path, length))
 }
 
@@ -510,14 +520,16 @@ where
     Fut: Future<Output = Result<Option<String>, ClientError>>,
 {
     match session_id {
-        Some(id) if ferryx_terminal_types::session::is_paired_session_id(&id) => match lookup(id).await {
-            Ok(Some(host_id)) => Ok(Some(host_id)),
-            _ => Err(IpcError::new(
-                IpcErrorCode::SessionNotFound,
-                "The paired terminal session is no longer available",
-            )
-            .with_details(serde_json::json!({ "reason": "pairedSessionUnavailable" }))),
-        },
+        Some(id) if ferryx_terminal_types::session::is_paired_session_id(&id) => {
+            match lookup(id).await {
+                Ok(Some(host_id)) => Ok(Some(host_id)),
+                _ => Err(IpcError::new(
+                    IpcErrorCode::SessionNotFound,
+                    "The paired terminal session is no longer available",
+                )
+                .with_details(serde_json::json!({ "reason": "pairedSessionUnavailable" }))),
+            }
+        }
         other => Ok(other),
     }
 }

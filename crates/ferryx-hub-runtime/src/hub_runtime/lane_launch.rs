@@ -531,9 +531,8 @@ mod tests {
     use std::sync::Mutex;
 
     const TREE: &str = "/Users/owner/code/project-lanes/lane-7";
-    const TRUST: &str = include_str!(
-        "../../../ferryx-agent-detect/src/fixtures/screens/claude/trust.screen"
-    );
+    const TRUST: &str =
+        include_str!("../../../ferryx-agent-detect/src/fixtures/screens/claude/trust.screen");
     const IDLE: &str =
         include_str!("../../../ferryx-agent-detect/src/fixtures/screens/claude/idle.screen");
     const CODEX_IDLE: &str =

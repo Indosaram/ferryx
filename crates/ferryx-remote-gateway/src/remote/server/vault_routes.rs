@@ -2,10 +2,7 @@
 
 use super::*;
 
-pub fn vault_remote_lease_machine_error(
-    status: axum::http::StatusCode,
-    code: &str,
-) -> Refusal {
+pub fn vault_remote_lease_machine_error(status: axum::http::StatusCode, code: &str) -> Refusal {
     Refusal::from(machine_error(status, code))
 }
 

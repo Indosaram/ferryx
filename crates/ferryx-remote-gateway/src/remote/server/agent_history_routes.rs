@@ -51,7 +51,8 @@ pub async fn read_remote_conversation(
     };
     let store = services.sessions.remote_sessions_store_path().to_path_buf();
     let raw = ferryx_foundation::blocking::run_blocking(move || {
-        std::fs::read_to_string(store).map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+        std::fs::read_to_string(store)
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
     .map_err(|_| not_found())?;
@@ -144,7 +145,8 @@ pub async fn reference_chat_remote_history_page(
     };
     let store = services.sessions.remote_sessions_store_path().to_path_buf();
     let raw = ferryx_foundation::blocking::run_blocking(move || {
-        std::fs::read_to_string(store).map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+        std::fs::read_to_string(store)
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
     .unwrap_or_default();

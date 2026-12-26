@@ -12,9 +12,7 @@ use {
     },
     futures_util::StreamExt,
     std::time::Duration,
-    tokio_tungstenite::tungstenite::{
-        client::IntoClientRequest, handshake::derive_accept_key,
-    },
+    tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::derive_accept_key},
 };
 
 #[cfg(test)]

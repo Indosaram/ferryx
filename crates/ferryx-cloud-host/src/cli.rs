@@ -156,7 +156,8 @@ const BRIDGE_FILE_MODE: u32 = 0o700;
 /// The box-side half of the bridge, pushed 0700 next to the bootstrap.
 const BOX_MODEL_BRIDGE: &str = ".ferryx-cloud/model-bridge.py";
 /// The box-side bridge source, embedded so a box never downloads it.
-const MODEL_BRIDGE_SCRIPT: &str = include_str!("../../../src-tauri/resources/cloud-host/model-bridge.py");
+const MODEL_BRIDGE_SCRIPT: &str =
+    include_str!("../../../src-tauri/resources/cloud-host/model-bridge.py");
 
 /// How a created machine reaches the model endpoint. Recorded per provider in this module's docs
 /// and reported by `cloud list --json`.
@@ -1329,16 +1330,22 @@ async fn hydrate_vault_secrets() -> Result<(), String> {
     for key in secrets::ALLOWED_KEYS {
         let op = json!({ "method": "cloud.provider_secret", "params": { "key": key } });
         match client
-            .send_request_one_shot(ferryx_daemon_client::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+            .send_request_one_shot(
+                ferryx_daemon_client::daemon::protocol::DaemonRequest::VaultOwnerV1 { op },
+            )
             .await
         {
-            Ok(ferryx_daemon_client::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
+            Ok(ferryx_daemon_client::daemon::protocol::DaemonResponse::VaultOwnerV1Ok {
+                result,
+            }) => {
                 // A key the policy did not allow comes back as an explicit null, not an error.
                 if let Some(value) = result.get("value").and_then(Value::as_str) {
                     values.insert((*key).to_owned(), value.to_owned());
                 }
             }
-            Ok(ferryx_daemon_client::daemon::protocol::DaemonResponse::Error { message, .. }) => {
+            Ok(ferryx_daemon_client::daemon::protocol::DaemonResponse::Error {
+                message, ..
+            }) => {
                 return Err(message);
             }
             Ok(other) => return Err(format!("unexpected daemon response: {other:?}")),
@@ -1395,7 +1402,9 @@ async fn vault_provider_statuses() -> Result<Option<Vec<secrets::ProviderStatus>
     };
     let op = json!({ "method": "cloud.provider_status", "params": {} });
     match client
-        .send_request_one_shot(ferryx_daemon_client::daemon::protocol::DaemonRequest::VaultOwnerV1 { op })
+        .send_request_one_shot(
+            ferryx_daemon_client::daemon::protocol::DaemonRequest::VaultOwnerV1 { op },
+        )
         .await
     {
         Ok(ferryx_daemon_client::daemon::protocol::DaemonResponse::VaultOwnerV1Ok { result }) => {
@@ -1403,13 +1412,22 @@ async fn vault_provider_statuses() -> Result<Option<Vec<secrets::ProviderStatus>
                 .map(Some)
                 .map_err(|error| error.to_string())
         }
-        Ok(ferryx_daemon_client::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
+        Ok(ferryx_daemon_client::daemon::protocol::DaemonResponse::Error { message, .. }) => {
+            Err(message)
+        }
         Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
         Err(error) => Err(error.message),
     }
 }
 
-async fn cloud_vault_client() -> Result<Option<ferryx_daemon_client::daemon::client::DaemonClient<ferryx_daemon_client::daemon::client::RegisteredLifecycle>>, String> {
+async fn cloud_vault_client() -> Result<
+    Option<
+        ferryx_daemon_client::daemon::client::DaemonClient<
+            ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+        >,
+    >,
+    String,
+> {
     ferryx_foundation::blocking::run_blocking(|| {
         cloud_vault_client_at(&ferryx_vault::vault_home())
             .map_err(ferryx_foundation::ipc_error::IpcError::internal)
@@ -1421,9 +1439,18 @@ async fn cloud_vault_client() -> Result<Option<ferryx_daemon_client::daemon::cli
 /// Inspect only broker-owned state; clients never open the vault or load its identity.
 fn cloud_vault_client_at(
     home: &Path,
-) -> Result<Option<ferryx_daemon_client::daemon::client::DaemonClient<ferryx_daemon_client::daemon::client::RegisteredLifecycle>>, String> {
+) -> Result<
+    Option<
+        ferryx_daemon_client::daemon::client::DaemonClient<
+            ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+        >,
+    >,
+    String,
+> {
     match std::fs::symlink_metadata(home) {
-        Ok(_) => Ok(Some(ferryx_daemon_client::daemon::client::DaemonClient::<ferryx_daemon_client::daemon::client::RegisteredLifecycle>::new())),
+        Ok(_) => Ok(Some(ferryx_daemon_client::daemon::client::DaemonClient::<
+            ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+        >::new())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!(
             "cannot inspect vault home {}: {error}",
@@ -5265,8 +5292,7 @@ mod housekeeping_tests {
     async fn a_failure_at_any_relay_step_deletes_the_machine_and_releases_the_slot() {
         for (index, step) in RELAY_STEPS.iter().enumerate() {
             let fixture = Fixture::new();
-            let provider =
-                std::sync::Arc::new(crate::provider::fake::FakeProvider::new());
+            let provider = std::sync::Arc::new(crate::provider::fake::FakeProvider::new());
             let registry = {
                 let mut registry = ProviderRegistry::new();
                 registry.insert("fake", provider.clone());
@@ -5820,17 +5846,11 @@ mod housekeeping_tests {
         async fn get(
             &self,
             sandbox_id: &str,
-        ) -> Result<
-            crate::provider::SandboxInfo,
-            crate::provider::SandboxError,
-        > {
+        ) -> Result<crate::provider::SandboxInfo, crate::provider::SandboxError> {
             self.inner.get(sandbox_id).await
         }
 
-        async fn stop(
-            &self,
-            sandbox_id: &str,
-        ) -> Result<(), crate::provider::SandboxError> {
+        async fn stop(&self, sandbox_id: &str) -> Result<(), crate::provider::SandboxError> {
             self.inner.stop(sandbox_id).await
         }
 
@@ -5842,10 +5862,7 @@ mod housekeeping_tests {
             self.inner.resume(sandbox_id, ttl_seconds).await
         }
 
-        async fn delete(
-            &self,
-            sandbox_id: &str,
-        ) -> Result<(), crate::provider::SandboxError> {
+        async fn delete(&self, sandbox_id: &str) -> Result<(), crate::provider::SandboxError> {
             self.inner.delete(sandbox_id).await
         }
 
@@ -5884,10 +5901,7 @@ mod housekeeping_tests {
 
         async fn list(
             &self,
-        ) -> Result<
-            Vec<crate::provider::ListedSandbox>,
-            crate::provider::SandboxError,
-        > {
+        ) -> Result<Vec<crate::provider::ListedSandbox>, crate::provider::SandboxError> {
             self.inner.list().await
         }
     }

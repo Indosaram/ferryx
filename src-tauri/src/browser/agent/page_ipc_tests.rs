@@ -238,16 +238,17 @@ async fn a_ref_from_a_stale_snapshot_never_reaches_the_page() {
     let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone())
         .await
         .unwrap();
-    let request = |generation: u64, reference: &str, postcondition: Option<BrowserWaitCondition>| {
-        BrowserAutomationRequest {
-            browser_id: cdp.tab.clone(),
-            generation,
-            action: BrowserAutomationAction::Click {
-                reference: reference.into(),
-            },
-            postcondition,
-        }
-    };
+    let request =
+        |generation: u64, reference: &str, postcondition: Option<BrowserWaitCondition>| {
+            BrowserAutomationRequest {
+                browser_id: cdp.tab.clone(),
+                generation,
+                action: BrowserAutomationAction::Click {
+                    reference: reference.into(),
+                },
+                postcondition,
+            }
+        };
 
     // A ref the observe never issued.
     let unknown = browser_automation_act(

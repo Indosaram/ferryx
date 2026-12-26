@@ -31,9 +31,7 @@ use tauri::{Runtime, Window};
 use crate::child_surface::{
     ChildSurfaceGeometry, ChildSurfaceVisibility, GeometryLatch, WaylandSubsurfaceGeometry,
 };
-use crate::composition::{
-    CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor,
-};
+use crate::composition::{CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor};
 use crate::error::NativeTerminalError;
 use crate::platform::wayland_child::WaylandChild;
 

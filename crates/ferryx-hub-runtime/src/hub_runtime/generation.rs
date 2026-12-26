@@ -306,9 +306,7 @@ pub fn spawn_claim_due_driver(
 /// hub is still on it instead of being silently dropped. A request whose turn was cut off or
 /// failed also runs again (`obligations::resume_forever`). Runs as this generation's task, so a
 /// stand-down ends the timers with the generation.
-pub fn spawn_supervisor_obligation_recovery(
-    launch: &HubLaunch,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_supervisor_obligation_recovery(launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
     ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {

@@ -9,9 +9,7 @@ pub fn cmd_rd_supported() -> bool {
 }
 
 #[cfg(feature = "remote-desktop")]
-pub use ferryx_rd_viewer::{
-    transport, viewer, wire, RdCaptureTarget, RdPage, RemoteDesktopState,
-};
+pub use ferryx_rd_viewer::{transport, viewer, wire, RdCaptureTarget, RdPage, RemoteDesktopState};
 
 #[cfg(feature = "remote-desktop")]
 pub mod mic;
@@ -238,15 +236,11 @@ pub mod commands {
         rd_session_id: String,
         png_base64: Option<String>,
     ) -> Result<usize, IpcError> {
-        ferryx_rd_viewer::commands::send_clipboard_image(
-            rd_session_id,
-            png_base64,
-            || async move {
-                Ok(crate::clipboard_image::read_clipboard_image_for_app(&app)
-                    .await?
-                    .map(|image| image.bytes))
-            },
-        )
+        ferryx_rd_viewer::commands::send_clipboard_image(rd_session_id, png_base64, || async move {
+            Ok(crate::clipboard_image::read_clipboard_image_for_app(&app)
+                .await?
+                .map(|image| image.bytes))
+        })
         .await
     }
 

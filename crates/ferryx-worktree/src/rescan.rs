@@ -1083,8 +1083,7 @@ pub fn emit_detected_changes(changes: Vec<DetectedWorktreeChange>) {
             kind = ?change.kind,
             "worktree rescan detected an external change"
         );
-        if let Err(error) =
-            emit_worktree_changed(change.workspace_id, change.identity, change.kind)
+        if let Err(error) = emit_worktree_changed(change.workspace_id, change.identity, change.kind)
         {
             tracing::warn!(error = %error, "failed to emit worktree rescan change");
         }

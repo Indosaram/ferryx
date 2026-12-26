@@ -1,7 +1,7 @@
 //! Generation-fenced platform observations, separate from the frozen HostView contract.
-use ferryx_foundation::scoped_contracts::Epoch;
 pub use ferryx_daemon_client::paired_host::platform_view::HostPlatformView;
 pub use ferryx_daemon_client::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY;
+use ferryx_foundation::scoped_contracts::Epoch;
 use std::{collections::HashMap, sync::Arc};
 
 pub const PAIRED_HOST_PLATFORM_CHANGED_EVENT: &str = "paired_host_platform_changed";

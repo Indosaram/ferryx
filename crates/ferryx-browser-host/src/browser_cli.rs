@@ -857,7 +857,6 @@ pub fn remote_url_error_to_ipc(e: IpcError) -> IpcError {
     }
 }
 
-
 /// Maps a driver broker refusal by variant: a lease problem is a policy refusal and a
 /// busy lease or a rate limit keeps its own retryable code (the daemon maps
 /// BROWSER_DRIVER_BUSY and RATE_LIMITED back to typed errors).
@@ -877,7 +876,6 @@ pub fn driver_error_to_ipc(e: crate::browser::remote_driver::RemoteDriverError) 
     };
     IpcError::new(code, e.to_string())
 }
-
 
 /// An authenticated request line: the capability token plus the command itself.
 ///
@@ -1198,7 +1196,6 @@ pub enum BrowserCliResponse {
     },
 }
 
-
 pub const CLI_OPEN_FILE_EVENT: &str = "ferryx:cli-open-file";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1237,7 +1234,6 @@ pub fn endpoint_lock_path(endpoint_path: &Path) -> PathBuf {
         None => "browser.lock".to_string(),
     })
 }
-
 
 pub fn write_port_file(path: &Path, port: u16) -> Result<(), BrowserError> {
     if let Some(parent) = path.parent() {
@@ -1312,12 +1308,10 @@ pub fn read_port_from_file(path: &Path) -> Result<u16, BrowserError> {
     Ok(port)
 }
 
-
 /// Upper bound for a single CLI request line (1 MiB). A connection whose line
 /// exceeds this is rejected with `BROWSER_CLI_REQUEST_TOO_LARGE` instead of
 /// being buffered without bound.
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
-
 
 /// Upper bound for one CLI response line read by the client.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -1375,7 +1369,9 @@ pub async fn read_limited_line<R: tokio::io::AsyncRead + Unpin>(
 ///
 /// Classification is by variant only: message text can carry page-controlled
 /// strings and must never choose the IPC code.
-pub fn remote_browser_error_to_ipc(e: super::remote::browser_backend::RemoteBrowserError) -> IpcError {
+pub fn remote_browser_error_to_ipc(
+    e: super::remote::browser_backend::RemoteBrowserError,
+) -> IpcError {
     use super::remote::browser_backend::RemoteBrowserError;
     match e {
         RemoteBrowserError::TargetNotFound(msg) => {
@@ -1446,7 +1442,6 @@ pub fn ipc_error_code_string(code: IpcErrorCode) -> String {
         .unwrap_or_else(|| format!("{code:?}"))
 }
 
-
 /// Resolves once the peer has closed its side of the connection (or it failed). Bytes it sends
 /// meanwhile are discarded: a held connection carries nothing after its request line.
 pub async fn peer_gone<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
@@ -1461,7 +1456,6 @@ pub async fn peer_gone<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
         }
     }
 }
-
 
 #[cfg(any(test, feature = "test-support"))]
 pub async fn send_over_stream<S>(
@@ -1739,9 +1733,11 @@ pub async fn connect_browser_endpoint_at(
     socket_path: &Path,
 ) -> Result<(tokio::net::UnixStream, String), BrowserError> {
     let token_path = token_path_for(socket_path);
-    let token = ferryx_foundation::blocking::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path)))
-        .await
-        .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let token = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_token_file(&token_path))
+    })
+    .await
+    .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let stream = tokio::net::UnixStream::connect(&socket_path)
         .await
         .map_err(|error| {
@@ -1756,12 +1752,16 @@ pub async fn connect_browser_endpoint_at(
 ) -> Result<(tokio::net::TcpStream, String), BrowserError> {
     let port_path = port_path.to_path_buf();
     let token_path = token_path_for(&port_path);
-    let port = ferryx_foundation::blocking::run_blocking(move || Ok::<_, IpcError>(read_port_from_file(&port_path)))
-        .await
-        .map_err(|e| BrowserError::Internal(e.to_string()))??;
-    let token = ferryx_foundation::blocking::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path)))
-        .await
-        .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let port = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_port_from_file(&port_path))
+    })
+    .await
+    .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let token = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_token_file(&token_path))
+    })
+    .await
+    .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .map_err(|error| {
@@ -1797,7 +1797,6 @@ pub async fn send_browser_cli_request_for_test(
     send_browser_cli_request_at_path_as(request, path, auth).await
 }
 
-
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(unix)]
 pub async fn send_browser_cli_request_at_path(
@@ -1816,9 +1815,11 @@ pub async fn send_browser_cli_request_at_path_as(
     use tokio::net::UnixStream;
 
     let path_buf = token_path_for(socket_path);
-    let token = ferryx_foundation::blocking::run_blocking(move || Ok::<_, IpcError>(read_token_file(&path_buf)))
-        .await
-        .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let token = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_token_file(&path_buf))
+    })
+    .await
+    .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let stream = UnixStream::connect(socket_path).await.map_err(|error| {
         BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
     })?;
@@ -1851,15 +1852,17 @@ pub async fn send_browser_cli_request_at_path_as(
     use tokio::net::TcpStream;
 
     let port_path_buf = port_path.to_path_buf();
-    let port =
-        ferryx_foundation::blocking::run_blocking(move || Ok::<_, IpcError>(read_port_from_file(&port_path_buf)))
-            .await
-            .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let port = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_port_from_file(&port_path_buf))
+    })
+    .await
+    .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let token_path_buf = token_path_for(port_path);
-    let token =
-        ferryx_foundation::blocking::run_blocking(move || Ok::<_, IpcError>(read_token_file(&token_path_buf)))
-            .await
-            .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let token = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_token_file(&token_path_buf))
+    })
+    .await
+    .map_err(|e| BrowserError::Internal(e.to_string()))??;
     let stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .map_err(|error| {
@@ -1906,13 +1909,14 @@ pub async fn send_verified_browser_cli_request_at_path(
     use ferryx_vault::browser_fill_proxy::peer::{self, Expectation, Identity};
 
     let path = port_path.to_path_buf();
-    let (port, token) = ferryx_foundation::blocking::run_blocking(move || {
-        Ok::<_, IpcError>(read_port_from_file(&path).and_then(|port| {
-            read_token_file(&token_path_for(&path)).map(|token| (port, token))
-        }))
-    })
-    .await
-    .map_err(|error| BrowserError::Internal(error.to_string()))??;
+    let (port, token) =
+        ferryx_foundation::blocking::run_blocking(move || {
+            Ok::<_, IpcError>(read_port_from_file(&path).and_then(|port| {
+                read_token_file(&token_path_for(&path)).map(|token| (port, token))
+            }))
+        })
+        .await
+        .map_err(|error| BrowserError::Internal(error.to_string()))??;
     let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|error| {
@@ -2122,7 +2126,6 @@ impl keyferryx_core::service::broker::BrowserFillHandler for GuiBrowserFillProxy
         self.inner.execute_fill(request)
     }
 }
-
 
 /// Builds the script for a remote-operation keypress with the remote executor's builder.
 pub fn keypress_operation_script(key: &str) -> Result<String, IpcError> {

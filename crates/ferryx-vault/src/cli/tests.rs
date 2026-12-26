@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::run_vault_cli as run_cli;
-use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
+use ferryx_daemon_client::daemon::protocol::{
+    DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION,
+};
 
 use base64::Engine as _;
 use keyferryx::cli::{ClientTransport as _, Error as CliError, Surface};

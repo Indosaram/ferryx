@@ -111,8 +111,7 @@ fn parse_codec(codec: &str) -> Result<StreamCodecPreference, IpcError> {
 }
 
 fn session_or_not_found(id: &str) -> Result<Arc<RdSession>, IpcError> {
-    find_session(id)
-        .ok_or_else(|| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))
+    find_session(id).ok_or_else(|| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))
 }
 
 #[derive(Debug, Clone)]
@@ -261,10 +260,7 @@ fn remove_session(id: &str) -> Option<Arc<RdSession>> {
 
 /// Makes a new session reachable. Refused when its page went away while it was connecting:
 /// that page's cleanup may have run already.
-fn register_session(
-    state: &RemoteDesktopState,
-    entry: &Arc<RdSession>,
-) -> Result<(), IpcError> {
+fn register_session(state: &RemoteDesktopState, entry: &Arc<RdSession>) -> Result<(), IpcError> {
     SESSIONS
         .lock()
         .get_or_insert_with(HashMap::new)
@@ -528,10 +524,9 @@ where
         } else {
             let store_path = get_ssh_store_path()?;
             let ssh_id = ssh_host_id.to_owned();
-            let ssh_host = run_blocking(move || {
-                ferryx_ssh::projects::enabled_host(&store_path, &ssh_id)
-            })
-            .await?;
+            let ssh_host =
+                run_blocking(move || ferryx_ssh::projects::enabled_host(&store_path, &ssh_id))
+                    .await?;
             let opened = transport::open_ssh_rd_bridge(&ssh_host, now_unix_ms()).await?;
             (
                 opened.pairing,
@@ -780,18 +775,14 @@ where
     Ok(RdConnectResponse { rd_session_id })
 }
 
-pub async fn input(
-    rd_session_id: String,
-    events: Vec<RdInputEvent>,
-) -> Result<(), IpcError> {
+pub async fn input(rd_session_id: String, events: Vec<RdInputEvent>) -> Result<(), IpcError> {
     let entry = find_session(&rd_session_id)
         .ok_or_else(|| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))?;
     let slice = &events[..events.len().min(MAX_EVENTS_PER_CALL)];
     let mut total_unicode_units: usize = 0;
     for event in slice {
         if let RdInputEvent::UnicodeText { text } = event {
-            total_unicode_units =
-                total_unicode_units.saturating_add(text.encode_utf16().count());
+            total_unicode_units = total_unicode_units.saturating_add(text.encode_utf16().count());
             if total_unicode_units > wire::MAX_UNICODE_TEXT_TOTAL_UNITS {
                 return Err(rd_error(
                     RD_INVALID_OPTIONS,
@@ -871,10 +862,8 @@ pub async fn input(
             .await
             .map_err(|_| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))?;
     }
-    run_blocking(move || {
-        execute_input_ops(&entry.session, &entry.shared, &entry.runtime, ops)
-    })
-    .await
+    run_blocking(move || execute_input_ops(&entry.session, &entry.shared, &entry.runtime, ops))
+        .await
 }
 
 pub async fn set_input_capture<R: tauri::Runtime>(
@@ -940,8 +929,7 @@ pub async fn stats(rd_session_id: String) -> Result<RdSessionStats, IpcError> {
 pub async fn display_refresh<R: tauri::Runtime>(
     window: tauri::Window<R>,
 ) -> Result<DisplayRefreshInfo, IpcError> {
-    run_blocking(move || Ok(display_refresh::query_window_refresh_rate(&window)))
-        .await
+    run_blocking(move || Ok(display_refresh::query_window_refresh_rate(&window))).await
 }
 
 pub async fn set_options(
@@ -1005,11 +993,7 @@ pub async fn set_options(
     renegotiate(shared, false).await
 }
 
-pub async fn set_audio(
-    rd_session_id: String,
-    muted: bool,
-    volume: f32,
-) -> Result<(), IpcError> {
+pub async fn set_audio(rd_session_id: String, muted: bool, volume: f32) -> Result<(), IpcError> {
     let entry = session_or_not_found(&rd_session_id)?;
     let (active, underruns, drops) = {
         let mut audio = entry.shared.audio.lock();
@@ -1025,8 +1009,7 @@ pub async fn set_audio(
     Ok(())
 }
 
-pub async fn list_audio_devices(
-) -> Result<Vec<crate::media::RdAudioDeviceInfo>, IpcError> {
+pub async fn list_audio_devices() -> Result<Vec<crate::media::RdAudioDeviceInfo>, IpcError> {
     run_blocking(|| {
         crate::media::list_audio_output_devices()
             .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
@@ -1040,11 +1023,8 @@ pub async fn set_audio_device(
 ) -> Result<(), IpcError> {
     let entry = session_or_not_found(&rd_session_id)?;
     run_blocking(move || {
-        crate::media::RdAudioPlayer::set_output_device(
-            &entry.shared.audio,
-            device_name,
-        )
-        .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
+        crate::media::RdAudioPlayer::set_output_device(&entry.shared.audio, device_name)
+            .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
     })
     .await
 }
@@ -1068,8 +1048,7 @@ pub async fn set_mic(rd_session_id: String, enabled: bool) -> Result<(), IpcErro
     .await
 }
 
-pub async fn list_mic_devices(
-) -> Result<Vec<crate::media::RdAudioDeviceInfo>, IpcError> {
+pub async fn list_mic_devices() -> Result<Vec<crate::media::RdAudioDeviceInfo>, IpcError> {
     run_blocking(|| {
         crate::media::list_audio_input_devices()
             .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
@@ -1156,10 +1135,7 @@ pub async fn wake_on_lan(
     .await
 }
 
-async fn send_clipboard_text_checked(
-    rd_session_id: String,
-    text: String,
-) -> Result<(), IpcError> {
+async fn send_clipboard_text_checked(rd_session_id: String, text: String) -> Result<(), IpcError> {
     let entry = session_or_not_found(&rd_session_id)?;
     let max_bytes = entry.session.max_clipboard_text_bytes();
     if text.len() > max_bytes {
@@ -1197,10 +1173,7 @@ async fn send_clipboard_text_checked(
     .await
 }
 
-pub async fn clipboard_send(
-    rd_session_id: String,
-    text: String,
-) -> Result<(), IpcError> {
+pub async fn clipboard_send(rd_session_id: String, text: String) -> Result<(), IpcError> {
     send_clipboard_text_checked(rd_session_id, text).await
 }
 
@@ -1397,17 +1370,11 @@ pub async fn set_stream_options(
     Ok(meta)
 }
 
-pub async fn send_clipboard(
-    rd_session_id: String,
-    text: String,
-) -> Result<(), IpcError> {
+pub async fn send_clipboard(rd_session_id: String, text: String) -> Result<(), IpcError> {
     send_clipboard_text_checked(rd_session_id, text).await
 }
 
-pub async fn set_audio_muted(
-    rd_session_id: String,
-    muted: bool,
-) -> Result<bool, IpcError> {
+pub async fn set_audio_muted(rd_session_id: String, muted: bool) -> Result<bool, IpcError> {
     let entry = session_or_not_found(&rd_session_id)?;
     let (active, underruns, drops) = {
         // Mute is the same knob `cmd_rd_set_audio` turns; only the volume is kept.
@@ -1649,8 +1616,7 @@ where
         },
     };
     let png = run_blocking(move || {
-        crate::media::ensure_png_bytes(&raw_bytes)
-            .map_err(|msg| rd_error(RD_INVALID_OPTIONS, msg))
+        crate::media::ensure_png_bytes(&raw_bytes).map_err(|msg| rd_error(RD_INVALID_OPTIONS, msg))
     })
     .await?;
     let byte_length = png.len();
@@ -1897,9 +1863,7 @@ mod tests {
     }
 
     fn is_microphone_there(entry: &RdSession) -> bool {
-        viewer_mic::SWITCHBOARD
-            .state(&entry.shared.mic)
-            .is_some()
+        viewer_mic::SWITCHBOARD.state(&entry.shared.mic).is_some()
     }
 
     #[tokio::test]
@@ -2039,22 +2003,14 @@ mod tests {
                 .await
                 .unwrap_err(),
         );
-        assert_not_found(
-            set_audio(MISSING.into(), true, 0.5)
-                .await
-                .unwrap_err(),
-        );
+        assert_not_found(set_audio(MISSING.into(), true, 0.5).await.unwrap_err());
         assert_not_found(
             set_audio_device(MISSING.into(), Some("Built-in".into()))
                 .await
                 .unwrap_err(),
         );
         assert_not_found(set_mic(MISSING.into(), true).await.unwrap_err());
-        assert_not_found(
-            set_mic_device(MISSING.into(), None)
-                .await
-                .unwrap_err(),
-        );
+        assert_not_found(set_mic_device(MISSING.into(), None).await.unwrap_err());
         assert_not_found(
             clipboard_send(MISSING.into(), "x".into())
                 .await

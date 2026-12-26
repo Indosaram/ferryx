@@ -21,8 +21,6 @@ pub struct MachineEvents {
     retired: tokio::sync::watch::Sender<bool>,
 }
 
-
-
 /// Test-only: every panel-channel frame a socket finished handling (sent or withheld), per
 /// device, so a test knows a frame was decided before it publishes the next event.
 #[cfg(any(test, feature = "test-support"))]
@@ -151,10 +149,7 @@ impl PanelTombstones {
         self.removed.insert(session_id.to_owned(), sequence);
     }
 
-    pub fn admits(
-        &self,
-        observation: &crate::agent_control::events::AgentObservation,
-    ) -> bool {
+    pub fn admits(&self, observation: &crate::agent_control::events::AgentObservation) -> bool {
         self.removed
             .get(&observation.session_id)
             .is_none_or(|floor| observation.sequence > *floor)
@@ -274,10 +269,7 @@ impl PanelTransitions {
         self.seen.clear();
     }
 
-    pub fn moved(
-        &mut self,
-        observation: &crate::agent_control::events::AgentObservation,
-    ) -> bool {
+    pub fn moved(&mut self, observation: &crate::agent_control::events::AgentObservation) -> bool {
         let reading = (
             observation.state,
             observation.prompt_id.clone(),
@@ -504,7 +496,8 @@ pub async fn serve(
     // current agent-control permission under the same-account machine peer rule, asked again
     // for every frame, so `exclude` (and, for a device without the account mark,
     // `set_enabled(false)` and `restrict_to`) stop prompt bodies at once.
-    let mut panel_rx = crate::supervisor_bridge::supervisor_gateway_bridge().subscribe_panel_events();
+    let mut panel_rx =
+        crate::supervisor_bridge::supervisor_gateway_bridge().subscribe_panel_events();
     let mut panel_open = true;
     #[cfg(any(test, feature = "test-support"))]
     let probe_device = device.id.clone();
@@ -530,7 +523,8 @@ pub async fn serve(
                 let (session, failed) = if is_owner() {
                     match tokio::time::timeout(
                         PANEL_SESSION_READ,
-                        crate::supervisor_bridge::supervisor_gateway_bridge().local_fleet_session(&state, &observation.session_id),
+                        crate::supervisor_bridge::supervisor_gateway_bridge()
+                            .local_fleet_session(&state, &observation.session_id),
                     )
                     .await
                     {

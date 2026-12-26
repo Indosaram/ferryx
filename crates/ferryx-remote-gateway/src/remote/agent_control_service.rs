@@ -1288,9 +1288,9 @@ pub async fn recovery_card_answer(
     else {
         return None;
     };
-    let result =
-        crate::supervisor_bridge::supervisor_gateway_bridge().answer_recovery_card(prompt_id, answer.option_index)
-            .await?;
+    let result = crate::supervisor_bridge::supervisor_gateway_bridge()
+        .answer_recovery_card(prompt_id, answer.option_index)
+        .await?;
     if result.is_ok() {
         crate::supervisor_bridge::supervisor_gateway_bridge().mark_committed();
     }
@@ -2113,10 +2113,7 @@ fn test_team_paths() -> &'static TestTeamPaths {
 
 /// Gives a test gateway (which has no machine services) a companion store at `path`.
 #[cfg(any(test, feature = "test-support"))]
-pub fn use_team_machine_store_for_test(
-    state: &RemoteGatewayState,
-    path: std::path::PathBuf,
-) {
+pub fn use_team_machine_store_for_test(state: &RemoteGatewayState, path: std::path::PathBuf) {
     test_team_paths()
         .lock()
         .push((Arc::downgrade(&state.agent_events), path));
@@ -2155,9 +2152,7 @@ fn team_store_error(error: impl std::fmt::Display) -> ScopeError {
 /// Opens this daemon's team machine on first use: the companion store, the inbox and the send
 /// queue, whose worker then recovers its rows (a send that was mid-dispatch becomes unknown)
 /// and drains on pane events from here on. Persisted triage marks are restored onto the bus.
-pub async fn team_machine(
-    state: &Arc<RemoteGatewayState>,
-) -> Result<Arc<TeamMachine>, ScopeError> {
+pub async fn team_machine(state: &Arc<RemoteGatewayState>) -> Result<Arc<TeamMachine>, ScopeError> {
     use crate::agent_control::send_queue::{SendQueueStore, SendQueueWorker};
     let path = team_machine_path(state).ok_or_else(|| {
         reference_chat_scope(
@@ -4009,11 +4004,8 @@ pub async fn prompt_answer_under(
     registry_id: Option<String>,
     claimed_request_id: Option<String>,
 ) -> Result<crate::scoped_contracts::DeliveryReceipt, ScopeError> {
-    let owner_answer = crate::supervisor_bridge::supervisor_gateway_bridge().owner_prompt_answer_of(
-        &session_id,
-        &prompt_id,
-        answer.key.as_deref(),
-    );
+    let owner_answer = crate::supervisor_bridge::supervisor_gateway_bridge()
+        .owner_prompt_answer_of(&session_id, &prompt_id, answer.key.as_deref());
     let answer = reference_answer(answer)?;
     live(state, &session_id).await?;
     let observed = observe(state, &session_id).await?;
@@ -5081,7 +5073,8 @@ pub async fn forward_as(
         }
         _ => {}
     }
-    let owner_answer = crate::supervisor_bridge::supervisor_gateway_bridge().forwarded_owner_answer_of(&host_id, &op);
+    let owner_answer = crate::supervisor_bridge::supervisor_gateway_bridge()
+        .forwarded_owner_answer_of(&host_id, &op);
     forward_with(state, host_id, op, actor, authorize, fence, owner_answer).await
 }
 
@@ -5314,4 +5307,3 @@ pub async fn http_decision_answer(
     )
     .await
 }
-

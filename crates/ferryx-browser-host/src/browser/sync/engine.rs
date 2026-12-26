@@ -16,8 +16,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
-use ferryx_remote_core::browser_sync::{SyncChange, SyncWrite, SyncWriteBatch, MAX_BATCH_RECORDS};
 use crate::browser::library::history::{ClearedRange, HistoryError, HistoryUrlState};
+use ferryx_remote_core::browser_sync::{SyncChange, SyncWrite, SyncWriteBatch, MAX_BATCH_RECORDS};
 use ferryx_vault::browser_sync_keys::SealedSyncKey;
 
 use super::crypto::{open_record, seal_record, SyncKey};
@@ -571,9 +571,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use ferryx_remote_core::browser_sync::{SyncChanges, SyncMeta, SyncWriteResult};
     use crate::browser::library::BrowserLibrary;
     use crate::browser::sync::transport::{KeyBroker, KeySlot, SyncServer};
+    use ferryx_remote_core::browser_sync::{SyncChanges, SyncMeta, SyncWriteResult};
 
     struct StaticServer {
         account_id: String,

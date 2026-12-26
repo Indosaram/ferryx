@@ -129,4 +129,3 @@ pub async fn handle_offer(
     let ctx: Arc<dyn DirectGatewayContext> = state;
     ferryx_remote_direct::direct_api::handle_offer_with_context(ctx, headers, body, manager).await
 }
-

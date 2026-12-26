@@ -17,7 +17,6 @@ use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
-use ferryx_remote_core::browser_sync::SyncMeta;
 use crate::browser::library::BrowserLibrary;
 use crate::browser::sync::keys::{self, EnableOutcome};
 use crate::browser::sync::model::{sanitize_spaces, TabSpace, TabsRecord};
@@ -27,6 +26,7 @@ use crate::browser::sync::{engine, now_ms, SyncContext, SyncError, SyncReport};
 use crate::browser::vault::owner_client::DaemonOwner;
 use crate::ipc_browser_library::{library, BROWSER_LIBRARY_CHANGED_EVENT};
 use ferryx_foundation::ipc_error::IpcError;
+use ferryx_remote_core::browser_sync::SyncMeta;
 
 pub const BROWSER_SYNC_CHANGED_EVENT: &str = "browser_sync_changed";
 
@@ -100,7 +100,8 @@ where
     F: FnOnce(&Local) -> Result<T, SyncError> + Send + 'static,
 {
     let local = Local::of(app)?;
-    ferryx_foundation::blocking::run_blocking(move || operation(&local).map_err(IpcError::from)).await
+    ferryx_foundation::blocking::run_blocking(move || operation(&local).map_err(IpcError::from))
+        .await
 }
 
 /// Runs `operation` on a blocking thread with the cycle lock held.

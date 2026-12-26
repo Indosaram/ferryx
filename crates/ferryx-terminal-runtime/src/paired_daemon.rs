@@ -3,6 +3,11 @@
 use super::output_hub::TerminalOutputHub;
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::Epoch;
+#[cfg(test)]
+use ferryx_paired_host_runtime::path_select::AttachPath;
+#[cfg(feature = "local-split-qa")]
+pub use ferryx_paired_host_runtime::terminal_transport::PairedRouteReceipt;
+pub use ferryx_paired_host_runtime::terminal_transport::{Descriptor, Transport};
 use ferryx_paired_host_runtime::{
     client::{ClientError, MachineClient},
     relay_mux::DialedVia,
@@ -12,11 +17,6 @@ use ferryx_remote_core::{
     resume_pipe::ResumeState,
     terminal_wire::{decode_frame, Metadata, HARD_RESET},
 };
-#[cfg(test)]
-use ferryx_paired_host_runtime::path_select::AttachPath;
-pub use ferryx_paired_host_runtime::terminal_transport::{Descriptor, Transport};
-#[cfg(feature = "local-split-qa")]
-pub use ferryx_paired_host_runtime::terminal_transport::PairedRouteReceipt;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
 #[cfg(any(test, feature = "local-split-qa"))]
@@ -202,10 +202,7 @@ impl Proxy {
             restart_pending: false,
         })
     }
-    pub fn set_agent_sink(
-        &mut self,
-        sink: Arc<dyn crate::remote::AgentStateSink>,
-    ) {
+    pub fn set_agent_sink(&mut self, sink: Arc<dyn crate::remote::AgentStateSink>) {
         self.agent_sink = Some(sink);
     }
     pub fn id(&self) -> &str {
@@ -236,9 +233,7 @@ impl Proxy {
     pub fn set_recovery(&mut self, service: PairedHostService) {
         self.recovery = Some(service);
     }
-    pub fn subscribe_authority(
-        &self,
-    ) -> Option<tokio::sync::watch::Receiver<(u64, String)>> {
+    pub fn subscribe_authority(&self) -> Option<tokio::sync::watch::Receiver<(u64, String)>> {
         self.recovery
             .as_ref()
             .map(PairedHostService::subscribe_authority)
@@ -716,10 +711,12 @@ impl Proxy {
         let Some(epoch) = direct else {
             return;
         };
-        if self.exited || !ferryx_paired_host_runtime::direct_client::is_transport_failure(failure) {
+        if self.exited || !ferryx_paired_host_runtime::direct_client::is_transport_failure(failure)
+        {
             return;
         }
-        if is_mux && ferryx_paired_host_runtime::relay_mux::is_direct_live(&self.descriptor.host_id) {
+        if is_mux && ferryx_paired_host_runtime::relay_mux::is_direct_live(&self.descriptor.host_id)
+        {
             return;
         }
         ferryx_paired_host_runtime::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
@@ -1188,8 +1185,11 @@ mod tests {
             resume_pipe::{ResumeConfig, ResumePipe},
         };
         let root = tempfile::tempdir().unwrap();
-        let relay =
-            ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay::spawn("a", axum::Router::new()).await;
+        let relay = ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay::spawn(
+            "a",
+            axum::Router::new(),
+        )
+        .await;
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
         let host = relay.pair(&service).await;
         let (_, lease) = service

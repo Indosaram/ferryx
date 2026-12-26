@@ -113,7 +113,8 @@ pub async fn cmd_browser_history_suggest<R: tauri::Runtime>(
     limit: Option<usize>,
 ) -> Result<Vec<HistoryEntry>, IpcError> {
     crate::browser::desktop_hooks::ensure_installed();
-    ferryx_browser_desktop::ipc_browser_library::cmd_browser_history_suggest(app, query, limit).await
+    ferryx_browser_desktop::ipc_browser_library::cmd_browser_history_suggest(app, query, limit)
+        .await
 }
 
 #[tauri::command]

@@ -410,7 +410,6 @@ pub fn run_opener(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-
 #[cfg(test)]
 mod authorization_wait_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -475,10 +474,10 @@ mod authorization_wait_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn transient_query_failure_is_never_cached() {
+        use super::macos::{invalidate_status_cache, status_with_query};
         use crate::notification_model::{
             NotificationAuthorization, NotificationPermissionStatusDto, NotificationPlatform,
         };
-        use super::macos::{invalidate_status_cache, status_with_query};
 
         invalidate_status_cache();
         let fallback_status = status_with_query(

@@ -5,9 +5,7 @@ use serde::Deserialize;
 use crate::ipc::error::IpcError;
 use crate::ipc::run_blocking;
 
-pub use ferryx_foundation::boot_trace::{
-    append_boot_trace, boot_trace_path, BOOT_TRACE_MAX_BYTES,
-};
+pub use ferryx_foundation::boot_trace::{append_boot_trace, boot_trace_path, BOOT_TRACE_MAX_BYTES};
 
 #[derive(Deserialize)]
 pub struct BootTraceRequest {

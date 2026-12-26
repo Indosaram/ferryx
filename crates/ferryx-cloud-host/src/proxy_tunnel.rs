@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::credential_proxy::CredentialProxy;
 
-pub const BOX_SCRIPT: &str = include_str!("../../../src-tauri/resources/cloud-host/proxy-tunnel.py");
+pub const BOX_SCRIPT: &str =
+    include_str!("../../../src-tauri/resources/cloud-host/proxy-tunnel.py");
 /// Where `cloud proxy` leaves its settings on the box, for other shells there to source.
 pub const BOX_ENV_FILE: &str = "~/.ferryx-cloud/proxy-env";
 

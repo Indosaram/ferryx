@@ -23,7 +23,6 @@ pub struct GridSubscriber {
     shown: Option<(u16, u16, RemoteGridCursor)>,
 }
 
-
 impl ferryx_terminal::output_hub::GridFrameSink for GridSubscriber {
     type Frame = RemoteGridFrame;
 

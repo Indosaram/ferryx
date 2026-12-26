@@ -1235,7 +1235,10 @@ impl AgentEventBus {
     }
 
     /// Latest recorded outcome for `session_id`, if any.
-    pub fn outcome(&self, session_id: &str) -> Option<ferryx_daemon_client::daemon::protocol::AgentOutcome> {
+    pub fn outcome(
+        &self,
+        session_id: &str,
+    ) -> Option<ferryx_daemon_client::daemon::protocol::AgentOutcome> {
         self.log.lock().outcomes.get(session_id).copied()
     }
 
@@ -2012,8 +2015,7 @@ pub fn classify_screen(
         status.state = AgentControlState::Idle;
         status.source = AgentStateSource::Screen;
     }
-    let revision =
-        ferryx_remote_chat::screen::reference_screen_revision(cols, rows, text);
+    let revision = ferryx_remote_chat::screen::reference_screen_revision(cols, rows, text);
     ObservationDraft {
         session_id: String::new(),
         state: status.state,
@@ -2928,8 +2930,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_subscriber_that_subscribed_first_receives_one_history_frame_without_a_path() {
-        use ferryx_remote_chat::types::{ReferenceHistoryEvent, ReferenceTargetRef};
         use ferryx_foundation::scoped_contracts::{Epoch, TargetRef};
+        use ferryx_remote_chat::types::{ReferenceHistoryEvent, ReferenceTargetRef};
 
         let bus = AgentEventBus::new(4);
         let mut frames = bus.subscribe_history();

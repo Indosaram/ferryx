@@ -1484,7 +1484,13 @@ mod platform {
                 let label = String::from_utf16_lossy(&name[..length as usize]).to_ascii_lowercase();
                 if matches!(
                     label.as_str(),
-                    "png" | "image/png" | "jfif" | "image/jpeg" | "gif" | "image/gif" | "image/webp"
+                    "png"
+                        | "image/png"
+                        | "jfif"
+                        | "image/jpeg"
+                        | "gif"
+                        | "image/gif"
+                        | "image/webp"
                 ) {
                     encoded_formats.push(format);
                 }
@@ -1498,7 +1504,10 @@ mod platform {
                 }
             }
         }
-        if let Some(png) = dib_format.and_then(read_format).and_then(|dib| dib_to_png(&dib)) {
+        if let Some(png) = dib_format
+            .and_then(read_format)
+            .and_then(|dib| dib_to_png(&dib))
+        {
             if !png.is_empty() {
                 return Some(png);
             }
@@ -2081,7 +2090,6 @@ pub mod test_support {
             state.disconnected.store(true, Ordering::SeqCst);
         }
     }
-
 }
 
 #[cfg(test)]

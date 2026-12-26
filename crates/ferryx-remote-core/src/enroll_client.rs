@@ -7,12 +7,12 @@ use crate::account_protocol::{
     AccountEnrollRequest, AccountEnrollResponse, AccountGrantRequest, AccountGrantResponse,
     AccountGrantScope,
 };
-use ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity;
 use crate::auth::{
     canonical_remote_dir, enrollment_code_hash, load_or_generate_machine_identity,
     sign_account_enrollment, write_private_json,
 };
 use crate::machine_error::Platform;
+use ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity;
 
 pub const ACCOUNT_ENROLLMENT_FILE: &str = "account-enrollment.json";
 
@@ -422,9 +422,7 @@ async fn enroll_machine_named_impl(
         .map_err(|error| EnrollError::local("ACCOUNT_ENROLLMENT_SAVE_FAILED", error.to_string()))?;
     // Pin the account public key now, over the channel enrollment just used, so the direct lease
     // and account auto-trust work without an operator env var. A failure here is retried lazily.
-    if let Err(error) =
-        crate::direct_lease::ensure_account_public_key(pin_dir, &client).await
-    {
+    if let Err(error) = crate::direct_lease::ensure_account_public_key(pin_dir, &client).await {
         tracing::warn!("account public key not pinned at enrollment: {error}");
     }
 

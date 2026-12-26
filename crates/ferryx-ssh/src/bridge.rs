@@ -2,20 +2,20 @@
 
 #[cfg(windows)]
 use super::transport_windows::{ChildSpec, TransportChild, TransportOwner, TransportStdout};
-use ferryx_foundation::scoped_contracts::{Epoch, TargetRef};
 use crate::direct;
 use crate::helper_setup::HelperLocation;
 use crate::runtime::RemoteEnvironment;
 #[cfg(unix)]
 use crate::transport_unix;
 use crate::SshHost;
-#[cfg(any(unix, windows))]
-use ferryx_terminal::shell::ShellCommandPlan;
 use base64::prelude::*;
 pub use ferryx_daemon_client::ssh::bridge::RemoteCursor;
 pub use ferryx_daemon_client::ssh::bridge::SpawnParams;
 pub use ferryx_daemon_client::ssh::bridge::DEFAULT_RPC_TIMEOUT;
 use ferryx_foundation::ipc_error::IpcError;
+use ferryx_foundation::scoped_contracts::{Epoch, TargetRef};
+#[cfg(any(unix, windows))]
+use ferryx_terminal::shell::ShellCommandPlan;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(windows)]

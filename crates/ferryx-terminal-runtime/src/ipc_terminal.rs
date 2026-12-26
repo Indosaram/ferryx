@@ -1052,8 +1052,7 @@ fn spawn_background_create_reconciler<L: DaemonLifecycle>(
     let host_id = host_id.to_string();
     let request_id = request_id.to_string();
     ferryx_foundation::task::spawn(async move {
-        let deadline =
-            Instant::now() + Duration::from_secs(PENDING_CREATE_BACKGROUND_WINDOW_SECS);
+        let deadline = Instant::now() + Duration::from_secs(PENDING_CREATE_BACKGROUND_WINDOW_SECS);
         let mut poll_delay_ms = PENDING_CREATE_BACKGROUND_POLL_MS;
         loop {
             tokio::time::sleep(Duration::from_millis(poll_delay_ms)).await;
@@ -1323,7 +1322,11 @@ pub async fn reconcile_ambiguous_create<L: DaemonLifecycle>(
                             },
                             ambiguous: false,
                         };
-                        return Err(map_client_error(&client_err, Some(host_id), Some(generation)));
+                        return Err(map_client_error(
+                            &client_err,
+                            Some(host_id),
+                            Some(generation),
+                        ));
                     }
                     _ => {
                         let unknown_err = ClientError {
@@ -1340,7 +1343,9 @@ pub async fn reconcile_ambiguous_create<L: DaemonLifecycle>(
                     }
                 },
                 OperationResult::Operation(machine_protocol::Operation::Pending { .. })
-                | OperationResult::Operation(machine_protocol::Operation::OutcomeUnknown { .. }) => {
+                | OperationResult::Operation(machine_protocol::Operation::OutcomeUnknown {
+                    ..
+                }) => {
                     if attempts >= MAX_RECONCILE_ATTEMPTS {
                         register_pending_create(host_id, generation, request_id, cancelled);
                         spawn_background_create_reconciler(
@@ -2171,14 +2176,16 @@ mod tests {
             exhausted: Vec<serde_json::Value>,
         }
         let saved: Saved = serde_json::from_slice(&data).unwrap();
-        assert!(saved.pending.iter().any(|v| v
-            .get("cleanup_request_id")
-            .and_then(|s| s.as_str())
-            == Some("cleanup-unresolved")));
-        assert!(saved.exhausted.iter().any(|v| v
-            .get("cleanup_request_id")
-            .and_then(|s| s.as_str())
-            == Some("cleanup-exhausted")));
+        assert!(saved
+            .pending
+            .iter()
+            .any(|v| v.get("cleanup_request_id").and_then(|s| s.as_str())
+                == Some("cleanup-unresolved")));
+        assert!(saved
+            .exhausted
+            .iter()
+            .any(|v| v.get("cleanup_request_id").and_then(|s| s.as_str())
+                == Some("cleanup-exhausted")));
 
         std::env::remove_var("FERRYX_PAIRED_PENDING_CLEANUPS_DIR");
         clear_pending_cleanups_for_test();

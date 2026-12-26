@@ -584,7 +584,6 @@ async fn rejected_lease_falls_back_to_a_grant_on_the_same_row() {
     assert_eq!(rows[0].ssh_host_id.as_deref(), Some("ssh-stale"));
 }
 
-
 /// `remote ssh-grant` exiting `SSH_GRANT_EXIT_NO_DAEMON` is the absent-daemon signal; any other
 /// exit, or the same text with another exit code, is a plain grant failure. Details survive.
 #[test]
@@ -596,7 +595,9 @@ fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
         )
         .with_details(serde_json::json!({ "stage": "execution", "exitCode": exit }))
     };
-    let absent = ssh_grant_error(failed(ferryx_foundation::constants::SSH_GRANT_EXIT_NO_DAEMON));
+    let absent = ssh_grant_error(failed(
+        ferryx_foundation::constants::SSH_GRANT_EXIT_NO_DAEMON,
+    ));
     assert_eq!(absent.code, SSH_DAEMON_NOT_RUNNING);
     assert_eq!(
         absent.details.as_deref().unwrap()["exitCode"],

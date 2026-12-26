@@ -95,11 +95,7 @@ pub async fn http_peer_chat(
 
 /// Runs `op` on `backend` as the peer machine `machine_id`. Memory ops are allowed for the
 /// hosted bot (D18); outbox ops stay machine-local (`INVALID_REQUEST`).
-pub async fn run_for_peer(
-    backend: &dyn ChatBackend,
-    machine_id: String,
-    op: ChatOp,
-) -> Response {
+pub async fn run_for_peer(backend: &dyn ChatBackend, machine_id: String, op: ChatOp) -> Response {
     if op.is_outbox() {
         return supervisor_api::service_refusal(
             &ferryx_hub::supervisor::request::RequestFailure::new(
@@ -117,4 +113,3 @@ pub async fn run_for_peer(
         Err(failure) => supervisor_api::service_refusal(&failure),
     }
 }
-

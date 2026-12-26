@@ -436,10 +436,7 @@ pub async fn queue(
 }
 
 /// Whether a `sendTurn` must wait behind an earlier queued send to the same thread.
-pub async fn waits_for(
-    route: &ChatRoute<'_>,
-    thread_id: &str,
-) -> Result<bool, RequestFailure> {
+pub async fn waits_for(route: &ChatRoute<'_>, thread_id: &str) -> Result<bool, RequestFailure> {
     route.outbox.waits_for(thread_id).await
 }
 
@@ -534,9 +531,7 @@ async fn attempt(route: &ChatRoute<'_>, record: &Record) -> Result<Value, Reques
 
 /// One delivery pass: entries in order until the outbox is empty of queued sends or one could
 /// not be delivered now. Returns what happened to each entry it tried.
-pub async fn drain(
-    route: &ChatRoute<'_>,
-) -> Result<Vec<(String, Delivery)>, RequestFailure> {
+pub async fn drain(route: &ChatRoute<'_>) -> Result<Vec<(String, Delivery)>, RequestFailure> {
     let mut done = Vec::new();
     while bound_bot_is_hosted() {
         let Some(record) = route.outbox.head().await? else {

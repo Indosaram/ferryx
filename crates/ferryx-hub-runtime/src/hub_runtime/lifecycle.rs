@@ -149,9 +149,7 @@ pub fn parked_database() -> std::path::PathBuf {
 
 /// The existing hub database on a short-lived connection without migrations, `None` when there
 /// is none or it cannot be opened. The caller closes it with [`ferryx_hub::storage::close_fully`].
-pub async fn existing_pool(
-    database: &std::path::Path,
-) -> Option<ferryx_hub::goals::SqlitePool> {
+pub async fn existing_pool(database: &std::path::Path) -> Option<ferryx_hub::goals::SqlitePool> {
     match ferryx_hub::storage::connect_existing(database).await {
         Ok(pool) => Some(pool),
         Err(error) => {
@@ -1479,11 +1477,8 @@ pub async fn open_hub(server: Arc<dyn HubDaemonHost>, config: HubConfig) -> Resu
         .clone()
         .unwrap_or_else(|| "meta".into());
     let bridge = Arc::new(
-        DaemonBridge::new(
-            DaemonClient::new(),
-            Some(Arc::clone(server.remote_state())),
-        )
-        .with_host(Arc::clone(&server)),
+        DaemonBridge::new(DaemonClient::new(), Some(Arc::clone(server.remote_state())))
+            .with_host(Arc::clone(&server)),
     );
     // Before the open: it pins the database's unpinned cron jobs to this machine and keeps this
     // machine's jobs across an imported database (`ferryx_hub::cron_pin`).
@@ -1738,8 +1733,7 @@ where
 
 /// Whether the hub HTTP listener is bound, for `hub status`. The guard clears it when the
 /// listener task ends or is aborted by `hub stop`.
-pub static HTTP_BOUND: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static HTTP_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct HttpBound;
 

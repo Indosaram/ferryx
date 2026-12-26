@@ -29,6 +29,12 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
+use super::browser_backend::{
+    BoxFuture, BrowserCapabilities, BrowserCommandContext, BrowserCommandResult,
+    BrowserRemoteState, BrowserSubscribeIdentity, DesktopScope, FrameStreamReceiver,
+    InProcessBrowserServiceBackend, RemoteBrowserBackend, RemoteBrowserError,
+    RemoteBrowserSessionSummary,
+};
 use crate::browser::engine_install::{self, InstallError};
 use crate::browser::manager::{BrowserManager, EngineLoadEvent};
 use crate::browser::model::{CreateBrowserRequest, LogicalRect};
@@ -38,16 +44,10 @@ use crate::browser::security::{validate_url_with_context, BrowserError, BrowserS
 use crate::browser::snapshot_source::{
     BrowserSnapshot, BrowserSnapshotSource, SnapshotFormat, SnapshotOptions, MAX_CAPTURE_EDGE,
 };
-use ferryx_power::activity_lease::{ActivityLease, SocketLease};
-use super::browser_backend::{
-    BoxFuture, BrowserCapabilities, BrowserCommandContext, BrowserCommandResult,
-    BrowserRemoteState, BrowserSubscribeIdentity, DesktopScope, FrameStreamReceiver,
-    InProcessBrowserServiceBackend, RemoteBrowserBackend, RemoteBrowserError,
-    RemoteBrowserSessionSummary,
-};
 use ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions;
 pub use ferryx_daemon_client::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY;
 use ferryx_foundation::ipc_error::IpcError;
+use ferryx_power::activity_lease::{ActivityLease, SocketLease};
 
 /// The engine profile of headless tabs, and the name of its data directory.
 pub const HEADLESS_PROFILE_ID: &str = "remote-headless";

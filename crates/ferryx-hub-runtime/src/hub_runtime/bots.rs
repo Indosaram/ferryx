@@ -16,10 +16,10 @@ use serde_json::{json, Value};
 use super::{HostedBot, HUB_SERVER};
 use crate::daemon::protocol::{DaemonRequest, SupervisorBotsAction};
 use crate::daemon::supervisor_lease_client::LeaseTransport;
-use crate::daemon_host::HubDaemonHost;
 use crate::daemon::supervisor_lease_role::{
     SUPERVISOR_ACCOUNT_REQUIRED, SUPERVISOR_RELAY_TOO_OLD, SUPERVISOR_RELAY_TOO_OLD_HINT,
 };
+use crate::daemon_host::HubDaemonHost;
 use crate::paired_host::client::Operation;
 use crate::remote::protocol::{
     SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete, SupervisorBotEntry,

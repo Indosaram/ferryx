@@ -13,9 +13,9 @@ use super::inventory::{
 use super::path_select::{AttachPath, CandidatePath};
 use super::secure_http::{HttpResponse, SecureHttpSession};
 use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
+use ferryx_foundation::ipc_error::IpcError;
 use ferryx_ssh::runtime::RemoteExecutor;
 use ferryx_ssh::SshHost;
-use ferryx_foundation::ipc_error::IpcError;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -800,7 +800,11 @@ fn ssh_grant_error(error: IpcError) -> ServiceError {
         .as_ref()
         .filter(|details| details["stage"] == "execution")
         .and_then(|details| details["exitCode"].as_i64());
-    if exit_code == Some(i64::from(ferryx_foundation::constants::SSH_GRANT_EXIT_DAEMON_OUTDATED)) {
+    if exit_code
+        == Some(i64::from(
+            ferryx_foundation::constants::SSH_GRANT_EXIT_DAEMON_OUTDATED,
+        ))
+    {
         if let Some((running, installed)) =
             error.details.as_ref().and_then(outdated_daemon_versions)
         {
@@ -818,7 +822,10 @@ fn ssh_grant_error(error: IpcError) -> ServiceError {
                 .with_retryable(false);
         }
     }
-    let code = if exit_code == Some(i64::from(ferryx_foundation::constants::SSH_GRANT_EXIT_NO_DAEMON)) {
+    let code = if exit_code
+        == Some(i64::from(
+            ferryx_foundation::constants::SSH_GRANT_EXIT_NO_DAEMON,
+        )) {
         SSH_DAEMON_NOT_RUNNING
     } else {
         "SSH_GRANT_FAILED"
@@ -1106,9 +1113,7 @@ fn display_label(host: &SshHost) -> String {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub async fn spawn_test_forward<C, F, Fut>(
-    connector: F,
-) -> (String, tokio::task::AbortHandle)
+pub async fn spawn_test_forward<C, F, Fut>(connector: F) -> (String, tokio::task::AbortHandle)
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn() -> Fut + Send + Sync + 'static,

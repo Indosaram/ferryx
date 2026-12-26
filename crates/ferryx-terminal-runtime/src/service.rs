@@ -558,9 +558,7 @@ impl Default for TerminalService {
 
 impl TerminalService {
     #[cfg(all(any(test, feature = "test-support"), unix))]
-    pub fn with_remote_connector_for_test(
-        connector: Arc<dyn super::remote::Connector>,
-    ) -> Self {
+    pub fn with_remote_connector_for_test(connector: Arc<dyn super::remote::Connector>) -> Self {
         let mut service = Self::default();
         service.remote = Arc::new(super::remote::RemoteRuntime::with_connector(
             service.output_hub.clone(),
@@ -1546,7 +1544,10 @@ impl TerminalService {
             ));
         }
         #[cfg(unix)]
-        if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(session_id)) {
+        if let Some(keeper) = self
+            .keeper_bridge()
+            .filter(|_| self.keeper_owns(session_id))
+        {
             return run_keeper_io(|| {
                 keeper
                     .write_input(session_id, data)
@@ -1562,13 +1563,12 @@ impl TerminalService {
     /// The OSC 7501 reply path is the one such caller: it answers a query from an output pump on a
     /// dedicated blocking task, and a second hand-off there would only queue the reply behind other
     /// blocking work. Off unix there is no keeper, so this is the direct PTY write.
-    pub fn write_input_off_reactor(
-        &self,
-        session_id: &str,
-        data: &[u8],
-    ) -> Result<(), PtyError> {
+    pub fn write_input_off_reactor(&self, session_id: &str, data: &[u8]) -> Result<(), PtyError> {
         #[cfg(unix)]
-        if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(session_id)) {
+        if let Some(keeper) = self
+            .keeper_bridge()
+            .filter(|_| self.keeper_owns(session_id))
+        {
             return keeper
                 .write_input(session_id, data)
                 .map_err(PtyError::Other);
@@ -1583,7 +1583,10 @@ impl TerminalService {
             ));
         }
         #[cfg(unix)]
-        if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(session_id)) {
+        if let Some(keeper) = self
+            .keeper_bridge()
+            .filter(|_| self.keeper_owns(session_id))
+        {
             run_keeper_io(|| {
                 keeper
                     .resize(session_id, cols, rows)
@@ -1607,12 +1610,11 @@ impl TerminalService {
             ));
         }
         #[cfg(unix)]
-        if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(session_id)) {
-            return run_keeper_io(|| {
-                keeper
-                    .signal(session_id, signal)
-                    .map_err(PtyError::Other)
-            });
+        if let Some(keeper) = self
+            .keeper_bridge()
+            .filter(|_| self.keeper_owns(session_id))
+        {
+            return run_keeper_io(|| keeper.signal(session_id, signal).map_err(PtyError::Other));
         }
         self.pty_manager.signal(session_id, signal)
     }
@@ -1651,7 +1653,10 @@ impl TerminalService {
                 .map_err(|e| PtyError::Other(e.to_string()));
         }
         #[cfg(unix)]
-        if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(session_id)) {
+        if let Some(keeper) = self
+            .keeper_bridge()
+            .filter(|_| self.keeper_owns(session_id))
+        {
             return self
                 .close_keeper_session(keeper, session_id, Arc::new(|| Ok(())))
                 .await;
@@ -1811,7 +1816,10 @@ impl TerminalService {
         // nothing and reports success while the keeper's child keeps running. Route it to the
         // keeper first.
         #[cfg(unix)]
-        if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(session_id)) {
+        if let Some(keeper) = self
+            .keeper_bridge()
+            .filter(|_| self.keeper_owns(session_id))
+        {
             authorize().map_err(PtyError::Other)?;
             return self
                 .close_keeper_session(keeper, session_id, authorize)
@@ -1869,7 +1877,9 @@ impl TerminalService {
 
     /// Live identity of every session, kept separate from list_sessions registration IDs.
     /// Blocking (reads kernel process start time); callers must use run_blocking.
-    pub fn describe_live_sessions(&self) -> Vec<ferryx_daemon_client::daemon::protocol::LiveSessionInfo> {
+    pub fn describe_live_sessions(
+        &self,
+    ) -> Vec<ferryx_daemon_client::daemon::protocol::LiveSessionInfo> {
         let mut out = Vec::new();
         for id in self.pty_manager.list_sessions() {
             let Some(session) = self.pty_manager.get_session(&id) else {
@@ -1897,13 +1907,15 @@ impl TerminalService {
             let Some(live) = self.paired.live_state(&id) else {
                 continue;
             };
-            out.push(ferryx_daemon_client::daemon::protocol::LiveSessionInfo::remote(
-                ferryx_daemon_client::daemon::protocol::LiveSessionKind::Paired,
-                id,
-                live.remote_pid,
-                live.reader_open,
-                live.connected,
-            ));
+            out.push(
+                ferryx_daemon_client::daemon::protocol::LiveSessionInfo::remote(
+                    ferryx_daemon_client::daemon::protocol::LiveSessionKind::Paired,
+                    id,
+                    live.remote_pid,
+                    live.reader_open,
+                    live.connected,
+                ),
+            );
         }
         #[cfg(unix)]
         if let Some(keeper) = self.keeper_bridge() {
@@ -1936,7 +1948,12 @@ pub fn local_live_info(
     start_time: Option<u64>,
     reader_finished: bool,
 ) -> ferryx_daemon_client::daemon::protocol::LiveSessionInfo {
-    ferryx_daemon_client::daemon::protocol::LiveSessionInfo::local(id, pid, start_time, !reader_finished)
+    ferryx_daemon_client::daemon::protocol::LiveSessionInfo::local(
+        id,
+        pid,
+        start_time,
+        !reader_finished,
+    )
 }
 
 pub fn remote_live_info(
@@ -2469,9 +2486,9 @@ mod paste_cancel_tests {
 #[cfg(test)]
 mod live_session_tests {
     use super::*;
+    use crate::remote::RemoteConnectionState;
     use ferryx_daemon_client::daemon::protocol::LiveSessionKind;
     use ferryx_ssh::bridge::RemotePid;
-    use crate::remote::RemoteConnectionState;
 
     #[test]
     fn exited_local_pty_reports_reader_closed() {

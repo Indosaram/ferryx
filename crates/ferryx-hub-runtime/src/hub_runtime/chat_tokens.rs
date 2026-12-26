@@ -556,10 +556,7 @@ fn not_asked() -> Value {
 /// The daemon's answer to `SupervisorChatToken` for the bot the request was admitted for:
 /// `sha256` is the token about to be saved, `None` says one was removed. "ok" to a hash is
 /// always the relay's answer, whatever this process knows of the enrollment or the hub.
-pub async fn chat_token_request(
-    remote: &RemoteGatewayState,
-    sha256: Option<String>,
-) -> Value {
+pub async fn chat_token_request(remote: &RemoteGatewayState, sha256: Option<String>) -> Value {
     let Some(bot) = super::hosted_bot() else {
         return not_asked();
     };
@@ -644,4 +641,3 @@ pub fn read_answer(reply: &Value) -> Asked {
         _ => Asked::Unanswered,
     }
 }
-

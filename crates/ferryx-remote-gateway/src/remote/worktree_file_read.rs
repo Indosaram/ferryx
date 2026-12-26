@@ -8,8 +8,8 @@
 //! regular text file within the desktop preview's text bounds, and the answer carries only the
 //! root-relative path, never a host path. Nothing here writes or lists.
 use super::server::{machine_error, Refusal};
-use ferryx_foundation::file_preview_text::{count_lines, decode_text, limits};
 use axum::http::StatusCode;
+use ferryx_foundation::file_preview_text::{count_lines, decode_text, limits};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::Read;
@@ -354,10 +354,7 @@ fn split_windows_absolute(raw: &str) -> Option<(WindowsRootPrefix, String, Vec<&
 /// `candidate` shares its Windows drive or UNC `(host, share)` prefix. Never probes mismatched
 /// drives, UNC shares, Win32 device paths, root-relative paths, or any path deeper than the root.
 #[cfg(any(windows, test, feature = "test-support"))]
-pub fn windows_short_root_candidate(
-    candidate: &Path,
-    comparable_root: &Path,
-) -> Option<PathBuf> {
+pub fn windows_short_root_candidate(candidate: &Path, comparable_root: &Path) -> Option<PathBuf> {
     let cand_str = candidate.to_str()?;
     let root_str = comparable_root.to_str()?;
     let (cand_prefix, prefix_str, cand_segs) = split_windows_absolute(cand_str)?;

@@ -39,17 +39,6 @@ pub use ferryx_daemon_client::ipc::terminal::SpawnTerminalRequest;
 pub use ferryx_foundation::util::process_cwd;
 #[allow(unused_imports)]
 pub(crate) use ferryx_paired_host_runtime::client_error_map::map_client_error;
-pub use ferryx_terminal_runtime::ipc_terminal::{
-    cancel_pending_create, clear_exhausted_cleanups_for_test, clear_pending_cleanups_for_test,
-    clear_pending_creates_for_test, execute_cleanup_close, get_cached_cwd, get_exhausted_cleanups,
-    get_pending_cleanups, get_pending_create, get_pending_creates, invalidate_cached_cwd,
-    reap_cleanup_unknowns, reconcile_ambiguous_create, start_cleanup_reaper,
-    start_pending_create_reaper, update_cached_cwd, AttachTerminalResponse, CleanupOutcome,
-    CleanupRecord, PendingCreateRecord, PendingCreateStatus, SpawnTerminalBatchEntry,
-    SpawnTerminalBatchRequest, SpawnTerminalResponse, TerminalCellMetricsResponse,
-    TerminalCwdResponse, TerminalLifecyclePayload, TerminalLifecycleState, TerminalReplayGap,
-    TerminalSessionSummary, TerminalSignalRequest, TERMINAL_LIFECYCLE_EVENT,
-};
 #[allow(unused_imports)]
 pub(crate) use ferryx_terminal_runtime::ipc_terminal::{
     apply_recovered_paired_workspace_id, effective_paired_repo_root, get_terminal_cwd,
@@ -64,6 +53,17 @@ pub(crate) use ferryx_terminal_runtime::ipc_terminal::{
     should_reconcile_create_error, spawn_dimension, spawn_epoch, split_stage_deadline,
     split_wire_epoch, strip_paired_remote_prefix, terminal_agent_launch_to_machine_startup,
     DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
+};
+pub use ferryx_terminal_runtime::ipc_terminal::{
+    cancel_pending_create, clear_exhausted_cleanups_for_test, clear_pending_cleanups_for_test,
+    clear_pending_creates_for_test, execute_cleanup_close, get_cached_cwd, get_exhausted_cleanups,
+    get_pending_cleanups, get_pending_create, get_pending_creates, invalidate_cached_cwd,
+    reap_cleanup_unknowns, reconcile_ambiguous_create, start_cleanup_reaper,
+    start_pending_create_reaper, update_cached_cwd, AttachTerminalResponse, CleanupOutcome,
+    CleanupRecord, PendingCreateRecord, PendingCreateStatus, SpawnTerminalBatchEntry,
+    SpawnTerminalBatchRequest, SpawnTerminalResponse, TerminalCellMetricsResponse,
+    TerminalCwdResponse, TerminalLifecyclePayload, TerminalLifecycleState, TerminalReplayGap,
+    TerminalSessionSummary, TerminalSignalRequest, TERMINAL_LIFECYCLE_EVENT,
 };
 
 #[cfg(feature = "desktop")]

@@ -355,7 +355,6 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod persist_dedup_tests {
     use super::*;

@@ -5,13 +5,14 @@
 //! the first value it sees; ControlPath is never overridden so a live master is reused, and
 //! ControlMaster=no stops this probe from becoming a new master.
 use super::runtime::{parse_fields, RemoteEnvironment, RemoteExecutor, RemotePlatform};
-use ferryx_terminal::shell::ShellCommandPlan;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_terminal::shell::ShellCommandPlan;
 use std::time::Duration;
 
 fn unsupported(message: impl Into<String>) -> IpcError {
-    IpcError::new(IpcErrorCode::Unsupported, message)
-        .with_details(serde_json::json!({ "code": ferryx_daemon_client::terminal::manual_ssh::CODE_UNSUPPORTED }))
+    IpcError::new(IpcErrorCode::Unsupported, message).with_details(
+        serde_json::json!({ "code": ferryx_daemon_client::terminal::manual_ssh::CODE_UNSUPPORTED }),
+    )
 }
 
 /// The user's connection, reduced to what a non-interactive upload may reuse.
@@ -317,7 +318,9 @@ fn environment_from(
     };
     Ok(RemoteEnvironment {
         os: match platform {
-            RemotePlatform::Windows => Some(ferryx_daemon_client::remote::machine_protocol::Platform::Windows),
+            RemotePlatform::Windows => {
+                Some(ferryx_daemon_client::remote::machine_protocol::Platform::Windows)
+            }
             RemotePlatform::Posix => match fields[1] {
                 "Darwin" => Some(ferryx_daemon_client::remote::machine_protocol::Platform::Macos),
                 "Linux" => Some(ferryx_daemon_client::remote::machine_protocol::Platform::Linux),

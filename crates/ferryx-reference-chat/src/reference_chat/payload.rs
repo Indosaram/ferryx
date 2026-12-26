@@ -387,11 +387,7 @@ fn part_id_of(part: &ReferencePart) -> Option<&str> {
 
 /// Stamp generation, turn, part and call identity onto payload refs this page can re-resolve.
 /// A part whose body is not uniquely present in `bytes` keeps no fetchable ref.
-pub fn bind_reference_payload_refs(
-    generation: &str,
-    bytes: &[u8],
-    turns: &mut [ReferenceTurn],
-) {
+pub fn bind_reference_payload_refs(generation: &str, bytes: &[u8], turns: &mut [ReferenceTurn]) {
     if !field_is_locator_safe(generation, false) {
         return;
     }

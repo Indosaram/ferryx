@@ -178,7 +178,8 @@ mod platform {
             foreground_group: group,
             argv: p.argv.unwrap_or_default(),
             executable: p.executable,
-            cwd: ferryx_foundation::util::process_cwd(p.pid).map(|c| c.to_string_lossy().into_owned()),
+            cwd: ferryx_foundation::util::process_cwd(p.pid)
+                .map(|c| c.to_string_lossy().into_owned()),
         }))
     }
 

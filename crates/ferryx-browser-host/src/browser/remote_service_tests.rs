@@ -685,7 +685,10 @@ async fn test_r1_r2_codec_unification_and_public_protocol_acceptance() {
     assert!(json_meta.contains(r#""streamId":1"#));
 
     // 4. Verify MAX_IMAGE_PIXELS is 4_000_000
-    assert_eq!(ferryx_browser::remote::browser_protocol::MAX_IMAGE_PIXELS, 4_000_000);
+    assert_eq!(
+        ferryx_browser::remote::browser_protocol::MAX_IMAGE_PIXELS,
+        4_000_000
+    );
     assert_eq!(super::remote_bridge_protocol::MAX_IMAGE_PIXELS, 4_000_000);
 
     service.unsubscribe(&b_1x1.browser_id, &sub);

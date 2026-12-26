@@ -35,8 +35,8 @@ use russh_sftp::protocol::{
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use ferryx_remote_core::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 pub use ferryx_daemon_client::remote::ssh_server::{SSH_CAPABILITY, SSH_TARGET};
+use ferryx_remote_core::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 
 /// File name of the persistent host key inside the remote data directory.
 pub const SSH_HOST_KEY_FILE: &str = "ssh_host_ed25519";
@@ -527,7 +527,11 @@ impl russh::server::Handler for SshSession {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let target = u16::try_from(port_to_connect).ok().and_then(|port| {
-            ferryx_remote_core::gateway_targets::validate_forward_target(Some(host_to_connect), port).ok()
+            ferryx_remote_core::gateway_targets::validate_forward_target(
+                Some(host_to_connect),
+                port,
+            )
+            .ok()
         });
         let Some((host, port)) = target else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;

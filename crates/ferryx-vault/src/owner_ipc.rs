@@ -34,11 +34,11 @@ use super::remote_lease::{
     sha256_hex, RemoteExecPin, RemoteExecPinStore, RemoteLeaseError, RemotePinParam,
 };
 use super::{cloud_run_secret, cloud_secrets};
+use crate::mcp_register::{self, McpAgent};
 use crate::vault_mcp::{mcp_error_to_ipc, set_agent_registration, SetMcpRequest};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_paired_host_runtime::client as paired_host_client;
 use ferryx_paired_host_runtime::service::PairedHostService;
-use crate::mcp_register::{self, McpAgent};
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 pub(crate) mod audit_sink;
 pub(crate) use audit_sink::BrokerAuditSink;

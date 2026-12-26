@@ -2268,4 +2268,3 @@ fn set_supervisor_id(request: &mut SupervisorLeaseRequest, supervisor_id: Option
     };
     *slot = supervisor_id;
 }
-

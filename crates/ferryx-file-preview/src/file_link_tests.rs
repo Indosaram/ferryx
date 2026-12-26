@@ -572,4 +572,3 @@ fn near_search_skips_hidden_dirs_dot_segments_and_shallow_or_home_ancestors() {
         None
     );
 }
-

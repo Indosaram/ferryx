@@ -11,8 +11,8 @@ use keyferryx_core::service::owner::ItemInput;
 use keyferryx_core::store::ItemKind;
 use uuid::Uuid;
 
-use ferryx_foundation::attach_identity::load_or_generate_attach_identity;
 use crate::broker_host::{VaultBrokerHost, VaultBrokerSlot};
+use ferryx_foundation::attach_identity::load_or_generate_attach_identity;
 
 #[cfg(unix)]
 use super::tests::find_printenv;

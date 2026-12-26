@@ -54,7 +54,10 @@ async fn failed_exchange(
             // Exact receipt is the signal: the native request is now in flight.
             // Virtual time proves the outer mutation deadline without wall-clock waits.
             tokio::time::pause();
-            tokio::time::advance(DaemonClient::<ConnectOnlyLifecycle>::PAIRED_MUTATION_OUTER_TIMEOUT).await;
+            tokio::time::advance(
+                DaemonClient::<ConnectOnlyLifecycle>::PAIRED_MUTATION_OUTER_TIMEOUT,
+            )
+            .await;
             done_rx.await.unwrap();
             tokio::time::resume();
         } else if let Some(bytes) = response {

@@ -2701,20 +2701,20 @@ fn publish_reference_provider(state: &RemoteGatewayState, session_id: &str, prov
             .as_ref(),
     )
     .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
-            session_id: session_id.into(),
-            state: "working".into(),
-            agent: Some("omo".into()),
-            provider_session: Some(crate::daemon::protocol::AgentProviderSession {
-                launcher: None,
-                key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
-                id: provider.into(),
-                transcript_path: None,
-            }),
-            detail: None,
-            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
+        session_id: session_id.into(),
+        state: "working".into(),
+        agent: Some("omo".into()),
+        provider_session: Some(crate::daemon::protocol::AgentProviderSession {
+            launcher: None,
+            key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+            id: provider.into(),
+            transcript_path: None,
+        }),
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+        outcome: None,
+        kind: None,
+    });
 }
 
 async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
@@ -2735,8 +2735,7 @@ async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
     let rotate_session = session_id.clone();
     let rotate = move || {
         crate::daemon::session_service::daemon_sessions(rotate_services.sessions.as_ref())
-            .publish_agent_state_for_test(
-            crate::daemon::agent_state::AgentState {
+            .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
                 session_id: rotate_session.clone(),
                 state: "working".into(),
                 agent: Some("omo".into()),
@@ -2750,8 +2749,7 @@ async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
                 origin: crate::daemon::protocol::AgentStateOrigin::Agent,
                 outcome: None,
                 kind: None,
-            },
-        );
+            });
     };
     let hook: Box<dyn Fn() + Send + Sync> = Box::new(rotate);
     let (on_screen, on_write) = match rotation {
@@ -5281,20 +5279,20 @@ async fn a_payload_route_returns_the_body_and_types_stale_missing_and_oversize()
             .as_ref(),
     )
     .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
-            session_id: fixture.session_id.clone(),
-            state: "idle".into(),
-            agent: Some("codex".into()),
-            provider_session: Some(crate::daemon::protocol::AgentProviderSession {
-                launcher: None,
-                key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
-                id: provider.into(),
-                transcript_path: Some(path_text.clone()),
-            }),
-            detail: None,
-            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
+        session_id: fixture.session_id.clone(),
+        state: "idle".into(),
+        agent: Some("codex".into()),
+        provider_session: Some(crate::daemon::protocol::AgentProviderSession {
+            launcher: None,
+            key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+            id: provider.into(),
+            transcript_path: Some(path_text.clone()),
+        }),
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+        outcome: None,
+        kind: None,
+    });
     let query = fixture.read_query(
         "codex",
         &fixture.daemon_epoch,
@@ -6348,15 +6346,15 @@ async fn a_phone_first_answer_on_a_claude_pane_needs_the_provider_wait_not_the_p
                     .as_ref(),
             )
             .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
-                    session_id: session_id.to_string(),
-                    state: word.into(),
-                    agent: None,
-                    provider_session: None,
-                    detail: None,
-                    origin,
-                    outcome: None,
-                    kind: None,
-                });
+                session_id: session_id.to_string(),
+                state: word.into(),
+                agent: None,
+                provider_session: None,
+                detail: None,
+                origin,
+                outcome: None,
+                kind: None,
+            });
         }
         let answer = durable_answer_body_for(
             &state,
@@ -6421,15 +6419,15 @@ async fn a_phone_first_answer_on_a_claude_pane_needs_the_provider_wait_not_the_p
             .as_ref(),
     )
     .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
-            session_id: session_id.to_string(),
-            state: "blocked".into(),
-            agent: None,
-            provider_session: None,
-            detail: None,
-            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
+        session_id: session_id.to_string(),
+        state: "blocked".into(),
+        agent: None,
+        provider_session: None,
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+        outcome: None,
+        kind: None,
+    });
 
     // And: the same answer, under its own request id.
     let answer = durable_answer_body_for(
@@ -6769,15 +6767,15 @@ async fn plain_shell_submit_guard_refuses_shell_and_allows_detected_agent() {
             .as_ref(),
     )
     .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
-            session_id: fixture.session_id.clone(),
-            state: "idle".into(),
-            agent: Some("droid".into()),
-            provider_session: None,
-            detail: None,
-            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
+        session_id: fixture.session_id.clone(),
+        state: "idle".into(),
+        agent: Some("droid".into()),
+        provider_session: None,
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+        outcome: None,
+        kind: None,
+    });
     let (status, body) = fixture
         .server
         .request(
@@ -6804,15 +6802,15 @@ async fn plain_shell_submit_guard_refuses_shell_and_allows_detected_agent() {
             .as_ref(),
     )
     .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
-            session_id: fixture.session_id.clone(),
-            state: "idle".into(),
-            agent: None,
-            provider_session: None,
-            detail: None,
-            origin: crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
-            outcome: None,
-            kind: None,
-        });
+        session_id: fixture.session_id.clone(),
+        state: "idle".into(),
+        agent: None,
+        provider_session: None,
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+        outcome: None,
+        kind: None,
+    });
     let (status, body) = fixture
         .server
         .request(

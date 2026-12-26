@@ -764,7 +764,10 @@ async fn capture_frame(
     )
     .await?;
     let background = cef_engine::page_background();
-    ferryx_foundation::blocking::run_blocking(move || Ok(page_jpeg(&result, background, quality, options)?)).await
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(page_jpeg(&result, background, quality, options)?)
+    })
+    .await
 }
 
 /// The captured page over `background`, within the viewer's bounds: a screen above 1x captures
@@ -1205,7 +1208,10 @@ mod tests {
             Err(refused())
         );
         let ipc = IpcError::from(refused());
-        assert_eq!(ipc.code, ferryx_foundation::ipc_error::IpcErrorCode::Unsupported);
+        assert_eq!(
+            ipc.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
+        );
         assert_eq!(ipc.details, Some(json!({ "reason": "tab_hidden" })));
         assert_eq!(
             cdp.expressions()
@@ -1352,7 +1358,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            ferryx_foundation::ipc_error::IpcError::from(error).code.to_string(),
+            ferryx_foundation::ipc_error::IpcError::from(error)
+                .code
+                .to_string(),
             "BROWSER_CREDENTIAL_BLOCKED"
         );
         assert!(!cdp
@@ -1658,7 +1666,10 @@ mod tests {
             BrowserError::AutomationUnsupported(super::super::limits::AutomationLimit::TabHidden)
         );
         let ipc = IpcError::from(error);
-        assert_eq!(ipc.code, ferryx_foundation::ipc_error::IpcErrorCode::Unsupported);
+        assert_eq!(
+            ipc.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
+        );
         assert_eq!(ipc.details, Some(json!({ "reason": "tab_hidden" })));
         assert!(cdp.methods().is_empty(), "no CDP call for a hidden tab");
 

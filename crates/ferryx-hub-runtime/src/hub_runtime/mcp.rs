@@ -7,8 +7,7 @@ pub const MCP_ROLE_RECHECK: std::time::Duration = std::time::Duration::from_secs
 
 /// Slower role recheck interval when no supervisor lease is configured on this machine,
 /// avoiding 5s IPC chatter against the daemon on single-machine hubs.
-pub const MCP_ROLE_RECHECK_UNLEASED: std::time::Duration =
-    std::time::Duration::from_secs(30);
+pub const MCP_ROLE_RECHECK_UNLEASED: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The daemon's `role` answer, `None` when the daemon cannot be asked (absent, older, or slow).
 pub async fn ask_daemon_role() -> Option<Value> {
@@ -173,9 +172,7 @@ pub async fn follow_mcp_role<A, Fut, S>(
 }
 
 /// The refusal a `role` answer means for the MCP process.
-pub fn mcp_role_refusal(
-    role: &Value,
-) -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+pub fn mcp_role_refusal(role: &Value) -> Option<ferryx_hub::supervisor::request::RequestFailure> {
     if let Some(code) = role["refusal"]["code"].as_str() {
         return Some(ferryx_hub::supervisor::request::RequestFailure::new(
             code,

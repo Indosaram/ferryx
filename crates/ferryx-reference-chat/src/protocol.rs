@@ -1,9 +1,9 @@
-use ferryx_worktree::WorktreeIdentity;
 pub use ferryx_daemon_client::remote::protocol::{
     RemoteActiveDesktopSelection, RemoteGridCursor, RemoteGridCursorVisualStyle, RemoteGridFrame,
     RemoteGridLine, RemoteGridRun, RemoteSessionAttention, RemoteTerminalTabInfo,
     RemoteWorktreeAttention,
 };
+use ferryx_worktree::WorktreeIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

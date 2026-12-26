@@ -489,7 +489,9 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
 /// [`request_daemon`] for an `agentControl` request already rendered to JSON. `required` gates it
 /// exactly as the typed path does.
 pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32) {
-    use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
+    use ferryx_daemon_client::daemon::protocol::{
+        DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION,
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = match connect_daemon().await {
         Ok(stream) => stream,
@@ -667,7 +669,8 @@ mod tests {
             json,
             r#"{"type":"agentControl","request":{"op":"send","sessionId":"s-1","text":"hi","requestId":"r"}}"#
         );
-        let back: ferryx_daemon_client::daemon::protocol::DaemonRequest = serde_json::from_str(&json).unwrap();
+        let back: ferryx_daemon_client::daemon::protocol::DaemonRequest =
+            serde_json::from_str(&json).unwrap();
         assert!(
             matches!(back, ferryx_daemon_client::daemon::protocol::DaemonRequest::AgentControl { request, host_id: None, .. } if request == AgentControlOp::Send { session_id: "s-1".into(), text: "hi".into(), request_id: Some("r".into()) })
         );

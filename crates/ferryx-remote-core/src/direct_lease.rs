@@ -28,9 +28,9 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::auth::{sign_challenge, MachineIdentity};
 use crate::billing::lease::{verify_lease, LeaseClaims};
 use crate::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
-use crate::auth::{sign_challenge, MachineIdentity};
 
 /// The host renews every six hours, so a 24 hour lease never lapses while the account is
 /// reachable. A six hour refresh interval is a refresh cadence only: it never extends the lease's
@@ -442,9 +442,7 @@ pub fn pinned_account_public_key_in(identity_dir: Option<&Path>) -> Option<Strin
 fn account_key_pin_path(identity_dir: Option<&Path>) -> Option<PathBuf> {
     match identity_dir {
         Some(dir) => Some(dir.join(ACCOUNT_KEY_PIN_FILE)),
-        None => {
-            crate::auth::canonical_remote_dir().map(|dir| dir.join(ACCOUNT_KEY_PIN_FILE))
-        }
+        None => crate::auth::canonical_remote_dir().map(|dir| dir.join(ACCOUNT_KEY_PIN_FILE)),
     }
 }
 
@@ -558,9 +556,7 @@ fn enrollment_path(identity_dir: Option<&Path>) -> Option<PathBuf> {
     // would let a scoped state (and its tests) pick up the developer's real enrollment.
     match identity_dir {
         Some(dir) => Some(dir.join(ACCOUNT_ENROLLMENT_FILE)).filter(|path| path.exists()),
-        None => {
-            crate::enroll_client::enrollment_record_path().filter(|path| path.exists())
-        }
+        None => crate::enroll_client::enrollment_record_path().filter(|path| path.exists()),
     }
 }
 

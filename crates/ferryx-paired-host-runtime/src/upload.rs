@@ -1,10 +1,10 @@
-use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 use crate::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::inventory::HostView;
-use ferryx_daemon_client::remote::machine_protocol as m;
-use ferryx_foundation::scoped_contracts::RunTarget;
 use base64::Engine as _;
+use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
+use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_foundation::scoped_contracts::RunTarget;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -44,9 +44,7 @@ pub async fn resolve_paired_host<L: DaemonLifecycle>(
 ) -> Result<HostView, IpcError> {
     let (dir, id) = (data_dir.to_path_buf(), workspace_id.to_string());
     let stored = ferryx_foundation::blocking::run_blocking(move || {
-        Ok(crate::projects::resolve_stored_project(
-            &dir, &id,
-        ))
+        Ok(crate::projects::resolve_stored_project(&dir, &id))
     })
     .await?
     .ok_or_else(|| {
@@ -144,7 +142,8 @@ where
         )
         .await
     } else {
-        let legacy_name = ferryx_foundation::util::legacy_safe_drop_file_name(&upload_id, file_name);
+        let legacy_name =
+            ferryx_foundation::util::legacy_safe_drop_file_name(&upload_id, file_name);
         upload_sequential_legacy(daemon, host, &upload_id, &legacy_name, &bytes, progress).await
     }
 }

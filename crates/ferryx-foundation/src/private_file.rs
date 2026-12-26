@@ -51,8 +51,7 @@ pub fn file_modes_are_enforced() -> bool {
 
         impl Drop for ProbeCleanup {
             fn drop(&mut self) {
-                let _ =
-                    std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
                 let _ = std::fs::remove_dir_all(&self.root);
             }
         }

@@ -6,14 +6,6 @@ use crate::{
     relay_mux,
     service::PairedHostService,
 };
-use ferryx_daemon_client::remote::machine_protocol as m;
-use ferryx_foundation::attach_identity::AttachIdentity;
-use ferryx_remote_core::{
-    resume_pipe::ResumeOwner,
-    session_transport::{
-        establish_session, serve_resumable_gateway, serve_secure_gateway, SessionTransport,
-    },
-};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -26,6 +18,14 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ferryx_daemon_client::remote::machine_protocol as m;
+use ferryx_foundation::attach_identity::AttachIdentity;
+use ferryx_remote_core::{
+    resume_pipe::ResumeOwner,
+    session_transport::{
+        establish_session, serve_resumable_gateway, serve_secure_gateway, SessionTransport,
+    },
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::{

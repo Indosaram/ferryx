@@ -74,6 +74,8 @@ mod tests {
             ws_id: "ws-1".into(),
             slug: "feat".into(),
         };
-        assert!(emit_worktree_changed("ws-1".into(), identity, WorktreeChangeKind::Updated).is_ok());
+        assert!(
+            emit_worktree_changed("ws-1".into(), identity, WorktreeChangeKind::Updated).is_ok()
+        );
     }
 }

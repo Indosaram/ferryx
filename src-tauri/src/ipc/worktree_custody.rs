@@ -7,14 +7,14 @@ use crate::ipc::{run_blocking, IpcError};
 use crate::worktree::checkpoint::WorktreeCheckpoint;
 #[cfg(feature = "desktop")]
 use crate::worktree::{RetirementPurgePreview, WorkspaceRegistry};
+#[cfg(feature = "desktop")]
+use ferryx_worktree::worktree_custody::unix_now_ms;
 pub use ferryx_worktree::worktree_custody::{
     worktree_checkpoint_create, worktree_checkpoint_delete, worktree_checkpoint_list,
     worktree_checkpoint_restore, worktree_preview_purge_retired, worktree_purge_retired,
     worktree_restore_retired, RetiredWorktreeRequest, WorktreeCheckpointCreateRequest,
     WorktreeCheckpointListRequest, WorktreeCheckpointRefRequest,
 };
-#[cfg(feature = "desktop")]
-use ferryx_worktree::worktree_custody::unix_now_ms;
 #[cfg(feature = "desktop")]
 use tauri::State;
 

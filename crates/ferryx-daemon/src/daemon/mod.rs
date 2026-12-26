@@ -1,7 +1,7 @@
 pub mod agent_extension;
 pub mod agent_hook_install;
-pub use ferryx_remote_gateway::daemon::agent_observer;
 pub use ferryx_daemon_client::daemon::agent_state;
+pub use ferryx_remote_gateway::daemon::agent_observer;
 pub mod browser_cli_endpoint;
 pub mod browser_command;
 pub mod client;
@@ -43,8 +43,8 @@ pub use ferryx_daemon_protocol::manifest;
 pub mod owner_admission;
 pub(crate) mod paired_ssh_panes;
 pub mod parent_notice;
-pub use ferryx_foundation::perf_counters;
 pub use ferryx_daemon_client::daemon::protocol;
+pub use ferryx_foundation::perf_counters;
 pub mod proxy;
 pub mod reaper;
 pub mod rescue;
@@ -67,25 +67,25 @@ pub use ferryx_terminal::session_lifecycle;
 pub mod session_service;
 pub mod sidebar_snapshot;
 pub mod split_journal;
+pub mod supervisor;
 pub mod tunnel_dispatch;
 #[cfg(all(test, unix))]
 mod tunnel_dispatch_tests;
-pub mod supervisor;
 #[cfg(feature = "hub")]
 pub use ferryx_hub_runtime::daemon::supervisor_lease_role;
-pub mod supervisor_windows;
-#[cfg(unix)]
-pub mod supervisor_linux;
 #[cfg(feature = "hub")]
 pub mod supervisor_lease_client;
+#[cfg(unix)]
+pub mod supervisor_linux;
+pub mod supervisor_windows;
 pub mod update_pending;
 pub use ferryx_remote_gateway::daemon::workspace_service;
-#[cfg(all(test, unix))]
-pub mod tunnel_forwarding;
 #[cfg(test)]
 pub mod recovery_consistency_tests;
 pub mod supervisor_peer;
 pub mod supervisor_peer_win;
+#[cfg(all(test, unix))]
+pub mod tunnel_forwarding;
 
 pub use ferryx_remote_gateway::machine_backend::MachineServices;
 

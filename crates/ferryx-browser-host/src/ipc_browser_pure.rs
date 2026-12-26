@@ -9,13 +9,13 @@ use std::sync::OnceLock;
 
 use base64::Engine as _;
 use ferryx_browser::browser::bridge::TrustedBridgeKind;
+#[cfg(feature = "desktop")]
+use ferryx_browser::browser::model::BrowserAutomationRequest;
 use ferryx_browser::browser::model::{
     BrowserAutomationAction, BrowserCookieEntry, BrowserDownloadRequest, BrowserEngine,
     BrowserOpenerLink, BrowserProfileId, BrowserSessionSummary, BrowserState, BrowserWaitCondition,
     CreateBrowserRequest, InstalledCookieImportBlock,
 };
-#[cfg(feature = "desktop")]
-use ferryx_browser::browser::model::BrowserAutomationRequest;
 use ferryx_browser::browser::{BrowserError, BrowserManager};
 use ferryx_browser_engine_protocol::{Command, ImeAction, KeyAction, MouseAction, MouseButton};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
@@ -2066,10 +2066,18 @@ mod pure_tests {
 
     #[test]
     fn webview2_private_profile_minimum_matches_the_documented_runtime() {
-        assert!(webview2_version_is_below_private_profile_minimum("100.0.1185.50"));
-        assert!(webview2_version_is_below_private_profile_minimum("101.0.1210.38"));
-        assert!(!webview2_version_is_below_private_profile_minimum("101.0.1210.39"));
-        assert!(!webview2_version_is_below_private_profile_minimum("130.0.2849.68"));
+        assert!(webview2_version_is_below_private_profile_minimum(
+            "100.0.1185.50"
+        ));
+        assert!(webview2_version_is_below_private_profile_minimum(
+            "101.0.1210.38"
+        ));
+        assert!(!webview2_version_is_below_private_profile_minimum(
+            "101.0.1210.39"
+        ));
+        assert!(!webview2_version_is_below_private_profile_minimum(
+            "130.0.2849.68"
+        ));
         assert!(webview2_version_is_below_private_profile_minimum("unknown"));
     }
 
@@ -2465,7 +2473,8 @@ mod pure_tests {
             .expires(OffsetDateTime::from_unix_timestamp(1_893_456_000).unwrap())
             .build();
 
-        let persisted = ferryx_browser::browser::state_cookies::PersistedCookie::from_cookie(&original);
+        let persisted =
+            ferryx_browser::browser::state_cookies::PersistedCookie::from_cookie(&original);
         assert_eq!(persisted.name, "session_token");
         assert_eq!(persisted.value, "secret123");
         assert_eq!(persisted.domain.as_deref(), Some("auth.example.com"));
@@ -2547,7 +2556,8 @@ mod pure_tests {
             error.details,
             Some(serde_json::json!({ "downloadRegistered": true, "downloadId": id }))
         );
-        let record = ferryx_browser::browser::download::get_download(&id).expect("failed record kept");
+        let record =
+            ferryx_browser::browser::download::get_download(&id).expect("failed record kept");
         assert_eq!(
             record.status,
             ferryx_browser::browser::download::DownloadStatus::Failed

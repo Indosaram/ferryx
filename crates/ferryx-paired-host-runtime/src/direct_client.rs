@@ -96,8 +96,10 @@ pub fn request_base(host: &HostView) -> Result<RequestBase, ClientError> {
         }
     }
     Ok(RequestBase {
-        url: Url::parse(&ferryx_remote_core::relay_url::live_relay_url(&host.host_id))
-            .map_err(|_| invalid())?,
+        url: Url::parse(&ferryx_remote_core::relay_url::live_relay_url(
+            &host.host_id,
+        ))
+        .map_err(|_| invalid())?,
         direct_epoch: None,
     })
 }
@@ -284,7 +286,8 @@ impl OfferTunnel for HostTunnel {
             if body.is_some() {
                 headers.push(("Content-Type", "application/json".to_owned()));
             }
-            let relay_origin = ferryx_remote_core::relay_url::live_relay_url(&self.host.relay_origin);
+            let relay_origin =
+                ferryx_remote_core::relay_url::live_relay_url(&self.host.relay_origin);
             let target = SecureTarget {
                 http,
                 host_id: &self.host.host_id,
@@ -390,9 +393,9 @@ async fn load_attempt_with_pinned(
             let (http, account_public_key) = auto_trust?;
             let enrollment_dir = dir.clone();
             let enrollment = ferryx_foundation::blocking::run_blocking(move || {
-                Ok(ferryx_remote_core::direct_lease::load_host_enrollment(Some(
-                    &enrollment_dir,
-                )))
+                Ok(ferryx_remote_core::direct_lease::load_host_enrollment(
+                    Some(&enrollment_dir),
+                ))
             })
             .await
             .ok()
@@ -444,12 +447,12 @@ async fn load_attempt_with_pinned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_remote_core::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
-    use ferryx_remote_core::peer_record::sign_peer_record;
     use crate::inventory::{AuthStatus, GrantScope};
-    use ferryx_foundation::scoped_contracts::Epoch;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ferryx_account::peer_record::test_support::*;
+    use ferryx_foundation::scoped_contracts::Epoch;
+    use ferryx_remote_core::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+    use ferryx_remote_core::peer_record::sign_peer_record;
     use std::time::Duration;
 
     const LIMIT: Duration = Duration::from_secs(15);
@@ -874,7 +877,8 @@ mod tests {
     /// A client data dir with an identity and an account enrollment pointing at `origin`.
     fn client_dir(origin: &str) -> (tempfile::TempDir, ferryx_remote_core::auth::MachineIdentity) {
         let dir = tempfile::tempdir().unwrap();
-        let identity = ferryx_remote_core::auth::load_or_generate_machine_identity(dir.path()).unwrap();
+        let identity =
+            ferryx_remote_core::auth::load_or_generate_machine_identity(dir.path()).unwrap();
         let record = AccountEnrollmentRecord {
             account_id: "acct-1".into(),
             machine_record_id: format!("rec-{}", identity.machine_id),
@@ -916,7 +920,8 @@ mod tests {
         let host = identity("host-m", 31);
         // Enrollment origin is only known after the account starts; the identity must exist first.
         let probe = tempfile::tempdir().unwrap();
-        let client = ferryx_remote_core::auth::load_or_generate_machine_identity(probe.path()).unwrap();
+        let client =
+            ferryx_remote_core::auth::load_or_generate_machine_identity(probe.path()).unwrap();
         let fx = spawn_account(&[
             ("user-1", &client.machine_id, &client.public_key),
             ("user-1", "host-m", &host.public_key),
@@ -1062,13 +1067,15 @@ mod tests {
         for code in ["HOST_UNAVAILABLE", "TIMEOUT", "CAPACITY_EXCEEDED"] {
             let host_answer = ClientError {
                 code: code.to_owned(),
-                machine_error: Some(Box::new(ferryx_daemon_client::remote::machine_protocol::MachineError {
-                    code: code.to_owned(),
-                    message: "host refused".to_owned(),
-                    retryable: false,
-                    request_id: String::new(),
-                    details: serde_json::Map::new(),
-                })),
+                machine_error: Some(Box::new(
+                    ferryx_daemon_client::remote::machine_protocol::MachineError {
+                        code: code.to_owned(),
+                        message: "host refused".to_owned(),
+                        retryable: false,
+                        request_id: String::new(),
+                        details: serde_json::Map::new(),
+                    },
+                )),
                 request_id: None,
                 ambiguous: false,
             };
@@ -1139,9 +1146,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let service = crate::service::PairedHostService::open_test_loopback(
-            root.path().join("inventory"),
-        );
+        let service =
+            crate::service::PairedHostService::open_test_loopback(root.path().join("inventory"));
 
         GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
         let epoch = GLOBAL_DIRECT_ROUTES

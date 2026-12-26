@@ -132,9 +132,7 @@ pub fn hook_targets() -> Vec<HookFileTarget> {
     hook_targets_with_env(|key| std::env::var_os(key))
 }
 
-pub fn hook_targets_with_env(
-    get_env: impl Fn(&str) -> Option<OsString>,
-) -> Vec<HookFileTarget> {
+pub fn hook_targets_with_env(get_env: impl Fn(&str) -> Option<OsString>) -> Vec<HookFileTarget> {
     let Some(home) = get_env("HOME")
         .filter(|value| !value.is_empty())
         .or_else(|| get_env("USERPROFILE").filter(|value| !value.is_empty()))

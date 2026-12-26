@@ -28,14 +28,14 @@ pub const NATIVE_TERMINAL_PRESENTATION_WAIT: std::time::Duration =
 /// until the previous one's receipt arrived. Emitting it lets the command return as soon as the
 /// PTY write lands, while the anchor still updates a moment later.
 pub const NATIVE_TERMINAL_INPUT_RECEIPT_EVENT: &str = "native_terminal_input_receipt";
-pub use crate::surface_host::{
-    NativeTerminalMemoryReceipt, NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
-};
 use crate::composition::{CellMetrics, LogicalBounds, SurfaceCompositionLayout};
 use crate::input::NativeTerminalInput;
 use crate::snapshot_slot::{PresentedFrame, SnapshotSlot};
 use crate::surface_host::{
     NativeTerminalBoundsRequest, NativeTerminalSurfaceHostState, NativeTerminalSurfaceReceipt,
+};
+pub use crate::surface_host::{
+    NativeTerminalMemoryReceipt, NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
 };
 use crate::wheel::TerminalWheelOutcome;
 #[cfg(test)]
@@ -1240,8 +1240,7 @@ async fn probe_native_renderer(state: &NativeTerminalSurfaceHostState) -> Result
 /// the first pane on a driverless host attaches before any surface was configured, so its
 /// bounds update is where it learns the native renderer can never present.
 fn check_native_surface_presentation() -> Result<(), IpcError> {
-    crate::renderer::gpu_context::GpuContext::check_surface_presentation()
-        .map_err(IpcError::from)
+    crate::renderer::gpu_context::GpuContext::check_surface_presentation().map_err(IpcError::from)
 }
 
 struct NativeTerminalAttachParams {
@@ -1474,9 +1473,7 @@ fn replay_request_cursor(resident: Option<Option<u64>>, explicit: Option<String>
 }
 
 fn font_metrics_for_bounds(bounds: LogicalBounds) -> CellMetrics {
-    crate::renderer::font_manager::derived_cell_metrics_for_scale(
-        bounds.scale_factor,
-    )
+    crate::renderer::font_manager::derived_cell_metrics_for_scale(bounds.scale_factor)
 }
 
 pub async fn native_terminal_detach<R: Runtime, L: DaemonLifecycle, FForget>(
@@ -2131,17 +2128,13 @@ pub async fn dispatch_native_terminal_receipt<R: Runtime>(
     let surface_window = window.clone();
     let (sender, receiver) = oneshot::channel();
     let session_id_clone = session_id.to_string();
-    if let Err(error) =
-        crate::surface_host::dispatch_main_thread_receipt(&window, move || {
-            let result = state_inner
-                .get_receipt(&surface_window, &session_id_clone)
-                .map(|receipt| {
-                    into_bound_ipc_receipt(&state_inner, session_id_clone.clone(), receipt)
-                })
-                .map_err(|error| IpcError::internal(error.to_string()));
-            let _ = sender.send(result);
-        })
-    {
+    if let Err(error) = crate::surface_host::dispatch_main_thread_receipt(&window, move || {
+        let result = state_inner
+            .get_receipt(&surface_window, &session_id_clone)
+            .map(|receipt| into_bound_ipc_receipt(&state_inner, session_id_clone.clone(), receipt))
+            .map_err(|error| IpcError::internal(error.to_string()));
+        let _ = sender.send(result);
+    }) {
         let degraded = state.degraded_receipt(session_id);
         let degraded_receipt = into_bound_ipc_receipt(state, session_id.to_string(), degraded);
         let mut details_map = match serde_json::to_value(&degraded_receipt) {
@@ -2446,15 +2439,7 @@ pub fn native_scroll_outcome<T: TerminalEngine>(
                 }
             };
             let rows = (*rows).clamp(isize::from(i16::MIN), isize::from(i16::MAX)) as i16;
-            crate::wheel::compute_wheel_outcome(
-                term,
-                bounds,
-                cell_metrics,
-                lx,
-                ly,
-                rows,
-                modifiers,
-            )
+            crate::wheel::compute_wheel_outcome(term, bounds, cell_metrics, lx, ly, rows, modifiers)
         }
         _ => Ok(TerminalWheelOutcome::ScrollViewport(
             behavior.to_scroll_viewport(),
@@ -2497,9 +2482,7 @@ pub async fn native_terminal_scroll<R: Runtime, L: DaemonLifecycle>(
             wrote_pty = true;
         }
         TerminalWheelOutcome::ScrollViewport(v_behavior) => {
-            if let Err(err) =
-                scroll_attached_native_terminal(state, &session_id, v_behavior)
-            {
+            if let Err(err) = scroll_attached_native_terminal(state, &session_id, v_behavior) {
                 return Err(IpcError::internal(err.to_string()));
             }
         }
@@ -3375,7 +3358,9 @@ mod paste_chunk_tests {
                     if call == 1 {
                         Ok(())
                     } else {
-                        Err(IpcError::from(ferryx_terminal_runtime::PasteChunkError::Unknown))
+                        Err(IpcError::from(
+                            ferryx_terminal_runtime::PasteChunkError::Unknown,
+                        ))
                     }
                 }
             },
@@ -4096,8 +4081,7 @@ pub async fn native_terminal_mouse<R: Runtime, L: DaemonLifecycle>(
     let event = authoritative_mouse_event(&event, &bounds, &cell_metrics)
         .map_err(|error| IpcError::internal(error.to_string()))?;
 
-    let tracking =
-        mouse_tracking_enabled_for_attached_session(state, &session_id).unwrap_or(false);
+    let tracking = mouse_tracking_enabled_for_attached_session(state, &session_id).unwrap_or(false);
 
     let (perform_selection, perform_tracking) = native_mouse_routes(tracking, &event);
 
@@ -4114,9 +4098,7 @@ pub async fn native_terminal_mouse<R: Runtime, L: DaemonLifecycle>(
     }
 
     if perform_selection {
-        if let Err(err) =
-            select_attached_native_terminal_with_mouse(state, &session_id, &event)
-        {
+        if let Err(err) = select_attached_native_terminal_with_mouse(state, &session_id, &event) {
             return Err(IpcError::internal(err.to_string()));
         }
 
@@ -4388,7 +4370,6 @@ fn into_bound_ipc_receipt(
     result
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4428,11 +4409,14 @@ mod tests {
     #[tokio::test]
     async fn native_attach_reports_renderer_unavailable_when_no_gpu_adapter_exists() {
         // Given a host where every GPU adapter request fails.
-        let _no_gpu = crate::renderer::gpu_context::GpuContext::force_adapter_unavailable_for_test();
+        let _no_gpu =
+            crate::renderer::gpu_context::GpuContext::force_adapter_unavailable_for_test();
         let root = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_builder()
-            .manage(Arc::new(DaemonClient::<ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle>::new_with_socket(
-                root.path().join("no-gpu-daemon"),
+            .manage(Arc::new(DaemonClient::<
+                ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+            >::new_with_socket(
+                root.path().join("no-gpu-daemon")
             )))
             .manage(NativeTerminalSurfaceHostState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -4442,7 +4426,12 @@ mod tests {
         let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        let error = native_terminal_attach_command::<_, ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle, _, _>(
+        let error = native_terminal_attach_command::<
+            _,
+            ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+            _,
+            _,
+        >(
             window.as_ref().window(),
             "no-gpu-session".into(),
             None,
@@ -4482,7 +4471,8 @@ mod tests {
             IpcError::from(NativeTerminalError::GpuPipelineError("x".into())).code,
             IpcErrorCode::InternalError
         );
-        let _no_gpu = crate::renderer::gpu_context::GpuContext::force_adapter_unavailable_for_test();
+        let _no_gpu =
+            crate::renderer::gpu_context::GpuContext::force_adapter_unavailable_for_test();
         assert!(matches!(
             crate::renderer::gpu_context::GpuContext::new(),
             Err(NativeTerminalError::GpuAdapterUnavailable(_))
@@ -4496,9 +4486,11 @@ mod tests {
             name: "llvmpipe".into(),
             ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Gl)
         };
-        let (error, _reset) = crate::renderer::gpu_context::GpuContext::latch_surface_unsupported_for_test(
-            &[], &adapter_info,
-        );
+        let (error, _reset) =
+            crate::renderer::gpu_context::GpuContext::latch_surface_unsupported_for_test(
+                &[],
+                &adapter_info,
+            );
 
         // Then the frame error itself is the typed fallback code, not an internal error.
         assert!(error
@@ -4521,13 +4513,17 @@ mod tests {
     async fn native_attach_reports_renderer_unavailable_when_surface_cannot_present() {
         // Given an adapter that exists but whose window surface proved it cannot present.
         let adapter_info = wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan);
-        let (_error, _reset) = crate::renderer::gpu_context::GpuContext::latch_surface_unsupported_for_test(
-            &[wgpu::TextureFormat::Rgba16Float], &adapter_info,
-        );
+        let (_error, _reset) =
+            crate::renderer::gpu_context::GpuContext::latch_surface_unsupported_for_test(
+                &[wgpu::TextureFormat::Rgba16Float],
+                &adapter_info,
+            );
         let root = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_builder()
-            .manage(Arc::new(DaemonClient::<ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle>::new_with_socket(
-                root.path().join("no-surface-daemon"),
+            .manage(Arc::new(DaemonClient::<
+                ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+            >::new_with_socket(
+                root.path().join("no-surface-daemon")
             )))
             .manage(NativeTerminalSurfaceHostState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -4537,7 +4533,12 @@ mod tests {
         let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        let error = native_terminal_attach_command::<_, ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle, _, _>(
+        let error = native_terminal_attach_command::<
+            _,
+            ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+            _,
+            _,
+        >(
             window.as_ref().window(),
             "no-surface-session".into(),
             None,
@@ -4635,9 +4636,7 @@ mod tests {
 
     #[test]
     fn scrolling_after_a_completed_pass_rearms_idle_compression() {
-        use crate::compression::{
-            COMPRESSION_IDLE_DELAY, COMPRESSION_STEP_INTERVAL,
-        };
+        use crate::compression::{COMPRESSION_IDLE_DELAY, COMPRESSION_STEP_INTERVAL};
         use ferryx_native_vt::{CompressionScheduler, CompressionStep};
         use futures_util::FutureExt as _;
         let state = NativeTerminalSurfaceHostState::default();
@@ -4850,7 +4849,9 @@ mod tests {
             listener
         };
         let app = tauri::test::mock_builder()
-            .manage(Arc::new(DaemonClient::<ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle>::new_with_socket(path)))
+            .manage(Arc::new(DaemonClient::<
+                ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+            >::new_with_socket(path)))
             .manage(NativeTerminalSurfaceHostState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -4881,7 +4882,12 @@ mod tests {
             };
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(120),
-                native_terminal_attach_command::<_, ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle, _, _>(
+                native_terminal_attach_command::<
+                    _,
+                    ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+                    _,
+                    _,
+                >(
                     attach_window.as_ref().window(),
                     "qa-existing-session".into(),
                     None,
@@ -4945,7 +4951,9 @@ mod tests {
             listener
         };
         let app = tauri::test::mock_builder()
-            .manage(Arc::new(DaemonClient::<ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle>::new_with_socket(path)))
+            .manage(Arc::new(DaemonClient::<
+                ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+            >::new_with_socket(path)))
             .manage(NativeTerminalSurfaceHostState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -4989,16 +4997,18 @@ mod tests {
             let mut line = String::new();
             // 1. Handshake
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
-            let hs_resp = serde_json::to_string(&ferryx_daemon_client::daemon::protocol::DaemonResponse::HandshakeOk {
-                version: ferryx_daemon_client::daemon::protocol::DAEMON_PROTOCOL_VERSION,
-                pid: 12345,
-                epoch: 7,
-                binary_path: None,
-                binary_mtime_ms: None,
-                daemon_version: None,
-                capabilities: Vec::new(),
-                admission_time_unix_ms: None,
-            })
+            let hs_resp = serde_json::to_string(
+                &ferryx_daemon_client::daemon::protocol::DaemonResponse::HandshakeOk {
+                    version: ferryx_daemon_client::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+                    pid: 12345,
+                    epoch: 7,
+                    binary_path: None,
+                    binary_mtime_ms: None,
+                    daemon_version: None,
+                    capabilities: Vec::new(),
+                    admission_time_unix_ms: None,
+                },
+            )
             .unwrap()
                 + "\n";
             write_half.write_all(hs_resp.as_bytes()).await.unwrap();
@@ -5008,7 +5018,8 @@ mod tests {
                 if reader.read_line(&mut line).await.unwrap() == 0 {
                     return;
                 }
-                let request: ferryx_daemon_client::daemon::protocol::DaemonRequest = serde_json::from_str(&line).unwrap();
+                let request: ferryx_daemon_client::daemon::protocol::DaemonRequest =
+                    serde_json::from_str(&line).unwrap();
                 let response = match request {
                     ferryx_daemon_client::daemon::protocol::DaemonRequest::SetSessionVisibility { .. } => {
                         ferryx_daemon_client::daemon::protocol::DaemonResponse::SetSessionVisibilityOk
@@ -5025,7 +5036,10 @@ mod tests {
                     },
                     other => panic!("unexpected daemon request: {other:?}"),
                 };
-                let is_error = matches!(response, ferryx_daemon_client::daemon::protocol::DaemonResponse::Error { .. });
+                let is_error = matches!(
+                    response,
+                    ferryx_daemon_client::daemon::protocol::DaemonResponse::Error { .. }
+                );
                 let reply = serde_json::to_string(&response).unwrap() + "\n";
                 write_half.write_all(reply.as_bytes()).await.unwrap();
                 write_half.flush().await.unwrap();
@@ -5053,7 +5067,12 @@ mod tests {
         };
 
         let action = async {
-            let res = native_terminal_attach_command::<_, ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle, _, _>(
+            let res = native_terminal_attach_command::<
+                _,
+                ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
+                _,
+                _,
+            >(
                 attach_window.as_ref().window(),
                 session_id.into(),
                 None,

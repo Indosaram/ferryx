@@ -476,9 +476,9 @@ async fn vault_item(
     let reply = ferryx_daemon_client::daemon::client::DaemonClient::<
         ferryx_daemon_client::daemon::client::RegisteredLifecycle,
     >::new()
-        .send_request_one_shot(DaemonRequest::VaultOwnerV1 { op })
-        .await
-        .map_err(|error| error.message)?;
+    .send_request_one_shot(DaemonRequest::VaultOwnerV1 { op })
+    .await
+    .map_err(|error| error.message)?;
     match reply {
         DaemonResponse::VaultOwnerV1Ok { result } => {
             let value = result["value"]

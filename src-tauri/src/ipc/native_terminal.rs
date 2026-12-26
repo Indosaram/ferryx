@@ -7,6 +7,12 @@ use crate::ipc::IpcError;
 use crate::native_terminal::surface_host::NativeTerminalSurfaceHostState;
 use crate::native_terminal::{MouseEvent, NativeTerminalInput};
 
+#[allow(unused_imports)]
+pub(crate) use ferryx_native_terminal_host::ipc_native_terminal::{
+    authoritative_mouse_event, bracket_completion, is_paste_interrupting_control,
+    write_control_past_pending_paste, write_native_paste, write_native_paste_chunked, ActivePaste,
+    ActivePasteGuard, PendingPasteGuard, NATIVE_PASTE_CHUNK_BYTES,
+};
 pub use ferryx_native_terminal_host::ipc_native_terminal::{
     classify_clipboard_content, classify_linux_clipboard, classify_windows_clipboard,
     copy_attached_native_selection, cursor_for_attached_native_terminal,
@@ -20,22 +26,16 @@ pub use ferryx_native_terminal_host::ipc_native_terminal::{
     scrollbar_for_attached_native_terminal, search_attached_native_terminal,
     select_attached_native_terminal, select_attached_native_terminal_with_mouse,
     select_linux_clipboard_backend, send_native_terminal_input_with_stage_logging,
-    send_native_terminal_input_with_writer, write_linux_clipboard_with_runner, LinuxClipboardBackend, NativeTerminalAttachReceipt,
-    NativeTerminalBoundsReceipt, NativeTerminalClipboardContent, NativeTerminalCursorReceipt,
-    NativeTerminalLineReceipt, NativeTerminalLogicalRect, NativeTerminalMemoryReceipt,
-    NativeTerminalMouseReceipt, NativeTerminalScrollBehavior, NativeTerminalScrollbarReceipt,
-    NativeTerminalSearchMatch, NativeTerminalSearchResult, NativeTerminalSelectMode,
-    NativeTerminalSelectionRange, NativeTerminalSelectionReceipt, NativeTerminalViewerReceipt,
-    NativeTerminalWheelContext, CF_BITMAP_ID, CF_DIBV5_ID, CF_DIB_ID, CF_HDROP_ID, CF_TEXT_ID,
-    CF_UNICODETEXT_ID, NATIVE_TERMINAL_INPUT_RECEIPT_EVENT,
-    NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT, NATIVE_TERMINAL_PRESENTATION_WAIT,
-    NATIVE_TERMINAL_RECEIPT_TIMEOUT,
-};
-#[allow(unused_imports)]
-pub(crate) use ferryx_native_terminal_host::ipc_native_terminal::{
-    authoritative_mouse_event, bracket_completion, is_paste_interrupting_control,
-    write_control_past_pending_paste, write_native_paste, write_native_paste_chunked, ActivePaste,
-    ActivePasteGuard, PendingPasteGuard, NATIVE_PASTE_CHUNK_BYTES,
+    send_native_terminal_input_with_writer, write_linux_clipboard_with_runner,
+    LinuxClipboardBackend, NativeTerminalAttachReceipt, NativeTerminalBoundsReceipt,
+    NativeTerminalClipboardContent, NativeTerminalCursorReceipt, NativeTerminalLineReceipt,
+    NativeTerminalLogicalRect, NativeTerminalMemoryReceipt, NativeTerminalMouseReceipt,
+    NativeTerminalScrollBehavior, NativeTerminalScrollbarReceipt, NativeTerminalSearchMatch,
+    NativeTerminalSearchResult, NativeTerminalSelectMode, NativeTerminalSelectionRange,
+    NativeTerminalSelectionReceipt, NativeTerminalViewerReceipt, NativeTerminalWheelContext,
+    CF_BITMAP_ID, CF_DIBV5_ID, CF_DIB_ID, CF_HDROP_ID, CF_TEXT_ID, CF_UNICODETEXT_ID,
+    NATIVE_TERMINAL_INPUT_RECEIPT_EVENT, NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
+    NATIVE_TERMINAL_PRESENTATION_WAIT, NATIVE_TERMINAL_RECEIPT_TIMEOUT,
 };
 
 #[tauri::command]
@@ -418,7 +418,8 @@ pub async fn cmd_native_terminal_line_at<R: Runtime>(
 pub async fn cmd_native_terminal_clipboard_content<R: Runtime>(
     window: tauri::Window<R>,
 ) -> Result<NativeTerminalClipboardContent, IpcError> {
-    ferryx_native_terminal_host::ipc_native_terminal::native_terminal_clipboard_content(window).await
+    ferryx_native_terminal_host::ipc_native_terminal::native_terminal_clipboard_content(window)
+        .await
 }
 
 #[cfg(test)]

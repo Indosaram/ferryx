@@ -1,11 +1,11 @@
 use crate::daemon::protocol::{
     AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin, AgentStateWireSource,
 };
-use ferryx_terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
 use ferryx_core::protocol_kernels::{
     resolve_agent_state, AgentActivity, AgentStateEffect, AgentStateInput, ProgramReport,
     ProgramReportState,
 };
+use ferryx_terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -288,11 +288,7 @@ impl AgentStateHub {
 
     /// Publishes an agent's own report together with the action it named. `None` (or blank)
     /// keeps the previously reported action: a state change without one did not undo it.
-    pub fn publish_canonical_with_action(
-        &self,
-        state: AgentState,
-        last_action: Option<String>,
-    ) {
+    pub fn publish_canonical_with_action(&self, state: AgentState, last_action: Option<String>) {
         self.publish_report(state, last_action, false);
     }
 
@@ -343,11 +339,7 @@ impl AgentStateHub {
 
     /// Records, ahead of `publish_legacy`, whether a predecessor's frame marked its provider
     /// session as read from the launch arguments. `None` clears the mark.
-    pub fn note_launch_argv(
-        &self,
-        session_id: &str,
-        provider: Option<&AgentProviderSession>,
-    ) {
+    pub fn note_launch_argv(&self, session_id: &str, provider: Option<&AgentProviderSession>) {
         let retained = self.retained.lock();
         // A conversation learned here stays learned when a peer only read it from the arguments.
         let learned = retained.get(session_id).is_some_and(|state| {
@@ -386,11 +378,7 @@ impl AgentStateHub {
     ///
     /// Returns `false` for a removed session, a changed expectation, or a cleared publication; the
     /// caller then re-reads, because a correction is never applied to state it did not observe.
-    pub fn correct_identity(
-        &self,
-        session_id: &str,
-        correction: IdentityCorrection,
-    ) -> bool {
+    pub fn correct_identity(&self, session_id: &str, correction: IdentityCorrection) -> bool {
         let mut retained = self.retained.lock();
         let Some(previous) = retained.get(session_id) else {
             return false;
@@ -1007,7 +995,6 @@ mod tests {
 
     #[test]
     fn an_id_from_the_launch_arguments_never_replaces_a_learned_one() {
-
         let hub = Arc::new(AgentStateHub::new(8));
         let learned = |session: &str| {
             hub.publish_canonical(AgentState {
@@ -1078,7 +1065,6 @@ mod tests {
 
     #[test]
     fn a_paired_hosts_launch_argument_mark_lasts_until_an_unmarked_frame_confirms_the_id() {
-
         let hub = Arc::new(AgentStateHub::new(8));
         let mut updates = hub.subscribe("s1").receiver;
         let frame = AgentState {

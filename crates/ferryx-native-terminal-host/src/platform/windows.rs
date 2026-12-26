@@ -24,12 +24,8 @@ use raw_window_handle::{
 };
 use tauri::{Runtime, Window};
 
-use crate::child_surface::{
-    ChildSurfaceGeometry, ChildSurfaceVisibility, GeometryLatch,
-};
-use crate::composition::{
-    CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor,
-};
+use crate::child_surface::{ChildSurfaceGeometry, ChildSurfaceVisibility, GeometryLatch};
+use crate::composition::{CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor};
 use crate::error::NativeTerminalError;
 
 type Hwnd = *mut c_void;

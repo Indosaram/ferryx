@@ -6,11 +6,11 @@ use crate::path_select::{
     confirm_attach_origin, resolve_attach_base_origin, select_and_reuse_channel, AttachPath,
     CandidatePath, GLOBAL_SESSION_ATTACH_ORIGINS, PATH_PROBE_DEADLINE,
 };
+use ferryx_foundation::attach_identity::AttachIdentity;
 use ferryx_remote_core::attach_client::{
     attach_opaque_session, load_or_generate_client_attach_identity,
 };
 use ferryx_remote_core::attach_crypto::{AttachError, SecureStream, WebSocketByteStream};
-use ferryx_foundation::attach_identity::AttachIdentity;
 
 pub type RelayAttachedStream =
     SecureStream<WebSocketByteStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>;
@@ -224,10 +224,7 @@ pub(super) fn candidate_names_expected_machine_for_test(
 /// a refused candidate. Nothing in the attach path therefore calls this helper; it is the
 /// test-visible statement of that one rule, used by the tests here and in `path_select`.
 #[cfg(any(test, feature = "test-support"))]
-pub fn eligible_candidates(
-    candidates: &[CandidatePath],
-    machine_id: &str,
-) -> Vec<CandidatePath> {
+pub fn eligible_candidates(candidates: &[CandidatePath], machine_id: &str) -> Vec<CandidatePath> {
     candidates
         .iter()
         .filter(|candidate| candidate_names_expected_machine(candidate, machine_id))
@@ -474,7 +471,8 @@ pub async fn attach_paired_session_with_candidates_and_path(
         DIRECT_ATTACH_SESSION_ID
     };
 
-    let (stream, _, _) = ferryx_remote_core::tcp_keepalive::connect_relay_websocket(url, None).await?;
+    let (stream, _, _) =
+        ferryx_remote_core::tcp_keepalive::connect_relay_websocket(url, None).await?;
     let attached = attach_handshake(
         stream,
         &identity,

@@ -90,7 +90,9 @@ pub fn main() -> std::process::ExitCode {
     // Before the generic `supervisor` dispatch: `supervisor engine` has its own parser.
     if group == Some("supervisor") && args.get(2).is_some_and(|arg| arg == "engine") {
         #[cfg(feature = "hub")]
-        std::process::exit(crate::cli::supervisor_engine::run_supervisor_engine_cli(&args));
+        std::process::exit(crate::cli::supervisor_engine::run_supervisor_engine_cli(
+            &args,
+        ));
         #[cfg(not(feature = "hub"))]
         {
             eprintln!("HUB_FEATURE_NOT_COMPILED: supervisor requires the hub feature");

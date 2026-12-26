@@ -29,7 +29,10 @@ pub async fn cmd_default_browser_status() -> Result<DefaultBrowserStatus, IpcErr
 
 /// Registers Ferryx with the OS and asks it to become the default browser.
 pub async fn cmd_default_browser_make_default() -> Result<MakeDefaultOutcome, IpcError> {
-    ferryx_foundation::blocking::run_blocking(|| default_browser::make_default().map_err(IpcError::internal)).await
+    ferryx_foundation::blocking::run_blocking(|| {
+        default_browser::make_default().map_err(IpcError::internal)
+    })
+    .await
 }
 
 /// Drains the inbound URLs queued since the last call. The UI calls it on start and on every

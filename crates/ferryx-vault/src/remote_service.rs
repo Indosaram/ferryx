@@ -327,7 +327,8 @@ mod tests {
         let master = std::sync::Arc::new(ScriptedDenyingMaster);
         let service = RemoteVaultService::start(
             runtime,
-            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap(),
+            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path())
+                .unwrap(),
             "remote-box".to_owned(),
             master,
         )
@@ -393,7 +394,8 @@ mod tests {
         std::fs::create_dir_all(&runtime).unwrap();
         let service = RemoteVaultService::start(
             runtime,
-            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap(),
+            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path())
+                .unwrap(),
             "remote-box".to_owned(),
             std::sync::Arc::new(ScriptedDenyingMaster),
         )

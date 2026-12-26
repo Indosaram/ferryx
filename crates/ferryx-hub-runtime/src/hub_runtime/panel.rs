@@ -347,8 +347,7 @@ pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
 
 /// Last published lifecycle model. Reconnection still reads SQLite through the lifecycle API;
 /// this slot only suppresses unchanged republication, just like `PR_LANE`.
-pub static PANEL_LANES: BotSlot<ferryx_hub::lanes::lifecycle::LaneLifecycleModel> =
-    BotSlot::new();
+pub static PANEL_LANES: BotSlot<ferryx_hub::lanes::lifecycle::LaneLifecycleModel> = BotSlot::new();
 
 /// Publishes rows with their canonical worktree identity, PR and effective lifecycle state.
 /// `panel.prs` keeps its existing PR-list shape for desktop and phone consumers. The model carries

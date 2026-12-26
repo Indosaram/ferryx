@@ -713,8 +713,8 @@ fn write_reference_staged_file(path: &Path, bytes: &[u8]) -> std::io::Result<std
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_foundation::scoped_contracts::AttachmentMediaType;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use ferryx_foundation::scoped_contracts::AttachmentMediaType;
     use sha2::{Digest, Sha256};
 
     // rs-files-routes-r6-1

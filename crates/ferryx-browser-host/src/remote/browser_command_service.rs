@@ -20,9 +20,7 @@ fn forward_code(code: &str) -> String {
 /// The wire error a browser refusal travels as on the daemon socket. The code keeps the
 /// typed names the browser backend already uses, so a caller can tell a forbidden command
 /// from a missing browser without parsing the message.
-pub fn browser_error_response(
-    error: super::browser_backend::RemoteBrowserError,
-) -> DaemonResponse {
+pub fn browser_error_response(error: super::browser_backend::RemoteBrowserError) -> DaemonResponse {
     use super::browser_backend::RemoteBrowserError as E;
     let code = match &error {
         E::Unavailable(_) => "BROWSER_UNAVAILABLE",
@@ -349,7 +347,8 @@ mod tests {
             host("h-2", "maho-mac", "m-2"),
         ];
         for name in ["h-2", "maho-mac", "m-2"] {
-            let found = ferryx_paired_host_runtime::host_ref::resolve_host(&known, name).expect(name);
+            let found =
+                ferryx_paired_host_runtime::host_ref::resolve_host(&known, name).expect(name);
             assert_eq!(found.host_id, "h-2", "{name}");
         }
         assert!(ferryx_paired_host_runtime::host_ref::resolve_host(&known, "nobody").is_err());

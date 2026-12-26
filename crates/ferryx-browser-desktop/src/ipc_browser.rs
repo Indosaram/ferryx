@@ -2,20 +2,21 @@ use crate::browser::{
     browser_find_script, browser_guest_bridge_script, browser_media_control_script_at,
     cookie_from_imported, download_url_to_path, parse_browser_find_callback,
     parse_browser_guest_action, parse_cookie_file, BrowserAutomationAction,
-    BrowserAutomationRequest, BrowserAutomationSnapshot, BrowserDialogEntry, BrowserDialogHandleRequest, BrowserDialogPolicyRequest,
-    BrowserDownloadRequest, BrowserDownloadRequestedPayload, BrowserElementPickedPayload,
-    BrowserError, BrowserFindResult, BrowserGuestAction, BrowserLinkClickedPayload, BrowserManager,
-    BrowserMediaControlResult, BrowserOpenRequestedPayload, BrowserPageFocusedPayload,
-    BrowserProfileId, BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
+    BrowserAutomationRequest, BrowserAutomationSnapshot, BrowserDialogEntry,
+    BrowserDialogHandleRequest, BrowserDialogPolicyRequest, BrowserDownloadRequest,
+    BrowserDownloadRequestedPayload, BrowserElementPickedPayload, BrowserError, BrowserFindResult,
+    BrowserGuestAction, BrowserLinkClickedPayload, BrowserManager, BrowserMediaControlResult,
+    BrowserOpenRequestedPayload, BrowserPageFocusedPayload, BrowserProfileId,
+    BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
     BrowserStateChangedPayload, CreateBrowserRequest, ImportBrowserCookiesRequest,
     ImportBrowserCookiesResult, ImportInstalledBrowserCookiesRequest,
-    ImportInstalledBrowserCookiesResult, LogicalRect,
-    MediaControlAction, SnapshotOptions, BROWSER_CLEAR_FIND_SCRIPT,
-    BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT, BROWSER_LINK_CLICKED_EVENT,
-    BROWSER_OPEN_REQUESTED_EVENT, BROWSER_PAGE_FOCUSED_EVENT, BROWSER_SHORTCUT_REQUESTED_EVENT,
+    ImportInstalledBrowserCookiesResult, LogicalRect, MediaControlAction, SnapshotOptions,
+    BROWSER_CLEAR_FIND_SCRIPT, BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT,
+    BROWSER_LINK_CLICKED_EVENT, BROWSER_OPEN_REQUESTED_EVENT, BROWSER_PAGE_FOCUSED_EVENT,
+    BROWSER_SHORTCUT_REQUESTED_EVENT,
 };
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use base64::Engine;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tauri::webview::PageLoadEvent;
@@ -5503,7 +5504,10 @@ async fn install_bundled_engine<R: tauri::Runtime>(
 ) -> Result<Option<std::path::PathBuf>, IpcError> {
     let data_dir = engine_data_dir(app)?;
     let resource_dir = app.path().resource_dir().map_err(|error| {
-        IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::IoError, error.to_string())
+        IpcError::new(
+            ferryx_foundation::ipc_error::IpcErrorCode::IoError,
+            error.to_string(),
+        )
     })?;
     let dir: Option<std::path::PathBuf> = ferryx_foundation::blocking::run_blocking(move || {
         install(&data_dir, &resource_dir, ENGINE_EXECUTABLE).map_err(engine_install_error)
@@ -5697,10 +5701,7 @@ fn cef_pane_rect<R: tauri::Runtime>(
 /// moved, resized or came to the front. Only macOS needs it: there the engine windows are
 /// separate windows, while on Windows they are children that move with their window.
 #[cfg(target_os = "macos")]
-pub fn follow_app_window<R: tauri::Runtime>(
-    window: &tauri::Window<R>,
-    manager: &BrowserManager,
-) {
+pub fn follow_app_window<R: tauri::Runtime>(window: &tauri::Window<R>, manager: &BrowserManager) {
     for browser_id in crate::browser::cef_engine::tab_ids() {
         let owned = crate::hooks::window_for_session(window.app_handle(), &browser_id)
             .is_some_and(|owner| owner.label() == window.label());
@@ -6332,7 +6333,6 @@ mod tests {
             .expect_err("a dead webview handle must fail the creation");
         assert!(dead.contains("did not create"), "{dead}");
     }
-
 }
 
 pub async fn eval_browser_session<R: tauri::Runtime>(
@@ -6514,7 +6514,10 @@ pub async fn screenshot_browser_session<R: tauri::Runtime>(
     // controller's own folder; the check here is the file-system half of that promise.
     if let Some(root) = crate::browser::agent::authority::agent_screenshot_root() {
         let checked = target.clone();
-        ferryx_foundation::blocking::run_blocking(move || confine_agent_screenshot(&root, &checked)).await?;
+        ferryx_foundation::blocking::run_blocking(move || {
+            confine_agent_screenshot(&root, &checked)
+        })
+        .await?;
     }
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::agent::page::is_engine_tab(browser_id) {
@@ -6784,7 +6787,10 @@ pub async fn save_browser_state_session<R: tauri::Runtime>(
     })?;
 
     let path = std::path::PathBuf::from(out_path);
-    ferryx_foundation::blocking::run_blocking::<(), _>(move || write_browser_state_file(&path, &json_bytes)).await?;
+    ferryx_foundation::blocking::run_blocking::<(), _>(move || {
+        write_browser_state_file(&path, &json_bytes)
+    })
+    .await?;
 
     Ok(out_path.to_string())
 }
@@ -6980,14 +6986,16 @@ async fn remote_browser_text_snapshot<R: tauri::Runtime>(
             .map(|element| (element.reference.clone(), element.fingerprint()))
             .collect(),
     )?;
-    Ok(ferryx_browser_host::browser_cli::BrowserCliResponse::SnapshotText {
-        browser_id,
-        generation: state.generation,
-        url: redact::redact_url(&observation.url),
-        title: redact::redact_text(&observation.title).into_owned(),
-        text: redact::redact_text(&observation.text).into_owned(),
-        truncated: observation.truncated,
-    })
+    Ok(
+        ferryx_browser_host::browser_cli::BrowserCliResponse::SnapshotText {
+            browser_id,
+            generation: state.generation,
+            url: redact::redact_url(&observation.url),
+            title: redact::redact_text(&observation.title).into_owned(),
+            text: redact::redact_text(&observation.text).into_owned(),
+            truncated: observation.truncated,
+        },
+    )
 }
 
 pub struct GuiBrowserCommandExecutor<R: tauri::Runtime> {
@@ -7016,7 +7024,9 @@ impl<R: tauri::Runtime> ferryx_browser_host::remote::browser_backend::BrowserCom
     > {
         Box::pin(async move {
             use crate::browser::agent::page;
-            use ferryx_browser_host::remote::browser_backend::{BrowserCommandResult, RemoteBrowserError};
+            use ferryx_browser_host::remote::browser_backend::{
+                BrowserCommandResult, RemoteBrowserError,
+            };
 
             // Only a driver (a lease holder) is an agent at work: a remote viewer's reads leave
             // the tab's dialogs to the person at the desktop.
@@ -7350,7 +7360,6 @@ impl<R: tauri::Runtime> ferryx_browser_host::remote::browser_backend::BrowserCom
         })
     }
 }
-
 
 #[cfg(test)]
 mod r6_fill_tests {
@@ -7836,7 +7845,9 @@ mod r6_fill_tests {
 
     #[tokio::test]
     async fn show_selects_the_tab_and_leaves_revealing_it_to_the_gui() {
-        use ferryx_browser_host::remote::browser_backend::{BrowserCommandContext, BrowserCommandExecutor};
+        use ferryx_browser_host::remote::browser_backend::{
+            BrowserCommandContext, BrowserCommandExecutor,
+        };
         use tauri::Listener;
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -8149,7 +8160,6 @@ mod r6_fill_tests {
         assert!(tracked(&kept.browser_id));
         discard_failed_session(&manager, &kept.browser_id);
     }
-
 }
 
 #[cfg(test)]
@@ -9143,7 +9153,10 @@ mod engine_reload_tests {
         )
         .await;
         let error = result.expect_err("no engine to reopen the tab in");
-        assert_ne!(error.code, ferryx_foundation::ipc_error::IpcErrorCode::WebviewNotFound);
+        assert_ne!(
+            error.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::WebviewNotFound
+        );
         let state = app
             .state::<Arc<BrowserManager>>()
             .get_state("gone-navigate")
@@ -9168,7 +9181,10 @@ mod engine_reload_tests {
         )
         .await;
         let error = result.expect_err("no engine to reopen the tab in");
-        assert_ne!(error.code, ferryx_foundation::ipc_error::IpcErrorCode::WebviewNotFound);
+        assert_ne!(
+            error.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::WebviewNotFound
+        );
         let state = app
             .state::<Arc<BrowserManager>>()
             .get_state("gone-reload")
@@ -9205,8 +9221,10 @@ mod engine_reload_tests {
     /// arms it, exactly once.
     #[tokio::test]
     async fn dialog_capture_is_armed_by_the_first_agent_command_not_by_tab_creation() {
-        use ferryx_browser_host::remote::browser_backend::{BrowserCommandContext, BrowserCommandExecutor};
         use ferryx_browser_engine_protocol::{Command as EngineCommand, Event as EngineEvent};
+        use ferryx_browser_host::remote::browser_backend::{
+            BrowserCommandContext, BrowserCommandExecutor,
+        };
         let app = mock_app();
         engine_session(&app, "armed-by-agent");
         let calls = Arc::new(std::sync::Mutex::new(

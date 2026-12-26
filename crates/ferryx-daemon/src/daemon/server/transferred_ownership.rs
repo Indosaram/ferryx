@@ -89,7 +89,8 @@ pub(super) async fn await_commit_decision(
     loop {
         let path = legacy_path.to_path_buf();
         let decision = ferryx_foundation::blocking::run_blocking(move || {
-            HandoverManager::recorded_decision(&path).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            HandoverManager::recorded_decision(&path)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| error.to_string())?;

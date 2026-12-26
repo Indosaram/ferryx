@@ -13,9 +13,9 @@ use std::sync::{LazyLock, OnceLock};
 
 use ferryx_browser::browser::remote_bridge_protocol::BrowserSharingState;
 use ferryx_browser::browser::vault::VaultItemSummary;
+use ferryx_browser::browser::BrowserError;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use ferryx_browser::browser::BrowserManager;
-use ferryx_browser::browser::BrowserError;
 use ferryx_foundation::ipc_error::IpcError;
 use parking_lot::Mutex;
 use tauri::Manager;
@@ -158,9 +158,7 @@ pub(crate) fn primary_window<R: tauri::Runtime>(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn focused_window_label<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-) -> Option<String> {
+pub(crate) fn focused_window_label<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
     if let Some(hooks) = HOOKS.get() {
         return hooks.focused_window_label(app);
     }
@@ -217,10 +215,7 @@ pub(crate) fn record_window_owner<R: tauri::Runtime>(
     }
 }
 
-pub(crate) fn release_window_owner<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    session_id: &str,
-) {
+pub(crate) fn release_window_owner<R: tauri::Runtime>(app: &tauri::AppHandle<R>, session_id: &str) {
     if let Some(hooks) = HOOKS.get() {
         hooks.release_window_owner(app, session_id);
     }
@@ -229,7 +224,9 @@ pub(crate) fn release_window_owner<R: tauri::Runtime>(
 pub(crate) fn reclaim_remote_gateway<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Option<GatewayReclaimOutcome> {
-    HOOKS.get().and_then(|hooks| hooks.reclaim_remote_gateway(app))
+    HOOKS
+        .get()
+        .and_then(|hooks| hooks.reclaim_remote_gateway(app))
 }
 
 pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
@@ -250,8 +247,7 @@ pub(crate) fn remote_gateway_browser_service_epoch<R: tauri::Runtime>(
 
 /// Process-local fallback lock set used only when no host [`DesktopHooks`] are registered
 /// (standalone `ferryx-browser-desktop` unit tests).
-static FALLBACK_ENDPOINT_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> =
-    LazyLock::new(Default::default);
+static FALLBACK_ENDPOINT_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 struct FallbackEndpointGuard(PathBuf);
 

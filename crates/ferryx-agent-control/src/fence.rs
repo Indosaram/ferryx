@@ -353,9 +353,7 @@ pub fn stamp_now() -> Result<Option<SupervisorFence>, FenceRefusal> {
 
 /// The fence a supervisor agent-control request is stamped with: only input (send, deliver,
 /// answer, stop) is fenced; reads go out unstamped.
-pub fn stamp_for(
-    op: &crate::AgentControlOp,
-) -> Result<Option<SupervisorFence>, FenceRefusal> {
+pub fn stamp_for(op: &crate::AgentControlOp) -> Result<Option<SupervisorFence>, FenceRefusal> {
     if op.is_input_mutation() {
         stamp_now()
     } else {

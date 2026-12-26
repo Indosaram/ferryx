@@ -22,8 +22,8 @@ pub use ferryx_agent_control_proto::policy::{
     AGENT_CONTROL_TIMEOUT_MAX_MS, REFUSAL_DETAIL,
 };
 
-use ferryx_remote_core::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 use ferryx_foundation::scoped_contracts::{ScopeError, ScopeErrorCode};
+use ferryx_remote_core::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 
 use super::{AgentControlOp, TeamMachineOp};
 use ferryx_agent_detect::{
@@ -140,7 +140,9 @@ impl AgentControlPolicy {
                         path = %path.display(),
                         "agent control kept on for existing Control grant"
                     );
-                    if let Err(error) = ferryx_foundation::remote_paths::write_private_json(path, &kept) {
+                    if let Err(error) =
+                        ferryx_foundation::remote_paths::write_private_json(path, &kept)
+                    {
                         tracing::warn!(
                             path = %path.display(),
                             %error,
@@ -605,32 +607,27 @@ mod tests {
         assert_eq!(excerpt.chars().count(), AUDIT_TEXT_MAX_CHARS);
         assert!(excerpt.ends_with('…'));
 
-        let answer = |answer: ferryx_remote_chat::types::ReferencePromptAnswer| {
-            AgentControlOp::Answer {
+        let answer =
+            |answer: ferryx_remote_chat::types::ReferencePromptAnswer| AgentControlOp::Answer {
                 session_id: "s".into(),
                 prompt_id: "p".into(),
                 screen_revision: "r".into(),
                 answer,
                 request_id: None,
-            }
-        };
+            };
         assert_eq!(
-            audit_text(&answer(
-                ferryx_remote_chat::types::ReferencePromptAnswer {
-                    option_index: Some(0),
-                    ..Default::default()
-                }
-            ))
+            audit_text(&answer(ferryx_remote_chat::types::ReferencePromptAnswer {
+                option_index: Some(0),
+                ..Default::default()
+            }))
             .as_deref(),
             Some("option 1")
         );
         assert_eq!(
-            audit_text(&answer(
-                ferryx_remote_chat::types::ReferencePromptAnswer {
-                    custom_text: Some("use the cache".into()),
-                    ..Default::default()
-                }
-            ))
+            audit_text(&answer(ferryx_remote_chat::types::ReferencePromptAnswer {
+                custom_text: Some("use the cache".into()),
+                ..Default::default()
+            }))
             .as_deref(),
             Some("use the cache")
         );

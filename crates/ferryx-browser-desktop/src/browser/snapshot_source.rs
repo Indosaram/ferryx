@@ -449,4 +449,3 @@ pub unsafe fn parse_native_snapshot_result(
 
     Ok(BrowserSnapshot::new(bytes, options.format, width, height))
 }
-

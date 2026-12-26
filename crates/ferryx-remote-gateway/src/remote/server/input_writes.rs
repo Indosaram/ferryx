@@ -23,10 +23,7 @@ pub fn live_pty_incarnation(state: &RemoteGatewayState, session_id: &str) -> Opt
 
 /// On a socket with sequenced input on, a `remoteResize` at [`LOCAL_INPUT_GENERATION`] is the
 /// client's plain resize of the local PTY.
-pub fn local_remote_resize(
-    control: ClientControlMessage,
-    input_ack: bool,
-) -> ClientControlMessage {
+pub fn local_remote_resize(control: ClientControlMessage, input_ack: bool) -> ClientControlMessage {
     match control {
         ClientControlMessage::RemoteResize {
             generation,

@@ -1005,7 +1005,10 @@ async fn a_settled_phone_goal_sends_one_report_push_unless_the_panel_is_shown() 
         title: "Fix cache".into(),
     };
     let t0 = Instant::now();
-    assert_eq!(crate::hub_runtime::push_goal_report(&state, &notice, t0).await, 1);
+    assert_eq!(
+        crate::hub_runtime::push_goal_report(&state, &notice, t0).await,
+        1
+    );
     assert_eq!(
         mock.flush_and_receive(&state).await.len(),
         1,
@@ -1325,7 +1328,10 @@ async fn capture_guard_suppresses_decision_attention_and_goal_report_paths() {
         state: ferryx_hub::supervisor::RunState::Completed,
         title: "Goal done".into(),
     };
-    assert_eq!(crate::hub_runtime::push_goal_report(&state, &notice, Instant::now()).await, 0);
+    assert_eq!(
+        crate::hub_runtime::push_goal_report(&state, &notice, Instant::now()).await,
+        0
+    );
     assert!(mock.received().is_empty());
 }
 
@@ -1634,7 +1640,10 @@ async fn delivered_structural_keys_stay_bounded_at_capacity() {
             state: ferryx_hub::supervisor::RunState::Completed,
             title: "Done".into(),
         };
-        assert_eq!(crate::hub_runtime::push_goal_report(&state, &notice, t0).await, 1);
+        assert_eq!(
+            crate::hub_runtime::push_goal_report(&state, &notice, t0).await,
+            1
+        );
     }
 
     let (delivered_len, session_map_len) = state.push_actor.tracked_structural_key_counts().await;
@@ -1874,13 +1883,19 @@ async fn repeated_goal_report_transitions_do_not_collide_and_respect_needs_input
         title: "Goal degraded".into(),
     };
     let t0 = Instant::now();
-    assert_eq!(crate::hub_runtime::push_goal_report(&state, &awaiting, t0).await, 1);
+    assert_eq!(
+        crate::hub_runtime::push_goal_report(&state, &awaiting, t0).await,
+        1
+    );
     assert_eq!(
         crate::hub_runtime::push_goal_report(&state, &awaiting, t0).await,
         1,
         "repeated AwaitingOwner transition must not collide on episode_id"
     );
-    assert_eq!(crate::hub_runtime::push_goal_report(&state, &degraded, t0).await, 1);
+    assert_eq!(
+        crate::hub_runtime::push_goal_report(&state, &degraded, t0).await,
+        1
+    );
     assert_eq!(
         crate::hub_runtime::push_goal_report(&state, &degraded, t0).await,
         1,
@@ -1896,7 +1911,10 @@ async fn repeated_goal_report_transitions_do_not_collide_and_respect_needs_input
         windows: ferryx_notify::DesktopPresenceMap::new(),
         privacy_silence: true,
     });
-    assert_eq!(crate::hub_runtime::push_goal_report(&state, &awaiting, Instant::now()).await, 0);
+    assert_eq!(
+        crate::hub_runtime::push_goal_report(&state, &awaiting, Instant::now()).await,
+        0
+    );
     assert!(mock.flush_and_receive(&state).await.is_empty());
 
     // Clear desktop privacy_silence, then disable phone_needs_input: GoalReport must be gated off.

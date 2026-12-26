@@ -16,9 +16,7 @@
 //! `details.reason`), never in `IpcError::code`, because `code` is always an
 //! `IpcErrorCode`.
 
-use crate::tunnel::{
-    validate_saved_spec, validate_specs_for_host, SpecError, TunnelHostIdentity,
-};
+use crate::tunnel::{validate_saved_spec, validate_specs_for_host, SpecError, TunnelHostIdentity};
 use crate::SshHost;
 use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 use ferryx_daemon_client::daemon::protocol::{

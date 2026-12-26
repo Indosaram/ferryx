@@ -374,8 +374,7 @@ fn startup_plan_honors_saved_options_and_quotes_remote_root() {
     let h = host();
     let id_file = h.identity_file.clone().unwrap();
     let plan = shell_plan(&h, "/srv/project's space").expect("plan");
-    let expected_program =
-        crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
+    let expected_program = crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
     assert_eq!(plan.program, expected_program);
     assert!(plan.args.iter().any(|v| v == "-tt"));
     for pair in [
@@ -670,8 +669,7 @@ fn shell_plan_with_session_forwards_agent_state_socket_and_exports_env() {
     )
     .expect("plan");
 
-    let expected_program =
-        crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
+    let expected_program = crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
     assert_eq!(plan.program, expected_program);
     assert!(plan
         .args
@@ -788,8 +786,7 @@ fn ssh_bridge_plan_options_disable_tty_and_enforce_strict_host_keys() {
         root: "/home/user/.ferryx/helper/host-one".into(),
     };
     let plan = bridge_plan(&host(), &env, &location).expect("bridge_plan");
-    let expected_program =
-        crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
+    let expected_program = crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
     assert_eq!(plan.program, expected_program);
     assert!(plan.args.iter().any(|v| v == "-T"));
     assert!(!plan.args.iter().any(|v| v == "-tt"));
@@ -1090,8 +1087,7 @@ fn ssh_bridge_plan_windows_uses_raw_child_stdio_forwarding() {
         root: "C:\\Users\\user\\.ferryx\\helper\\host-win".into(),
     };
     let plan = bridge_plan(&host(), &env, &location).expect("bridge_plan");
-    let expected_program =
-        crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
+    let expected_program = crate::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
     assert_eq!(plan.program, expected_program);
     assert!(plan.args.iter().any(|v| v == "-T"));
     assert!(plan

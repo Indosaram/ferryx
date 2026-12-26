@@ -26,7 +26,8 @@ pub fn continue_supported(
     mode: ContinueMode,
     surface: ContinueSurface,
 ) -> Result<(), &'static str> {
-    if !capabilities.contains(&ferryx_daemon_client::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY) {
+    if !capabilities.contains(&ferryx_daemon_client::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY)
+    {
         return Err(AGENT_CONTINUE_UNSUPPORTED);
     }
     let agent = agent_type.trim().to_ascii_lowercase();

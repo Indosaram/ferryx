@@ -220,7 +220,8 @@ impl HistoryIndex {
         for suffix in ["-wal", "-shm"] {
             let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
             if sidecar.exists() {
-                ferryx_foundation::private_file::private_file(&sidecar).map_err(|_| SearchError::Io)?;
+                ferryx_foundation::private_file::private_file(&sidecar)
+                    .map_err(|_| SearchError::Io)?;
             }
         }
         let status = conn

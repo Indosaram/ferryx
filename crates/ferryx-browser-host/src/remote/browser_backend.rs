@@ -971,9 +971,10 @@ pub fn matches_worktree_slug(
     {
         return true;
     }
-    if let Some(inferred) =
-        ferryx_foundation::worktree_naming::infer_worktree_slug(None, Some(std::path::Path::new(path)))
-    {
+    if let Some(inferred) = ferryx_foundation::worktree_naming::infer_worktree_slug(
+        None,
+        Some(std::path::Path::new(path)),
+    ) {
         if inferred == slug {
             return true;
         }
@@ -1487,20 +1488,20 @@ impl RemoteBrowserBackend for LocalIpcBrowserBackend {
                         "Missing or invalid streamId in subscribe response".into(),
                     )
                 })?;
-            let negotiated_opts: ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions = data
-                .get("options")
-                .ok_or_else(|| {
-                    RemoteBrowserError::ExecutionFailed(
-                        "Missing options in subscribe response".into(),
-                    )
-                })
-                .and_then(|opts_val| {
-                    serde_json::from_value(opts_val.clone()).map_err(|e| {
-                        RemoteBrowserError::ExecutionFailed(format!(
-                            "Failed to parse negotiated options: {e}"
-                        ))
+            let negotiated_opts: ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions =
+                data.get("options")
+                    .ok_or_else(|| {
+                        RemoteBrowserError::ExecutionFailed(
+                            "Missing options in subscribe response".into(),
+                        )
                     })
-                })?;
+                    .and_then(|opts_val| {
+                        serde_json::from_value(opts_val.clone()).map_err(|e| {
+                            RemoteBrowserError::ExecutionFailed(format!(
+                                "Failed to parse negotiated options: {e}"
+                            ))
+                        })
+                    })?;
             let ident_val = data.get("identity").ok_or_else(|| {
                 RemoteBrowserError::ExecutionFailed("Missing identity in subscribe response".into())
             })?;
@@ -2510,24 +2511,25 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                 .await
                 .insert(sub_id.clone(), browser_id.to_string());
 
-            let negotiated_options = ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions {
-                format: match negotiated_prof.format {
-                    crate::browser::snapshot_source::SnapshotFormat::Png => {
-                        ferryx_browser::remote::browser_protocol::BrowserImageFormat::Png
-                    }
-                    crate::browser::snapshot_source::SnapshotFormat::Jpeg { .. } => {
-                        ferryx_browser::remote::browser_protocol::BrowserImageFormat::Jpeg
-                    }
-                },
-                quality: match negotiated_prof.format {
-                    crate::browser::snapshot_source::SnapshotFormat::Jpeg { quality } => {
-                        Some(quality)
-                    }
-                    _ => None,
-                },
-                interval_ms: Some(negotiated_prof.interval_ms),
-                max_edge: Some(negotiated_prof.max_edge),
-            };
+            let negotiated_options =
+                ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions {
+                    format: match negotiated_prof.format {
+                        crate::browser::snapshot_source::SnapshotFormat::Png => {
+                            ferryx_browser::remote::browser_protocol::BrowserImageFormat::Png
+                        }
+                        crate::browser::snapshot_source::SnapshotFormat::Jpeg { .. } => {
+                            ferryx_browser::remote::browser_protocol::BrowserImageFormat::Jpeg
+                        }
+                    },
+                    quality: match negotiated_prof.format {
+                        crate::browser::snapshot_source::SnapshotFormat::Jpeg { quality } => {
+                            Some(quality)
+                        }
+                        _ => None,
+                    },
+                    interval_ms: Some(negotiated_prof.interval_ms),
+                    max_edge: Some(negotiated_prof.max_edge),
+                };
 
             let identity = BrowserSubscribeIdentity {
                 browser_instance_id: instance_id,
@@ -3331,7 +3333,6 @@ pub mod tests {
         );
     }
 
-
     #[cfg(unix)]
     #[tokio::test]
     async fn test_r5_1_list_sessions_propagates_error_envelope() {
@@ -3831,13 +3832,12 @@ pub mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn test_r5_8_ws_claim_propagates_backend_error_and_heartbeat_renews() {
-        use ferryx_remote_core::auth::DevicePermission;
         use crate::remote::browser_admission::AdmissionController;
-        use ferryx_browser::remote::browser_protocol::{ClientMessage, ServerMessage};
         use crate::remote::browser_ws::BrowserWsSession;
+        use ferryx_browser::remote::browser_protocol::{ClientMessage, ServerMessage};
+        use ferryx_remote_core::auth::DevicePermission;
         use std::time::Instant;
 
         let now = Instant::now();

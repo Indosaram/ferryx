@@ -84,6 +84,8 @@ pub(crate) mod paired_host {
 pub(crate) mod ssh {
     pub use ferryx_paired_host_runtime::daemon_route;
     pub use ferryx_scope::ssh as helper_runtime;
+    #[cfg(windows)]
+    pub use ferryx_ssh::transport_windows;
     pub use ferryx_ssh::{
         bridge, browse, config, daemon_probe, direct, exec, helper_setup, manual, master,
         mux_client, operations, password, projects, remote_hooks, resources, runtime, state_bridge,
@@ -91,8 +93,6 @@ pub(crate) mod ssh {
     };
     #[cfg(unix)]
     pub use ferryx_ssh::{socket_forward, transport_unix};
-    #[cfg(windows)]
-    pub use ferryx_ssh::transport_windows;
 }
 
 pub(crate) mod terminal {

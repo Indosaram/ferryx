@@ -33,11 +33,11 @@ use super::events::{AgentEventBus, AgentObservation};
 use super::inbox::{DeliveryChannel, InboxError, InboxItem, InboxKind, InboxStatus, InboxStore};
 use super::outcome::{is_outcome_unknown_code, CanonicalDeliveryState, SentReceipt};
 use super::{AgentControlState, ScheduledSendPayload, SendMode};
+use ferryx_daemon_client::remote::machine_protocol::MutationFailedEvent;
+use ferryx_foundation::scoped_contracts::{ScopeError, ScopeErrorCode};
 use ferryx_remote_core::companion_state::{
     CompanionState, CompanionStateError, CompanionStateStore, PendingSendRecord,
 };
-use ferryx_daemon_client::remote::machine_protocol::MutationFailedEvent;
-use ferryx_foundation::scoped_contracts::{ScopeError, ScopeErrorCode};
 
 /// Key prefix of a send-queue row in `pending_sends`.
 const ROW_PREFIX: &str = "send-queue-v1:";
@@ -1201,9 +1201,7 @@ impl SendQueueWorker {
 mod tests {
     use super::*;
     use crate::events::ObservationDraft;
-    use crate::inbox::{
-        canonical_secret_aad, AnswerPayload, OpenAskRequest, SealedSecretEnvelope,
-    };
+    use crate::inbox::{canonical_secret_aad, AnswerPayload, OpenAskRequest, SealedSecretEnvelope};
     use crate::{AgentStateSource, AgentTier};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::collections::VecDeque;

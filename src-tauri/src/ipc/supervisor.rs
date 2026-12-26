@@ -5,8 +5,7 @@
 use super::error::IpcError;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, SupervisorBotsAction, SupervisorGoalAction,
-    SupervisorReadAction,
+    DaemonRequest, DaemonResponse, SupervisorBotsAction, SupervisorGoalAction, SupervisorReadAction,
 };
 use std::sync::Arc;
 

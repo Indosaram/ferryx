@@ -7,9 +7,9 @@ use keyferryx_core::presence::{Presence, PresenceError, PresenceMethod, Scripted
 use serde_json::json;
 
 use crate::broker_host::{VaultBrokerError, VaultBrokerHost, VaultBrokerSlot};
-use crate::owner_ipc::OwnerError;
 use crate::device_sync::test_fixtures::{fixture, join_for};
 use crate::device_sync::{joiner_sas_code, DevicePubkeys, DeviceSyncError};
+use crate::owner_ipc::OwnerError;
 
 #[cfg(target_os = "linux")]
 async fn harness(

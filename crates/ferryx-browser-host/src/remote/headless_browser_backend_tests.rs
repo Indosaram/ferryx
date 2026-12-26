@@ -1,5 +1,5 @@
-use super::*;
 pub use super::fake_engine::{FakeEngine, FrameSource};
+use super::*;
 use ferryx_power::activity_lease::ActivityLease;
 
 fn scope() -> DesktopScope {

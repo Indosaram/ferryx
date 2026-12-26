@@ -8,14 +8,14 @@ use crate::browser::vault::VaultItemSummary;
 use crate::browser::BrowserManager;
 use crate::ipc::error::IpcError;
 
+pub(crate) use ferryx_browser_desktop::ipc_browser_vault::{
+    app_vault, fill_chromium, forget_browser, handle_form_submitted, vault_error, with_store,
+    AppVault,
+};
 pub use ferryx_browser_desktop::ipc_browser_vault::{
     generator_options, GeneratedPassword, GeneratorRequest, VaultStatus, VAULT_CORRUPTED,
     VAULT_MIGRATION_FAILED, VAULT_NOT_FOUND, VAULT_PRESENCE_REFUSED, VAULT_PROMPT_EXPIRED,
     VAULT_REAUTH_FAILED, VAULT_UNAVAILABLE,
-};
-pub(crate) use ferryx_browser_desktop::ipc_browser_vault::{
-    app_vault, fill_chromium, forget_browser, handle_form_submitted, vault_error, with_store,
-    AppVault,
 };
 
 #[tauri::command]

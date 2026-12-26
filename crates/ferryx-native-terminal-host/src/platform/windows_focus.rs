@@ -16,9 +16,7 @@ use std::sync::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tauri::{Emitter, Manager, Runtime, Window};
 
-use crate::surface_host::{
-    NativeTerminalSurfaceHostState, NATIVE_TERMINAL_FOCUS_EVENT,
-};
+use crate::surface_host::{NativeTerminalSurfaceHostState, NATIVE_TERMINAL_FOCUS_EVENT};
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;

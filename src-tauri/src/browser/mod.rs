@@ -56,9 +56,9 @@ pub use ferryx_browser_desktop::browser::cef_engine;
 ))]
 mod cef_engine_print_tests;
 pub use ferryx_browser::browser::certificate_overrides;
+pub use ferryx_browser::browser::cookies;
 #[cfg(feature = "desktop")]
 pub use ferryx_browser_desktop::browser::codec_fallback;
-pub use ferryx_browser::browser::cookies;
 pub mod data_paths {
     pub use ferryx_browser_host::browser::data_paths::*;
 
@@ -80,10 +80,10 @@ pub mod download {
 }
 pub use ferryx_browser::browser::engine_install;
 pub use ferryx_browser::browser::extensions;
-pub use ferryx_browser_host::browser::find;
+pub use ferryx_browser::browser::guest;
 #[cfg(feature = "desktop")]
 pub use ferryx_browser_desktop::browser::gestures;
-pub use ferryx_browser::browser::guest;
+pub use ferryx_browser_host::browser::find;
 pub mod hard_reload {
     pub use ferryx_browser::browser::hard_reload::*;
 
@@ -92,12 +92,12 @@ pub mod hard_reload {
 }
 pub use ferryx_browser::browser::import;
 pub use ferryx_browser::browser::library;
+pub use ferryx_browser::browser::load_error;
+pub use ferryx_browser::browser::manager;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub use ferryx_browser_desktop::browser::linux;
-pub use ferryx_browser::browser::load_error;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use ferryx_browser_desktop::browser::macos_dialogs;
-pub use ferryx_browser::browser::manager;
 #[cfg(feature = "desktop")]
 pub mod media {
     pub use ferryx_browser_desktop::browser::media::{
@@ -124,11 +124,11 @@ pub use ferryx_browser::browser::model;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub use ferryx_browser::browser::pick_hover;
-pub use ferryx_browser_host::browser::picker;
 pub use ferryx_browser::browser::popup;
 pub use ferryx_browser::browser::remote_bridge_protocol;
 pub use ferryx_browser::browser::remote_driver;
 pub use ferryx_browser::browser::remote_input;
+pub use ferryx_browser_host::browser::picker;
 pub use ferryx_browser_host::browser::remote_service;
 #[cfg(feature = "desktop")]
 pub mod screenshot;
@@ -141,9 +141,7 @@ pub mod security {
     #[cfg(not(feature = "desktop"))]
     pub fn default_desktop_user_agent() -> &'static str {
         static USER_AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        USER_AGENT
-            .get_or_init(|| system_user_agent(None))
-            .as_str()
+        USER_AGENT.get_or_init(|| system_user_agent(None)).as_str()
     }
 }
 pub use ferryx_browser::browser::sign_in_handoff;
@@ -168,12 +166,12 @@ pub use ferryx_browser_host::browser::sync;
 pub use ferryx_browser_host::browser::system;
 #[cfg(all(test, feature = "desktop"))]
 pub mod tests;
-pub use ferryx_browser_host::browser::vault;
+pub use ferryx_browser::browser::webview_ready;
 #[cfg(feature = "desktop")]
 pub use ferryx_browser_desktop::browser::webview2_host;
 #[cfg(feature = "desktop")]
 pub use ferryx_browser_desktop::browser::webview_download;
-pub use ferryx_browser::browser::webview_ready;
+pub use ferryx_browser_host::browser::vault;
 
 pub use bridge::{TrustedAction, TrustedBridgeKind};
 pub use cookies::{cookie_from_imported, parse_cookie_file, ImportedCookie};

@@ -1,10 +1,10 @@
 //! Synchronous, single-owner local daemon store. The daemon must share one instance
 //! (under its mutation gate) and offload disk operations to a blocking worker.
 //! No network calls, renderer state, or implicit process-global path resolution.
-use ferryx_foundation::scoped_contracts::Epoch;
 pub use ferryx_daemon_client::paired_host::inventory::{
     AuthStatus, GrantScope, HostView, InventoryError, MigrationReceipt,
 };
+use ferryx_foundation::scoped_contracts::Epoch;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -683,7 +683,9 @@ impl Inventory {
         if self.sync_with_disk()? {
             return Err(InventoryError::AuthorityChanged);
         }
-        if ferryx_remote_core::auth::write_private_json_locked(&self.path, &candidate, &lock).is_err() {
+        if ferryx_remote_core::auth::write_private_json_locked(&self.path, &candidate, &lock)
+            .is_err()
+        {
             // The shared writer may have reached rename: ambiguity must fail closed.
             self.fence("a write of the inventory file failed and may have reached the disk");
             return Err(InventoryError::Unavailable);

@@ -279,11 +279,7 @@ pub fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
 /// Waits up to `deadline` for `session_id` to be observed ready. It subscribes before it reads
 /// the latest reading, so a reading published in between is never missed, and it also wakes
 /// when the newest input of the pane passes the observer's settle horizon.
-pub async fn wait_until_ready(
-    bus: &AgentEventBus,
-    session_id: &str,
-    deadline: Duration,
-) -> bool {
+pub async fn wait_until_ready(bus: &AgentEventBus, session_id: &str, deadline: Duration) -> bool {
     let mut receiver = bus.subscribe();
     let until = tokio::time::Instant::now() + deadline;
     loop {

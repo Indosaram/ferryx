@@ -250,4 +250,3 @@ pub fn publish(state: &RemoteGatewayState, event: &ChatEvent) {
     }
     let _ = super::panel::PANEL_EVENTS.send(frame(event));
 }
-

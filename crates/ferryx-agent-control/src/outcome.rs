@@ -190,10 +190,12 @@ mod tests {
                     code: code.clone(),
                     message: message.as_str(),
                 },
-                Self::OutcomeUnknown { code, message } => ReferenceInputOutcomeRef::OutcomeUnknown {
-                    code: code.as_str(),
-                    message: message.as_str(),
-                },
+                Self::OutcomeUnknown { code, message } => {
+                    ReferenceInputOutcomeRef::OutcomeUnknown {
+                        code: code.as_str(),
+                        message: message.as_str(),
+                    }
+                }
             }
         }
     }

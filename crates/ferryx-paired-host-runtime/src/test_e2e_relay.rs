@@ -86,11 +86,7 @@ impl MockE2eRelay {
     }
 
     /// A relay whose machine is enrolled at `epoch`, which every attach handshake must name.
-    pub async fn spawn_enrolled(
-        machine_id: &str,
-        epoch: &'static str,
-        gateway: Router,
-    ) -> Self {
+    pub async fn spawn_enrolled(machine_id: &str, epoch: &'static str, gateway: Router) -> Self {
         Self::spawn_full(machine_id, epoch, gateway, None, None).await
     }
 

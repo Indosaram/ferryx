@@ -31,10 +31,10 @@ pub use ferryx_native_terminal::wheel;
 // `ferryx-native-terminal-host` behind `native-terminal`.
 #[cfg(feature = "native-terminal")]
 pub use ferryx_native_terminal_host::{platform, surface_adapter, surface_host, surface_shell};
-#[cfg(all(feature = "desktop", feature = "native-terminal"))]
-pub(crate) mod window_router;
 #[cfg(all(test, feature = "desktop", feature = "native-terminal"))]
 mod surface_host_ipc_tests;
+#[cfg(all(feature = "desktop", feature = "native-terminal"))]
+pub(crate) mod window_router;
 
 #[cfg(feature = "native-terminal")]
 pub use composition::{

@@ -256,10 +256,7 @@ pub enum HolderCall {
 /// its result is, or `None` for a request this daemon serves itself. An inbox answer or cancel
 /// without a host is in the table: [`holder_response_via`] has already kept one whose ask this
 /// machine holds.
-pub async fn respond(
-    route: &HolderRoute<'_>,
-    request: &DaemonRequest,
-) -> Option<DaemonResponse> {
+pub async fn respond(route: &HolderRoute<'_>, request: &DaemonRequest) -> Option<DaemonResponse> {
     use DaemonRequest as R;
     use SupervisorPeerControl as C;
     // A read of a pane (list, read, wait, events) an older holder cannot serve on its supervisor
@@ -441,10 +438,7 @@ async fn reached_directly(route: &HolderRoute<'_>, host_id: &str) -> bool {
 
 /// Sends one call to the holder in its names and answers in this machine's. The names come
 /// from the last snapshot read of this holder, or one snapshot read first.
-pub async fn forward(
-    route: &HolderRoute<'_>,
-    call: HolderCall,
-) -> Result<Value, RequestFailure> {
+pub async fn forward(route: &HolderRoute<'_>, call: HolderCall) -> Result<Value, RequestFailure> {
     let read_snapshot = matches!(call, HolderCall::Read(SupervisorReadAction::Snapshot));
     let stops_a_turn = matches!(
         call,
@@ -491,9 +485,7 @@ pub async fn forward(
 }
 
 /// The holder's snapshot read, localized and kept as the names for the calls after it.
-pub async fn read_holder_snapshot(
-    route: &HolderRoute<'_>,
-) -> Result<HolderSeen, RequestFailure> {
+pub async fn read_holder_snapshot(route: &HolderRoute<'_>) -> Result<HolderSeen, RequestFailure> {
     let read = Operation::SupervisorRead {
         request: SupervisorReadAction::Snapshot,
         supervisor_id: Some(crate::hub_runtime::hosted_bot_or_default().to_string()),

@@ -44,4 +44,3 @@ where
         }) => result.map_err(|_| ())?,
     }
 }
-

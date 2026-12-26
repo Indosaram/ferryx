@@ -268,9 +268,9 @@ impl DaemonSessionService {
             provider.launcher = Some(crate::daemon::protocol::AgentLauncher::Mhc);
         }
         let provider = &provider;
-        match ferryx_scope::agent_discovery::discover_agent_session(pid, agent).and_then(|(found, source)| {
-            crate::daemon::server::binding_discovery(agent, found, source)
-        }) {
+        match ferryx_scope::agent_discovery::discover_agent_session(pid, agent).and_then(
+            |(found, source)| crate::daemon::server::binding_discovery(agent, found, source),
+        ) {
             Some(discovered) if provider.id != discovered => {
                 return Err("AGENT_PROVIDER_MISMATCH".into());
             }

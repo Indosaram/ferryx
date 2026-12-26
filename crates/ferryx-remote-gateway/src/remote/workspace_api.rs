@@ -29,10 +29,7 @@ struct RequestContext {
     deadline: Instant,
     revoked: tokio::sync::watch::Receiver<bool>,
 }
-pub struct CancelWork(
-    pub Arc<AtomicBool>,
-    pub Arc<tokio::sync::Notify>,
-);
+pub struct CancelWork(pub Arc<AtomicBool>, pub Arc<tokio::sync::Notify>);
 impl Drop for CancelWork {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
@@ -1341,7 +1338,10 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
             .await
             .is_ok()
         {
-            match crate::supervisor_bridge::supervisor_gateway_bridge().lane_lifecycle_read().await {
+            match crate::supervisor_bridge::supervisor_gateway_bridge()
+                .lane_lifecycle_read()
+                .await
+            {
                 Ok((200, model)) => Some(model),
                 Ok((status, error)) => {
                     tracing::warn!(status, %error, "sidebar lifecycle read failed");
@@ -1734,4 +1734,3 @@ pub async fn operation(
     )
     .await
 }
-

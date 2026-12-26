@@ -168,13 +168,14 @@ impl DaemonServer {
                         .get_session(session_id)
                         .and_then(|s| s.pid())
                     {
-                        session.cwd = ferryx_foundation::blocking::run_blocking::<Option<PathBuf>, _>(move || {
-                            Ok(ferryx_foundation::util::process_cwd(pid))
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|path| path.to_string_lossy().into_owned());
+                        session.cwd =
+                            ferryx_foundation::blocking::run_blocking::<Option<PathBuf>, _>(
+                                move || Ok(ferryx_foundation::util::process_cwd(pid)),
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|path| path.to_string_lossy().into_owned());
                     }
                     if let Some(ref mut auth) = session.recovery_authority {
                         auth.daemon_epoch = Some(self.epoch.to_string());

@@ -290,4 +290,3 @@ pub async fn api_help() -> Response {
     })
     .into_response()
 }
-

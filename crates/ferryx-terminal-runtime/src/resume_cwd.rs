@@ -14,9 +14,7 @@ struct SessionHeader {
     cwd: PathBuf,
 }
 
-pub fn resolve_agent_resume_cwd(
-    startup: Option<&TerminalStartup>,
-) -> io::Result<Option<PathBuf>> {
+pub fn resolve_agent_resume_cwd(startup: Option<&TerminalStartup>) -> io::Result<Option<PathBuf>> {
     let (agent_type, provider_session) = match startup {
         Some(TerminalStartup::AgentResume {
             agent_type,
@@ -132,7 +130,8 @@ pub fn verify_machine_resume_cwd(
             .map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")
             .and_then(|cwd| cwd.ok_or("AGENT_TRANSCRIPT_UNVERIFIED"))
     } else {
-        let home = ferryx_foundation::runtime_paths::home_dir().ok_or("AGENT_TRANSCRIPT_UNVERIFIED")?;
+        let home =
+            ferryx_foundation::runtime_paths::home_dir().ok_or("AGENT_TRANSCRIPT_UNVERIFIED")?;
         resolve_machine_resume_cwd_in(
             agent,
             provider,
@@ -147,7 +146,10 @@ pub fn verify_machine_resume_cwd(
 pub fn verify_machine_resume_cwd_in(
     agent: &str,
     provider: &AgentProviderSession,
-    roots: &[(ferryx_foundation::scoped_contracts::CanonicalProvider, PathBuf)],
+    roots: &[(
+        ferryx_foundation::scoped_contracts::CanonicalProvider,
+        PathBuf,
+    )],
     requested: &Path,
 ) -> Result<PathBuf, &'static str> {
     matching_cwd(
@@ -159,10 +161,13 @@ pub fn verify_machine_resume_cwd_in(
 fn resolve_machine_resume_cwd_in(
     agent: &str,
     provider: &AgentProviderSession,
-    roots: &[(ferryx_foundation::scoped_contracts::CanonicalProvider, PathBuf)],
+    roots: &[(
+        ferryx_foundation::scoped_contracts::CanonicalProvider,
+        PathBuf,
+    )],
 ) -> Result<PathBuf, &'static str> {
-    use ferryx_scope::history::{provider_from_wire, session_cwd as store_session_cwd};
     use ferryx_foundation::scoped_contracts::CanonicalProvider;
+    use ferryx_scope::history::{provider_from_wire, session_cwd as store_session_cwd};
     if !machine_spawn_admits_agent(agent) || provider.transcript_path.is_some() {
         return Err("AGENT_RESUME_UNSUPPORTED");
     }
@@ -1292,10 +1297,7 @@ mod tests {
             .join(format!("2026-10-22T07-09-30-231Z_{id}.jsonl"));
         put(
             &path,
-            &fill(
-                ferryx_scope::history::fixtures::OMP_SESSION,
-                project.path(),
-            ),
+            &fill(ferryx_scope::history::fixtures::OMP_SESSION, project.path()),
         );
         let mut provider = stored(id);
         provider.transcript_path = Some(path.to_string_lossy().into_owned());

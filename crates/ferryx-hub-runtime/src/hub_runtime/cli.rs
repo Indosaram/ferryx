@@ -377,8 +377,7 @@ impl RunNow {
 
 /// Longest wait for a run-now receipt. A cron goal's verifier is itself bounded at 120 s.
 #[cfg(unix)]
-pub const RUN_NOW_RECEIPT_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(30 * 60);
+pub const RUN_NOW_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Prints the outcome of one run-now receipt line and returns the exit code: 0 only when the
 /// run succeeded (and delivered, when it delivers), 1 otherwise. `--json` prints
@@ -456,10 +455,7 @@ pub fn hub_cron_run_now(request: &RunNow) -> i32 {
 /// Sends `request` to the run-now socket at `socket` and reads the one receipt line the hub
 /// writes once the run finished.
 #[cfg(unix)]
-pub fn run_now_over_socket(
-    socket: &std::path::Path,
-    request: &RunNow,
-) -> Result<String, String> {
+pub fn run_now_over_socket(socket: &std::path::Path, request: &RunNow) -> Result<String, String> {
     use std::io::{BufRead, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
         .map_err(|error| format!("the hub is not reachable at {}: {error}", socket.display()))?;
@@ -482,10 +478,7 @@ pub fn run_now_over_socket(
 /// Runs the job in this process on the hub database at `database` (targets without the unix
 /// socket), recording `started_by` like the socket does, and returns the receipt line.
 #[cfg_attr(unix, allow(dead_code))]
-pub fn run_now_in_process(
-    database: &std::path::Path,
-    request: &RunNow,
-) -> Result<String, String> {
+pub fn run_now_in_process(database: &std::path::Path, request: &RunNow) -> Result<String, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

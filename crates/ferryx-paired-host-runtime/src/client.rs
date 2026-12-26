@@ -5,8 +5,6 @@ use super::{
     reachability::ReachabilityState,
     service::PairedHostService,
 };
-use ferryx_daemon_client::remote::machine_protocol as m;
-use ferryx_foundation::scoped_contracts::Epoch;
 pub use ferryx_daemon_client::paired_host::client::BROWSER_MAX_FRAME_BYTES;
 pub use ferryx_daemon_client::paired_host::client::CHAT_TURN_TOO_LARGE;
 pub use ferryx_daemon_client::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT;
@@ -15,6 +13,8 @@ pub use ferryx_daemon_client::paired_host::client::{
     OperationResult,
 };
 use ferryx_daemon_client::paired_host::client::{Result, Route};
+use ferryx_daemon_client::remote::machine_protocol as m;
+use ferryx_foundation::scoped_contracts::Epoch;
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use std::time::Duration;
@@ -961,8 +961,10 @@ impl MachineClient {
         let connection = match direct {
             Some(connection) => connection,
             None => {
-                let relay = Url::parse(&ferryx_remote_core::relay_url::live_relay_url(&host.host_id))
-                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                let relay = Url::parse(&ferryx_remote_core::relay_url::live_relay_url(
+                    &host.host_id,
+                ))
+                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
                 let (socket, _) = self
                     .open_relay_socket_with_path(
                         &host,
@@ -1386,8 +1388,11 @@ impl MachineClient {
         remote_port: u16,
     ) -> Result<PairedTcpForward> {
         let (target_host, target_port) =
-            ferryx_daemon_client::remote::tcp_forward::validate_forward_target(Some(remote_host), remote_port)
-                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+            ferryx_daemon_client::remote::tcp_forward::validate_forward_target(
+                Some(remote_host),
+                remote_port,
+            )
+            .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
         self.execute_with_capability(
             service,
             OperationRequest {
@@ -1635,8 +1640,10 @@ impl MachineClient {
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
                 super::direct_client::report_direct_loss(host, epoch);
-                let relay = Url::parse(&ferryx_remote_core::relay_url::live_relay_url(&host.host_id))
-                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                let relay = Url::parse(&ferryx_remote_core::relay_url::live_relay_url(
+                    &host.host_id,
+                ))
+                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
                 self.open_relay_socket_with_path(
                     host,
                     lease,
@@ -1886,8 +1893,10 @@ impl MachineClient {
                 if !route.idempotent {
                     return Err(error);
                 }
-                let relay = Url::parse(&ferryx_remote_core::relay_url::live_relay_url(&host.host_id))
-                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                let relay = Url::parse(&ferryx_remote_core::relay_url::live_relay_url(
+                    &host.host_id,
+                ))
+                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
                 tokio::time::timeout_at(
                     deadline,
                     self.http_relay(host, relay, lease, route, directory),

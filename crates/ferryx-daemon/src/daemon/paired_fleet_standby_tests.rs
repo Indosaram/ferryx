@@ -518,8 +518,9 @@ impl Machines {
         let screen = self._root.path().join("workspace").join("prompt.screen");
         let text = APPROVAL.replace("COMMAND", command);
         ferryx_foundation::blocking::run_blocking(move || {
-            std::fs::write(&screen, text)
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+            std::fs::write(&screen, text).map_err(|error| {
+                ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+            })
         })
         .await
         .unwrap();

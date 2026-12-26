@@ -462,8 +462,12 @@ where
                             Some(ferryx_daemon_client::remote::machine_protocol::Platform::Windows)
                         }
                         RemotePlatform::Posix => match fields[1] {
-                            "Darwin" => Some(ferryx_daemon_client::remote::machine_protocol::Platform::Macos),
-                            "Linux" => Some(ferryx_daemon_client::remote::machine_protocol::Platform::Linux),
+                            "Darwin" => Some(
+                                ferryx_daemon_client::remote::machine_protocol::Platform::Macos,
+                            ),
+                            "Linux" => Some(
+                                ferryx_daemon_client::remote::machine_protocol::Platform::Linux,
+                            ),
                             _ => None,
                         },
                     },

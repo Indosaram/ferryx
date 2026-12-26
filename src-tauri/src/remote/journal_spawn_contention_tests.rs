@@ -283,12 +283,7 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
     let state = server.remote_state().clone();
     let service = state.machine_services.as_ref().unwrap().workspaces.clone();
     let (_spawn_lock, terminals) = crate::daemon::session_service::daemon_sessions(
-        state
-            .machine_services
-            .as_ref()
-            .unwrap()
-            .sessions
-            .as_ref(),
+        state.machine_services.as_ref().unwrap().sessions.as_ref(),
     )
     .journal_spawn_probe_handles();
     // Inject at persist after refresh: write_private_json repairs directory modes, so

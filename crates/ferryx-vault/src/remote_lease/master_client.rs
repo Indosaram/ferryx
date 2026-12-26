@@ -7,8 +7,10 @@
 
 use async_trait::async_trait;
 
-use ferryx_paired_host_runtime::client::{MachineClient, Operation, OperationRequest, OperationResult};
 use ferryx_foundation::scoped_contracts::Epoch;
+use ferryx_paired_host_runtime::client::{
+    MachineClient, Operation, OperationRequest, OperationResult,
+};
 
 use super::{RemoteLeaseError, RevocationPage, VaultLeaseGrantV1, VaultLeaseRequestV1};
 

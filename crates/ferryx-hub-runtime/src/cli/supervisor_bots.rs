@@ -120,8 +120,8 @@ pub fn test_daemon_socket() -> Option<std::path::PathBuf> {
 }
 
 /// The config and database of the bot this command works on, which this machine must host.
-pub async fn hosted_database(
-) -> Result<(ferryx_hub::HubConfig, std::path::PathBuf), RequestFailure> {
+pub async fn hosted_database() -> Result<(ferryx_hub::HubConfig, std::path::PathBuf), RequestFailure>
+{
     let hosted = crate::hub_runtime::read_hosted_bot_in(home_dir().as_deref());
     let bot = crate::hub_runtime::require_hosted_bot_against(
         &hosted,

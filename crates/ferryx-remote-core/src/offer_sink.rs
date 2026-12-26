@@ -1,12 +1,10 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
-use crate::account_protocol::{
-    AccountGrantOffer, AccountGrantOfferEnvelope, AccountGrantScope,
-};
-use ferryx_foundation::attach_identity::AttachIdentity;
+use crate::account_protocol::{AccountGrantOffer, AccountGrantOfferEnvelope, AccountGrantScope};
 use crate::auth::{AuthManager, DeviceAccessScope, DevicePermission};
 use crate::sealed_offer::open_offer;
+use ferryx_foundation::attach_identity::AttachIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,8 +101,7 @@ pub fn account_signed(
         envelope: envelope.clone(),
         signature: signature.to_owned(),
     };
-    crate::account_grants::verify_grant_signature(&Some(pinned.to_owned()), &submission)
-        .is_ok()
+    crate::account_grants::verify_grant_signature(&Some(pinned.to_owned()), &submission).is_ok()
 }
 
 /// Applies a sealed grant. `account_vouched` is [`account_signed`]'s verdict on the envelope:
@@ -158,8 +155,7 @@ pub fn apply_envelope_for_this_machine(
     account_signature: Option<&str>,
     now: u64,
 ) -> Result<AccountGrantOfferAck, OfferError> {
-    let record =
-        crate::enroll_client::load_enrollment_record().ok_or(OfferError::NotEnrolled)?;
+    let record = crate::enroll_client::load_enrollment_record().ok_or(OfferError::NotEnrolled)?;
     let attach = ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity()
         .map_err(OfferError::Sealed)?;
     let dir = crate::auth::canonical_remote_dir()
@@ -386,10 +382,11 @@ mod tests {
 
         let remote = dir.path().join("remote");
         std::fs::create_dir_all(&remote).expect("remote dir");
-        let identity = crate::auth::load_or_generate_machine_identity(&remote)
-            .expect("machine identity");
-        let attach = ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity()
-            .expect("attach identity");
+        let identity =
+            crate::auth::load_or_generate_machine_identity(&remote).expect("machine identity");
+        let attach =
+            ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity()
+                .expect("attach identity");
         let record = crate::enroll_client::AccountEnrollmentRecord {
             account_id: "acct-1".into(),
             machine_record_id: "record-1".into(),

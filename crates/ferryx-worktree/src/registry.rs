@@ -20,7 +20,9 @@ impl WorkspaceRegistry {
 
     pub fn validate_workspace_id(workspace_id: &str) -> Result<&str, WorktreeError> {
         let workspace_id = workspace_id.trim();
-        if ferryx_foundation::ssh_prefix::is_remote(workspace_id) || workspace_id.starts_with("daemon:") {
+        if ferryx_foundation::ssh_prefix::is_remote(workspace_id)
+            || workspace_id.starts_with("daemon:")
+        {
             return Err(WorktreeError::RemoteUnsupported);
         }
         if workspace_id.is_empty() {

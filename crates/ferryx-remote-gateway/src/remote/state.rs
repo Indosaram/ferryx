@@ -5,12 +5,12 @@ use crate::remote::browser_backend::RemoteBrowserBackend;
 use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
+#[cfg(test)]
+use ferryx_remote_core::state::resolve_remote_data_dir;
 pub use ferryx_remote_core::state::{
     load_persisted_config, persist_relay_if_off, remote_config_path, remote_data_dir,
     RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy, REMOTE_GATEWAY_PORT,
 };
-#[cfg(test)]
-use ferryx_remote_core::state::resolve_remote_data_dir;
 use parking_lot::RwLock;
 #[cfg(test)]
 use std::ffi::OsString;
@@ -887,10 +887,7 @@ impl RemoteGatewayState {
     }
 
     /// Initializes or retrieves the typed host extension stored in [`Self::supervisor_ext`].
-    pub fn supervisor_ext_or_init<T: Send + Sync + 'static>(
-        &self,
-        init: impl FnOnce() -> T,
-    ) -> &T {
+    pub fn supervisor_ext_or_init<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> &T {
         let any = self.supervisor_ext.get_or_init(|| Arc::new(init()));
         any.downcast_ref::<T>()
             .expect("supervisor_ext initialized with mismatched type")
@@ -1856,11 +1853,7 @@ impl RemoteGatewayState {
     }
 
     /// Sends what one subscription's batch window held through [`PushActor`].
-    pub async fn flush_alert_batch(
-        self: &Arc<Self>,
-        key: &str,
-        now: std::time::Instant,
-    ) -> usize {
+    pub async fn flush_alert_batch(self: &Arc<Self>, key: &str, now: std::time::Instant) -> usize {
         self.push_actor
             .enqueue_flush_alert_batch(self, key, now)
             .await
@@ -2336,7 +2329,6 @@ pub fn install_agent_stamp_persistence(
     spawned.ok()
 }
 
-
 /// Authoritative multiplexed desktop window focus/presence state for mobile push arbitration.
 ///
 /// Keyed by native window label via [`ferryx_notify::DesktopPresenceMap`] so out-of-order
@@ -2428,10 +2420,7 @@ impl RemoteDesktopPresenceState {
 
 /// The `/api/v1/sessions` visibility rule applied to pushes: a Machine-scope Control device
 /// sees machine-owned sessions; a Mirror device sees mirrored (desktop) sessions only.
-pub fn device_sees_session(
-    device: &crate::remote::auth::DeviceInfo,
-    machine_owned: bool,
-) -> bool {
+pub fn device_sees_session(device: &crate::remote::auth::DeviceInfo, machine_owned: bool) -> bool {
     use crate::remote::auth::{DeviceAccessScope, DevicePermission};
     match device.access_scope {
         DeviceAccessScope::Machine => {

@@ -20,12 +20,12 @@ use ferryx_notify::arbitrator::{
     DesktopPresenceSummary, MobileDeliveryDecision, MobileDevicePresence, MobilePushPrefs,
     PushKind as NotifyPushKind, SuppressReason,
 };
-use ferryx_remote_core::auth::DeviceInfo;
 use ferryx_notify::mute::MuteStore;
 use ferryx_notify::{
     AlertLoudness as NotifyLoudness, FinishedMode as NotifyFinishedMode,
     LoudnessOverrides as NotifyLoudnessOverrides,
 };
+use ferryx_remote_core::auth::DeviceInfo;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Weak};
@@ -959,8 +959,15 @@ async fn run_actor(
             } => {
                 let ack = match state.upgrade() {
                     Some(state) => {
-                        handle_dispatch_attention(&mut inner, &state, &edge, now, track_completion, &weak_tx)
-                            .await
+                        handle_dispatch_attention(
+                            &mut inner,
+                            &state,
+                            &edge,
+                            now,
+                            track_completion,
+                            &weak_tx,
+                        )
+                        .await
                     }
                     None => DispatchAck {
                         enqueued: 0,
@@ -1445,7 +1452,9 @@ async fn handle_flush_alert_batch(
         let (agent, worktree) = state.attention_labels(&refs).await;
         let notification = attention_notification(kind, &refs, &agent, worktree.as_deref());
         let skey = match refs.as_slice() {
-            [only] => ferryx_remote_core::push_seal::structural_key(kind.state(), only, kind.state()),
+            [only] => {
+                ferryx_remote_core::push_seal::structural_key(kind.state(), only, kind.state())
+            }
             _ => ferryx_remote_core::push_seal::structural_key(kind.state(), "", kind.state()),
         };
         let session_keys: Vec<String> = refs.iter().flat_map(|r| session_lookup_keys(r)).collect();
@@ -1713,12 +1722,20 @@ async fn handle_acknowledge_session(
     for (skey, device_ids) in targets {
         for device_id in device_ids {
             if state.live_device(&device_id).is_none()
-                || state.push_service().store.device_seal_key(&device_id).is_none()
+                || state
+                    .push_service()
+                    .store
+                    .device_seal_key(&device_id)
+                    .is_none()
             {
                 continue;
             }
             for sub in state.push_service().store.apns_for_device(&device_id) {
-                match state.push_service().prepare_clear_apns_payload(&sub, &skey).await {
+                match state
+                    .push_service()
+                    .prepare_clear_apns_payload(&sub, &skey)
+                    .await
+                {
                     Ok(Some(payload)) => {
                         inner.enqueue_outbound(
                             state,

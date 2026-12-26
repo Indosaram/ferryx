@@ -658,7 +658,8 @@ mod tests {
     async fn a_lease_request_is_sealed_to_the_brokers_own_identity_not_the_agents_claim() {
         let dir = tempfile::tempdir().unwrap();
         let identity =
-            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap();
+            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path())
+                .unwrap();
         let own_key = identity.public_key.clone();
         let broker = Arc::new(RemoteVaultBroker::new(
             identity,
@@ -721,7 +722,8 @@ mod tests {
     async fn a_token_gated_stream_refuses_the_first_frame_that_is_not_the_hello() {
         let dir = tempfile::tempdir().unwrap();
         let broker = Arc::new(RemoteVaultBroker::new(
-            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap(),
+            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path())
+                .unwrap(),
             "remote-box-gate".to_owned(),
         ));
         let shutdown = Arc::new(tokio::sync::watch::channel(false).0);
@@ -771,7 +773,8 @@ mod tests {
     async fn a_token_gated_stream_dispatches_after_the_hello_proves_the_token() {
         let dir = tempfile::tempdir().unwrap();
         let broker = Arc::new(RemoteVaultBroker::new(
-            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap(),
+            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path())
+                .unwrap(),
             "remote-box-gate".to_owned(),
         ));
         let shutdown = Arc::new(tokio::sync::watch::channel(false).0);
@@ -851,7 +854,8 @@ mod tests {
         let bridge = bind_loopback(dir.path()).unwrap();
         let port = bridge.listener.local_addr().unwrap().port();
         let broker = Arc::new(RemoteVaultBroker::new(
-            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap(),
+            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path())
+                .unwrap(),
             "remote-box-win".to_owned(),
         ));
         let master: Arc<dyn MasterLeaseClient> = Arc::new(DenyingMaster);

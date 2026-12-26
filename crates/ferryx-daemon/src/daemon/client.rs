@@ -138,7 +138,8 @@ async fn report_daemon_busy(error: &IpcError) {
             match ferryx_foundation::qa_barrier::active_channel() {
                 Some(channel) => record_daemon_busy(&channel, &error),
                 None => {
-                    if let Ok(channel) = ferryx_foundation::qa_barrier::QaBarrierChannel::from_env() {
+                    if let Ok(channel) = ferryx_foundation::qa_barrier::QaBarrierChannel::from_env()
+                    {
                         record_daemon_busy(&channel, &error);
                     }
                 }
@@ -532,8 +533,7 @@ where
 }
 
 /// Stages this executable's daemon runtime (todo 3) for a RequestUpgrade.
-pub async fn stage_own_runtime(
-) -> Result<crate::daemon::runtime_stage::StagedRuntime, String> {
+pub async fn stage_own_runtime() -> Result<crate::daemon::runtime_stage::StagedRuntime, String> {
     let root = crate::daemon::runtime_fs::daemon_runtime_root()
         .ok_or_else(|| "Cannot determine the daemon runtime directory".to_string())?;
     let exe =

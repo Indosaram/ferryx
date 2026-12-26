@@ -20,12 +20,10 @@ pub use ferryx_daemon_client::remote::resources_api::{
 };
 
 /// Shared so CPU utilization is differenced against the previous remote read.
-pub static SAMPLER: LazyLock<Arc<ResourceSampler>> = LazyLock::new(|| Arc::new(ResourceSampler::new()));
+pub static SAMPLER: LazyLock<Arc<ResourceSampler>> =
+    LazyLock::new(|| Arc::new(ResourceSampler::new()));
 
-pub async fn read(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn read(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     let _admission = match super::workspace_api::admit(state.clone(), headers, false, &id).await {
         Ok(admission) => admission,
@@ -205,8 +203,7 @@ pub fn placement_value(snapshot: HostResourceSnapshot) -> serde_json::Value {
 }
 
 /// This machine's host-wide reading (no process table) for `AgentControlOp::HostResources`.
-pub async fn host_resources(
-) -> Result<serde_json::Value, ferryx_foundation::ipc_error::IpcError> {
+pub async fn host_resources() -> Result<serde_json::Value, ferryx_foundation::ipc_error::IpcError> {
     let sampler = Arc::clone(&SAMPLER);
     let disk = ferryx_foundation::runtime_paths::get_runtime_dir();
     let snapshot =
@@ -268,4 +265,3 @@ pub fn redact_paths(mut snapshot: HostResourceSnapshot) -> HostResourceSnapshot 
         .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("localhost"));
     snapshot
 }
-

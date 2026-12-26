@@ -12,15 +12,15 @@ use std::path::PathBuf;
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Manager, Runtime};
 
-pub use ferryx_paired_host_runtime::ssh_install::{
-    install_ferryx_daemon, node_install_version, SshNodeEnrollment, SshNodeInstallReport,
-    SshNodeService, SSH_NODE_INSTALL_FAILED,
-};
 #[allow(unused_imports)]
 pub(crate) use ferryx_paired_host_runtime::ssh_install::{
     daemon_install_origin, node_install_command, node_install_failure, node_install_stderr_tail,
     node_install_stdin, parse_node_install_report, validate_install_origin, NodeInstallMode,
     NODE_INSTALL_TIMEOUT,
+};
+pub use ferryx_paired_host_runtime::ssh_install::{
+    install_ferryx_daemon, node_install_version, SshNodeEnrollment, SshNodeInstallReport,
+    SshNodeService, SSH_NODE_INSTALL_FAILED,
 };
 pub use ferryx_ssh::ipc_ssh::*;
 
@@ -162,8 +162,13 @@ pub async fn cmd_ssh_test_connection<R: Runtime>(
     candidate_password: Option<crate::ssh::password::Password>,
 ) -> Result<SshTargetSummary, IpcError> {
     let path = get_ssh_store_path(&app)?;
-    test_connection_with_daemon(path, daemon_client.inner().as_ref(), host, candidate_password)
-        .await
+    test_connection_with_daemon(
+        path,
+        daemon_client.inner().as_ref(),
+        host,
+        candidate_password,
+    )
+    .await
 }
 
 #[cfg(feature = "desktop")]
@@ -309,7 +314,8 @@ pub async fn cmd_ssh_create_remote_worktree<R: Runtime>(
     base_ref: Option<String>,
 ) -> Result<crate::ssh::worktree::RemoteWorktree, IpcError> {
     let store = get_ssh_store_path(&app)?;
-    let created = create_remote_worktree(store, workspace_id.clone(), slug.clone(), base_ref).await?;
+    let created =
+        create_remote_worktree(store, workspace_id.clone(), slug.clone(), base_ref).await?;
     let identity = crate::worktree::WorktreeIdentity {
         ws_id: workspace_id.clone(),
         slug,

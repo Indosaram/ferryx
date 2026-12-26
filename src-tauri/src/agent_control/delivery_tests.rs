@@ -128,10 +128,7 @@ impl RemoteSessionBackend for Pane {
     }
 }
 
-fn pane(
-    session_id: &str,
-    on_enter: Vec<ObservationDraft>,
-) -> (Arc<Pane>, Arc<RemoteGatewayState>) {
+fn pane(session_id: &str, on_enter: Vec<ObservationDraft>) -> (Arc<Pane>, Arc<RemoteGatewayState>) {
     let backend = Arc::new(Pane {
         session_id: session_id.to_string(),
         writes: Mutex::new(Vec::new()),
@@ -174,11 +171,7 @@ fn assert_one_submit(backend: &Pane) {
     assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 2);
 }
 
-async fn send(
-    state: &Arc<RemoteGatewayState>,
-    session_id: &str,
-    request_id: &str,
-) -> SendOutcome {
+async fn send(state: &Arc<RemoteGatewayState>, session_id: &str, request_id: &str) -> SendOutcome {
     send_confirmed(
         state,
         session_id,
@@ -412,11 +405,7 @@ fn ready_pane(state: &Arc<RemoteGatewayState>, session_id: &str) {
 }
 
 fn run_id(state: &Arc<RemoteGatewayState>, session_id: &str, sequence: u64) -> String {
-    ferryx_hub_proto::agent_control::pty_run_id(
-        session_id,
-        state.agent_events.instance(),
-        sequence,
-    )
+    ferryx_hub_proto::agent_control::pty_run_id(session_id, state.agent_events.instance(), sequence)
 }
 
 #[tokio::test(start_paused = true)]
@@ -525,11 +514,7 @@ async fn a_refused_delivery_types_nothing() {
     assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0);
 }
 
-fn not_ready_report(
-    session_id: &str,
-    request_id: &str,
-    message: Option<&str>,
-) -> DeliveryReport {
+fn not_ready_report(session_id: &str, request_id: &str, message: Option<&str>) -> DeliveryReport {
     DeliveryReport::NotReady {
         request_id: request_id.into(),
         session_id: session_id.into(),
@@ -786,8 +771,7 @@ async fn a_pane_idle_after_other_input_is_delivered_to_once_the_observer_settles
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_delivery_untyped()
-{
+async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_delivery_untyped() {
     let session_id = "deliver-queued-ahead";
     let (backend, state) = pane(
         session_id,
@@ -898,4 +882,3 @@ async fn a_keystroke_in_the_pane_then_typing_in_another_pane_is_still_foreign() 
     );
     assert_one_submit(&backend);
 }
-

@@ -321,8 +321,10 @@ impl RelayClient {
             return;
         };
         let relay_url = self.relay_url.clone();
-        let saved =
-            ferryx_foundation::blocking::run_blocking(move || Ok(home_route_file::load(&path, &relay_url))).await;
+        let saved = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(home_route_file::load(&path, &relay_url))
+        })
+        .await;
         match saved {
             Ok(Some(route)) => {
                 if let Err(refusal) = self.offer_home_route(route) {
@@ -340,7 +342,8 @@ impl RelayClient {
         };
         let (relay_url, route) = (self.relay_url.clone(), route.clone());
         let saved = ferryx_foundation::blocking::run_blocking(move || {
-            home_route_file::save(&path, &relay_url, &route).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            home_route_file::save(&path, &relay_url, &route)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await;
         if let Err(error) = saved {

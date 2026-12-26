@@ -1,8 +1,8 @@
 use crate::daemon::protocol::*;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ssh::helper_runtime::agent_guard_core::{
     self as guard, GuardAction, GuardRule, GuardRuleSnapshot, Severity,
 };
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::path::PathBuf;
 
 fn failure(code: &str, message: impl Into<String>) -> DaemonResponse {

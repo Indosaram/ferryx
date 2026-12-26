@@ -402,7 +402,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         epoch: Epoch,
     ) -> BoxFuture<'a, Result<SessionDetail, String>>;
 
-    fn machine_sessions_routed<'a>(&'a self, epoch: Epoch) -> BoxFuture<'a, Result<Sessions, String>>;
+    fn machine_sessions_routed<'a>(
+        &'a self,
+        epoch: Epoch,
+    ) -> BoxFuture<'a, Result<Sessions, String>>;
 
     fn merge_legacy_peer_sessions<'a>(
         &'a self,

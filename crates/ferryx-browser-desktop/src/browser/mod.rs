@@ -33,11 +33,11 @@ pub mod media;
 pub use ferryx_browser::browser::model;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub use ferryx_browser::browser::pick_hover;
-pub use ferryx_browser_host::browser::picker;
 pub use ferryx_browser::browser::popup;
 pub use ferryx_browser::browser::remote_bridge_protocol;
 pub use ferryx_browser::browser::remote_driver;
 pub use ferryx_browser::browser::remote_input;
+pub use ferryx_browser_host::browser::picker;
 pub use ferryx_browser_host::browser::remote_service;
 pub mod screenshot;
 pub mod security;

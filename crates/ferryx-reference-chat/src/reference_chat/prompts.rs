@@ -4,7 +4,9 @@ use std::sync::Mutex;
 
 use futures_util::future::BoxFuture;
 
-use ferryx_foundation::scoped_contracts::{DeliveryReceipt, DeliveryStage, ScopeError, ScopeErrorCode};
+use ferryx_foundation::scoped_contracts::{
+    DeliveryReceipt, DeliveryStage, ScopeError, ScopeErrorCode,
+};
 
 use super::input::{
     answer_record_key, reference_fingerprint, Claim, ReferenceDraftGateOutcome,
@@ -3494,5 +3496,4 @@ mod tests {
             "the submit's paste and Enter, then the answer's two keys: {log:?}"
         );
     }
-
 }

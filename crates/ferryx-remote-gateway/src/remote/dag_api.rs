@@ -178,11 +178,7 @@ fn inventory_batches(runs: Vec<DagRunSnapshot>) -> Vec<Vec<DagRunSnapshot>> {
 /// The inventory is resent on every subscription because the watcher only emits
 /// snapshots it saw change; a reconnecting desktop would otherwise see nothing
 /// until the next journal write.
-pub async fn serve(
-    mut socket: WebSocket,
-    state: Arc<RemoteGatewayState>,
-    workspace_id: String,
-) {
+pub async fn serve(mut socket: WebSocket, state: Arc<RemoteGatewayState>, workspace_id: String) {
     use futures_util::StreamExt;
 
     let Some(services) = state.machine_services.as_ref() else {

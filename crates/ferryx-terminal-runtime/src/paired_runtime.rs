@@ -1,7 +1,5 @@
 //! In-memory native relay ownership. No PTY, shell, or SSH launcher exists here.
 use super::paired_daemon::Proxy;
-use ferryx_remote_core::resume_pipe::ResumeState;
-use ferryx_foundation::scoped_contracts::Epoch;
 #[cfg(feature = "local-split-qa")]
 pub use ferryx_daemon_client::terminal::paired_runtime::{
     PairedDialAudit, PairedRecoveryAttemptReceipt,
@@ -9,6 +7,8 @@ pub use ferryx_daemon_client::terminal::paired_runtime::{
 pub use ferryx_daemon_client::terminal::paired_runtime::{
     PairedRecoveryOutcome, PairedSessionStatus, RetryOwnedResult,
 };
+use ferryx_foundation::scoped_contracts::Epoch;
+use ferryx_remote_core::resume_pipe::ResumeState;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -27,7 +27,8 @@ fn default_descriptors_path() -> Option<PathBuf> {
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
-        ferryx_remote_core::auth::canonical_remote_dir().map(|dir| dir.join("paired_descriptors.json"))
+        ferryx_remote_core::auth::canonical_remote_dir()
+            .map(|dir| dir.join("paired_descriptors.json"))
     }
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -1629,12 +1630,7 @@ impl Runtime {
         }
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub fn block_actor(
-        &self,
-        id: &str,
-        started: oneshot::Sender<()>,
-        rx: oneshot::Receiver<()>,
-    ) {
+    pub fn block_actor(&self, id: &str, started: oneshot::Sender<()>, rx: oneshot::Receiver<()>) {
         if let Ok(sender) = self.sender(id) {
             let _ = sender.try_send(Command::Block(started, rx));
         }
@@ -1902,11 +1898,12 @@ impl Runtime {
                     super::paired_daemon::Descriptor {
                         host_id: "https://relay.example.com".into(),
                         generation: Epoch(1),
-                        target: ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget {
-                            machine_id: "test-machine".into(),
-                            daemon_epoch: Epoch(1),
-                            session_id: task_id.to_string(),
-                        },
+                        target:
+                            ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget {
+                                machine_id: "test-machine".into(),
+                                daemon_epoch: Epoch(1),
+                                session_id: task_id.to_string(),
+                            },
                         after_sequence: seq,
                     },
                 );
@@ -1934,16 +1931,16 @@ mod upgrade_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_paired_host_runtime::{client::MachineClient, service::PairedHostService};
-    use ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget;
-    use ferryx_remote_core::terminal_wire::{encode_frame, Metadata};
-    use ferryx_terminal::output_hub::TerminalOutputHub;
     use crate::paired_daemon::Descriptor;
     use axum::{
         extract::ws::{Message, WebSocketUpgrade},
         routing::{get, post},
         Json, Router,
     };
+    use ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget;
+    use ferryx_paired_host_runtime::{client::MachineClient, service::PairedHostService};
+    use ferryx_remote_core::terminal_wire::{encode_frame, Metadata};
+    use ferryx_terminal::output_hub::TerminalOutputHub;
     use serde_json::json;
 
     static FAULT_SERIALIZER: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1973,7 +1970,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_runtime_wires_agent_sink_to_installed_proxy() {
-        struct TestSink(std::sync::Mutex<Vec<ferryx_daemon_client::daemon::agent_state::AgentState>>);
+        struct TestSink(
+            std::sync::Mutex<Vec<ferryx_daemon_client::daemon::agent_state::AgentState>>,
+        );
         impl crate::remote::AgentStateSink for TestSink {
             fn accept(&self, state: ferryx_daemon_client::daemon::agent_state::AgentState) -> bool {
                 self.0.lock().unwrap().push(state);
@@ -3438,7 +3437,8 @@ mod tests {
                 }}),
             );
 
-        let relay = ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay::spawn("a", router).await;
+        let relay =
+            ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay::spawn("a", router).await;
         let origin = relay.origin.clone();
         let service = PairedHostService::open_test_loopback(temp_dir.path().join("service_data"));
         let host = relay.pair(&service).await;
@@ -4268,7 +4268,9 @@ mod tests {
             };
             let mut proxy =
                 super::super::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
-            proxy.recovery_failed(&ferryx_paired_host_runtime::client::ClientError::local(code));
+            proxy.recovery_failed(&ferryx_paired_host_runtime::client::ClientError::local(
+                code,
+            ));
             assert_eq!(proxy.blocked_reason(), Some(code));
             assert!(!proxy.can_recover(), "{code} must stop automatic recovery");
 

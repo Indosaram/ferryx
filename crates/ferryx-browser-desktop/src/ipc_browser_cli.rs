@@ -322,22 +322,24 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
         RemoteBrowserOperation::GetState { browser_id } => {
             let (state, instance_id, bounds, viewport_revision) =
                 manager.get_identity_snapshot(&browser_id)?;
-            let (service_epoch, desktop_epoch) = if let Some(svc) =
-                app.try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
-            {
-                (svc.service_epoch(), svc.desktop_epoch())
-            } else if let Some(backend) = app.try_state::<Arc<
-                ferryx_browser_host::remote::browser_backend::InProcessBrowserServiceBackend,
-            >>() {
-                (
-                    backend.remote_service.service_epoch(),
-                    backend.remote_service.desktop_epoch(),
-                )
-            } else if let Some(epoch) = crate::hooks::remote_gateway_browser_service_epoch(app) {
-                (epoch, 1)
-            } else {
-                (1, 1)
-            };
+            let (service_epoch, desktop_epoch) =
+                if let Some(svc) =
+                    app.try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                {
+                    (svc.service_epoch(), svc.desktop_epoch())
+                } else if let Some(backend) = app.try_state::<Arc<
+                    ferryx_browser_host::remote::browser_backend::InProcessBrowserServiceBackend,
+                >>() {
+                    (
+                        backend.remote_service.service_epoch(),
+                        backend.remote_service.desktop_epoch(),
+                    )
+                } else if let Some(epoch) = crate::hooks::remote_gateway_browser_service_epoch(app)
+                {
+                    (epoch, 1)
+                } else {
+                    (1, 1)
+                };
             Ok(serde_json::json!({
                 "browserId": state.browser_id,
                 "browserInstanceId": instance_id,
@@ -1752,8 +1754,7 @@ async fn execute_request<R: tauri::Runtime>(
             Err(error) => error_response(error),
         },
         BrowserCliRequest::Eval { browser_id, script } => {
-            match crate::ipc_browser::eval_browser_session(app, manager, &browser_id, &script)
-                .await
+            match crate::ipc_browser::eval_browser_session(app, manager, &browser_id, &script).await
             {
                 Ok((result, truncated)) => BrowserCliResponse::Evaluated { result, truncated },
                 Err(error) => error_response(error),

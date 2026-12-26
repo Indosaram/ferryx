@@ -44,7 +44,10 @@ pub async fn ws_terminal_handler(
                 .sessions
                 .has_legacy_peer_for_session(&requested_session_id)
         }) {
-            let services = state.machine_services.as_ref().expect("legacy peer services");
+            let services = state
+                .machine_services
+                .as_ref()
+                .expect("legacy peer services");
             return services
                 .sessions
                 .upgrade_legacy_owner_socket(
@@ -551,9 +554,7 @@ pub fn ssh_input_incarnation(generation: u64) -> String {
     format!("ssh:{generation}")
 }
 
-pub async fn next_recovery(
-    stream: &mut Option<RecoveryStream>,
-) -> Option<RemoteRecoveryStatus> {
+pub async fn next_recovery(stream: &mut Option<RecoveryStream>) -> Option<RemoteRecoveryStatus> {
     match stream {
         Some(stream) => stream.next().await,
         None => std::future::pending().await,

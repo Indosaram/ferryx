@@ -224,18 +224,24 @@ pub async fn worktree_list_boundary(
     if let Ok(manager) = state.workspace_registry.manager(&workspace_id) {
         let manager_clone = manager.clone();
         let ws_id = workspace_id.clone();
-        let rows_result: Result<Vec<crate::worktree::Worktree>, ferryx_foundation::ipc_error::IpcError> =
-            ferryx_foundation::blocking::run_blocking(move || {
-                manager.list_worktrees().map_err(ferryx_foundation::ipc_error::IpcError::from)
-            })
-            .await;
+        let rows_result: Result<
+            Vec<crate::worktree::Worktree>,
+            ferryx_foundation::ipc_error::IpcError,
+        > = ferryx_foundation::blocking::run_blocking(move || {
+            manager
+                .list_worktrees()
+                .map_err(ferryx_foundation::ipc_error::IpcError::from)
+        })
+        .await;
 
         let rows = match rows_result {
             Ok(rows) => rows,
             Err(ipc_err) => {
                 let status_code = match ipc_err.code {
                     ferryx_foundation::ipc_error::IpcErrorCode::WorkspaceNotFound
-                    | ferryx_foundation::ipc_error::IpcErrorCode::WorktreeNotFound => StatusCode::NOT_FOUND,
+                    | ferryx_foundation::ipc_error::IpcErrorCode::WorktreeNotFound => {
+                        StatusCode::NOT_FOUND
+                    }
                     _ => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 let mut details = serde_json::Map::new();

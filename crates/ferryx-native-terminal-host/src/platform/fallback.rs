@@ -6,9 +6,7 @@ use raw_window_handle::{
 use std::sync::Arc;
 use tauri::{Runtime, Window};
 
-use crate::composition::{
-    CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor,
-};
+use crate::composition::{CompositorTargetKind, LogicalBounds, PlatformCompositorDescriptor};
 use crate::error::NativeTerminalError;
 
 /// Fallback dummy child view handle that returns an error on handle borrowing.

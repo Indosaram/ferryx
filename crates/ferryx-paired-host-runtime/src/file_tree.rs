@@ -3,10 +3,10 @@
 //! Listing classifies each child with `symlink_metadata`, so a symlink is reported and never
 //! followed. Each page stays under the relay's 64 KiB body cap. `mkdir` creates only the named
 //! directory; the caller creates parents one level at a time.
-use ferryx_daemon_client::remote::machine_protocol as m;
 pub use ferryx_daemon_client::paired_host::file_tree::{
     PAIRED_FILE_LIST_CAPABILITY, PAIRED_FILE_MKDIR_CAPABILITY,
 };
+use ferryx_daemon_client::remote::machine_protocol as m;
 use std::path::{Path, PathBuf};
 
 /// Advertised by a local daemon whose protocol carries [crate::client::Operation::FileList].

@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 use crate::inventory::HostView;
 use crate::service::{PairedHostService, ServiceError};
 use crate::ssh_forward::SshDaemonIdentity;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_ssh::daemon_probe::DaemonProbe;
 use ferryx_ssh::runtime::RemoteExecutor;
 use ferryx_ssh::SshHost;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 /// The target has no `ferryx-cli` this desktop can drive (todo 5 installs one).
 pub const SSH_DAEMON_NOT_INSTALLED: &str = "SSH_DAEMON_NOT_INSTALLED";
@@ -51,8 +51,7 @@ pub fn upgrade_required_error(host_id: &str, version: Option<&str>) -> IpcError 
 /// transport failure: `ferryx-cli remote ssh-grant` exits `SSH_GRANT_EXIT_NO_DAEMON` when
 /// nothing listens on the daemon socket, and the link reports that as its error code.
 pub fn is_daemon_absent(error: &IpcError) -> bool {
-    error.code
-        == IpcErrorCode::Custom(crate::ssh_forward::SSH_DAEMON_NOT_RUNNING.into())
+    error.code == IpcErrorCode::Custom(crate::ssh_forward::SSH_DAEMON_NOT_RUNNING.into())
 }
 
 /// `Ok` when the probe found an attach-capable daemon; the typed todo 5 refusals otherwise.
@@ -192,10 +191,7 @@ async fn install(host: &SshHost) -> Result<(), IpcError> {
 
 /// Probes `host`, installs Ferryx there when it has none, and pairs with its daemon over an SSH
 /// forward. The returned row is the paired host the session is opened on.
-pub async fn route(
-    service: &PairedHostService,
-    host: &SshHost,
-) -> Result<HostView, IpcError> {
+pub async fn route(service: &PairedHostService, host: &SshHost) -> Result<HostView, IpcError> {
     let view = route_with(
         &host.id,
         || ferryx_ssh::daemon_probe::probe(host),
@@ -396,7 +392,11 @@ pub async fn create_session(
         )
     };
     let client_error = |error: crate::client::ClientError| {
-        crate::client_error_map::map_client_error(&error, Some(&view.host_id), Some(view.generation))
+        crate::client_error_map::map_client_error(
+            &error,
+            Some(&view.host_id),
+            Some(view.generation),
+        )
     };
     let unexpected = || IpcError::internal("Paired host returned an unexpected response");
     let registered = execute(Operation::RegisterProject {

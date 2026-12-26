@@ -52,8 +52,8 @@ pub fn broker_starts_in_this_process() -> bool {
     let disabled =
         std::env::var_os("FERRYX_DISABLE_VAULT_BROKER").is_some_and(|value| value != "0");
     // Tests start the broker only with an isolated vault home; production always may.
-    let allowed_here =
-        !(cfg!(test) || cfg!(feature = "test-support")) || std::env::var_os("FERRYX_VAULT_HOME").is_some();
+    let allowed_here = !(cfg!(test) || cfg!(feature = "test-support"))
+        || std::env::var_os("FERRYX_VAULT_HOME").is_some();
     !disabled && allowed_here
 }
 

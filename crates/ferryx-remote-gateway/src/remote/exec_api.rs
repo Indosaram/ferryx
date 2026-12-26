@@ -660,4 +660,3 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
     drop(out_tx);
     let _ = writer_task.await;
 }
-

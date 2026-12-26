@@ -23,17 +23,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::reference_chat::files::reference_file_bounds_check;
+use crate::reference_chat::types::ReferenceFileStagePayload;
 use ferryx_daemon_protocol::protocol::DesktopChatFileReply;
 use ferryx_daemon_protocol::protocol::DesktopReferenceChatKind;
 use ferryx_daemon_protocol::protocol::DesktopReferenceChatReply;
 use ferryx_daemon_protocol::protocol::DesktopReferenceChatRequest;
 use ferryx_daemon_protocol::protocol::ReferenceChatFileOp;
+use ferryx_foundation::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode, TargetRef};
 use ferryx_paired_host_runtime::client::ClientError;
 use ferryx_paired_host_runtime::inventory::{GrantScope, HostView};
 use ferryx_paired_host_runtime::service::PairedHostService;
-use crate::reference_chat::files::reference_file_bounds_check;
-use crate::reference_chat::types::ReferenceFileStagePayload;
-use ferryx_foundation::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode, TargetRef};
 use ferryx_terminal_runtime::paired_daemon::Descriptor;
 
 /// Where a forwarded chat request goes: the owning host's own route for its own session.
@@ -216,10 +216,7 @@ impl OwnerHost {
 
     /// The host as this computer's paired inventory lists it, or the refusal an unreadable
     /// inventory earns ([`inventory_unreadable`]).
-    pub async fn lookup(
-        hosts: &PairedHostService,
-        host_id: &str,
-    ) -> Result<Self, ScopeError> {
+    pub async fn lookup(hosts: &PairedHostService, host_id: &str) -> Result<Self, ScopeError> {
         let rows = hosts
             .list()
             .await
@@ -273,10 +270,7 @@ pub fn inventory_unreadable(host_id: &str, error: &ClientError) -> ScopeError {
 /// Reads an owner's published identity out of its capability document.
 ///
 /// A document without `referenceHostId` comes from a Ferryx older than this lane: `ownerTooOld`.
-pub fn owner_identity(
-    document: &Value,
-    owner: &OwnerHost,
-) -> Result<OwnerIdentity, ScopeError> {
+pub fn owner_identity(document: &Value, owner: &OwnerHost) -> Result<OwnerIdentity, ScopeError> {
     serde_json::from_value(document.clone())
         .map_err(|_| owner.refusal(ScopeErrorCode::Unsupported, RefusalCause::OwnerTooOld))
 }
@@ -384,7 +378,8 @@ pub fn mutation_body(
     request: &DesktopReferenceChatRequest,
     target: &TargetRef,
 ) -> Result<Vec<u8>, ScopeError> {
-    let envelope = crate::reference_chat::wire::desktop_reference_mutation_envelope(request, target);
+    let envelope =
+        crate::reference_chat::wire::desktop_reference_mutation_envelope(request, target);
     serde_json::to_vec(&envelope).map_err(|error| ScopeError {
         code: ScopeErrorCode::InvalidRequest,
         message: format!("the mutation envelope is not writable: {error}"),
@@ -522,11 +517,7 @@ pub fn file_request(
 /// receipt is not a success: the owner may have staged the bytes, but nothing here can name or
 /// remove them, so it is an unknown outcome rather than an attachment. A refusal keeps the owner's
 /// own status and `{ error }` body, and an empty body (the 204 a removal answers) is `null`.
-pub fn file_reply(
-    op: &ReferenceChatFileOp,
-    status: u16,
-    body: Vec<u8>,
-) -> DesktopChatFileReply {
+pub fn file_reply(op: &ReferenceChatFileOp, status: u16, body: Vec<u8>) -> DesktopChatFileReply {
     let reply = owner_reply(status, body);
     let staged = matches!(op, ReferenceChatFileOp::Stage { .. }) && (200..300).contains(&status);
     if !staged {
@@ -663,7 +654,8 @@ fn name_expired_refusal(body: &mut Value, owner: &OwnerHost) {
 
 const CHAT_REPLY_MAX_BYTES: usize = crate::reference_chat::wire::REFERENCE_CHAT_MUTATION_MAX_BYTES;
 
-const IDENTITY_MAX_BYTES: usize = ferryx_daemon_client::remote::machine_protocol::MACHINE_JSON_MAX_BYTES;
+const IDENTITY_MAX_BYTES: usize =
+    ferryx_daemon_client::remote::machine_protocol::MACHINE_JSON_MAX_BYTES;
 
 const CAPABILITIES_PATH: &str = "/api/v1/capabilities";
 

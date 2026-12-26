@@ -230,13 +230,9 @@ mod tests {
                 "{injected:?} must not pass the host validator"
             );
         }
-        assert!(crate::direct::validate_host(&host(
-            None,
-            None,
-            Some("user@bastion:22"),
-            None
-        ))
-        .is_ok());
+        assert!(
+            crate::direct::validate_host(&host(None, None, Some("user@bastion:22"), None)).is_ok()
+        );
     }
 
     /// The gate has to sit in the ARGV BUILDER, not only in the host validator: this calls the

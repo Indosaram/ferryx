@@ -588,9 +588,7 @@ fn install_focus_source<R: tauri::Runtime>(
 
 /// Clears the window's tracked focused page when the Ferryx app webview takes focus back from a
 /// guest or Chromium pane, so clicking back into that same page emits `browser_page_focused`.
-pub fn install_app_webview_focus_observer<R: tauri::Runtime>(
-    window: &tauri::WebviewWindow<R>,
-) {
+pub fn install_app_webview_focus_observer<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     use gtk::prelude::WidgetExt;
     use tauri::Manager;
 

@@ -77,7 +77,6 @@ async fn bounds_ipc_resolves_on_the_deferred_gpu_presentation() {
     );
 }
 
-
 #[tokio::test]
 async fn bounds_ipc_presents_when_browser_child_is_open() {
     // Given: the shell and an embedded browser share the main native window, and the native
@@ -95,10 +94,7 @@ async fn bounds_ipc_presents_when_browser_child_is_open() {
         .get_window("main")
         .unwrap()
         .add_child(
-            tauri::webview::WebviewBuilder::new(
-                "browser-regression",
-                tauri::WebviewUrl::default(),
-            ),
+            tauri::webview::WebviewBuilder::new("browser-regression", tauri::WebviewUrl::default()),
             tauri::LogicalPosition::new(0.0, 0.0),
             tauri::LogicalSize::new(400.0, 300.0),
         )
@@ -148,19 +144,14 @@ async fn bounds_ipc_presents_when_browser_child_is_open() {
 }
 
 /// Adds a managed window registry and a second app window `ws-test` to the harness app.
-fn add_secondary_owner_window(
-    harness: &DirectRenderHarness,
-) -> Window<tauri::test::MockRuntime> {
+fn add_secondary_owner_window(harness: &DirectRenderHarness) -> Window<tauri::test::MockRuntime> {
     harness
         ._app
         .manage(crate::window_registry::WindowRegistry::default());
-    let secondary = tauri::WebviewWindowBuilder::new(
-        &harness._app,
-        "ws-test",
-        tauri::WebviewUrl::default(),
-    )
-    .build()
-    .unwrap();
+    let secondary =
+        tauri::WebviewWindowBuilder::new(&harness._app, "ws-test", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
     // Only dispatches after this point belong to the test.
     harness
         .window
@@ -203,8 +194,7 @@ fn presented_count(events: &Arc<Mutex<Vec<FrameEvent>>>) -> usize {
 }
 
 fn viewer_test_harness() -> (DirectRenderHarness, Window<tauri::test::MockRuntime>) {
-    let harness =
-        DirectRenderHarness::new((0..16).map(|_| SimulatedAcquisition::Frame).collect());
+    let harness = DirectRenderHarness::new((0..16).map(|_| SimulatedAcquisition::Frame).collect());
     harness
         .window
         .state::<RenderDispatch>()
@@ -408,8 +398,9 @@ async fn closing_the_size_driving_window_resizes_to_the_survivor_bounds() {
         harness.state.size_driver(&session_id).as_deref(),
         Some("main")
     );
-    let survivor_bounds = harness.viewer_logical_bounds(&session_id, "ws-test")
-    .expect("viewer keeps its own bounds");
+    let survivor_bounds = harness
+        .viewer_logical_bounds(&session_id, "ws-test")
+        .expect("viewer keeps its own bounds");
 
     harness.state.forget_window_viewers("main");
 
@@ -531,12 +522,11 @@ async fn session_events_for_a_secondary_window_session_reach_only_that_window() 
         .set_owner(&harness.request.session_id, "ws-test");
     let (main_sender, mut main_received) = tokio::sync::mpsc::unbounded_channel();
     let (ws_sender, mut ws_received) = tokio::sync::mpsc::unbounded_channel();
-    let main_listener =
-        harness
-            .window
-            .listen(NATIVE_TERMINAL_AGENT_STATE_EVENT, move |event| {
-                let _ = main_sender.send(event.payload().to_string());
-            });
+    let main_listener = harness
+        .window
+        .listen(NATIVE_TERMINAL_AGENT_STATE_EVENT, move |event| {
+            let _ = main_sender.send(event.payload().to_string());
+        });
     let ws_listener = secondary.listen(NATIVE_TERMINAL_AGENT_STATE_EVENT, move |event| {
         let _ = ws_sender.send(event.payload().to_string());
     });
@@ -583,11 +573,10 @@ async fn input_receipt_for_a_secondary_window_session_dispatches_on_that_window(
         )
         .await
     });
-    let task =
-        tokio::time::timeout(std::time::Duration::from_secs(5), harness.dispatched.recv())
-            .await
-            .expect("the receipt must be dispatched to a window main thread")
-            .expect("dispatch channel open");
+    let task = tokio::time::timeout(std::time::Duration::from_secs(5), harness.dispatched.recv())
+        .await
+        .expect("the receipt must be dispatched to a window main thread")
+        .expect("dispatch channel open");
     task();
     let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), receipt)
         .await
@@ -661,7 +650,6 @@ async fn bounds_ipc_from_a_secondary_window_renders_on_that_window() {
         "bounds IPC from ws-test must render on ws-test, got {dispatched:?}"
     );
 }
-
 
 #[tokio::test]
 async fn synchronized_output_bounds_ipc_waits_for_actual_presentation() {
@@ -901,21 +889,20 @@ async fn synchronized_output_bounds_ipc_finishes_on_detach_or_stream_end() {
             .unwrap();
         let bounds = harness.request.bounds;
         let app_handle = harness._app.handle().clone();
-        let mut command =
-            Box::pin(crate::ipc::native_terminal::cmd_native_terminal_set_bounds(
-                harness.window.clone(),
-                app_handle.state::<NativeTerminalSurfaceHostState>(),
-                harness.request.session_id.clone(),
-                crate::ipc::native_terminal::NativeTerminalLogicalRect {
-                    x: bounds.x,
-                    y: bounds.y,
-                    width: bounds.width,
-                    height: bounds.height,
-                },
-                bounds.scale_factor,
-                None,
-                None,
-            ));
+        let mut command = Box::pin(crate::ipc::native_terminal::cmd_native_terminal_set_bounds(
+            harness.window.clone(),
+            app_handle.state::<NativeTerminalSurfaceHostState>(),
+            harness.request.session_id.clone(),
+            crate::ipc::native_terminal::NativeTerminalLogicalRect {
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width,
+                height: bounds.height,
+            },
+            bounds.scale_factor,
+            None,
+            None,
+        ));
         assert!(futures_util::poll!(command.as_mut()).is_pending());
 
         if detach {
@@ -1003,7 +990,6 @@ async fn unpresented_bounds_ipc_returns_after_wait_bound_with_geometry_applied()
     );
 }
 
-
 #[tokio::test]
 async fn send_input_does_not_wait_for_a_blocked_main_thread() {
     let harness = DirectRenderHarness::new(vec![]);
@@ -1038,4 +1024,3 @@ async fn send_input_does_not_wait_for_a_blocked_main_thread() {
         "send_input waited for the blocked main thread: {elapsed:?}"
     );
 }
-

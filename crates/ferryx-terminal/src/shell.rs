@@ -302,7 +302,6 @@ pub fn resolve_shell_command(preference: Option<&str>) -> CommandBuilder {
     cmd
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentResumeError {
     #[error("SSH startup requires daemon workspace resolution")]

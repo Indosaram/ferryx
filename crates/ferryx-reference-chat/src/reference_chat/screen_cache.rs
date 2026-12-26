@@ -31,10 +31,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use ferryx_foundation::perf_counters::{increment, Counter};
-use ferryx_terminal_runtime::remote_backend::RemoteSessionBackend;
 use crate::mirror::RemoteTerminalMirror;
+use ferryx_foundation::perf_counters::{increment, Counter};
 use ferryx_terminal::output_hub::{AttachmentSnapshot, HistorySegment};
+use ferryx_terminal_runtime::remote_backend::RemoteSessionBackend;
 
 use super::screen::snapshot_reference_screen_segments;
 use super::types::ReferenceScreenSnapshot;
@@ -514,8 +514,8 @@ fn replay_ends_at(segments: &[HistorySegment], start: (u16, u16)) -> (u16, u16) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_terminal_runtime::remote_backend::RemoteSessionDetails;
     use ferryx_terminal::{SessionAttachment, TerminalOutputHub, TerminalSignal};
+    use ferryx_terminal_runtime::remote_backend::RemoteSessionDetails;
     use futures_util::future::BoxFuture;
 
     struct HubBackend {

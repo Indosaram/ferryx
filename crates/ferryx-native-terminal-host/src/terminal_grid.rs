@@ -380,7 +380,10 @@ mod tests {
             })
         }
 
-        fn feed_segments(&mut self, segments: &[HistorySegment]) -> Result<(), NativeTerminalError> {
+        fn feed_segments(
+            &mut self,
+            segments: &[HistorySegment],
+        ) -> Result<(), NativeTerminalError> {
             for seg in segments {
                 if let (Some(c), Some(r)) = (seg.cols, seg.rows) {
                     self.cols = c;

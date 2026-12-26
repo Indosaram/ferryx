@@ -1,8 +1,8 @@
 //! Direct OpenSSH transport. Remote paths never enter local filesystem APIs.
 use super::{SshAuthMethod, SshHost};
-use ferryx_terminal::shell::ShellCommandPlan;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 pub use ferryx_foundation::util::quote_posix;
+use ferryx_terminal::shell::ShellCommandPlan;
 use std::process::Stdio;
 use std::time::Duration;
 #[cfg(not(windows))]
@@ -148,9 +148,7 @@ pub const QA_SSH_KNOWN_HOSTS_ENV: &str = "FERRYX_QA_SSH_KNOWN_HOSTS";
 /// The pinned file named by [`QA_SSH_KNOWN_HOSTS_ENV`]: `None` when unset, an error when it is not
 /// an absolute path free of whitespace, quotes and control characters (ssh splits option values).
 #[cfg(feature = "local-split-qa")]
-pub fn qa_known_hosts(
-    value: Option<std::ffi::OsString>,
-) -> Result<Option<String>, IpcError> {
+pub fn qa_known_hosts(value: Option<std::ffi::OsString>) -> Result<Option<String>, IpcError> {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };

@@ -250,7 +250,10 @@ pub async fn sync_tailscale_target(
         // A target is ready once it runs an attach-capable Ferryx daemon; its panes open there.
         // Nothing is installed on it from here.
         move |_environment| async move {
-            require_daemon(&provision_host.id, daemon_probe::probe(&provision_host).await?)
+            require_daemon(
+                &provision_host.id,
+                daemon_probe::probe(&provision_host).await?,
+            )
         },
     )
     .await
@@ -899,7 +902,11 @@ mod tailscale_sync_tests {
             SshHostSource::Tailscale,
         );
         config_owned.label = "omarchy2".into();
-        let mut discovered_junk = host("tailscale:codex-2", "100.102.43.7", SshHostSource::Tailscale);
+        let mut discovered_junk = host(
+            "tailscale:codex-2",
+            "100.102.43.7",
+            SshHostSource::Tailscale,
+        );
         discovered_junk.label = "codex-environment-2".into();
         store.hosts.push(config_owned);
         store.hosts.push(discovered_junk);

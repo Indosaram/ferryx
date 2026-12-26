@@ -1824,12 +1824,8 @@ fn retirement_size(path: &Path) -> Result<u64, WorktreeError> {
     Ok(total)
 }
 
-
 impl ferryx_terminal::pty::SpawnWorktrees for WorktreeManager {
-    fn canonical_allowed_path(
-        &self,
-        path: &Path,
-    ) -> Result<PathBuf, ferryx_terminal::PtyError> {
+    fn canonical_allowed_path(&self, path: &Path) -> Result<PathBuf, ferryx_terminal::PtyError> {
         self.canonical_allowed_path(path)
             .map_err(|error| ferryx_terminal::PtyError::Other(error.to_string()))
     }

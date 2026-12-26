@@ -128,7 +128,8 @@ impl DaemonBridge {
         gateway: Option<Arc<crate::remote::RemoteGatewayState>>,
     ) -> Self {
         Self {
-            client: client.with_lifecycle::<ferryx_daemon_client::daemon::client::RegisteredLifecycle>(),
+            client: client
+                .with_lifecycle::<ferryx_daemon_client::daemon::client::RegisteredLifecycle>(),
             gateway,
             host: None,
             generation: None,

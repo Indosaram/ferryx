@@ -857,7 +857,6 @@ fn close_cached_switch_debug_files() {
 /// or once per second, whichever comes first.
 pub const MAX_SWITCH_DEBUG_BATCH_ENTRIES: usize = 256;
 
-
 pub async fn log_switch_debug_entries(
     root: std::path::PathBuf,
     entries: Vec<SwitchDebugEntry>,
@@ -923,7 +922,6 @@ pub async fn log_switch_debug_entry(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PaneLivenessVerdict {
     Idle,
@@ -1104,7 +1102,6 @@ pub fn classify_pane_liveness(snapshot: &PaneLivenessSnapshot) -> PaneLivenessVe
         PaneLivenessVerdict::Unknown
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1583,7 +1580,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod pane_liveness_diagnostics_tests {
     use super::*;
@@ -1878,5 +1874,4 @@ mod pane_liveness_diagnostics_tests {
             PaneLivenessVerdict::BlockedInQueue
         );
     }
-
 }

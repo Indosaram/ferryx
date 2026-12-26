@@ -8,21 +8,23 @@ use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::remote::companion_state::CompanionStateStore;
 #[cfg(feature = "desktop")]
 use crate::worktree::hydrate::ExternalWorktreeConfigInspection;
-#[cfg(feature = "desktop")]
-use crate::worktree::{BranchDeletionPreview, DirtyState, ExternalWorktree, Worktree, WorktreeIdentity};
 #[cfg(any(feature = "desktop", test))]
 use crate::worktree::WorkspaceRegistry;
+#[cfg(feature = "desktop")]
+use crate::worktree::{
+    BranchDeletionPreview, DirtyState, ExternalWorktree, Worktree, WorktreeIdentity,
+};
 #[cfg(any(feature = "desktop", test))]
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
+#[cfg(test)]
+use ferryx_remote_gateway::remote_ipc::worktree::write_target_id;
 pub use ferryx_remote_gateway::remote_ipc::worktree::{
     commit_for_remote, push_for_remote, remote_worktree_path, RemoteCommitRequest,
     RemotePushRequest, COMMIT_STAGE_ALL_CAPABILITY,
 };
-#[cfg(test)]
-use ferryx_remote_gateway::remote_ipc::worktree::write_target_id;
 pub use ferryx_worktree::change_events::{
     WorktreeChangeKind, WorktreeChangedPayload, GIT_BRANCH_MOVED, GIT_HEAD_MOVED,
     WORKTREE_CHANGED_EVENT,
@@ -36,7 +38,9 @@ pub use ferryx_worktree::ipc_worktree::{
 #[cfg(feature = "desktop")]
 pub(crate) fn register_desktop_emitter<R: Runtime>(app: AppHandle<R>) {
     ferryx_worktree::change_events::register_worktree_change_emitter(Arc::new(
-        move |workspace_id, worktree, kind| emit_worktree_changed(&app, workspace_id, worktree, kind),
+        move |workspace_id, worktree, kind| {
+            emit_worktree_changed(&app, workspace_id, worktree, kind)
+        },
     ));
 }
 
@@ -98,8 +102,10 @@ pub async fn cmd_worktree_list<R: Runtime>(
     }
 
     let registry = (*registry).clone();
-    run_blocking(move || ferryx_worktree::ipc_worktree::list_local_worktrees(&registry, &workspace_id))
-        .await
+    run_blocking(move || {
+        ferryx_worktree::ipc_worktree::list_local_worktrees(&registry, &workspace_id)
+    })
+    .await
 }
 
 #[cfg(feature = "desktop")]

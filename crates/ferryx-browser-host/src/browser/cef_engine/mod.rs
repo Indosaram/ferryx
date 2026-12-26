@@ -688,10 +688,7 @@ pub async fn wait_for_tabs() {
 
 /// Parks until `tabs` holds an entry, woken by [`insert_and_wake`]. A permit stored by an
 /// insert nobody was waiting for only costs one re-check: an empty set parks again.
-pub async fn wait_until_any<T>(
-    tabs: &Mutex<HashMap<String, T>>,
-    opened: &tokio::sync::Notify,
-) {
+pub async fn wait_until_any<T>(tabs: &Mutex<HashMap<String, T>>, opened: &tokio::sync::Notify) {
     while tabs.lock().is_empty() {
         opened.notified().await;
     }
@@ -2548,7 +2545,10 @@ pub mod fake {
         mut child: Child,
     ) -> std::io::Result<()> {
         let stdin = child.stdin.take().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stand-in engine stdin missing")
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stand-in engine stdin missing",
+            )
         })?;
         let process = EngineProcess::spawn_detached(child)?;
         let input = EngineInput::spawn(stdin, profile, process.pid())?;
@@ -4282,5 +4282,4 @@ mod tests {
         });
         assert_eq!(started.load(Ordering::SeqCst), 1);
     }
-
 }

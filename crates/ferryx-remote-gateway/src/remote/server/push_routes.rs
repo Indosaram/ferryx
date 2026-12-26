@@ -165,7 +165,9 @@ pub async fn push_session_mute(
         .await
         .map_err(|error| {
             let status = match error.code {
-                ferryx_foundation::ipc_error::IpcErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+                ferryx_foundation::ipc_error::IpcErrorCode::InvalidRequest => {
+                    StatusCode::BAD_REQUEST
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, error.message)

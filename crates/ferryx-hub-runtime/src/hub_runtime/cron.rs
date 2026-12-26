@@ -233,8 +233,7 @@ pub fn definition_refusal_for(facts: &LeaseFacts<'_>) -> Option<&'static str> {
 pub const HOLD_FOR_CHECKPOINT: &str = "waiting for a fresh checkpoint from the lease \
      holder (a job may have been re-pinned away while this machine was offline)";
 /// Hold reason: an unconfirmed holder waits for the relay's grant (or a fresh checkpoint).
-pub const HOLD_FOR_RELAY: &str =
-    "waiting for the relay to confirm this machine's supervisor lease";
+pub const HOLD_FOR_RELAY: &str = "waiting for the relay to confirm this machine's supervisor lease";
 
 /// Why this machine's scheduler should wait before claiming: only where another machine may
 /// have re-pinned one of its jobs away while it could not see it, and the hold has not been

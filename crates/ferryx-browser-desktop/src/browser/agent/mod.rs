@@ -1,8 +1,11 @@
 //! Desktop browser automation authority, page access, trusted input, and platform capture.
 
 pub mod attach;
-pub use ferryx_browser_host::browser::agent::authority;
 pub use ferryx_browser::browser::agent::catalog;
+pub use ferryx_browser::browser::agent::grants;
+pub use ferryx_browser::browser::agent::limits;
+pub use ferryx_browser::browser::agent::observe;
+pub use ferryx_browser_host::browser::agent::authority;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub use ferryx_browser_host::browser::agent::cdp;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -15,15 +18,12 @@ pub use ferryx_browser_host::browser::agent::client;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub use ferryx_browser_host::browser::agent::fake_cdp;
-pub use ferryx_browser::browser::agent::grants;
-pub use ferryx_browser::browser::agent::limits;
-pub use ferryx_browser::browser::agent::observe;
 pub mod page;
 pub use ferryx_browser_host::browser::agent::pipe;
 pub mod platform;
-pub use ferryx_browser_host::browser::agent::policy;
 pub use ferryx_browser::browser::agent::protocol;
 pub use ferryx_browser::browser::agent::redact;
+pub use ferryx_browser_host::browser::agent::policy;
 pub use ferryx_browser_host::browser::agent::repl;
 pub use ferryx_browser_host::browser::agent::runtime;
 pub mod service;

@@ -1548,4 +1548,3 @@ pub async fn save_blocking(
         .map_err(|error| MoveError::new(500, "INTERNAL_ERROR", error.to_string()))?
         .map_err(|error| MoveError::new(502, "CHECKPOINT_INVALID", error.to_string()))
 }
-

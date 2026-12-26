@@ -1,9 +1,5 @@
 //! Same-target remote terminal runtime. SSH child ownership remains in `ssh::bridge`.
 use super::output_hub::TerminalOutputHub;
-use ferryx_foundation::scoped_contracts::TargetRef;
-use ferryx_ssh::bridge::*;
-#[cfg(test)]
-use ferryx_ssh::{helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
 #[cfg(feature = "local-split-qa")]
 pub use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
 pub use ferryx_daemon_client::terminal::remote::INPUT_QUEUE_TIMEOUT;
@@ -11,6 +7,10 @@ pub use ferryx_daemon_client::terminal::remote::{
     RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor,
     RemoteSessionDetails,
 };
+use ferryx_foundation::scoped_contracts::TargetRef;
+use ferryx_ssh::bridge::*;
+#[cfg(test)]
+use ferryx_ssh::{helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -389,10 +389,7 @@ impl RemoteRuntime {
         *r.agent_sink.write() = Some(sink);
         r
     }
-    pub fn with_connector(
-        hub: Arc<TerminalOutputHub>,
-        connector: Arc<dyn Connector>,
-    ) -> Self {
+    pub fn with_connector(hub: Arc<TerminalOutputHub>, connector: Arc<dyn Connector>) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             settled: Mutex::new(SettledDetails::default()),
@@ -1611,8 +1608,10 @@ fn process_agent_snapshot(
         .provider_session
         .as_ref()
         .and_then(|val| {
-            serde_json::from_value::<ferryx_daemon_client::daemon::protocol::AgentProviderSession>(val.clone())
-                .ok()
+            serde_json::from_value::<ferryx_daemon_client::daemon::protocol::AgentProviderSession>(
+                val.clone(),
+            )
+            .ok()
         })
         .filter(|provider| {
             snapshot.agent.as_deref().is_some_and(|agent| {

@@ -8,15 +8,15 @@ pub use ferryx_dag::ipc_local::{
     dag_watched_roots, DagRunUpdatedPayload, DagWatchFailureCode, DagWatchFailurePayload,
     DagWatchProjectResponse,
 };
-pub use ferryx_paired_host_runtime::dag_watch::{
-    SshWatchDecision, SshWatchFailureKind, DEFAULT_TERMINAL_FAILURE_BUDGET,
-    DEFAULT_TRANSPORT_FAILURE_BUDGET,
-};
 #[allow(unused_imports)]
 pub(crate) use ferryx_paired_host_runtime::dag_watch::{
     classify_paired_watch_error, classify_paired_watch_failure, classify_ssh_ipc_error,
     decide_ssh_watch_step, decide_ssh_watch_step_with_budget, wait_ssh_capability_retry,
     SshCapabilityRetryAction, SshWatchBudget, SshWatchTarget,
+};
+pub use ferryx_paired_host_runtime::dag_watch::{
+    SshWatchDecision, SshWatchFailureKind, DEFAULT_TERMINAL_FAILURE_BUDGET,
+    DEFAULT_TRANSPORT_FAILURE_BUDGET,
 };
 
 fn dag_event_sink<R: tauri::Runtime>(app: AppHandle<R>) -> DagEventSink {

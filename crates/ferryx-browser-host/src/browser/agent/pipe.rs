@@ -208,9 +208,8 @@ impl SocketTransport {
         if let Some((_, previous)) = presence.take() {
             previous.abort();
         }
-        let task = ferryx_foundation::task::spawn(crate::browser_cli::hold_agent_presence(
-            auth.clone(),
-        ));
+        let task =
+            ferryx_foundation::task::spawn(crate::browser_cli::hold_agent_presence(auth.clone()));
         *presence = Some((auth.id.clone(), task));
     }
 }
@@ -928,12 +927,7 @@ pub async fn handle<T: Transport>(transport: &T, frame: Result<Value, FrameError
 }
 
 /// Runs the pipe over any reader/writer pair until EOF.
-pub async fn run<T, R, W>(
-    transport: &T,
-    reader: R,
-    writer: W,
-    max: usize,
-) -> std::io::Result<()>
+pub async fn run<T, R, W>(transport: &T, reader: R, writer: W, max: usize) -> std::io::Result<()>
 where
     T: Transport,
     R: AsyncBufRead + Unpin,
@@ -1027,7 +1021,6 @@ pub mod fake_transport {
             ))
         }
     }
-
 }
 
 #[cfg(all(feature = "test-support", not(test)))]
@@ -1037,8 +1030,8 @@ pub mod tests {
 
 #[cfg(test)]
 pub mod tests {
-    use super::*;
     pub use super::fake_transport::FakeTransport;
+    use super::*;
 
     async fn run_lines(fake: &FakeTransport, input: &[u8], max: usize) -> Vec<Value> {
         let mut output = Vec::new();
@@ -1469,9 +1462,7 @@ pub mod tests {
             native,
             Call::Browser(BrowserCliRequest::NativeInput {
                 browser_id: "b1".into(),
-                action: crate::browser_cli::BrowserNativeInputAction::Key {
-                    key: "Tab".into(),
-                },
+                action: crate::browser_cli::BrowserNativeInputAction::Key { key: "Tab".into() },
             })
         );
 

@@ -214,7 +214,11 @@ struct RemoteCache {
 fn remote_cache() -> RemoteCache {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache_root = dir.path().join("cache");
-    let fetched = ferryx_foundation::remote_file_cache::remote_cache_path(&cache_root, "ssh:ws", "/srv/a.png");
+    let fetched = ferryx_foundation::remote_file_cache::remote_cache_path(
+        &cache_root,
+        "ssh:ws",
+        "/srv/a.png",
+    );
     std::fs::create_dir_all(fetched.parent().unwrap()).unwrap();
     std::fs::write(&fetched, b"png").unwrap();
     let outside = dir.path().join("elsewhere.png");

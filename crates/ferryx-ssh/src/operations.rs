@@ -2,12 +2,12 @@ use super::runtime::{
     error, parse_fields, powershell_data, RemoteEnvironment, RemotePlatform, POWERSHELL_GIT,
 };
 use super::{direct, SshHost};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_scope::agent_extension::{
     extension_source_for, EXTENSION_AGENTS, EXTENSION_FILE_NAME, PLUGIN_AGENTS, PLUGIN_FILE_NAME,
     PLUGIN_SOURCE, SENPI_AGENT_DIR_ENV,
 };
 use ferryx_terminal::shell::ShellCommandPlan;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

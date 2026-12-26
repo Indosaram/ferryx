@@ -238,7 +238,9 @@ fn file_refusal(code: ScopeErrorCode) -> (u16, &'static str) {
 /// pane the daemon could not forward: its `cwd` names a directory that exists on THAT machine,
 /// and writing here would stage the bytes on the wrong computer under a mention the pane's agent
 /// could never open.
-fn pane_directory(session: &DaemonSessionDetails) -> Result<std::path::PathBuf, DesktopChatFileReply> {
+fn pane_directory(
+    session: &DaemonSessionDetails,
+) -> Result<std::path::PathBuf, DesktopChatFileReply> {
     let paired = session.is_paired_proxy_actor()
         || session
             .workspace_id
@@ -800,8 +802,8 @@ mod tests {
         assert_eq!(wire_code(&refused), "UNSUPPORTED");
 
         // A daemon older than the forward is never sent it: the refusal names that cause.
-        let older =
-            forwarded_reply(Err(local_daemon_too_old_for_chat())).expect("an older daemon is final");
+        let older = forwarded_reply(Err(local_daemon_too_old_for_chat()))
+            .expect("an older daemon is final");
         assert_eq!(older.status, 409);
         assert_eq!(wire_code(&older), "UNSUPPORTED");
         assert_eq!(

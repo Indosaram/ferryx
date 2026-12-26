@@ -4,13 +4,13 @@
 #[cfg(feature = "desktop")]
 use tauri::Manager;
 
-pub use ferryx_scope::agent_discovery::{detect_agents, prove_pane_owner, AgentDetection};
 pub(crate) use ferryx_scope::agent_discovery::{
     await_search_paths, discover_agent_session, extract_session_id_from_path,
     find_antigravity_conversation_id, omo_conversation_owner, omo_session_id_for_ferryx_session,
-    parse_opencode_session_list_json, prewarm_search_paths, resolve_binary,
-    resolved_search_paths, search_paths, DiscoverySource,
+    parse_opencode_session_list_json, prewarm_search_paths, resolve_binary, resolved_search_paths,
+    search_paths, DiscoverySource,
 };
+pub use ferryx_scope::agent_discovery::{detect_agents, prove_pane_owner, AgentDetection};
 
 #[cfg(all(test, unix, feature = "desktop"))]
 #[path = "agents_reset_event_tests.rs"]

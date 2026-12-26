@@ -7,6 +7,8 @@ use crate::terminal::{PtyError, PtyManager, SessionAttachment, TerminalOutputHub
 use std::ops::Deref;
 use std::sync::Arc;
 
+#[cfg(windows)]
+pub use ferryx_terminal_runtime::service::PaneAdoptFn;
 pub use ferryx_terminal_runtime::service::{
     auto_resume_suspension, local_live_info, remote_live_info, LegacyRouteCleaner,
     PasteCancelOutcome, PasteChunkError,
@@ -15,8 +17,6 @@ pub use ferryx_terminal_runtime::service::{
 pub use ferryx_terminal_runtime::service::{
     keeper_start_time_ms, KeeperBridge, KeeperChunk, KeeperLiveStatus,
 };
-#[cfg(windows)]
-pub use ferryx_terminal_runtime::service::PaneAdoptFn;
 
 #[derive(Clone)]
 pub struct TerminalService {
@@ -53,17 +53,15 @@ impl Default for TerminalService {
 
 impl TerminalService {
     #[cfg(all(unix, any(test, feature = "test-support")))]
-    pub fn with_remote_connector_for_test(
-        connector: Arc<dyn super::remote::Connector>,
-    ) -> Self {
+    pub fn with_remote_connector_for_test(connector: Arc<dyn super::remote::Connector>) -> Self {
         let inner =
             ferryx_terminal_runtime::service::TerminalService::with_remote_connector_for_test(
                 connector,
             );
         let legacy_routes: crate::daemon::proxy::LegacyRoutes = Arc::default();
-        inner.set_legacy_route_cleaner(Arc::new(
-            super::daemon_bridge::DaemonLegacyRouteCleaner(Arc::clone(&legacy_routes)),
-        ));
+        inner.set_legacy_route_cleaner(Arc::new(super::daemon_bridge::DaemonLegacyRouteCleaner(
+            Arc::clone(&legacy_routes),
+        )));
         Self {
             inner,
             keeper: Arc::new(parking_lot::RwLock::new(None)),
@@ -79,9 +77,9 @@ impl TerminalService {
         super::qa_liveness::install_pty_hooks();
         let inner = ferryx_terminal_runtime::service::TerminalService::new(pty_manager, output_hub);
         let legacy_routes: crate::daemon::proxy::LegacyRoutes = Arc::default();
-        inner.set_legacy_route_cleaner(Arc::new(
-            super::daemon_bridge::DaemonLegacyRouteCleaner(Arc::clone(&legacy_routes)),
-        ));
+        inner.set_legacy_route_cleaner(Arc::new(super::daemon_bridge::DaemonLegacyRouteCleaner(
+            Arc::clone(&legacy_routes),
+        )));
         let service = Self {
             inner,
             #[cfg(unix)]

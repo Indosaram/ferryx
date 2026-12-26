@@ -18,16 +18,16 @@ use super::keys::{self, EnableOutcome};
 use super::model::{TabEntry, TabSpace, TabsRecord};
 use super::transport::{HttpSyncServer, KeyBroker, KeySlot, SyncServer, WriteFailure};
 use super::{now_ms, SyncContext, SyncError};
-use ferryx_remote_core::browser_sync::{
-    SyncChange, SyncChanges, SyncMeta, SyncWriteBatch, SyncWriteResult,
-};
 use crate::browser::library::bookmarks::BAR_ROOT;
 use crate::browser::library::BrowserLibrary;
-use ferryx_vault::browser_sync_keys::{seal_for_devices, unseal, SealedSyncKey};
 use ferryx_account::mailer::FileMailer;
 use ferryx_account::service::{router, AccountState};
 use ferryx_account::store::{random_token, token_hash, SessionRecord, UserRecord};
 use ferryx_foundation::util::now_secs;
+use ferryx_remote_core::browser_sync::{
+    SyncChange, SyncChanges, SyncMeta, SyncWriteBatch, SyncWriteResult,
+};
+use ferryx_vault::browser_sync_keys::{seal_for_devices, unseal, SealedSyncKey};
 
 /// The vault's approved devices, shared by every fake broker: what SAS enrollment produces.
 #[derive(Default)]

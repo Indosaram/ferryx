@@ -28,15 +28,15 @@ use crate::contract::{
     limits, preview_error, FilePreviewChildAsset, FilePreviewEncoding, FilePreviewErrorReason,
     FilePreviewKind, FilePreviewPayload, FilePreviewResolved,
 };
-use ferryx_foundation::blocking::run_blocking;
-pub use ferryx_foundation::file_preview_text::{count_lines, decode_text, is_binary_plist};
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{on, MethodFilter};
 use axum::Router;
+use ferryx_foundation::blocking::run_blocking;
+pub use ferryx_foundation::file_preview_text::{count_lines, decode_text, is_binary_plist};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
@@ -737,8 +737,7 @@ impl FilePreviewService {
         // same owner completes first, this registration is stale and must be
         // discarded instead of revoking the newer preview.
         let epoch = self.begin_main_open(&slot);
-        let opened =
-            run_blocking(move || open_blocking(&path, cwd.as_deref(), line, col)).await;
+        let opened = run_blocking(move || open_blocking(&path, cwd.as_deref(), line, col)).await;
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -1265,11 +1264,7 @@ const TCC_PROTECTED_HOME_DIRS: &[&str] = &[
 
 /// True when `error` is EPERM for a path under a TCC-protected folder, so the
 /// UI can offer the Full Disk Access settings instead of a bare refusal.
-pub fn full_disk_access_required(
-    error: &std::io::Error,
-    path: &Path,
-    home: Option<&Path>,
-) -> bool {
+pub fn full_disk_access_required(error: &std::io::Error, path: &Path, home: Option<&Path>) -> bool {
     error.raw_os_error() == Some(libc::EPERM) && is_tcc_protected_path(path, home)
 }
 
@@ -1330,11 +1325,8 @@ fn open_blocking(
     let token = crate::file_link::sanitize_path_token(token)?;
     crate::file_link::reject_remote_path_spec(token).map_err(map_session_error)?;
     let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
-    let resolved = crate::file_link::resolve_file_link(
-        token,
-        cwd.as_deref(),
-        crate::file_link::home_dir(),
-    );
+    let resolved =
+        crate::file_link::resolve_file_link(token, cwd.as_deref(), crate::file_link::home_dir());
     // Without a session cwd a relative token (or `~user`) would resolve against
     // the GUI process's own working directory.
     if !resolved.has_root() {

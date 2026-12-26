@@ -86,9 +86,7 @@ mod native_transport_tests {
                 }
             }),
         );
-        let relay =
-            crate::test_e2e_relay::MockE2eRelay::spawn_enrolled("a", "1", gateway)
-                .await;
+        let relay = crate::test_e2e_relay::MockE2eRelay::spawn_enrolled("a", "1", gateway).await;
         let address = relay.addr;
         let origin = relay.origin.clone();
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
@@ -162,7 +160,9 @@ mod native_transport_tests {
         };
         let shown = format!(
             "{:?}",
-            ferryx_daemon_client::daemon::protocol::DaemonRequest::PairedHostRedeemGrant { request }
+            ferryx_daemon_client::daemon::protocol::DaemonRequest::PairedHostRedeemGrant {
+                request
+            }
         );
         assert!(!shown.contains("secret-"), "{shown}");
         for origin in [
@@ -256,11 +256,11 @@ use super::inventory::{
 use super::reachability::{
     now_ms, HostReachability, ReachabilityBook, ReachabilitySink, ReachabilityState,
 };
-use ferryx_foundation::scoped_contracts::Epoch;
 pub use ferryx_daemon_client::paired_host::service::Result;
 pub use ferryx_daemon_client::paired_host::service::{
     MigrationRequest, RedeemGrantRequest, Secret, ServiceError,
 };
+use ferryx_foundation::scoped_contracts::Epoch;
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -1238,7 +1238,10 @@ pub(crate) fn read_exchange(
 pub(crate) fn read_capabilities(
     response: &super::secure_http::HttpResponse,
     machine_id: &str,
-) -> Result<(ferryx_daemon_client::remote::machine_protocol::Capabilities, GrantScope)> {
+) -> Result<(
+    ferryx_daemon_client::remote::machine_protocol::Capabilities,
+    GrantScope,
+)> {
     use ferryx_daemon_client::remote::machine_protocol::{AccessScope, Capabilities, Permission};
     ensure_success(response)?;
     let caps: Capabilities = serde_json::from_slice(&response.body)

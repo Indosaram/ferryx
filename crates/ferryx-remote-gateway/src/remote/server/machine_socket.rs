@@ -975,7 +975,11 @@ pub async fn handle_machine_terminal_socket(
             }
         }
     };
-    let (input_tx, mut input_rx) = mpsc::channel(if cfg!(any(test, feature = "test-support")) { 1 } else { 64 });
+    let (input_tx, mut input_rx) = mpsc::channel(if cfg!(any(test, feature = "test-support")) {
+        1
+    } else {
+        64
+    });
     let (close_tx, mut close_rx) = mpsc::channel::<Option<axum::extract::ws::CloseFrame>>(1);
     let read = async {
         let mut pending_message: Option<Message> = None;

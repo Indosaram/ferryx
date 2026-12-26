@@ -305,8 +305,10 @@ pub struct BrowseLimits(
     parking_lot::Mutex<HashMap<String, DeviceBudget>>,
     #[cfg(any(test, feature = "test-support"))] pub parking_lot::Mutex<Option<BrowseProbeTx>>,
     Arc<tokio::sync::Semaphore>,
-    #[cfg(any(test, feature = "test-support"))] pub parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(any(test, feature = "test-support"))] pub parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub  parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub  parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
 );
 impl Default for BrowseLimits {
     fn default() -> Self {

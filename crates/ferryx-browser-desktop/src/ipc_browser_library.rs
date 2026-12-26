@@ -39,9 +39,7 @@ fn library_data_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, Ip
         .map_err(|error| IpcError::new(IpcErrorCode::IoError, error))
 }
 
-pub fn library<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-) -> Result<Arc<BrowserLibrary>, IpcError> {
+pub fn library<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Arc<BrowserLibrary>, IpcError> {
     if let Some(library) = LIBRARY.get() {
         return Ok(Arc::clone(library));
     }

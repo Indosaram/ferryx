@@ -308,9 +308,7 @@ pub async fn get_capabilities(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(document)).into_response())
 }
 
-pub fn gateway_identity_dir(
-    state: &RemoteGatewayState,
-) -> Result<std::path::PathBuf, String> {
+pub fn gateway_identity_dir(state: &RemoteGatewayState) -> Result<std::path::PathBuf, String> {
     match &state.identity_dir {
         Some(dir) => Ok(dir.clone()),
         None => crate::remote::auth::canonical_identity_dir(),
@@ -325,7 +323,8 @@ pub async fn load_gateway_identity(
         if let Some(probe) = state.identity_probe.read().clone() {
             probe();
         }
-        let dir = gateway_identity_dir(&state).map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+        let dir = gateway_identity_dir(&state)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
         crate::remote::auth::load_or_generate_machine_identity(&dir)
             .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })

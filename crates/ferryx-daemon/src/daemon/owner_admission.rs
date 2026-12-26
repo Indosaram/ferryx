@@ -369,9 +369,7 @@ pub fn write_record_atomic<T: Serialize>(path: &Path, record: &T) -> Result<(), 
 }
 
 /// Reads a JSON record. A missing file is Ok(None); an unreadable or malformed file is Err.
-pub fn read_record<T: serde::de::DeserializeOwned>(
-    path: &Path,
-) -> Result<Option<T>, String> {
+pub fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)

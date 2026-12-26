@@ -36,9 +36,7 @@ pub struct SupervisorBotQuery {
     pub supervisor_id: Option<String>,
 }
 
-pub fn extract_supervisor_id_opt(
-    value: &mut serde_json::Value,
-) -> Result<Option<String>, ()> {
+pub fn extract_supervisor_id_opt(value: &mut serde_json::Value) -> Result<Option<String>, ()> {
     let Some(obj) = value.as_object_mut() else {
         return Ok(None);
     };
@@ -736,9 +734,7 @@ pub async fn http_adopt_all(
 
 /// The machine error envelope a shared supervisor service refusal answers with: its own HTTP
 /// status (400/403/404/409/503) and stable code.
-pub fn service_refusal(
-    failure: &ferryx_hub::supervisor::request::RequestFailure,
-) -> Response {
+pub fn service_refusal(failure: &ferryx_hub::supervisor::request::RequestFailure) -> Response {
     let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut details = serde_json::Map::new();
     if let Some((holder_machine_id, holder_label)) = &failure.holder {
@@ -1078,7 +1074,6 @@ pub async fn http_memory_post(
         Err(failure) => service_refusal(&failure),
     }
 }
-
 
 /// The machine error envelope a move refusal answers with (`SUPERVISOR_STANDBY` details
 /// `{holderMachineId, holderLabel}`, `SUPERVISOR_FORCE_REQUIRED` details

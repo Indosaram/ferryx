@@ -38,10 +38,7 @@ pub fn derive_desktop_scope(state: &RemoteGatewayState) -> Option<DesktopScope> 
 
 /// The scope a socket or call on `browser_id` is admitted under: a headless tab's own fixed
 /// scope, which no desktop selection changes, and the desktop's published scope for its tabs.
-pub fn browser_scope_of(
-    state: &RemoteGatewayState,
-    browser_id: &str,
-) -> Option<DesktopScope> {
+pub fn browser_scope_of(state: &RemoteGatewayState, browser_id: &str) -> Option<DesktopScope> {
     if state.headless_browser().is_some()
         && crate::remote::headless_browser_backend::is_headless_browser_id(browser_id)
     {
@@ -123,9 +120,7 @@ pub fn sanitize_session_summary(
 
 /// A backend error as the public surface names it (R4-17): the HTTP status, the typed code
 /// (`None` for an untyped fault) and the sanitized message.
-pub fn browser_error_parts(
-    err: RemoteBrowserError,
-) -> (StatusCode, Option<&'static str>, String) {
+pub fn browser_error_parts(err: RemoteBrowserError) -> (StatusCode, Option<&'static str>, String) {
     use RemoteBrowserError as E;
     match err {
         E::Unavailable(msg) => (

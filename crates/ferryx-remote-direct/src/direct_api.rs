@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_paired_host::direct::{
     bind_v6_socket, gather_candidates, generate_ephemeral_cert, symmetric_nat_skip,
     DirectConnectionAnswer, NatClass, CANDIDATE_GATHER_BUDGET,
@@ -26,7 +27,6 @@ use ferryx_paired_host::direct_wire::{
 use ferryx_paired_host_runtime::direct_trust::{trusted_key, DirectTrustStore};
 use ferryx_remote_core::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 use ferryx_remote_core::machine_http::machine_error;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -547,9 +547,7 @@ async fn account_auto_trust(
         None => {
             let dir = store_dir.to_path_buf();
             ferryx_foundation::blocking::run_blocking(move || {
-                Ok(ferryx_remote_core::direct_lease::pinned_account_public_key_in(
-                    Some(&dir),
-                ))
+                Ok(ferryx_remote_core::direct_lease::pinned_account_public_key_in(Some(&dir)))
             })
             .await
             .ok()
@@ -569,9 +567,9 @@ async fn account_auto_trust(
     }
     let enrollment_dir = store_dir.to_path_buf();
     let enrollment = ferryx_foundation::blocking::run_blocking(move || {
-        Ok(ferryx_remote_core::direct_lease::load_host_enrollment(Some(
-            &enrollment_dir,
-        )))
+        Ok(ferryx_remote_core::direct_lease::load_host_enrollment(
+            Some(&enrollment_dir),
+        ))
     })
     .await
     .ok()
@@ -604,4 +602,3 @@ async fn account_auto_trust(
         }
     }
 }
-

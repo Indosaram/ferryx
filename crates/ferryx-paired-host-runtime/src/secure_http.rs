@@ -3209,13 +3209,13 @@ mod tests {
 
     #[tokio::test]
     async fn mux_http_request_probes_silent_mux_quickly_and_preserves_healthy_slow_endpoint() {
-        use ferryx_remote_core::attach_crypto::AttachInitiator;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         use ferryx_foundation::attach_identity::AttachIdentity;
+        use ferryx_remote_core::attach_crypto::AttachInitiator;
         use ferryx_remote_core::relay_mux::{RelayMuxClient, RELAY_MUX_HELLO, RELAY_MUX_HELLO_OK};
         use ferryx_remote_core::session_transport::{
             establish_session, serve_secure_gateway, SessionTransport,
         };
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let gen_identity = || {
@@ -3360,6 +3360,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_secure_websocket_falls_back_to_legacy_tunnel_when_mux_channel_fails() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         use ferryx_foundation::attach_identity::AttachIdentity;
         use ferryx_remote_core::relay_mux::{
             decode_mux_frame, encode_mux_frame, MuxKind, RelayMuxClient, RELAY_MUX_HELLO,
@@ -3368,7 +3369,6 @@ mod tests {
         use ferryx_remote_core::session_transport::{
             establish_session, serve_secure_gateway, SessionTransport,
         };
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         use futures_util::{SinkExt, StreamExt};
 
         let host_id = "ws-legacy-fallback-host";

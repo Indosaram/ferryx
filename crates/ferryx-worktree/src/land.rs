@@ -15,14 +15,14 @@
 //! re-fetched and replayed at most [`LAND_MAX_PUSH_RACE_RETRIES`] times; a push whose outcome is
 //! indeterminate is a terminal `OPERATION_OUTCOME_UNKNOWN` and is never retried.
 
+use crate::change_events::GIT_HEAD_MOVED;
+use crate::git::normalize_path_for_git;
+use crate::naming::validate_setup_command;
 use crate::write_guard::{
     authorize_write, check_head_fence, claim_write, outcome_unknown, record_write, release_write,
     sha256_hex, ApprovalLedger, CallerOrigin, WriteAction, WriteConfirmation, WriteLedger,
 };
-use crate::change_events::GIT_HEAD_MOVED;
 use ferryx_daemon_client::remote::machine_protocol::{GitWriteOp, GitWriteReceipt, GitWriteStatus};
-use crate::git::normalize_path_for_git;
-use crate::naming::validate_setup_command;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1075,9 +1075,9 @@ fn is_bidi_control(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::run_git;
     use crate::write_guard::{AUTONOMOUS_MERGE_FORBIDDEN, CONFIRMATION_DIGEST_MISMATCH};
     use ferryx_remote_core::companion_state::CompanionStateStore;
-    use crate::git::run_git;
     use std::cell::{Cell, RefCell};
     use std::fs;
 

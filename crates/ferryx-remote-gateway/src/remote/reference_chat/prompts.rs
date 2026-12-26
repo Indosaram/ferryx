@@ -48,4 +48,3 @@ pub async fn reference_prompt_occurrence_after_restart_in(
     )
     .await
 }
-

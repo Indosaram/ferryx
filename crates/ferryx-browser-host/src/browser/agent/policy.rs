@@ -981,9 +981,7 @@ mod tests {
             (
                 BrowserCliRequest::NativeInput {
                     browser_id: id(),
-                    action: crate::browser_cli::BrowserNativeInputAction::Key {
-                        key: "Tab".into(),
-                    },
+                    action: crate::browser_cli::BrowserNativeInputAction::Key { key: "Tab".into() },
                 },
                 ToolId::NativeInput,
             ),

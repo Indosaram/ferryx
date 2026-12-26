@@ -67,9 +67,7 @@ impl ReferenceChatRuntime {
             .expect("budget remains open")
     }
 
-    pub fn reserve_preview(
-        &self,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, ScopeErrorCode> {
+    pub fn reserve_preview(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ScopeErrorCode> {
         Arc::clone(self.preview_budget.get_or_init(|| {
             Arc::new(tokio::sync::Semaphore::new(
                 reference_files::REFERENCE_PREVIEW_HANDLE_LIMIT,

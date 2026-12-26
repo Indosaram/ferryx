@@ -521,9 +521,9 @@ pub fn infer_worktree_slug(
     explicit_slug: Option<&str>,
     target_cwd: Option<&Path>,
 ) -> Option<String> {
-    explicit_slug.map(str::to_owned).or_else(|| {
-        target_cwd.and_then(|cwd| infer_slug(&cwd.to_string_lossy()))
-    })
+    explicit_slug
+        .map(str::to_owned)
+        .or_else(|| target_cwd.and_then(|cwd| infer_slug(&cwd.to_string_lossy())))
 }
 
 /// The first slug segment of a path inside a managed worktree, from either layout.

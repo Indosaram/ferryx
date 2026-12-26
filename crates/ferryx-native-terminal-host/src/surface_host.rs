@@ -172,7 +172,6 @@ impl From<ferryx_native_vt::MemoryUsage> for NativeTerminalMemoryReceipt {
     }
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTerminalFocusPayload {
@@ -2237,8 +2236,10 @@ async fn dispatch_armed_presentation_barrier<W: SurfaceWindow>(
                 // hand (headless lane) they stay unobserved and the receipt
                 // keeps its honest non-pass.
                 let daemon_facts =
-                    ferryx_foundation::qa_barrier::observe_installed_daemon_liveness(&session_settle)
-                        .await;
+                    ferryx_foundation::qa_barrier::observe_installed_daemon_liveness(
+                        &session_settle,
+                    )
+                    .await;
                 let settle_res = ferryx_foundation::task::spawn_blocking(move || {
                     emit_presentation_released_settlement_qa(
                         &channel_settle,
@@ -3635,14 +3636,16 @@ fn pane_liveness_presentation_receipt(
     if !presented {
         return None;
     }
-    Some(ferryx_daemon_client::daemon::protocol::PanePresentationReceipt {
-        attach_tuple: attach_tuple?,
-        presented: true,
-        presentation_time_unix_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
-    })
+    Some(
+        ferryx_daemon_client::daemon::protocol::PanePresentationReceipt {
+            attach_tuple: attach_tuple?,
+            presented: true,
+            presentation_time_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
+        },
+    )
 }
 
 fn pane_liveness_registration_matches(
@@ -3666,8 +3669,8 @@ fn pane_liveness_registration_matches(
 #[cfg(test)]
 mod pane_liveness_native_binding_tests {
     use super::pane_liveness_tuple_matches;
-    use ferryx_daemon_client::daemon::protocol::PaneAttachTuple;
     use crate::engine::TerminalEngine;
+    use ferryx_daemon_client::daemon::protocol::PaneAttachTuple;
 
     fn tuple() -> PaneAttachTuple {
         serde_json::from_value(serde_json::json!({
@@ -3747,7 +3750,9 @@ mod pane_liveness_native_binding_tests {
         session_id: &str,
     ) -> (
         ferryx_daemon_client::daemon::client::DaemonAttachment,
-        tokio::sync::mpsc::Sender<ferryx_daemon_client::daemon::protocol::DaemonStreamMessage<'static>>,
+        tokio::sync::mpsc::Sender<
+            ferryx_daemon_client::daemon::protocol::DaemonStreamMessage<'static>,
+        >,
     ) {
         let (output, messages) = tokio::sync::mpsc::channel(1);
         (
@@ -3762,7 +3767,8 @@ mod pane_liveness_native_binding_tests {
                 pty_cols: Some(80),
                 pty_rows: Some(24),
                 remote_generation: None,
-                vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                vt_query_ownership:
+                    ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -3998,7 +4004,9 @@ mod pane_liveness_native_binding_tests {
         history: &'static [u8],
     ) -> (
         ferryx_daemon_client::daemon::client::DaemonAttachment,
-        tokio::sync::mpsc::Sender<ferryx_daemon_client::daemon::protocol::DaemonStreamMessage<'static>>,
+        tokio::sync::mpsc::Sender<
+            ferryx_daemon_client::daemon::protocol::DaemonStreamMessage<'static>,
+        >,
     ) {
         let (mut offer, output) = attachment(session_id);
         offer.epoch = epoch;
@@ -4437,11 +4445,13 @@ mod pane_liveness_native_binding_tests {
         assert!(!state.test_session(session_id).lock().output_stream_ended);
 
         output
-            .send(ferryx_daemon_client::daemon::protocol::DaemonStreamMessage::Exit {
-                session_id: session_id.into(),
-                exit_code: Some(0),
-                incarnation: None,
-            })
+            .send(
+                ferryx_daemon_client::daemon::protocol::DaemonStreamMessage::Exit {
+                    session_id: session_id.into(),
+                    exit_code: Some(0),
+                    incarnation: None,
+                },
+            )
             .await
             .unwrap();
 
@@ -5022,9 +5032,9 @@ impl NativeTerminalSurfaceHostState {
                     let new_max_offset = new_sb.total.saturating_sub(new_sb.len);
                     if new_max_offset > 0 {
                         let target_offset = (ratio * new_max_offset as f64).round() as usize;
-                        let _ = session.terminal.scroll_viewport(
-                            crate::ScrollViewport::Row(target_offset),
-                        );
+                        let _ = session
+                            .terminal
+                            .scroll_viewport(crate::ScrollViewport::Row(target_offset));
                     }
                 }
             } else {
@@ -5288,9 +5298,9 @@ impl NativeTerminalSurfaceHostState {
                             if new_max_offset > 0 {
                                 let target_offset =
                                     (ratio * new_max_offset as f64).round() as usize;
-                                let _ = session.terminal.scroll_viewport(
-                                    crate::ScrollViewport::Row(target_offset),
-                                );
+                                let _ = session
+                                    .terminal
+                                    .scroll_viewport(crate::ScrollViewport::Row(target_offset));
                             }
                         }
                     } else {
@@ -6301,9 +6311,9 @@ impl NativeTerminalSurfaceHostState {
                                     }
                                 }
                                 if was_at_bottom {
-                                    let _ = sess.terminal.scroll_viewport(
-                                        crate::ScrollViewport::Bottom,
-                                    );
+                                    let _ = sess
+                                        .terminal
+                                        .scroll_viewport(crate::ScrollViewport::Bottom);
                                 }
                                 (true, take_native_terminal_events(sess, &session_id_owned))
                             } else {
@@ -6365,9 +6375,9 @@ impl NativeTerminalSurfaceHostState {
                                     sess.bracketed_paste_seen = true;
                                 }
                                 if was_at_bottom {
-                                    let _ = sess.terminal.scroll_viewport(
-                                        crate::ScrollViewport::Bottom,
-                                    );
+                                    let _ = sess
+                                        .terminal
+                                        .scroll_viewport(crate::ScrollViewport::Bottom);
                                 }
                                 sess.last_sequence =
                                     Some(sess.last_sequence.map_or(
@@ -6400,10 +6410,11 @@ impl NativeTerminalSurfaceHostState {
                         kind,
                         ..
                     } => {
-                        let origin = ferryx_daemon_client::daemon::protocol::AgentStateOrigin::from_wire(
-                            origin,
-                            state_source,
-                        );
+                        let origin =
+                            ferryx_daemon_client::daemon::protocol::AgentStateOrigin::from_wire(
+                                origin,
+                                state_source,
+                            );
                         let launch_argv = state_source
                             == Some(ferryx_daemon_client::daemon::protocol::AgentStateWireSource::LaunchArgv);
                         if let Some(reported) =
@@ -6643,9 +6654,8 @@ impl NativeTerminalSurfaceHostState {
 
         let mut pty_write_sender = None;
         let pty_write_task = if let Some(daemon_client) = daemon_client {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
-                crate::bell::PtyWriteRecord,
-            >();
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::bell::PtyWriteRecord>();
             pty_write_sender = Some(tx);
             let client = daemon_client.clone();
             let sessions = Arc::clone(&self.sessions);
@@ -7039,7 +7049,10 @@ impl NativeTerminalSurfaceHostState {
         window: &W,
         session_id: &str,
         bounds: Option<LogicalBounds>,
-    ) -> Result<Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
+    ) -> Result<
+        Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>>,
+        NativeTerminalError,
+    > {
         self.register_viewer_with(window, session_id, bounds, NativeTerminalSurfaceHost::new)
     }
 
@@ -7049,7 +7062,10 @@ impl NativeTerminalSurfaceHostState {
         session_id: &str,
         bounds: Option<LogicalBounds>,
         create_host: impl FnOnce(&W, f64) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
-    ) -> Result<Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
+    ) -> Result<
+        Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>>,
+        NativeTerminalError,
+    > {
         validate_session_id(session_id)?;
         if !self.session_is_shareable(session_id) {
             return Ok(None);
@@ -7423,7 +7439,10 @@ impl NativeTerminalSurfaceHostState {
         &self,
         session_id: &str,
         receipt: &NativeTerminalSurfaceReceipt,
-    ) -> (Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>, bool) {
+    ) -> (
+        Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
+        bool,
+    ) {
         let Some(handle) = self.session(session_id) else {
             return (None, false);
         };
@@ -8395,374 +8414,374 @@ impl NativeTerminalSurfaceHost {
     }
 }
 
-
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use super::*;
     use crate::surface_adapter::{RenderDispatch, RenderTask};
     use tauri::{Manager, Window};
 
-// v30 test seam: mirrors the native acquisition/reconfigure/drop sequence for injected frame
-// targets; the production path classifies the real `wgpu::CurrentSurfaceTexture` inline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SimulatedAcquisition {
-    Frame,
-    NeedsReconfigure,
-    Dropped,
-    Occluded,
-    Fatal,
-}
+    // v30 test seam: mirrors the native acquisition/reconfigure/drop sequence for injected frame
+    // targets; the production path classifies the real `wgpu::CurrentSurfaceTexture` inline.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SimulatedAcquisition {
+        Frame,
+        NeedsReconfigure,
+        Dropped,
+        Occluded,
+        Fatal,
+    }
 
-pub(crate) fn acquire_surface_frame(
-    mut acquire: impl FnMut() -> SimulatedAcquisition,
-    reconfigure: impl FnOnce() -> Result<(), NativeTerminalError>,
-) -> Result<(Option<()>, bool), NativeTerminalError> {
-    let outcome = match acquire() {
-        SimulatedAcquisition::NeedsReconfigure => {
-            reconfigure()?;
-            acquire()
-        }
-        outcome => outcome,
-    };
-    Ok(match outcome {
-        SimulatedAcquisition::Frame => (Some(()), false),
-        SimulatedAcquisition::Dropped => (None, false),
-        SimulatedAcquisition::Occluded => (None, true),
-        SimulatedAcquisition::Fatal => return Err(NativeTerminalError::OutOfMemory),
-        SimulatedAcquisition::NeedsReconfigure => {
-            unreachable!("reconfigure already applied before final acquisition")
-        }
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FrameEvent {
-    Acquire,
-    Reconfigure,
-    Dropped,
-    Presented,
-    Destroyed,
-}
-
-pub struct InjectedFrameTarget {
-    pub acquisitions: std::collections::VecDeque<SimulatedAcquisition>,
-    pub cell_metrics: CellMetrics,
-    pub events: Arc<Mutex<Vec<FrameEvent>>>,
-    pub assert_host_locked: Box<dyn Fn() + Send>,
-    /// Mirrors the production native target, which never paints inline: the direct render
-    /// call only reports `render_deferred` and the frame is painted by the scheduled GPU
-    /// pass. Off by default so the existing direct-path tests keep their inline semantics.
-    pub defer_direct: bool,
-}
-
-impl InjectedFrameTarget {
-    pub fn render_snapshot(
-        &mut self,
-        layout: SurfaceCompositionLayout,
-        snapshot: &RenderSnapshot,
-    ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
-        RENDER_SNAPSHOT_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
-        (self.assert_host_locked)();
-        let (frame, render_suspended) = acquire_surface_frame(
-            || {
-                self.events.lock().push(FrameEvent::Acquire);
-                self.acquisitions
-                    .pop_front()
-                    .expect("unexpected acquisition / retry loop")
-            },
-            || {
-                self.events.lock().push(FrameEvent::Reconfigure);
-                Ok(())
-            },
-        )?;
-        let presented = frame.is_some();
-        self.events.lock().push(if presented {
-            FrameEvent::Presented
-        } else {
-            FrameEvent::Dropped
-        });
-        Ok(NativeTerminalSurfaceReceipt {
-            presented,
-            render_suspended,
-            ..NativeTerminalSurfaceReceipt::from_snapshot(
-                layout,
-                snapshot,
-                0,
-                0,
-                self.cell_metrics,
-                None,
-            )
+    pub(crate) fn acquire_surface_frame(
+        mut acquire: impl FnMut() -> SimulatedAcquisition,
+        reconfigure: impl FnOnce() -> Result<(), NativeTerminalError>,
+    ) -> Result<(Option<()>, bool), NativeTerminalError> {
+        let outcome = match acquire() {
+            SimulatedAcquisition::NeedsReconfigure => {
+                reconfigure()?;
+                acquire()
+            }
+            outcome => outcome,
+        };
+        Ok(match outcome {
+            SimulatedAcquisition::Frame => (Some(()), false),
+            SimulatedAcquisition::Dropped => (None, false),
+            SimulatedAcquisition::Occluded => (None, true),
+            SimulatedAcquisition::Fatal => return Err(NativeTerminalError::OutOfMemory),
+            SimulatedAcquisition::NeedsReconfigure => {
+                unreachable!("reconfigure already applied before final acquisition")
+            }
         })
     }
-}
 
-impl Drop for InjectedFrameTarget {
-    fn drop(&mut self) {
-        self.events.lock().push(FrameEvent::Destroyed);
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum FrameEvent {
+        Acquire,
+        Reconfigure,
+        Dropped,
+        Presented,
+        Destroyed,
     }
-}
 
-pub struct DirectRenderHarness {
-    pub state: NativeTerminalSurfaceHostState,
-    pub window: Window<tauri::test::MockRuntime>,
-    pub _app: tauri::App<tauri::test::MockRuntime>,
-    pub _output: tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>>,
-    pub request: NativeTerminalBoundsRequest,
-    pub dispatched: tokio::sync::mpsc::UnboundedReceiver<RenderTask>,
-    pub events: Arc<Mutex<Vec<FrameEvent>>>,
-}
+    pub struct InjectedFrameTarget {
+        pub acquisitions: std::collections::VecDeque<SimulatedAcquisition>,
+        pub cell_metrics: CellMetrics,
+        pub events: Arc<Mutex<Vec<FrameEvent>>>,
+        pub assert_host_locked: Box<dyn Fn() + Send>,
+        /// Mirrors the production native target, which never paints inline: the direct render
+        /// call only reports `render_deferred` and the frame is painted by the scheduled GPU
+        /// pass. Off by default so the existing direct-path tests keep their inline semantics.
+        pub defer_direct: bool,
+    }
 
-impl DirectRenderHarness {
-    pub fn new(acquisitions: Vec<SimulatedAcquisition>) -> Self {
-        // Subscribe before attaching/triggering any direct operation.
-        let (dispatch, dispatched) = tokio::sync::mpsc::unbounded_channel();
-        let app = tauri::test::mock_builder()
-            .manage(RenderDispatch {
-                sender: dispatch,
-                owner_thread: std::thread::current().id(),
-                require_deferred: std::sync::atomic::AtomicBool::new(true),
-                submissions: Mutex::new(Vec::new()),
-                dispatch_windows: Mutex::new(Vec::new()),
-            })
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .unwrap();
-        let window =
-            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
-                .build()
-                .unwrap();
-        let state = NativeTerminalSurfaceHostState::default();
-        let request = NativeTerminalBoundsRequest {
-            session_id: "direct-retry".into(),
-            bounds: LogicalBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 800.0,
-                height: 480.0,
-                scale_factor: 1.0,
-            },
-        };
-        let (output, messages) = tokio::sync::mpsc::channel(1);
-        state
-            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
-                &request.session_id,
-                DaemonAttachment {
-                    session_id: request.session_id.clone(),
-                    epoch: 1,
-                    start_sequence: Some(1),
-                    end_sequence: Some(1),
-                    gap: None,
-                    history: bytes::Bytes::from(
-                        (0..100)
-                            .map(|line| format!("line {line}\r\n"))
-                            .collect::<String>()
-                            .into_bytes(),
-                    ),
-                    history_segments: Vec::new(),
-                    pty_cols: Some(80),
-                    pty_rows: Some(24),
-                    remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
-                    messages,
-                    stream_task: tokio::spawn(std::future::pending()),
+    impl InjectedFrameTarget {
+        pub fn render_snapshot(
+            &mut self,
+            layout: SurfaceCompositionLayout,
+            snapshot: &RenderSnapshot,
+        ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
+            RENDER_SNAPSHOT_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+            (self.assert_host_locked)();
+            let (frame, render_suspended) = acquire_surface_frame(
+                || {
+                    self.events.lock().push(FrameEvent::Acquire);
+                    self.acquisitions
+                        .pop_front()
+                        .expect("unexpected acquisition / retry loop")
                 },
-                Some(app.handle().clone()),
-                Some(request.bounds),
-            )
-            .unwrap();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let hosts = Arc::downgrade(&state.hosts);
-        let session = Arc::downgrade(&state.test_session(&request.session_id));
-        let host = NativeTerminalSurfaceHost {
-            frame_target: HostFrameTarget::Injected(InjectedFrameTarget {
-                acquisitions: acquisitions.into(),
-                cell_metrics: font_manager::derived_cell_metrics(),
-                events: Arc::clone(&events),
-                defer_direct: false,
-                assert_host_locked: Box::new(move || {
-                    assert!(
-                        hosts.upgrade().unwrap().try_lock().is_none(),
-                        "presentation must hold host ownership"
-                    );
-                    assert!(
-                        session.upgrade().unwrap().try_lock().is_some(),
-                        "snapshot session guard must be released"
-                    );
-                }),
-            }),
-            layout: state.session_layout(&request.session_id),
-            logical_bounds: Some(request.bounds),
-            presentation_slot: state
-                .session_snapshot_slot(&request.session_id)
-                .map(|slot| Arc::downgrade(&slot)),
-        };
-        insert_viewer_host(&mut state.hosts.lock(), &request.session_id, "main", host);
-        assert!(!state.is_session_render_pending(&request.session_id));
-        Self {
-            state,
-            window: window.as_ref().window(),
-            _app: app,
-            _output: output,
-            request,
-            dispatched,
-            events,
+                || {
+                    self.events.lock().push(FrameEvent::Reconfigure);
+                    Ok(())
+                },
+            )?;
+            let presented = frame.is_some();
+            self.events.lock().push(if presented {
+                FrameEvent::Presented
+            } else {
+                FrameEvent::Dropped
+            });
+            Ok(NativeTerminalSurfaceReceipt {
+                presented,
+                render_suspended,
+                ..NativeTerminalSurfaceReceipt::from_snapshot(
+                    layout,
+                    snapshot,
+                    0,
+                    0,
+                    self.cell_metrics,
+                    None,
+                )
+            })
         }
     }
 
-    /// Harness whose injected target defers the direct render exactly like the production
-    /// native target: nothing is painted inline, and the only paint comes from the scheduled
-    /// GPU pass.
-    pub fn with_deferred_direct_frames(acquisitions: Vec<SimulatedAcquisition>) -> Self {
-        let harness = Self::new(acquisitions);
-        {
-            let mut hosts = harness.state.hosts.lock();
-            let host = viewer_host_mut(&mut hosts, &harness.request.session_id, "main")
-                .expect("harness installs an injected host");
-            match &mut host.frame_target {
-                HostFrameTarget::Injected(target) => target.defer_direct = true,
-                HostFrameTarget::Native(_) => {
-                    unreachable!("harness installs an injected frame target")
-                }
+    impl Drop for InjectedFrameTarget {
+        fn drop(&mut self) {
+            self.events.lock().push(FrameEvent::Destroyed);
+        }
+    }
+
+    pub struct DirectRenderHarness {
+        pub state: NativeTerminalSurfaceHostState,
+        pub window: Window<tauri::test::MockRuntime>,
+        pub _app: tauri::App<tauri::test::MockRuntime>,
+        pub _output: tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>>,
+        pub request: NativeTerminalBoundsRequest,
+        pub dispatched: tokio::sync::mpsc::UnboundedReceiver<RenderTask>,
+        pub events: Arc<Mutex<Vec<FrameEvent>>>,
+    }
+
+    impl DirectRenderHarness {
+        pub fn new(acquisitions: Vec<SimulatedAcquisition>) -> Self {
+            // Subscribe before attaching/triggering any direct operation.
+            let (dispatch, dispatched) = tokio::sync::mpsc::unbounded_channel();
+            let app = tauri::test::mock_builder()
+                .manage(RenderDispatch {
+                    sender: dispatch,
+                    owner_thread: std::thread::current().id(),
+                    require_deferred: std::sync::atomic::AtomicBool::new(true),
+                    submissions: Mutex::new(Vec::new()),
+                    dispatch_windows: Mutex::new(Vec::new()),
+                })
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let window =
+                tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                    .build()
+                    .unwrap();
+            let state = NativeTerminalSurfaceHostState::default();
+            let request = NativeTerminalBoundsRequest {
+                session_id: "direct-retry".into(),
+                bounds: LogicalBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 480.0,
+                    scale_factor: 1.0,
+                },
+            };
+            let (output, messages) = tokio::sync::mpsc::channel(1);
+            state
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
+                    &request.session_id,
+                    DaemonAttachment {
+                        session_id: request.session_id.clone(),
+                        epoch: 1,
+                        start_sequence: Some(1),
+                        end_sequence: Some(1),
+                        gap: None,
+                        history: bytes::Bytes::from(
+                            (0..100)
+                                .map(|line| format!("line {line}\r\n"))
+                                .collect::<String>()
+                                .into_bytes(),
+                        ),
+                        history_segments: Vec::new(),
+                        pty_cols: Some(80),
+                        pty_rows: Some(24),
+                        remote_generation: None,
+                        vt_query_ownership:
+                            ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                        messages,
+                        stream_task: tokio::spawn(std::future::pending()),
+                    },
+                    Some(app.handle().clone()),
+                    Some(request.bounds),
+                )
+                .unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let hosts = Arc::downgrade(&state.hosts);
+            let session = Arc::downgrade(&state.test_session(&request.session_id));
+            let host = NativeTerminalSurfaceHost {
+                frame_target: HostFrameTarget::Injected(InjectedFrameTarget {
+                    acquisitions: acquisitions.into(),
+                    cell_metrics: font_manager::derived_cell_metrics(),
+                    events: Arc::clone(&events),
+                    defer_direct: false,
+                    assert_host_locked: Box::new(move || {
+                        assert!(
+                            hosts.upgrade().unwrap().try_lock().is_none(),
+                            "presentation must hold host ownership"
+                        );
+                        assert!(
+                            session.upgrade().unwrap().try_lock().is_some(),
+                            "snapshot session guard must be released"
+                        );
+                    }),
+                }),
+                layout: state.session_layout(&request.session_id),
+                logical_bounds: Some(request.bounds),
+                presentation_slot: state
+                    .session_snapshot_slot(&request.session_id)
+                    .map(|slot| Arc::downgrade(&slot)),
+            };
+            insert_viewer_host(&mut state.hosts.lock(), &request.session_id, "main", host);
+            assert!(!state.is_session_render_pending(&request.session_id));
+            Self {
+                state,
+                window: window.as_ref().window(),
+                _app: app,
+                _output: output,
+                request,
+                dispatched,
+                events,
             }
         }
-        harness
-    }
 
-    pub fn scroll_once(&self) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
-        let before = self
-            .state
-            .with_session_terminal(&self.request.session_id, |term| term.scrollbar())?;
-        self.state.scroll_attached_terminal(
-            &self.request.session_id,
-            crate::ScrollViewport::Top,
-        )?;
-        let after = self
-            .state
-            .with_session_terminal(&self.request.session_id, |term| term.scrollbar())?;
-        assert_ne!(
-            before.offset, after.offset,
-            "one-shot input must actually change VT scroll position"
-        );
-        self.state.render(&self.window, self.request.clone())
-    }
+        /// Harness whose injected target defers the direct render exactly like the production
+        /// native target: nothing is painted inline, and the only paint comes from the scheduled
+        /// GPU pass.
+        pub fn with_deferred_direct_frames(acquisitions: Vec<SimulatedAcquisition>) -> Self {
+            let harness = Self::new(acquisitions);
+            {
+                let mut hosts = harness.state.hosts.lock();
+                let host = viewer_host_mut(&mut hosts, &harness.request.session_id, "main")
+                    .expect("harness installs an injected host");
+                match &mut host.frame_target {
+                    HostFrameTarget::Injected(target) => target.defer_direct = true,
+                    HostFrameTarget::Native(_) => {
+                        unreachable!("harness installs an injected frame target")
+                    }
+                }
+            }
+            harness
+        }
 
-    pub async fn await_submissions(&self) {
-        let tasks =
-            std::mem::take(&mut *self.window.state::<RenderDispatch>().submissions.lock());
-        for task in tasks {
-            tokio::time::timeout(std::time::Duration::from_secs(5), task)
-                .await
-                .expect("deferred dispatch task must complete")
-                .expect("dispatch task must not panic");
+        pub fn scroll_once(&self) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
+            let before = self
+                .state
+                .with_session_terminal(&self.request.session_id, |term| term.scrollbar())?;
+            self.state
+                .scroll_attached_terminal(&self.request.session_id, crate::ScrollViewport::Top)?;
+            let after = self
+                .state
+                .with_session_terminal(&self.request.session_id, |term| term.scrollbar())?;
+            assert_ne!(
+                before.offset, after.offset,
+                "one-shot input must actually change VT scroll position"
+            );
+            self.state.render(&self.window, self.request.clone())
+        }
+
+        pub async fn await_submissions(&self) {
+            let tasks =
+                std::mem::take(&mut *self.window.state::<RenderDispatch>().submissions.lock());
+            for task in tasks {
+                tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                    .await
+                    .expect("deferred dispatch task must complete")
+                    .expect("dispatch task must not panic");
+            }
+        }
+
+        pub async fn execute_dispatched(&mut self) {
+            self.await_submissions().await;
+            let task =
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.dispatched.recv())
+                    .await
+                    .expect("production completion must dispatch a retry")
+                    .expect("dispatch channel open");
+            assert!(
+                self.state.hosts.try_lock().is_some(),
+                "dispatch after host guard release"
+            );
+            assert!(
+                self.state.sessions.try_lock().is_some()
+                    && self
+                        .state
+                        .session(&self.request.session_id)
+                        .is_none_or(|session| !session.is_locked()),
+                "dispatch after session guard release"
+            );
+            task(); // Execute the submitted main-thread task; never schedule another render here.
+            self.await_submissions().await;
         }
     }
 
-    pub async fn execute_dispatched(&mut self) {
-        self.await_submissions().await;
-        let task =
-            tokio::time::timeout(std::time::Duration::from_secs(5), self.dispatched.recv())
-                .await
-                .expect("production completion must dispatch a retry")
-                .expect("dispatch channel open");
-        assert!(
-            self.state.hosts.try_lock().is_some(),
-            "dispatch after host guard release"
-        );
-        assert!(
-            self.state.sessions.try_lock().is_some()
-                && self
+    impl Drop for DirectRenderHarness {
+        fn drop(&mut self) {
+            self.state.teardown();
+        }
+    }
+
+    impl DirectRenderHarness {
+        pub fn install_injected_host(
+            &self,
+            session_id: &str,
+            label: &str,
+            frames: usize,
+            events: Arc<Mutex<Vec<FrameEvent>>>,
+        ) {
+            let host = NativeTerminalSurfaceHost {
+                frame_target: HostFrameTarget::Injected(InjectedFrameTarget {
+                    acquisitions: (0..frames).map(|_| SimulatedAcquisition::Frame).collect(),
+                    cell_metrics: font_manager::derived_cell_metrics(),
+                    events,
+                    defer_direct: false,
+                    assert_host_locked: Box::new(|| {}),
+                }),
+                layout: None,
+                logical_bounds: None,
+                presentation_slot: self
                     .state
-                    .session(&self.request.session_id)
-                    .is_none_or(|session| !session.is_locked()),
-            "dispatch after session guard release"
-        );
-        task(); // Execute the submitted main-thread task; never schedule another render here.
-        self.await_submissions().await;
-    }
-}
+                    .session_snapshot_slot(session_id)
+                    .map(|slot| Arc::downgrade(&slot)),
+            };
+            insert_viewer_host(&mut self.state.hosts.lock(), session_id, label, host);
+        }
 
-impl Drop for DirectRenderHarness {
-    fn drop(&mut self) {
-        self.state.teardown();
-    }
-}
-
-
-impl DirectRenderHarness {
-    pub fn install_injected_host(
-        &self,
-        session_id: &str,
-        label: &str,
-        frames: usize,
-        events: Arc<Mutex<Vec<FrameEvent>>>,
-    ) {
-        let host = NativeTerminalSurfaceHost {
-            frame_target: HostFrameTarget::Injected(InjectedFrameTarget {
-                acquisitions: (0..frames).map(|_| SimulatedAcquisition::Frame).collect(),
-                cell_metrics: font_manager::derived_cell_metrics(),
-                events,
-                defer_direct: false,
-                assert_host_locked: Box::new(|| {}),
-            }),
-            layout: None,
-            logical_bounds: None,
-            presentation_slot: self
-                .state
-                .session_snapshot_slot(session_id)
-                .map(|slot| Arc::downgrade(&slot)),
-        };
-        insert_viewer_host(&mut self.state.hosts.lock(), session_id, label, host);
-    }
-
-    pub fn join_injected_viewer(
-        &self,
-        secondary: &tauri::Window<tauri::test::MockRuntime>,
-        bounds: Option<LogicalBounds>,
-        events: Arc<Mutex<Vec<FrameEvent>>>,
-    ) -> Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>> {
-        let state = &self.state;
-        let session_id = self.request.session_id.clone();
-        state
-            .register_viewer_with(secondary, &session_id, bounds, |_, _| {
-                Ok(NativeTerminalSurfaceHost {
-                    frame_target: HostFrameTarget::Injected(InjectedFrameTarget {
-                        acquisitions: (0..16).map(|_| SimulatedAcquisition::Frame).collect(),
-                        cell_metrics: font_manager::derived_cell_metrics(),
-                        events: Arc::clone(&events),
-                        defer_direct: false,
-                        assert_host_locked: Box::new(|| {}),
-                    }),
-                    layout: None,
-                    logical_bounds: None,
-                    presentation_slot: state
-                        .session_snapshot_slot(&session_id)
-                        .map(|slot| Arc::downgrade(&slot)),
+        pub fn join_injected_viewer(
+            &self,
+            secondary: &tauri::Window<tauri::test::MockRuntime>,
+            bounds: Option<LogicalBounds>,
+            events: Arc<Mutex<Vec<FrameEvent>>>,
+        ) -> Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>> {
+            let state = &self.state;
+            let session_id = self.request.session_id.clone();
+            state
+                .register_viewer_with(secondary, &session_id, bounds, |_, _| {
+                    Ok(NativeTerminalSurfaceHost {
+                        frame_target: HostFrameTarget::Injected(InjectedFrameTarget {
+                            acquisitions: (0..16).map(|_| SimulatedAcquisition::Frame).collect(),
+                            cell_metrics: font_manager::derived_cell_metrics(),
+                            events: Arc::clone(&events),
+                            defer_direct: false,
+                            assert_host_locked: Box::new(|| {}),
+                        }),
+                        layout: None,
+                        logical_bounds: None,
+                        presentation_slot: state
+                            .session_snapshot_slot(&session_id)
+                            .map(|slot| Arc::downgrade(&slot)),
+                    })
                 })
-            })
-            .expect("viewer registration")
-    }
+                .expect("viewer registration")
+        }
 
-    pub fn viewer_logical_bounds(&self, session_id: &str, label: &str) -> Option<LogicalBounds> {
-        let hosts = self.state.hosts.lock();
-        viewer_host(&hosts, session_id, label).and_then(|host| host.logical_bounds)
-    }
+        pub fn viewer_logical_bounds(
+            &self,
+            session_id: &str,
+            label: &str,
+        ) -> Option<LogicalBounds> {
+            let hosts = self.state.hosts.lock();
+            viewer_host(&hosts, session_id, label).and_then(|host| host.logical_bounds)
+        }
 
-    pub fn has_viewer_host(&self, session_id: &str, label: &str) -> bool {
-        let hosts = self.state.hosts.lock();
-        viewer_host(&hosts, session_id, label).is_some()
-    }
+        pub fn has_viewer_host(&self, session_id: &str, label: &str) -> bool {
+            let hosts = self.state.hosts.lock();
+            viewer_host(&hosts, session_id, label).is_some()
+        }
 
-    pub fn move_viewer_host(&self, session_id: &str, from_label: &str, to_label: &str) {
-        let mut hosts = self.state.hosts.lock();
-        let viewers = hosts.get_mut(session_id).expect("harness installs a host");
-        let host = viewers
-            .hosts
-            .remove(from_label)
-            .expect("harness source host exists");
-        viewers.size_driver = None;
-        insert_viewer_host(&mut hosts, session_id, to_label, host);
+        pub fn move_viewer_host(&self, session_id: &str, from_label: &str, to_label: &str) {
+            let mut hosts = self.state.hosts.lock();
+            let viewers = hosts.get_mut(session_id).expect("harness installs a host");
+            let host = viewers
+                .hosts
+                .remove(from_label)
+                .expect("harness source host exists");
+            viewers.size_driver = None;
+            insert_viewer_host(&mut hosts, session_id, to_label, host);
+        }
     }
-}
-
 }
 
 /// GPU-owned half of a native frame target: exactly the state the render pass touches, and
@@ -9339,7 +9358,8 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -9874,7 +9894,8 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -9908,7 +9929,8 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages: stale_messages,
                     stream_task: stale_stream,
                 },
@@ -9956,7 +9978,8 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages: orphan_messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -10131,12 +10154,12 @@ mod tests {
             .lock()
             .active_attach_tuple = Some(tuple.clone());
         let (sender, mut receipts) = tokio::sync::mpsc::unbounded_channel();
-        let listener = harness._app.listen(
-            NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
-            move |event| {
-                sender.send(event.payload().to_string()).unwrap();
-            },
-        );
+        let listener =
+            harness
+                ._app
+                .listen(NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT, move |event| {
+                    sender.send(event.payload().to_string()).unwrap();
+                });
         let submitted = harness
             .state
             .render(&harness.window, harness.request.clone())
@@ -10189,12 +10212,12 @@ mod tests {
             .lock()
             .active_attach_tuple = Some(tuple);
         let (sender, mut receipts) = tokio::sync::mpsc::unbounded_channel();
-        let listener = harness._app.listen(
-            NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
-            move |event| {
-                sender.send(event.payload().to_string()).unwrap();
-            },
-        );
+        let listener =
+            harness
+                ._app
+                .listen(NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT, move |event| {
+                    sender.send(event.payload().to_string()).unwrap();
+                });
         let no_more_receipts = |receipts: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
             matches!(
                 receipts.try_recv(),
@@ -11355,7 +11378,8 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -11498,7 +11522,8 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
-                vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                vt_query_ownership:
+                    ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             };
@@ -11854,7 +11879,8 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -11906,7 +11932,8 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12002,7 +12029,8 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12085,7 +12113,8 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12196,7 +12225,8 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12280,7 +12310,8 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12837,7 +12868,8 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12918,7 +12950,8 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                    vt_query_ownership:
+                        ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12927,7 +12960,10 @@ mod tests {
             .expect("attach");
 
         for (reported_state, origin) in [
-            ("working", ferryx_daemon_client::daemon::protocol::AgentStateOrigin::Agent),
+            (
+                "working",
+                ferryx_daemon_client::daemon::protocol::AgentStateOrigin::Agent,
+            ),
             (
                 "idle",
                 ferryx_daemon_client::daemon::protocol::AgentStateOrigin::ProcessReleased,
@@ -13052,12 +13088,14 @@ mod tests {
             state: "working".into(),
             agent: Some("omo".into()),
             detail: None,
-            provider_session: Some(ferryx_daemon_client::daemon::protocol::AgentProviderSession {
-                launcher: None,
-                key: ferryx_daemon_client::daemon::protocol::AgentProviderSessionKey::SessionId,
-                id: conversation.to_string(),
-                transcript_path: None,
-            }),
+            provider_session: Some(
+                ferryx_daemon_client::daemon::protocol::AgentProviderSession {
+                    launcher: None,
+                    key: ferryx_daemon_client::daemon::protocol::AgentProviderSessionKey::SessionId,
+                    id: conversation.to_string(),
+                    transcript_path: None,
+                },
+            ),
             is_snapshot: false,
             origin: ferryx_daemon_client::daemon::protocol::AgentStateOrigin::Agent,
             state_source: None,
@@ -13974,7 +14012,8 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: Some(1),
-            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::ClientLiveOnly,
+            vt_query_ownership:
+                ferryx_daemon_client::daemon::protocol::VtQueryOwnership::ClientLiveOnly,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14237,10 +14276,7 @@ mod tests {
         harness
     }
 
-    fn frame_contains(
-        frame: &crate::snapshot_slot::PublishedFrame,
-        text: &str,
-    ) -> bool {
+    fn frame_contains(frame: &crate::snapshot_slot::PublishedFrame, text: &str) -> bool {
         (0..frame.input.snapshot.rows as usize)
             .any(|row| frame.input.snapshot.row_text(row).contains(text))
     }
@@ -15113,7 +15149,8 @@ mod liveness_tests {
                 pty_cols: Some(80),
                 pty_rows: Some(24),
                 remote_generation: None,
-                vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
+                vt_query_ownership:
+                    ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             };

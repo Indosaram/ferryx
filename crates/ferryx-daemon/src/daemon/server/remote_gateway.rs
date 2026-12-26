@@ -391,10 +391,7 @@ impl DaemonServer {
         Ok(address.port())
     }
 
-    pub async fn configure_gateway(
-        &self,
-        config: RemoteGatewayConfig,
-    ) -> Result<(), String> {
+    pub async fn configure_gateway(&self, config: RemoteGatewayConfig) -> Result<(), String> {
         let _configure = self.remote_configure_lock.lock().await;
         self.configure_gateway_locked(config).await
     }
@@ -428,7 +425,9 @@ impl DaemonServer {
             return ferryx_foundation::blocking::run_blocking(move || {
                 let mut handles = handles.lock();
                 let handle = handles.as_mut().ok_or_else(|| {
-                    ferryx_foundation::ipc_error::IpcError::internal("Remote gateway stopped during configuration")
+                    ferryx_foundation::ipc_error::IpcError::internal(
+                        "Remote gateway stopped during configuration",
+                    )
                 })?;
                 *state.config.write() = config;
                 if let Err(error) = state.persist_config() {

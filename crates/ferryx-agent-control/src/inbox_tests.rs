@@ -1,6 +1,6 @@
 use super::inbox::*;
-use ferryx_remote_core::companion_state::{CompanionState, CompanionStateStore};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ferryx_remote_core::companion_state::{CompanionState, CompanionStateStore};
 use sha2::{Digest, Sha256};
 use std::{
     sync::{Arc, Barrier},

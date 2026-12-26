@@ -318,7 +318,6 @@ fn derived_request_ids_are_stable_valid_and_purpose_bound() {
     assert_eq!(parsed.get_version_num(), 4);
 }
 
-
 #[test]
 fn a_close_answer_counts_as_gone_only_when_nothing_can_still_run() {
     for gone in ["SESSION_NOT_FOUND", "STALE_EPOCH", "SESSION_EXPIRED"] {

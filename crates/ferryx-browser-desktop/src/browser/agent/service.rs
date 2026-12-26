@@ -37,13 +37,13 @@ pub use super::runtime::{
     note_approval_answered, origin_has_eval_grant, persist, recheck_act, with_state, ActFence,
     AgentSettings, ACT_FENCE, ADMITTED_CONTROLLER, APPROVAL_RESHOW_GRACE, RESOLVED, SERVICE,
 };
-#[cfg(test)]
-use super::runtime::{load_registry_file, write_registry_file, PersistedFile};
 #[cfg(all(
     any(test, feature = "test-support"),
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub use super::runtime::{admitted_act_fence_for_test, with_state_for_test};
+#[cfg(test)]
+use super::runtime::{load_registry_file, write_registry_file, PersistedFile};
 use crate::browser::download::DownloadRecord;
 use crate::browser::{BrowserError, BrowserManager, BrowserSessionSummary};
 use ferryx_browser_host::browser_cli::{BrowserCliRequest, BrowserCliResponse, ControllerAuth};

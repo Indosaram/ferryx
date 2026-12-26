@@ -156,10 +156,7 @@ pub fn sanitize_host_name(raw: &str) -> String {
 /// Sorts `processes` by resident memory descending, then CPU descending, then PID ascending,
 /// and caps the slice at `max_rows` while reserving room for active CPU consumers (>= 0.5%) and
 /// Ferryx session processes so runaway low-RSS workers are not hidden on >1,000-process hosts.
-pub fn truncate_process_list(
-    processes: &mut Vec<ProcessResourceInfo>,
-    max_rows: usize,
-) -> bool {
+pub fn truncate_process_list(processes: &mut Vec<ProcessResourceInfo>, max_rows: usize) -> bool {
     let cmp_rows = |left: &ProcessResourceInfo, right: &ProcessResourceInfo| {
         right
             .resident_bytes

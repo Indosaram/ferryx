@@ -478,7 +478,10 @@ mod tests {
             )
         );
         let ipc = ferryx_foundation::ipc_error::IpcError::from(error);
-        assert_eq!(ipc.code, ferryx_foundation::ipc_error::IpcErrorCode::Unsupported);
+        assert_eq!(
+            ipc.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::Unsupported
+        );
         assert_eq!(
             ipc.details,
             Some(serde_json::json!({ "reason": "tab_hidden" }))

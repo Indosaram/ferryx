@@ -1,7 +1,7 @@
 //! Lossless native project projection. No catalog or second inventory authority.
+pub use ferryx_daemon_client::paired_host::projects::{Project, Projects};
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::RunTarget;
-pub use ferryx_daemon_client::paired_host::projects::{Project, Projects};
 pub fn project(host: &str, mut metadata: m::Project) -> Project {
     let remote_workspace_id = metadata.workspace_id.clone();
     metadata.workspace_id = id(host, &remote_workspace_id);

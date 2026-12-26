@@ -9,12 +9,12 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+use crate::browser::vault::keystore::{self, KeyStore};
+use crate::browser::vault::owner_client::OwnerTransport;
 use ferryx_remote_core::browser_sync::{
     PutSyncDevice, PutSyncKey, SyncChange, SyncChanges, SyncMeta, SyncWriteBatch, SyncWriteResult,
     SYNC_KEY_HEADER,
 };
-use crate::browser::vault::keystore::{self, KeyStore};
-use crate::browser::vault::owner_client::OwnerTransport;
 use ferryx_vault::browser_sync_keys::SealedSyncKey;
 
 use super::crypto::SyncKey;
@@ -100,8 +100,8 @@ impl HttpSyncServer {
     /// # Errors
     /// [`SyncError::NotSignedIn`] without a stored session.
     pub fn from_account_session() -> Result<(Self, String), SyncError> {
-        let session =
-            ferryx_remote_core::enroll_client::load_account_session().ok_or(SyncError::NotSignedIn)?;
+        let session = ferryx_remote_core::enroll_client::load_account_session()
+            .ok_or(SyncError::NotSignedIn)?;
         Ok((
             Self::new(&session.account_origin, &session.session_token)?,
             session.account_origin,

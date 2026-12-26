@@ -1,17 +1,17 @@
-#[cfg(feature = "desktop")]
-use crate::agent_history::history::index::{IndexStatus, IndexedSearchQuery};
 #[cfg(any(feature = "desktop", test))]
 use crate::agent_history::history::index::IndexedSearchPage;
+#[cfg(feature = "desktop")]
+use crate::agent_history::history::index::{IndexStatus, IndexedSearchQuery};
 #[cfg(test)]
 use crate::agent_history::history::HistoryError;
 #[cfg(any(feature = "desktop", test))]
 use crate::agent_history::history::{Message, Page};
 #[cfg(feature = "desktop")]
 use crate::ipc::run_blocking;
-#[cfg(any(feature = "desktop", test))]
-use crate::ipc::IpcErrorCode;
 #[cfg(feature = "desktop")]
 use crate::ipc::IpcError;
+#[cfg(any(feature = "desktop", test))]
+use crate::ipc::IpcErrorCode;
 #[cfg(test)]
 use crate::scoped_contracts::CanonicalProvider;
 

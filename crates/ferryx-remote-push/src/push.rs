@@ -938,8 +938,11 @@ impl PushService {
         notif: &AgentStateNotification,
     ) -> SendOutcome {
         let loudness = notif.loudness(&sub.loudness);
-        let skey =
-            ferryx_remote_core::push_seal::structural_key(&notif.state, &notif.agent_id, &notif.state);
+        let skey = ferryx_remote_core::push_seal::structural_key(
+            &notif.state,
+            &notif.agent_id,
+            &notif.state,
+        );
         self.send_apns_with_options(sender, sub, notif, loudness, &skey)
             .await
     }

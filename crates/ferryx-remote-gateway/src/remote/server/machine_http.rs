@@ -2,9 +2,7 @@
 
 use super::*;
 
-pub use ferryx_remote_core::machine_http::{
-    machine_error, machine_error_with_details,
-};
+pub use ferryx_remote_core::machine_http::{machine_error, machine_error_with_details};
 
 pub fn machine_terminal_ready(state: &RemoteGatewayState) -> bool {
     state.machine_services.as_ref().is_some_and(|services| {

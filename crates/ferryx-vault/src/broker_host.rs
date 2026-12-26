@@ -2445,5 +2445,4 @@ mod tests {
         assert_eq!(degraded.status().writer_epoch, epoch + 2);
         degraded.stop().await;
     }
-
 }

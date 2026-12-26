@@ -193,12 +193,7 @@ pub fn write_cache_file(target: &Path, bytes: &[u8]) -> Result<PathBuf, IpcError
 /// on local disk) and the directories they leave empty, except `keep`, the
 /// directory the caller is about to write into. Best effort: a file a viewer
 /// still holds open on Windows simply stays until the next prune.
-pub fn prune_remote_cache(
-    root: &Path,
-    keep: &Path,
-    max_age: Duration,
-    now: std::time::SystemTime,
-) {
+pub fn prune_remote_cache(root: &Path, keep: &Path, max_age: Duration, now: std::time::SystemTime) {
     fn walk(dir: &Path, depth: usize, keep: &Path, max_age: Duration, now: std::time::SystemTime) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;

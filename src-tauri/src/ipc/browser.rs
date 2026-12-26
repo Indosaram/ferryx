@@ -33,12 +33,17 @@ pub(crate) use ferryx_browser_host::ipc_browser_pure::{
 
 #[cfg(target_os = "windows")]
 pub use ferryx_browser_desktop::ipc_browser::forward_frame_focus;
+pub(crate) use ferryx_browser_desktop::ipc_browser::{
+    arm_agent_dialogs, clear_webview_open_dialog, dispatch_trusted_action, engine_data_dir,
+    engine_inactive_reason, eval_webview, history_navigation, list_tabs, parse_hex_color,
+    trusted_bridge_sink, webview_dialog_policy_script, ENGINE_EXECUTABLE,
+};
 pub use ferryx_browser_desktop::ipc_browser::{
     browser_automation_act, browser_automation_snapshot, browser_download_with_session,
-    browser_get_dialogs, browser_handle_dialog, browser_set_dialog_policy,
-    console_browser_session, cookies_browser_session, eval_browser_session, focus_app_webview,
-    focus_browser_session, highlight_browser_session, highlight_browser_session_with_duration,
-    load_browser_state_session, navigate_browser_session, navigate_browser_session_with_context,
+    browser_get_dialogs, browser_handle_dialog, browser_set_dialog_policy, console_browser_session,
+    cookies_browser_session, eval_browser_session, focus_app_webview, focus_browser_session,
+    highlight_browser_session, highlight_browser_session_with_duration, load_browser_state_session,
+    navigate_browser_session, navigate_browser_session_with_context,
     present_browser_session_window, save_browser_state_session, screenshot_browser_session,
     set_browser_session_visible, storage_browser_session_extended, switch_to_browser_tab,
     wait_browser_session, wait_browser_session_with_timeout, GuiBrowserCommandExecutor,
@@ -46,11 +51,6 @@ pub use ferryx_browser_desktop::ipc_browser::{
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) use ferryx_browser_desktop::ipc_browser::{
     create_cef_browser_session, ensure_cef_engine, reload_engine_tab,
-};
-pub(crate) use ferryx_browser_desktop::ipc_browser::{
-    arm_agent_dialogs, clear_webview_open_dialog, dispatch_trusted_action, engine_data_dir,
-    engine_inactive_reason, eval_webview, history_navigation, list_tabs, parse_hex_color,
-    trusted_bridge_sink, webview_dialog_policy_script, ENGINE_EXECUTABLE,
 };
 
 pub fn install_browser_state_emitter<R: tauri::Runtime>(
@@ -351,8 +351,10 @@ pub async fn cmd_browser_find<R: tauri::Runtime>(
     backwards: bool,
 ) -> Result<BrowserFindResult, IpcError> {
     crate::browser::desktop_hooks::ensure_installed();
-    ferryx_browser_desktop::ipc_browser::cmd_browser_find(app, manager, browser_id, query, backwards)
-        .await
+    ferryx_browser_desktop::ipc_browser::cmd_browser_find(
+        app, manager, browser_id, query, backwards,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -439,8 +441,10 @@ pub async fn cmd_browser_page_translate<R: tauri::Runtime>(
     script: String,
 ) -> Result<serde_json::Value, IpcError> {
     crate::browser::desktop_hooks::ensure_installed();
-    ferryx_browser_desktop::ipc_browser::cmd_browser_page_translate(app, manager, browser_id, script)
-        .await
+    ferryx_browser_desktop::ipc_browser::cmd_browser_page_translate(
+        app, manager, browser_id, script,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1065,9 +1069,8 @@ mod app_shell_tests {
     /// address (`failed_load_url`) before falling back to the engine reload of the committed page.
     #[test]
     fn reload_after_a_failed_load_loads_the_failed_address() {
-        let browser =
-            include_str!("../../../crates/ferryx-browser-desktop/src/ipc_browser.rs")
-                .replace("\r\n", "\n");
+        let browser = include_str!("../../../crates/ferryx-browser-desktop/src/ipc_browser.rs")
+            .replace("\r\n", "\n");
         let cli = include_str!("browser_cli.rs").replace("\r\n", "\n");
         let remote_reload = &browser[browser
             .find("\"reload\" => {")

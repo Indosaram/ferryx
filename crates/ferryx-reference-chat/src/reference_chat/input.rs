@@ -76,7 +76,9 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use ferryx_foundation::scoped_contracts::{DeliveryReceipt, DeliveryStage, ScopeError, ScopeErrorCode};
+use ferryx_foundation::scoped_contracts::{
+    DeliveryReceipt, DeliveryStage, ScopeError, ScopeErrorCode,
+};
 
 use super::human_draft::{split_canonical_paste_chunks, HumanDraft};
 pub use super::human_draft::{DraftDisposition, DraftUnknownReason};
@@ -343,7 +345,9 @@ pub enum ReferenceInputOutcome {
 }
 
 impl ferryx_agent_control::outcome::AsReferenceInputOutcome for ReferenceInputOutcome {
-    fn as_reference_input_outcome(&self) -> ferryx_agent_control::outcome::ReferenceInputOutcomeRef<'_> {
+    fn as_reference_input_outcome(
+        &self,
+    ) -> ferryx_agent_control::outcome::ReferenceInputOutcomeRef<'_> {
         match self {
             Self::Accepted { receipt } => {
                 ferryx_agent_control::outcome::ReferenceInputOutcomeRef::Accepted { receipt }

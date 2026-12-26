@@ -94,11 +94,10 @@ mod tests {
 
     #[tokio::test]
     async fn print_completion_maps_dispatch_and_callback_errors() {
-        let dispatch_err = await_print_completion(|_| -> Result<(), &'static str> {
-            Err("webview unavailable")
-        })
-        .await
-        .expect_err("dispatch error propagates");
+        let dispatch_err =
+            await_print_completion(|_| -> Result<(), &'static str> { Err("webview unavailable") })
+                .await
+                .expect_err("dispatch error propagates");
         assert_eq!(dispatch_err.code, IpcErrorCode::InternalError);
         assert!(dispatch_err.message.contains("webview unavailable"));
 

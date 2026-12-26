@@ -17,6 +17,7 @@ use super::operations::RemoteRemovalReport;
 use super::runtime::{powershell_data, RemoteEnvironment, RemotePlatform};
 use super::{direct, SshHost};
 use ferryx_foundation::constants::HOOK_AGENTS;
+use ferryx_foundation::ipc_error::IpcError;
 use ferryx_scope::agent_hook_install::{
     ferryx_script_event, is_ferryx_skill, script_file_name_for, stripped_settings_text, HookShape,
     HOOK_FILES, SKILL_FILES,
@@ -25,7 +26,6 @@ use ferryx_scope::agent_hook_install::{
 use ferryx_scope::agent_hook_install::{
     hook_script_for, merged_settings_text, Reporter, SKILL_SOURCE,
 };
-use ferryx_foundation::ipc_error::IpcError;
 use std::future::Future;
 use std::time::Duration;
 

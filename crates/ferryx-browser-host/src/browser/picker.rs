@@ -1,7 +1,7 @@
 use crate::browser::BrowserError;
+use base64::Engine;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_remote_core::design_mode::{DesignModeSnapshot, DomElementBox};
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

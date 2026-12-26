@@ -1,6 +1,4 @@
-use crate::terminal::{
-    AttachmentSnapshot, SessionAttachment, TerminalService, TerminalSignal,
-};
+use crate::terminal::{AttachmentSnapshot, SessionAttachment, TerminalService, TerminalSignal};
 use futures_util::future::BoxFuture;
 use std::ops::Deref;
 use std::path::PathBuf;

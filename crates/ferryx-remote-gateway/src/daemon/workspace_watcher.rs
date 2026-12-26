@@ -103,10 +103,7 @@ impl WorkspaceWatch {
         watcher.refresh_slot = None;
         Ok(watcher)
     }
-    pub async fn refresh(
-        mut self,
-        service: Arc<DaemonWorkspaceService>,
-    ) -> Result<Self, String> {
+    pub async fn refresh(mut self, service: Arc<DaemonWorkspaceService>) -> Result<Self, String> {
         ferryx_foundation::blocking::run_blocking(move || {
             #[cfg(test)]
             if let Some(probe) = service.transaction_probe.read().clone() {

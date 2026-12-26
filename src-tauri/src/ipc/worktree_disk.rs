@@ -4,10 +4,10 @@
 use crate::ipc::{run_blocking, IpcError};
 use crate::worktree::disk::collect_workspace;
 use crate::worktree::WorkspaceRegistry;
+use ferryx_worktree::worktree_disk::require_local;
 pub use ferryx_worktree::worktree_disk::{
     DiskScanSnapshot, DiskScanStatus, WorktreeDiskScans, WORKTREE_DISK_SCAN_PROGRESS_EVENT,
 };
-use ferryx_worktree::worktree_disk::require_local;
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 fn emit<R: Runtime>(app: &AppHandle<R>, snapshot: &DiskScanSnapshot) -> Result<(), IpcError> {

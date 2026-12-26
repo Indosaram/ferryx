@@ -12,8 +12,8 @@ use crate::browser::system::{
     SiteZoomStore, ZoomDirection, SITE_ZOOM_FILE,
 };
 use crate::browser::{BrowserError, BrowserFindResult, BrowserManager};
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_foundation::blocking::run_blocking;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -361,8 +361,7 @@ pub async fn cmd_browser_drop_paths<R: Runtime>(
     };
     // local_x and local_y are relative to the tab; elementFromPoint takes viewport pixels,
     // so the pane origin is added back. A system tab fills its pane, so this is page space.
-    let script =
-        crate::hooks::file_drop_script(&paths, (origin_x + local_x, origin_y + local_y));
+    let script = crate::hooks::file_drop_script(&paths, (origin_x + local_x, origin_y + local_y));
     webview.eval(script).map_err(|error| {
         IpcError::new(
             IpcErrorCode::InternalError,
@@ -884,8 +883,7 @@ pub fn on_webview_page_loaded<R: Runtime>(
     tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         if let Some(script) = policy {
             if let Err(error) =
-                crate::ipc_browser::eval_browser_session(&app, &manager, &browser_id, &script)
-                    .await
+                crate::ipc_browser::eval_browser_session(&app, &manager, &browser_id, &script).await
             {
                 tracing::warn!(%browser_id, %error, "could not apply the dialog policy to the new page");
             }

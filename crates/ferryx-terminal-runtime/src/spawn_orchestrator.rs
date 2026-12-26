@@ -26,14 +26,14 @@ use ferryx_paired_host_runtime::projects::{
 use ferryx_worktree::WorkspaceRegistry;
 
 use crate::ipc_terminal::{
-    apply_recovered_paired_workspace_id, effective_paired_repo_root, get_cached_cwd,
-    infer_worktree_slug, is_retryable_paired_transport_error, map_remote_agent_launch_error,
-    paired_remote_startup, paired_spawn_epoch, paired_spawn_needs_preflight_projects,
-    qa_pinned_shell, reconcile_ambiguous_create, require_agent_launch, require_setup_command,
-    require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
-    send_paired_create_session, should_attempt_paired_workspace_recovery,
-    should_reconcile_create_error, spawn_dimension, strip_paired_remote_prefix,
-    execute_cleanup_close, DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
+    apply_recovered_paired_workspace_id, effective_paired_repo_root, execute_cleanup_close,
+    get_cached_cwd, infer_worktree_slug, is_retryable_paired_transport_error,
+    map_remote_agent_launch_error, paired_remote_startup, paired_spawn_epoch,
+    paired_spawn_needs_preflight_projects, qa_pinned_shell, reconcile_ambiguous_create,
+    require_agent_launch, require_setup_command, require_terminal_continue,
+    resolve_paired_spawn_target, resolve_spawn_cwd, send_paired_create_session,
+    should_attempt_paired_workspace_recovery, should_reconcile_create_error, spawn_dimension,
+    strip_paired_remote_prefix, DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
 };
 
 /// Runs the non-`create_only` SSH / paired-host / local daemon spawn orchestration and returns the
@@ -132,10 +132,8 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
 
         let dir = data_dir.clone();
         let ws_id = request.workspace_id.clone();
-        let stored_project = run_blocking(move || {
-            Ok::<_, IpcError>(resolve_stored_project(&dir, &ws_id))
-        })
-        .await?;
+        let stored_project =
+            run_blocking(move || Ok::<_, IpcError>(resolve_stored_project(&dir, &ws_id))).await?;
 
         let (host_id, mut remote_workspace_id, repo_root): (String, String, PathBuf) =
             match &request.startup {

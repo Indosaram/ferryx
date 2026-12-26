@@ -289,7 +289,13 @@ pub async fn supervisor_chat<L: DaemonLifecycle>(
     op: ChatOp,
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    chat_from(send(daemon_client, DaemonRequest::SupervisorChatV1 { op, supervisor_id }).await?)
+    chat_from(
+        send(
+            daemon_client,
+            DaemonRequest::SupervisorChatV1 { op, supervisor_id },
+        )
+        .await?,
+    )
 }
 
 pub async fn supervisor_snapshot<L: DaemonLifecycle>(
@@ -891,9 +897,7 @@ pub async fn agent_deliver<L: DaemonLifecycle>(
     text: String,
     request_id: String,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(
-        send(daemon_client, deliver_request(session_id, text, request_id)).await?,
-    )
+    control_result(send(daemon_client, deliver_request(session_id, text, request_id)).await?)
 }
 
 /// One team-machine operation on this machine's daemon (`triage`, `inboxAnswer`,

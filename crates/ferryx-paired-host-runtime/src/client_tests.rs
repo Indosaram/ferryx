@@ -856,7 +856,6 @@ async fn a_vault_lease_to_a_peer_without_the_capability_answers_unsupported() {
     cleanup(root, task).await;
 }
 
-
 #[tokio::test]
 async fn response_provenance_is_fenced_over_http() {
     let id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4";
@@ -2379,7 +2378,6 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
     );
 }
 
-
 #[test]
 fn episode_ack_body_is_optional_and_requires_the_episode_capability() {
     let route = Operation::AgentControl {
@@ -2446,7 +2444,6 @@ async fn episode_ack_never_posts_to_a_v1_only_peer() {
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     cleanup(root, task).await;
 }
-
 
 #[test]
 fn discover_repos_route_and_desktop_id_rewrite() {

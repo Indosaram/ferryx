@@ -1296,7 +1296,10 @@ mod tests {
                 _coordinator: crate::browser::snapshot_source::SnapshotCallbackCoordinator,
             ) -> crate::BoxFuture<
                 'a,
-                Result<crate::browser::snapshot_source::BrowserSnapshot, ferryx_foundation::ipc_error::IpcError>,
+                Result<
+                    crate::browser::snapshot_source::BrowserSnapshot,
+                    ferryx_foundation::ipc_error::IpcError,
+                >,
             > {
                 Box::pin(async move {
                     let _ = self.started_tx.send(()).await;
@@ -1483,7 +1486,10 @@ mod tests {
             _options: SnapshotOptions,
         ) -> crate::BoxFuture<
             'a,
-            Result<crate::browser::snapshot_source::BrowserSnapshot, ferryx_foundation::ipc_error::IpcError>,
+            Result<
+                crate::browser::snapshot_source::BrowserSnapshot,
+                ferryx_foundation::ipc_error::IpcError,
+            >,
         > {
             Box::pin(async move {
                 Err(ferryx_foundation::ipc_error::IpcError::new(
@@ -1500,7 +1506,10 @@ mod tests {
             coordinator: crate::browser::snapshot_source::SnapshotCallbackCoordinator,
         ) -> crate::BoxFuture<
             'a,
-            Result<crate::browser::snapshot_source::BrowserSnapshot, ferryx_foundation::ipc_error::IpcError>,
+            Result<
+                crate::browser::snapshot_source::BrowserSnapshot,
+                ferryx_foundation::ipc_error::IpcError,
+            >,
         > {
             Box::pin(async move {
                 let rx = coordinator.attach_channel();
@@ -1598,7 +1607,10 @@ mod tests {
             _options: SnapshotOptions,
         ) -> crate::BoxFuture<
             'a,
-            Result<crate::browser::snapshot_source::BrowserSnapshot, ferryx_foundation::ipc_error::IpcError>,
+            Result<
+                crate::browser::snapshot_source::BrowserSnapshot,
+                ferryx_foundation::ipc_error::IpcError,
+            >,
         > {
             Box::pin(async move {
                 Err(ferryx_foundation::ipc_error::IpcError::new(
@@ -1615,7 +1627,10 @@ mod tests {
             coordinator: crate::browser::snapshot_source::SnapshotCallbackCoordinator,
         ) -> crate::BoxFuture<
             'a,
-            Result<crate::browser::snapshot_source::BrowserSnapshot, ferryx_foundation::ipc_error::IpcError>,
+            Result<
+                crate::browser::snapshot_source::BrowserSnapshot,
+                ferryx_foundation::ipc_error::IpcError,
+            >,
         > {
             Box::pin(async move {
                 let _ = self.started_tx.send(());

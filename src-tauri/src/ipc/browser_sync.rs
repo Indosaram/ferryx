@@ -44,7 +44,8 @@ pub async fn cmd_browser_sync_disable<R: tauri::Runtime>(
     delete_server_data: bool,
 ) -> Result<(), IpcError> {
     crate::browser::desktop_hooks::ensure_installed();
-    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_disable(app, delete_server_data).await
+    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_disable(app, delete_server_data)
+        .await
 }
 
 #[tauri::command]

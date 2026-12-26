@@ -25,10 +25,7 @@ impl RdGatewayAuth for RemoteGatewayState {
             .map_err(|_| ())
     }
 
-    fn device_revocation(
-        &self,
-        device_id: &str,
-    ) -> Result<tokio::sync::watch::Receiver<bool>, ()> {
+    fn device_revocation(&self, device_id: &str) -> Result<tokio::sync::watch::Receiver<bool>, ()> {
         self.auth_manager
             .device_revocation(device_id)
             .map_err(|_| ())

@@ -361,10 +361,10 @@ fn next_seal_seq_fails_closed_and_rolls_back_on_persist_error() {
 #[test]
 fn sealed_push_matches_contracts_notification_wire_vectors() {
     use crate::apns::ApnsPayload;
+    use base64::Engine as _;
     use ferryx_remote_core::push_seal::{
         decode_key_b64, seal_push_envelope_with_nonce, unseal_push_envelope,
     };
-    use base64::Engine as _;
 
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../contracts/notification-wire-vectors.json"

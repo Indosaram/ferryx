@@ -255,13 +255,15 @@ fn notification_item(
     if raw.authoritative {
         return match raw.authorization {
             crate::notification_model::NotificationAuthorization::Authorized
-            | crate::notification_model::NotificationAuthorization::Provisional => PermissionItemStatus {
-                status: PermissionStatus::Granted,
-                granted: true,
-                can_request: false,
-                can_open_settings: true,
-                description: DEFAULT_DESC.to_string(),
-            },
+            | crate::notification_model::NotificationAuthorization::Provisional => {
+                PermissionItemStatus {
+                    status: PermissionStatus::Granted,
+                    granted: true,
+                    can_request: false,
+                    can_open_settings: true,
+                    description: DEFAULT_DESC.to_string(),
+                }
+            }
             crate::notification_model::NotificationAuthorization::Denied => PermissionItemStatus {
                 status: PermissionStatus::Denied,
                 granted: false,
@@ -270,13 +272,15 @@ fn notification_item(
                 description: DEFAULT_DESC.to_string(),
             },
             crate::notification_model::NotificationAuthorization::NotDetermined
-            | crate::notification_model::NotificationAuthorization::Unknown => PermissionItemStatus {
-                status: PermissionStatus::NotDetermined,
-                granted: false,
-                can_request: true,
-                can_open_settings: true,
-                description: DEFAULT_DESC.to_string(),
-            },
+            | crate::notification_model::NotificationAuthorization::Unknown => {
+                PermissionItemStatus {
+                    status: PermissionStatus::NotDetermined,
+                    granted: false,
+                    can_request: true,
+                    can_open_settings: true,
+                    description: DEFAULT_DESC.to_string(),
+                }
+            }
         };
     }
 

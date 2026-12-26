@@ -1541,15 +1541,9 @@ async fn a_refused_session_resolution_maps_to_remote_unsupported() {
     );
     assert_eq!(reason_of(&map_session_error(refusal)), "RemoteUnsupported");
 
-    let missing = IpcError::new(
-        IpcErrorCode::SessionNotFound,
-        "session not found",
-    );
+    let missing = IpcError::new(IpcErrorCode::SessionNotFound, "session not found");
     let mapped = map_session_error(missing);
-    assert_eq!(
-        mapped.code,
-        IpcErrorCode::SessionNotFound
-    );
+    assert_eq!(mapped.code, IpcErrorCode::SessionNotFound);
 }
 
 #[tokio::test]
@@ -1605,11 +1599,7 @@ async fn late_open_completion_does_not_revoke_newer_preview() {
     // Attempt to register doc 1 with stale epoch 1
     let opened1 = open_blocking_path(&dir.path().join("first.txt"), None, None).unwrap();
     let err = service
-        .register_main(
-            PRIMARY_WINDOW_LABEL,
-            opened1,
-            epoch1,
-        )
+        .register_main(PRIMARY_WINDOW_LABEL, opened1, epoch1)
         .unwrap_err();
     assert_eq!(err.code, IpcErrorCode::InvalidArgument);
 

@@ -20,7 +20,7 @@
 mod home_channel;
 mod home_route_file;
 
-use ferryx_remote_core::relay_routes::{is_valid_node_id, CONTROL_NODE_ID, MAX_SAFE_JS_INTEGER};
+pub use ferryx_daemon_client::remote::relay_client::RelayControlHealth;
 use ferryx_remote_core::auth::{
     canonical_auth_path, sign_control_challenge, AuthManager, MachineIdentity,
 };
@@ -32,7 +32,7 @@ use ferryx_remote_core::relay_protocol::{
     ROUTE_EPOCH_HEADER, SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
     WS_BRIDGE_VERSION,
 };
-pub use ferryx_daemon_client::remote::relay_client::RelayControlHealth;
+use ferryx_remote_core::relay_routes::{is_valid_node_id, CONTROL_NODE_ID, MAX_SAFE_JS_INTEGER};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use std::path::PathBuf;
@@ -1282,12 +1282,14 @@ impl RelayClient {
                             let envelope = delivery.envelope;
                             let signature = delivery.account_signature;
                             let applied = ferryx_foundation::blocking::run_blocking(move || {
-                                Ok(ferryx_remote_core::offer_sink::apply_envelope_for_this_machine(
-                                    &auth,
-                                    &envelope,
-                                    signature.as_deref(),
-                                    now,
-                                ))
+                                Ok(
+                                    ferryx_remote_core::offer_sink::apply_envelope_for_this_machine(
+                                        &auth,
+                                        &envelope,
+                                        signature.as_deref(),
+                                        now,
+                                    ),
+                                )
                             })
                             .await;
                             let ack = match applied {
@@ -1449,7 +1451,8 @@ impl RelayClient {
 
             let (attach, enrollment_record) = ferryx_foundation::blocking::run_blocking(|| {
                 Ok((
-                    ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity(),
+                    ferryx_foundation::attach_identity::load_or_generate_canonical_attach_identity(
+                    ),
                     ferryx_remote_core::enroll_client::load_enrollment_record(),
                 ))
             })
@@ -1516,8 +1519,10 @@ impl RelayClient {
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         // `establish_session` is asked for an opaque session, so it only ever answers attached.
-        let ferryx_remote_core::session_transport::SessionTransport::Attached { secure, device_key } =
-            transport
+        let ferryx_remote_core::session_transport::SessionTransport::Attached {
+            secure,
+            device_key,
+        } = transport
         else {
             anyhow::bail!("opaque session {session_id} did not negotiate encryption");
         };
@@ -3399,7 +3404,8 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let attach =
-            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap();
+            ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir.path())
+                .unwrap();
 
         tokio::time::pause();
         let error = tokio::time::timeout(

@@ -346,8 +346,11 @@ pub(super) fn ingress_path_is_agent_store(
         .filter_map(|(_, root)| std::fs::canonicalize(root).ok())
         .any(|root| claimed.starts_with(&root));
     in_own_root
-        && ferryx_scope::agent_discovery::extract_session_id_from_path(wire, &claimed.to_string_lossy())
-            .is_some_and(|found| found == id.trim())
+        && ferryx_scope::agent_discovery::extract_session_id_from_path(
+            wire,
+            &claimed.to_string_lossy(),
+        )
+        .is_some_and(|found| found == id.trim())
 }
 
 /// The identity the hub may publish for one report.
@@ -951,11 +954,11 @@ impl DaemonServer {
         // admission's store rules read the resolved name, and after the machine check because a
         // machine pane has no local PTY to walk.
         let owner = match (machine.is_none(), self.ingress_pty_pid(&session_id)) {
-            (true, Some(pid)) => {
-                ferryx_foundation::blocking::run_blocking(move || Ok(ferryx_scope::agent_discovery::prove_pane_owner(pid)))
-                    .await
-                    .unwrap_or(OwnerProof::None)
-            }
+            (true, Some(pid)) => ferryx_foundation::blocking::run_blocking(move || {
+                Ok(ferryx_scope::agent_discovery::prove_pane_owner(pid))
+            })
+            .await
+            .unwrap_or(OwnerProof::None),
             _ => OwnerProof::None,
         };
         let resolved = agent

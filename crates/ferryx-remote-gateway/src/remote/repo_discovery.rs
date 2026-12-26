@@ -523,4 +523,3 @@ pub async fn repositories(
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(listing)).into_response())
 }
-
