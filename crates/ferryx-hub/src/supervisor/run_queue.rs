@@ -1333,15 +1333,18 @@ fn plain_reason(reason: &str) -> String {
             ("상태 확인에 실패함", "it did not answer its check")
         }
         "no_running_server" => ("실행 중인 서버가 없음", "its server is not running"),
-        "sdk_not_installed" | "hc_not_installed" => {
-            ("필요한 구성 요소가 설치되지 않음", "a part it needs is not installed")
-        }
-        "sdk_unusable" | "sdk_version_unsupported" | "t3_too_old" => {
-            ("설치된 버전을 사용할 수 없음", "the installed version cannot be used")
-        }
-        "device_offline" | "relay_only" => {
-            ("해당 컴퓨터에 연결할 수 없음", "its computer cannot be reached")
-        }
+        "sdk_not_installed" | "hc_not_installed" => (
+            "필요한 구성 요소가 설치되지 않음",
+            "a part it needs is not installed",
+        ),
+        "sdk_unusable" | "sdk_version_unsupported" | "t3_too_old" => (
+            "설치된 버전을 사용할 수 없음",
+            "the installed version cannot be used",
+        ),
+        "device_offline" | "relay_only" => (
+            "해당 컴퓨터에 연결할 수 없음",
+            "its computer cannot be reached",
+        ),
         _ => ("지금 사용할 수 없음", "it cannot be used now"),
     };
     crate::locale::text(korean, english)
