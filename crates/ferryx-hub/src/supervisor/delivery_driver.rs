@@ -492,7 +492,7 @@ impl Driver {
                         .await;
                 };
                 match state {
-                    State::Syncing => self.syncing(row, &goal, &tree, start, now).await,
+                    State::Syncing => self.syncing(row, &tree, start, now).await,
                     State::Checking => self.checking(row, &goal, &tree).await,
                     State::Reviewing => self.reviewing(row, &goal, &tree).await,
                     State::Landing => self.landing(row, &goal, &tree, now).await,
@@ -674,7 +674,6 @@ impl Driver {
     async fn syncing(
         &self,
         row: &DeliveryRecord,
-        goal: &SupervisorGoal,
         tree: &Path,
         start: Option<String>,
         now: DateTime<Utc>,
