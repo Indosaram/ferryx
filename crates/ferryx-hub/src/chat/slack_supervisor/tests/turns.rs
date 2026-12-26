@@ -1724,6 +1724,89 @@ async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
     assert_eq!(unanswered(&pool).await, 1, "a notice is not an answer");
 }
 
+/// The last failure of a dashboard message shows the question it was for in the session, whether its
+/// retries are used up or its time is: the number sent again answers that question.
+#[tokio::test]
+async fn the_last_failure_of_a_dashboard_answer_shows_its_question() {
+    use crate::chat::slack_supervisor::run_dashboard;
+    use crate::supervisor::obligations::take_due;
+    for retried in [true, false] {
+        let (pool, _, _) = owner_pool().await;
+        let owner = crate::chat::owner_turn::owner_principal(&pool)
+            .await
+            .unwrap();
+        let identity = crate::supervisor::identity_of(&pool, &owner).await.unwrap();
+        let question = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+                    conversation_id, channel_id, missing, options_json, draft_json, status,
+                    created_at)
+             VALUES(?, ?, ?, 'desktop', 'app', 'app', 'project', ?, '{}', 'open',
+                    '2026-12-16T00:00:00Z')",
+        )
+        .bind(&question)
+        .bind(identity.unwrap().supervisor_id)
+        .bind(&owner)
+        .bind(r#"[{"id":"p","name":"ferryx"},{"id":"q","name":"other"}]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let key = crate::chat::session::SessionKey::new(
+            "web",
+            None::<String>,
+            "dash",
+            None::<String>,
+            "UOWNER",
+        );
+        let session = key.storage_key();
+        let asked = format!("Which project? {question}");
+        crate::chat::transcript::record(&pool, &session, "assistant", &asked)
+            .await
+            .unwrap();
+        let newest = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT content FROM messages WHERE session_key = ? AND role = 'assistant'
+                  ORDER BY sequence DESC LIMIT 1",
+            )
+            .bind(&session)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        // No engine takes a turn here, so every run fails.
+        let request = format!("dashboard:{}", uuid::Uuid::new_v4());
+        run_dashboard(&pool, &key, &request, "2").await;
+        let told = newest().await;
+        assert!(!told.contains(&question), "it runs again: {told}");
+        let mut now = chrono::Utc::now();
+        if retried {
+            for attempt in 1..=5 {
+                now += chrono::Duration::hours(2);
+                let due = take_due(&pool, now).await.unwrap();
+                assert_eq!(due.len(), 1, "attempt {attempt}");
+                run_dashboard(&pool, &key, &request, "2").await;
+            }
+        } else {
+            now += chrono::Duration::hours(25);
+            assert!(take_due(&pool, now).await.unwrap().is_empty());
+        }
+        let told = newest().await;
+        assert!(told.contains(&question), "retried {retried}: {told}");
+
+        let again = format!("dashboard:{}", uuid::Uuid::new_v4());
+        run_dashboard(&pool, &key, &again, "2").await;
+        let answers: Option<String> = sqlx::query_scalar(
+            "SELECT answers_question FROM owner_answer_obligations WHERE source_message_id = ?",
+        )
+        .bind(&again)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(answers, Some(question), "retried {retried}");
+    }
+}
+
 /// The dashboard chat is a supervisor turn with an obligation, answered into the session
 /// transcript.
 #[tokio::test]

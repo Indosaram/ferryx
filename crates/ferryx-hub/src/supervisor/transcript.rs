@@ -861,14 +861,18 @@ async fn run(
         None if change.is_none() => {
             // Registered before the stop is read, so a stop either is read here or ends this turn.
             *turn = Some(turns::begin(&turn_key(request_id), APP_CHANNEL));
-            let notice = super::owner_commands::stopped_notice(pool).await;
+            let mut notice = super::owner_commands::stopped_notice(pool).await;
             if notice.is_some() {
                 // The owner is told to send it again, so no earlier run of it is finished: the
-                // question it answered is his again, and the notice shows it.
+                // question it answered is his again, and the notice shows it. Work an earlier run
+                // already registered is named instead: sent again, it would start twice.
                 let mut tx = pool.begin_write().await?;
                 let app = ChannelProvider::DESKTOP.as_str();
                 questions::settle_turn(&mut tx, app, request_id, TurnEnded::Cut).await?;
+                let language = obligations::OwnerLanguage::detect(&owner.text).code();
+                let started = obligations::started_line(&mut tx, app, request_id, language).await?;
                 tx.commit().await?;
+                notice = started.or(notice);
             }
             notice
         }

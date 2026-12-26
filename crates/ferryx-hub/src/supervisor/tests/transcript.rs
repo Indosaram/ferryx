@@ -1069,6 +1069,43 @@ async fn a_holding_line_in_the_app_hides_no_question() {
     assert_eq!(newest.as_deref(), Some("which one?"));
 }
 
+/// An app message whose first run started a goal and then failed is run again under a stop: the
+/// notice names that goal, as sending the message again would start it twice.
+#[tokio::test]
+async fn a_rerun_under_a_stop_names_the_goal_the_message_already_started() {
+    use crate::supervisor::app_work::AppWorkTools;
+    use crate::supervisor::system_work::tests::two_host_pool;
+    let pool = two_host_pool().await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let app = |text: &str, request_id: &str, end| SubmittingApp {
+        tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+        request: input(text, request_id),
+        end,
+        submitted: Notify::new(),
+    };
+    let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+    converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+    // `other` is on one host only, so its number starts the goal.
+    let answer = app("2", "req-answer", AppTurnEnd::Failed);
+    converse_at(&pool, &answer, &answer.request, 2)
+        .await
+        .unwrap_err();
+    let goal: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let stop = crate::supervisor::owner_commands::handle(&pool, "stop everything");
+    assert!(stop.await.is_some());
+    let quiet = FakeEngine::replying("noted");
+    let said = converse_at(&pool, &quiet, &answer.request, 3)
+        .await
+        .unwrap();
+    let said = said["reply"]["text"].as_str().unwrap();
+    assert!(said.contains(&goal), "{said}");
+    assert!(quiet.turns().is_empty(), "the hub answered itself");
+}
+
 /// The owner stops everything after a question in the app, sends its number, resumes and sends it
 /// again: the hub asked for it, so it answers, wherever he stopped and resumed.
 #[tokio::test]

@@ -15,6 +15,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use super::{Continuation, OwnerLanguage, STOPPED, UNANSWERED};
 use crate::chat::reply::{self, PostedMessage};
 use crate::chat::session::SessionKey;
+use crate::chat::transcript;
 use crate::error::Result;
 use crate::storage::WriteTx as _;
 use crate::supervisor::questions::{self, TurnEnded};
@@ -329,8 +330,8 @@ async fn try_settle(
                     asks.extend(questions::answered_again(&mut tx, adapter, source).await?);
                 }
             }
-            if let (Some(told), Some(session)) = (told, session) {
-                queued = Some(enqueue_notice(&mut tx, session, &told, &asks).await?);
+            if let Some(told) = told {
+                queued = tell(&mut tx, requests, session, &told, &asks).await?;
             }
         }
     }
@@ -349,16 +350,46 @@ async fn try_settle(
     Ok(queued)
 }
 
-/// Queues the failure notice `told`. The owner may read it as "send it again", so it shows the
-/// questions `asks` that the failed messages were for, and what he sends next answers them.
-async fn enqueue_notice(
+/// Gives the owner the failure notice `told` of `requests`: queued for `session`, and stored in the
+/// transcript of the dashboard session a message was typed in. He may read it as "send it again",
+/// so it shows the questions `asks` that the failed messages were for, and what he sends next
+/// answers them. Returns what it queued.
+async fn tell(
     conn: &mut SqliteConnection,
-    session: &SessionKey,
+    requests: &[RequestId],
+    session: Option<&SessionKey>,
     told: &str,
     asks: &[String],
-) -> Result<i64> {
+) -> Result<Option<i64>> {
+    for (adapter, source) in requests {
+        let dashboard = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT json_extract(resume_json, '$.dashboard.key') FROM owner_answer_obligations
+              WHERE adapter = ? AND source_message_id = ?",
+        )
+        .bind(adapter)
+        .bind(source)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        let Some(key) = dashboard else {
+            continue;
+        };
+        let key: SessionKey =
+            serde_json::from_str(&key).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        // A stored message shows a question by its text.
+        let mut text = told.to_owned();
+        for question_id in asks {
+            text.push_str("\n\n");
+            text.push_str(&questions::render_stored(conn, question_id).await?);
+        }
+        transcript::record_in(conn, &key.storage_key(), "assistant", &text).await?;
+    }
+    let Some(session) = session else {
+        return Ok(None);
+    };
     let asks = serde_json::json!(asks).to_string();
-    reply::enqueue_showing(conn, session, told, true, &asks).await
+    let queued = reply::enqueue_showing(conn, session, told, true, &asks).await?;
+    Ok(Some(queued))
 }
 
 fn retry_line(language: &str) -> &'static str {
@@ -379,12 +410,12 @@ fn gave_up_line(language: &str) -> &'static str {
 
 /// What the owner reads in place of a notice that asks him to resend when his message had already
 /// registered work: which goals it did.
-async fn started_line(
+pub(in crate::supervisor) async fn started_line(
     conn: &mut SqliteConnection,
     adapter: &str,
     source_message_id: &str,
     language: &str,
-) -> Result<Option<String>> {
+) -> sqlx::Result<Option<String>> {
     let goals: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT goal_id FROM supervisor_requests
           WHERE source_adapter || ':' || source_message_id = ?1
@@ -456,14 +487,13 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
             };
             let asks: Vec<String> = asks.into_iter().collect();
             let told = started.unwrap_or_else(|| gave_up_line(&request.language).to_owned());
-            let queued = match &session {
-                Some(session) => Some(enqueue_notice(&mut tx, session, &told, &asks).await?),
-                None => None,
-            };
+            let requests = std::slice::from_ref(&id);
+            let queued = tell(&mut tx, requests, session.as_ref(), &told, &asks).await?;
             tx.commit().await?;
             Result::Ok(queued)
         }
         .await?;
+        crate::dashboard_api::notify_messages_changed();
         if let (Some(queued), Some(session)) = (queued, &session) {
             reply::post_queued(pool, queued, session).await;
         }

@@ -593,7 +593,11 @@ impl Exchange<'_> {
             Ok(reply) => (&reply.text, TurnEnd::Answer(&reply.text)),
             Err(Failure { error, notice }) => (notice, TurnEnd::Failed { error, notice }),
         };
-        self.record("assistant", text).await;
+        // A failure of a message typed in the dashboard is recorded as it is settled, with the
+        // question the owner may answer again.
+        if turn.is_ok() || self.adapter != ChannelProvider::DESKTOP {
+            self.record("assistant", text).await;
+        }
         let posted = request.settle(self.reply.as_ref(), end).await;
         if turn.is_err() {
             return Ended::Failed {
@@ -1539,6 +1543,61 @@ mod tests {
             let told = owner_commands::with_question(&pool, &stop, &conversation, None, said).await;
             assert!(told.ends_with(&shown), "{text}: {told}");
         }
+    }
+
+    /// "resume" shows a question that a slow turn opened again only after the stop was answered.
+    #[tokio::test]
+    async fn a_resume_shows_the_question_opened_again_since_the_stop() {
+        use crate::supervisor::transcript::{append, Role};
+        let pool = crate::storage::memory().await.unwrap();
+        let owner = "slack:C:U";
+        crate::supervisor::provision_identity(&pool, owner)
+            .await
+            .unwrap();
+        let reply = TurnReply {
+            text: "Which?".into(),
+            note: None,
+            question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
+        };
+        let channel = crate::supervisor::app_work::APP_TURNS;
+        let place = Place {
+            owner,
+            adapter: channel.adapter,
+            conversation_id: "app",
+            channel_id: "app",
+            thread_id: None,
+            reply_thread: None,
+        };
+        let shown = record_question(&pool, &place, reply).await.unwrap();
+        append(&pool, Role::Supervisor, &shown, &[], "reply:m0", 1)
+            .await
+            .unwrap();
+        let answering = channel.actor(owner, "m1", "2");
+        let answer = take_answer(&pool, &place, &answering, None, true).await;
+        assert!(answer.is_some());
+        let conversation = place.conversation(&pool).await.unwrap();
+        let say = async |id: &str, text: &str, at: i64| {
+            let actor = channel.actor(owner, id, text);
+            let said = owner_commands::handle(&pool, text).await;
+            let said = said.expect("a command");
+            let told = owner_commands::with_question(&pool, &actor, &conversation, None, said);
+            let (told, reply) = (told.await, format!("reply:{id}"));
+            append(&pool, Role::Supervisor, &told, &[], &reply, at)
+                .await
+                .unwrap();
+            told
+        };
+
+        let told = say("m2", "stop everything", 2).await;
+        assert!(!told.contains(&shown), "the turn still has it: {told}");
+        let mut conn = pool.acquire().await.unwrap();
+        let ended = questions::TurnEnded::Cut;
+        questions::settle_turn(&mut conn, "desktop", "m1", ended)
+            .await
+            .unwrap();
+        drop(conn);
+        let told = say("m3", "resume", 3).await;
+        assert!(told.ends_with(&shown), "{told}");
     }
 
     #[test]
