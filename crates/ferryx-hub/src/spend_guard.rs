@@ -832,12 +832,20 @@ pub async fn tell_held(
     }
     let day = chrono::Utc::now().date_naive();
     let goal = goal_id.unwrap_or("-");
+    let title: Option<String> = sqlx::query_scalar(
+        "SELECT l.title FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
+          WHERE g.goal_id = ?",
+    )
+    .bind(goal)
+    .fetch_optional(pool)
+    .await?;
+    let title = title.as_deref().unwrap_or(goal);
     tell_owner(
         pool,
         &format!("held:{harness}:{goal}:{day}"),
         &crate::locale::text(
-            &format!("작업을 시작하지 않았습니다 (하네스 {harness}, 작업 {goal}): {why}"),
-            &format!("A run did not start (harness {harness}, task {goal}): {why}"),
+            &format!("\"{title}\" 작업을 {harness}로 시작하지 못하고 기다리는 중입니다: {why}"),
+            &format!("The task \"{title}\" is waiting, {harness} did not start it: {why}"),
         ),
     )
     .await

@@ -583,6 +583,29 @@ async fn pane_launches_start_side_by_side() {
 }
 
 #[tokio::test]
+async fn the_owner_is_told_when_the_agent_he_named_cannot_start() {
+    let f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
+         VALUES('named', ?, 1, 'gone', 'queued', 'now')",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.dispatcher.drain().await;
+    f.dispatcher.drain().await;
+    let notices: Vec<String> =
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'held:gone:') > 0")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("gone"), "{notices:?}");
+}
+
+#[tokio::test]
 async fn a_review_run_takes_a_slot_but_is_never_recovered() {
     let f = fixture().await;
     sqlx::query(

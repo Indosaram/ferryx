@@ -322,18 +322,16 @@ impl RunQueue {
             Err(reason) => return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}"))),
         };
         let Some(harness) = harnesses.into_iter().find(|info| info.id == harness_id) else {
-            return Ok(RunAdmission::Waiting(format!(
-                "{RUN_QUEUED}: harness {harness_id} is not registered"
-            )));
+            let why = format!("harness {harness_id} is not registered");
+            return self.agent_missing(goal, &harness_id, &why).await;
         };
         if !harness.available {
             let why = harness
                 .unavailable_reason
                 .as_deref()
                 .unwrap_or("no reason given");
-            return Ok(RunAdmission::Waiting(format!(
-                "{RUN_QUEUED}: harness {harness_id} is unavailable: {why}"
-            )));
+            let why = format!("harness {harness_id} is unavailable: {why}");
+            return self.agent_missing(goal, &harness_id, &why).await;
         }
         let goal_id = Some(goal.goal_id.as_str());
         let held = match crate::spend_guard::hold(&self.pool, &harness_id, goal_id)
@@ -484,6 +482,19 @@ impl RunQueue {
                 })
                 .ok_or_else(|| "no other harness is available".to_owned()),
         }
+    }
+
+    /// The goal waits for an agent this machine cannot start, and its owner is told why.
+    async fn agent_missing(
+        &self,
+        goal: &SupervisorGoal,
+        harness_id: &str,
+        why: &str,
+    ) -> Result<RunAdmission, SupervisorError> {
+        crate::spend_guard::tell_held(&self.pool, harness_id, Some(&goal.goal_id), why)
+            .await
+            .map_err(guard_error)?;
+        Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {why}")))
     }
 
     async fn slot_hold(
