@@ -27,7 +27,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
 use super::broker_host::{VaultBrokerError, VaultBrokerSlot};
-use super::device_sync::{DevicePubkeys, VaultDeviceIntroV1, VaultSyncV1};
+use super::device_sync::{
+    DevicePubkeys, VaultDeviceIntroV1, VaultSyncV1, VAULT_CAUSAL_CAPABILITY,
+};
 use super::joiner::{self, SyncTransport};
 use super::owner_ipc::{OwnerError, OwnerResult, PairedHostSyncTransport};
 use crate::paired_host::client as paired_host_client;
@@ -305,6 +307,26 @@ async fn sync_host(
     }
 }
 
+fn capabilities_include(doc: &Value, capability: &str) -> bool {
+    doc.get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|entry| entry.as_str() == Some(capability)))
+}
+
+fn intro_supports_causal(intro: &VaultDeviceIntroV1) -> bool {
+    intro
+        .capabilities
+        .as_deref()
+        .is_some_and(|caps| caps.iter().any(|cap| cap == VAULT_CAUSAL_CAPABILITY))
+}
+
+async fn host_supports_causal(service: &PairedHostService, host: &HostView) -> bool {
+    host_call(service, host, "GET", "/api/v1/capabilities", None)
+        .await
+        .ok()
+        .is_some_and(|doc| capabilities_include(&doc, VAULT_CAUSAL_CAPABILITY))
+}
+
 /// Introductions both ways, then pull, then push when the local item set changed.
 async fn exchange(
     vault: &VaultBrokerSlot,
@@ -312,8 +334,18 @@ async fn exchange(
     host: &HostView,
     link: &HostLink,
 ) -> Result<(), String> {
-    let local_intro = owner(vault, "device.introduction", json!({})).await?;
-    let intro_digest = digest(local_intro.get("devices").unwrap_or(&Value::Null));
+    let host_advertises_causal = host_supports_causal(service, host).await;
+    let local_intro = owner(
+        vault,
+        "device.introduction",
+        json!({ "causal": host_advertises_causal }),
+    )
+    .await?;
+    let intro_digest = digest(&json!({
+        "causal": host_advertises_causal,
+        "devices": local_intro.get("devices").unwrap_or(&Value::Null),
+        "capabilities": local_intro.get("capabilities").unwrap_or(&Value::Null),
+    }));
     if state_digest(&host.host_id, |state| state.introduced_digest) != Some(intro_digest) {
         let body = serde_json::to_vec(&local_intro).map_err(|_| "INVALID_SYNC_RECORD")?;
         host_call(
@@ -328,22 +360,25 @@ async fn exchange(
             state.introduced_digest = Some(intro_digest);
         });
     }
-    let host_intro = host_call(
-        service,
-        host,
-        "GET",
-        "/api/v1/vault/devices/introduction",
-        None,
-    )
-    .await?;
+    let intro_path = if host_advertises_causal {
+        "/api/v1/vault/devices/introduction?causal=true"
+    } else {
+        "/api/v1/vault/devices/introduction"
+    };
+    let host_intro = host_call(service, host, "GET", intro_path, None).await?;
     let host_intro: VaultDeviceIntroV1 =
         serde_json::from_value(host_intro).map_err(|_| "INVALID_JOIN_REPLY".to_owned())?;
     if host_intro.sender_device_id != link.host_device_id {
         return Err(HOST_VAULT_CHANGED.to_owned());
     }
     owner(vault, "device.introduce", json!(host_intro)).await?;
+    let peer_supports_causal = host_advertises_causal && intro_supports_causal(&host_intro);
 
-    let transport = PairedHostSyncTransport::new(service.clone(), host.host_id.clone());
+    let transport = PairedHostSyncTransport::with_causal(
+        service.clone(),
+        host.host_id.clone(),
+        peer_supports_causal,
+    );
     let pulled = transport
         .snapshot()
         .await
@@ -358,20 +393,30 @@ async fn exchange(
         owner(vault, "device.sync_apply", json!(batch)).await?;
     }
 
-    let local = owner(vault, "device.sync_snapshot", json!({})).await?;
+    let local = owner(
+        vault,
+        "device.sync_snapshot",
+        json!({ "causal": peer_supports_causal }),
+    )
+    .await?;
     let batches: Vec<VaultSyncV1> =
         serde_json::from_value(local.get("batches").cloned().unwrap_or(Value::Null))
             .map_err(|_| "INVALID_SYNC_RECORD".to_owned())?;
     let items: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
-            batch
-                .items
-                .iter()
-                .map(|item| (&item.id, item.version, &item.writer_device_id, item.deleted))
+            batch.items.iter().map(|item| {
+                (
+                    &item.id,
+                    item.version,
+                    &item.writer_device_id,
+                    item.deleted,
+                    item.tombstone_blob_b64.is_some(),
+                )
+            })
         })
         .collect();
-    let push_digest = digest(&json!(items));
+    let push_digest = digest(&json!({ "causal": peer_supports_causal, "items": items }));
     if state_digest(&host.host_id, |state| state.pushed_digest) != Some(push_digest) {
         for batch in &batches {
             transport
@@ -425,7 +470,12 @@ async fn enroll(
     // owner comparing it, so it is passed straight through.
     let code =
         joiner::derive_join_sas(&join, &host_pubkeys).map_err(|error| error.code().to_owned())?;
-    let transport = PairedHostSyncTransport::new(service.clone(), host.host_id.clone());
+    let host_advertises_causal = host_supports_causal(service, host).await;
+    let transport = PairedHostSyncTransport::with_causal(
+        service.clone(),
+        host.host_id.clone(),
+        host_advertises_causal,
+    );
     let outcome = joiner::complete_join(home, &identity, &join, &host_pubkeys, &code, &transport)
         .await
         .map_err(|error| error.code().to_owned())?;

@@ -79,3 +79,33 @@ async fn sync_now_clears_every_backoff() {
         .await
         .is_none());
 }
+
+#[test]
+fn capability_probing_gates_causal_sync_on_host_and_signed_intro() {
+    assert!(!capabilities_include(
+        &json!({ "capabilities": ["vaultSyncV1"] }),
+        VAULT_CAUSAL_CAPABILITY
+    ));
+    assert!(capabilities_include(
+        &json!({ "capabilities": ["vaultSyncV1", "vaultCausalV1"] }),
+        VAULT_CAUSAL_CAPABILITY
+    ));
+    assert!(!capabilities_include(
+        &json!({}),
+        VAULT_CAUSAL_CAPABILITY
+    ));
+
+    let legacy_intro = VaultDeviceIntroV1 {
+        sender_device_id: "dev-1".to_owned(),
+        devices: Vec::new(),
+        signature_b64: String::new(),
+        capabilities: None,
+    };
+    assert!(!intro_supports_causal(&legacy_intro));
+
+    let causal_intro = VaultDeviceIntroV1 {
+        capabilities: Some(vec!["vaultSyncV1".to_owned(), "vaultCausalV1".to_owned()]),
+        ..legacy_intro
+    };
+    assert!(intro_supports_causal(&causal_intro));
+}

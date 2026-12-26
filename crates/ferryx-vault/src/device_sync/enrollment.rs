@@ -10,12 +10,88 @@ use keyferryx_core::lease::{open_anchored, revoke_principal, sync_epoch_anchor};
 use keyferryx_core::store::{Device, Store, StoreError};
 
 use super::types::{
-    compute_sas_code, decode_b64, device_principal, method_name, normalize_sas, now_seconds,
-    parse_device_id, AuditSink, DevicePubkeys, DeviceSyncError, DirectAuditSink, EnrollmentResult,
-    IntroducedDevice, IntroductionResult, PendingDeviceJoin, RemovalResult, SyncContext,
-    VaultDeviceIntroV1, VaultDeviceJoinV1, DEVICE_PRINCIPALS_KEY, MAX_DEVICES, OWNER_PRINCIPAL,
-    PENDING_JOIN_KEY,
+    compute_sas_code, decode_b64, device_principal, local_vault_capabilities, method_name,
+    normalize_sas, now_seconds, parse_device_id, AuditSink, DevicePubkeys, DeviceSyncError,
+    DirectAuditSink, EnrollmentResult, IntroducedDevice, IntroductionResult, PendingDeviceJoin,
+    RemovalResult, SyncContext, VaultDeviceIntroV1, VaultDeviceJoinV1, DEVICE_CAPABILITIES_KEY,
+    DEVICE_PRINCIPALS_KEY, MAX_DEVICES, OWNER_PRINCIPAL, PENDING_JOIN_KEY, VAULT_CAUSAL_CAPABILITY,
 };
+
+/// Upper bound on capability names accepted per device inside a signed introduction.
+const MAX_DEVICE_CAPABILITIES: usize = 32;
+/// Upper bound on byte length of one capability name.
+const MAX_CAPABILITY_LEN: usize = 64;
+
+fn load_device_capabilities(
+    store: &Store<'_>,
+) -> Result<BTreeMap<String, Vec<String>>, DeviceSyncError> {
+    match store
+        .get_meta(DEVICE_CAPABILITIES_KEY)
+        .map_err(|_| DeviceSyncError::Store)?
+    {
+        Some(bytes) if !bytes.is_empty() => {
+            serde_json::from_slice(&bytes).map_err(|_| DeviceSyncError::InvalidRecord)
+        }
+        _ => Ok(BTreeMap::new()),
+    }
+}
+
+fn save_device_capabilities(
+    store: &mut Store<'_>,
+    map: &BTreeMap<String, Vec<String>>,
+) -> Result<(), DeviceSyncError> {
+    let bytes = serde_json::to_vec(map).map_err(|_| DeviceSyncError::InvalidRecord)?;
+    store
+        .set_meta(DEVICE_CAPABILITIES_KEY, &bytes)
+        .map_err(|_| DeviceSyncError::Store)
+}
+
+fn validate_capabilities(caps: &[String]) -> Result<Vec<String>, DeviceSyncError> {
+    if caps.len() > MAX_DEVICE_CAPABILITIES {
+        return Err(DeviceSyncError::InvalidRecord);
+    }
+    let mut normalized = BTreeSet::new();
+    for cap in caps {
+        if cap.is_empty()
+            || cap.len() > MAX_CAPABILITY_LEN
+            || !cap
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        {
+            return Err(DeviceSyncError::InvalidRecord);
+        }
+        normalized.insert(cap.clone());
+    }
+    Ok(normalized.into_iter().collect())
+}
+
+/// Returns the sorted capability list last recorded for `device_id` from a signed introduction.
+///
+/// # Errors
+/// Returns [`DeviceSyncError::InvalidRecord`] for a malformed device id or metadata, and
+/// [`DeviceSyncError::Store`] on store read failures.
+pub fn device_capabilities(
+    store: &Store<'_>,
+    device_id: &str,
+) -> Result<Vec<String>, DeviceSyncError> {
+    let _ = parse_device_id(device_id)?;
+    Ok(load_device_capabilities(store)?
+        .remove(device_id)
+        .unwrap_or_default())
+}
+
+/// Whether `device_id` has advertised [`VAULT_CAUSAL_CAPABILITY`] in a verified introduction.
+///
+/// # Errors
+/// As [`device_capabilities`].
+pub fn device_supports_causal(
+    store: &Store<'_>,
+    device_id: &str,
+) -> Result<bool, DeviceSyncError> {
+    Ok(device_capabilities(store, device_id)?
+        .iter()
+        .any(|cap| cap == VAULT_CAUSAL_CAPABILITY))
+}
 
 /// Device id -> principals issued to it. A device may hold several (one per capability mint);
 /// removal revokes all of them, so a stale capability from an earlier session cannot outlive the
@@ -592,13 +668,18 @@ fn revoke_device_row(
     if bindings.remove(&device_id).is_some() {
         save_device_principals(store, &bindings)?;
     }
+    let mut caps = load_device_capabilities(store)?;
+    if caps.remove(&device_id).is_some() {
+        save_device_capabilities(store, &caps)?;
+    }
     Ok(RemovalResult {
         rotated_items,
         revoked_principals: principals,
     })
 }
 
-/// This device's signed view of the device registry, for an enrolled peer.
+/// This device's signed view of the device registry, for an enrolled peer using the legacy wire
+/// shape (no capability fields, compatible with older builds that deny unknown fields).
 ///
 /// Every row is listed, revoked ones included, so a removal made here reaches the peer. The local
 /// device is not listed: the peer enrolled it directly.
@@ -609,24 +690,56 @@ pub fn build_device_introduction(
     store: &Store<'_>,
     identity: &Identity,
 ) -> Result<VaultDeviceIntroV1, DeviceSyncError> {
+    build_device_introduction_for_peer(store, identity, false)
+}
+
+/// This device's signed view of the device registry, optionally including signed capability lists
+/// when `peer_supports_causal` is true.
+///
+/// Because older builds enforce `#[serde(deny_unknown_fields)]` on [`VaultDeviceIntroV1`] and
+/// [`IntroducedDevice`], callers must pass `peer_supports_causal = true` only when the recipient
+/// host advertised [`VAULT_CAUSAL_CAPABILITY`].
+///
+/// # Errors
+/// Returns [`DeviceSyncError::Store`] when the registry cannot be read.
+pub fn build_device_introduction_for_peer(
+    store: &Store<'_>,
+    identity: &Identity,
+    peer_supports_causal: bool,
+) -> Result<VaultDeviceIntroV1, DeviceSyncError> {
     let own = identity.device_id();
+    let known_caps = if peer_supports_causal {
+        load_device_capabilities(store)?
+    } else {
+        BTreeMap::new()
+    };
     let devices = store
         .list_devices()
         .map_err(|_| DeviceSyncError::Store)?
         .into_iter()
         .filter(|device| device.device_id != own)
-        .map(|device| IntroducedDevice {
-            device_id: device.device_id.to_string(),
-            x25519_recipient: device.x25519_recipient.to_string(),
-            ed25519_pub_b64: BASE64.encode(device.ed25519_pub),
-            name: device.name,
-            revoked: device.revoked_at.is_some(),
+        .map(|device| {
+            let device_id = device.device_id.to_string();
+            let capabilities = if peer_supports_causal && device.revoked_at.is_none() {
+                known_caps.get(&device_id).cloned()
+            } else {
+                None
+            };
+            IntroducedDevice {
+                device_id,
+                x25519_recipient: device.x25519_recipient.to_string(),
+                ed25519_pub_b64: BASE64.encode(device.ed25519_pub),
+                name: device.name,
+                revoked: device.revoked_at.is_some(),
+                capabilities,
+            }
         })
         .collect();
     let mut intro = VaultDeviceIntroV1 {
         sender_device_id: own.to_string(),
         devices,
         signature_b64: String::new(),
+        capabilities: peer_supports_causal.then(local_vault_capabilities),
     };
     intro.sign(identity)?;
     Ok(intro)
@@ -665,7 +778,7 @@ pub fn apply_device_introduction_with_lock(
     home: &Path,
     identity: &Identity,
     intro: &VaultDeviceIntroV1,
-    _lock: &super::super::store_lock::VaultStoreLockGuard,
+    lock: &super::super::store_lock::VaultStoreLockGuard,
 ) -> Result<IntroductionResult, DeviceSyncError> {
     let sender_id = parse_device_id(&intro.sender_device_id)?;
     let sender = store
@@ -677,6 +790,11 @@ pub fn apply_device_introduction_with_lock(
     if intro.devices.len() > MAX_INTRODUCED_DEVICES {
         return Err(DeviceSyncError::InvalidRecord);
     }
+    let sender_caps = intro
+        .capabilities
+        .as_deref()
+        .map(validate_capabilities)
+        .transpose()?;
     let own = identity.device_id();
     let mut rows = Vec::with_capacity(intro.devices.len());
     for entry in &intro.devices {
@@ -689,13 +807,22 @@ pub fn apply_device_introduction_with_lock(
             ed25519_pub: <[u8; 32]>::try_from(decode_b64(&entry.ed25519_pub_b64)?)
                 .map_err(|_| DeviceSyncError::InvalidRecord)?,
         };
+        let entry_caps = entry
+            .capabilities
+            .as_deref()
+            .map(validate_capabilities)
+            .transpose()?;
         if keys.device_id != own && keys.device_id != sender_id {
-            rows.push((entry, keys));
+            rows.push((entry, keys, entry_caps));
         }
     }
     let approver = format!("introduced_by:{}", intro.sender_device_id);
     let mut result = IntroductionResult::default();
-    for (entry, keys) in rows {
+    let mut cap_updates: Vec<(String, Option<Vec<String>>)> = Vec::new();
+    if let Some(caps) = sender_caps {
+        cap_updates.push((intro.sender_device_id.clone(), Some(caps)));
+    }
+    for (entry, keys, entry_caps) in rows {
         let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
         let active = active_count(&devices);
         let local = devices
@@ -717,6 +844,7 @@ pub fn apply_device_introduction_with_lock(
                         revoked_at: Some(now_seconds()),
                     })
                     .map_err(|_| DeviceSyncError::Store)?;
+                cap_updates.push((entry.device_id.clone(), None));
             }
             (None, false) if active < MAX_DEVICES => {
                 store
@@ -739,9 +867,43 @@ pub fn apply_device_introduction_with_lock(
                     entry.device_id.clone(),
                     Some(approver.clone()),
                 ))?;
+                if let Some(caps) = entry_caps {
+                    cap_updates.push((entry.device_id.clone(), Some(caps)));
+                }
                 result.added += 1;
             }
+            (Some(local), false)
+                if local.revoked_at.is_none()
+                    && local.ed25519_pub == keys.ed25519_pub
+                    && local.x25519_recipient.to_string() == keys.recipient.to_string() =>
+            {
+                if let Some(caps) = entry_caps {
+                    cap_updates.push((entry.device_id.clone(), Some(caps)));
+                }
+            }
             _ => {}
+        }
+    }
+    if !cap_updates.is_empty() {
+        let mut caps_map = load_device_capabilities(store)?;
+        let mut changed = false;
+        for (device_id, update) in cap_updates {
+            match update {
+                Some(caps) => {
+                    if caps_map.get(&device_id) != Some(&caps) {
+                        caps_map.insert(device_id, caps);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if caps_map.remove(&device_id).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            save_device_capabilities(store, &caps_map)?;
         }
     }
     if result.added > 0 {
@@ -754,6 +916,9 @@ pub fn apply_device_introduction_with_lock(
                 tracing::warn!("vault rekey after a device introduction skipped an unreadable row");
             }
             Err(_) => return Err(DeviceSyncError::Store),
+        }
+        if !super::parked_item_ids(store)?.is_empty() {
+            let _ = super::retry_parked_records(store, Some(sink), lock)?;
         }
     }
     Ok(result)

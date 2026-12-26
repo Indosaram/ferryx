@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::device_sync::{
-    build_sync_batches_with_lock, joiner_sas_code, normalize_sas, open_authorized_store,
+    build_sync_batches_for_peer_with_lock, joiner_sas_code, normalize_sas, open_authorized_store,
     DevicePubkeys, DeviceSyncError, MergeResult, VaultDeviceJoinV1, VaultSyncV1,
 };
 
@@ -515,6 +515,12 @@ impl JoinTransport for HttpJoinTransport {
 /// Kept separate from [`JoinTransport`] because the two happen at different times: a joiner can
 /// only pull a snapshot once the host has approved, which may be minutes after it read the code.
 pub trait SyncTransport: Send + Sync {
+    /// Whether the remote peer advertised `vaultCausalV1` and accepts sealed tombstones.
+    /// Defaults to `false` so transports talking to older peers strip tombstones safely.
+    fn supports_causal(&self) -> bool {
+        false
+    }
+
     fn snapshot<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>>;
@@ -716,11 +722,18 @@ pub async fn push_local_batches(
 ) -> Result<usize, JoinError> {
     let home_b = home.to_path_buf();
     let identity_b = Arc::clone(identity);
+    let peer_supports_causal = transport.supports_causal();
     let batches = tokio::task::spawn_blocking(move || {
         let _lock = super::store_lock::acquire(&home_b).map_err(|_| JoinError::Transport)?;
         let mut store =
             open_authorized_store(&home_b, &identity_b).map_err(|_| JoinError::Transport)?;
-        build_sync_batches_with_lock(&mut store, &identity_b, &_lock).map_err(JoinError::from)
+        build_sync_batches_for_peer_with_lock(
+            &mut store,
+            &identity_b,
+            peer_supports_causal,
+            &_lock,
+        )
+        .map_err(JoinError::from)
     })
     .await
     .map_err(|_| JoinError::Transport)??;
@@ -1844,6 +1857,8 @@ mod tests {
                 blob_b64: BASE64.encode([1, 2, 3]),
                 writer_device_id: host.device_id().to_string(),
                 signature_b64: String::new(),
+                tombstone_blob_b64: None,
+                tombstone_signature_b64: None,
             }],
             batch_index: 0,
             total_batches: 1,

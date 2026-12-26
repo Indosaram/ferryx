@@ -38,7 +38,7 @@ pub use broker_host::{
 #[cfg(feature = "desktop")]
 pub use browser_fill_handler::FerryxBrowserFillHandler;
 pub use browser_fill_proxy::GuiBrowserFillProxy;
-pub use device_sync::VAULT_SYNC_CAPABILITY;
+pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
 pub use remote_lease::VAULT_REMOTE_LEASE_CAPABILITY;
 

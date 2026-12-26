@@ -1,10 +1,11 @@
 //! Machine-pairing enrollment, device introductions, empty-vault joins and skipped records.
 
 use base64::engine::general_purpose::STANDARD as BASE64;
-use keyferryx_core::store::{ItemId, Store};
+use keyferryx_core::store::Store;
 
 use super::tests::{
-    audit_and_guard, enroll_peer, fixture, join_for, new_item, sealed_record, signed_batch, Fixture,
+    audit_and_guard, encrypted_legacy_record, enroll_peer, fixture, join_for, new_item,
+    signed_batch, Fixture,
 };
 use super::types::DirectAuditSink;
 use super::*;
@@ -227,6 +228,7 @@ fn an_introduction_from_an_unknown_or_forged_sender_changes_nothing() {
         ed25519_pub_b64: BASE64.encode(peer.public),
         name: "planted".to_owned(),
         revoked: false,
+        capabilities: None,
     });
     assert_eq!(
         apply_device_introduction_with_lock(
@@ -251,21 +253,67 @@ fn a_record_from_a_writer_unknown_here_is_skipped_and_the_rest_merges() {
     let home = owner.root.path().join("home");
     let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
     enroll_peer(&mut store, &sender, "sender");
+    let recipients = [owner.identity.recipient()];
     let record = |writer: &Fixture| {
-        sealed_record(
-            SyncItemRecord {
-                id: ItemId::new().to_string(),
-                version: 1,
-                updated_at: 1,
-                deleted: false,
-                blob_b64: BASE64.encode(b"ciphertext"),
-                writer_device_id: writer.device_id(),
-                signature_b64: String::new(),
-            },
+        encrypted_legacy_record(
+            &new_item("from-writer", "secret-val"),
+            1,
+            1,
+            &recipients,
             writer,
         )
     };
     let batch = signed_batch(&sender, 0, 1, vec![record(&unknown), record(&sender)]);
     let merged = apply_sync_batch(&home, &mut store, &owner.device_id(), &batch).unwrap();
     assert_eq!((merged.written, merged.skipped), (1, 1));
+}
+
+#[test]
+fn signed_capability_lists_are_sent_only_to_causal_peers_and_verified() {
+    let hub = fixture("cap-hub");
+    let spoke_a = fixture("cap-a");
+    let spoke_b = fixture("cap-b");
+    auto_enroll(&spoke_a, &hub).unwrap();
+    auto_enroll(&spoke_b, &hub).unwrap();
+    {
+        let (_home, mut store) = open(&hub);
+        enroll_peer(&mut store, &spoke_a, "a");
+        enroll_peer(&mut store, &spoke_b, "b");
+    }
+
+    // Legacy peer intro omits `capabilities` on both `VaultDeviceIntroV1` and `IntroducedDevice`.
+    let legacy_intro = {
+        let (_home, store) = open(&hub);
+        build_device_introduction_for_peer(&store, &hub.identity, false).unwrap()
+    };
+    assert!(legacy_intro.capabilities.is_none());
+    assert!(legacy_intro.devices.iter().all(|d| d.capabilities.is_none()));
+    let legacy_json = serde_json::to_string(&legacy_intro).unwrap();
+    assert!(!legacy_json.contains("capabilities"));
+
+    // Causal peer intro carries a signed capability list.
+    let causal_intro = {
+        let (_home, store) = open(&hub);
+        build_device_introduction_for_peer(&store, &hub.identity, true).unwrap()
+    };
+    assert!(causal_intro
+        .capabilities
+        .as_deref()
+        .is_some_and(|caps| caps.iter().any(|c| c == VAULT_CAUSAL_CAPABILITY)));
+
+    // Tampering with capabilities breaks the Ed25519 signature.
+    let mut tampered = causal_intro.clone();
+    tampered.capabilities = Some(vec![VAULT_SYNC_CAPABILITY.to_owned()]);
+    assert_eq!(
+        tampered.verify(&hub.public).unwrap_err(),
+        DeviceSyncError::SignatureInvalid
+    );
+
+    // Valid causal intro is recorded on the receiver.
+    introduce(&spoke_a, &causal_intro);
+    let (_home_a, store_a) = open(&spoke_a);
+    assert!(device_supports_causal(&store_a, &hub.device_id()).unwrap());
+    assert!(device_capabilities(&store_a, &hub.device_id())
+        .unwrap()
+        .contains(&VAULT_CAUSAL_CAPABILITY.to_owned()));
 }
