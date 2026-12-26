@@ -54,12 +54,122 @@ struct CachedSessionMeta {
 /// How long an alert waits for the daemon to name the session behind a paired pane's proxy id.
 const PAIRED_OWNER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a proxy id whose lookup timed out has its alerts filed under itself, without waiting.
+const PAIRED_OWNER_RETRY_MS: u64 = 30_000;
+
 /// The session a paired pane's proxy id (`daemon-session:<hash>`) stands for, as the machine that
 /// runs it names it. The UI and the paired host's own reports use this id, never the proxy's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PairedOwner {
     host_id: String,
     session_id: String,
+}
+
+/// What the daemon said about a proxy id.
+#[derive(Debug)]
+enum OwnerLookup {
+    Found(PairedOwner),
+    Unknown,
+    TimedOut,
+}
+
+/// What to do with a daemon event.
+#[derive(Debug)]
+enum RoutedEvent {
+    /// File it now, under the owner's session when one is named.
+    File(DaemonRemoteEvent, Option<PairedOwner>),
+    /// It is held. When a proxy id is named, its lookup has to be started.
+    Held(Option<String>),
+}
+
+/// The owners behind the paired panes' proxy ids, and the events held until one is named.
+#[derive(Debug, Default)]
+struct PairedOwners {
+    /// Newest last. A proxy id is a hash of its target, daemon epoch included, so an answer stays
+    /// true, and one session has several proxies after a reattach under a new epoch.
+    known: Vec<(String, PairedOwner)>,
+    /// Events of each proxy id being looked up, in arrival order.
+    held: HashMap<String, Vec<DaemonRemoteEvent>>,
+    /// Proxy ids whose last lookup timed out, and when the next one may start.
+    retry_at_ms: HashMap<String, u64>,
+}
+
+impl PairedOwners {
+    fn route(&mut self, event: DaemonRemoteEvent, can_look_up: bool, now_ms: u64) -> RoutedEvent {
+        let proxy_id = event
+            .payload
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|id| crate::terminal::paired_runtime::Runtime::owns(id))
+            .map(str::to_string);
+        let Some(proxy_id) = proxy_id else {
+            return RoutedEvent::File(event, None);
+        };
+        if let Some((_, owner)) = self.known.iter().find(|(id, _)| *id == proxy_id) {
+            return RoutedEvent::File(event, Some(owner.clone()));
+        }
+        if let Some(held) = self.held.get_mut(&proxy_id) {
+            held.push(event);
+            return RoutedEvent::Held(None);
+        }
+        let timed_out = self
+            .retry_at_ms
+            .get(&proxy_id)
+            .is_some_and(|retry_at_ms| now_ms < *retry_at_ms);
+        if !can_look_up || timed_out {
+            return RoutedEvent::File(event, None);
+        }
+        self.held.insert(proxy_id.clone(), vec![event]);
+        RoutedEvent::Held(Some(proxy_id))
+    }
+
+    /// Takes a lookup's answer; returns the events held for it and the owner to file them under.
+    fn settle(
+        &mut self,
+        proxy_id: String,
+        lookup: OwnerLookup,
+        now_ms: u64,
+    ) -> (Vec<DaemonRemoteEvent>, Option<PairedOwner>) {
+        let held = self.held.remove(&proxy_id).unwrap_or_default();
+        self.retry_at_ms.remove(&proxy_id);
+        let owner = match lookup {
+            OwnerLookup::Found(owner) => {
+                self.known.push((proxy_id, owner.clone()));
+                Some(owner)
+            }
+            OwnerLookup::Unknown => None,
+            OwnerLookup::TimedOut => {
+                self.retry_at_ms
+                    .insert(proxy_id, now_ms.saturating_add(PAIRED_OWNER_RETRY_MS));
+                None
+            }
+        };
+        (held, owner)
+    }
+
+    /// The proxy id a window owns the pane of `target` by, when a paired host runs it.
+    fn proxy_id_of(
+        &self,
+        target: &NavigationTarget,
+        owned_by_window: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        let NavigationTarget::Session {
+            host_id,
+            backend_session_id,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        self.known
+            .iter()
+            .rev()
+            .filter(|(_, owner)| {
+                owner.host_id == *host_id && owner.session_id == *backend_session_id
+            })
+            .map(|(proxy_id, _)| proxy_id.as_str())
+            .find(|proxy_id| owned_by_window(proxy_id))
+    }
 }
 
 /// Sanitized alert summary for a pending browser automation approval.
@@ -464,7 +574,8 @@ async fn run_actor_loop<R: Runtime>(
 
     let mut kernel = ferryx_notify::AttentionKernel::new(initial_settings);
     let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
-    let mut paired_owners: HashMap<String, PairedOwner> = HashMap::new();
+    let mut paired_owners = PairedOwners::default();
+    let (owner_tx, mut owner_rx) = mpsc::unbounded_channel::<(String, OwnerLookup)>();
     let mut active_browser_approvals: HashSet<String> = HashSet::new();
     let mut next_deadline_ms: Option<u64> = None;
 
@@ -682,6 +793,19 @@ async fn run_actor_loop<R: Runtime>(
 
         tokio::select! {
             biased;
+            Some((proxy_id, lookup)) = owner_rx.recv() => {
+                let t = monotonic_wall_now_ms(&mut last_now_ms);
+                let (held, owner) = paired_owners.settle(proxy_id, lookup, t);
+                for event in held {
+                    effects_to_run.append(&mut ingest_routed_event(
+                        &mut kernel,
+                        &mut session_meta,
+                        event,
+                        owner.as_ref(),
+                        t,
+                    ));
+                }
+            }
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
                 let t = monotonic_wall_now_ms(&mut last_now_ms);
@@ -841,7 +965,12 @@ async fn run_actor_loop<R: Runtime>(
                                 t,
                             );
                         }
-                        let pane_session_id = proxy_id_of(&paired_owners, &target);
+                        let registry = app.try_state::<window_registry::WindowRegistry>();
+                        let pane_session_id = paired_owners.proxy_id_of(&target, |proxy_id| {
+                            registry
+                                .as_ref()
+                                .is_some_and(|registry| registry.owner(proxy_id).is_some())
+                        });
                         window_registry::dispatch_attention_navigation(
                             &app,
                             target,
@@ -849,27 +978,28 @@ async fn run_actor_loop<R: Runtime>(
                         );
                     }
                     ActorCmd::IngestRemoteEvent(event) => {
-                        let owner = resolve_paired_owner(
-                            daemon_client.as_deref(),
-                            &mut paired_owners,
-                            &event,
-                        )
-                        .await;
-                        effects_to_run = match owner {
-                            Some(owner) => ingest_paired_pane_event(
-                                &mut kernel,
-                                &mut session_meta,
-                                event,
-                                &owner,
-                                t,
-                            ),
-                            None => ingest_daemon_event(
-                                &mut kernel,
-                                &mut session_meta,
-                                event,
-                                t,
-                            ),
-                        };
+                        match paired_owners.route(event, daemon_client.is_some(), t) {
+                            RoutedEvent::File(event, owner) => {
+                                effects_to_run = ingest_routed_event(
+                                    &mut kernel,
+                                    &mut session_meta,
+                                    event,
+                                    owner.as_ref(),
+                                    t,
+                                );
+                            }
+                            RoutedEvent::Held(look_up) => {
+                                // A daemon that does not answer holds only this pane's events.
+                                if let Some((proxy_id, client)) = look_up.zip(daemon_client.clone())
+                                {
+                                    let owner_tx = owner_tx.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let lookup = look_up_paired_owner(&client, &proxy_id).await;
+                                        let _ = owner_tx.send((proxy_id, lookup));
+                                    });
+                                }
+                            }
+                        }
                     }
                     ActorCmd::IngestPanelFallback(panel) => {
                         effects_to_run = ingest_panel_snapshot(
@@ -1398,57 +1528,38 @@ async fn forward_prompt_response(
     }
 }
 
-/// Names the owner's session when `event` is about a paired pane's proxy. A proxy id is a hash of
-/// its target, so an answer is kept for good.
-async fn resolve_paired_owner(
-    daemon_client: Option<&DaemonClient>,
-    known: &mut HashMap<String, PairedOwner>,
-    event: &DaemonRemoteEvent,
-) -> Option<PairedOwner> {
-    let proxy_id = event.payload.get("sessionId")?.as_str()?;
-    if !crate::terminal::paired_runtime::Runtime::owns(proxy_id) {
-        return None;
-    }
-    if let Some(owner) = known.get(proxy_id) {
-        return Some(owner.clone());
-    }
-    let lookup = daemon_client?.paired_terminal_descriptor(proxy_id.to_string());
-    let descriptor = match tokio::time::timeout(PAIRED_OWNER_TIMEOUT, lookup).await {
-        Ok(Ok(descriptor)) => descriptor?,
-        Ok(Err(error)) => {
+/// Asks the daemon which session of which paired host a proxy id stands for.
+async fn look_up_paired_owner(client: &DaemonClient, proxy_id: &str) -> OwnerLookup {
+    let lookup = client.paired_terminal_descriptor(proxy_id.to_string());
+    match tokio::time::timeout(PAIRED_OWNER_TIMEOUT, lookup).await {
+        Ok(Ok(Some(descriptor))) => OwnerLookup::Found(PairedOwner {
+            host_id: descriptor.host_id,
+            session_id: descriptor.target.session_id,
+        }),
+        Ok(Ok(None)) => OwnerLookup::Unknown,
+        Ok(Err(error)) if error.code != "TIMEOUT" => {
             tracing::debug!(code = %error.code, "paired pane's session lookup failed");
-            return None;
+            OwnerLookup::Unknown
         }
-        Err(_) => {
+        Ok(Err(_)) | Err(_) => {
             tracing::debug!("paired pane's session lookup timed out");
-            return None;
+            OwnerLookup::TimedOut
         }
-    };
-    let owner = PairedOwner {
-        host_id: descriptor.host_id,
-        session_id: descriptor.target.session_id,
-    };
-    known.insert(proxy_id.to_string(), owner.clone());
-    Some(owner)
+    }
 }
 
-/// The proxy id the windows know the pane of `target` by, when a paired host runs it.
-fn proxy_id_of<'a>(
-    known: &'a HashMap<String, PairedOwner>,
-    target: &NavigationTarget,
-) -> Option<&'a str> {
-    let NavigationTarget::Session {
-        host_id,
-        backend_session_id,
-        ..
-    } = target
-    else {
-        return None;
-    };
-    known
-        .iter()
-        .find(|(_, owner)| owner.host_id == *host_id && owner.session_id == *backend_session_id)
-        .map(|(proxy_id, _)| proxy_id.as_str())
+/// Files a daemon event, under the session of `owner` when a paired pane's proxy raised it.
+fn ingest_routed_event(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    event: DaemonRemoteEvent,
+    owner: Option<&PairedOwner>,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    match owner {
+        Some(owner) => ingest_paired_pane_event(kernel, session_meta, event, owner, now_ms),
+        None => ingest_daemon_event(kernel, session_meta, event, now_ms),
+    }
 }
 
 /// Files an event of a paired pane's proxy under the session its owner runs, so the pane has one
@@ -2660,27 +2771,120 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_resolved_proxy_needs_no_daemon_and_names_the_pane_of_a_click() {
-        let mut known = HashMap::from([("daemon-session:p1".to_string(), paired_owner())]);
-        let bell = paired_event(
+    fn numbered_bell(number: u64) -> DaemonRemoteEvent {
+        paired_event(
             crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
-            serde_json::json!({}),
-        );
-        assert_eq!(
-            resolve_paired_owner(None, &mut known, &bell).await,
-            Some(paired_owner())
-        );
+            serde_json::json!({ "number": number }),
+        )
+    }
+
+    #[test]
+    fn alerts_of_a_proxy_being_looked_up_are_filed_in_order_under_its_owner() {
+        let mut owners = PairedOwners::default();
+        let RoutedEvent::Held(Some(proxy_id)) = owners.route(numbered_bell(1), true, 1_000) else {
+            panic!("the first alert starts a lookup");
+        };
+        assert_eq!(proxy_id, "daemon-session:p1");
+        assert!(matches!(
+            owners.route(numbered_bell(2), true, 1_001),
+            RoutedEvent::Held(None)
+        ));
+        let mut local_bell = numbered_bell(3);
+        local_bell.payload["sessionId"] = "local-1".into();
+        assert!(matches!(
+            owners.route(local_bell, true, 1_002),
+            RoutedEvent::File(_, None)
+        ));
+
+        let (held, owner) = owners.settle(proxy_id, OwnerLookup::Found(paired_owner()), 1_003);
+        assert_eq!(owner, Some(paired_owner()));
+        let numbers: Vec<_> = held.iter().map(|event| &event.payload["number"]).collect();
+        assert_eq!(numbers, [1_u64, 2]);
+        assert!(matches!(
+            owners.route(numbered_bell(4), false, 1_004),
+            RoutedEvent::File(_, Some(owner)) if owner == paired_owner()
+        ));
+    }
+
+    #[test]
+    fn a_proxy_whose_lookup_timed_out_is_not_looked_up_again_at_once() {
+        let mut owners = PairedOwners::default();
+        let RoutedEvent::Held(Some(proxy_id)) = owners.route(numbered_bell(1), true, 1_000) else {
+            panic!("the first alert starts a lookup");
+        };
+        let (held, owner) = owners.settle(proxy_id, OwnerLookup::TimedOut, 3_000);
+        assert_eq!((held.len(), owner), (1, None));
+        assert!(matches!(
+            owners.route(numbered_bell(2), true, 2_999 + PAIRED_OWNER_RETRY_MS),
+            RoutedEvent::File(_, None)
+        ));
+        assert!(matches!(
+            owners.route(numbered_bell(3), true, 3_000 + PAIRED_OWNER_RETRY_MS),
+            RoutedEvent::Held(Some(_))
+        ));
+    }
+
+    #[test]
+    fn a_click_names_the_newest_proxy_a_window_owns() {
+        let mut owners = PairedOwners::default();
+        for proxy_id in ["daemon-session:old", "daemon-session:new"] {
+            owners.settle(proxy_id.into(), OwnerLookup::Found(paired_owner()), 1_000);
+        }
         let click = |host_id: &str| NavigationTarget::Session {
             host_id: host_id.into(),
             backend_session_id: "owner-1".into(),
             workspace_hint: None,
         };
+        let omarchy = click("omarchy");
         assert_eq!(
-            proxy_id_of(&known, &click("omarchy")),
-            Some("daemon-session:p1")
+            owners.proxy_id_of(&omarchy, |_| true),
+            Some("daemon-session:new")
         );
-        assert_eq!(proxy_id_of(&known, &click("local")), None);
+        assert_eq!(
+            owners.proxy_id_of(&omarchy, |id| id == "daemon-session:old"),
+            Some("daemon-session:old")
+        );
+        assert_eq!(owners.proxy_id_of(&omarchy, |_| false), None);
+        assert_eq!(owners.proxy_id_of(&click("local"), |_| true), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_does_not_answer_holds_no_other_alert() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        // Connections are queued by the listener and never answered.
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let settings_path = dir.path().join("notification-settings.json");
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings_store::save_settings_to_path(&settings_path, &settings).unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(crate::window_registry::WindowRegistry::default())
+            .manage(crate::window_registry::AttentionNavigationQueue::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let actor = DesktopNotificationActor::start_with_paths(
+            app.handle().clone(),
+            Some(Arc::new(DaemonClient::new_with_socket(socket))),
+            Arc::new(NotificationActivations::new()),
+            Some(settings_path),
+            None,
+        );
+        // The loop is running once it answers, so the lookup's clock starts with the alert.
+        actor.get_snapshot().await;
+
+        actor.ingest_remote_event(numbered_bell(1));
+        let mut local = numbered_bell(2);
+        local.payload["sessionId"] = "local-1".into();
+        actor.ingest_remote_event(local);
+        let snapshot = actor.get_snapshot().await;
+        let keys: Vec<_> = snapshot.items.iter().map(|item| &item.key).collect();
+        let local_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "local-1".into(),
+        };
+        assert_eq!(keys, [&local_key]);
     }
 
     #[tokio::test]
