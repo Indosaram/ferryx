@@ -541,7 +541,8 @@ async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
             &format!("There is no open goal {goal_id} to cancel."),
         ));
     };
-    super::request::cancel_goal(
+    let uncertain = goal.run_state == RunState::DeliveryUncertain;
+    let receipt = super::request::cancel_goal(
         pool,
         &SupervisorRuntime::current(),
         &goal,
@@ -551,10 +552,34 @@ async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
     )
     .await
     .map_err(|error| failed(error.to_string()))?;
-    Ok(crate::locale::text(
+    let mut reply = crate::locale::text(
         &format!("작업 {goal_id}을(를) 취소했습니다."),
         &format!("Cancelled goal {goal_id}."),
-    ))
+    );
+    // A part that could not be cancelled has a worker nobody asked to stop either.
+    let unstopped = |stop: &serde_json::Value| {
+        matches!(stop["state"].as_str(), Some("failed" | "not_available"))
+    };
+    let parts_unstopped = receipt["parts"].as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part["applied"] == false || unstopped(&part["workerStop"]))
+    });
+    if unstopped(&receipt) || parts_unstopped {
+        reply.push(' ');
+        reply.push_str(&crate::locale::text(
+            "작업자를 중지하지 못해 아직 실행 중일 수 있으니 직접 중지해 주세요.",
+            "Its worker was not stopped and may still be running, so stop it yourself.",
+        ));
+    }
+    if uncertain {
+        reply.push(' ');
+        reply.push_str(&crate::locale::text(
+            "첫 작업자가 시작했다면 그 작업자는 중지되지 않았습니다.",
+            "A first worker, if it started, was not stopped.",
+        ));
+    }
+    Ok(reply)
 }
 
 async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {

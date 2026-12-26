@@ -489,23 +489,75 @@ pub(crate) fn uncertain_words(goal_id: &str) -> String {
     )
 }
 
-/// Tells the owner, once per goal and revision, about each goal in `delivery_uncertain`. Read
-/// from the stored state, so a restart between that write and the message loses nothing.
+/// The most goals one pass tells the owner about one by one.
+const UNCERTAIN_SINGLES: usize = 3;
+/// The most goals the summary names.
+const UNCERTAIN_LISTED: usize = 10;
+
+/// Tells the owner, once per goal and revision, about each goal in `delivery_uncertain`; more
+/// than [`UNCERTAIN_SINGLES`] new ones at once get one summary. Read from the stored state, so a
+/// restart between that write and the message loses nothing. A told goal is marked in `hub_meta`
+/// under its message key.
 pub(crate) async fn announce_uncertain(pool: &SqlitePool) -> Result<(), SupervisorError> {
-    let goals: Vec<(String, i64, String)> = sqlx::query_as(
-        "SELECT g.goal_id, g.revision, l.title FROM supervisor_goals g
+    let goals: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT g.goal_id, l.title, 'delivery-uncertain:' || g.goal_id || ':r' || g.revision
+           FROM supervisor_goals g
            JOIN lanes l ON l.key = g.lane_key
-          WHERE g.run_state = 'delivery_uncertain'",
+          WHERE g.run_state = 'delivery_uncertain'
+            AND NOT EXISTS(SELECT 1 FROM hub_meta m
+                  WHERE m.key = 'delivery-uncertain:' || g.goal_id || ':r' || g.revision)
+          ORDER BY g.updated_at, g.goal_id",
     )
     .fetch_all(pool)
     .await?;
-    for (goal_id, revision, title) in goals {
-        let key = format!("delivery-uncertain:{goal_id}:r{revision}");
-        let body = format!("{title}: {}", uncertain_words(&goal_id));
-        if let Err(error) = report_line(pool, &goal_id, &key, &body).await {
-            tracing::warn!(%goal_id, %error, "an uncertain delivery was not reported");
+    const MARK: &str = "INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, '')";
+    if goals.len() <= UNCERTAIN_SINGLES {
+        for (goal_id, title, key) in goals {
+            let body = format!("{title}: {}", uncertain_words(&goal_id));
+            match report_line(pool, &goal_id, &key, &body).await {
+                Ok(_) => {
+                    sqlx::query(MARK).bind(&key).execute(pool).await?;
+                }
+                Err(error) => {
+                    tracing::warn!(%goal_id, %error, "an uncertain delivery was not reported");
+                }
+            }
         }
+        return Ok(());
     }
+    let listed: String = goals
+        .iter()
+        .take(UNCERTAIN_LISTED)
+        .map(|(goal_id, title, _)| format!("\n- {title} ({goal_id})"))
+        .collect();
+    let rest = goals.len().saturating_sub(UNCERTAIN_LISTED);
+    let more = if rest == 0 {
+        String::new()
+    } else {
+        crate::locale::text(&format!("\n외 {rest}건"), &format!("\nand {rest} more"))
+    };
+    let count = goals.len();
+    let body = crate::locale::text(
+        &format!("작업 {count}건은 작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요.{listed}{more}\n다시 보내려면 '작업 다시 보내기 <id>', 그만두려면 '작업 취소 <id>'라고만 보내 주세요."),
+        &format!("{count} goals were not sent again: it was not confirmed that a worker started. A first worker may still be running, so check that first.{listed}{more}\nSend just 'resend goal <id>' to send one again, or 'cancel goal <id>' to give it up."),
+    );
+    // The message and every mark are one write: none is repeated and none is lost.
+    let mut tx = pool.begin_write().await?;
+    let batch = format!("delivery-uncertain-batch:{}", goals[0].2);
+    transcript::insert(
+        &mut tx,
+        Role::Supervisor,
+        &body,
+        &[],
+        &batch,
+        transcript::now_ms(),
+    )
+    .await
+    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    for (_, _, key) in &goals {
+        sqlx::query(MARK).bind(key).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

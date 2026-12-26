@@ -533,6 +533,28 @@ async fn a_repair_goal_that_fails_for_good_needs_the_owner_and_retry_repairs_aga
 }
 
 #[tokio::test]
+async fn a_refused_push_says_an_earlier_version_is_local_only_when_it_is_one() {
+    let (split, _, head) = ready(Mode::LocalPush).await;
+    for (merged, earlier) in [(head.as_str(), false), ("0000000", true)] {
+        sqlx::query(
+            "UPDATE supervisor_deliveries
+                SET state = 'needs_owner', reason_code = 'push_rejected', reason = 'refused',
+                    target = 'main', merged_commit = ?",
+        )
+        .bind(merged)
+        .execute(&split.pool)
+        .await
+        .unwrap();
+        let line = status_line(&row(&split, &split.parent).await);
+        assert_eq!(
+            line.contains("earlier version") || line.contains("이전 버전"),
+            earlier,
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_third_failure_needs_the_owner_and_retry_runs_the_checks_again() {
     let split = Split::new("wanted.txt").await;
     let second = split.admit("second", &check("base.txt")).await;

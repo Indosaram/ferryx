@@ -473,21 +473,28 @@ pub(crate) fn status_line(row: &DeliveryRecord) -> String {
         State::NeedsOwner => {
             let why = reason.unwrap_or_else(|| text("확인이 필요합니다", "it needs you"));
             let remedy = remedy(row.reason_code.as_deref().unwrap_or_default());
-            let landed = row.mode == Mode::LocalPush
-                && row.merged_commit.is_some()
-                && !why.contains("not pushed")
-                && !why.contains("푸시되지");
-            let pr = if landed {
-                format!(
-                    "{pr} {}",
-                    text(
+            // What the local target holds of a change that was not pushed. A push refusal's
+            // reason already says the change itself is there.
+            let push_code = row
+                .reason_code
+                .as_deref()
+                .is_some_and(|code| code.starts_with("push_"));
+            let held = match row.merged_commit.as_ref() {
+                Some(merged) if row.mode == Mode::LocalPush && row.head.as_ref() != Some(merged) => {
+                    Some(text(
                         &format!("로컬 {target}에는 이전 버전이 이미 있고 푸시되지 않았습니다."),
-                        &format!("Local {target} already holds an earlier version; it was not pushed."),
-                    )
-                )
-            } else {
-                pr.to_string()
+                        &format!(
+                            "Local {target} already holds an earlier version; it was not pushed."
+                        ),
+                    ))
+                }
+                Some(_) if row.mode == Mode::LocalPush && !push_code => Some(text(
+                    &format!("로컬 {target}에는 이 변경이 이미 있습니다."),
+                    &format!("Local {target} already has this change."),
+                )),
+                _ => None,
             };
+            let pr = held.map_or_else(|| pr.clone(), |held| format!("{pr} {held}"));
             text(
                 &format!("전달하지 못했습니다: {why}.{pr} {remedy} 그런 다음 `전달 재시도 {id}`라고 답해 주세요."),
                 &format!("not delivered: {why}.{pr} {remedy} Then reply `retry delivery {id}`."),

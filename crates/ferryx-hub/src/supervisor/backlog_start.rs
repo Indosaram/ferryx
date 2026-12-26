@@ -549,6 +549,120 @@ mod tests {
         assert_eq!(item.state, backlog::State::Cancelled);
     }
 
+    /// Claims the one ready dispatch, as the dispatcher does before it launches.
+    async fn claim_ready(pool: &SqlitePool, rt: &SupervisorRuntime) -> crate::supervisor::Dispatch {
+        let dispatch = crate::supervisor::ready_dispatches(pool, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        crate::supervisor::claim_dispatch(
+            pool,
+            rt,
+            &dispatch.request_id,
+            dispatch.goal_revision,
+            dispatch.generation,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancel_command_says_when_a_worker_was_not_stopped() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (_, goal_id) = started_item(&pool, &rt).await;
+        let dispatch = claim_ready(&pool, &rt).await;
+        crate::supervisor::attach_session(&pool, &goal_id, dispatch.generation, "pane-1")
+            .await
+            .unwrap();
+        crate::supervisor::record_start(
+            &pool,
+            &rt,
+            &dispatch.request_id,
+            dispatch.generation,
+            "run-1",
+            "pane-1",
+        )
+        .await
+        .unwrap();
+
+        // No agent control here, so the stop receipt is `not_available`.
+        let reply = owner_commands::handle(&pool, &format!("cancel goal {goal_id}"))
+            .await
+            .unwrap();
+        assert!(
+            reply.contains("may still be running") || reply.contains("직접 중지"),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_command_on_an_uncertain_goal_names_the_first_worker() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (_, goal_id) = started_item(&pool, &rt).await;
+        claim_ready(&pool, &rt).await;
+        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
+            .await
+            .unwrap();
+
+        let reply = owner_commands::handle(&pool, &format!("cancel goal {goal_id}"))
+            .await
+            .unwrap();
+        assert!(
+            reply.contains("first worker") || reply.contains("첫 작업자"),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn many_uncertain_goals_get_one_summary_and_a_later_one_its_own_message() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        backlog::set_max_open(&pool, 10).await.unwrap();
+        let start = |n: usize| {
+            let (pool, rt) = (pool.clone(), rt.clone());
+            async move {
+                let source = format!("m20:c{n}");
+                let work = sample_work(&format!("lost-{n}"));
+                backlog::add(&pool, &work, 0, Some(&source)).await.unwrap();
+                tick(&pool, &rt).await.unwrap();
+                claim_ready(&pool, &rt).await;
+            }
+        };
+        let told = || async {
+            sqlx::query_scalar::<_, String>("SELECT text FROM supervisor_app_transcript ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        for n in 0..5 {
+            start(n).await;
+        }
+        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            crate::supervisor::goal_report::announce_uncertain(&pool)
+                .await
+                .unwrap();
+        }
+        let messages = told().await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("lost-0") && messages[0].contains("lost-4"));
+
+        start(5).await;
+        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
+            .await
+            .unwrap();
+        crate::supervisor::goal_report::announce_uncertain(&pool)
+            .await
+            .unwrap();
+        let messages = told().await;
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[1].contains("lost-5") && !messages[1].contains("lost-0"));
+    }
+
     #[tokio::test]
     async fn crash_after_cancelling_a_failed_goal_still_queues_the_item() {
         let (pool, _) = owner_pool().await;
