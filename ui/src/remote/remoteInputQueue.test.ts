@@ -1,4 +1,3 @@
-// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createRemoteInputQueue, type RemoteInput } from "./remoteInputQueue";
