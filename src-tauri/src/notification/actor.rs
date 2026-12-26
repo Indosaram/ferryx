@@ -3674,7 +3674,8 @@ mod tests {
                                 "pid": 1,
                                 "epoch": 1,
                                 "capabilities": [
-                                    crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1
+                                    crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1,
+                                    "pairedHostInventoryV1"
                                 ]
                             })
                             .to_string(),
@@ -3683,6 +3684,7 @@ mod tests {
                                     capabilities: vec![
                                         crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1
                                             .to_string(),
+                                        "pairedHostInventoryV1".to_string(),
                                     ],
                                 })
                                 .unwrap()
@@ -3747,7 +3749,7 @@ mod tests {
         crate::window_registry::record_owner(app.handle(), "daemon-session:p-cold", "ws-2");
         crate::window_registry::mark_window_navigation_ready(app.handle(), "ws-2");
 
-        let (nav_tx, nav_rx) = std::sync::mpsc::channel();
+        let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel();
         secondary.listen(
             crate::window_registry::ATTENTION_NAVIGATE_EVENT,
             move |ev| {
@@ -3818,12 +3820,11 @@ mod tests {
         };
         actor.handle_os_click(click_target.clone());
 
-        let delivered: NavigationTarget = serde_json::from_str(
-            &nav_rx
-                .recv_timeout(Duration::from_secs(3))
-                .expect("ws-2 receives attention_navigate on cold paired click"),
-        )
-        .unwrap();
+        let raw_payload = tokio::time::timeout(Duration::from_secs(3), nav_rx.recv())
+            .await
+            .expect("ws-2 receives attention_navigate on cold paired click")
+            .expect("attention_navigate channel remains open");
+        let delivered: NavigationTarget = serde_json::from_str(&raw_payload).unwrap();
         assert_eq!(delivered, click_target);
 
         // Poll briefly until the spawned PairedOwnerResolved message is processed by the actor.

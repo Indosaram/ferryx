@@ -1,6 +1,12 @@
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
+
+// `Darwin.flock` is shadowed by `struct flock` from `<sys/fcntl.h>` in Swift; bind the BSD
+// `flock(2)` symbol directly so Swift uses the exact same advisory lock mechanism as Rust's
+// `std::fs::File::lock`.
+@_silgen_name("flock")
+private func darwinFlock(_ fd: Int32, _ operation: Int32) -> Int32
 #endif
 import Foundation
 
@@ -428,10 +434,10 @@ public struct SeqLedger: Codable, Equatable {
         )
         #endif
         defer {
-            _ = Darwin.flock(fd, LOCK_UN)
+            _ = darwinFlock(fd, LOCK_UN)
             Darwin.close(fd)
         }
-        while Darwin.flock(fd, LOCK_EX) != 0 {
+        while darwinFlock(fd, LOCK_EX) != 0 {
             if errno == EINTR {
                 continue
             }
