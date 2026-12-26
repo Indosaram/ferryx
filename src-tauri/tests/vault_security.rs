@@ -447,7 +447,7 @@ async fn owner_approval_with_presence_denied_issues_no_lease() {
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("a rejection is reported as an error");
+        .expect("the refusal is applied");
     let refused = in_flight.await.expect("in-flight request completes");
     assert_eq!(error_code(&refused), "REJECTED", "{refused}");
     host.stop().await.expect("stop");
@@ -589,7 +589,7 @@ async fn tampered_policy_envelope_degrades_to_ask_not_allow() {
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("a rejection is reported as an error");
+        .expect("the refusal is applied");
     let refused = in_flight.await.expect("in-flight request completes");
     assert_eq!(error_code(&refused), "REJECTED", "{refused}");
 
@@ -906,7 +906,7 @@ async fn exec_delivers_the_secret_only_to_the_pinned_program() {
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("a rejection is reported as an error");
+        .expect("the refusal is applied");
     let refused = in_flight.await.expect("in-flight request completes");
     assert_eq!(error_code(&refused), "REJECTED", "{refused}");
 
@@ -1323,7 +1323,7 @@ async fn cloud_host_tagged_item_lease_from_pane_asks_and_never_returns_secret() 
     broker
         .owner_decide(approval, false, None, false)
         .await
-        .expect_err("rejection is reported as an error");
+        .expect("the refusal is applied");
     let (hello, refused) = in_flight.await.expect("in-flight request completes");
     assert_eq!(
         result(&hello)["principal"],
