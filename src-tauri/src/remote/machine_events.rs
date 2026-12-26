@@ -311,6 +311,26 @@ impl Default for MachineEvents {
     }
 }
 
+impl ferryx_agent_control::events::MachineEventSink for MachineEvents {
+    fn sequence(&self) -> u64 {
+        MachineEvents::sequence(self)
+    }
+
+    fn resume_sequence(&self, floor: u64) {
+        MachineEvents::resume_sequence(self, floor)
+    }
+
+    fn publish_sequenced(
+        &self,
+        kind: &str,
+        workspace: Option<&str>,
+        session: Option<&str>,
+        payload: Value,
+    ) -> u64 {
+        MachineEvents::publish_sequenced(self, kind, workspace, session, payload)
+    }
+}
+
 impl MachineEvents {
     pub fn new(capacity: usize) -> Self {
         Self {

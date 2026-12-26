@@ -63,7 +63,7 @@ default = ["desktop", "hub", "mail", "calendar", "cloud-host", "hub-slack", "hub
 # (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`) build with `--no-default-features`.
 cli-full = ["hub", "mail", "calendar", "cloud-host"]
 # Supervisor hub daemon, MCP server, chat, memory sync, and checkpoint move.
-hub = ["dep:ferryx-hub", "calendar"]
+hub = ["dep:ferryx-hub", "calendar", "ferryx-agent-accounts/hub"]
 # Local encrypted mail store, IMAP/SMTP sync, and mail CLI/API.
 mail = ["dep:ferryx-mail"]
 # Calendar registry and CLI.
@@ -110,6 +110,7 @@ local-split-qa = [
     "ferryx-foundation/local-split-qa",
     "ferryx-terminal/local-split-qa",
     "ferryx-daemon-client/local-split-qa",
+    "ferryx-ssh/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
 ]
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
@@ -193,6 +194,10 @@ ferryx-session = { path = "../crates/ferryx-session" }
 ferryx-mcp-server = { path = "../crates/ferryx-mcp-server" }
 ferryx-theme = { path = "../crates/ferryx-theme" }
 ferryx-worktree = { path = "../crates/ferryx-worktree" }
+ferryx-agent-accounts = { path = "../crates/ferryx-agent-accounts" }
+ferryx-scope = { path = "../crates/ferryx-scope" }
+ferryx-ssh = { path = "../crates/ferryx-ssh" }
+ferryx-agent-control = { path = "../crates/ferryx-agent-control" }
 ferryx-calendar = { path = "../crates/ferryx-calendar", optional = true }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
@@ -479,6 +484,9 @@ ferryx-relay = { path = "../crates/ferryx-relay", features = ["test-support"] }
 ferryx-daemon-client = { path = "../crates/ferryx-daemon-client", features = ["test-support"] }
 ferryx-power = { path = "../crates/ferryx-power", features = ["test-support"] }
 ferryx-worktree = { path = "../crates/ferryx-worktree", features = ["test-support"] }
+ferryx-scope = { path = "../crates/ferryx-scope", features = ["test-support"] }
+ferryx-ssh = { path = "../crates/ferryx-ssh", features = ["test-support"] }
+ferryx-agent-control = { path = "../crates/ferryx-agent-control", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"
@@ -627,4 +635,16 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-worktree]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-accounts]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-scope]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-ssh]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-control]
 debug = "line-tables-only"

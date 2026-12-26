@@ -1282,6 +1282,67 @@ impl MachineOperationJournal {
     }
 }
 
+impl ferryx_agent_control::pending_input::PendingInputJournal for MachineOperationJournal {
+    fn reconcile_pending_inputs(
+        &self,
+        session_id: &str,
+        found: Option<crate::agent_control::pending_input::NewPendingInput>,
+        now: u64,
+    ) -> Result<Option<crate::agent_control::pending_input::PendingInput>, String> {
+        MachineOperationJournal::reconcile_pending_inputs(self, session_id, found, now)
+    }
+
+    fn pending_input(
+        &self,
+        prompt_id: &str,
+    ) -> Result<Option<crate::agent_control::pending_input::PendingInput>, String> {
+        MachineOperationJournal::pending_input(self, prompt_id)
+    }
+
+    fn pending_input_for_session(
+        &self,
+        prompt_id: &str,
+        session_id: &str,
+    ) -> Result<PendingInputEntry, String> {
+        MachineOperationJournal::pending_input_for_session(self, prompt_id, session_id)
+    }
+
+    fn open_pending_inputs(
+        &self,
+    ) -> Result<Vec<crate::agent_control::pending_input::PendingInput>, String> {
+        MachineOperationJournal::open_pending_inputs(self)
+    }
+
+    fn update_pending_input<T>(
+        &self,
+        prompt_id: &str,
+        edit: impl FnOnce(
+            Option<crate::agent_control::pending_input::PendingInput>,
+        ) -> (
+            Option<crate::agent_control::pending_input::PendingInput>,
+            bool,
+            T,
+        ),
+    ) -> Result<T, String> {
+        MachineOperationJournal::update_pending_input(self, prompt_id, edit)
+    }
+
+    fn update_pending_input_for_session<T>(
+        &self,
+        prompt_id: &str,
+        session_id: &str,
+        edit: impl FnOnce(
+            PendingInputEntry,
+        ) -> (
+            Option<crate::agent_control::pending_input::PendingInput>,
+            bool,
+            T,
+        ),
+    ) -> Result<T, String> {
+        MachineOperationJournal::update_pending_input_for_session(self, prompt_id, session_id, edit)
+    }
+}
+
 #[cfg(test)]
 impl MachineOperationJournal {
     fn probe(&self, phase: &str) {

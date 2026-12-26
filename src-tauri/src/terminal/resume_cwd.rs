@@ -1040,19 +1040,19 @@ mod tests {
             (
                 "omo",
                 CanonicalProvider::Omo,
-                include_str!("../ferryx_scope/history/fixtures/omo/session.jsonl"),
+                crate::agent_history::history::fixtures::OMO_SESSION,
                 "01a16281-1b66-764d-87a3-4ea9321c5bd8",
             ),
             (
                 "omp",
                 CanonicalProvider::Omp,
-                include_str!("../ferryx_scope/history/fixtures/omp/session.jsonl"),
+                crate::agent_history::history::fixtures::OMP_SESSION,
                 "01a16270-e358-7635-88e4-1b2f84460057",
             ),
             (
                 "gjc",
                 CanonicalProvider::Gjc,
-                include_str!("../ferryx_scope/history/fixtures/gjc/session.jsonl"),
+                crate::agent_history::history::fixtures::GJC_SESSION,
                 "01a16274-abd4-7581-8f9c-22214661ef6a",
             ),
         ] {
@@ -1080,7 +1080,7 @@ mod tests {
                 .join(format!("{:x}", Md5::digest(cwd.as_bytes())))
                 .join(id)
                 .join("context.jsonl"),
-            include_str!("../ferryx_scope/history/fixtures/kimi/context.jsonl"),
+            crate::agent_history::history::fixtures::KIMI_CONTEXT,
         );
         put(
             &home.path().join(".kimi").join("kimi.json"),
@@ -1166,7 +1166,7 @@ mod tests {
                 .join(id)
                 .join("summary.json"),
             &fill(
-                include_str!("../ferryx_scope/history/fixtures/grok/summary.json"),
+                crate::agent_history::history::fixtures::GROK_SUMMARY,
                 project.path(),
             ),
         );
@@ -1186,7 +1186,7 @@ mod tests {
         put(
             &root.path().join("-tmp-work").join(format!("{id}.jsonl")),
             &fill(
-                include_str!("../ferryx_scope/history/fixtures/droid/session.jsonl"),
+                crate::agent_history::history::fixtures::DROID_SESSION,
                 project.path(),
             ),
         );
@@ -1206,7 +1206,7 @@ mod tests {
         put(
             &root.path().join(id).join(format!("{id}.json")),
             &fill(
-                include_str!("../ferryx_scope/history/fixtures/cline/session.json"),
+                crate::agent_history::history::fixtures::CLINE_SESSION,
                 project.path(),
             ),
         );
@@ -1250,7 +1250,7 @@ mod tests {
         let id = "5793c06c-5bee-4b34-883b-589051286cfd";
         put(
             &root.path().join(format!("{id}.jsonl")),
-            include_str!("../ferryx_scope/history/fixtures/copilot/session.jsonl"),
+            crate::agent_history::history::fixtures::COPILOT_SESSION,
         );
         assert!(
             machine_admits_agent("copilot"),
@@ -1293,7 +1293,7 @@ mod tests {
         put(
             &path,
             &fill(
-                include_str!("../ferryx_scope/history/fixtures/omp/session.jsonl"),
+                crate::agent_history::history::fixtures::OMP_SESSION,
                 project.path(),
             ),
         );

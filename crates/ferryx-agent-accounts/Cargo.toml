@@ -1,0 +1,34 @@
+[package]
+name = "ferryx-agent-accounts"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Named Claude/Codex agent account profiles, quota probes, views, and owner-chain routing for Ferryx"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Owner-chain automatic account routing backed by ferryx-hub's spend guard.
+hub = ["dep:ferryx-hub"]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub = { path = "../ferryx-hub", optional = true }
+ferryx-terminal = { path = "../ferryx-terminal" }
+# The one vendored portable-pty in the graph.
+portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
+anyhow = "1.0"
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

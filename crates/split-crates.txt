@@ -24,3 +24,7 @@ crates/ferryx-session/Cargo.toml
 crates/ferryx-mcp-server/Cargo.toml
 crates/ferryx-theme/Cargo.toml
 crates/ferryx-worktree/Cargo.toml
+crates/ferryx-agent-accounts/Cargo.toml
+crates/ferryx-scope/Cargo.toml
+crates/ferryx-ssh/Cargo.toml
+crates/ferryx-agent-control/Cargo.toml
