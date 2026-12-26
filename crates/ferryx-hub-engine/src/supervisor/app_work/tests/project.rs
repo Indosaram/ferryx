@@ -542,8 +542,8 @@ enum Passed {
     NewerAnswered,
 }
 
-/// A bare number answers only what was asked last, until the supervisor says something else, also at
-/// the end of a turn that called no tool. A reply still answers it.
+/// A bare number answers only what was asked last, until the supervisor says something else, also
+/// at the end of a turn that called no tool. A reply still answers it.
 #[tokio::test]
 async fn a_bare_number_answers_only_what_was_posted_last() {
     use crate::supervisor::transcript::{append, Role};
