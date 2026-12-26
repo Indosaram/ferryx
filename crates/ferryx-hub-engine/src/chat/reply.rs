@@ -22,6 +22,20 @@ pub async fn with_transport<F: std::future::Future>(
     TRANSPORT.scope(transport, future).await
 }
 
+/// `future` with the transport of [`with_transport`] (if any) carried over, for a task spawned to
+/// finish work this task started.
+pub(crate) fn carry_transport<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let transport = TRANSPORT.try_with(Arc::clone).ok();
+    async move {
+        match transport {
+            Some(transport) => with_transport(transport, future).await,
+            None => future.await,
+        }
+    }
+}
+
 pub async fn chat_reply(
     pool: &SqlitePool,
     session: &SessionKey,

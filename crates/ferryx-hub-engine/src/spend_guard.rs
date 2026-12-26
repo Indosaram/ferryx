@@ -17,9 +17,9 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use thiserror::Error;
 
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::storage::WriteTx;
-use crate::supervisor::owner_commands::announce_stop_change;
+use crate::supervisor::owner_commands::{announce_stop_change, stop_changes};
 use crate::supervisor::owner_decision::{self, OwnerDecision};
 
 /// Offers counted toward a session fence within this window.
@@ -1324,11 +1324,12 @@ async fn settle_posts(pool: &SqlitePool, withdraw: bool) -> Result<bool> {
     .bind(format!("{NOTICE_POST_PREFIX}%"))
     .fetch_all(&mut *tx)
     .await?;
-    let mut any_posting = false;
+    let (mut any_posting, mut any_over) = (false, false);
     for (key, id, posting, over) in rows {
         if posting {
             any_posting = true;
         } else if over {
+            any_over = true;
             empty_line(&mut tx, &key).await?;
         } else if withdraw {
             sqlx::query("UPDATE chat_outbox SET cancelled_at = ? WHERE id = ?")
@@ -1340,7 +1341,52 @@ async fn settle_posts(pool: &SqlitePool, withdraw: bool) -> Result<bool> {
         }
     }
     tx.commit().await?;
+    if any_over {
+        announce_stop_change();
+    }
     Ok(any_posting)
+}
+
+/// Posts the lines kept here, for a standby that asks whether the one under `key` is delivered:
+/// whoever takes the bot over next must not say it again. Waits for its outcome at most `within`
+/// and returns whether it is delivered; a post that takes longer goes on.
+pub async fn deliver_notice(
+    pool: &SqlitePool,
+    owner_session: &str,
+    key: &str,
+    within: std::time::Duration,
+) -> Result<bool> {
+    let mut changes = stop_changes();
+    let (to, owner) = (pool.clone(), owner_session.to_owned());
+    // A task of its own: a post cut off with the standby's request has no known outcome.
+    let send = async move { send_notices(&to, &owner).await };
+    let send = crate::running_bot::spawn(crate::holder::carry_scope(
+        crate::chat::reply::carry_transport(send),
+    ));
+    let outcome = async {
+        send.await
+            .map_err(|error| HubError::message(format!("the post of a line: {error}")))??;
+        // Another pass may have it in hand.
+        while settle_posts(pool, false).await? && !is_delivered(pool, key).await? {
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, HubError>(())
+    };
+    if let Ok(done) = tokio::time::timeout(within, outcome).await {
+        done?;
+    }
+    is_delivered(pool, key).await
+}
+
+async fn is_delivered(pool: &SqlitePool, key: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT value = '' FROM hub_meta WHERE key = ?")
+            .bind(format!("{NOTICE_PREFIX}{key}"))
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 /// Puts the withdrawn outbox row `id` back, as if queued now. False when it is gone.
@@ -1358,8 +1404,9 @@ async fn requeue(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<bool> {
 }
 
 /// Keeps a line a standby has for the owner under the standby's own `key`: one offered again is
-/// not said again. Returns whether it is delivered; until then the standby keeps it too. A fence it
-/// tells of is one the owner's "resume" here lifts; one lifted already needs no telling.
+/// not said again. Returns whether it is delivered already ([`deliver_notice`] posts it); until
+/// then the standby keeps it too. A fence it tells of is one the owner's "resume" here lifts; one
+/// lifted already needs no telling.
 pub async fn take_notice(pool: &SqlitePool, key: &str, text: &str) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
     keep_line(&mut tx, key, text).await?;
@@ -1369,15 +1416,11 @@ pub async fn take_notice(pool: &SqlitePool, key: &str, text: &str) -> Result<boo
         news = new;
         drop_lifted_lines(&mut tx, &decision).await?;
     }
-    let delivered: bool = sqlx::query_scalar("SELECT value = '' FROM hub_meta WHERE key = ?")
-        .bind(format!("{NOTICE_PREFIX}{key}"))
-        .fetch_one(&mut *tx)
-        .await?;
     tx.commit().await?;
     if news {
         announce_stop_change();
     }
-    Ok(delivered)
+    is_delivered(pool, key).await
 }
 
 /// Whether any harness is fenced, here or on another computer as far as known.
@@ -1771,6 +1814,73 @@ mod tests {
             .await
             .unwrap();
         assert!(resume(&pool).await.unwrap());
+    }
+
+    /// A messenger that takes a post once `open` lets it.
+    struct Messenger {
+        asked: tokio::sync::Notify,
+        open: tokio::sync::Semaphore,
+        taken: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Messenger {
+        fn new(open: usize) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                asked: tokio::sync::Notify::new(),
+                open: tokio::sync::Semaphore::new(open),
+                taken: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::chat::router::Outbound for Messenger {
+        async fn send(
+            &self,
+            _session: &crate::chat::session::SessionKey,
+            _text: &str,
+        ) -> Result<()> {
+            self.asked.notify_one();
+            self.open.acquire().await.unwrap().forget();
+            self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The answer that takes a standby's line says that it is delivered as soon as the messenger
+    /// took it. One that takes too long is answered "not yet" and still posted, once.
+    #[tokio::test]
+    async fn a_standby_hears_of_the_delivery_with_the_answer_that_takes_its_line() {
+        use crate::chat::session::SessionKey;
+        use std::time::Duration;
+        const LONG: Duration = Duration::from_secs(30);
+        let owner = SessionKey::new("slack", None::<String>, "U", None::<String>, "U");
+        let owner = owner.storage_key();
+        for slow in [false, true] {
+            let pool = crate::storage::memory().await.unwrap();
+            let messenger = Messenger::new(usize::from(!slow));
+            let offer = async |within: Duration| {
+                let taken = take_notice(&pool, "cut-job:digest:r", "cut short").await;
+                if taken.unwrap() {
+                    return true;
+                }
+                let answer = deliver_notice(&pool, &owner, "cut-job:digest:r", within);
+                let answer = crate::chat::reply::with_transport(messenger.clone(), answer).await;
+                answer.unwrap()
+            };
+            if slow {
+                assert!(!offer(Duration::ZERO).await);
+                let asked = tokio::time::timeout(LONG, messenger.asked.notified());
+                asked.await.expect("the line is posted all the same");
+                messenger.open.add_permits(1);
+            }
+            for _ in 0..2 {
+                assert!(offer(LONG).await);
+            }
+            let taken = messenger.taken.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(taken, 1);
+            assert!(waiting_notices(&pool).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

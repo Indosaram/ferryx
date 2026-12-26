@@ -444,8 +444,8 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
 }
 
 /// A standby pairs itself to the holder through their account, which need not have paired it:
-/// its line for the owner is taken all the same, once when the answer was lost and it is offered
-/// again. A device the account does not vouch for is no standby.
+/// its line for the owner is taken all the same and posted before the answer, once when the answer
+/// was lost and it is offered again. A device the account does not vouch for is no standby.
 #[tokio::test]
 async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
     set_lease_gate(None);
@@ -466,26 +466,19 @@ async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
         account_machine: Some("mach-z"),
         ..Observer::default()
     };
+    let transport = Arc::new(CountingChat::default());
     for _ in 0..2 {
-        let answer = apply_observation(standby, &[], notice.clone())
-            .await
-            .unwrap();
-        assert_eq!(answer, json!({"ok": true, "delivered": false}));
+        let answer = apply_observation(standby, &[], notice.clone());
+        let answer = ferryx_hub::chat::reply::with_transport(transport.clone(), answer);
+        let as_holder: ferryx_hub::holder::HolderGate = Arc::new(|| true);
+        let answer = ferryx_hub::holder::scope(as_holder, answer).await.unwrap();
+        assert_eq!(answer, json!({"ok": true, "delivered": true}));
     }
-    let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
-        .await
-        .unwrap();
-    let line = ("fence:omo:m-z:1".to_owned(), "omo is fenced".to_owned());
-    assert_eq!(waiting, [line]);
+    assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     // So "resume" said here is taken as the owner's command.
     assert!(ferryx_hub::spend_guard::harness_fenced(&pool)
         .await
         .unwrap());
-    ferryx_hub::spend_guard::notice_sent(&pool, "fence:omo:m-z:1")
-        .await
-        .unwrap();
-    let answer = apply_observation(standby, &[], notice).await.unwrap();
-    assert_eq!(answer, json!({"ok": true, "delivered": true}));
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
 }

@@ -36,8 +36,8 @@ static QUEUE: BotSlot<RunQueue> = BotSlot::new();
 pub(super) const STOP_LIFTED_KEY: &str = "owner_stop_lifted";
 
 /// Raised after each change of what the computers of a bot settle between them, of whichever hub in
-/// this process: a stop or a resume, a harness fence. The holder publishes a checkpoint on it, so a
-/// computer that takes over knows it too.
+/// this process: a stop or a resume, a harness fence, a line for the owner that is delivered. The
+/// holder publishes a checkpoint on it, so a computer that takes over knows it too.
 static STOP_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
 
 /// Hears each change of the stop. Subscribe before reading [`is_stopped`], so a stop said after

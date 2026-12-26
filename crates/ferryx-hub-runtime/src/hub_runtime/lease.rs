@@ -1373,7 +1373,7 @@ pub async fn apply_observation(
     if sender.account_machine.is_some() || host_id.is_some() {
         match observation["kind"].as_str() {
             Some("ownerNotice") => {
-                return take_owner_notice(&hub.pool, &observation).await;
+                return take_owner_notice(&hub, &observation).await;
             }
             Some(super::holder_events::OWNER_DECISION) => {
                 return take_owner_decision(&hub.pool, &observation).await;
@@ -1390,10 +1390,14 @@ pub async fn apply_observation(
     apply_observation_to(&hub.pool, &host_id, observation).await
 }
 
-/// Keeps a line a standby has for the owner, posted once by this holder's own outbox.
-/// The answer says whether it is delivered.
+/// How long the answer to a standby waits for the outcome of posting its line; the standby asks
+/// again later.
+const NOTICE_DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Keeps a line a standby has for the owner and posts it from this holder's own outbox, once. The
+/// answer says whether it is delivered.
 async fn take_owner_notice(
-    pool: &ferryx_hub::goals::SqlitePool,
+    hub: &ferryx_hub::Hub,
     observation: &Value,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::RequestFailure;
@@ -1404,9 +1408,17 @@ async fn take_owner_notice(
             "observation: an owner notice needs key and text",
         ));
     };
-    let delivered = ferryx_hub::spend_guard::take_notice(pool, key, line)
+    let owner = hub.owner_session().storage_key();
+    let storage = |error: HubError| RequestFailure::new("STORAGE", error.to_string());
+    let mut delivered = ferryx_hub::spend_guard::take_notice(&hub.pool, key, line)
         .await
-        .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
+        .map_err(storage)?;
+    if !delivered {
+        let within = NOTICE_DELIVERY_WAIT;
+        delivered = ferryx_hub::spend_guard::deliver_notice(&hub.pool, &owner, key, within)
+            .await
+            .map_err(storage)?;
+    }
     Ok(json!({ "ok": true, "delivered": delivered }))
 }
 
