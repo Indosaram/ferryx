@@ -19,6 +19,7 @@
     "relay": "/home/indo/code/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-relay",
     "uiDist": "/home/indo/code/ferryx-wt/supv-f3-final/ui/dist",
     "buildManifest": "/home/indo/code/ferryx-wt/supv-f3-final/scripts/qa/fixtures/candidate-manifest.json",
+    "mhcBin": "/home/indo/.local/bin/mhc",
     "relayFront": {
       "kind": "tailscale-serve",
       "publicPort": 47930,
@@ -62,6 +63,7 @@
       "cli": "/Users/<user>/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-cli",
       "uiDist": "/Users/<user>/ferryx-wt/supv-f3-final/ui/dist",
       "buildManifest": "/Users/<user>/ferryx-wt/supv-f3-final/scripts/qa/fixtures/candidate-manifest.json",
+      "mhcBin": "/Users/<user>/.local/bin/mhc",
       "exportLabel": "Export transcript",
       "viewerLabel": "Open in Viewer",
       "viewerMarker": "<text only the Viewer surface shows, e.g. its window title>"

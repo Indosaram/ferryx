@@ -2,7 +2,7 @@
 // device or daemon: daemon reply checking, the run-owned gateway port, the iPhone page-script
 // channel, and the checks behind the session-row, rules-line and phone-answer steps.
 import { LANES } from './contract.mjs';
-import { StepFailed } from './steps.mjs';
+import { StepFailed, until } from './steps.mjs';
 
 /**
  * The last reply of one daemon exchange, refusing anything the daemon did not accept: a
@@ -445,6 +445,45 @@ export function engineFiles({ baseUrl, mhcBin }) {
  * (the core has not started yet) and a core that only its fallback could stand in for do not.
  */
 export const engineReady = (reply) => reply?.type === 'supervisorEngineOk' && reply.snapshot?.engine?.available === true;
+
+/**
+ * The desktop lane that types the owner's prompt: macOS when it is in the run, since the
+ * supervisor core that replies does not run on Windows.
+ */
+export const typingLane = (lanes) => (lanes.includes('macos') ? 'macos' : 'windows');
+
+/** Why a run without the macOS desktop cannot prove a Reply, or null when it can. */
+export const replyBlock = (lanes) => (typingLane(lanes) === 'macos' ? null
+  : { code: 'CORE_UNSUPPORTED_ON_WINDOWS', detail: 'the supervisor core does not run on Windows, so no Reply can exist; the clause needs the macOS lane in the run' });
+
+/**
+ * Turns on the supervisor on one daemon as the app does (its account becomes the one owner,
+ * `repo` its project) and, with `core`, waits until its core can take a turn. A core that stays
+ * unavailable fails with the daemon's last status, which holds its reason.
+ */
+export async function turnOnSupervisor({ exchange, write, repo, core }) {
+  const setup = await exchange('supervisor-setup', [{ type: 'supervisorSetup', request: { action: 'run', importMemory: false, projects: [{ name: 'f3', path: repo }] } }]);
+  write('supervisor', 'setup.json', acceptedReply('supervisor-setup', setup));
+  if (!core) return;
+  const ready = await until('the supervisor engine ready', async () => (await exchange('engine-status', [{ type: 'supervisorEngine', request: { action: 'status' } }])).at(-1),
+    engineReady, { deadlineMs: 180_000, gapMs: 2_000 });
+  write('supervisor', 'engine-status.json', ready);
+}
+
+const transcriptRows = (page) => page?.rows ?? page?.messages ?? page?.items ?? [];
+
+/** The stored row of the owner's `prompt`, or null. */
+export const ownerRowOf = (page, prompt) => transcriptRows(page).find((row) => row.role === 'owner' && row.text === prompt) ?? null;
+
+/** The owner's `prompt` and the supervisor's Reply to it, or null until both are stored. */
+export function pairOf(page, prompt) {
+  const owner = ownerRowOf(page, prompt);
+  if (!owner) return null;
+  const rows = transcriptRows(page);
+  const reply = rows.find((row) => row.role === 'supervisor' && row.requestId === `reply:${owner.requestId}`)
+    ?? rows.find((row) => row.role === 'supervisor' && row.id > owner.id);
+  return reply ? { owner, reply } : null;
+}
 
 /** `text` with middle dots, hyphens and dashes removed and spaces collapsed (OCR reads '·' as '-'). */
 export const dotless = (text) => String(text ?? '').replace(/[\u00b7\u2022\u2013\u2014.\-]/g, ' ').replace(/\s+/g, ' ').trim();

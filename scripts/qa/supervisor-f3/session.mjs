@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { confirmLink } from '../fixtures/machine-pairing.mjs';
 import { rpcProcess } from '../fixtures/native-configured-adapters.mjs';
-import { SESSION_PROFILE_SUFFIX, acceptedReply, configureGateway, gatewayPortFor, hubEnv, relayListenPort, remotePath, rpcCommand, sameServeConfig, serveAddedProblems, startupDsrObserved } from './seams.mjs';
+import { SESSION_PROFILE_SUFFIX, acceptedReply, configureGateway, gatewayPortFor, hubEnv, relayListenPort, remotePath, rpcCommand, sameServeConfig, serveAddedProblems, startupDsrObserved, turnOnSupervisor, typingLane } from './seams.mjs';
 import { connectRemoteAgent } from './remote-agent.mjs';
 import { LaneBlocked, StepFailed, latch, mutex, stopExact, until } from './steps.mjs';
 
@@ -111,6 +111,14 @@ export function startSession({ config, run, lane }) {
     const wrappers = await helper.call('write-wrappers', { profile: setup.profile });
     const gatewayPort = gatewayPortFor(host.hostId, await helper.call('free-port', {}));
     const env = { ...setup.env, ...hubEnv(host, setup.profile), FERRYX_RELAY_URL: origin, FERRYX_MACHINE_TOKEN: shared.machineToken(host.hostId), FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_QA_GATEWAY_PORT: String(gatewayPort) };
+    // This daemon enrols first and so holds the supervisor of a run on several machines: the
+    // desktops' composer messages come here, and its core answers them.
+    const core = front.kind !== 'loopback' && typingLane(run.lanes) === 'macos' && Boolean(host.mhcBin);
+    if (core) {
+      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin, worktree: host.worktree });
+      lane.write('engine', 'engine-stub.json', engine);
+      Object.assign(env, engine.env);
+    }
     setup.env = env;
     daemon = await agent.call('spawn-daemon', { setup, runId: sessionRunId, operationId: `f3-${run.runId}`, hostId: host.hostId, timeoutMs: 120_000 });
     lane.write('daemon', 'daemon-launch.json', daemon);
@@ -124,6 +132,7 @@ export function startSession({ config, run, lane }) {
     acceptedReply('register', await exchange('register', [{ type: 'registerWorkspace', workspaceId: 'f3', repoRoot: setup.worktree }]), 'registerWorkspaceOk');
     acceptedReply('agent-control', await exchange('agent-control', [{ type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [] }]), 'agentControlSettingsOk');
     lane.write('relay', 'relay/gateway.json', await configureGateway({ call: exchange, port: gatewayPort, relayOrigin: origin }));
+    if (core) await turnOnSupervisor({ exchange, write: (...entry) => lane.write(...entry), repo: setup.worktree, core });
     handle = { call, helper, setup, wrappers };
   };
   const mailDir = remotePath(host, relayRoot, 'account', 'mail');
@@ -209,6 +218,10 @@ export function startSession({ config, run, lane }) {
   shared.recordPhoneAnswer = (entry) => { shared.phoneAnswers.push(entry); };
   shared.phoneAnswersDone = answered.promise;
   shared.phoneAnswersSettled = () => answered.open();
+  // Whether the owner prompt (F3-D2) was typed; false once its lane ended without typing it.
+  const prompted = latch();
+  shared.promptTyped = prompted.promise;
+  shared.promptSettled = (typed) => prompted.open(typed);
   const typeInto = (mode, text) => session().call(`write-${mode}`, [{ type: 'write', sessionId: shared.panes[mode], data: Buffer.from(`${text}\r`).toString('base64') }]);
   // The report comes from the upstream pane (it ignores other input and never goes idle, so the
   // goal it is bound to for D4 is never typed into as an answer nor assessed complete).

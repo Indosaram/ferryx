@@ -6,7 +6,7 @@ import {
   PRODUCTION_GATEWAY_PORT, acceptedReply, configProblems, configureGateway, decisionsNamingNonce, gatewayBound, gatewayPortFor,
   activationScript, globalRetryRule, guiBundleFiles, hubEnv, isolationProblems, namesNonce, newRunId, parseEnvBlock, untypeableShortNames, windowsEnvScript, pageToScreen, relayListenPort, remotePath, rowFocusVerdict, rpcCommand, rulesLineText,
   runLanes, sameServeConfig, serveAddedProblems, typedInto, uniqueSession, webContextFrom, webPageChannel, windowBoundsScript, windowRect,
-  ENGINE_MODEL, ENGINE_PROVIDER, engineFiles, engineReady, ocrShows, inputSourceScript, reportGoalRequest, stubReply, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, qaProjectSeed, terminalTokenShown,
+  ENGINE_MODEL, ENGINE_PROVIDER, engineFiles, engineReady, ownerRowOf, pairOf, replyBlock, turnOnSupervisor, typingLane, ocrShows, inputSourceScript, reportGoalRequest, stubReply, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, qaProjectSeed, terminalTokenShown,
   singleLineOcrShows, scrollDelta, startupDsrObserved, classifyFixtureInput, decisionOption, dragInto,
 } from './seams.mjs';
 import { LANE_SCHEMA, RUN_SCHEMA, SCENARIOS, scenariosForLane, validateRun } from './contract.mjs';
@@ -560,6 +560,19 @@ describe('session host in the verdict', () => {
     expect(validateRun(run(null)).errors.join()).toContain('session host: lane receipt missing');
   });
 
+  test('a Windows-only run reports the Reply clauses as blocked, not failed', () => {
+    const out = { schema: LANE_SCHEMA, blocked: { code: 'LANE_NOT_IN_RUN' }, steps: [], cleanup: [] };
+    const { code: reason, detail } = replyBlock(['windows']);
+    const blocked = (scenarioId) => ({ scenarioId, status: 'blocked', code: reason, detail, assertions: [], artifacts: [] });
+    const windows = { ...session(), lane: 'windows', steps: [blocked('F3-D2'), blocked('F3-D3')] };
+    const { scenarios } = validateRun({ ...run(session()), lanes: { macos: out, windows, iphone: out } });
+    for (const id of ['F3-D2', 'F3-D3']) {
+      const verdict = scenarios.find((scenario) => scenario.id === id);
+      expect(verdict.status).toBe('blocked');
+      expect(verdict.reasons.join()).toContain(reason);
+    }
+  });
+
   test('a separate harness revision does not relax the candidate revision', () => {
     const harness = 'd'.repeat(40);
     const receipt = { ...run(session()), harnessRevision: harness };
@@ -621,6 +634,41 @@ describe('supervisor engine, owner and typing seams', () => {
     expect(engineReady(status({ harness: 'omo-compatible', available: false, reason: 'not installed', fallback: 'claude' }))).toBe(false);
     expect(engineReady({ type: 'error', message: 'the supervisor core is not running' })).toBe(false);
     expect(engineReady(undefined)).toBe(false);
+  });
+
+  test('macOS types the prompt whenever it is in the run; a run without it blocks on the Reply', () => {
+    expect(typingLane(['macos', 'windows', 'iphone'])).toBe('macos');
+    expect(typingLane(['macos'])).toBe('macos');
+    expect(typingLane(['windows', 'iphone'])).toBe('windows');
+    expect(replyBlock(['macos', 'windows'])).toBeNull();
+    expect(replyBlock(['windows']).code).toBe('CORE_UNSUPPORTED_ON_WINDOWS');
+  });
+
+  test('a prompt without a Reply is a prompt row and no pair', () => {
+    const owner = { id: 1, role: 'owner', text: 'p', requestId: 'r1' };
+    const reply = { id: 2, role: 'supervisor', text: 'a', requestId: 'reply:r1' };
+    expect(ownerRowOf({ rows: [owner] }, 'p')).toEqual(owner);
+    expect(ownerRowOf({ rows: [reply] }, 'p')).toBeNull();
+    expect(pairOf({ rows: [owner] }, 'p')).toBeNull();
+    expect(pairOf({ rows: [owner, reply] }, 'p')).toEqual({ owner, reply });
+  });
+
+  test('turning on the supervisor waits for the core only where it runs, and stops on a refusal', async () => {
+    const replies = { 'supervisor-setup': { type: 'supervisorSetupOk' }, 'engine-status': { type: 'supervisorEngineOk', snapshot: { engine: { available: true } } } };
+    const turnOn = async (core, answers) => {
+      const asked = [];
+      await turnOnSupervisor({ exchange: async (label) => { asked.push(label); return [answers[label]]; }, write: () => {}, repo: '/w', core });
+      return asked;
+    };
+    expect(await turnOn(true, replies)).toEqual(['supervisor-setup', 'engine-status']);
+    expect(await turnOn(false, replies)).toEqual(['supervisor-setup']);
+    expect(await codeAsync(() => turnOn(true, { 'supervisor-setup': { type: 'error', message: 'no' } }))).toBe('DAEMON_REFUSED');
+  });
+
+  test('every host whose core answers names its mhc in the example config', () => {
+    const config = JSON.parse(readFileSync(new URL('./config.example.json', import.meta.url), 'utf8'));
+    expect(config.hosts.macos.mhcBin).toStartWith('/');
+    expect(config.sessionHost.mhcBin).toStartWith('/');
   });
 
   test('the stub replies to the owner prompt naming its token, and to nothing else', () => {
