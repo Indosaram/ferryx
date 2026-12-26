@@ -891,42 +891,12 @@ impl AppWorkTools {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message
                 // was refused above.
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                let corrected = correct_for_actor(
-                    &self.pool,
-                    &self.runtime,
-                    &actor,
-                    &goal_id,
-                    Some(&text),
-                    self.sessions.as_deref(),
-                )
-                .await?;
-                let revision = corrected
-                    .get("revision")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default();
-                turns.update(turn, |record| {
-                    record.corrected.push((goal_id.clone(), revision))
-                });
+                let corrected =
+                    correct_for_actor(&self.pool, &self.runtime, &actor, &goal_id, &text).await?;
+                questions::supersede_unfinished(&self.pool, &actor)
+                    .await
+                    .map_err(|error| refused(&error))?;
                 Ok(corrected)
-            }
-            WorkToolCall::Cancel { goal_id } => {
-                // Only the owner's own live turn cancels: a hub event or a forwarded message
-                // was refused above.
-                let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                let cancelled = correct_for_actor(
-                    &self.pool,
-                    &self.runtime,
-                    &actor,
-                    &goal_id,
-                    None,
-                    self.sessions.as_deref(),
-                )
-                .await?;
-                turns.update(turn, |record| {
-                    record.status_used = true;
-                    record.picked.push(format!("Stopped goal {goal_id}."));
-                });
-                Ok(cancelled)
             }
             WorkToolCall::Secretary(call) => {
                 // The owner's own live turn only: a hub event or a forwarded message was refused

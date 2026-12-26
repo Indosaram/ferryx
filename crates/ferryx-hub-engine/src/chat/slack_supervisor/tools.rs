@@ -75,7 +75,6 @@ impl SlackWorkTools {
     async fn finish_answer(
         &self,
         actor: &ActorContext,
-        corrected: bool,
     ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
         let store = |error: admission::AdmissionError| {
             WorkToolRejection::new(error.code(), &error.to_string())
@@ -87,11 +86,6 @@ impl SlackWorkTools {
         let admitted = admission::admitted_before(&self.pool, actor).await;
         if let Some(outcome) = admitted.map_err(store)? {
             return Ok(Some(outcome));
-        }
-        // The model sent the owner's words to work that already runs.
-        if corrected {
-            let superseded = questions::supersede(&self.pool, &question_id).await;
-            return superseded.map_err(store).map(|()| None);
         }
         self.answer_question(actor, &question_id, &actor.source_body, false)
             .await
@@ -146,14 +140,17 @@ impl WorkToolHandler for SlackWorkTools {
             }
         }
         // A question this message answered before it admitted anything is finished by the first
-        // call of its next run, whatever tool it is, as the first run answered it. Once a turn
-        // tried and was refused, only a submit tries again; every later call stands on its own.
+        // call of its next run, as the first run answered it. A correction instead sends the
+        // owner's words to work that already runs. Once a turn tried and was refused, only a
+        // submit tries again; every later call stands on its own.
+        let corrects = matches!(request.call, WorkToolCall::Correct { .. });
         let question = match questions::answered_by(&self.pool, &actor).await {
             Ok(Some(question_id)) => {
                 let mut unfinished = false;
                 update_record(&request.scope, turn, |record| {
-                    unfinished =
-                        record.outcomes.is_empty() && (submits || record.rejected.is_empty());
+                    unfinished = !corrects
+                        && record.outcomes.is_empty()
+                        && (submits || record.rejected.is_empty());
                 });
                 Ok(unfinished.then(|| (question_id, actor.source_body.clone(), true)))
             }
@@ -513,6 +510,9 @@ impl WorkToolHandler for SlackWorkTools {
                 update_record(&request.scope, turn, |record| {
                     record.corrected.push((goal_id.clone(), revision));
                 });
+                questions::supersede_unfinished(&self.pool, &actor)
+                    .await
+                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
                 Ok(corrected)
             }
             WorkToolCall::RecommendOption {
@@ -596,14 +596,12 @@ impl WorkToolHandler for SlackWorkTools {
         let Some(actor) = actor_for(scope, turn) else {
             return;
         };
-        let mut record = TurnRecord::default();
-        update_record(scope, turn, |live| record = live.clone());
-        if !record.outcomes.is_empty() {
+        let mut unfinished = false;
+        update_record(scope, turn, |live| unfinished = live.outcomes.is_empty());
+        if !unfinished {
             return;
         }
-        let finished = self
-            .finish_answer(&actor, !record.corrected.is_empty())
-            .await;
+        let finished = self.finish_answer(&actor).await;
         update_record(scope, turn, |live| match finished {
             Ok(outcome) => live.outcomes.extend(outcome),
             Err(rejection) if !live.rejected.contains(&rejection.code) => {
