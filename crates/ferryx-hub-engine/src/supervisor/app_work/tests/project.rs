@@ -773,6 +773,7 @@ async fn binding_beats_conflicting_model_hint() {
         &work,
         Some(turn.token()),
         None,
+        &questions::Conversation::channel(ChannelProvider::Desktop, APP_CHANNEL),
     )
     .await
     .unwrap();
