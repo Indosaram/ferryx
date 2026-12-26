@@ -1140,11 +1140,17 @@ impl Telegram {
         let _turn = turn_lock().lock().await;
         request.started().await;
         let storage_key = session.storage_key();
+        // A request stored before its bot was recorded had its message stored under the bot too.
+        let transcript_source = if message.bot.is_empty() {
+            format!("{}:{source}", current_bot())
+        } else {
+            source.clone()
+        };
         if let Err(error) = super::transcript::record_owner_message(
             &self.pool,
             &storage_key,
             PLATFORM,
-            &source,
+            &transcript_source,
             text,
         )
         .await
