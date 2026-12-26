@@ -15,7 +15,9 @@
 //!   again from its stored request ([`obligations::Resume`]). HTTP 409 (another poller or a webhook holds the bot) backs off and
 //!   warns; the hub keeps running.
 //! - **Message ids.** Each bot numbers a chat's messages itself, so a stored message id names
-//!   its bot ([`message_ref`]) and an update keeps the bot it was fetched for.
+//!   its bot ([`message_ref`]) and an update keeps the bot it was fetched for. A notice an older
+//!   build stored by its number alone takes a reply only when the message replied to is that
+//!   notice ([`unnamed_notices`]).
 //! - **Conversation.** An owner message is one turn of the retained supervisor conversation in
 //!   scope `telegram:<chat id>` ([`scope`]). The chat is bound once in
 //!   `supervisor_channel_bindings` (provider `telegram`, no thread), and the turn's work tools
@@ -86,6 +88,9 @@ pub const OFFSET_FRESH_HOURS: i64 = 6 * 24;
 pub const MESSAGE_LIMIT: usize = 4096;
 /// `callback_data` limit in bytes.
 pub const CALLBACK_DATA_LIMIT: usize = 64;
+/// How far apart Telegram's clock and this machine's may be when a message's date is compared
+/// with the times the outbox recorded.
+const CLOCK_SKEW: chrono::Duration = chrono::Duration::minutes(5);
 /// The most updates one `getUpdates` returns.
 pub const UPDATES_BATCH: i64 = 100;
 /// Long-poll wait of one `getUpdates`, in seconds.
@@ -633,9 +638,10 @@ pub async fn fresh_offset(
 }
 
 /// The offset an older build stored without its bot, within [`OFFSET_FRESH_HOURS`] of `now`, and
-/// when it was stored. It is never sent. The messages just below it that are no newer than that
-/// time are the last batch that build handled, which Telegram returns once more to a poll
-/// without an offset; a later message is another bot's, whose numbering happens to be close.
+/// when it was stored. It is never sent. A message just below it and no newer than that time may
+/// be of the last batch that build took, which Telegram returns once more to a poll without an
+/// offset; it is skipped when that build handled it ([`Telegram::handled_unnamed`]). A later
+/// message is another bot's, whose numbering happens to be close.
 pub async fn unowned_offset(
     pool: &SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
@@ -705,6 +711,16 @@ pub async fn store_offset(pool: &SqlitePool, bot: &str, offset: i64, reset: bool
     Ok(())
 }
 
+/// The message a message replies to, as Telegram sends it along.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepliedTo {
+    pub message_id: i64,
+    pub from_id: Option<i64>,
+    /// When it was sent, in Unix seconds.
+    pub date: Option<i64>,
+    pub text: String,
+}
+
 /// One `getUpdates` entry, reduced to what the connector acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
@@ -722,7 +738,7 @@ pub enum Update {
         message_id: i64,
         text: String,
         /// The message this one replies to: a notice reply names the notice.
-        reply_to: Option<i64>,
+        reply_to: Option<RepliedTo>,
         /// Who wrote it, when the sender forwarded it (or Telegram forwarded it automatically):
         /// the text is then someone else's words, never the sender's instruction.
         forwarded_from: Option<String>,
@@ -822,9 +838,18 @@ pub fn parse_update(value: &Value, bot: &str) -> Option<Update> {
             from_bot: message.pointer("/from/is_bot").and_then(Value::as_bool) == Some(true),
             message_id,
             text,
-            reply_to: message
-                .pointer("/reply_to_message/message_id")
-                .and_then(Value::as_i64),
+            reply_to: message.get("reply_to_message").and_then(|replied| {
+                Some(RepliedTo {
+                    message_id: replied.get("message_id")?.as_i64()?,
+                    from_id: replied.pointer("/from/id").and_then(Value::as_i64),
+                    date: replied.get("date").and_then(Value::as_i64),
+                    text: replied
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                })
+            }),
             forwarded_from: forward_origin(message),
         });
     }
@@ -948,13 +973,77 @@ impl OwnerText {
 
 /// How the hub names message `message_id` of a chat with `bot` wherever it stores one: each bot
 /// numbers its chats' messages itself, so the number alone may name another bot's message. A
-/// number stored alone (its bot is unknown) therefore matches no message of a known bot.
+/// number an older build stored alone therefore names no message of a known bot by itself
+/// ([`unnamed_notices`]).
 fn message_ref(bot: &str, message_id: i64) -> String {
     if bot.is_empty() {
         message_id.to_string()
     } else {
         format!("{bot}:{message_id}")
     }
+}
+
+/// The notices in `chat` an older build stored under their message number alone (rows of
+/// `watch_notice_bindings`) that are the message `replied`, which `bot` sent: sent by that bot,
+/// with the notice's text (its first part when it was split), while the notice was being
+/// delivered. Another bot's message of the same number is none of them.
+async fn unnamed_notices(
+    pool: &SqlitePool,
+    bot: &str,
+    chat: &str,
+    replied: &RepliedTo,
+) -> Result<Vec<i64>> {
+    let Some(sent) = replied
+        .date
+        .filter(|_| replied.from_id.is_some_and(|id| id.to_string() == bot))
+        .and_then(|date| chrono::DateTime::from_timestamp(date, 0))
+    else {
+        return Ok(Vec::new());
+    };
+    let rows: Vec<(i64, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT b.id, o.text, o.send_chunks_json, o.created_at, o.delivered_at
+           FROM watch_notice_bindings b JOIN chat_outbox o ON o.id = b.outbox_id
+          WHERE b.platform = ? AND b.channel = ? AND b.message_id = ?
+            AND o.delivered_at IS NOT NULL",
+    )
+    .bind(PLATFORM)
+    .bind(chat)
+    .bind(replied.message_id.to_string())
+    .fetch_all(pool)
+    .await?;
+    // Telegram trims a message and may change its white space.
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let at = |time: &str| chrono::DateTime::parse_from_rfc3339(time).ok();
+    let is_replied = |text: &str, parts: Option<&str>, created: &str, delivered: &str| {
+        let parts: Vec<String> = parts
+            .and_then(|parts| serde_json::from_str(parts).ok())
+            .unwrap_or_else(|| split_message(&crate::outbound_redact::redact(text)));
+        let same_text = parts
+            .first()
+            .is_some_and(|first| words(first) == words(&replied.text));
+        let in_time = at(created).is_some_and(|created| sent >= created - CLOCK_SKEW)
+            && at(delivered).is_some_and(|delivered| sent <= delivered + CLOCK_SKEW);
+        same_text && in_time
+    };
+    Ok(rows
+        .into_iter()
+        .filter(|(_, text, parts, created, delivered)| {
+            is_replied(text, parts.as_deref(), created, delivered)
+        })
+        .map(|(id, ..)| id)
+        .collect())
+}
+
+/// Stores the notice `replied` is under its bot, when an older build stored its number alone.
+async fn name_notice(pool: &SqlitePool, bot: &str, chat: &str, replied: &RepliedTo) -> Result<()> {
+    for id in unnamed_notices(pool, bot, chat, replied).await? {
+        sqlx::query("UPDATE watch_notice_bindings SET message_id = ? WHERE id = ?")
+            .bind(message_ref(bot, replied.message_id))
+            .bind(id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
 }
 
 /// The configured bot's own user id; empty without one.
@@ -1046,12 +1135,15 @@ impl Telegram {
                         .await);
                 }
                 if let Some(notice) = reply_to {
+                    if let Err(error) = name_notice(&self.pool, &bot, &chat, &notice).await {
+                        tracing::warn!(%error, "a notice stored without its bot was not read");
+                    }
                     if super::notice_reply::deliver_watch_reply(
                         self.control.as_ref(),
                         &self.pool,
                         PLATFORM,
                         &chat,
-                        &message_ref(&bot, notice),
+                        &message_ref(&bot, notice.message_id),
                         text,
                     )
                     .await
@@ -1972,24 +2064,26 @@ impl Telegram {
             })
             .unwrap_or_default();
         updates.sort_by_key(Update::update_id);
-        if let Some(next) = updates.iter().map(Update::update_id).max() {
-            store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
-        }
+        let next = updates.iter().map(Update::update_id).max();
         if let Some((offset, stored_at)) = unowned {
             let batch = offset - UPDATES_BATCH..offset;
-            // A button click carries no time of its own and is taken again: the card of an
-            // answered prompt is gone, so the owner is only told so.
-            updates.retain(|update| {
-                let Update::Message {
-                    update_id,
-                    date: Some(date),
-                    ..
-                } = update
-                else {
-                    return true;
-                };
-                !(batch.contains(update_id) && *date <= stored_at.timestamp())
-            });
+            let mut taken = Vec::with_capacity(updates.len());
+            for update in updates {
+                // A button click carries no time of its own and is taken again: the card of an
+                // answered prompt is gone, so the owner is only told so.
+                let seen = matches!(
+                    &update,
+                    Update::Message { update_id, date: Some(date), .. }
+                        if batch.contains(update_id) && *date <= stored_at.timestamp()
+                );
+                if !(seen && self.handled_unnamed(&update).await?) {
+                    taken.push(update);
+                }
+            }
+            updates = taken;
+        }
+        if let Some(next) = next {
+            store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
         }
         let mut turns = Vec::new();
         for update in updates {
@@ -2000,6 +2094,45 @@ impl Telegram {
             }
         }
         Ok(turns)
+    }
+
+    /// Whether a build that stored message numbers without their bot handled the message
+    /// `update`: it opened an owner request with the message's number and words, or gave the
+    /// message to the pane of the notice it replies to.
+    async fn handled_unnamed(&self, update: &Update) -> Result<bool> {
+        let Update::Message {
+            bot,
+            chat_id,
+            message_id,
+            text,
+            reply_to,
+            forwarded_from,
+            ..
+        } = update
+        else {
+            return Ok(false);
+        };
+        let chat = chat_id.to_string();
+        let text = text.trim();
+        let words = match forwarded_from {
+            Some(origin) => quote_forwarded(origin, text),
+            None => text.to_owned(),
+        };
+        if let (None, Some(notice)) = (forwarded_from, reply_to) {
+            let notices = unnamed_notices(&self.pool, bot, &chat, notice).await?;
+            if !notices.is_empty() {
+                return Ok(true);
+            }
+        }
+        let kept: Option<String> = sqlx::query_scalar(
+            "SELECT request_text FROM owner_answer_obligations
+              WHERE adapter = ? AND source_message_id = ?",
+        )
+        .bind(PLATFORM)
+        .bind(format!("{CHANNEL_PREFIX}{chat}:{message_id}"))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(kept.is_some_and(|kept| kept == obligations::kept_text(&words)))
     }
 
     /// Polls for the life of the hub. A failed or refused poll waits `backoff(attempt)` (or
@@ -2168,7 +2301,8 @@ mod tests {
     fn updates_parse_to_what_the_connector_acts_on() {
         let message = json!({"update_id": 5, "message": {"message_id": 9, "text": "hi",
             "date": 1_800_000_000, "chat": {"id": 42, "type": "private"}, "from": {"id": 42, "is_bot": false},
-            "reply_to_message": {"message_id": 3}}});
+            "reply_to_message": {"message_id": 3, "from": {"id": 123_456, "is_bot": true},
+                "date": 1_700_000_000, "text": "Continue?"}}});
         assert_eq!(
             parse_update(&message, "123456"),
             Some(Update::Message {
@@ -2181,7 +2315,12 @@ mod tests {
                 from_bot: false,
                 message_id: 9,
                 text: "hi".into(),
-                reply_to: Some(3),
+                reply_to: Some(RepliedTo {
+                    message_id: 3,
+                    from_id: Some(123_456),
+                    date: Some(1_700_000_000),
+                    text: "Continue?".into(),
+                }),
                 forwarded_from: None,
             })
         );
@@ -3687,17 +3826,22 @@ pub(crate) mod stub_tests {
     }
 
     /// An offset an older build stored names no bot, so it may be an earlier bot's: it is not
-    /// sent, not even after a poll without updates, and only the batch right below it, which that
-    /// build handled before it stored the offset, is skipped.
+    /// sent, not even after a poll without updates, and only the messages right below it that
+    /// build handled are skipped.
     #[tokio::test]
-    async fn an_offset_without_its_bot_is_not_sent_and_only_its_last_batch_is_skipped() {
-        for (updates, sent_after, taken) in [
+    async fn an_offset_without_its_bot_is_not_sent_and_only_handled_messages_are_skipped() {
+        for (updates, sent_after, handled, taken) in [
             // Another bot, whose numbering is lower.
-            ([5, 6], -60, vec![5, 6]),
+            ([5, 6], -60, None, vec![5, 6]),
             // The same bot: 899 was handled before the upgrade and is not confirmed yet.
-            ([899, 900], -60, vec![900]),
+            ([899, 900], -60, Some("hello"), vec![900]),
+            // Sent before the offset was stored, but that build never handled them: they are
+            // another bot's, or it stopped first.
+            ([898, 899], -60, None, vec![898, 899]),
+            // Another bot's message has the number of one that build handled.
+            ([898, 899], -60, Some("something else"), vec![898, 899]),
             // Another bot whose numbering is as high: both were sent after the offset was stored.
-            ([898, 899], 60, vec![898, 899]),
+            ([898, 899], 60, Some("hello"), vec![898, 899]),
         ] {
             let pool = owner_pool().await;
             store_offset(&pool, "", 900, false).await.unwrap();
@@ -3706,6 +3850,22 @@ pub(crate) mod stub_tests {
                 .execute(&pool)
                 .await
                 .unwrap();
+            if let Some(text) = handled {
+                obligations::open_owner_request(
+                    &pool,
+                    &obligations::OwnerRequest {
+                        adapter: PLATFORM,
+                        conversation_id: "telegram:4242",
+                        source_message_id: "telegram:4242:899",
+                        channel_id: Some("4242"),
+                        thread_id: None,
+                        text,
+                        resume: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
             let date = chrono::Utc::now().timestamp() + sent_after;
             let batch = updates.map(|id| {
                 let mut update = private(id, OWNER_ID, id, "hello");
@@ -3740,10 +3900,10 @@ pub(crate) mod stub_tests {
     }
 
     /// A notice is answered only by a reply to the message of the bot that posted it: another
-    /// bot's message, or one of a bot the hub never recorded, may carry the same number.
+    /// bot's message may carry the same number.
     #[tokio::test]
     async fn a_reply_reaches_a_pane_only_for_the_bot_that_posted_the_notice() {
-        for (notice, to_pane) in [("123456:3", true), ("654321:3", false), ("3", false)] {
+        for (notice, to_pane) in [("123456:3", true), ("654321:3", false)] {
             let pool = owner_pool().await;
             sqlx::query(
                 "INSERT INTO watch_notice_bindings(alert_ref, platform, channel, message_id, target,
@@ -3770,6 +3930,114 @@ pub(crate) mod stub_tests {
             let sent = calls_of(&calls, "sendMessage");
             let under = sent[0].pointer("/reply_parameters/message_id");
             assert_eq!(under, to_pane.then_some(&json!(3)), "{notice}");
+        }
+    }
+
+    /// A notice as an older build stored it: delivered now as message 3 of a bot it did not
+    /// record.
+    async fn unnamed_notice(pool: &SqlitePool, text: &str) {
+        let now = crate::storage::now_rfc3339();
+        let outbox_id = sqlx::query(
+            "INSERT INTO chat_outbox(session_key, platform, text, created_at, delivered_at)
+             VALUES('telegram:4242', 'telegram', ?, ?, ?)",
+        )
+        .bind(text)
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO watch_notice_bindings(alert_ref, outbox_id, platform, channel, message_id,
+                 target, machine, session_id, kind, created_at)
+             VALUES('notice-1', ?, 'telegram', ?, '3', 't', 'local', 'pane-1', 'approval', ?)",
+        )
+        .bind(outbox_id)
+        .bind(OWNER_ID.to_string())
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The owner's `yes` to message 3, which `from` sent as `text`, `later` seconds from now.
+    fn yes_to(from: i64, later: i64, text: &str) -> Value {
+        let mut update = private(899, OWNER_ID, 10, "yes");
+        update["message"]["reply_to_message"] = json!({"message_id": 3,
+            "from": {"id": from, "is_bot": from != OWNER_ID},
+            "date": chrono::Utc::now().timestamp() + later, "text": text});
+        update
+    }
+
+    /// A notice an older build stored by its number alone is still answered after the upgrade,
+    /// by a reply to that very message only.
+    #[tokio::test]
+    async fn a_notice_stored_without_its_bot_is_answered_only_by_a_reply_to_that_message() {
+        // It was posted in two parts; the owner replies to the first.
+        let notice = "Deploy to production?\n".repeat(300);
+        let first = split_message(&notice)[0].trim().to_owned();
+        const DAY: i64 = 24 * 60 * 60;
+        for (bot, from, later, text, to_pane) in [
+            (BOT, 123_456, 0, first.as_str(), true),
+            (BOT, 123_456, DAY, first.as_str(), false),
+            (BOT, 123_456, 0, "All quiet.", false),
+            (BOT, OWNER_ID, 0, first.as_str(), false),
+            // Another bot's message 3.
+            ("654321", 654_321, 0, "All quiet.", false),
+            ("654321", 654_321, DAY, first.as_str(), false),
+        ] {
+            let pool = owner_pool().await;
+            unnamed_notice(&pool, &notice).await;
+            let (base, calls) = serve_stub(Vec::new()).await;
+            let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+            let update = parse_update(&yes_to(from, later, text), bot).unwrap();
+            let handled = with_test_api(base, TOKEN.into(), telegram.handle_update(update))
+                .await
+                .unwrap();
+            assert_eq!(
+                handled == Handled::NoticeReply,
+                to_pane,
+                "{bot} {from} {later}"
+            );
+            assert_eq!(!control.ops().is_empty(), to_pane, "{bot} {from} {later}");
+            let stored: String = sqlx::query_scalar("SELECT message_id FROM watch_notice_bindings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(stored, if to_pane { "123456:3" } else { "3" });
+            let sent = calls_of(&calls, "sendMessage");
+            let under = sent[0].pointer("/reply_parameters/message_id");
+            assert_eq!(under, to_pane.then_some(&json!(3)), "{bot} {from} {later}");
+        }
+    }
+
+    /// An answer an older build gave to a pane is not taken again from its last batch; a reply to
+    /// another bot's message of that number is.
+    #[tokio::test]
+    async fn an_answer_an_older_build_gave_a_pane_is_not_taken_again() {
+        for (text, taken) in [("Continue?", 0), ("All quiet.", 1)] {
+            let pool = owner_pool().await;
+            unnamed_notice(&pool, "Continue?").await;
+            store_offset(&pool, "", 900, false).await.unwrap();
+            sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+                .bind(OFFSET_BOT_KEY)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut update = yes_to(123_456, 0, text);
+            update["message"]["date"] = json!(chrono::Utc::now().timestamp() - 60);
+            let (base, _) = serve_stub(vec![(
+                "getUpdates",
+                vec![(200, json!({"ok": true, "result": [update]}))],
+            )])
+            .await;
+            let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+            let turns = with_test_api(base, TOKEN.into(), async {
+                telegram.poll_once(&Api::current().unwrap()).await.unwrap()
+            })
+            .await;
+            assert_eq!(turns.len(), taken, "{text}");
         }
     }
 

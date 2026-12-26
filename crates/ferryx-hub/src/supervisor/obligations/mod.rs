@@ -301,6 +301,11 @@ pub struct OwnerRequest<'a> {
     pub resume: Option<&'a Resume>,
 }
 
+/// What an owner request keeps of the message `text` (`request_text`).
+pub(crate) fn kept_text(text: &str) -> String {
+    text.trim().chars().take(REQUEST_TEXT_CHARS).collect()
+}
+
 /// [`open_obligation`] that also keeps the owner's words: the language the holding lines use
 /// and the first 500 characters the continuation notice quotes.
 pub async fn open_owner_request(
@@ -316,12 +321,7 @@ pub async fn open_owner_request(
         request.thread_id,
     )
     .await?;
-    let text: String = request
-        .text
-        .trim()
-        .chars()
-        .take(REQUEST_TEXT_CHARS)
-        .collect();
+    let text = kept_text(request.text);
     let resume = request
         .resume
         .map(serde_json::to_string)
