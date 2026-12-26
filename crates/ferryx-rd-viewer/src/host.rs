@@ -5,9 +5,9 @@
 
 use crate::host_mic::{self as mic_installer, MicDriverAction};
 use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
+use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse};
 use ferryx_daemon_protocol::protocol::{
-    DaemonRemoteEvent, DaemonRequest, DaemonResponse, RdHostMicSink, RdHostState,
-    REMOTE_DESKTOP_MIC_CAPABILITY,
+    DaemonRemoteEvent, RdHostMicSink, RdHostState, REMOTE_DESKTOP_MIC_CAPABILITY,
 };
 use ferryx_foundation::blocking::run_blocking;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
