@@ -276,7 +276,7 @@ async fn a_failed_chat_turn_names_the_work_it_started() {
             call: WorkToolCall::Submit {
                 title: "Fix the README".to_owned(),
                 requirements: vec![
-                    "the tests pass | check: command [\"cargo\",\"test\"]".to_owned(),
+                    "the tests pass | check: command [\"cargo\",\"test\"]".to_owned()
                 ],
                 worker: WorkerPreference::Any,
                 project: None,

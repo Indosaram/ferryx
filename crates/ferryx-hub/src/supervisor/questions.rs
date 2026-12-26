@@ -890,7 +890,9 @@ async fn received(
         .fetch_optional(pool)
         .await?
     } else if conversation.channel_id == super::app_work::APP_CHANNEL {
-        let request = source.split_once(':').map_or(source, |(_, request)| request);
+        let request = source
+            .split_once(':')
+            .map_or(source, |(_, request)| request);
         sqlx::query_as(
             "SELECT admitted_at, json_extract(resume_json, '$.dashboard.key')
                FROM owner_answer_obligations
@@ -1025,13 +1027,15 @@ async fn newest_sent(
     .bind(since)
     .fetch_all(pool)
     .await?;
-    let unrecorded = unrecorded.into_iter().filter_map(|(key, channel, at, asks)| {
-        // A row under another kind of key names no chat.
-        let session = SessionKey::from_storage_key(&key).ok()?;
-        let here = session.channel_id == conversation.channel_id
-            || channel.as_deref() == Some(conversation.channel_id.as_str());
-        here.then_some((session.thread_id, at, asks))
-    });
+    let unrecorded = unrecorded
+        .into_iter()
+        .filter_map(|(key, channel, at, asks)| {
+            // A row under another kind of key names no chat.
+            let session = SessionKey::from_storage_key(&key).ok()?;
+            let here = session.channel_id == conversation.channel_id
+                || channel.as_deref() == Some(conversation.channel_id.as_str());
+            here.then_some((session.thread_id, at, asks))
+        });
     let mut newest: Option<(chrono::DateTime<chrono::Utc>, String)> = None;
     for (thread, at, asks) in posts.into_iter().chain(unrecorded) {
         let thread = thread.as_deref().unwrap_or_default();

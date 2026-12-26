@@ -662,10 +662,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_job_that_did_nothing_is_held() {
-        for (prompt, lead) in [
-            ("OVER_QUOTA", JOB_HELD),
-            ("DECLINE_ME OVER_QUOTA", JOB_CUT),
-        ] {
+        for (prompt, lead) in [("OVER_QUOTA", JOB_HELD), ("DECLINE_ME OVER_QUOTA", JOB_CUT)] {
             let pool = crate::storage::memory().await.unwrap();
             let (core, host, _data) = core_on(&pool, "omo-compatible").await;
             let error = run_job(&core, prompt, None, &[]).await.unwrap_err();
