@@ -368,8 +368,8 @@ pub(crate) mod fake {
     use super::Pop3Client;
 
     pub(crate) struct Script {
-        replies: Cursor<Vec<u8>>,
-        sent: Arc<Mutex<Vec<u8>>>,
+        pub(crate) replies: Cursor<Vec<u8>>,
+        pub(crate) sent: Arc<Mutex<Vec<u8>>>,
     }
 
     impl Read for Script {

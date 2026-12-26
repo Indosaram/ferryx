@@ -8,6 +8,7 @@ export type AlertState = "off" | "immediate" | "computer" | "fast" | "bestEffort
 export type AlertReason =
   | "permission"
   | "periodic"
+  | "alertsSwitchedOff"
   | "notSetUp"
   | "needsSignIn"
   | "unconfigured"
@@ -67,6 +68,14 @@ export interface AlertChange {
   readonly revokedHandle: string | null;
 }
 
+/** Android: whether FCM downgraded a mail signal, and the accounts that depend on those signals. */
+export interface AlertDelivery {
+  readonly bestEffort: boolean;
+  readonly accountIds: readonly string[];
+  /** Best effort whatever FCM did; each already says why on its own account. */
+  readonly lateAccountIds: readonly string[];
+}
+
 export interface HostWatchRequest {
   readonly accountEmail: string;
   readonly phoneAccountId: string;
@@ -77,6 +86,9 @@ export interface HostWatchRequest {
 
 export interface MailAlertsApi {
   overview(): Promise<AlertOverview>;
+  delivery(): Promise<AlertDelivery>;
+  /** The accounts whose watch waits for the user. */
+  attention(): Promise<readonly string[]>;
   set(accountId: string, mode: AlertMode, preview: AlertPreview, newMail: string, googleIdToken?: string): Promise<AlertChange>;
   /** Shows the system prompt when it still can; only from a user action. */
   requestPermission(): Promise<void>;

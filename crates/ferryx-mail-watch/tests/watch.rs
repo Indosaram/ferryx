@@ -141,6 +141,34 @@ async fn an_in_use_maildrop_is_retried_and_not_a_rejected_password() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_login_answered_by_a_disconnect_is_retried_once_and_then_rejected() {
+    for host in [imap("mail.example.com"), pop3("pop.example.com")] {
+        let mut h = Harness::new().await;
+        h.server.cut_logins(usize::MAX);
+        h.register("m1", host, 1).await.unwrap();
+        let first = h.server.connected().await;
+        let second = h.server.connected().await;
+        assert!((second - first).as_secs() >= 600);
+        assert_eq!(h.report_until("login-rejected").await, "m1");
+        h.restart().await;
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        assert_eq!(h.server.logins(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_that_succeeds_on_the_retry_earns_the_next_failure_a_retry_again() {
+    let h = Harness::new().await;
+    h.server.cut_logins(1);
+    h.register("m1", imap("mail.example.com"), 1).await.unwrap();
+    h.server.checked().await;
+    h.server.cut_logins(1);
+    h.server.drop_connections();
+    h.server.checked().await;
+    assert_eq!(h.server.logins(), 4);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_rejected_password_is_tried_exactly_once() {
     for (protocol, host) in [
         (Protocol::Imap, "mail.example.com"),

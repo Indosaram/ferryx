@@ -66,7 +66,8 @@ impl Client {
             base: format!("{}/api/account/v1/mail-sync", check_origin(origin)?),
             token: token.to_string(),
             // A redirect could carry the session token to another host.
-            http: reqwest::Client::builder()
+            http: ferryx_mail_core::tls::http_client_builder()
+                .map_err(|error| SyncError::new(UNREACHABLE, error.to_string()))?
                 .timeout(TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

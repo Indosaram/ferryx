@@ -719,6 +719,27 @@ fn without_muted(
     arrivals
 }
 
+/// Every locally known Message-ID of the account's muted threads, for code that sees only one
+/// message's headers (the iOS notification extension).
+pub fn muted_message_ids(conn: &rusqlite::Connection, account_id: &str) -> Result<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT thread_id FROM muted_threads WHERE account_id = ?1")?;
+    let muted = statement
+        .query_map([account_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ids = std::collections::BTreeSet::new();
+    for thread in muted {
+        for email in
+            ferryx_mail_core::services::email::list_thread_emails(conn, account_id, &thread)?
+        {
+            ids.insert(email.message_id);
+        }
+        ids.insert(thread);
+    }
+    ids.remove("");
+    Ok(ids.into_iter().collect())
+}
+
 fn should_emit_new_mail(folder_type: &str, inserted: usize) -> bool {
     folder_type == "inbox" && inserted > 0
 }
@@ -2116,6 +2137,10 @@ mod tests {
         );
 
         assert_eq!(audible, vec![arrival("e3", "<other@x>")]);
+        assert_eq!(
+            muted_message_ids(&conn, "acc1").unwrap(),
+            vec!["<reply@x>".to_string(), "<root@x>".to_string()]
+        );
     }
 
     #[test]

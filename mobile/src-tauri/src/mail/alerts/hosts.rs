@@ -216,11 +216,3 @@ pub async fn cmd_mail_alerts_host_remove(
     })
     .await
 }
-
-#[tauri::command]
-pub async fn cmd_mail_alerts_hosts(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<Vec<HostStatus>, MailCommandError> {
-    on_alerts(mail, &launch, |alerts| alerts.hosts().map_err(failed)).await
-}

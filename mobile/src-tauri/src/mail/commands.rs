@@ -231,6 +231,17 @@ impl MailHost {
             if method == "UpdateAccount" {
                 super::alerts::account_changed(&self);
             }
+            if matches!(
+                method.as_str(),
+                "MuteThread"
+                    | "UnmuteThread"
+                    | "CreateMailRule"
+                    | "UpdateMailRule"
+                    | "DeleteMailRule"
+                    | "ReorderMailRules"
+            ) {
+                super::alerts::decisions_changed(&self);
+            }
             Ok(result)
         })
         .await

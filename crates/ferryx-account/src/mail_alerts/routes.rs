@@ -451,6 +451,8 @@ pub async fn list_mailboxes_handler(
 #[serde(rename_all = "camelCase")]
 pub struct CheckinResponse {
     pub mailboxes: Vec<MailboxWatch>,
+    /// This relay sends no signal now: it is switched off or has no push sender.
+    pub alerts_off: bool,
 }
 
 pub async fn checkin_handler(
@@ -465,7 +467,16 @@ pub async fn checkin_handler(
     let verified = authorize(&state, &headers, peer, "POST", &path, &body, now)?;
     let dir = state.data_dir.clone();
     let mailboxes = run_account_blocking(move || checkin_device(&dir, &verified, now)).await?;
-    Ok(Json(CheckinResponse { mailboxes }))
+    // Taken out of the lock before the await.
+    let sender = state.mail_alerts.sender.lock().clone();
+    let alerts_off = match sender {
+        Some(sender) => sender.switched_off().await,
+        None => true,
+    };
+    Ok(Json(CheckinResponse {
+        mailboxes,
+        alerts_off,
+    }))
 }
 
 pub async fn delete_device_handler(

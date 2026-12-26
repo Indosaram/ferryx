@@ -11,6 +11,7 @@ vi.mock('../mojo_client', () => ({
   callbackRouter: {onAccountsChanged: {addListener: vi.fn()}, onBrowserUiPrefsChanged: {addListener: vi.fn()}, onLifecycleChanged: {addListener: vi.fn()}, onCalendar: {addListener: vi.fn()}, removeListener: vi.fn()},
 }));
 vi.mock('../api', () => ({
+  getAccountCapabilities: () => new Promise(() => {}),
   listAccounts: vi.fn(), listFolders: vi.fn(async () => []), syncFolders: vi.fn(async () => []), listEmails: vi.fn(async () => []),
   listSavedSearches: vi.fn(async () => []), getAppSetting: vi.fn(async () => null), md5Hash: vi.fn(async () => 'hash'),
   startAutoSync: vi.fn(async () => undefined), stopAutoSync: vi.fn(async () => undefined), startScheduler: vi.fn(async () => undefined), stopScheduler: vi.fn(async () => undefined),

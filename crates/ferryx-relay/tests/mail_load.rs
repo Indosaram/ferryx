@@ -160,9 +160,16 @@ async fn ten_thousand_devices_take_a_pulse_cycle_and_a_signal_burst() {
     .await;
     // A throwaway P-256 key, so provider tokens are really signed.
     let key = rcgen::KeyPair::generate().unwrap();
+    // PEM bodies wrap at 64 columns; the key parser refuses one long line.
+    let der = BASE64.encode(key.serialized_der());
+    let body: Vec<&str> = der
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
     let pem = format!(
         "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-        BASE64.encode(key.serialized_der())
+        body.join("\n")
     );
     let sender = ApnsSender::for_test(
         ApnsCredentials::for_test(pem, "HLC2K69Y8G", "5DUM8WPB4C"),

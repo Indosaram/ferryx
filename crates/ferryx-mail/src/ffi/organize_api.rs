@@ -685,7 +685,7 @@ pub extern "C" fn MahoMailListPinnedEmails(
 // Mail Rules Commands
 // ==========================================
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct RuleCondition {
     pub field: String,
     pub operator: String,
@@ -1011,6 +1011,121 @@ pub extern "C" fn MahoMailReorderMailRules(
             })
         })
     })
+}
+
+/// What one enabled rule does to whether a new Inbox message is announced, for code that
+/// cannot run the rules itself (the iOS notification extension).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AlertFilterRule {
+    pub conditions: Vec<RuleCondition>,
+    /// `Some(true)` moves the message out of the Inbox, `Some(false)` back into it.
+    pub moves: Option<bool>,
+    /// The read state the rule leaves; read mail is not announced.
+    pub read: Option<bool>,
+    /// No later rule runs: `stop_processing`, or the message was trashed.
+    pub stops: bool,
+}
+
+/// The account's rules as far as they matter to an alert, in priority order; empty when none
+/// can keep a message from being announced.
+pub fn alert_filter_rules(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+) -> Result<Vec<AlertFilterRule>> {
+    let mut statement = conn.prepare(
+        "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at, revision
+         FROM mail_rules WHERE account_id = ?1 AND is_enabled = 1 ORDER BY priority ASC",
+    )?;
+    let rules = statement
+        .query_map(params![account_id], map_rule)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Whether the named folder is outside the Inbox; `None` when there is no such folder.
+    let outside_inbox = |sql: &str, name: &str| -> rusqlite::Result<Option<bool>> {
+        let mut statement = conn.prepare(sql)?;
+        let mut rows = statement.query(params![account_id, name])?;
+        let folder_type = rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?;
+        Ok(folder_type.map(|kind| !kind.eq_ignore_ascii_case("inbox")))
+    };
+    let mut published = Vec::new();
+    for rule in rules {
+        if rule.conditions.is_empty() {
+            continue;
+        }
+        let (mut moves, mut read, mut stops) = (None, None, rule.stop_processing);
+        for action in &rule.actions {
+            match action.action_type.as_str() {
+                "mark_read" => read = Some(true),
+                "mark_unread" => read = Some(false),
+                "move_to_folder" => {
+                    if let Some(name) = &action.value {
+                        moves = outside_inbox(
+                            "SELECT folder_type FROM folders WHERE account_id = ?1
+                             AND (LOWER(name) = LOWER(?2) OR LOWER(path) = LOWER(?2)) LIMIT 1",
+                            name,
+                        )?
+                        .or(moves);
+                    }
+                }
+                // Without a Trash folder the delete is skipped and the message is announced.
+                "delete" => {
+                    if outside_inbox(
+                        "SELECT folder_type FROM folders WHERE account_id = ?1
+                         AND folder_type = ?2 LIMIT 1",
+                        "trash",
+                    )?
+                    .is_some()
+                    {
+                        (moves, stops) = (Some(true), true);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if moves.is_some() || read.is_some() || stops {
+            published.push(AlertFilterRule {
+                conditions: rule.conditions,
+                moves,
+                read,
+                stops,
+            });
+        }
+    }
+    let hides = |rule: &AlertFilterRule| rule.moves == Some(true) || rule.read == Some(true);
+    if !published.iter().any(hides) {
+        published.clear();
+    }
+    Ok(published)
+}
+
+#[cfg(test)]
+mod alert_filter_tests {
+    use super::*;
+
+    #[test]
+    fn only_rules_that_can_hide_an_alert_are_published() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ferryx_mail_core::db::migrations::run_migrations(&conn).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (id, email, display_name, auth_type, imap_host, smtp_host, username)
+             VALUES ('a', 'a@example.com', 'A', 'password', 'imap.example.com', 'smtp.example.com', 'a@example.com');
+             INSERT INTO mail_rules (id, account_id, name, priority, conditions_json, actions_json)
+             VALUES ('star', 'a', 'star', 0, '[{"field":"from","operator":"equals","value":"s@x"}]', '[{"type":"add_star","value":null}]'),
+                    ('del', 'a', 'del', 1, '[{"field":"subject","operator":"contains","value":"ad"}]', '[{"type":"delete","value":null}]');"#,
+        )
+        .unwrap();
+        // No Trash folder: the delete never happens, so nothing can hide an alert.
+        assert!(alert_filter_rules(&conn, "a").unwrap().is_empty());
+
+        conn.execute_batch(
+            "INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('t', 'a', 'Trash', 'Trash', 'trash');",
+        )
+        .unwrap();
+        let rules = alert_filter_rules(&conn, "a").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!((rules[0].moves, rules[0].read, rules[0].stops), (Some(true), None, true));
+    }
 }
 
 pub fn evaluate_rules_for_email_in_tx(

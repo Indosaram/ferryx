@@ -19,6 +19,23 @@ public struct MailAlertAccount: Codable, Equatable {
     public var refresh_token: String
     /// Sender addresses this account blocked, lowercased.
     public var blocked: [String]? = nil
+    /// `MailAlert.notificationKey` of every known message of a muted thread.
+    public var muted: [String]? = nil
+    public var rules: [MailAlertFilterRule]? = nil
+}
+
+/// `AlertFilterRule` in `ferryx-mail`, in priority order.
+public struct MailAlertFilterRule: Codable, Equatable {
+    public struct Condition: Codable, Equatable {
+        public let field: String
+        public let `operator`: String
+        public let value: String
+    }
+
+    public let conditions: [Condition]
+    public var moves: Bool? = nil
+    public var read: Bool? = nil
+    public let stops: Bool
 }
 
 /// One account's alert setting as `mail/alerts/rules.rs` publishes it.
@@ -128,6 +145,76 @@ public enum MailAlert {
         return "personal"
     }
 
+    /// Whether the account's rules keep a new message from being announced, as
+    /// `evaluate_rules_for_email_in_tx` would; `nil` when that needs more than the headers
+    /// (the body, or attachments).
+    public static func ruleHides(_ rules: [MailAlertFilterRule], from: String, to: [String], subject: String) -> Bool? {
+        var moved = false
+        var read = false
+        for rule in rules {
+            var unknown = false
+            var matches = true
+            for condition in rule.conditions {
+                switch holds(condition, from: from, to: to, subject: subject) {
+                case false?: matches = false
+                case nil: unknown = true
+                default: break
+                }
+            }
+            if !matches { continue }
+            if unknown { return nil }
+            moved = rule.moves ?? moved
+            read = rule.read ?? read
+            if rule.stops { break }
+        }
+        return moved || read
+    }
+
+    private static func holds(_ condition: MailAlertFilterRule.Condition, from: String, to: [String], subject: String) -> Bool? {
+        let expected = condition.value.lowercased()
+        func value(_ text: String) -> Bool {
+            let text = text.lowercased()
+            // Rust finds the empty string everywhere; Foundation's `contains` does not.
+            switch condition.`operator` {
+            case "contains", "matches_regex": return expected.isEmpty || text.contains(expected)
+            case "not_contains": return !expected.isEmpty && !text.contains(expected)
+            case "equals": return text == expected
+            case "not_equals": return text != expected
+            case "starts_with": return text.hasPrefix(expected)
+            case "ends_with": return text.hasSuffix(expected)
+            default: return false
+            }
+        }
+        switch condition.field {
+        case "from": return value(from)
+        case "to": return to.contains(where: value)
+        case "subject": return value(subject)
+        case "body", "has_attachment": return nil
+        default: return false
+        }
+    }
+
+    /// Whether the message or one it answers belongs to a muted thread.
+    static func isMuted(_ account: MailAlertAccount, messageIDs: [String]) -> Bool {
+        guard let muted = account.muted, !muted.isEmpty else { return false }
+        let muted_keys = Set(muted)
+        return messageIDs.contains { muted_keys.contains(notificationKey(accountID: account.account_id, messageID: $0)) }
+    }
+
+    /// The Message-IDs of an `In-Reply-To` or `References` header.
+    static func messageIDs(_ header: String) -> [String] {
+        header.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
+    }
+
+    /// The addresses of a `To` header; commas inside a quoted display name do not split.
+    static func addressList(_ header: String) -> [String] {
+        var quoted = false
+        return header.split(whereSeparator: { character in
+            if character == "\"" { quoted.toggle() }
+            return character == "," && !quoted
+        }).map { senderAddress(String($0)).trimmingCharacters(in: .whitespaces) }
+    }
+
     /// The title and body of one message's alert, `nil` for none: `AlertRule::alert` in
     /// `ferryx-mail`.
     public static func shown(_ rule: MailAlertRule, category: String, sender: String, subject: String) -> (title: String, body: String)? {
@@ -230,8 +317,10 @@ public enum MailAlert {
             .compactMap { $0["id"] as? String }
         let rule = environment.rule(account.account_id)
         var filtered = false
+        var undecided = false
         for id in added.reversed().prefix(3) {
             let url = "\(base)/messages/\(id)?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Message-ID"
+                + "&metadataHeaders=To&metadataHeaders=In-Reply-To&metadataHeaders=References"
             let response = get(url, token, environment)
             // Deleted since it arrived.
             if response?.status == 404 { continue }
@@ -248,6 +337,21 @@ public enum MailAlert {
             let key = notificationKey(accountID: account.account_id, messageID: messageID)
             if environment.isAnnounced(key) { continue }
             let subject = decodeWords(header("Subject"))
+            let thread = [messageID] + messageIDs(header("In-Reply-To")) + messageIDs(header("References"))
+            if isMuted(account, messageIDs: thread) {
+                filtered = true
+                continue
+            }
+            switch ruleHides(account.rules ?? [], from: senderAddress(header("From")), to: addressList(header("To")), subject: subject) {
+            case true?:
+                filtered = true
+                continue
+            case nil:
+                undecided = true
+                continue
+            default:
+                break
+            }
             let kind = category(from: senderAddress(header("From")), subject: subject)
             guard let alert = shown(rule, category: kind, sender: senderName(header("From")), subject: subject) else {
                 filtered = true
@@ -255,6 +359,12 @@ public enum MailAlert {
             }
             environment.setHistoryID(account.account_id, current)
             return .arrival(key: key, title: alert.title, body: alert.body)
+        }
+        if undecided {
+            // Only the app can tell: the relay's text stands and its sync decides.
+            environment.setHistoryID(account.account_id, current)
+            environment.scheduleSync()
+            return .unavailable
         }
         // More history than one page holds, or than was looked at beside filtered mail, is not
         // proof of anything.
@@ -281,7 +391,7 @@ public enum MailAlert {
 
     private static func outlook(_ account: MailAlertAccount, _ token: String, _ environment: MailAlertEnvironment) -> MailAlertResult {
         let url = "https://graph.microsoft.com/v1.0/me/mailFolders('inbox')/messages"
-            + "?$top=5&$orderby=receivedDateTime%20desc&$select=internetMessageId,subject,from,isRead,receivedDateTime"
+            + "?$top=5&$orderby=receivedDateTime%20desc&$select=internetMessageId,subject,from,toRecipients,isRead,receivedDateTime"
         guard let page = object(get(url, token, environment)),
               let messages = page["value"] as? [[String: Any]]
         else { return .unavailable }
@@ -290,6 +400,7 @@ public enum MailAlert {
         let rule = environment.rule(account.account_id)
         var seen = false
         var filtered = false
+        var undecided = false
         for message in messages {
             guard message["isRead"] as? Bool == false,
                   let received = (message["receivedDateTime"] as? String).flatMap(dates.date(from:)),
@@ -305,6 +416,26 @@ public enum MailAlert {
             let name = from?["name"] as? String ?? ""
             let sender = name.isEmpty ? address : name
             let subject = message["subject"] as? String ?? ""
+            let to = (message["toRecipients"] as? [[String: Any]] ?? [])
+                .compactMap { ($0["emailAddress"] as? [String: Any])?["address"] as? String }
+            var hidden = ruleHides(account.rules ?? [], from: address, to: to, subject: subject)
+            if hidden != true, account.muted?.isEmpty == false {
+                if let replied = repliedIDs(message["id"] as? String, token, environment) {
+                    if isMuted(account, messageIDs: [messageID] + replied) { hidden = true }
+                } else {
+                    hidden = isMuted(account, messageIDs: [messageID]) ? true : nil
+                }
+            }
+            switch hidden {
+            case true?:
+                filtered = true
+                continue
+            case nil:
+                undecided = true
+                continue
+            default:
+                break
+            }
             let kind = category(from: address, subject: subject)
             guard let alert = shown(rule, category: kind, sender: sender, subject: subject) else {
                 filtered = true
@@ -312,8 +443,27 @@ public enum MailAlert {
             }
             return .arrival(key: key, title: alert.title, body: alert.body)
         }
+        if undecided {
+            environment.scheduleSync()
+            return .unavailable
+        }
         if filtered { return .filtered }
         return seen ? .duplicate : .nonArrival
+    }
+
+    /// The Message-IDs a Graph message answers; `nil` when its headers cannot be read.
+    private static func repliedIDs(_ id: String?, _ token: String, _ environment: MailAlertEnvironment) -> [String]? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_=")
+        guard let id = id?.addingPercentEncoding(withAllowedCharacters: allowed),
+              let message = object(get("https://graph.microsoft.com/v1.0/me/messages/\(id)?$select=internetMessageHeaders", token, environment)),
+              let headers = message["internetMessageHeaders"] as? [[String: String]]
+        else { return nil }
+        return headers
+            .filter { header in
+                ["in-reply-to", "references"].contains(header["name"]?.lowercased() ?? "")
+            }
+            .flatMap { messageIDs($0["value"] ?? "") }
     }
 
     /// The display name of a `From` header, or its address.

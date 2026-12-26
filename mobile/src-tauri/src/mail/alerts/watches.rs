@@ -571,7 +571,7 @@ impl Alerts<'_> {
 
     /// Publishes the alert settings for the native alert code, then keeps the notification
     /// extension's credential list equal to the watch list.
-    pub(super) fn publish_extension(&self) {
+    pub(crate) fn publish_extension(&self) {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         super::rules::publish();
         #[cfg(target_os = "ios")]
@@ -668,36 +668,6 @@ async fn on_alerts<T: Send + 'static>(
         let platform = host.platform()?;
         work(&Alerts::new(platform.as_ref(), Relay::from_build()))
             .map_err(|failure| MailCommandError::new(&failure.code(), failure.to_string()))
-    })
-    .await
-}
-
-/// Turns new-mail alerts on for one account. Gmail needs the ID token of
-/// `cmd_mail_google_id_token` the first time.
-#[tauri::command]
-pub async fn cmd_mail_alerts_watch(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-    google_id_token: Option<String>,
-) -> Result<(), MailCommandError> {
-    on_alerts(mail, &launch, move |alerts| {
-        alerts.watch(&account_id, &Sources::store(), google_id_token)
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn cmd_mail_alerts_unwatch(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-) -> Result<(), MailCommandError> {
-    on_alerts(mail, &launch, move |alerts| {
-        // The provider first: the relay mailbox says whether another device shares the watch.
-        report_watch(alerts.unwatch(&account_id, &Sources::store()));
-        alerts.delete_mailbox(&account_id)?;
-        Ok(())
     })
     .await
 }

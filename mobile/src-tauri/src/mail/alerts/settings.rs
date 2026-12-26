@@ -44,6 +44,8 @@ pub enum AlertReason {
     Permission,
     /// No server watches this kind of account; the phone checks now and then.
     Periodic,
+    /// The relay's operator switched its signals off.
+    AlertsSwitchedOff,
     NotSetUp,
     NeedsSignIn,
     Unconfigured,
@@ -93,6 +95,8 @@ pub struct Facts<'a> {
     pub watch: Option<&'a Watch>,
     /// The relay confirmed this phone and holds the account's mailbox.
     pub registered: bool,
+    /// The last check-in said the relay sends no signal.
+    pub relay_off: bool,
     pub downgraded: bool,
     pub ios: bool,
     pub filtering: bool,
@@ -109,6 +113,14 @@ pub fn state_of(facts: &Facts) -> (AlertState, Option<AlertReason>) {
     }
     if facts.permission == Some(false) {
         return (State::Unavailable, Some(Why::Permission));
+    }
+    // Every signal comes through the relay; a password account nothing watches is unaffected.
+    if facts.relay_off
+        && (facts.computer.is_some()
+            || facts.fast.is_some()
+            || matches!(facts.provider, "gmail" | "outlook"))
+    {
+        return (State::Unavailable, Some(Why::AlertsSwitchedOff));
     }
     if let Some(lost) = facts.computer {
         return match (lost, facts.downgraded) {
@@ -445,6 +457,7 @@ fn overview(alerts: &Alerts) -> Result<AlertOverview, MailCommandError> {
                     .mailboxes
                     .get(&account_id)
                     .is_some_and(|m| m.handle.is_some()),
+            relay_off: state.alerts_off,
             downgraded,
             ios: cfg!(target_os = "ios"),
             filtering: filtering(),
@@ -603,6 +616,16 @@ mod tests {
         assert_eq!(
             state_of(&Facts { permission: Some(false), ..working(&good) }),
             (State::Unavailable, Some(Why::Permission))
+        );
+        let off = (State::Unavailable, Some(Why::AlertsSwitchedOff));
+        assert_eq!(state_of(&Facts { relay_off: true, ..working(&good) }), off);
+        assert_eq!(
+            state_of(&Facts { relay_off: true, provider: "imap", computer: Some(false), ..working(&good) }),
+            off
+        );
+        assert_eq!(
+            state_of(&Facts { relay_off: true, provider: "imap", ..working(&good) }),
+            late(Why::Periodic)
         );
         assert_eq!(
             state_of(&Facts { computer: Some(false), ..working(&good) }),

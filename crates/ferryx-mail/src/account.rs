@@ -618,27 +618,8 @@ pub const GRAPH_MAIL_ALERTS: GraphProfile = GraphProfile {
     purpose: "new-mail alert",
 };
 
-/// Persist a Microsoft Graph access token obtained via incremental calendar consent
-/// (without disturbing the account's existing IMAP/SMTP access token).
-pub fn store_microsoft_graph_token(
-    conn: &Connection,
-    credential_key: &[u8; 32],
-    account_id: &str,
-    access_token: &str,
-    refresh_token: Option<&str>,
-    expires_at: Option<&str>,
-) -> Result<AccountResponse> {
-    store_graph_token(
-        &GRAPH_CALENDAR,
-        conn,
-        credential_key,
-        account_id,
-        access_token,
-        refresh_token,
-        expires_at,
-    )
-}
-
+/// Persist the access token of one [`GraphProfile`] obtained via incremental consent, without
+/// disturbing the account's existing IMAP/SMTP access token.
 pub fn store_graph_token(
     profile: &GraphProfile,
     conn: &Connection,

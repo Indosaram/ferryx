@@ -123,7 +123,9 @@ While set: no signal and no registration challenge is sent (registration answers
 check-in and deletion keep working. Gmail and Outlook signals are dropped and repaired by the next
 sync; watcher arrivals are retried by the watcher and delivered after the switch is removed.
 
-Limitation: a phone that is **already registered** is not told that alerts are off.
+A phone that is already registered learns it from `alertsOff` in its next check-in answer (at most
+6 hours later) and shows the accounts that depend on relay signals as unavailable. A relay with push
+credentials for only one platform answers `alertsOff: false` to phones of the other.
 
 Watcher: `FERRYX_MAIL_WATCH_DISABLE_FILE`. Within a minute of the file appearing nothing is
 watched, mailboxes report `disabled` and their phones are told (unless the relay switch is also

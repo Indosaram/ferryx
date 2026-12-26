@@ -17,7 +17,7 @@
           "aps": {
             "alert": {
               "title": "Ferryx",
-              "body": "새 메일이 있습니다"
+              "loc-key": "mail_new_body"
             },
             "sound": "default",
             "mutable-content": 1,

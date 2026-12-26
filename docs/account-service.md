@@ -338,7 +338,7 @@ no Ferryx account.
 | `POST` | `/confirm` | yes | `nonce` delivered to the push token |
 | `GET`, `POST` | `/mailboxes` | yes | create: `provider` (`gmail`, `outlook`, `imap`, `pop3`), `collapseId` (required), `googleIdToken`, `clientState`, `watcherCapabilityHash` (base64), `providerSubscriptionId`, `expiresAt`, `pulseFlag` |
 | `PATCH`, `DELETE` | `/mailboxes/{handle}` | yes | patch: any create field except `provider`, `collapseId` and `googleIdToken` |
-| `POST` | `/checkin` | yes | empty; answers `200` with `mailboxes`: `mailboxHandle`, `watchState`, `watchStateNum` |
+| `POST` | `/checkin` | yes | empty; answers `200` with `mailboxes`: `mailboxHandle`, `watchState`, `watchStateNum`; and `alertsOff` |
 | `DELETE` | `/device` | yes | empty |
 
 Signed requests carry `X-Ferryx-Device-Key`, `X-Ferryx-Timestamp`, `X-Ferryx-Nonce` and
@@ -354,6 +354,12 @@ A check-in answer lists every mailbox of the device with its watch state (`activ
 `login-rejected`, `provider-refused`, `disabled`, `unreachable`, `missing`, or `null` before the
 watcher reports) and a number that grows with every report; the phone ignores a lower number.
 Listed and created mailboxes carry the same values as `serverWatchState` and `serverWatchStateNum`.
+
+`alertsOff` is `true` while this relay sends no signal: the alert disable switch is set, or no push
+provider is configured. A phone treats a missing field as `false`, shows accounts that depend on
+relay signals as unavailable, and checks in on every run until the field is `false` again. A
+switched-off mailbox watcher is reported per mailbox, as the `disabled` watch state. A phone learns
+either at its next check-in, at most 6 hours apart while nothing else forces one.
 
 `DELETE /mailboxes/{handle}` answers `204` when nothing of the mailbox remains and `202` while the
 watcher has not acknowledged its deletion; repeating it answers `202` until then and `404` after.
@@ -431,7 +437,7 @@ A platform without credentials is unavailable: registration on it answers
 `503 MAIL_ALERT_UNAVAILABLE` and nothing is sent.
 
 `FERRYX_MAIL_ALERTS_DISABLE_FILE` names the alert disable switch: while that file exists the relay
-sends no signal and no registration challenge. Operations, metrics and recovery are in
+sends no signal and no registration challenge, and check-ins answer `alertsOff`. Operations, metrics and recovery are in
 [operations/mail-alerts-runbook.md](operations/mail-alerts-runbook.md).
 
 There are eight payloads, pinned in `crates/ferryx-push/fixtures/`: `registration-nonce`,
@@ -478,6 +484,12 @@ Watcher settings:
   (loopback, behind the host's TLS proxy), `FERRYX_MAIL_WATCH_MAX_MAILBOXES`.
 - `FERRYX_MAIL_WATCH_DISABLE_FILE`: the global switch. While the file exists nothing is watched and
   every mailbox reports `disabled`.
+
+A login the server refuses is never repeated: the password is discarded and the mailbox reports
+`login-rejected`. A `BYE`, a disconnect or silence after the password was sent may be how a server
+refuses it, so the watcher tries once more after 10 minutes and treats a second unanswered login the
+same way. A restart does not shorten the wait. Failures before the password is sent, and replies
+that name a temporary reason, are retried as outages.
 
 Providers are recognised by the typed host, its CNAME chain and its MX records. Only Naver is
 allowed today (fixed five-minute checks, no IDLE); the other listed providers are unconfirmed until

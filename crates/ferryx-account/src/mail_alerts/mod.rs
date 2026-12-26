@@ -38,6 +38,11 @@ pub trait MailAlertChallengeSender: Send + Sync {
         push_token: &'a str,
         nonce: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), MailAlertSendError>> + Send + 'a>>;
+
+    /// Whether the operator switched sending off. A check-in tells the phone.
+    fn switched_off(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
 }
 
 #[derive(Clone)]

@@ -5,12 +5,10 @@ import UIKit
 
 /// Share Extension (`FerryxShare.appex`).
 ///
-/// Accepts shared text, URLs, and images, transcodes HEIC images to JPEG, persists them into the
+/// Accepts shared text, URLs, images, PDFs and other files, transcodes HEIC images to JPEG, persists them into the
 /// App Group inbox (`group.com.ferryx.mobile/share-inbox/<uuid>/`) with a sanitized filename and
 /// `FileProtectionType.completeUntilFirstUserAuthentication`, and opens `ferryx://share?id=<uuid>`.
 final class ShareViewController: UIViewController {
-    private static let maxFilenameLength = 128
-
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         handleIncomingItems()
@@ -47,11 +45,21 @@ final class ShareViewController: UIViewController {
                         }
                         group.leave()
                     }
+                } else if Self.isFile(provider) {
+                    group.enter()
+                    saveFile(provider: provider, into: inboxDir) { filename in
+                        if let filename {
+                            lock.lock()
+                            savedFiles.append(filename)
+                            lock.unlock()
+                        }
+                        group.leave()
+                    }
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                     group.enter()
                     provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { obj, _ in
                         if let url = obj as? URL {
-                            let filename = Self.sanitizeFilename("shared-url.txt")
+                            let filename = "shared-url.txt"
                             Self.writeProtected(Data(url.absoluteString.utf8), to: inboxDir.appendingPathComponent(filename))
                             lock.lock()
                             savedFiles.append(filename)
@@ -62,8 +70,15 @@ final class ShareViewController: UIViewController {
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
                     group.enter()
                     provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { obj, _ in
-                        if let text = obj as? String {
-                            let filename = Self.sanitizeFilename("shared-text.txt")
+                        // A text file may arrive as its file URL; it is attached like any file.
+                        if let url = obj as? URL, url.isFileURL {
+                            if let filename = try? ShareFiles.copy(url, into: inboxDir) {
+                                lock.lock()
+                                savedFiles.append(filename)
+                                lock.unlock()
+                            }
+                        } else if let text = obj as? String {
+                            let filename = "shared-text.txt"
                             Self.writeProtected(Data(text.utf8), to: inboxDir.appendingPathComponent(filename))
                             lock.lock()
                             savedFiles.append(filename)
@@ -120,13 +135,45 @@ final class ShareViewController: UIViewController {
             let baseName = isHEIC
                 ? ((rawName as NSString).deletingPathExtension + ".jpg")
                 : rawName
-            let filename = Self.sanitizeFilename(baseName, defaultExt: "jpg")
+            let name = ShareFiles.sanitizeFilename(baseName, defaultExt: "jpg")
 
-            if let jpegData = resolved.jpegData(compressionQuality: 0.85) {
-                Self.writeProtected(jpegData, to: directory.appendingPathComponent(filename))
-                completion(filename)
+            if let jpegData = resolved.jpegData(compressionQuality: 0.85),
+               let target = try? ShareFiles.claim(name, in: directory) {
+                Self.writeProtected(jpegData, to: target)
+                completion(target.lastPathComponent)
             } else {
                 completion(nil)
+            }
+        }
+    }
+
+    /// A document or other file. A web address and shared text are data too, so those count
+    /// only when they arrive as a file.
+    private static func isFile(_ provider: NSItemProvider) -> Bool {
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) { return true }
+        return provider.hasItemConformingToTypeIdentifier(UTType.data.identifier)
+            && !provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+            && !provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+    }
+
+    private func saveFile(
+        provider: NSItemProvider,
+        into directory: URL,
+        completion: @escaping (String?) -> Void
+    ) {
+        // The temporary file lives only until the handler returns, so it is copied inside it.
+        let save = { (url: URL?) in
+            completion(url.flatMap { try? ShareFiles.copy($0, into: directory) })
+        }
+        let contentType = provider.registeredTypeIdentifiers.first { identifier in
+            guard let type = UTType(identifier) else { return false }
+            return type.conforms(to: .data) && !type.conforms(to: .url)
+        }
+        if let contentType {
+            _ = provider.loadFileRepresentation(forTypeIdentifier: contentType) { url, _ in save(url) }
+        } else {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { obj, _ in
+                save(obj as? URL)
             }
         }
     }
@@ -154,31 +201,6 @@ final class ShareViewController: UIViewController {
 
     private static func writeProtected(_ data: Data, to url: URL) {
         try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-    }
-
-    static func sanitizeFilename(_ raw: String, defaultExt: String = "bin") -> String {
-        let leaf = (raw.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
-        let cleaned = leaf.unicodeScalars.map { scalar -> String in
-            let v = scalar.value
-            let isSafe = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
-                || scalar == "-" || scalar == "_" || scalar == "."
-            return isSafe ? String(scalar) : "_"
-        }.joined()
-        var trimmed = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if trimmed.isEmpty {
-            trimmed = "shared.\(defaultExt)"
-        }
-        if trimmed.count > maxFilenameLength {
-            let ext = (trimmed as NSString).pathExtension
-            if !ext.isEmpty && ext.count < 12 {
-                let stemLimit = max(1, maxFilenameLength - ext.count - 1)
-                let stem = String((trimmed as NSString).deletingPathExtension.prefix(stemLimit))
-                trimmed = "\(stem).\(ext)"
-            } else {
-                trimmed = String(trimmed.prefix(maxFilenameLength))
-            }
-        }
-        return trimmed
     }
 
     private func openHostApp(shareId: String) {

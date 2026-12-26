@@ -93,7 +93,7 @@ final class NotificationService: UNNotificationServiceExtension {
     override func serviceExtensionTimeWillExpire() {
         guard let handler = contentHandler, let content = bestAttemptContent else { return }
         if let relayContent {
-            // Too slow: the relay's "새 메일이 있습니다" stands, with no invented sender.
+            // Too slow: the relay's generic new-mail text stands, with no invented sender.
             finish(with: relayContent)
             return
         }

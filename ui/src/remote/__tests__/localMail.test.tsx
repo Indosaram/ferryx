@@ -12,6 +12,7 @@ const backend = vi.hoisted(() => ({
   needsReset: false,
   listeners: new Set<(event: unknown) => void>(),
   calls: [] as string[],
+  scheduled: [] as Record<string, unknown>[],
 }));
 
 vi.mock("../../mail/mobileMailTransport", () => ({
@@ -23,6 +24,7 @@ vi.mock("../../mail/mobileMailTransport", () => ({
       if (backend.needsReset) {
         return { ok: false, resultJson: "key missing", error: { code: "MAIL_KEY", message: "key missing", details: { needsReset: true } } };
       }
+      if (method === "ListScheduledSends") return { ok: true, resultJson: JSON.stringify(backend.scheduled) };
       if (method === "ListAccounts") return { ok: true, resultJson: JSON.stringify(backend.accounts) };
       return { ok: true, resultJson: '{"total_unread":0}' };
     },
@@ -30,6 +32,8 @@ vi.mock("../../mail/mobileMailTransport", () => ({
       backend.listeners.add(listener);
       return () => backend.listeners.delete(listener);
     },
+    syncScheduleNotifications: async () => ({ permission: true }),
+    setOutboxNotice: async () => {},
     takeInbound: async () => null,
     watchInbound: () => () => {},
     resetStore: async (confirmed: boolean) => {
@@ -65,6 +69,7 @@ beforeEach(() => {
   backend.accounts = [];
   backend.needsReset = false;
   backend.calls = [];
+  backend.scheduled = [];
   backend.listeners.clear();
   takeScheduledTap();
   clearStoredAccountSessionToken();
@@ -122,6 +127,17 @@ describe("phone mail without a paired computer", () => {
     await accountsChanged();
     expect(screen.queryByTestId("mail-source-pane")).toBeNull();
     expect(captureMailLink("/?panel=chat&thread=t1")).toBe(false);
+  });
+
+  it("asks about a due scheduled send while this phone's mail is not on screen", async () => {
+    backend.accounts = [account];
+    backend.scheduled = [{
+      id: "s1", account_id: "acc-1", to_addresses: '["to@example.test"]', subject: "due subject",
+      body_text: "due body", scheduled_at: "2000-01-01T00:00:00Z", status: "pending", mode: "confirm",
+    }];
+    render(<RemoteApp />);
+    expect(await screen.findByText("due body")).toBeTruthy();
+    expect(screen.queryByTestId("mail-source-pane")).toBeNull();
   });
 
   it("offers a confirmed local reset when the store key is gone", async () => {

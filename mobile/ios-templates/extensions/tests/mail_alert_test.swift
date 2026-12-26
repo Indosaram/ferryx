@@ -16,6 +16,7 @@ private final class World {
     var scheduledSyncs = 0
     var rule = MailAlertRule()
     var subject = "=?UTF-8?B?7JWI64WV?="
+    var references = ""
 
     func environment(_ accounts: [MailAlertAccount]) -> MailAlertEnvironment {
         MailAlertEnvironment(
@@ -42,6 +43,8 @@ private final class World {
                         ["name": "From", "value": "Kim <kim@example.invalid>"],
                         ["name": "Subject", "value": self.subject],
                         ["name": "Message-ID", "value": "<1@x>"],
+                        ["name": "References", "value": self.references],
+                        ["name": "To", "value": "\"Lee, Min\" <min@example.invalid>, two@example.invalid"],
                     ]]]
                 }
                 return (200, try! JSONSerialization.data(withJSONObject: body))
@@ -96,9 +99,32 @@ private enum MailAlertTest {
         world.announced = []
         expect(MailAlert.check(handle: "h", environment: world.environment([blocking])), .duplicate, "blocked sender")
 
+        var muting = account
+        muting.muted = [MailAlert.notificationKey(accountID: "a", messageID: "<root@x>")]
+        world.references = "<root@x> <mid@x>"
+        expect(MailAlert.check(handle: "h", environment: world.environment([muting])), .filtered, "reply in a muted thread")
+        world.references = "<else@x>"
+        expect(MailAlert.check(handle: "h", environment: world.environment([muting])), .arrival(key: key, title: "Kim", body: "안녕"), "another thread")
+
+        func ruled(_ field: String, _ op: String, _ value: String) -> MailAlertAccount {
+            var ruled = account
+            ruled.rules = [MailAlertFilterRule(conditions: [.init(field: field, operator: op, value: value)], moves: true, stops: false)]
+            return ruled
+        }
+        expect(MailAlert.check(handle: "h", environment: world.environment([ruled("to", "equals", "MIN@example.invalid")])), .filtered, "rule-moved mail")
+        let synced = world.scheduledSyncs
+        expect(MailAlert.check(handle: "h", environment: world.environment([ruled("body", "contains", "x")])), .unavailable, "a body rule is left to the app")
+        expect(world.scheduledSyncs, synced + 1, "the app is asked to decide")
+
+        let keep = MailAlertFilterRule(conditions: [.init(field: "from", operator: "contains", value: "kim")], stops: true)
+        let drop = MailAlertFilterRule(conditions: [.init(field: "from", operator: "contains", value: "")], moves: true, stops: false)
+        expect(MailAlert.ruleHides([keep, drop], from: "kim@x", to: [], subject: ""), false, "stop before a delete")
+        expect(MailAlert.ruleHides([drop], from: "kim@x", to: [], subject: ""), true, "empty value matches")
+
+        let scheduled = world.scheduledSyncs
         world.historyExpired = true
         expect(MailAlert.check(handle: "h", environment: world.environment([account])), .unavailable, "stale cursor")
-        expect(world.scheduledSyncs, 1, "a stale cursor schedules a sync")
+        expect(world.scheduledSyncs, scheduled + 1, "a stale cursor schedules a sync")
         expect(world.history, "20", "a stale cursor restarts")
         world.historyExpired = false
 

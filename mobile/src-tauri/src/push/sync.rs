@@ -66,7 +66,10 @@ impl PhoneSync {
         let report = host::run_once(deadline, &accounts).map_err(|error| error.to_string())?;
         let mut slots = Default::default();
         self.with_platform(&mut |platform| {
-            match Alerts::new(platform, Relay::from_build()).slots() {
+            let alerts = Alerts::new(platform, Relay::from_build());
+            // The pass may have added messages to muted threads or applied synced decisions.
+            alerts.publish_extension();
+            match alerts.slots() {
                 Ok(found) => slots = found,
                 Err(error) => eprintln!("the fast alert slots were not read: {error}"),
             }

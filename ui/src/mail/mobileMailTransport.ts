@@ -6,7 +6,7 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { toIpcError } from "@/lib/tauri";
 import { listen } from "@tauri-apps/api/event";
-import type { AlertChange, AlertOverview, HostWatchRequest, MailAlertsApi } from "./mailAlerts";
+import type { AlertChange, AlertDelivery, AlertOverview, HostWatchRequest, MailAlertsApi } from "./mailAlerts";
 import type { InboundCompose, MailBackendEvent, MailHandlerResult, MailStatus, MailTransport, ScheduleNotice } from "./shellTransport";
 
 export const MAIL_UNSUPPORTED = "MAIL_UNSUPPORTED";
@@ -74,6 +74,8 @@ export function createMobileMailTransport(): MobileMailTransport {
 
   const alerts: MailAlertsApi = {
     overview: () => command<AlertOverview>("cmd_mail_alert_overview"),
+    delivery: () => command<AlertDelivery>("cmd_mail_alerts_delivery"),
+    attention: () => command<string[]>("cmd_mail_alerts_attention"),
     set: (accountId, mode, preview, newMail, googleIdToken) =>
       command<AlertChange>("cmd_mail_alert_set", { accountId, mode, preview, newMail, googleIdToken: googleIdToken ?? null }),
     async requestPermission() {

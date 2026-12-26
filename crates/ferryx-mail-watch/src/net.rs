@@ -84,6 +84,17 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
         && (a & 0xfff0) != 0x3ff0
 }
 
+/// How far the password of a check got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Login {
+    /// Not sent, or the server answered it with a refusal that speaks for itself.
+    #[default]
+    NotSent,
+    /// Sent, and the server has not said whether it was right.
+    Unanswered,
+    Accepted,
+}
+
 /// Why a mailbox check failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckError {

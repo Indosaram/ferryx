@@ -420,11 +420,11 @@ export function getMailTransport(): MailTransport {
 export type MailTransportPin = <T>(step: () => T) => T;
 
 /**
- * Remembers the transport bound now. A flow that continues after an await, a dialog or an unmount
- * uses this, so a source switch in between cannot redirect its remaining calls.
+ * Remembers one transport, by default the one bound now. A flow that continues after an await, a
+ * dialog or an unmount uses this, so a source switch in between cannot redirect its remaining
+ * calls. A view outside Mail passes the store it reads, without binding it for everyone.
  */
-export function pinMailTransport(): MailTransportPin {
-  const pinned = activeTransport;
+export function pinMailTransport(pinned: MailTransport = activeTransport): MailTransportPin {
   return (step) => {
     const current = activeTransport;
     activeTransport = pinned;

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { NDK_VERSION } from "./android-patches.mjs";
+import { scanBuildOutputs } from "./check-release-secrets.mjs";
 import { nativeBuildEnv } from "./native-env.mjs";
 
 // Resolve the Tauri CLI without assuming a repo-root node_modules: prefer the
@@ -32,4 +33,16 @@ const result = spawnSync(process.execPath, [cli, ...process.argv.slice(2)], {
   stdio: "inherit",
 });
 if (result.error) throw result.error;
+if (result.status === 0 && process.argv[2] === "android" && process.argv[3] === "build") {
+  const outputs = fileURLToPath(new URL("../src-tauri/gen/android/app/build/outputs", import.meta.url));
+  const scanned = scanBuildOutputs(outputs);
+  const leaks = scanned.filter(({ hits }) => hits.length > 0);
+  if (scanned.length === 0 || leaks.length > 0) {
+    console.error(scanned.length === 0
+      ? `release scan: the build left no APK or AAB under ${outputs}`
+      : `a Google client secret is in the release: ${leaks.map(({ file, hits }) => `${file} (${hits.join(", ")})`).join("; ")}`);
+    process.exit(1);
+  }
+  console.log(`release scan: no Google client secret in ${scanned.length} Android artifact(s)`);
+}
 process.exit(result.status ?? 1);

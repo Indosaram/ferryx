@@ -277,6 +277,12 @@ const RemoteBrowserNoTab = lazy(() =>
   import("./RemoteBrowserWorkspace").then((m) => ({ default: m.RemoteBrowserNoTab }))
 );
 
+/* Only a phone with its own mail loads this; mail's i18n comes first so no key shows raw. */
+const ShellScheduledSendPrompt = lazy(() =>
+  import("../mail/app/i18n")
+    .then(() => import("../mail/app/components/common/ScheduledSendPrompt"))
+    .then((module) => ({ default: module.ShellScheduledSendPrompt })),
+);
 const MobileChatWorkspace = lazy(() =>
   import("./chat/MobileChatWorkspace").then((m) => ({ default: m.MobileChatWorkspace }))
 );
@@ -408,7 +414,7 @@ import { MailUnreadBadge, remoteMailLabels } from "./RemoteMailSurface";
 import { MailSourcePane, type MailSourceKind } from "./MailSourcePane";
 import { UnpairedMailStart } from "./UnpairedMailStart";
 import { useLocalMail } from "./useLocalMail";
-import { SCHEDULE_HANDOFF_CAPABILITY } from "../mail/app/schedule_handoff";
+import { SCHEDULE_HANDOFF_CAPABILITY, type ScheduleComputer } from "../mail/app/schedule_handoff";
 import type { MailUnreadSummary } from "../mail/shellTransport";
 
 const REMOTE_MAIL_CAPABILITY = "mailV1";
@@ -8558,6 +8564,14 @@ export const RemoteHostConnection: React.FC<{
     }
   };
   const mailShown = phoneHome ? phoneNav.destination === "mail" : viewMode === "mail";
+  /* A scheduled send coming due asks in front wherever the app is; Mail's own prompt covers the
+     case where this phone's mail is on screen. */
+  const dueSendPrompt = (localMailShown: boolean, computer: ScheduleComputer | null) =>
+    localMail.transport && localMail.state === "ready" && !localMailShown ? (
+      <Suspense fallback={null}>
+        <ShellScheduledSendPrompt mail={localMail.transport} computer={computer} />
+      </Suspense>
+    ) : null;
 
   useEffect(() => {
     if (!mailShown) setAddingMail(null);
@@ -8640,6 +8654,8 @@ export const RemoteHostConnection: React.FC<{
 
   if (!token && !accountSessionToken) {
     return (
+      <>
+      {dueSendPrompt(unpairedMailOpen, null)}
       <UnpairedMailStart local={localMail} open={unpairedMailOpen} onOpenChange={setUnpairedMailOpen}>
         <AccountLoginPage
           relayUrl={relayUrl}
@@ -8652,11 +8668,14 @@ export const RemoteHostConnection: React.FC<{
           }}
         />
       </UnpairedMailStart>
+      </>
     );
   }
 
   if (schemaBlocked) {
     return (
+      <>
+      {dueSendPrompt(false, null)}
       <div
         data-testid="remote-schema-incompatible"
         className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-chat-screen p-6 text-center text-chat-foreground"
@@ -8672,6 +8691,7 @@ export const RemoteHostConnection: React.FC<{
           Check again
         </button>
       </div>
+      </>
     );
   }
 
@@ -9588,18 +9608,22 @@ export const RemoteHostConnection: React.FC<{
     </WorktreesHome>
   );
 
+  const pairedMail = mailSupported && remoteMailTransport
+    ? {
+      key: `paired:${previewMachineId ?? hostId}`,
+      label: (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : activeHost?.name?.trim()) || mailLabels.computer,
+      transport: remoteMailTransport,
+      alertWatcher: remoteMailTransport.alertWatcher,
+      takesSchedules: chatGateway?.capabilities.includes(SCHEDULE_HANDOFF_CAPABILITY) === true,
+    }
+    : null;
+  const localMailShown = (showPhoneHome ? phoneNav.destination === "mail" : viewMode === "mail" && mailAvailable)
+    && (!pairedMail || mailSource === "local");
+
   const mailPane = (host: "remote-phone" | "remote-web", visible: boolean) => (
     <MailSourcePane
       local={localMail}
-      paired={mailSupported && remoteMailTransport
-        ? {
-          key: `paired:${previewMachineId ?? hostId}`,
-          label: (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : activeHost?.name?.trim()) || mailLabels.computer,
-          transport: remoteMailTransport,
-          alertWatcher: remoteMailTransport.alertWatcher,
-          takesSchedules: chatGateway?.capabilities.includes(SCHEDULE_HANDOFF_CAPABILITY) === true,
-        }
-        : null}
+      paired={pairedMail}
       selected={mailSource}
       onSelect={setMailSourceChoice}
       pairedReconnecting={mailReconnecting}
@@ -9614,6 +9638,7 @@ export const RemoteHostConnection: React.FC<{
     <SessionMuteContext.Provider value={sessionMute}>
     <div className="flex h-[100dvh] min-h-0 min-w-0 flex-col overflow-hidden remote-app-root bg-background text-foreground" style={visualViewportBox ? { position: "fixed", insetInline: 0, top: visualViewportBox.top, height: visualViewportBox.height } : undefined}>
       <Toaster />
+      {dueSendPrompt(localMailShown, pairedMail?.takesSchedules ? pairedMail : null)}
       {showPhoneHome ? (
         <PhoneHomeView
           panel={{

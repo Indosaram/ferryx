@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::line::Lines;
-use crate::net::{dial, CheckError, Net, Security};
+use crate::net::{dial, CheckError, Login, Net, Security};
 use crate::policy::Position;
 
 const MAX_MESSAGES: usize = 100_000;
@@ -49,6 +49,7 @@ pub async fn check(
     net: &dyn Net,
     credentials: &Credentials,
     security: Security,
+    login: &mut Login,
 ) -> Result<Position, CheckError> {
     let has_line_break = |value: &str| value.contains(['\r', '\n', '\0']);
     if has_line_break(&credentials.username) || has_line_break(&credentials.password) {
@@ -69,12 +70,18 @@ pub async fn check(
     }
     for (verb, value) in [("USER", &credentials.username), ("PASS", &credentials.password)] {
         let command = Zeroizing::new(format!("{verb} {value}\r\n"));
+        if verb == "PASS" {
+            // From here a broken connection or silence may be the server's verdict.
+            *login = Login::Unanswered;
+        }
         lines.send(command.as_bytes()).await?;
         let reply = lines.line().await?;
         if !reply.starts_with("+OK") {
+            *login = Login::NotSent;
             return Err(login_failure(&reply));
         }
     }
+    *login = Login::Accepted;
     lines.send(b"UIDL\r\n").await?;
     expect_ok(&mut lines).await?;
     let mut seen = BTreeSet::new();

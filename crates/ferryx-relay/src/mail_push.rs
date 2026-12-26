@@ -262,6 +262,10 @@ struct ChallengeSender {
 }
 
 impl MailAlertChallengeSender for ChallengeSender {
+    fn switched_off(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(self.switch.is_off())
+    }
+
     fn send_challenge<'a>(
         &'a self,
         platform: PushPlatform,
@@ -453,6 +457,7 @@ mod tests {
             )
             .await;
         assert!(matches!(challenge, Err(MailAlertSendError::Unavailable(_))));
+        assert!(sender.switched_off().await, "a check-in reports the switch");
         let metrics = signals.metrics_text();
         assert!(metrics.contains("ferryx_relay_mail_alerts_disabled 1"), "{metrics}");
 
@@ -461,6 +466,7 @@ mod tests {
             .send_to_device("dev-1", &MailSignal::RefreshPulse, None)
             .await;
         assert!(matches!(resumed, Err(MailSignalError::Gone)), "{resumed:?}");
+        assert!(!sender.switched_off().await);
         let metrics = signals.metrics_text();
         for line in [
             "ferryx_relay_mail_signals_total{outcome=\"unavailable\"} 1",

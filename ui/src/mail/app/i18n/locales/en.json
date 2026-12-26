@@ -1650,6 +1650,10 @@
     "loadErrorTitle": "Couldn't load events"
   },
   "mailAlerts": {
+    "delivery": {
+      "downgraded": "Android delivered a mail signal late. Alerts may be late or missing for {{accounts}}.",
+      "attention": "These accounts are waiting for you: {{accounts}}. Set up their alerts again below."
+    },
     "newMail": "New mail",
     "loading": "Loading alert status…",
     "loadFailed": "Alert status could not be read.",
@@ -1678,6 +1682,7 @@
       "fast": "Fast alerts"
     },
     "reason": {
+      "alertsSwitchedOff": "The Ferryx server has its alerts switched off. New mail is still found when this phone checks now and then.",
       "permission": "Ferryx is not allowed to show notifications.",
       "periodic": "Nothing watches this account, so the phone checks it now and then.",
       "notSetUp": "Alerts on arrival are not set up yet.",

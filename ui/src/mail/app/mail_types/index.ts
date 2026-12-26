@@ -127,6 +127,8 @@ export interface Email {
   raw_size: number;
   created_at: string;
   mdn_requested: string | null;
+  /** Serialized `ComposeAttachment[]` of a local draft. */
+  draft_attachments_json?: string | null;
 }
 
 export interface EmailSummary {
@@ -427,6 +429,8 @@ export interface SendLaterRequest {
   read_receipt?: boolean;
   in_reply_to?: string;
   references?: string;
+  /** `confirm`: only the user's explicit send releases it (phones). Absent means `auto`. */
+  mode?: "auto" | "confirm";
 }
 
 export interface SendLaterItem {
@@ -440,12 +444,17 @@ export interface SendLaterItem {
   body_text: string | null;
   scheduled_at: string;
   /** `failed`, `uncertain` and a stuck `sending` row stay listed with retry/cancel (B2). */
-  status: "pending" | "sending" | "sent" | "cancelled" | "failed" | "uncertain";
+  /** `handing_off` and `handed_off`: a computer may own, or owns, this send. */
+  status: "pending" | "sending" | "sent" | "cancelled" | "failed" | "uncertain" | "handing_off" | "handed_off";
   created_at: string;
   retry_count?: number;
   last_error?: string | null;
   /** A `sending` row whose delivery attempt is no longer running (daemon restarted mid-send). */
   stuck?: boolean;
+  mode?: "auto" | "confirm";
+  handoff_id?: string | null;
+  handoff_host?: string | null;
+  handoff_label?: string | null;
 }
 
 /** Answer of `CancelScheduledSend` / `RetryScheduledSend`. */

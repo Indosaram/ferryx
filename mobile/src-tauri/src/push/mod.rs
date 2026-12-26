@@ -178,7 +178,7 @@ pub async fn cmd_mail_push_enable(
     let result = request_push(app)
         .await
         .map_err(|error| MailCommandError::new("MAIL_PUSH_UNAVAILABLE", error))?;
-    // Registration runs on its own; its failure shows in `cmd_mail_alerts_status`.
+    // Registration runs on its own; its failure shows in the alert settings (`cmd_mail_alert_overview`).
     if result.granted {
         if let Ok(platform) = mail.platform() {
             alerts::spawn_enable(platform);

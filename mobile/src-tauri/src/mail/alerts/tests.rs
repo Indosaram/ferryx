@@ -38,6 +38,7 @@ struct Fake {
     clock: Option<u64>,
     /// What the watcher answers an upload instead of accepting it.
     watch_refusal: Option<(u16, &'static str)>,
+    alerts_off: bool,
 }
 
 impl Fake {
@@ -94,7 +95,7 @@ impl Fake {
                         })
                     })
                     .collect();
-                (200, json!({ "mailboxes": list }))
+                (200, json!({ "mailboxes": list, "alertsOff": self.alerts_off }))
             }
             ("PUT", _) if handle.ends_with("/host-watcher") => {
                 (200, json!({ "watchState": "active", "watchStateNum": 1 }))
@@ -484,6 +485,26 @@ fn check_ins_keep_the_interval_unless_something_forces_them() {
     assert_eq!(mailbox.watch_state.as_deref(), Some("active"));
     assert_eq!(mailbox.watch_state_num, 3);
     assert_eq!(count(), before + 3, "a watch signal checks in");
+}
+
+#[test]
+fn a_switched_off_relay_is_learned_at_check_in_and_asked_again_every_run() {
+    let (relay, fake) = fake_relay();
+    let phone = Phone::new();
+    registered(&phone, &relay, 1_000);
+    let run = |now: u64| alerts(&phone, &relay, now).run(Reason::Background).expect("run");
+    let off = || alerts(&phone, &relay, 0).load().expect("read").expect("state").alerts_off;
+    let later = 1_000 + CHECKIN_INTERVAL_SECS;
+
+    fake.lock().unwrap().alerts_off = true;
+    run(later);
+    assert!(off());
+
+    fake.lock().unwrap().alerts_off = false;
+    run(later + 1);
+    assert!(!off());
+    run(later + 2);
+    assert_eq!(requests(&fake, "POST", "/checkin").len(), 2);
 }
 
 #[test]

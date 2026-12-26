@@ -2145,10 +2145,11 @@ const OLD_RULE_DELETE: &str = "mutation_type = 'delete' AND calendar_event_id IS
         AND f.path = pending_mutations.folder_path AND f.folder_type = 'trash')";
 
 /// Turns a still-queued old rule delete into a move to Trash. Without a Trash
-/// folder the intent is dropped, so the next sync shows the message again.
+/// folder, or when a move of the same message is already queued, the delete is
+/// dropped, so it never expunges.
 fn keep_old_rule_deletes(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(&format!(
-        "UPDATE pending_mutations SET mutation_type = 'move', target_folder =
+        "UPDATE OR IGNORE pending_mutations SET mutation_type = 'move', target_folder =
             (SELECT t.path FROM folders t WHERE t.account_id = pending_mutations.account_id
                 AND t.folder_type = 'trash' LIMIT 1)
          WHERE {OLD_RULE_DELETE} AND EXISTS (SELECT 1 FROM folders t

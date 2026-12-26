@@ -16,7 +16,7 @@
           "aps": {
             "alert": {
               "title": "Ferryx",
-              "body": "Ferryx를 열어 메일 알림을 확인하세요"
+              "loc-key": "mail_attention_body"
             },
             "sound": "default"
           },
@@ -27,9 +27,7 @@
       },
       "fcm": {
         "data": {
-          "kind": "attention-notice",
-          "title": "Ferryx",
-          "body": "Ferryx를 열어 메일 알림을 확인하세요"
+          "kind": "attention-notice"
         },
         "android": {
           "priority": "HIGH",

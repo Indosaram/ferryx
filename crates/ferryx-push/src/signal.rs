@@ -11,8 +11,10 @@ const DAY_SECS: u64 = 24 * 60 * 60;
 const REGISTRATION_SECS: u64 = 10 * 60;
 const PULSE_SECS: u64 = 30 * 60;
 const ALERT_TITLE: &str = "Ferryx";
-const NEW_MAIL_BODY: &str = "새 메일이 있습니다";
-const ATTENTION_BODY: &str = "Ferryx를 열어 메일 알림을 확인하세요";
+// Alert text is never sent as words: the relay does not know the phone's language, so it names
+// keys the app ships in `Localizable.strings` (iOS) and `mail_strings.xml` (Android).
+const NEW_MAIL_LOC_KEY: &str = "mail_new_body";
+const ATTENTION_LOC_KEY: &str = "mail_attention_body";
 
 /// What the phone has to do about one mailbox's provider subscription or server watch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,12 +143,12 @@ impl MailSignal {
         let mut aps = match ios {
             Ios::Background => json!({ "content-available": 1 }),
             Ios::Mutable => json!({
-                "alert": { "title": ALERT_TITLE, "body": NEW_MAIL_BODY },
+                "alert": { "title": ALERT_TITLE, "loc-key": NEW_MAIL_LOC_KEY },
                 "sound": "default",
                 "mutable-content": 1,
             }),
             Ios::Visible => json!({
-                "alert": { "title": ALERT_TITLE, "body": ATTENTION_BODY },
+                "alert": { "title": ALERT_TITLE, "loc-key": ATTENTION_LOC_KEY },
                 "sound": "default",
             }),
         };
@@ -205,18 +207,11 @@ impl MailSignal {
                 other => (key, Value::String(other.to_string())),
             })
             .collect();
-        match self {
-            // Serialized from the struct so the string's field order is stable.
-            Self::SealedEnvelope { envelope } => {
-                let text = serde_json::to_string(envelope)
-                    .expect("an envelope of strings and integers serializes");
-                data.insert("envelope".into(), Value::String(text));
-            }
-            Self::AttentionNotice => {
-                data.insert("title".into(), json!(ALERT_TITLE));
-                data.insert("body".into(), json!(ATTENTION_BODY));
-            }
-            _ => {}
+        // Serialized from the struct so the string's field order is stable.
+        if let Self::SealedEnvelope { envelope } = self {
+            let text = serde_json::to_string(envelope)
+                .expect("an envelope of strings and integers serializes");
+            data.insert("envelope".into(), Value::String(text));
         }
         let mut android = json!({
             "priority": if self.android_high_priority() { "HIGH" } else { "NORMAL" },

@@ -8,17 +8,49 @@ on:
     branches:
       - "ci/mobile-mail-*"
   workflow_dispatch:
+    inputs:
+      base:
+        description: Revision the app size is compared with (default: where this one left main)
+        required: false
 
 permissions:
   contents: read
 
 jobs:
+  base:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.base.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: base
+        env:
+          REQUESTED: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+          if [ -n "$REQUESTED" ]; then
+            sha=$(git rev-parse --verify "$REQUESTED^{commit}" || git rev-parse --verify "origin/$REQUESTED^{commit}")
+          else
+            sha=$(git merge-base origin/main HEAD)
+            # On main itself the change is that of the last commit.
+            [ "$sha" != "$(git rev-parse HEAD)" ] || sha=$(git rev-parse HEAD^)
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   ios:
+    needs: base
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [head, base]
     runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.build == 'base' && needs.base.outputs.sha || github.sha }}
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -36,11 +68,13 @@ jobs:
           bun install --frozen-lockfile
           bun install --cwd ui --frozen-lockfile
       - name: Release policy and patch tests
+        if: matrix.build == 'head'
         run: |
           set -euo pipefail
           bun scripts/release-workflow-policy.mjs
           bun test mobile/scripts
       - name: Run listed Swift native tests
+        if: matrix.build == 'head'
         run: bun mobile/scripts/native-tests.mjs swift
       - name: Build the unsigned iOS apps
         run: |
@@ -61,15 +95,21 @@ jobs:
           cat "$RUNNER_TEMP/ios-app-size.txt" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: ios-app-size
+          name: ios-app-size-${{ matrix.build }}
           path: ${{ runner.temp }}/ios-app-size.txt
 
   android:
+    needs: base
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [head, base]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.build == 'base' && needs.base.outputs.sha || github.sha }}
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -94,6 +134,7 @@ jobs:
           bun install --frozen-lockfile
           bun install --cwd ui --frozen-lockfile
       - name: Run listed Kotlin native tests
+        if: matrix.build == 'head'
         run: bun mobile/scripts/native-tests.mjs kotlin
       - name: Build the unsigned Android app
         run: |
@@ -113,5 +154,32 @@ jobs:
           cat "$RUNNER_TEMP/android-app-size.txt" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: android-app-size
+          name: android-app-size-${{ matrix.build }}
           path: ${{ runner.temp }}/android-app-size.txt
+
+  app-size-change:
+    needs: [base, ios, android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-app-size-*"
+          path: sizes
+      - name: Record app size change
+        env:
+          BASE: ${{ needs.base.outputs.sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### App size change against $BASE"
+            bun mobile/scripts/app-size-change.mjs KiB sizes/ios-app-size-base/ios-app-size.txt sizes/ios-app-size-head/ios-app-size.txt
+            echo
+            bun mobile/scripts/app-size-change.mjs bytes sizes/android-app-size-base/android-app-size.txt sizes/android-app-size-head/android-app-size.txt
+          } | tee app-size-change.md
+          cat app-size-change.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-size-change
+          path: app-size-change.md

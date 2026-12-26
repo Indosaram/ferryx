@@ -6,7 +6,7 @@ use std::time::Duration;
 use ferryx_mail_seal::Credentials;
 
 use crate::line::Lines;
-use crate::net::{dial, CheckError, Net, Security};
+use crate::net::{dial, CheckError, Login, Net, Security};
 use crate::policy::Position;
 
 /// What one reply may hold before the server is given up on.
@@ -47,6 +47,7 @@ impl Imap {
         net: &dyn Net,
         credentials: &Credentials,
         security: Security,
+        login: &mut Login,
     ) -> Result<Self, CheckError> {
         let stream = dial(net, &credentials.host, credentials.port).await?;
         let stream = match security {
@@ -70,7 +71,7 @@ impl Imap {
             let plain = session.lines.into_stream()?;
             session.lines = Lines::new(net.tls(plain, &credentials.host).await?);
         }
-        session.login(credentials).await?;
+        session.login(credentials, login).await?;
         let (status, lines) = session.command("CAPABILITY").await?;
         session.idle = matches!(status, Status::Ok)
             && lines.iter().any(|line| {
@@ -127,7 +128,11 @@ impl Imap {
     }
 
     /// Sends the name and password as literals, so no character in them needs quoting.
-    async fn login(&mut self, credentials: &Credentials) -> Result<(), CheckError> {
+    async fn login(
+        &mut self,
+        credentials: &Credentials,
+        login: &mut Login,
+    ) -> Result<(), CheckError> {
         let tag = self.next_tag();
         let (user, password) = (
             credentials.username.as_bytes(),
@@ -142,10 +147,17 @@ impl Imap {
             .send(format!(" {{{}}}\r\n", password.len()).as_bytes())
             .await?;
         self.continuation(&tag).await?;
+        // From here a BYE, a broken connection or silence may be the server's verdict.
+        *login = Login::Unanswered;
         self.lines.send(password).await?;
         self.lines.send(b"\r\n").await?;
-        match self.completion(&tag).await?.0 {
-            Status::Ok => Ok(()),
+        let status = self.completion(&tag).await?.0;
+        *login = Login::NotSent;
+        match status {
+            Status::Ok => {
+                *login = Login::Accepted;
+                Ok(())
+            }
             Status::No(reply) if is_temporary(&reply) => Err(CheckError::Refused),
             Status::No(_) => Err(CheckError::Rejected),
         }

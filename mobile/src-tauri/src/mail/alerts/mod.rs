@@ -1,7 +1,7 @@
 //! The phone's side of the relay's content-free mail alert registry: one Ed25519 identity per
 //! installation, its registration, signed requests, check-ins, mailboxes and the deletions that
-//! still have to reach the relay. Nothing here blocks mail use: a failure is kept as
-//! [`AlertsStatus::Unavailable`] and retried on the next run.
+//! still have to reach the relay. Nothing here blocks mail use: a failure is kept and retried on the
+//! next run.
 //!
 //! All operations block on the keystore, the disk and the network.
 
@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 pub use client::Relay;
 
-use super::commands::{blocking, MailCommandError, MailHost};
+use super::commands::MailHost;
 use super::keystore::{self, MailPlatform};
 use crate::push::hook::HookOutcome;
 use crate::push::registration::TokenStore;
@@ -90,8 +90,9 @@ impl std::fmt::Display for AlertsError {
 
 impl std::error::Error for AlertsError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
+/// Where this phone's relay registration stands; the registration tests read it.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertsStatus {
     /// Alerts were never turned on, or the last mailbox was removed.
     Off,
@@ -164,6 +165,8 @@ struct State {
     confirmed_token: Option<String>,
     pending: Option<Pending>,
     last_checkin: Option<u64>,
+    /// The last check-in said the relay sends nothing now; checks in every run until it does.
+    alerts_off: bool,
     /// The next check-in ignores the 6 hour limit.
     force: bool,
     /// An attention notice arrived; checks in until a foreground run did.
@@ -191,6 +194,7 @@ impl State {
         self.confirmed_token = None;
         self.pending = None;
         self.last_checkin = None;
+        self.alerts_off = false;
     }
 
     fn queue_deletion(&mut self, account_id: &str) {
@@ -211,6 +215,7 @@ impl State {
     fn checkin_due(&self, now: u64) -> bool {
         self.force
             || self.attention
+            || self.alerts_off
             || self.last_checkin.is_none_or(|last| {
                 now.checked_sub(last)
                     .is_none_or(|age| age >= CHECKIN_INTERVAL_SECS)
@@ -536,6 +541,8 @@ impl<'a> Alerts<'a> {
         state.confirmed_token = Some(pending.token);
         state.pending = None;
         state.last_checkin = Some(self.now);
+        // The nonce arrived as a push, so the relay sends again.
+        state.alerts_off = false;
         state.last_error = None;
         self.save(&state)?;
         CONFIRMED.notify_all();
@@ -620,6 +627,8 @@ impl<'a> Alerts<'a> {
             true
         });
         state.last_checkin = Some(self.now);
+        // Absent from a relay that predates the field.
+        state.alerts_off = reply.body["alertsOff"].as_bool().unwrap_or(false);
         state.force = false;
         if foreground {
             state.attention = false;
@@ -853,6 +862,7 @@ impl<'a> Alerts<'a> {
             .is_some_and(|state| state.deletions.iter().any(|d| d.account_id == account_id)))
     }
 
+    #[cfg(test)]
     pub fn status(&self) -> Result<AlertsStatus, AlertsError> {
         let Some(state) = self.load()?.filter(|state| state.wanted) else {
             return Ok(AlertsStatus::Off);
@@ -922,6 +932,14 @@ pub(crate) fn account_removed(mail: &MailHost, account_id: &str) {
     });
 }
 
+/// A thread was muted or unmuted, or a rule changed: the native alert code gets the new list.
+pub(crate) fn decisions_changed(mail: &MailHost) {
+    removed(mail, |alerts| {
+        alerts.publish_extension();
+        Ok(())
+    });
+}
+
 /// An account was edited: a changed password is uploaded again while fast alerts are on.
 pub(crate) fn account_changed(mail: &MailHost) {
     removed(mail, |alerts| {
@@ -946,7 +964,7 @@ fn removed(
 ) {
     match mail.platform() {
         Ok(platform) => spawn(platform, work),
-        Err(error) => eprintln!("the mail alert deletion was not queued: {error}"),
+        Err(error) => eprintln!("the mail alert work was not queued: {error}"),
     }
 }
 
@@ -1054,21 +1072,4 @@ pub(crate) fn after_hook(
             .until(deadline)
             .maintain_fast(&fast::FastSources::store());
     }
-}
-
-/// Whether alerts work on this phone, for the settings screens.
-#[tauri::command]
-pub async fn cmd_mail_alerts_status(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<AlertsStatus, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        let platform = host.platform()?;
-        Alerts::new(platform.as_ref(), Relay::from_build())
-            .status()
-            .map_err(|error| MailCommandError::new(&error.code(), error.to_string()))
-    })
-    .await
 }

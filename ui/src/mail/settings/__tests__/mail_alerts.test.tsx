@@ -27,6 +27,8 @@ function fakeApi(...overviews: AlertOverview[]) {
   let shown = 0;
   return {
     overview: vi.fn(async () => overviews[Math.min(shown++, overviews.length - 1)]),
+    delivery: vi.fn<MailAlertsApi["delivery"]>(async () => ({ bestEffort: false, accountIds: [], lateAccountIds: [] })),
+    attention: vi.fn<MailAlertsApi["attention"]>(async () => []),
     set: vi.fn<MailAlertsApi["set"]>(async () => ({ problem: null, revokedHandle: null })),
     requestPermission: vi.fn(async () => {}),
     openSettings: vi.fn(async () => {}),
@@ -83,10 +85,22 @@ describe("mail alert settings", () => {
     ["bestEffort", "computerLost", "Best effort: may be late or missing"],
     ["bestEffort", "computerPending", "Best effort: may be late or missing"],
     ["unavailable", "permission", "Unavailable"],
+    ["unavailable", "alertsSwitchedOff", "Unavailable"],
   ] as const)("shows %s (%s)", async (state, reason, label) => {
     mount(fakeApi(overview([account({ state, reason, computer: { key: "paired:m", label: "Studio", handle: null } })])));
     expect(await screen.findByTestId("mail-alerts-state")).toHaveTextContent(label);
     if (reason) expect(screen.getByTestId("mail-alerts-reason").textContent).not.toContain("mailAlerts.");
+  });
+
+  it("names the accounts Android made best effort and the ones waiting for the user", async () => {
+    const api = fakeApi(overview([account(), account({ accountId: "b", email: "lee@example.com" })]));
+    api.delivery.mockResolvedValue({ bestEffort: true, accountIds: ["a"], lateAccountIds: [] });
+    api.attention.mockResolvedValue(["b"]);
+    mount(api);
+    const late = await screen.findByTestId("mail-alerts-downgraded");
+    expect(late).toHaveTextContent("kim@example.com");
+    expect(late).not.toHaveTextContent("lee@example.com");
+    expect(screen.getByTestId("mail-alerts-attention")).toHaveTextContent("lee@example.com");
   });
 
   it("names the system action when notifications are denied, and only then", async () => {

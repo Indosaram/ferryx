@@ -49,6 +49,8 @@ pub struct Record {
     pub state: WatchState,
     pub position: Option<Position>,
     pub failing_since: Option<u64>,
+    /// When a login got no answer about the password. The next such login is the last.
+    pub unanswered_at: Option<u64>,
     pub last_checkin: u64,
     /// False once the password was discarded because it must not be tried again.
     pub has_credentials: bool,
@@ -67,7 +69,7 @@ pub struct NewRecord<'a> {
 pub struct Store(Mutex<Connection>);
 
 const RECORD_COLUMNS: &str = "handle, device_id, version, protocol, naver, state, position, \
-     failing_since, last_checkin, sealed IS NOT NULL";
+     failing_since, last_checkin, sealed IS NOT NULL, unanswered_at";
 
 fn protocol_name(protocol: Protocol) -> &'static str {
     match protocol {
@@ -98,6 +100,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Record> {
         failing_since: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
         last_checkin: row.get::<_, i64>(8)? as u64,
         has_credentials: row.get(9)?,
+        unanswered_at: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
     })
 }
 
@@ -120,6 +123,7 @@ impl Store {
                  dirty INTEGER NOT NULL DEFAULT 0,
                  position TEXT,
                  failing_since INTEGER,
+                 unanswered_at INTEGER,
                  last_checkin INTEGER NOT NULL
              );
              -- Outlives its record, so a deleted mailbox cannot be replayed from an old envelope.
@@ -170,7 +174,7 @@ impl Store {
                  position = CASE WHEN protocol = excluded.protocol THEN position END,
                  protocol = excluded.protocol, naver = excluded.naver,
                  wrapped_key = excluded.wrapped_key, sealed = excluded.sealed,
-                 state = 'active', dirty = 0, failing_since = NULL,
+                 state = 'active', dirty = 0, failing_since = NULL, unanswered_at = NULL,
                  last_checkin = excluded.last_checkin",
             params![
                 new.handle,
@@ -271,6 +275,19 @@ impl Store {
         self.0.lock().execute(
             "UPDATE watches SET failing_since = ?3 WHERE handle = ?1 AND version = ?2",
             params![handle, version as i64, since.map(|v| v as i64)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_unanswered_at(
+        &self,
+        handle: &str,
+        version: u64,
+        at: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        self.0.lock().execute(
+            "UPDATE watches SET unanswered_at = ?3 WHERE handle = ?1 AND version = ?2",
+            params![handle, version as i64, at.map(|v| v as i64)],
         )?;
         Ok(())
     }

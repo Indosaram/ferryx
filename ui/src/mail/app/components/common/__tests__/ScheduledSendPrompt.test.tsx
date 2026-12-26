@@ -4,7 +4,9 @@ import { getMailTransport, setMailTransport, type MailTransport } from "../../..
 import { captureMailLink, takeScheduledTap } from "../../../scheduled_link";
 import { announceScheduleChanged, scheduleMode } from "../../../scheduled_confirm";
 import type { SendLaterItem } from "../../../types";
-import { ScheduledSendPrompt } from "../ScheduledSendPrompt";
+import { MailPaneVisibleContext } from "../../../pane_scope";
+import type { PhoneMail } from "../../../scheduled_confirm";
+import { ScheduledSendPrompt, ShellScheduledSendPrompt } from "../ScheduledSendPrompt";
 
 const { api, toast } = vi.hoisted(() => ({
   api: {
@@ -17,7 +19,7 @@ const { api, toast } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../../api", () => api);
-vi.mock("../../ui/Toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("../../ui/Toast", () => ({ useToast: () => ({ toast }), Toaster: () => null }));
 
 const NOW = new Date("2026-09-05T12:00:00Z");
 
@@ -149,6 +151,42 @@ describe("ScheduledSendPrompt", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(seen).toEqual(["mobile", "mobile"]);
+  });
+
+  it("prompts at the due time outside Mail from this phone's store, binding nothing", async () => {
+    setMailTransport(null);
+    const seen: (string | undefined)[] = [];
+    api.listScheduledSends.mockImplementation(async () => {
+      seen.push(getMailTransport().kind);
+      return [row("s1", "2026-09-05T12:01:00Z")];
+    });
+    render(<ShellScheduledSendPrompt mail={phone as PhoneMail} computer={null} />);
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(screen.getByText("body s1")).toBeInTheDocument();
+    expect(seen).toEqual(["mobile"]);
+    expect(getMailTransport().kind).toBe("tauri");
+  });
+
+  it("leaves a notification tap to the mail view", async () => {
+    api.listScheduledSends.mockResolvedValue([row("s1", "2026-09-05T13:00:00Z")]);
+    captureMailLink("/?panel=mail&scheduled=s1");
+    render(<ShellScheduledSendPrompt mail={phone as PhoneMail} computer={null} />);
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(takeScheduledTap()).toBe("s1");
+  });
+
+  it("stays out of the way while its mail pane is hidden", async () => {
+    api.listScheduledSends.mockResolvedValue([row("s1", "2026-09-05T11:00:00Z")]);
+    render(
+      <MailPaneVisibleContext.Provider value={false}>
+        <ScheduledSendPrompt refreshKey={0} />
+      </MailPaneVisibleContext.Provider>,
+    );
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("never offers an uncertain or auto row", async () => {

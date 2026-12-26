@@ -103,7 +103,7 @@ pub(crate) fn from_config(config: &MailboxConfig) -> Result<Box<dyn MailboxBacke
     ))))
 }
 
-/// Succeeds when the password opens the mailbox at \`url\`. Blocking.
+/// Succeeds when the password opens the mailbox at `url`. Blocking.
 pub(crate) fn verify_access(url: &str, username: &str, password: &str) -> Result<(), AppError> {
     let url = server_url(url)?;
     EwsBackend::new(Session::new(
@@ -236,7 +236,7 @@ fn envelope(item: Node<'_, '_>) -> (String, ImapEnvelope) {
     (received, envelope)
 }
 
-/// The item a successful per-item result carries; \`None\` when the server no longer has it.
+/// The item a successful per-item result carries; `None` when the server no longer has it.
 fn result_item<'a, 'input>(
     message: Node<'a, 'input>,
 ) -> Result<Option<Node<'a, 'input>>, AppError> {
@@ -303,7 +303,7 @@ fn read_response(response: &EwsResponse) -> Result<String, AppError> {
     }
 }
 
-/// The address inside \`Name <address>\`.
+/// The address inside `Name <address>`.
 fn bare_address(recipient: &str) -> &str {
     recipient
         .rsplit_once('<')
@@ -336,7 +336,7 @@ impl<T: EwsTransport> EwsBackend<T> {
         read_response(&response)
     }
 
-    /// Runs a change whose every result must succeed, except those \`ignored\`.
+    /// Runs a change whose every result must succeed, except those `ignored`.
     fn change(&mut self, operation: &str, ignored: Option<&str>) -> Result<(), AppError> {
         let text = self.call(operation)?;
         let document = soap::parse(&text)?;
@@ -540,7 +540,7 @@ impl<T: EwsTransport> EwsBackend<T> {
             .ok_or_else(|| AppError::NotFound(format!("mail folder {}", split_path(path).1)))
     }
 
-    /// Every change since \`state\`, or \`None\` when the server no longer accepts it.
+    /// Every change since `state`, or `None` when the server no longer accepts it.
     fn sync_items(
         &mut self,
         folder_id: &str,

@@ -58,6 +58,8 @@ struct State {
     idle: bool,
     refuse: bool,
     in_use: bool,
+    /// How many of the next passwords are answered with no verdict: BYE, then a disconnect.
+    cut_logins: usize,
     logins: usize,
     connections: usize,
     commands: Vec<String>,
@@ -77,6 +79,17 @@ pub struct ServerHandle {
     connected: tokio::sync::Mutex<mpsc::UnboundedReceiver<Instant>>,
     checked: tokio::sync::Mutex<mpsc::UnboundedReceiver<Instant>>,
     idling: tokio::sync::Mutex<mpsc::UnboundedReceiver<Instant>>,
+}
+
+impl Server {
+    /// Counts the password just received; true when it gets no answer.
+    fn cut_login(&self) -> bool {
+        let mut state = self.state.lock();
+        state.logins += 1;
+        let cut = state.cut_logins > 0;
+        state.cut_logins = state.cut_logins.saturating_sub(1);
+        cut
+    }
 }
 
 async fn next<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> T {
@@ -102,6 +115,7 @@ impl ServerHandle {
                 idle: true,
                 refuse: false,
                 in_use: false,
+                cut_logins: 0,
                 logins: 0,
                 connections: 0,
                 commands: Vec::new(),
@@ -149,6 +163,10 @@ impl ServerHandle {
 
     pub fn set_in_use(&self, in_use: bool) {
         self.server.state.lock().in_use = in_use;
+    }
+
+    pub fn cut_logins(&self, count: usize) {
+        self.server.state.lock().cut_logins = count;
     }
 
     pub fn drop_connections(&self) {
@@ -247,11 +265,10 @@ async fn serve_imap(server: &Server, stream: tokio::io::DuplexStream) -> io::Res
                 let rest = read_line(&mut reader).await?;
                 let password = literal(&mut reader, &rest).await?;
                 read_line(&mut reader).await?;
-                let accepted = {
-                    let mut state = server.state.lock();
-                    state.logins += 1;
-                    state.password == password
-                };
+                if server.cut_login() {
+                    return write(&mut reader, "* BYE closing\r\n").await;
+                }
+                let accepted = server.state.lock().password == password;
                 if !accepted {
                     write(&mut reader, &format!("{tag} NO [AUTHENTICATIONFAILED] no\r\n")).await?;
                     continue;
@@ -304,10 +321,12 @@ async fn serve_pop3(server: &Server, stream: tokio::io::DuplexStream) -> io::Res
         let line = read_line(&mut reader).await?;
         let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
         server.state.lock().commands.push(command.to_string());
+        if command == "PASS" && server.cut_login() {
+            return Ok(());
+        }
         let reply = match command {
             "PASS" => {
-                let mut state = server.state.lock();
-                state.logins += 1;
+                let state = server.state.lock();
                 if state.in_use {
                     "-ERR [IN-USE] maildrop locked\r\n".to_string()
                 } else if state.password == argument {

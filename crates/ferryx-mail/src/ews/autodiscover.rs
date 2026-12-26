@@ -82,7 +82,7 @@ fn domain_of(email: &str) -> Result<String, AppError> {
     Ok(domain)
 }
 
-/// The addresses asked for \`email\`'s domain.
+/// The addresses asked for `email`'s domain.
 fn candidates(domain: &str) -> [String; 2] {
     [
         format!("https://autodiscover.{domain}{PATH}"),
@@ -94,7 +94,7 @@ fn candidates(domain: &str) -> [String; 2] {
 #[derive(Clone, Deserialize)]
 pub struct DiscoverRequest {
     pub email: String,
-    /// \`DOMAIN\user\` or a user principal name; the address when absent.
+    /// `DOMAIN\user` or a user principal name; the address when absent.
     #[serde(default)]
     pub username: Option<String>,
     pub password: String,
@@ -137,7 +137,7 @@ fn redirect_to_url(location: &str) -> Result<Discovery, AppError> {
     })
 }
 
-/// The answer of one address; \`None\` when it has nothing to say about this mailbox.
+/// The answer of one address; `None` when it has nothing to say about this mailbox.
 fn parse_answer(body: &[u8]) -> Result<Option<Discovery>, AppError> {
     // A web page or other non-XML at one address does not end the search.
     let Ok(text) = soap::text_of(body) else {

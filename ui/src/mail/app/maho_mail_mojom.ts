@@ -1,5 +1,7 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
+import type { MailErrorInfo } from "./mail_errors";
+
 export interface MailHandlerResult {
   readonly ok: boolean;
   readonly resultJson: string;
@@ -87,7 +89,7 @@ export declare class PageHandlerRemote {
   probeServerCertificate(paramsJson: string): Promise<MailHandlerResult>;
   deleteAccount(accountId: string): Promise<MailHandlerResult>;
   oAuthStartUrl(provider: string, clientId: string, redirectUri: string): Promise<MailHandlerResult>;
-  beginOAuth(provider: string, reauthorizeAccountId: string): Promise<{ ok: boolean; errorJson: string; state: string }>;
+  beginOAuth(provider: string, reauthorizeAccountId: string): Promise<{ ok: boolean; errorJson: string; state: string; error?: MailErrorInfo }>;
   oAuthComplete(state: string, code: string): Promise<MailHandlerResult>;
   reconnectAccount(accountId: string): Promise<MailHandlerResult>;
   cancelOAuth(state: string): Promise<{ accepted: boolean }>;

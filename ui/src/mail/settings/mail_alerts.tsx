@@ -9,6 +9,7 @@ import { Button } from "../common/ui/button";
 import {
   AlertComputerContext,
   type AccountAlert,
+  type AlertDelivery,
   type AlertMode,
   type AlertOverview,
   type AlertPreview,
@@ -57,6 +58,8 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
   const computer = useContext(AlertComputerContext);
   const [overview, setOverview] = useState<AlertOverview | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [delivery, setDelivery] = useState<AlertDelivery | null>(null);
+  const [attention, setAttention] = useState<readonly string[]>([]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ accountId: string; code: string } | null>(null);
   const sequenceRef = useRef(0);
@@ -70,6 +73,19 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
       if (sequence !== sequenceRef.current) return;
       setOverview(next);
       setLoadFailed(false);
+      // After the overview, which first follows settings another device changed. Either of these
+      // failing only leaves its own notice out.
+      const unknown = (error: unknown) => {
+        console.warn("[mail] alert delivery status failed", error);
+        return null;
+      };
+      const [delivered, waiting] = await Promise.all([
+        api.delivery().catch(unknown),
+        api.attention().catch(unknown),
+      ]);
+      if (sequence !== sequenceRef.current) return;
+      setDelivery(delivered);
+      setAttention(waiting ?? []);
     } catch (error) {
       console.warn("[mail] alert status failed", error);
       if (sequence === sequenceRef.current) setLoadFailed(true);
@@ -208,6 +224,12 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
       ? t(`mailAlerts.problem.${code}`, { computer: computer?.label ?? "" })
       : t("mailAlerts.problem.other", { code });
 
+  const emailsOf = (ids: readonly string[]) =>
+    overview.accounts.filter((account) => account.mode !== "off" && ids.includes(account.accountId))
+      .map((account) => account.email).join(", ");
+  const downgraded = delivery?.bestEffort ? emailsOf(delivery.accountIds) : "";
+  const waitingForUser = emailsOf(attention);
+
   return (
     <PaneShell pane={pane}>
       <div className="space-y-6" data-mail-pane="alerts">
@@ -223,6 +245,16 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
               </Button>
             </div>
           </div>
+        ) : null}
+        {downgraded ? (
+          <p data-testid="mail-alerts-downgraded" className="rounded-xl border border-border/60 bg-card/60 p-4 text-sm">
+            {t("mailAlerts.delivery.downgraded", { accounts: downgraded })}
+          </p>
+        ) : null}
+        {waitingForUser ? (
+          <p data-testid="mail-alerts-attention" role="status" className="rounded-xl border border-border/60 bg-card/60 p-4 text-sm">
+            {t("mailAlerts.delivery.attention", { accounts: waitingForUser })}
+          </p>
         ) : null}
         {overview.removedPending ? <p className="text-xs leading-5 text-muted-foreground">{t("mailAlerts.removalPending")}</p> : null}
         {problem && !problem.accountId ? <p role="alert" className="text-sm text-destructive">{failureText(problem.code)}</p> : null}

@@ -40,6 +40,8 @@ function mount(shown: AccountAlert, platform: AlertOverview["platform"] = "andro
   const setFast = vi.fn<MailAlertsApi["setFast"]>(async () => ({ problem: null, revokedHandle: null }));
   const api = {
     overview: vi.fn(async () => ({ permission: true, platform, filtering: false, accounts: [shown] })),
+    delivery: vi.fn(async () => ({ bestEffort: false, accountIds: [], lateAccountIds: [] })),
+    attention: vi.fn(async () => []),
     setFast,
   } as unknown as MailAlertsApi;
   render(<MailAlertsPane pane={pane} api={api} />);

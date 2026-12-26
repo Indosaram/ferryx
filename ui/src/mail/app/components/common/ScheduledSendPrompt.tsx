@@ -2,15 +2,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import type { SendLaterChange, SendLaterItem } from "../../types";
+import "../../theme/app.css";
 import { announceScheduleChanged, phoneMail, phoneScheduleNotice, SCHEDULE_CHANGED_EVENT, type PhoneMail } from "../../scheduled_confirm";
 import { SCHEDULED_TAP_EVENT, takeScheduledTap } from "../../scheduled_link";
-import { pinMailApi } from "../../../shellTransport";
-import { useToast } from "../ui/Toast";
+import { pinMailApi, pinMailTransport } from "../../../shellTransport";
+import { MailToasterIdContext, useMailPaneVisible } from "../../pane_scope";
+import { Toaster, useToast } from "../ui/Toast";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { mailErrorMessage } from "../../mail_errors";
 import { SchedulePicker } from "./SchedulePicker";
 import { useHandoffToast } from "./ScheduleHandoffPanel";
-import { handOffSchedule, useHandoffAccounts, useScheduleComputer } from "../../schedule_handoff";
+import { handOffSchedule, ScheduleComputerContext, useHandoffAccounts, useScheduleComputer, type ScheduleComputer } from "../../schedule_handoff";
 
 /** setTimeout's largest delay. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -21,7 +23,25 @@ const MAX_TIMER_MS = 2_147_483_647;
  */
 export function ScheduledSendPrompt({ refreshKey }: { readonly refreshKey: number }) {
   const mail = phoneMail();
-  return mail ? <PhonePrompt mail={mail} refreshKey={refreshKey} /> : null;
+  return mail ? <PhonePrompt mail={mail} refreshKey={refreshKey} takesTaps /> : null;
+}
+
+/**
+ * The same prompt while the phone app is open outside Mail. It reads this phone's store without
+ * binding it for the rest of the app. A notification tap is left to Mail, which the tap opens.
+ */
+export function ShellScheduledSendPrompt({ mail, computer }: {
+  readonly mail: PhoneMail;
+  readonly computer: ScheduleComputer | null;
+}) {
+  return (
+    <ScheduleComputerContext.Provider value={computer}>
+      <MailToasterIdContext.Provider value="ferryx-mail-due">
+        <PhonePrompt mail={mail} refreshKey={0} takesTaps={false} />
+        <Toaster richColors />
+      </MailToasterIdContext.Provider>
+    </ScheduleComputerContext.Provider>
+  );
 }
 
 function recipients(json: string): string {
@@ -33,13 +53,19 @@ function recipients(json: string): string {
   }
 }
 
-function PhonePrompt({ mail, refreshKey }: { readonly mail: PhoneMail; readonly refreshKey: number }) {
+function PhonePrompt({ mail, refreshKey, takesTaps }: {
+  readonly mail: PhoneMail;
+  readonly refreshKey: number;
+  readonly takesTaps: boolean;
+}) {
   const { t } = useTranslation();
   const { toast } = useToast();
   // This store's rows only: a load that finishes after a source switch must not read another
   // store and withdraw this phone's notifications.
-  const [source] = useState(() => pinMailApi(api));
+  const [source] = useState(() => pinMailApi(api, pinMailTransport(mail)));
   const [local] = useState(() => mail);
+  // A hidden mail pane stays mounted; the shell's prompt is the one in front then.
+  const visible = useMailPaneVisible();
   const computer = useScheduleComputer();
   const eligible = useHandoffAccounts(local, computer);
   const reportHandoff = useHandoffToast();
@@ -95,13 +121,14 @@ function PhonePrompt({ mail, refreshKey }: { readonly mail: PhoneMail; readonly 
       warnedRef.current = false;
       reload();
     };
-    const visible = () => {
+    const shown = () => {
       if (document.visibilityState !== "visible") return;
       // "Later" lasts until the next open.
       setDismissed(new Set());
       reload();
     };
     const tap = () => {
+      if (!takesTaps) return;
       const id = takeScheduledTap();
       if (!id) return;
       setTapped(id);
@@ -110,15 +137,15 @@ function PhonePrompt({ mail, refreshKey }: { readonly mail: PhoneMail; readonly 
     };
     window.addEventListener(SCHEDULE_CHANGED_EVENT, changed);
     window.addEventListener(SCHEDULED_TAP_EVENT, tap);
-    document.addEventListener("visibilitychange", visible);
+    document.addEventListener("visibilitychange", shown);
     // A tap that started the app arrived before this mounted.
     tap();
     return () => {
       window.removeEventListener(SCHEDULE_CHANGED_EVENT, changed);
       window.removeEventListener(SCHEDULED_TAP_EVENT, tap);
-      document.removeEventListener("visibilitychange", visible);
+      document.removeEventListener("visibilitychange", shown);
     };
-  }, [reload]);
+  }, [reload, takesTaps]);
 
   useEffect(() => {
     const upcoming = items.map((item) => new Date(item.scheduled_at).getTime()).filter((at) => at > now);
@@ -131,7 +158,7 @@ function PhonePrompt({ mail, refreshKey }: { readonly mail: PhoneMail; readonly 
     (item) => !dismissed.has(item.id) && (item.id === tapped || new Date(item.scheduled_at).getTime() <= now),
   );
   const current = due.find((item) => item.id === tapped) ?? due[0];
-  if (!current) return null;
+  if (!current || !visible) return null;
 
   const later = () => {
     setTapped(null);

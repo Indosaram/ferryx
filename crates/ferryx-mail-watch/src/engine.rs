@@ -16,7 +16,7 @@ use tokio::time::MissedTickBehavior;
 use crate::imap::Imap;
 use crate::keys::{open_record, seal_record, KeyRing, KeyWrapper};
 use crate::limits::{self, account_key, Limits};
-use crate::net::{resolve_public, security_for, CheckError, DialError, Net};
+use crate::net::{resolve_public, security_for, CheckError, DialError, Login, Net};
 use crate::policy::{
     compare, Change, Kind, Position, Schedule, COALESCE, EXPIRY_SECS, IDLE_REFRESH,
     NAVER_GIVE_UP_SECS, UNREACHABLE_AFTER_SECS,
@@ -31,6 +31,8 @@ const SIGNAL_RETRY: Duration = Duration::from_secs(5);
 const SIGNAL_MAX_RETRY: Duration = Duration::from_secs(5 * 60);
 /// A whole check, so a server that drips or floods replies cannot hold a task forever.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The wait before the one retry of a login the server did not answer.
+const UNANSWERED_LOGIN_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
 /// Unix seconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -569,6 +571,12 @@ impl Engine {
         }
     }
 
+    async fn set_unanswered_at(&self, record: &Record, at: Option<u64>) -> Result<(), String> {
+        let (handle, version) = (record.handle.clone(), record.version);
+        self.db(move |store| store.set_unanswered_at(&handle, version, at))
+            .await
+    }
+
     /// The relay has no such mailbox or device any more, so its password is not kept either.
     async fn drop_gone(&self, record: &Record) -> Result<(), String> {
         let _changes = self.changes.lock().await;
@@ -612,6 +620,7 @@ impl Engine {
         record: &Record,
         session: &mut Option<Imap>,
         account: &mut Option<String>,
+        login: &mut Login,
     ) -> Result<Position, CheckError> {
         if let Some(imap) = session {
             return imap.examine().await;
@@ -629,9 +638,12 @@ impl Engine {
         let security =
             security_for(credentials.protocol, credentials.port).ok_or(CheckError::Refused)?;
         match credentials.protocol {
-            Protocol::Pop3 => crate::pop3::check(self.net.as_ref(), &credentials, security).await,
+            Protocol::Pop3 => {
+                crate::pop3::check(self.net.as_ref(), &credentials, security, login).await
+            }
             Protocol::Imap => {
-                let mut imap = Imap::connect(self.net.as_ref(), &credentials, security).await?;
+                let mut imap =
+                    Imap::connect(self.net.as_ref(), &credentials, security, login).await?;
                 let position = imap.examine().await?;
                 *session = Some(imap);
                 Ok(position)
@@ -644,8 +656,9 @@ impl Engine {
         record: &Record,
         session: &mut Option<Imap>,
         account: &mut Option<String>,
+        login: &mut Login,
     ) -> Result<Position, CheckError> {
-        tokio::time::timeout(CHECK_TIMEOUT, self.check(record, session, account))
+        tokio::time::timeout(CHECK_TIMEOUT, self.check(record, session, account, login))
             .await
             .unwrap_or(Err(CheckError::Unreachable))
     }
@@ -669,12 +682,38 @@ impl Engine {
         let mut session: Option<Imap> = None;
         let mut account = None;
         loop {
-            let mut position = match self.bounded_check(&record, &mut session, &mut account).await {
+            // Also after a restart, which must not bring the retry forward.
+            // Not a borrow of `session` across the wait, which would make this task unsendable.
+            let retry_of = record.unanswered_at.filter(|_| session.is_none());
+            if let Some(at) = retry_of {
+                let waited = Duration::from_secs(self.now().saturating_sub(at));
+                tokio::time::sleep(UNANSWERED_LOGIN_BACKOFF.saturating_sub(waited)).await;
+            }
+            let mut login = Login::NotSent;
+            let checked = self
+                .bounded_check(&record, &mut session, &mut account, &mut login)
+                .await;
+            if login == Login::Accepted && record.unanswered_at.take().is_some() {
+                self.set_unanswered_at(&record, None).await?;
+            }
+            let mut position = match checked {
                 Ok(position) => position,
                 Err(CheckError::Rejected) => {
                     self.count_failure(&record, account.as_deref());
                     self.give_up(&record, WatchState::LoginRejected).await;
                     return Ok(());
+                }
+                // A BYE or a disconnect in answer to the password may be how this server says it
+                // is wrong: one more try, then it counts as rejected.
+                Err(_) if login == Login::Unanswered => {
+                    self.count_failure(&record, account.as_deref());
+                    if record.unanswered_at.is_some() {
+                        self.give_up(&record, WatchState::LoginRejected).await;
+                        return Ok(());
+                    }
+                    record.unanswered_at = Some(self.now());
+                    self.set_unanswered_at(&record, record.unanswered_at).await?;
+                    continue;
                 }
                 Err(_) => {
                     session = None;
@@ -720,8 +759,9 @@ impl Engine {
                 // Naver and POP3 are checked no sooner than their interval.
                 if kind == Kind::Imap {
                     tokio::time::sleep(COALESCE).await;
+                    // The session is open, so this look sends no password.
                     match self
-                        .bounded_check(&record, &mut session, &mut account)
+                        .bounded_check(&record, &mut session, &mut account, &mut Login::NotSent)
                         .await
                     {
                         Ok(later) => position = later,
