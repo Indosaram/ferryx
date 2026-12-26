@@ -387,6 +387,20 @@ pub async fn reopen_unfinished(
         ),
         _ => format!("{adapter}:{source_message_id}"),
     };
+    reopen_answer(conn, answered_by).await
+}
+
+/// [`reopen_unfinished`] for the message `request_id` of the supervisor chat thread `thread_id`,
+/// whose turn ended. Such a turn has no owner request and never runs again.
+pub async fn reopen_unfinished_chat(
+    conn: &mut SqliteConnection,
+    thread_id: &str,
+    request_id: &str,
+) -> sqlx::Result<()> {
+    reopen_answer(conn, format!("desktop:chat:{thread_id}:{request_id}")).await
+}
+
+async fn reopen_answer(conn: &mut SqliteConnection, answered_by: String) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE supervisor_questions
             SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
@@ -412,13 +426,25 @@ pub async fn reopen_unfinished(
     Ok(())
 }
 
-/// The message that answered `question_id` went to work that already runs instead, so the
-/// question asks nothing any more.
-pub async fn supersede(pool: &SqlitePool, question_id: &str) -> Result<(), AdmissionError> {
-    sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE question_id = ?")
-        .bind(question_id)
-        .execute(pool)
-        .await?;
+/// `actor`'s message went to work that already runs, so a question it answered without admitting
+/// that question's work asks nothing any more.
+pub async fn supersede_unfinished(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+) -> Result<(), AdmissionError> {
+    sqlx::query(
+        "UPDATE supervisor_questions SET status = 'superseded'
+          WHERE owner_principal = ? AND answered_by = ? AND status = 'answered'
+            AND NOT EXISTS (
+                SELECT 1 FROM supervisor_requests r
+                 WHERE r.owner_principal = supervisor_questions.owner_principal
+                   AND r.source_adapter || ':' || r.source_message_id
+                       = supervisor_questions.answered_by)",
+    )
+    .bind(&actor.principal)
+    .bind(answer_source(actor))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

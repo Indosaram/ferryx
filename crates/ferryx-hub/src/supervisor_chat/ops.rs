@@ -306,19 +306,20 @@ pub async fn fail_interrupted_turns(pool: &SqlitePool) -> Result<u64, RequestFai
         // Read under the write lock: every claim committed before it is in the set.
         let live = serde_json::to_string(&super::in_flight_request_ids())
             .unwrap_or_else(|_| "[]".to_owned());
-        let marked = sqlx::query(
+        let marked: Vec<(String, Option<String>)> = sqlx::query_as(
             "UPDATE supervisor_chat_turns SET status = 'error', error = ?, failure_note = 1
               WHERE status = 'running'
                 AND (request_id IS NULL
-                     OR request_id NOT IN (SELECT value FROM json_each(?)))",
+                     OR request_id NOT IN (SELECT value FROM json_each(?)))
+              RETURNING thread_id, request_id",
         )
         .bind(INTERRUPTED)
         .bind(live)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *tx)
+        .await?;
+        super::reopen_unfinished_answers(&mut tx, &marked).await?;
         tx.commit().await?;
-        Ok::<u64, sqlx::Error>(marked)
+        Ok::<u64, sqlx::Error>(marked.len() as u64)
     };
     sweep
         .await

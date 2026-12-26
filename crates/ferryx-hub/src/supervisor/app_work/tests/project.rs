@@ -1098,6 +1098,74 @@ async fn a_question_answer_cut_off_before_admission_is_finished_without_a_submit
     assert_eq!(goal_target(&pool).await.0, answered.selected);
 }
 
+/// The next run of a cut-off answer sends the owner's words to a running goal instead: the work
+/// the question held is not admitted on top of it, at the end of the turn or by a later run.
+#[tokio::test]
+async fn a_cut_off_answer_that_corrects_running_work_admits_nothing_else() {
+    use crate::supervisor::questions::{answer_question, ask, QuestionDraft, QuestionOption};
+    let pool = owner_pool().await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+    let running = AppTurnGuard::begin(runtime.turns(), "req-turned1", WORK);
+    let submitted = tools
+        .handle(app(Some(running.token()), submit()))
+        .await
+        .unwrap();
+    drop(running);
+    let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+
+    let actor = APP_TURNS.actor(OWNER, "req-turned2", "1");
+    let requirements = ["done.txt contains DONE | check: command [\"cargo\",\"test\"]".to_owned()];
+    let draft = QuestionDraft {
+        work: submit_from_call(
+            "Write done.txt",
+            &requirements,
+            &[],
+            WorkerPreference::Any,
+            &actor,
+        )
+        .unwrap(),
+        supervisor_id: ensure_identity(&pool, OWNER).await.unwrap().supervisor_id,
+        owner_principal: OWNER.into(),
+        adapter: ChannelProvider::Desktop,
+        conversation_id: "app:req-turned0".into(),
+        channel_id: "app".into(),
+        thread_id: String::new(),
+        missing: "project".into(),
+    };
+    let options = [QuestionOption {
+        id: projects(&pool).await[0].0.clone(),
+        name: "ferryx".into(),
+        path: None,
+    }];
+    let (question_id, _) = ask(&pool, &draft, &options).await.unwrap();
+    // The first run got as far as marking the question answered.
+    answer_question(&pool, &actor, &question_id, "1")
+        .await
+        .unwrap()
+        .expect("option 1 answers the question");
+
+    let again = AppTurnGuard::begin(runtime.turns(), "req-turned2", "1");
+    let corrected = tools
+        .handle(app(Some(again.token()), correct(&goal_id, "Take option 1")))
+        .await
+        .unwrap();
+    assert_eq!(corrected["revision"], 2);
+    tools.finish_turn(&app_scope(), again.token()).await;
+    assert!(again.outcomes().is_empty());
+    drop(again);
+    let later = AppTurnGuard::begin(runtime.turns(), "req-turned2", "1");
+    tools.finish_turn(&app_scope(), later.token()).await;
+    assert_eq!(goals(&pool).await, 1);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+            .bind(&question_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "superseded");
+}
+
 /// Silence (a turn without question_id) leaves the open question unchanged.
 #[tokio::test]
 async fn silence_leaves_question_open() {

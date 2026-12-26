@@ -1245,6 +1245,102 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
     assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().revision, 2);
 }
 
+/// A run cut off after it marked a question answered, whose next run sends the owner's words to a
+/// running goal: the work the question held is not admitted on top of it.
+#[tokio::test]
+async fn a_cut_off_slack_answer_that_corrects_running_work_admits_nothing_else() {
+    use crate::supervisor::questions::{answer_question, ask, QuestionDraft, QuestionOption};
+    let (pool, supervisor_id, project_id) = owner_pool().await;
+    let tools = SlackWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let scope = ConversationScope {
+        project_id: None,
+        channel_key: "slack:T1:UBOT:D17:".into(),
+    };
+    let actor = |id: &str, body: &str| ActorContext {
+        principal: OWNER.into(),
+        source_adapter: ChannelProvider::Slack,
+        source_message_id: id.into(),
+        source_body: body.into(),
+        original_body: None,
+        channel_binding_id: None,
+        choices: OwnerChoices::default(),
+    };
+    let call = |turn: u64, call: WorkToolCall| WorkToolRequest {
+        engine_corrects: false,
+        request_id: "req-w".into(),
+        scope: scope.clone(),
+        turn: Some(turn),
+        call,
+    };
+    let requirements =
+        vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".to_owned()];
+    let first = TurnGuard::register(&scope, actor("D17/1.1", WORK), None);
+    let submit = WorkToolCall::Submit {
+        title: "Write result.txt".into(),
+        requirements: requirements.clone(),
+        worker: WorkerPreference::Any,
+        project: None,
+        cwd: None,
+        checks: Vec::new(),
+    };
+    let submitted = tools.handle(call(first.generation, submit)).await.unwrap();
+    drop(first);
+    let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+
+    let answer = actor("D17/1.2", "1");
+    let draft = QuestionDraft {
+        work: crate::supervisor::app_work::submit_from_call(
+            "Write done.txt",
+            &requirements,
+            &[],
+            WorkerPreference::Any,
+            &answer,
+        )
+        .unwrap(),
+        supervisor_id,
+        owner_principal: OWNER.into(),
+        adapter: ChannelProvider::Slack,
+        conversation_id: "slack:T1:UBOT:D17:".into(),
+        channel_id: "D17".into(),
+        thread_id: String::new(),
+        missing: "project".into(),
+    };
+    let options = [QuestionOption {
+        id: project_id,
+        name: "ferryx".into(),
+        path: None,
+    }];
+    let (question_id, _) = ask(&pool, &draft, &options).await.unwrap();
+    answer_question(&pool, &answer, &question_id, "1")
+        .await
+        .unwrap()
+        .expect("option 1 answers the question");
+
+    let again = TurnGuard::register(&scope, answer, None);
+    let correct = WorkToolCall::Correct {
+        goal_id,
+        text: "Take option 1".into(),
+    };
+    let corrected = tools.handle(call(again.generation, correct)).await.unwrap();
+    assert_eq!(corrected["revision"], 2);
+    // A later call of the turn does not admit it either.
+    let status = WorkToolCall::Status { goal_id: None };
+    tools.handle(call(again.generation, status)).await.unwrap();
+    tools.finish_turn(&scope, again.generation).await;
+    assert!(again.record().outcomes.is_empty());
+    assert_eq!(goals(&pool).await, 1);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+            .bind(&question_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "superseded");
+}
+
 /// The owner's message the supervisor owns but whose thread cannot be bound gets the bind
 /// failure in its own thread; neither the engine nor the legacy persona answers it.
 #[tokio::test]

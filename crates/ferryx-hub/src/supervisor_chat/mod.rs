@@ -22,6 +22,7 @@ use crate::harness::{
     self, HarnessTurnRequest, PermissionMode, RuntimeStamp, TurnImage, DEFAULT_TURN_TIMEOUT,
 };
 use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::questions;
 use crate::supervisor::request::RequestFailure;
 use crate::sync::{self, MemoryStore, SessionEventInput, SyncedMemory};
 use ops::{hub_failure, TurnStatus};
@@ -295,7 +296,7 @@ pub async fn reap_stale_turns(pool: &SqlitePool) -> std::result::Result<u64, Req
         let mut tx = pool.begin_write().await?;
         let live =
             serde_json::to_string(&in_flight_request_ids()).unwrap_or_else(|_| "[]".to_owned());
-        let reaped = sqlx::query(
+        let reaped: Vec<(String, Option<String>)> = sqlx::query_as(
             "UPDATE supervisor_chat_turns
                 SET status = 'error',
                     error = COALESCE(error, ?),
@@ -304,22 +305,37 @@ pub async fn reap_stale_turns(pool: &SqlitePool) -> std::result::Result<u64, Req
                 AND (julianday(?) - julianday(created_at)) * 86400.0
                     > COALESCE(timeout_secs, ?) + ?
                 AND (request_id IS NULL
-                     OR request_id NOT IN (SELECT value FROM json_each(?)))",
+                     OR request_id NOT IN (SELECT value FROM json_each(?)))
+              RETURNING thread_id, request_id",
         )
         .bind(STALE_TURN_ERROR)
         .bind(&now)
         .bind(STALE_TURN_DEFAULT_TIMEOUT_SECS)
         .bind(STALE_TURN_GRACE_SECS)
         .bind(live)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *tx)
+        .await?;
+        reopen_unfinished_answers(&mut tx, &reaped).await?;
         tx.commit().await?;
-        Ok::<u64, sqlx::Error>(reaped)
+        Ok::<u64, sqlx::Error>(reaped.len() as u64)
     };
     sweep
         .await
         .map_err(|error| hub_failure(HubError::from(error)))
+}
+
+/// Opens again each question that one of the ended `turns` (thread and request id) answered
+/// without the answer becoming work: no chat turn runs again to finish it.
+async fn reopen_unfinished_answers(
+    conn: &mut sqlx::SqliteConnection,
+    turns: &[(String, Option<String>)],
+) -> sqlx::Result<()> {
+    for (thread_id, request_id) in turns {
+        if let Some(request_id) = request_id {
+            questions::reopen_unfinished_chat(conn, thread_id, request_id).await?;
+        }
+    }
+    Ok(())
 }
 
 type TurnRow = (
@@ -1563,6 +1579,9 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
+                questions::reopen_unfinished_chat(&mut tx, thread_id, request_id)
+                    .await
+                    .map_err(storage_failure)?;
                 sqlx::query(
                     "UPDATE supervisor_chat_threads SET updated_at = ? WHERE thread_id = ?",
                 )
@@ -1685,6 +1704,9 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
+                questions::reopen_unfinished_chat(&mut tx, thread_id, request_id)
+                    .await
+                    .map_err(storage_failure)?;
                 if has_assistant {
                     sqlx::query(
                         "INSERT INTO supervisor_chat_turns
@@ -1870,14 +1892,16 @@ async fn finish_with_error(
 /// left as it is.
 async fn mark_turn_error(pool: &SqlitePool, turn_id: &str, error: &str) -> sqlx::Result<()> {
     let mut tx = pool.begin_write().await?;
-    sqlx::query(
+    let ended: Vec<(String, Option<String>)> = sqlx::query_as(
         "UPDATE supervisor_chat_turns SET status = 'error', error = ?, failure_note = 1
-          WHERE turn_id = ? AND status = 'running'",
+          WHERE turn_id = ? AND status = 'running'
+          RETURNING thread_id, request_id",
     )
     .bind(error)
     .bind(turn_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    reopen_unfinished_answers(&mut tx, &ended).await?;
     tx.commit().await
 }
 
@@ -2450,7 +2474,8 @@ mod tests {
             let request_id = format!("req-{}", uuid::Uuid::new_v4());
             let mut bus = chat_bus().subscribe();
             let caller = tokio::spawn({
-                let (pool, memory, request_id) = (pool.clone(), memory.clone(), request_id.clone());
+                let (pool, memory) = (pool.clone(), memory.clone());
+                let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
                 async move {
                     as_holder(send_turn(
                         &pool,
@@ -2465,10 +2490,13 @@ mod tests {
             bus_event(&mut bus, "turn_user", &request_id).await;
             caller.abort();
             assert!(caller.await.unwrap_err().is_cancelled());
+            let question = answered_question(&pool, &thread_id, &request_id).await;
 
             release.open();
             bus_event(&mut bus, "turn_assistant", &request_id).await;
             assert_eq!(user_status(&pool, &request_id).await, "completed");
+            // The turn ended without the answer having become work.
+            assert_eq!(question_status(&pool, &question).await, "open");
         }
 
         /// `cancelTurn` ends the running harness turn instead of answering `not_running` while
@@ -2497,6 +2525,7 @@ mod tests {
                 }
             });
             bus_event(&mut bus, "turn_user", &request_id).await;
+            let question = answered_question(&pool, &thread_id, &request_id).await;
 
             assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
 
@@ -2509,6 +2538,7 @@ mod tests {
             assert_eq!(stopped.error.as_deref(), Some(TURN_STOPPED));
             assert!(stopped.assistant_turn.is_none());
             assert_eq!(user_status(&pool, &request_id).await, "cancelled");
+            assert_eq!(question_status(&pool, &question).await, "open");
             let again = cancel::cancel_turn(&thread_id, &request_id);
             assert!(!again.cancelled);
             assert_eq!(again.status, "cancelled");
@@ -2952,6 +2982,76 @@ mod tests {
             effective_turn_status("completed", "2020-01-01T00:00:00Z", Some(10), now),
             "completed"
         );
+    }
+
+    /// A question that the turn `request_id` of `thread_id` marked answered before it was cut off.
+    async fn answered_question(pool: &SqlitePool, thread_id: &str, request_id: &str) -> String {
+        let owner = "desktop:owner";
+        let identity = crate::supervisor::ensure_identity(pool, owner)
+            .await
+            .unwrap();
+        let question_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+                    conversation_id, channel_id, missing, options_json, draft_json, status,
+                    created_at, answered_at, answered_by)
+             VALUES(?, ?, ?, 'desktop', ?, ?, 'project', '[]', '{}', 'answered',
+                    '2026-12-16T00:00:00Z', '2026-12-16T00:01:00Z', ?)",
+        )
+        .bind(&question_id)
+        .bind(&identity.supervisor_id)
+        .bind(owner)
+        .bind(format!("chat:{thread_id}:earlier-{request_id}"))
+        .bind(thread_id)
+        .bind(format!("desktop:chat:{thread_id}:{request_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        question_id
+    }
+
+    async fn question_status(pool: &SqlitePool, question_id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+            .bind(question_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A chat turn never runs again, so however it ends without its answer having become work,
+    /// the question is open again. The question of a turn still in flight stays answered.
+    #[tokio::test]
+    async fn an_answer_left_without_work_is_open_again_when_its_turn_fails() {
+        for ending in ["error", "interrupted", "stale"] {
+            let pool = test_pool().await;
+            let live = format!("req-live-{ending}");
+            let _guard = InFlight::enter(&live);
+            let mut questions = Vec::new();
+            for request_id in ["req-cut", live.as_str()] {
+                sqlx::query(
+                    "INSERT INTO supervisor_chat_turns
+                        (turn_id, thread_id, role, content, status, created_at, request_id)
+                     VALUES (?, 'thr-q', 'user', '1', 'running', '2026-12-16T00:00:00Z', ?)",
+                )
+                .bind(format!("turn-{request_id}"))
+                .bind(request_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                questions.push(answered_question(&pool, "thr-q", request_id).await);
+            }
+            match ending {
+                "error" => mark_turn_error(&pool, "turn-req-cut", "failed")
+                    .await
+                    .unwrap(),
+                "interrupted" => {
+                    assert_eq!(ops::fail_interrupted_turns(&pool).await.unwrap(), 1);
+                }
+                _ => assert_eq!(reap_stale_turns(&pool).await.unwrap(), 1),
+            }
+            assert_eq!(question_status(&pool, &questions[0]).await, "open");
+            assert_eq!(question_status(&pool, &questions[1]).await, "answered");
+        }
     }
 
     #[tokio::test]

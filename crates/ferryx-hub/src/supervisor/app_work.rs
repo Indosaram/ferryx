@@ -647,7 +647,12 @@ impl WorkToolHandler for AppWorkTools {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message
                 // was refused above.
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                correct_for_actor(&self.pool, &self.runtime, &actor, &goal_id, &text).await
+                let corrected =
+                    correct_for_actor(&self.pool, &self.runtime, &actor, &goal_id, &text).await?;
+                questions::supersede_unfinished(&self.pool, &actor)
+                    .await
+                    .map_err(|error| refused(&error))?;
+                Ok(corrected)
             }
             WorkToolCall::Secretary(call) => {
                 // The owner's own live turn only: a hub event or a forwarded message was refused
