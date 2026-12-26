@@ -19,8 +19,8 @@ use ferryx_lib::remote::attach_client::{
 };
 use ferryx_lib::remote::attach_identity::AttachIdentity;
 use ferryx_lib::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission};
-use ferryx_lib::remote::relay_server::SessionKind;
 use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
+use ferryx_remote_core::relay_protocol::SessionKind;
 use futures_util::StreamExt as _;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
