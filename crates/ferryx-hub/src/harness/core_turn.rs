@@ -163,18 +163,17 @@ pub(super) async fn execute(
         }
     };
     tokio::pin!(stopped);
-    let mut cancelled = false;
     let reply = loop {
         tokio::select! {
             reply = &mut turn => break Some(reply),
             Some(event) = received.recv() => forward.take(event),
-            () = &mut stopped, if !cancelled => {
-                cancelled = true;
+            () = &mut stopped => {
                 if let Err(error) = core.stop(&scope).await {
                     // No run has started yet: dropping the turn is all there is to stop.
                     tracing::debug!(%error, "the cancelled turn had no running core thread");
-                    break None;
                 }
+                // A harness that declined to end does not hold up the owner's stop.
+                break None;
             }
         }
     };
@@ -185,7 +184,7 @@ pub(super) async fn execute(
     }
     let tool_calls = forward.tool_calls();
     match reply {
-        Some(Ok(reply)) if !cancelled => {
+        Some(Ok(reply)) => {
             let reply = match &place {
                 Some(place) => owner_turn::conclude(pool, place, reply, record, |text| text)
                     .await
@@ -199,7 +198,7 @@ pub(super) async fn execute(
                 tool_calls,
             })
         }
-        Some(Err(error)) if !cancelled => {
+        Some(Err(error)) => {
             let started = match &place {
                 Some(place) => {
                     owner_turn::started_anyway(pool, place, &error.to_string(), &record).await
@@ -215,7 +214,7 @@ pub(super) async fn execute(
                 None => Err(error),
             }
         }
-        _ => Ok(CliExecutionOutcome::Cancelled {
+        None => Ok(CliExecutionOutcome::Cancelled {
             partial_reply: forward.text,
             tool_calls,
         }),

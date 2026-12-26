@@ -1352,7 +1352,14 @@ impl SupervisorCore for AgentCore {
 
     async fn stop(&self, scope: &ConversationScope) -> Result<()> {
         let thread = self.live_thread(scope)?;
-        self.host.stop(&thread).await
+        self.host.stop(&thread).await?;
+        // The caller may drop the stopped turn, which then never takes itself off.
+        let key = scope.key();
+        let mut live = self.live();
+        if live.get(&key) == Some(&thread) {
+            live.remove(&key);
+        }
+        Ok(())
     }
 
     async fn models(&self) -> Result<Vec<String>> {

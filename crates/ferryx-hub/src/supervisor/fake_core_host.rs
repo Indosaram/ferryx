@@ -86,6 +86,20 @@ impl FakeCoreHost {
         }
     }
 
+    /// The runs held so far start a tool call.
+    pub(crate) fn work_held(&self) {
+        for events in self.held.lock().expect("lock").iter() {
+            events
+                .try_send(RunEvent::Tool {
+                    id: "1".to_owned(),
+                    name: "bash".to_owned(),
+                    done: false,
+                    failed: false,
+                })
+                .expect("the channel holds the tool call");
+        }
+    }
+
     /// The threads the core stopped, oldest first.
     pub(crate) fn stopped(&self) -> Vec<String> {
         self.stopped.lock().expect("lock").clone()
