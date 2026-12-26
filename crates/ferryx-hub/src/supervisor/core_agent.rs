@@ -180,6 +180,8 @@ pub struct TurnRequest {
     pub permission: Option<String>,
     /// Reasoning effort, one the harness takes; unchanged when absent.
     pub effort: Option<String>,
+    /// Whether the agent may ask the vault to use a secret; not for a turn someone else started.
+    pub vault_access: bool,
     /// How long the turn may run.
     pub deadline: Duration,
     /// Receives the run's text, tool and question events as they happen.
@@ -196,6 +198,7 @@ impl TurnRequest {
             cwd: None,
             permission: None,
             effort: None,
+            vault_access: true,
             deadline: TURN_TIMEOUT,
             events: None,
         }
@@ -595,6 +598,7 @@ impl AgentCore {
             env,
             permission: None,
             effort: None,
+            vault_access: false,
         }
     }
 
@@ -754,7 +758,7 @@ impl AgentCore {
                     } else {
                         (&[], tools.env.clone())
                     };
-                    let request = self.request(
+                    let mut request = self.request(
                         choice,
                         turn.cwd,
                         Some(thread.clone()),
@@ -762,8 +766,8 @@ impl AgentCore {
                         turn.request.image_paths.clone(),
                         env,
                     );
-                    let mut request = request;
                     request.effort.clone_from(&turn.request.effort);
+                    request.vault_access = turn.request.vault_access;
                     let run = request.run_id.clone();
                     match self.host.run_with_mcp(request, servers).await {
                         Ok(receiver) => {
@@ -827,6 +831,7 @@ impl AgentCore {
             );
             request.permission.clone_from(&turn.request.permission);
             request.effort.clone_from(&turn.request.effort);
+            request.vault_access = turn.request.vault_access;
             let run = request.run_id.clone();
             match self.host.run_with_mcp(request, servers).await {
                 Ok(receiver) => break (run, receiver),

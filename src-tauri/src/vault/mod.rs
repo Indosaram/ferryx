@@ -20,6 +20,8 @@ mod device_sync_ipc_tests;
 pub mod owner_ipc;
 #[cfg(any(test, feature = "vault-scripted-presence"))]
 pub mod qa_presence;
+#[cfg(feature = "hub")]
+mod supervisor_pass;
 
 pub use ferryx_vault::{
     browser_sync_keys, cloud_run_secret, cloud_secrets, device_sync, joiner, joiner_cli,
@@ -37,6 +39,8 @@ pub use browser_fill_handler::FerryxBrowserFillHandler;
 pub use browser_fill_proxy::GuiBrowserFillProxy;
 pub use device_sync::VAULT_SYNC_CAPABILITY;
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
+#[cfg(feature = "hub")]
+pub use supervisor_pass::SupervisorPasses;
 
 /// The presence boundary a broker generation must use.
 ///

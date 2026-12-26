@@ -46,6 +46,9 @@ pub struct RunRequest {
     /// Reasoning effort of this turn and the thread's later ones, one of
     /// [`HarnessInfo::efforts`]; unchanged when absent.
     pub effort: Option<String>,
+    /// Whether the agent may ask the vault to use a secret ([`crate::vault_pass`]). Only for work
+    /// the owner started.
+    pub vault_access: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

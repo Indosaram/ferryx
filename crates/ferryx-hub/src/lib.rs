@@ -93,6 +93,7 @@ pub mod table_image;
 pub mod tools;
 pub mod tracker;
 pub mod usage;
+pub mod vault_pass;
 pub mod voice;
 pub mod voice_pcm;
 pub mod voice_session;

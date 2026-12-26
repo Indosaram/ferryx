@@ -233,6 +233,17 @@ pub(super) async fn execute(
         };
     }
 
+    // Ends with this function, so work the CLI leaves in the background loses it.
+    let vault_pass = if req.tainted {
+        None
+    } else {
+        crate::vault_pass::Pass::issue(&req.turn_id).await
+    };
+    if let Some(pass) = &vault_pass {
+        let (name, value) = pass.env();
+        cmd.env(name, value);
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|e| HubError::message(format!("spawn harness '{}': {e}", profile.command)))?;

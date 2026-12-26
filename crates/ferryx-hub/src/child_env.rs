@@ -224,6 +224,7 @@ pub fn bot_env(command: &mut Command) {
 /// Only the first half of [`bot_env`]: takes the settings of another bot out of the inherited
 /// environment, for a child that must not see this bot's either.
 pub fn withhold(command: &mut Command) {
+    crate::vault_pass::withhold(command);
     for key in crate::hub_env::withheld_from_children() {
         command.env_remove(key);
     }

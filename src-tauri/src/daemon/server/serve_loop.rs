@@ -1075,6 +1075,10 @@ impl DaemonServer {
         // broker's writer lock is per home, not per runtime dir, so an unisolated test would take
         // the developer's real vault.
         if crate::vault::broker_starts_in_this_process() {
+            #[cfg(feature = "hub")]
+            ferryx_hub::vault_pass::install(Arc::new(crate::vault::SupervisorPasses(Arc::clone(
+                &self.vault,
+            ))));
             let terminal_service = Arc::clone(&self.terminal_service);
             self.vault.set_on_ready(Arc::new(move || {
                 #[cfg(unix)]

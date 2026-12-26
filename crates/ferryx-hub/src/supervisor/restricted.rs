@@ -110,6 +110,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
         env: Vec::new(),
         permission: None,
         effort: None,
+        vault_access: false,
     };
     let mut resumed = request.thread.is_some();
     let mut started = None;

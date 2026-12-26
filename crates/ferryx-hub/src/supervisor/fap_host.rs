@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 use super::fap_assets::{fap_assets, FapAssets, FapAssetsError};
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::error::{HubError, Result};
+use crate::vault_pass::{RunPass, ThreadPasses};
 
 /// The `hub_meta` key of the owner's binary per harness id.
 pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
@@ -268,11 +269,15 @@ pub trait CoreHost: AgentHost {
 
 pub struct FapHost {
     config: FapHostConfig,
+    passes: ThreadPasses,
 }
 
 impl FapHost {
     pub fn new(config: FapHostConfig) -> Self {
-        Self { config }
+        Self {
+            passes: ThreadPasses::new(&config.state_dir),
+            config,
+        }
     }
 
     fn assets(&self) -> Result<&FapAssets> {
@@ -288,6 +293,7 @@ impl FapHost {
     fn command(&self, script: PathBuf) -> Result<Command> {
         let bun = &self.assets()?.bun;
         let mut command = Command::new(bun);
+        crate::vault_pass::withhold(command.as_std_mut());
         command
             .arg(script)
             .env("PATH", child_path(bun, &self.config.search_path)?)
@@ -367,10 +373,36 @@ impl FapHost {
         .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))
     }
 
-    /// Sends the request and returns `(thread, turn)`.
+    /// Starts the run with the agent's vault pass, if it gets one, and returns `(thread, turn)`.
     async fn start(
         &self,
         request: &RunRequest,
+        servers: &[McpServer],
+        extra_args: &[String],
+    ) -> Result<(String, String)> {
+        let pass = if request.vault_access {
+            self.passes
+                .take(request.thread.as_deref(), &request.run_id)
+                .await
+        } else {
+            None
+        };
+        let mut env = request.env.clone();
+        env.extend(pass.as_ref().map(RunPass::env));
+        let started = self.send(request, &env, servers, extra_args).await;
+        match (&started, pass) {
+            (Ok((thread, _)), Some(pass)) => self.passes.keep(thread, pass).await,
+            // A thread that goes on keeps its pass for the next try.
+            (Err(_), Some(pass)) if request.thread.is_none() => self.passes.discard(pass),
+            _ => {}
+        }
+        started
+    }
+
+    async fn send(
+        &self,
+        request: &RunRequest,
+        env: &[(String, String)],
         servers: &[McpServer],
         extra_args: &[String],
     ) -> Result<(String, String)> {
@@ -423,7 +455,7 @@ impl FapHost {
                 if !values.is_empty() {
                     params.insert("mcp_values".into(), Value::Array(values));
                 }
-                self.call("thread_send", Value::Object(params), &request.env)
+                self.call("thread_send", Value::Object(params), env)
                     .await?
             }
             None => {
@@ -463,7 +495,7 @@ impl FapHost {
                     params.insert("mcp_servers".into(), Value::Array(servers));
                 }
                 let mut made = self
-                    .call("thread_create", Value::Object(params), &request.env)
+                    .call("thread_create", Value::Object(params), env)
                     .await?;
                 made["prompt"].take()
             }
@@ -695,8 +727,9 @@ impl AgentHost for FapHost {
             json!({"thread": thread, "force": true}),
             &[],
         )
-        .await
-        .map(drop)
+        .await?;
+        self.passes.close(thread).await;
+        Ok(())
     }
 }
 
@@ -1152,6 +1185,7 @@ mod tests {
                 env: vec![("FERRYX_SESSION_ID".into(), "run-1234".into())],
                 permission: None,
                 effort: None,
+                vault_access: false,
             })
             .await
             .expect("run");
@@ -1226,6 +1260,7 @@ mod tests {
                     env: Vec::new(),
                     permission: None,
                     effort: None,
+                    vault_access: false,
                 })
                 .await
                 .expect("run");

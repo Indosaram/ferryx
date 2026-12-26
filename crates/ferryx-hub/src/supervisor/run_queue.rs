@@ -640,6 +640,7 @@ impl RunQueue {
             env: vec![(SESSION_ENV.to_owned(), run.run_id.clone())],
             permission: None,
             effort: None,
+            vault_access: true,
         })
     }
 

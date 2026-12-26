@@ -665,6 +665,7 @@ impl Finisher {
             env: Vec::new(),
             permission: None,
             effort: None,
+            vault_access: false,
         };
         let finisher = self.clone();
         let goal_id = goal.goal_id.clone();
