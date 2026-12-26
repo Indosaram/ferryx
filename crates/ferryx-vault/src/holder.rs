@@ -28,10 +28,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use ferryx_foundation::attach_identity::AttachIdentity;
 use ferryx_paired_host_runtime::client::{host_secure_request_with, ClientError, RequestOptions};
 use ferryx_paired_host_runtime::inventory::GrantScope;
 use ferryx_paired_host_runtime::service::PairedHostService;
-use ferryx_foundation::attach_identity::AttachIdentity;
 use ferryx_remote_core::sealed_offer::{open_with_aad, seal_with_aad};
 
 /// Route on the holder that serves another machine's request.
@@ -293,8 +293,8 @@ impl PairedHolder {
             serde_json::from_value(self.request(principal, method, params).await?)
                 .map_err(|_| refusal("UNSEAL_FAILED", "the holder's answer is not sealed"))?;
         let identity = ferryx_foundation::task::spawn_blocking(|| {
-            let dir =
-                ferryx_paired_host_runtime::secure_http::client_attach_dir().map_err(|error| error.code)?;
+            let dir = ferryx_paired_host_runtime::secure_http::client_attach_dir()
+                .map_err(|error| error.code)?;
             ferryx_remote_core::attach_client::load_or_generate_client_attach_identity(&dir)
                 .map_err(|_| "ATTACH_IDENTITY_UNAVAILABLE".to_owned())
         })

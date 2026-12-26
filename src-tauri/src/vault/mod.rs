@@ -14,9 +14,9 @@ pub mod browser_fill_proxy;
 #[cfg(any(test, feature = "vault-scripted-presence"))]
 pub use ferryx_vault::qa_presence;
 pub use ferryx_vault::{
-    approvers, auto_sync, broker_host, broker_presence, broker_starts_in_this_process, browser_sync_keys, cli,
-    cloud_run_secret, cloud_secrets, device_sync, holder, joiner, joiner_cli, mcp_register, owner_ipc,
-    session_principal, session_socket, store_lock, vault_home,
+    approvers, auto_sync, broker_host, broker_presence, broker_starts_in_this_process,
+    browser_sync_keys, cli, cloud_run_secret, cloud_secrets, device_sync, holder, joiner,
+    joiner_cli, mcp_register, owner_ipc, session_principal, session_socket, store_lock, vault_home,
     vault_mcp, HostJoinReply, JoinError, JoinOutcome, VaultBrokerError, VaultBrokerErrorCode,
     VaultBrokerHost, VaultBrokerSlot, VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT,
     PENDING_REVOCATIONS_FILE, VAULT_AGENT_PORT_FILE, VAULT_AGENT_SOCKET_FILE,

@@ -1827,7 +1827,6 @@ dependencies = [
  "age",
  "async-trait",
  "base64 0.23.1",
- "bytes",
  "dirs",
  "ed25519-dalek",
  "ferryx-browser",
@@ -1835,13 +1834,10 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-paired-host-runtime",
  "ferryx-remote-core",
- "futures-util",
- "hmac 0.12.1",
  "keyferryx",
  "keyferryx-core",
  "libc",
  "rand 0.8.7",
- "regex",
  "reqwest",
  "security-framework 3.7.0",
  "serde",
@@ -2806,7 +2802,7 @@ dependencies = [
 [[package]]
 name = "keyferryx"
 version = "0.1.0"
-source = "git+https://github.com/Indosaram/keyferryx?rev=19f74d73bf97a30d6a8bcf85a448d0af0a88ce74#19f74d73bf97a30d6a8bcf85a448d0af0a88ce74"
+source = "git+https://github.com/Indosaram/keyferryx?rev=4c6946a40cf4e7dc2333dbb50bffa3c915aea750#4c6946a40cf4e7dc2333dbb50bffa3c915aea750"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -6110,6 +6106,7 @@ version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

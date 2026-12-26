@@ -1360,7 +1360,8 @@ impl VaultBrokerSlot {
                     .map_err(|error| IpcError::internal(error.message))?;
                 if !hosts.iter().any(|host| {
                     host.host_id == *host_id
-                        && host.grant_scope == ferryx_paired_host_runtime::inventory::GrantScope::Machine
+                        && host.grant_scope
+                            == ferryx_paired_host_runtime::inventory::GrantScope::Machine
                 }) {
                     return Err(IpcError::new(
                         IpcErrorCode::from_code_str("HOST_UNAVAILABLE"),

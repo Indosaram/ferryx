@@ -15,10 +15,10 @@ use zeroize::Zeroizing;
 
 use ferryx_vault::VaultBrokerSlot;
 
-use crate::browser_cli::GuiBrowserFillProxy;
 use crate::browser::vault::autofill::fill_for_page;
 use crate::browser::vault::origin::{canonicalize_origin, origin_of_page};
 use crate::browser::vault::store::VaultCredential;
+use crate::browser_cli::GuiBrowserFillProxy;
 use crate::remote::headless_browser_backend::{is_headless_browser_id, HeadlessBrowserBackend};
 
 /// The fill handler of a daemon.

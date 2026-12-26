@@ -728,8 +728,8 @@ fn three_devices_converge_in_any_order() {
         for i in 1..3 {
             apply_sync_batch(&homes[i], &mut stores[i], &devices[i].device_id(), &seed[0]).unwrap();
         }
-        for i in 0..3 {
-            stores[i]
+        for (i, store) in stores.iter_mut().enumerate() {
+            store
                 .update(&new_item_with_id(
                     item_id.clone(),
                     &format!("branch-{i}"),
@@ -807,9 +807,9 @@ fn three_devices_converge_in_any_order() {
             3,
             "all three concurrent edits must survive"
         );
-        for i in 1..3 {
-            assert_eq!(stores[i].get(&item_id).unwrap().item, displayed_0);
-            assert_eq!(stores[i].item_versions(&item_id).unwrap(), versions_0);
+        for store in &stores[1..] {
+            assert_eq!(store.get(&item_id).unwrap().item, displayed_0);
+            assert_eq!(store.item_versions(&item_id).unwrap(), versions_0);
         }
         if let Some((ref_item, ref_versions)) = &reference {
             assert_eq!(&displayed_0, ref_item);

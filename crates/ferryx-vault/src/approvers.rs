@@ -111,7 +111,7 @@ pub(super) fn accept(broker: &Broker, request: &ApproverRequest) -> OwnerResult 
 }
 
 /// Keeps the broker's stable code; its message never reaches a remote client.
-pub(crate) fn broker_error(error: &keyferryx_core::service::BrokerError) -> OwnerError {
+pub fn broker_error(error: &keyferryx_core::service::BrokerError) -> OwnerError {
     let code = keyferryx_core::service::error_code(error);
     IpcError::new(
         IpcErrorCode::from_code_str(code),

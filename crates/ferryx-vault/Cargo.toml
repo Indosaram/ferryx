@@ -25,7 +25,6 @@ async-trait = "0.1"
 base64 = "0.23"
 dirs = "6"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-ferryx-browser = { path = "../ferryx-browser" }
 ferryx-daemon-client = { path = "../ferryx-daemon-client" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }

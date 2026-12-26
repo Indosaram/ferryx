@@ -342,12 +342,15 @@ fn encode_record_signatures(
     bytes
 }
 
+/// A record signature and, for a deleted item, its tombstone signature.
+type RecordSignatures = (Vec<u8>, Option<Vec<u8>>);
+
 /// The writer signatures stored for `id`, only when they were made for the row's current `version`.
 fn load_record_signatures(
     store: &Store<'_>,
     id: &str,
     version: i64,
-) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, DeviceSyncError> {
+) -> Result<Option<RecordSignatures>, DeviceSyncError> {
     let Some(bytes) = store
         .get_meta(&record_signature_key(id))
         .map_err(|_| DeviceSyncError::Store)?

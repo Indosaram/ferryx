@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use keyferryx_core::audit::{Audit, WriterGuard, WriterLock};
-use keyferryx_core::identity::{load_for_broker, DeviceId, Identity, MemoryStore};
+use keyferryx_core::identity::{DeviceId, Identity};
 use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
 use keyferryx_core::store::{Device, Item, ItemId, ItemKind, SecretString, Store, SyncRecord};
 
