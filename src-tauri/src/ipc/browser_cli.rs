@@ -1265,6 +1265,9 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             let filtered: Vec<_> = sessions
                 .into_iter()
                 .filter(|s| {
+                    if s.profile_id.is_private() {
+                        return false;
+                    }
                     let ws_match = match &workspace_id {
                         Some(ws) if !ws.is_empty() => s.workspace_id.as_deref() == Some(ws),
                         _ => true,

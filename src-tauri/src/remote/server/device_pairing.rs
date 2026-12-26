@@ -137,13 +137,23 @@ pub(super) async fn issue_socket_ticket(
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
     // Authorize with the real device store, so a revoked or unknown token cannot
     // trade itself for a working ticket.
-    state
+    let device = state
         .auth_manager
         .validate_token_async(&token)
         .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     if !valid_socket_target(&request.target) {
         return Err((StatusCode::BAD_REQUEST, "Unsupported socket target".into()));
+    }
+    if request.target == BROWSER_AGENT_SOCKET_TARGET
+        && (device.access_scope != DeviceAccessScope::Machine
+            || device.permission != DevicePermission::Control)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "BROWSER_AGENT_FORBIDDEN: /api/v1/browser/agent requires a Machine Control grant"
+                .into(),
+        ));
     }
 
     let ticket = uuid::Uuid::new_v4().to_string();

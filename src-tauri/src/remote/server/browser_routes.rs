@@ -1,7 +1,10 @@
 //! Browser session and headless browser routes.
 
 use super::*;
-pub use ferryx_daemon_client::remote::server::browser_routes::BROWSER_REMOTE_CAPABILITY;
+pub use ferryx_daemon_client::remote::server::browser_routes::{
+    BROWSER_AGENT_CAPABILITY, BROWSER_AGENT_SOCKET_TARGET, BROWSER_REMOTE_CAPABILITY,
+    OPERATION_OUTCOME_UNKNOWN,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -641,7 +644,23 @@ pub(super) async fn list_browser_sessions(
     headers: HeaderMap,
     Query(_query): Query<BrowserSessionsQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let _device = authenticate_bearer(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
+
+    // A paired Machine + Control caller sees ALL non-private tabs across the machine
+    // (desktop across workspaces + headless + asleep registry tabs + agent tabs, NEVER
+    // private tabs), carrying `machineId`, `tabId`, `owner`, and `state` (`live`/`asleep`).
+    // Phones and non-machine/view devices keep today's active-workspace desktop scope.
+    if device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+    {
+        let host = crate::remote::browser_agent_ws::resolve_agent_host(&state);
+        return match crate::remote::browser_agent_ws::collect_machine_tabs(&state, host.as_ref())
+            .await
+        {
+            Ok(tabs) => Ok(Json(tabs).into_response()),
+            Err(e) => Err(browser_http_error(e)),
+        };
+    }
 
     // The query scope is deliberately discarded: only the server-derived desktop
     // scope decides what this device may see (R4-3). The backend is consulted even

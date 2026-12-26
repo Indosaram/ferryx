@@ -351,6 +351,8 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
             capabilities.push(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
+            // Full ticketed browser-agent WebSocket (`/api/v1/browser/agent`).
+            capabilities.push(crate::remote::server::BROWSER_AGENT_CAPABILITY);
             #[cfg(feature = "hub")]
             if crate::hub_runtime::supervisor_available() {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);

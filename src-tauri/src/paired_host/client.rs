@@ -756,6 +756,12 @@ pub struct PairedBrowserStream {
     pub lease: CredentialLease,
 }
 
+/// A live authenticated browser-agent stream (`/api/v1/browser/agent`, `browserAgentV1`).
+pub struct PairedBrowserAgentStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
 /// A live authenticated generic TCP forward stream (`tcp_forward_v1`).
 pub struct PairedTcpForward {
     pub socket: super::secure_http::PairedSocket,
@@ -1374,6 +1380,44 @@ impl MachineClient {
             .current_generation(host.host_id.clone(), generation)
             .await?;
         Ok(PairedBrowserStream { socket, lease })
+    }
+
+    /// Opens the ticketed browser-agent automation stream (`/api/v1/browser/agent`) on a paired
+    /// host advertising `browserAgentV1`. Rides the same direct + end-to-end encrypted relay
+    /// transport as `attach_exec` and `attach_browser`.
+    pub async fn attach_browser_agent(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedBrowserAgentStream> {
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::BrowserAgent,
+            },
+            Some(crate::remote::server::BROWSER_AGENT_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "browser", "agent"].map(str::to_owned),
+                &[],
+                crate::remote::server::BROWSER_AGENT_SOCKET_TARGET,
+                BROWSER_MAX_FRAME_BYTES,
+            )
+            .await
+            .map_err(without_unidentified_body)?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedBrowserAgentStream { socket, lease })
     }
 
     pub async fn attach_tcp_forward(
@@ -2815,6 +2859,7 @@ fn map_result(
         Operation::Exec => OperationResult::Capabilities(decode(bytes)?),
         Operation::TcpForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::Ssh => OperationResult::Capabilities(decode(bytes)?),
+        Operation::BrowserAgent => OperationResult::Capabilities(decode(bytes)?),
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),

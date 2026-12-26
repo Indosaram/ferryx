@@ -15,8 +15,8 @@ pub mod browser {
 
         pub use catalog::GrantScope;
         pub use protocol::{
-            AuthorityError, ControllerId, VaultAction, BROWSER_CONTROLLER_REVOKED,
-            BROWSER_UNKNOWN_CAPABILITY,
+            AuthorityError, ControllerId, VaultAction, APPROVAL_NEEDS_APP,
+            BROWSER_CONTROLLER_REVOKED, BROWSER_UNKNOWN_CAPABILITY,
         };
     }
     pub mod bridge;

@@ -1088,6 +1088,112 @@ pub async fn admit_cli(
     }
 }
 
+/// High-risk browser operations that ALWAYS require explicit interactive user approval on every
+/// call path (cookie read/write, storage read/write, state export/import, uploads, vault).
+pub const fn tool_requires_remote_approval(tool: ToolId) -> bool {
+    matches!(
+        tool,
+        ToolId::CookiesRead
+            | ToolId::CookiesWrite
+            | ToolId::StorageRead
+            | ToolId::StorageWrite
+            | ToolId::StateExport
+            | ToolId::StateImport
+            | ToolId::Upload
+            | ToolId::VaultList
+            | ToolId::VaultRequestUse
+            | ToolId::VaultFill
+            | ToolId::VaultTotp
+    )
+}
+
+/// Whether `request` (classified as `tool`) requires explicit per-call user approval.
+pub fn request_requires_remote_approval(request: &BrowserCliRequest, tool: ToolId) -> bool {
+    tool_requires_remote_approval(tool) || matches!(request, BrowserCliRequest::DropFiles { .. })
+}
+
+/// Secret-free controller identity and granted scopes verified on the calling machine before
+/// forwarding a request over `/api/v1/browser/agent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalForwardedController {
+    pub controller_id: String,
+    pub label: String,
+    pub granted_scopes: Vec<String>,
+}
+
+fn grant_scope_name(scope: GrantScope) -> &'static str {
+    match scope {
+        GrantScope::Read => "read",
+        GrantScope::Interact => "interact",
+        GrantScope::Eval => "eval",
+    }
+}
+
+/// Verifies the calling controller on the calling machine and returns its secret-free identity
+/// and granted scopes for forwarding to a paired host.
+///
+/// When `auth` is provided, it is authenticated against this machine's authority registry
+/// (rejecting revoked/unpaired credentials before anything crosses the network). When `auth` is
+/// omitted and `require_pairing` is enabled, returns `BROWSER_CONTROLLER_PAIRING_REQUIRED`.
+pub async fn inspect_local_controller_for_forward(
+    auth: Option<&ControllerAuth>,
+    data_dir: Option<&Path>,
+) -> Result<LocalForwardedController, IpcError> {
+    let store = data_dir
+        .map(authority_store_path)
+        .or_else(store_path);
+    ensure_loaded_at(store).await?;
+    let service = SERVICE.lock();
+    match auth {
+        Some(auth) => {
+            let Principal::LocalController { id, .. } =
+                service.state.authenticate(&auth.id, &auth.secret)?
+            else {
+                return Err(AuthorityError::PairingRequired.into());
+            };
+            let (label, scopes) = service
+                .state
+                .controller_label_and_scopes(&id)
+                .ok_or(AuthorityError::Revoked { controller: id })?;
+            Ok(LocalForwardedController {
+                controller_id: id.to_string(),
+                label,
+                granted_scopes: scopes
+                    .into_iter()
+                    .map(|scope| grant_scope_name(scope).to_string())
+                    .collect(),
+            })
+        }
+        None if !service.settings.require_pairing => Ok(LocalForwardedController {
+            controller_id: "local".to_string(),
+            label: "ferryx-cli".to_string(),
+            granted_scopes: vec!["read".into(), "interact".into(), "eval".into()],
+        }),
+        None => Err(AuthorityError::PairingRequired.into()),
+    }
+}
+
+/// Requests and awaits a one-shot interactive approval card on a target host that has an
+/// attached desktop app (`!host.is_headless()`).
+pub async fn request_and_await_remote_approval(
+    host: Arc<dyn BrowserAgentHost>,
+    forwarded_controller_id: Option<&str>,
+    tool: ToolId,
+    path: Option<&str>,
+) -> Result<ApprovalResolution, IpcError> {
+    ensure_loaded_for_host(host.as_ref()).await?;
+    let controller = forwarded_controller_id
+        .and_then(|raw| ControllerId::parse(raw).ok())
+        .unwrap_or_else(ControllerId::generate);
+    let approval = SERVICE
+        .lock()
+        .state
+        .request_remote_high_risk_approval(controller, tool, path, Instant::now())?;
+    notify_approvals(host.as_ref());
+    notify_when_expired(Arc::clone(&host));
+    await_resolution_loaded(&approval.to_string()).await
+}
+
 /// Admission of a request that carries only the transport token: `Some` decides it outright,
 /// `None` sends it through the policy as [`Caller::TransportOnly`] (which refuses browser tools
 /// with `BROWSER_CONTROLLER_PAIRING_REQUIRED`).

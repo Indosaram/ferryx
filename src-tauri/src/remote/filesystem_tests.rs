@@ -690,6 +690,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",
+            "browserAgentV1",
         ];
         // Socket forwarding is advertised only where it is implemented (unix sockets).
         #[cfg(unix)]

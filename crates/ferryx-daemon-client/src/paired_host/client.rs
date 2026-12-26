@@ -161,6 +161,8 @@ pub enum Operation {
     BrowserClose {
         browser_id: String,
     },
+    /// Opens `/api/v1/browser/agent` on the paired host (`browserAgentV1`).
+    BrowserAgent,
     /// One browser command on the paired host (`browserRemoteV1`). The host's browser backend
     /// validates it exactly as it validates a remote UI client: a closed command whitelist,
     /// `eval` refused because a forwarded operation never carries an approval, and every
@@ -773,6 +775,10 @@ impl Operation {
             Self::Ssh => {
                 path = "capabilities";
                 r.capability = Some(crate::remote::ssh_server::SSH_CAPABILITY);
+            }
+            Self::BrowserAgent => {
+                path = "capabilities";
+                r.capability = Some(crate::remote::server::BROWSER_AGENT_CAPABILITY);
             }
             Self::SupervisorFence { supervisor_id, .. } => {
                 path = "supervisor/fence";

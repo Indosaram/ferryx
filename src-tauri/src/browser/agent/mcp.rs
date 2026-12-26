@@ -543,6 +543,29 @@ fn tools() -> Vec<McpTool> {
             &["approval_id"],
         ),
     });
+    // Every registered MCP tool accepts an optional `host` parameter (never required) to target
+    // a paired machine by host id, display label, or machine id. `browser_list` additionally
+    // accepts `host: "all"` to list every online machine's non-private tabs.
+    for tool in &mut tools {
+        if let Some(properties) = tool
+            .schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            let description = if tool.name == "browser_list" {
+                "Optional target paired host id, display label, machine id, or \"all\" to list non-private tabs across every online machine"
+            } else {
+                "Optional target paired host id, display label, or machine id (omit for local or --host default)"
+            };
+            properties.insert(
+                "host".to_string(),
+                json!({
+                    "type": "string",
+                    "description": description,
+                }),
+            );
+        }
+    }
     tools
 }
 
@@ -619,12 +642,36 @@ async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value
         Some(Value::Object(arguments)) => arguments.clone(),
         Some(_) => return rpc_error(id, INVALID_PARAMS, "tool arguments must be an object", None),
     };
+    let explicit_host = match arguments.get("host") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(host)) => {
+            let trimmed = host.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return rpc_error(id, INVALID_PARAMS, "`host` must be a string", None);
+        }
+    };
+    let effective_host = match explicit_host.as_deref() {
+        Some("local") => None,
+        Some(other) => Some(other),
+        None => transport.default_host(),
+    };
+    if tool.op == "list" && effective_host == Some("all") {
+        let outcome = transport.list_all_hosts().await;
+        return result(id, tool_result(outcome));
+    }
     let outcome = match pipe::translate(tool.op, &arguments) {
-        Ok(call) => pipe::execute(transport, call).await,
+        Ok(call) => pipe::execute_on_host(transport, explicit_host.as_deref(), call).await,
         Err(error) => Err(error),
     };
     if tool.op == "screenshot" {
-        return result(id, screenshot_result(outcome).await);
+        let is_remote = effective_host.is_some();
+        return result(id, screenshot_result(outcome, is_remote).await);
     }
     result(id, tool_result(outcome))
 }
@@ -677,7 +724,7 @@ fn inline_png(path: &str) -> Result<InlinePng, String> {
 /// A screenshot tool result: the saved path and image metadata as text and structured content,
 /// plus the image itself. The capture is always written to a file first (the controller's
 /// agent screenshot folder, or a path a file capability approved) and then inlined.
-async fn screenshot_result(outcome: Result<Value, CallError>) -> Value {
+async fn screenshot_result(outcome: Result<Value, CallError>, is_remote: bool) -> Value {
     let Ok(value) = &outcome else {
         return tool_result(outcome);
     };
@@ -706,6 +753,11 @@ async fn screenshot_result(outcome: Result<Value, CallError>) -> Value {
                 content.push(json!({ "type": "image", "data": png.data, "mimeType": "image/png" }));
             }
             answer
+        }
+        Err(_) if is_remote => {
+            // The screenshot file was written on the remote machine's filesystem and cannot
+            // be opened locally; return the saved remote path cleanly.
+            tool_result(Ok(value.clone()))
         }
         Err(message) => tool_result(Err(CallError {
             code: "BROWSER_SCREENSHOT_UNREADABLE".into(),
@@ -847,7 +899,15 @@ async fn write_answer<W: AsyncWrite + Unpin>(
 
 /// `ferryx browser mcp`: serves stdin/stdout as the selected controller.
 pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
-    let transport = pipe::SocketTransport::new(controller);
+    run_stdio_with_host(controller, None).await
+}
+
+/// `ferryx browser mcp --host <id>`: serves stdin/stdout targeting `host` by default when given.
+pub async fn run_stdio_with_host(
+    controller: Option<String>,
+    host: Option<String>,
+) -> Result<(), String> {
+    let transport = pipe::SocketTransport::with_host(controller, host);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     run(&transport, stdin, tokio::io::stdout(), MAX_FRAME_BYTES)
         .await
@@ -1978,5 +2038,281 @@ mod tests {
                 "{revoked_list}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::browser::agent::wire::{AgentRequest, AgentResponse};
+    use crate::ipc::browser_cli::{BrowserCliRequest, BrowserCliResponse};
+
+    struct HostRoutingFakeTransport {
+        default_host: Option<String>,
+        seen_hosts: RefCell<Vec<(Option<String>, BrowserCliRequest)>>,
+        all_hosts_calls: RefCell<usize>,
+        all_hosts_payload: Value,
+    }
+
+    impl HostRoutingFakeTransport {
+        fn new(default_host: Option<&str>, all_hosts_payload: Value) -> Self {
+            Self {
+                default_host: default_host.map(str::to_string),
+                seen_hosts: RefCell::new(Vec::new()),
+                all_hosts_calls: RefCell::new(0),
+                all_hosts_payload,
+            }
+        }
+    }
+
+    impl Transport for HostRoutingFakeTransport {
+        async fn browser(&self, request: BrowserCliRequest) -> Result<BrowserCliResponse, String> {
+            self.browser_on_host(None, request).await
+        }
+
+        async fn agent(&self, _request: AgentRequest) -> Result<AgentResponse, String> {
+            Ok(AgentResponse::Pending {
+                approval_id: "a1".into(),
+            })
+        }
+
+        fn screenshot_path(&self) -> Result<String, String> {
+            Ok("/tmp/fake-shot.png".into())
+        }
+
+        async fn browser_on_host(
+            &self,
+            host: Option<&str>,
+            request: BrowserCliRequest,
+        ) -> Result<BrowserCliResponse, String> {
+            let effective = match host {
+                Some("local") => None,
+                Some(other) => Some(other.to_string()),
+                None => self.default_host.clone(),
+            };
+            self.seen_hosts.borrow_mut().push((effective, request.clone()));
+            Ok(match request {
+                BrowserCliRequest::List => BrowserCliResponse::List {
+                    sessions: Vec::new(),
+                },
+                BrowserCliRequest::Eval { .. } => BrowserCliResponse::Evaluated {
+                    result: Some("2".into()),
+                    truncated: false,
+                },
+                _ => BrowserCliResponse::Navigated,
+            })
+        }
+
+        async fn list_all_hosts(&self) -> Result<Value, CallError> {
+            *self.all_hosts_calls.borrow_mut() += 1;
+            Ok(self.all_hosts_payload.clone())
+        }
+
+        fn default_host(&self) -> Option<&str> {
+            self.default_host.as_deref()
+        }
+    }
+
+    #[tokio::test]
+    async fn every_registered_mcp_tool_declares_optional_host_property() {
+        let transport = HostRoutingFakeTransport::new(None, json!({ "tabs": [], "hosts": [] }));
+        let response = handle(
+            &transport,
+            Ok(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+        )
+        .await
+        .expect("tools/list response");
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert!(!tools.is_empty(), "at least one MCP tool must be registered");
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap_or("<unnamed>");
+            let schema = &tool["inputSchema"];
+            let props = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("tool `{name}` missing inputSchema.properties"));
+            let host_prop = props
+                .get("host")
+                .unwrap_or_else(|| panic!("tool `{name}` missing optional `host` property"));
+            assert_eq!(
+                host_prop["type"], "string",
+                "tool `{name}` host property must be string"
+            );
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                assert!(
+                    !required.iter().any(|entry| entry.as_str() == Some("host")),
+                    "tool `{name}` must NOT mark `host` as required"
+                );
+            }
+            if name == "browser_list" {
+                assert!(
+                    host_prop["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("all"),
+                    "browser_list host description should document `all`"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_list_with_host_all_aggregates_online_machines_with_machine_id_tab_id_owner_and_state()
+    {
+        let aggregated = json!({
+            "tabs": [
+                {
+                    "machineId": "m-local",
+                    "hostId": "local",
+                    "hostLabel": "macbook",
+                    "tabId": "tab-desk-1",
+                    "browserId": "b-desk-1",
+                    "owner": "desktop",
+                    "state": "live",
+                    "url": "https://local.example/",
+                    "visible": true
+                },
+                {
+                    "machineId": "m-linux",
+                    "hostId": "https://relay.test/host/m-linux",
+                    "hostLabel": "omarchy",
+                    "tabId": "tab-hl-1",
+                    "browserId": "headless-1",
+                    "owner": "headless",
+                    "state": "live",
+                    "url": "https://linux.example/",
+                    "visible": true
+                },
+                {
+                    "machineId": "m-linux",
+                    "hostId": "https://relay.test/host/m-linux",
+                    "hostLabel": "omarchy",
+                    "tabId": "tab-asleep-1",
+                    "browserId": "tab-asleep-1",
+                    "owner": "none",
+                    "state": "asleep",
+                    "url": "https://asleep.example/",
+                    "visible": false
+                }
+            ],
+            "hosts": [
+                { "hostId": "local", "machineId": "m-local", "online": true, "ok": true, "tabCount": 1 },
+                { "hostId": "https://relay.test/host/m-linux", "machineId": "m-linux", "online": true, "ok": true, "tabCount": 2 }
+            ]
+        });
+        let transport = HostRoutingFakeTransport::new(None, aggregated);
+        let response = handle(
+            &transport,
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_list",
+                    "arguments": { "host": "all" }
+                }
+            })),
+        )
+        .await
+        .expect("browser_list response");
+        assert_eq!(*transport.all_hosts_calls.borrow(), 1);
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let tabs = response["result"]["structuredContent"]["tabs"]
+            .as_array()
+            .expect("tabs array");
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0]["machineId"], "m-local");
+        assert_eq!(tabs[0]["tabId"], "tab-desk-1");
+        assert_eq!(tabs[0]["owner"], "desktop");
+        assert_eq!(tabs[0]["state"], "live");
+        assert_eq!(tabs[1]["machineId"], "m-linux");
+        assert_eq!(tabs[1]["tabId"], "tab-hl-1");
+        assert_eq!(tabs[1]["owner"], "headless");
+        assert_eq!(tabs[1]["state"], "live");
+        assert_eq!(tabs[2]["machineId"], "m-linux");
+        assert_eq!(tabs[2]["tabId"], "tab-asleep-1");
+        assert_eq!(tabs[2]["owner"], "none");
+        assert_eq!(tabs[2]["state"], "asleep");
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_call_routes_explicit_host_default_host_and_rejects_non_string_host() {
+        let transport =
+            HostRoutingFakeTransport::new(Some("default-box"), json!({ "tabs": [], "hosts": [] }));
+
+        // Explicit host overrides default host.
+        let eval_resp = handle(
+            &transport,
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_eval",
+                    "arguments": { "tab_id": "headless-1", "script": "1+1", "host": "omarchy" }
+                }
+            })),
+        )
+        .await
+        .expect("eval response");
+        assert_eq!(eval_resp["result"]["isError"], false);
+
+        // Omitted host falls back to transport default host (`--host`).
+        let _default_resp = handle(
+            &transport,
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_list",
+                    "arguments": {}
+                }
+            })),
+        )
+        .await
+        .expect("default host response");
+
+        // Explicit `"local"` targets local even when `--host` default is set.
+        let _local_resp = handle(
+            &transport,
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_list",
+                    "arguments": { "host": "local" }
+                }
+            })),
+        )
+        .await
+        .expect("local host response");
+
+        let seen = transport.seen_hosts.borrow();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0.as_deref(), Some("omarchy"));
+        assert_eq!(seen[1].0.as_deref(), Some("default-box"));
+        assert_eq!(seen[2].0.as_deref(), None);
+
+        // Non-string host is rejected with INVALID_PARAMS.
+        let bad = handle(
+            &transport,
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_list",
+                    "arguments": { "host": 42 }
+                }
+            })),
+        )
+        .await
+        .expect("invalid params response");
+        assert_eq!(bad["error"]["code"], INVALID_PARAMS);
     }
 }

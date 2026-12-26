@@ -3603,6 +3603,30 @@ impl DaemonServer {
                         }
                     }
                 }
+                Ok(DaemonRequest::BrowserAgentForward {
+                    host_id,
+                    request,
+                    is_agent,
+                    controller_auth,
+                }) => {
+                    Box::pin(crate::remote::browser_command_service::forward_browser_agent(
+                        &self.remote_state,
+                        &self.paired_hosts,
+                        host_id,
+                        request,
+                        is_agent,
+                        controller_auth,
+                    ))
+                    .await
+                }
+                Ok(DaemonRequest::BrowserListAll { controller_auth }) => {
+                    Box::pin(crate::remote::browser_command_service::list_all_browsers(
+                        &self.remote_state,
+                        &self.paired_hosts,
+                        controller_auth,
+                    ))
+                    .await
+                }
                 Ok(DaemonRequest::BrowserRegistryGet { since }) => {
                     match Box::pin(self.browser_registry.get(since)).await {
                         Ok(snapshot) => DaemonResponse::BrowserRegistryGetOk { snapshot },

@@ -157,23 +157,85 @@ pub(crate) trait Transport {
     /// A fresh `<data>/agent-screenshots/<controller>/<uuid>.png` for a screenshot that names
     /// no path; the app admits that directory without an approval.
     fn screenshot_path(&self) -> Result<String, String>;
+
+    /// Executes a browser request against a specific paired host (`Some(host)`) or the
+    /// transport's default target (`None`).
+    async fn browser_on_host(
+        &self,
+        host: Option<&str>,
+        request: BrowserCliRequest,
+    ) -> Result<BrowserCliResponse, String> {
+        match host {
+            None | Some("local") | Some("") => self.browser(request).await,
+            Some(host) => Err(format!(
+                "host routing is not supported by this transport (host: {host})"
+            )),
+        }
+    }
+
+    /// Executes a controller-management request against a specific paired host or default.
+    async fn agent_on_host(
+        &self,
+        host: Option<&str>,
+        request: AgentRequest,
+    ) -> Result<AgentResponse, String> {
+        match host {
+            None | Some("local") | Some("") => self.agent(request).await,
+            Some(host) => Err(format!(
+                "host routing is not supported by this transport (host: {host})"
+            )),
+        }
+    }
+
+    /// Lists non-private browser tabs across this machine and every online paired host
+    /// (`browser_list` with `host: "all"`), returning `{ "tabs": [...], "hosts": [...] }`
+    /// where each tab carries `machineId`, `tabId`, `owner`, and `state` (`live`/`asleep`).
+    async fn list_all_hosts(&self) -> Result<Value, CallError> {
+        Err(CallError::new(
+            "BROWSER_CLI_UNAVAILABLE",
+            "multi-host browser listing is not supported by this transport",
+        ))
+    }
+
+    /// Default target paired host configured via `--host <id>`, if any.
+    fn default_host(&self) -> Option<&str> {
+        None
+    }
 }
 
-/// Sends requests over the browser CLI socket as the selected paired controller
-/// (`--controller`/`FERRYX_BROWSER_CONTROLLER`, else the default selection).
+/// Sends requests over the browser CLI socket (or through the local daemon to a paired host)
+/// as the selected paired controller (`--controller`/`FERRYX_BROWSER_CONTROLLER`, else the
+/// default selection).
 ///
 /// While it is in use it holds the controller's presence with the app (one connection for the
 /// adapter's lifetime), so the app knows when this process ends.
 pub(crate) struct SocketTransport {
     controller: Option<String>,
+    default_host: Option<String>,
     presence: std::sync::Mutex<Option<(String, tokio::task::JoinHandle<()>)>>,
 }
 
 impl SocketTransport {
     pub(crate) fn new(controller: Option<String>) -> Self {
+        Self::with_host(controller, None)
+    }
+
+    pub(crate) fn with_host(controller: Option<String>, host: Option<String>) -> Self {
+        let default_host = host
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty() && h != "local");
         Self {
             controller,
+            default_host,
             presence: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn effective_host<'a>(&'a self, explicit: Option<&'a str>) -> Option<&'a str> {
+        match explicit.map(str::trim) {
+            Some("local") => None,
+            Some("") | None => self.default_host.as_deref(),
+            Some(other) => Some(other),
         }
     }
 
@@ -227,17 +289,116 @@ impl Drop for SocketTransport {
     }
 }
 
+fn parse_daemon_error_parts(raw: &str) -> (String, String, Option<Value>) {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        let code = parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("BROWSER_CLI_UNAVAILABLE")
+            .to_string();
+        let message = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(raw)
+            .to_string();
+        let details = parsed.get("details").filter(|v| !v.is_null()).cloned();
+        (code, message, details)
+    } else {
+        ("BROWSER_CLI_UNAVAILABLE".to_string(), raw.to_string(), None)
+    }
+}
+
 impl Transport for SocketTransport {
     async fn browser(&self, request: BrowserCliRequest) -> Result<BrowserCliResponse, String> {
-        let auth = self.auth()?;
-        crate::ipc::browser_cli::send_browser_cli_request_as(request, auth)
-            .await
-            .map_err(|error| error.to_string())
+        self.browser_on_host(None, request).await
     }
 
     async fn agent(&self, request: AgentRequest) -> Result<AgentResponse, String> {
+        self.agent_on_host(None, request).await
+    }
+
+    async fn browser_on_host(
+        &self,
+        host: Option<&str>,
+        request: BrowserCliRequest,
+    ) -> Result<BrowserCliResponse, String> {
         let auth = self.auth()?;
-        crate::ipc::browser_cli::send_agent_request(auth, request).await
+        let Some(target_host) = self.effective_host(host) else {
+            return crate::ipc::browser_cli::send_browser_cli_request_as(request, auth)
+                .await
+                .map_err(|error| error.to_string());
+        };
+        let req_val = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+        match crate::daemon::browser_command::request_browser_agent_forward(
+            target_host,
+            req_val,
+            false,
+            auth,
+        )
+        .await
+        {
+            Ok(reply) => serde_json::from_value::<BrowserCliResponse>(reply.response)
+                .map_err(|error| format!("unreadable remote browser response: {error}")),
+            Err(raw) => {
+                let (code, message, details) = parse_daemon_error_parts(&raw);
+                Ok(BrowserCliResponse::Error {
+                    code,
+                    message,
+                    details,
+                })
+            }
+        }
+    }
+
+    async fn agent_on_host(
+        &self,
+        host: Option<&str>,
+        request: AgentRequest,
+    ) -> Result<AgentResponse, String> {
+        let auth = self.auth()?;
+        let Some(target_host) = self.effective_host(host) else {
+            return crate::ipc::browser_cli::send_agent_request(auth, request).await;
+        };
+        let req_val = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+        match crate::daemon::browser_command::request_browser_agent_forward(
+            target_host,
+            req_val,
+            true,
+            auth,
+        )
+        .await
+        {
+            Ok(reply) => serde_json::from_value::<AgentResponse>(reply.response)
+                .map_err(|error| format!("unreadable remote agent response: {error}")),
+            Err(raw) => {
+                let (code, message, details) = parse_daemon_error_parts(&raw);
+                Ok(AgentResponse::Error {
+                    code,
+                    message,
+                    details,
+                })
+            }
+        }
+    }
+
+    async fn list_all_hosts(&self) -> Result<Value, CallError> {
+        let auth = self
+            .auth()
+            .map_err(|message| CallError::new("BROWSER_CLI_UNAVAILABLE", message))?;
+        crate::daemon::browser_command::request_browser_list_all(auth)
+            .await
+            .map_err(|raw| {
+                let (code, message, details) = parse_daemon_error_parts(&raw);
+                CallError {
+                    code,
+                    message,
+                    details,
+                }
+            })
+    }
+
+    fn default_host(&self) -> Option<&str> {
+        self.default_host.as_deref()
     }
 
     fn screenshot_path(&self) -> Result<String, String> {
@@ -808,9 +969,28 @@ fn serialized<S: Serialize>(value: &S) -> Result<Value, CallError> {
 
 /// Sends a call and maps the app's answer: its error responses become [`CallError`]s.
 pub(crate) async fn execute<T: Transport>(transport: &T, call: Call) -> Result<Value, CallError> {
+    execute_on_host(transport, None, call).await
+}
+
+/// Sends a call targeting `host` (`None` uses the transport's default host or local) and maps
+/// the answer: error responses become [`CallError`]s.
+pub(crate) async fn execute_on_host<T: Transport>(
+    transport: &T,
+    host: Option<&str>,
+    call: Call,
+) -> Result<Value, CallError> {
     let unavailable = |message: String| CallError::new("BROWSER_CLI_UNAVAILABLE", message);
+    let targets_remote = match host.map(str::trim) {
+        Some("local") => false,
+        Some("") | None => transport.default_host().is_some(),
+        Some(_) => true,
+    };
     match call {
-        Call::Browser(request) => match transport.browser(request).await.map_err(unavailable)? {
+        Call::Browser(request) => match transport
+            .browser_on_host(host, request)
+            .await
+            .map_err(unavailable)?
+        {
             BrowserCliResponse::Error {
                 code,
                 message,
@@ -822,7 +1002,11 @@ pub(crate) async fn execute<T: Transport>(transport: &T, call: Call) -> Result<V
             }),
             response => serialized(&response),
         },
-        Call::Agent(request) => match transport.agent(request).await.map_err(unavailable)? {
+        Call::Agent(request) => match transport
+            .agent_on_host(host, request)
+            .await
+            .map_err(unavailable)?
+        {
             AgentResponse::Error {
                 code,
                 message,
@@ -835,7 +1019,7 @@ pub(crate) async fn execute<T: Transport>(transport: &T, call: Call) -> Result<V
             response => serialized(&response),
         },
         Call::TabState(browser_id) => match transport
-            .browser(BrowserCliRequest::List)
+            .browser_on_host(host, BrowserCliRequest::List)
             .await
             .map_err(unavailable)?
         {
@@ -869,13 +1053,18 @@ pub(crate) async fn execute<T: Transport>(transport: &T, call: Call) -> Result<V
         } => {
             let out_path = match out_path {
                 Some(path) => path,
+                None if targets_remote => String::new(),
                 None => transport.screenshot_path().map_err(unavailable)?,
             };
             let request = BrowserCliRequest::Screenshot {
                 browser_id,
                 out_path,
             };
-            match transport.browser(request).await.map_err(unavailable)? {
+            match transport
+                .browser_on_host(host, request)
+                .await
+                .map_err(unavailable)?
+            {
                 BrowserCliResponse::Error {
                     code,
                     message,
@@ -917,9 +1106,22 @@ pub(crate) async fn handle<T: Transport>(transport: &T, frame: Result<Value, Fra
     let Some(op) = request.get("op").and_then(Value::as_str) else {
         return failure(id, &invalid(format!("missing `op`; valid ops: {PIPE_OPS}")));
     };
-    let outcome = match translate(op, &request) {
-        Ok(call) => execute(transport, call).await,
-        Err(error) => Err(error),
+    let explicit_host = match optional_string(&request, "host") {
+        Ok(host) => host,
+        Err(error) => return failure(id, &error),
+    };
+    let effective_host = match explicit_host.as_deref().map(str::trim) {
+        Some("local") => None,
+        Some("") | None => transport.default_host(),
+        Some(other) => Some(other),
+    };
+    let outcome = if op == "list" && effective_host == Some("all") {
+        transport.list_all_hosts().await
+    } else {
+        match translate(op, &request) {
+            Ok(call) => execute_on_host(transport, explicit_host.as_deref(), call).await,
+            Err(error) => Err(error),
+        }
     };
     match outcome {
         Ok(result) => success(id, result),
@@ -947,7 +1149,15 @@ where
 
 /// `ferryx browser pipe`: serves stdin/stdout as the selected controller.
 pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
-    let transport = SocketTransport::new(controller);
+    run_stdio_with_host(controller, None).await
+}
+
+/// `ferryx browser pipe --host <id>`: serves stdin/stdout targeting `host` when given.
+pub async fn run_stdio_with_host(
+    controller: Option<String>,
+    host: Option<String>,
+) -> Result<(), String> {
+    let transport = SocketTransport::with_host(controller, host);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     run(&transport, stdin, tokio::io::stdout(), MAX_FRAME_BYTES)
         .await

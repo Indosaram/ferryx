@@ -7,13 +7,14 @@
 //! arguments are not its own.
 
 use super::{
-    host_ref, parse_browser_adapter_cli, parse_browser_cli, parse_browser_controllers_cli,
-    parse_browser_driver_cli, parse_browser_sync_cli, parse_direct_trust_cli, parse_handover_from,
-    parse_launch_mode, parse_open_cli, parse_pair_cli, parse_remote_cli, print_browser_cli_error,
-    run_browser_adapter_cli, run_browser_cli, run_browser_cli_on_daemon, run_browser_cli_on_host,
-    run_browser_controllers_cli, run_browser_driver_on_host, run_browser_sync_cli,
-    run_daemon_crash_supervisor, run_daemon_headless, run_daemon_supervisor, run_direct_trust_cli,
-    run_open_cli, run_pair_list_cli, run_rd_bridge_cli, run_remote_cli, LaunchMode,
+    host_ref, parse_browser_adapter_cli_with_host, parse_browser_cli,
+    parse_browser_controllers_cli, parse_browser_driver_cli, parse_browser_sync_cli,
+    parse_direct_trust_cli, parse_handover_from, parse_launch_mode, parse_open_cli, parse_pair_cli,
+    parse_remote_cli, print_browser_cli_error, run_browser_adapter_cli_with_host, run_browser_cli,
+    run_browser_cli_on_daemon, run_browser_cli_on_host, run_browser_controllers_cli,
+    run_browser_driver_on_host, run_browser_sync_cli, run_daemon_crash_supervisor,
+    run_daemon_headless, run_daemon_supervisor, run_direct_trust_cli, run_open_cli,
+    run_pair_list_cli, run_rd_bridge_cli, run_remote_cli, LaunchMode,
 };
 
 /// Which executable is running. Used only where a message names the program.
@@ -149,6 +150,17 @@ fn run_pair(args: &[String]) -> i32 {
 }
 
 fn run_browser(args: &[String]) -> i32 {
+    // `browser pipe|repl|mcp [--host <id>]` and `<host> browser pipe|repl|mcp` (already rewritten
+    // to `browser --host <id> pipe|repl|mcp`) both route through the stdio adapter with host.
+    if let Some(parsed) = parse_browser_adapter_cli_with_host(args) {
+        return match parsed.and_then(run_browser_adapter_cli_with_host) {
+            Ok(()) => 0,
+            Err(error) => {
+                print_browser_cli_error("BROWSER_CLI_INVALID_OR_UNAVAILABLE", error);
+                2
+            }
+        };
+    }
     // `ferryx-cli <host> browser ...` arrives here with `--host <id>` right after `browser`.
     // A browser command on a host goes through the daemon, not the local browser socket.
     let mut browser_args = args.to_vec();
@@ -170,8 +182,6 @@ fn run_browser(args: &[String]) -> i32 {
         parsed.and_then(run_browser_sync_cli)
     } else if let Some(parsed) = parse_browser_controllers_cli(args) {
         parsed.and_then(run_browser_controllers_cli)
-    } else if let Some(parsed) = parse_browser_adapter_cli(args) {
-        parsed.and_then(run_browser_adapter_cli)
     } else {
         match parse_browser_cli(args) {
             // A daemon-owned headless tab is served by the daemon, not the desktop app's

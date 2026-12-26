@@ -223,6 +223,92 @@ pub async fn request_capabilities_daemon(host_id: &str) -> Result<String, String
     }
 }
 
+/// Answer to [`request_browser_agent_forward`].
+#[derive(Debug, Clone)]
+pub struct ForwardedBrowserAgentReply {
+    pub response: serde_json::Value,
+    pub machine_tabs: Option<serde_json::Value>,
+}
+
+/// Sends one full browser-agent request (`BrowserCliRequest` or `AgentRequest`) to `host_id`
+/// through the local daemon (`DaemonRequest::BrowserAgentForward`).
+///
+/// The daemon opens `/api/v1/browser/agent` when the target advertises `browserAgentV1`, falls
+/// back to the legacy `browserRemoteV1` subset when absent, and never retries on a lost answer
+/// (`OPERATION_OUTCOME_UNKNOWN`).
+pub async fn request_browser_agent_forward(
+    host_id: &str,
+    request: serde_json::Value,
+    is_agent: bool,
+    controller_auth: Option<crate::ipc::browser_cli::ControllerAuth>,
+) -> Result<ForwardedBrowserAgentReply, String> {
+    let (mut reader, mut write_half) = open_session().await?;
+    let response = exchange(
+        &mut reader,
+        &mut write_half,
+        &DaemonRequest::BrowserAgentForward {
+            host_id: host_id.to_string(),
+            request,
+            is_agent,
+            controller_auth: controller_auth.map(|auth| {
+                crate::daemon::protocol::DaemonBrowserControllerAuth {
+                    id: auth.id,
+                    secret: auth.secret,
+                }
+            }),
+        },
+    )
+    .await
+    .map_err(|error| {
+        serde_json::json!({
+            "ok": false,
+            "code": crate::remote::server::OPERATION_OUTCOME_UNKNOWN,
+            "message": error,
+        })
+        .to_string()
+    })?;
+
+    match response {
+        DaemonResponse::BrowserAgentForwardOk {
+            response,
+            machine_tabs,
+        } => Ok(ForwardedBrowserAgentReply {
+            response,
+            machine_tabs,
+        }),
+        other => Err(error_json(other)),
+    }
+}
+
+/// Lists non-private browser tabs across the local machine and every online paired host
+/// (`DaemonRequest::BrowserListAll`), returning `{ "tabs": [...], "hosts": [...] }`.
+pub async fn request_browser_list_all(
+    controller_auth: Option<crate::ipc::browser_cli::ControllerAuth>,
+) -> Result<serde_json::Value, String> {
+    let (mut reader, mut write_half) = open_session().await?;
+    let response = exchange(
+        &mut reader,
+        &mut write_half,
+        &DaemonRequest::BrowserListAll {
+            controller_auth: controller_auth.map(|auth| {
+                crate::daemon::protocol::DaemonBrowserControllerAuth {
+                    id: auth.id,
+                    secret: auth.secret,
+                }
+            }),
+        },
+    )
+    .await?;
+
+    match response {
+        DaemonResponse::BrowserListAllOk { tabs, hosts } => Ok(serde_json::json!({
+            "tabs": tabs,
+            "hosts": hosts,
+        })),
+        other => Err(error_json(other)),
+    }
+}
+
 fn error_json(response: DaemonResponse) -> String {
     match response {
         DaemonResponse::Error {

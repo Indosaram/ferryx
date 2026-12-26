@@ -743,6 +743,25 @@ mod tunnel_wire_tests {
     }
 }
 
+/// Local browser controller credential sent over the local daemon socket so the calling
+/// daemon can verify the controller before forwarding its secret-free identity and granted
+/// scopes to a paired host. Never logged and never sent across the network.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserControllerAuth {
+    pub id: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for DaemonBrowserControllerAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonBrowserControllerAuth")
+            .field("id", &self.id)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum DaemonRequest {
@@ -1721,6 +1740,29 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection_id: Option<String>,
     },
+    /// Executes one full browser-agent request (`BrowserCliRequest` or `AgentRequest`) against a
+    /// paired host via `/api/v1/browser/agent` (`browserAgentV1`), falling back to the legacy
+    /// `browserRemoteV1` subset when the target host lacks `browserAgentV1`.
+    ///
+    /// Never retried after sending: a lost answer stays `OPERATION_OUTCOME_UNKNOWN`.
+    #[serde(rename_all = "camelCase")]
+    BrowserAgentForward {
+        host_id: String,
+        request: serde_json::Value,
+        #[serde(default)]
+        is_agent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_auth: Option<DaemonBrowserControllerAuth>,
+    },
+    /// Lists non-private browser tabs across this machine and every online paired host
+    /// (`browser_list` with `host: "all"`), returning unified entries carrying `machineId`,
+    /// `tabId`, `browserId`, `owner` (`"desktop"` | `"headless"` | `"none"`), and `state`
+    /// (`"live"` | `"asleep"`).
+    #[serde(rename_all = "camelCase")]
+    BrowserListAll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_auth: Option<DaemonBrowserControllerAuth>,
+    },
     /// Reads the daemon-owned browser registry snapshot (`<data>/browser/registry.sqlite`).
     /// Gated by [`BROWSER_REGISTRY_CAPABILITY`].
     #[serde(rename_all = "camelCase")]
@@ -2423,6 +2465,21 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     BrowserOk {
         result: serde_json::Value,
+    },
+    /// Answer to `BrowserAgentForward`: the target's `BrowserCliResponse` or `AgentResponse`
+    /// JSON, plus optional unified `machineTabs` entries on listing responses.
+    #[serde(rename_all = "camelCase")]
+    BrowserAgentForwardOk {
+        response: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_tabs: Option<serde_json::Value>,
+    },
+    /// Answer to `BrowserListAll`: unified tab list across local + all online paired hosts.
+    #[serde(rename_all = "camelCase")]
+    BrowserListAllOk {
+        tabs: serde_json::Value,
+        #[serde(default)]
+        hosts: serde_json::Value,
     },
     /// Snapshot returned by `BrowserRegistryGet`.
     #[serde(rename_all = "camelCase")]

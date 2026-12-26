@@ -678,6 +678,7 @@ impl DaemonServer {
                 remote_event_tx.clone(),
             ),
         );
+        remote_state.set_browser_registry(Arc::clone(&browser_registry));
         if let Some(headless) = remote_state.headless_browser() {
             headless.set_registry(Arc::clone(&browser_registry));
             let handover_tx = remote_event_tx.clone();

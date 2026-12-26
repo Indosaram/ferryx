@@ -1595,6 +1595,8 @@ impl DaemonServer {
                 data_dir.clone(),
             ));
 
+        self.remote_state.set_browser_agent_host(Arc::clone(&host));
+
         let endpoint_path = crate::ipc::browser_cli::daemon_browser_cli_socket_path();
         match crate::ipc::browser_cli::start_browser_agent_server_at_path_managed(
             Arc::clone(&host),

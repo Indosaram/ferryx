@@ -146,6 +146,9 @@ struct Pending {
     /// When the request was resolved, expired or denied by a revocation; it is dropped
     /// [`RESOLVED_APPROVAL_RETENTION`] later.
     settled_at: Option<Instant>,
+    /// True when opened for a remote paired-machine controller over `/api/v1/browser/agent`
+    /// (one-shot approval on the target desktop app; never mutates local controller grants).
+    remote_forwarded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,10 +360,23 @@ impl AuthorityState {
         digest: Option<[u8; 32]>,
         now: Instant,
     ) -> Result<ApprovalId, AuthorityError> {
+        self.open_approval_with_mode(kind, digest, now, false)
+    }
+
+    fn open_approval_with_mode(
+        &mut self,
+        kind: ApprovalKind,
+        digest: Option<[u8; 32]>,
+        now: Instant,
+        remote_forwarded: bool,
+    ) -> Result<ApprovalId, AuthorityError> {
         self.expire(now);
         // A repeated request coalesces with the one still waiting.
         if let Some((id, _)) = self.pending.iter().find(|(_, pending)| {
-            pending.resolution.is_none() && pending.kind == kind && pending.digest == digest
+            pending.resolution.is_none()
+                && pending.kind == kind
+                && pending.digest == digest
+                && pending.remote_forwarded == remote_forwarded
         }) {
             return Ok(*id);
         }
@@ -395,9 +411,52 @@ impl AuthorityState {
                 expires: now + PAIRING_APPROVAL_TTL,
                 resolution: None,
                 settled_at: None,
+                remote_forwarded,
             },
         );
         Ok(id)
+    }
+
+    /// Returns the paired controller's display label and sorted unique grant scopes held on this
+    /// machine (secret-free), for forwarding over `/api/v1/browser/agent`.
+    pub fn controller_label_and_scopes(
+        &self,
+        id: &ControllerId,
+    ) -> Option<(String, Vec<GrantScope>)> {
+        let record = self.controllers.get(id)?;
+        if record.revoked {
+            return None;
+        }
+        let mut scopes: HashSet<GrantScope> = HashSet::new();
+        if let Some(grants) = self.grants.get(id) {
+            for entry in grants.values() {
+                scopes.extend(entry.session.iter().copied());
+                scopes.extend(entry.persistent.iter().copied());
+            }
+        }
+        let mut sorted_scopes: Vec<GrantScope> = scopes.into_iter().collect();
+        sorted_scopes.sort_by_key(|scope| *scope as u8);
+        Some((record.label.clone(), sorted_scopes))
+    }
+
+    /// Opens a one-shot approval card on the target desktop app for a high-risk operation
+    /// forwarded from a paired Machine + Control peer over `/api/v1/browser/agent`.
+    pub fn request_remote_high_risk_approval(
+        &mut self,
+        controller: ControllerId,
+        tool: ToolId,
+        path: Option<&str>,
+        now: Instant,
+    ) -> Result<ApprovalId, AuthorityError> {
+        let kind = match path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(path) => ApprovalKind::FileCapability {
+                controller,
+                tool,
+                path: path.to_string(),
+            },
+            None => ApprovalKind::NativeCapability { controller, tool },
+        };
+        self.open_approval_with_mode(kind, None, now, true)
     }
 
     /// Opens a pairing request. It grants nothing until the desktop user approves it.
@@ -530,7 +589,8 @@ impl AuthorityState {
             return Err(not_open);
         }
         if resolution == ApprovalResolution::ApproveForSession
-            && !matches!(pending.kind, ApprovalKind::NativeCapability { .. })
+            && (pending.remote_forwarded
+                || !matches!(pending.kind, ApprovalKind::NativeCapability { .. }))
         {
             return Err(AuthorityError::Forbidden {
                 tool: None,
@@ -539,8 +599,17 @@ impl AuthorityState {
         }
         pending.resolution = Some(resolution);
         pending.settled_at = Some(now);
-        let (kind, secret_digest) = (pending.kind.clone(), pending.digest);
+        let (kind, secret_digest, remote_forwarded) = (
+            pending.kind.clone(),
+            pending.digest,
+            pending.remote_forwarded,
+        );
         if resolution == ApprovalResolution::Deny {
+            return Ok(kind);
+        }
+        if remote_forwarded {
+            // Remote high-risk approvals are strictly one-shot per call and never mutate
+            // local controller grants or pairing state.
             return Ok(kind);
         }
         if !matches!(kind, ApprovalKind::PairController { .. }) {

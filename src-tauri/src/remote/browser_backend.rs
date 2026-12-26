@@ -2039,6 +2039,9 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
             let filtered = sessions
                 .into_iter()
                 .filter(|s| {
+                    if s.profile_id.is_private() {
+                        return false;
+                    }
                     let ws_match = if scope.workspace_id.is_empty() {
                         true
                     } else {

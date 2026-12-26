@@ -12,6 +12,7 @@ pub mod attach_router;
 pub mod auth;
 pub mod backend;
 pub mod browser_admission;
+pub mod browser_agent_ws;
 pub mod browser_backend;
 pub mod browser_command_service;
 pub use ferryx_browser::remote::browser_protocol;

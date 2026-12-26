@@ -831,6 +831,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/browser/command", post(browser_command))
         .route("/api/v1/browser/identify", get(identify_browser_session))
+        .route(
+            "/api/v1/browser/agent",
+            get(super::browser_agent_ws::ws_browser_agent_handler),
+        )
         .route("/api/v1/browser/{browserId}", get(ws_browser_handler))
         .route("/api/v1/workspace/dag", get(super::dag_api::ws_dag_handler))
         .route(

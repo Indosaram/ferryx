@@ -9,6 +9,7 @@ pub fn valid_socket_target(target: &str) -> bool {
                     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':')
                 })
         })
+        || target == crate::remote::server::BROWSER_AGENT_SOCKET_TARGET
         || target.strip_prefix("/api/v1/browser/").is_some_and(|id| {
             !id.is_empty()
                 && id.bytes().all(|b| {

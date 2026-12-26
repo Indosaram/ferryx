@@ -177,6 +177,16 @@ pub enum BrowserCliCommand {
         browser_id: String,
         script: String,
     },
+    Read {
+        browser_id: String,
+        format: Option<crate::ipc::browser_cli::BrowserReadFormat>,
+        max_chars: Option<u32>,
+    },
+    Act {
+        browser_id: String,
+        generation: u64,
+        action: BrowserAutomationAction,
+    },
     Wait {
         browser_id: String,
         condition: BrowserWaitCondition,
@@ -711,6 +721,97 @@ where
             let browser_id = required_option(&args, "--browser-id")?;
             let script = required_option(&args, "--script")?;
             Ok(BrowserCliCommand::Eval { browser_id, script })
+        }
+        Some("read") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            let format = match optional_option(&args, "--format")?.as_deref() {
+                None => None,
+                Some("text") => Some(crate::ipc::browser_cli::BrowserReadFormat::Text),
+                Some("markdown") => Some(crate::ipc::browser_cli::BrowserReadFormat::Markdown),
+                Some("dom") => Some(crate::ipc::browser_cli::BrowserReadFormat::Dom),
+                Some(other) => {
+                    return Err(format!(
+                        "unknown read --format {other:?}: use text, markdown or dom"
+                    ))
+                }
+            };
+            let max_chars = optional_option(&args, "--max-chars")?
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| "--max-chars must be an unsigned integer".to_string())
+                })
+                .transpose()?;
+            Ok(BrowserCliCommand::Read {
+                browser_id,
+                format,
+                max_chars,
+            })
+        }
+        Some("act") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            let generation = parse_required_generation(&args)?;
+            let action = if let Some(raw_json) = optional_option(&args, "--action")? {
+                serde_json::from_str::<BrowserAutomationAction>(&raw_json)
+                    .map_err(|error| format!("invalid --action JSON: {error}"))?
+            } else {
+                let kind = required_option(&args, "--kind")?;
+                match kind.as_str() {
+                    "click" => BrowserAutomationAction::Click {
+                        reference: required_option(&args, "--ref")?,
+                    },
+                    "dblclick" => BrowserAutomationAction::Dblclick {
+                        reference: required_option(&args, "--ref")?,
+                    },
+                    "hover" => BrowserAutomationAction::Hover {
+                        reference: required_option(&args, "--ref")?,
+                    },
+                    "focus" => BrowserAutomationAction::Focus {
+                        reference: required_option(&args, "--ref")?,
+                    },
+                    "check" => BrowserAutomationAction::Check {
+                        reference: required_option(&args, "--ref")?,
+                    },
+                    "uncheck" => BrowserAutomationAction::Uncheck {
+                        reference: required_option(&args, "--ref")?,
+                    },
+                    "scroll-into-view" | "scroll_into_view" => {
+                        BrowserAutomationAction::ScrollIntoView {
+                            reference: required_option(&args, "--ref")?,
+                        }
+                    }
+                    "select" => BrowserAutomationAction::Select {
+                        reference: required_option(&args, "--ref")?,
+                        value: required_option(&args, "--value")?,
+                    },
+                    "fill" => BrowserAutomationAction::Fill {
+                        reference: required_option(&args, "--ref")?,
+                        value: required_option(&args, "--value")?,
+                    },
+                    "type" => BrowserAutomationAction::Type {
+                        reference: optional_option(&args, "--ref")?,
+                        text: required_option(&args, "--text")?,
+                    },
+                    "keypress" => BrowserAutomationAction::Keypress {
+                        key: required_option(&args, "--key")?,
+                    },
+                    "scroll" => BrowserAutomationAction::Scroll {
+                        reference: optional_option(&args, "--ref")?,
+                        x: parse_optional_i64_option(&args, "--x")?,
+                        y: parse_optional_i64_option(&args, "--y")?,
+                    },
+                    other => {
+                        return Err(format!(
+                            "unknown act --kind `{other}` (use --action <json> or click|fill|keypress|...)"
+                        ))
+                    }
+                }
+            };
+            Ok(BrowserCliCommand::Act {
+                browser_id,
+                generation,
+                action,
+            })
         }
         Some("wait") => {
             let browser_id = required_option(&args, "--browser-id")?;
@@ -1341,7 +1442,8 @@ where
                 subselector,
             })
         }
-        Some("dialog") => {
+        Some("dialog") | Some("dialogs") => {
+            let is_plural = args.get(2).map(String::as_str) == Some("dialogs");
             let browser_id = required_option(&args, "--browser-id")?;
             // `--browser-id` may precede the sub-verb, so collect the positionals
             // instead of indexing a fixed slot.
@@ -1364,6 +1466,7 @@ where
                 },
                 Some("dismiss") => DialogCliAction::Dismiss,
                 Some("list") => DialogCliAction::List,
+                None if is_plural => DialogCliAction::List,
                 Some("policy") => {
                     let raw = positional
                         .get(1)
@@ -1378,7 +1481,8 @@ where
             };
             Ok(BrowserCliCommand::Dialog { browser_id, action })
         }
-        Some("download") => {
+        Some("download") | Some("downloads") => {
+            let is_plural = args.get(2).map(String::as_str) == Some("downloads");
             let mut positional = Vec::new();
             let mut i = 3;
             while i < args.len() {
@@ -1394,6 +1498,7 @@ where
             }
             let action = match positional.first().map(String::as_str) {
                 Some("list") => DownloadCliAction::List,
+                None if is_plural => DownloadCliAction::List,
                 Some("cancel") => DownloadCliAction::Cancel {
                     id: required_option(&args, "--id")?,
                 },
@@ -2073,6 +2178,39 @@ fn browser_remote_command(
                 ("documentGeneration", (*generation).into()),
             ]),
         )),
+        BrowserCliCommand::Act {
+            generation, action, ..
+        } => match action {
+            BrowserAutomationAction::Click { reference } => Ok((
+                "click".into(),
+                value(vec![
+                    ("reference", reference.clone().into()),
+                    ("documentGeneration", (*generation).into()),
+                ]),
+            )),
+            BrowserAutomationAction::Fill {
+                reference,
+                value: text,
+            } => Ok((
+                "fill".into(),
+                value(vec![
+                    ("reference", reference.clone().into()),
+                    ("value", text.clone().into()),
+                    ("documentGeneration", (*generation).into()),
+                ]),
+            )),
+            BrowserAutomationAction::Keypress { key } => Ok((
+                "keypress".into(),
+                value(vec![
+                    ("key", key.clone().into()),
+                    ("documentGeneration", (*generation).into()),
+                ]),
+            )),
+            _ => Err(HostRefusal {
+                code: "BROWSER_UNSUPPORTED_ON_HOST",
+                message: "only click, fill and keypress act commands are supported on legacy hosts without browserAgentV1".into(),
+            }),
+        },
         BrowserCliCommand::Wait {
             condition,
             timeout_ms,
@@ -2137,6 +2275,8 @@ fn browser_cli_verb(command: &BrowserCliCommand) -> &'static str {
         BrowserCliCommand::Type { .. } => "type",
         BrowserCliCommand::Scroll { .. } => "scroll",
         BrowserCliCommand::Eval { .. } => "eval",
+        BrowserCliCommand::Read { .. } => "read",
+        BrowserCliCommand::Act { .. } => "act",
         BrowserCliCommand::Wait { .. } => "wait",
         BrowserCliCommand::Screenshot { .. } => "screenshot",
         BrowserCliCommand::Console { .. } => "console",
@@ -2334,6 +2474,27 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
         BrowserCliCommand::Eval { browser_id, script } => {
             BrowserCliRequest::Eval { browser_id, script }
         }
+        BrowserCliCommand::Read {
+            browser_id,
+            format,
+            max_chars,
+        } => BrowserCliRequest::Read {
+            browser_id,
+            format,
+            max_chars,
+        },
+        BrowserCliCommand::Act {
+            browser_id,
+            generation,
+            action,
+        } => BrowserCliRequest::Act {
+            request: crate::browser::BrowserAutomationRequest {
+                postcondition: None,
+                browser_id,
+                generation,
+                action,
+            },
+        },
         BrowserCliCommand::Wait {
             browser_id,
             condition,
@@ -6267,10 +6428,34 @@ pub enum BrowserAdapter {
     McpAdmin(crate::browser::agent::mcp_registration::McpAdminCommand),
 }
 
-/// Parses `ferryx browser pipe|repl|mcp [--controller <uuid>]`; `None` for other command lines.
-pub fn parse_browser_adapter_cli<I, T>(
+/// Parsed invocation of `ferryx browser pipe|repl|mcp [--host <id>] [--controller <uuid>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserAdapterInvocation {
+    pub adapter: BrowserAdapter,
+    pub controller: Option<String>,
+    pub host: Option<String>,
+}
+
+fn take_host_option(args: &mut Vec<String>) -> Result<Option<String>, String> {
+    let Some(index) = args.iter().position(|arg| arg == "--host") else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .filter(|value| !value.starts_with("--") && !value.trim().is_empty())
+        .cloned()
+        .ok_or_else(|| "missing value for --host".to_string())?;
+    args.remove(index);
+    args.remove(index);
+    Ok(Some(value))
+}
+
+/// Parses `ferryx browser pipe|repl|mcp [--host <id>] [--controller <uuid>]` (and the
+/// prefix-rewritten form `ferryx browser --host <id> pipe|repl|mcp [--controller <uuid>]`);
+/// returns `None` for other command lines.
+pub fn parse_browser_adapter_cli_with_host<I, T>(
     args: I,
-) -> Option<Result<(BrowserAdapter, Option<String>), String>>
+) -> Option<Result<BrowserAdapterInvocation, String>>
 where
     I: IntoIterator<Item = T>,
     T: AsRef<str>,
@@ -6282,6 +6467,17 @@ where
     if args.get(1).is_none_or(|arg| arg != "browser") {
         return None;
     }
+    let host = match take_host_option(&mut args) {
+        Ok(host) => host,
+        Err(error) => {
+            // Only claim the error if the remaining tokens actually name an adapter.
+            let has_adapter = args
+                .iter()
+                .skip(2)
+                .any(|arg| matches!(arg.as_str(), "pipe" | "repl" | "mcp"));
+            return has_adapter.then_some(Err(error));
+        }
+    };
     let (adapter, name) = match args.get(2).map(String::as_str) {
         Some("pipe") => (BrowserAdapter::Pipe, "pipe"),
         Some("repl") => (BrowserAdapter::Repl, "repl"),
@@ -6290,19 +6486,45 @@ where
     };
     if adapter == BrowserAdapter::Mcp {
         if let Some(admin) = crate::browser::agent::mcp_registration::parse_admin(&args[3..]) {
-            return Some(admin.map(|command| (BrowserAdapter::McpAdmin(command), None)));
+            if host.is_some() {
+                return Some(Err(
+                    "`ferryx browser mcp register|unregister|status` configures local MCP clients and does not take --host"
+                        .to_string(),
+                ));
+            }
+            return Some(admin.map(|command| BrowserAdapterInvocation {
+                adapter: BrowserAdapter::McpAdmin(command),
+                controller: None,
+                host: None,
+            }));
         }
     }
     Some(
         crate::browser::agent::client::take_controller_option(&mut args).and_then(|controller| {
             if args.len() > 3 {
                 return Err(format!(
-                    "`ferryx browser {name}` takes no arguments besides --controller <uuid>"
+                    "`ferryx browser {name}` takes no arguments besides --host <id> and --controller <uuid>"
                 ));
             }
-            Ok((adapter, controller))
+            Ok(BrowserAdapterInvocation {
+                adapter,
+                controller,
+                host,
+            })
         }),
     )
+}
+
+/// Parses `ferryx browser pipe|repl|mcp [--controller <uuid>]`; `None` for other command lines.
+pub fn parse_browser_adapter_cli<I, T>(
+    args: I,
+) -> Option<Result<(BrowserAdapter, Option<String>), String>>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<str>,
+{
+    parse_browser_adapter_cli_with_host(args)
+        .map(|parsed| parsed.map(|invocation| (invocation.adapter, invocation.controller)))
 }
 
 /// Runs the stdio adapter; stdout belongs to the protocol (or, for `repl`, to its transcript),
@@ -6310,18 +6532,41 @@ where
 pub fn run_browser_adapter_cli(
     (adapter, controller): (BrowserAdapter, Option<String>),
 ) -> Result<(), String> {
+    run_browser_adapter_cli_with_host(BrowserAdapterInvocation {
+        adapter,
+        controller,
+        host: None,
+    })
+}
+
+/// Runs the stdio adapter targeting `invocation.host` when provided (`--host <id>` or
+/// `ferryx-cli <host> browser pipe|repl|mcp`).
+pub fn run_browser_adapter_cli_with_host(
+    invocation: BrowserAdapterInvocation,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    match adapter {
-        BrowserAdapter::Pipe => {
-            runtime.block_on(crate::browser::agent::pipe::run_stdio(controller))
-        }
-        BrowserAdapter::Repl => {
-            runtime.block_on(crate::browser::agent::repl::run_stdio(controller))
-        }
-        BrowserAdapter::Mcp => runtime.block_on(crate::browser::agent::mcp::run_stdio(controller)),
+    match invocation.adapter {
+        BrowserAdapter::Pipe => runtime.block_on(
+            crate::browser::agent::pipe::run_stdio_with_host(
+                invocation.controller,
+                invocation.host,
+            ),
+        ),
+        BrowserAdapter::Repl => runtime.block_on(
+            crate::browser::agent::repl::run_stdio_with_host(
+                invocation.controller,
+                invocation.host,
+            ),
+        ),
+        BrowserAdapter::Mcp => runtime.block_on(
+            crate::browser::agent::mcp::run_stdio_with_host(
+                invocation.controller,
+                invocation.host,
+            ),
+        ),
         BrowserAdapter::McpAdmin(command) => crate::browser::agent::mcp_registration::run_admin(
             command,
             None,
@@ -6425,6 +6670,8 @@ fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
         | BrowserCliCommand::Type { browser_id, .. }
         | BrowserCliCommand::Scroll { browser_id, .. }
         | BrowserCliCommand::Eval { browser_id, .. }
+        | BrowserCliCommand::Read { browser_id, .. }
+        | BrowserCliCommand::Act { browser_id, .. }
         | BrowserCliCommand::Wait { browser_id, .. }
         | BrowserCliCommand::Screenshot { browser_id, .. }
         | BrowserCliCommand::Console { browser_id, .. }
@@ -6482,48 +6729,110 @@ pub fn run_browser_cli_on_daemon(command: BrowserCliCommand) -> Result<(), HostR
     Ok(())
 }
 
-/// Runs one browser command against a paired host.
+/// Runs ANY browser verb against a paired host.
 ///
-/// The command travels over the daemon socket as `DaemonRequest::Browser { host_id }`, the
-/// same seam `agents --host` uses, so the relay is not reached from here and the host applies
-/// its own command whitelist, `eval` refusal and driver-lease guard.
+/// Routes over the local daemon's `DaemonRequest::BrowserAgentForward`, which opens
+/// `/api/v1/browser/agent` (`browserAgentV1`) over direct or relay transport when supported and
+/// falls back cleanly to the legacy `browserRemoteV1` subset when the target lacks
+/// `browserAgentV1`. Never retries a lost answer (`OPERATION_OUTCOME_UNKNOWN`).
 pub fn run_browser_cli_on_host(host: &str, command: BrowserCliCommand) -> Result<(), HostRefusal> {
-    let browser_id = browser_command_id(&command)
-        .ok_or_else(|| HostRefusal {
-            code: "BROWSER_HOST_NEEDS_BROWSER_ID",
-            message: format!(
-                "`{}` names no browser; open one on `{host}` first and pass its id",
-                browser_cli_verb(&command)
-            ),
-        })?
-        .to_string();
-    let (command_name, params) = browser_remote_command(&command)?;
+    let request = with_cli_postcondition(browser_cli_request(command.clone())).map_err(|message| {
+        HostRefusal {
+            code: "BROWSER_CLI_INVALID",
+            message,
+        }
+    })?;
+    let request_val = serde_json::to_value(&request).map_err(|error| HostRefusal {
+        code: "BROWSER_CLI_INVALID",
+        message: error.to_string(),
+    })?;
+    let auth = match crate::browser::agent::client::store_dir() {
+        Some(dir) => crate::browser::agent::client::load_auth(
+            &dir,
+            crate::ipc::browser_cli::CLI_CONTROLLER.lock().as_deref(),
+        )
+        .map_err(|message| HostRefusal {
+            code: "BROWSER_CLI_INVALID",
+            message,
+        })?,
+        None => None,
+    };
     let runtime = browser_cli_runtime().map_err(|message| HostRefusal {
         code: "BROWSER_CLI_UNAVAILABLE",
         message,
     })?;
-    let stored = stored_host_lease(&crate::daemon::server::get_runtime_dir(), host, &browser_id);
-    let response = run_host_command_with(
-        |command, params, lease| {
-            runtime.block_on(crate::daemon::browser_command::request_browser_daemon(
-                browser_id.clone(),
-                command.to_string(),
-                params,
-                Some(host.to_string()),
-                lease,
+    if host == "all"
+        && matches!(
+            command,
+            BrowserCliCommand::List
+                | BrowserCliCommand::Tab {
+                    action: TabCliAction::List
+                }
+        )
+    {
+        let payload = runtime
+            .block_on(crate::daemon::browser_command::request_browser_list_all(
+                auth,
             ))
-        },
-        stored,
-        &command_name,
-        params,
-    )?;
-    println!("{response}");
+            .map_err(daemon_refusal)?;
+        println!("{payload}");
+        return Ok(());
+    }
+    let reply = runtime
+        .block_on(
+            crate::daemon::browser_command::request_browser_agent_forward(
+                host,
+                request_val,
+                false,
+                auth,
+            ),
+        )
+        .map_err(daemon_refusal)?;
+    if matches!(
+        command,
+        BrowserCliCommand::List
+            | BrowserCliCommand::Tab {
+                action: TabCliAction::List
+            }
+    ) {
+        if let Some(tabs) = reply.machine_tabs {
+            println!("{tabs}");
+            return Ok(());
+        }
+    }
+    let response: BrowserCliResponse =
+        serde_json::from_value(reply.response).map_err(|error| HostRefusal {
+            code: "BROWSER_CLI_FAILED",
+            message: format!("unreadable remote browser response: {error}"),
+        })?;
+    if let BrowserCliResponse::Error {
+        code,
+        message,
+        details,
+    } = response
+    {
+        return Err(daemon_refusal(
+            serde_json::json!({
+                "ok": false,
+                "code": code,
+                "message": message,
+                "details": details,
+            })
+            .to_string(),
+        ));
+    }
+    let output = format_browser_cli_response(&command, response).map_err(|message| HostRefusal {
+        code: "BROWSER_CLI_FAILED",
+        message,
+    })?;
+    println!("{output}");
     Ok(())
 }
 
 /// The lease `browser driver claim` stored for this browser on `host`, with its file. A missing
 /// or unreadable lease is no lease: the command then goes unfenced and the host decides, so a
 /// read-only command never fails over a lease it does not need.
+#[allow(dead_code)]
 fn stored_host_lease(
     runtime_dir: &std::path::Path,
     host: &str,
@@ -6559,6 +6868,7 @@ fn stored_host_lease(
 /// stored claim-time generation goes stale after the first navigation, so it is never sent. A
 /// host that refuses the lease as forbidden or stale has dropped it, so the stored file is
 /// removed too.
+#[allow(dead_code)]
 fn run_host_command_with(
     mut send: impl FnMut(
         &str,
@@ -6611,6 +6921,7 @@ fn run_host_command_with(
 
 /// The document generation in a printed `getState` answer (`value.generation`, a decimal
 /// string or a number).
+#[allow(dead_code)]
 fn state_generation(answer: &str) -> Option<u64> {
     let answer: serde_json::Value = serde_json::from_str(answer).ok()?;
     match answer.get("value")?.get("generation")? {
@@ -6765,6 +7076,24 @@ fn daemon_refusal(answer: String) -> HostRefusal {
         "RATE_LIMITED" => "RATE_LIMITED",
         "BROWSER_NOT_FOUND" => "BROWSER_NOT_FOUND",
         "BROWSER_DIALOG_BLOCKING" => "BROWSER_DIALOG_BLOCKING",
+        "OPERATION_OUTCOME_UNKNOWN" => "OPERATION_OUTCOME_UNKNOWN",
+        "APPROVAL_NEEDS_APP" => "APPROVAL_NEEDS_APP",
+        "BROWSER_UNKNOWN_CAPABILITY" => "BROWSER_UNKNOWN_CAPABILITY",
+        "BROWSER_CONTROLLER_PAIRING_REQUIRED" => "BROWSER_CONTROLLER_PAIRING_REQUIRED",
+        "BROWSER_CONTROLLER_REVOKED" => "BROWSER_CONTROLLER_REVOKED",
+        "BROWSER_CONTROLLER_SESSION_STALE" => "BROWSER_CONTROLLER_SESSION_STALE",
+        "BROWSER_ENGINE_NOT_IN_BUILD" => "BROWSER_ENGINE_NOT_IN_BUILD",
+        "BROWSER_ENGINE_NOT_INSTALLED" => "BROWSER_ENGINE_NOT_INSTALLED",
+        "BROWSER_UNAVAILABLE" => "BROWSER_UNAVAILABLE",
+        "BROWSER_UNSUPPORTED_ON_HOST" => "BROWSER_UNSUPPORTED_ON_HOST",
+        "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL" => "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL",
+        "BROWSER_STALE_LEASE" => "BROWSER_STALE_LEASE",
+        "BROWSER_CREDENTIAL_BLOCKED" => "BROWSER_CREDENTIAL_BLOCKED",
+        "BROWSER_INVALID_REQUEST" => "BROWSER_INVALID_REQUEST",
+        "BROWSER_CLI_REQUEST_INVALID" => "BROWSER_CLI_REQUEST_INVALID",
+        "BROWSER_WAIT_TIMEOUT" => "BROWSER_WAIT_TIMEOUT",
+        "BROWSER_TARGET_NOT_FOUND" => "BROWSER_TARGET_NOT_FOUND",
+        "BROWSER_PROFILE_IN_USE" => "BROWSER_PROFILE_IN_USE",
         "NOT_FOUND" => "NOT_FOUND",
         "AMBIGUOUS_HOST" => "AMBIGUOUS_HOST",
         _ => "BROWSER_CLI_FAILED",
@@ -13977,5 +14306,284 @@ mod act_postcondition_cli_tests {
                 outcome: Default::default()
             }
         );
+    }
+
+    #[test]
+    fn host_browser_prefix_parses_and_routes_every_browser_verb() {
+        let host = "omarchy";
+        let request_cases: Vec<(&str, Vec<&str>)> = vec![
+            ("list", vec!["ferryx-cli", host, "browser", "list"]),
+            (
+                "open",
+                vec!["ferryx-cli", host, "browser", "open", "--url", "https://example.com"],
+            ),
+            (
+                "close",
+                vec!["ferryx-cli", host, "browser", "close", "--browser-id", "b1"],
+            ),
+            (
+                "snapshot",
+                vec!["ferryx-cli", host, "browser", "snapshot", "--browser-id", "b1"],
+            ),
+            (
+                "act",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "act",
+                    "--browser-id",
+                    "b1",
+                    "--generation",
+                    "3",
+                    "--kind",
+                    "click",
+                    "--ref",
+                    "e1",
+                ],
+            ),
+            (
+                "eval",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "eval",
+                    "--browser-id",
+                    "b1",
+                    "--script",
+                    "1 + 1",
+                ],
+            ),
+            (
+                "read",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "read",
+                    "--browser-id",
+                    "b1",
+                    "--format",
+                    "markdown",
+                    "--max-chars",
+                    "4096",
+                ],
+            ),
+            (
+                "screenshot",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "screenshot",
+                    "--browser-id",
+                    "b1",
+                    "--out",
+                    "/tmp/shot.png",
+                ],
+            ),
+            (
+                "wait",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "wait",
+                    "--browser-id",
+                    "b1",
+                    "--text",
+                    "Ready",
+                ],
+            ),
+            (
+                "console",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "console",
+                    "--browser-id",
+                    "b1",
+                    "--errors",
+                ],
+            ),
+            (
+                "network",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "network",
+                    "--browser-id",
+                    "b1",
+                    "--limit",
+                    "20",
+                ],
+            ),
+            (
+                "dialogs",
+                vec!["ferryx-cli", host, "browser", "dialogs", "--browser-id", "b1"],
+            ),
+            ("downloads", vec!["ferryx-cli", host, "browser", "downloads"]),
+            (
+                "cookies",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "cookies",
+                    "get",
+                    "--browser-id",
+                    "b1",
+                ],
+            ),
+            (
+                "storage",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "storage",
+                    "local",
+                    "get",
+                    "--browser-id",
+                    "b1",
+                ],
+            ),
+            (
+                "viewport",
+                vec![
+                    "ferryx-cli",
+                    host,
+                    "browser",
+                    "viewport",
+                    "--browser-id",
+                    "b1",
+                    "--width",
+                    "1280",
+                    "--height",
+                    "720",
+                ],
+            ),
+        ];
+
+        for (verb, raw) in request_cases {
+            let argv: Vec<String> = raw.into_iter().map(str::to_string).collect();
+            let mut rewritten = host_ref::apply_host_prefix(&argv)
+                .unwrap_or_else(|e| panic!("host prefix failed for `{verb}`: {e:?}"));
+            assert_eq!(
+                host_ref::take_host_flag(&mut rewritten).as_deref(),
+                Some(host),
+                "host flag lost for `{verb}`"
+            );
+            let parsed = parse_browser_cli(&rewritten)
+                .unwrap_or_else(|e| panic!("parse_browser_cli failed for `{verb}`: {e}"));
+            let wire = browser_cli_request(parsed);
+            // Every verb must serialize cleanly into a BrowserCliRequest for BrowserAgentForward.
+            let encoded = serde_json::to_value(&wire)
+                .unwrap_or_else(|e| panic!("serialize failed for `{verb}`: {e}"));
+            assert!(
+                encoded.get("command").and_then(serde_json::Value::as_str).is_some(),
+                "missing `command` tag for `{verb}`: {encoded}"
+            );
+        }
+
+        // Stdio adapters also route with `<host> browser pipe|repl|mcp`.
+        for (verb, expected_adapter) in [
+            ("pipe", BrowserAdapter::Pipe),
+            ("repl", BrowserAdapter::Repl),
+            ("mcp", BrowserAdapter::Mcp),
+        ] {
+            let argv: Vec<String> = ["ferryx-cli", host, "browser", verb]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let rewritten = host_ref::apply_host_prefix(&argv)
+                .unwrap_or_else(|e| panic!("host prefix failed for `{verb}`: {e:?}"));
+            let invocation = parse_browser_adapter_cli_with_host(&rewritten)
+                .unwrap_or_else(|| panic!("adapter not recognized for `{verb}`"))
+                .unwrap_or_else(|e| panic!("adapter parse failed for `{verb}`: {e}"));
+            assert_eq!(invocation.adapter, expected_adapter);
+            assert_eq!(invocation.host.as_deref(), Some(host));
+            assert_eq!(invocation.controller, None);
+        }
+    }
+
+    #[test]
+    fn browser_pipe_repl_and_mcp_parse_host_flag_cleanly() {
+        let controller_id = "123e4567-e89b-12d3-a456-426614174000";
+        for (verb, expected) in [
+            ("pipe", BrowserAdapter::Pipe),
+            ("repl", BrowserAdapter::Repl),
+            ("mcp", BrowserAdapter::Mcp),
+        ] {
+            let plain = parse_browser_adapter_cli_with_host([
+                "ferryx-cli",
+                "browser",
+                verb,
+                "--host",
+                "omarchy",
+            ])
+            .expect("recognized")
+            .expect("valid");
+            assert_eq!(
+                plain,
+                BrowserAdapterInvocation {
+                    adapter: expected,
+                    controller: None,
+                    host: Some("omarchy".into()),
+                }
+            );
+
+            let with_controller = parse_browser_adapter_cli_with_host([
+                "ferryx-cli",
+                "browser",
+                verb,
+                "--host",
+                "maho-mac",
+                "--controller",
+                controller_id,
+            ])
+            .expect("recognized")
+            .expect("valid");
+            assert_eq!(
+                with_controller,
+                BrowserAdapterInvocation {
+                    adapter: expected,
+                    controller: Some(controller_id.into()),
+                    host: Some("maho-mac".into()),
+                }
+            );
+
+            let missing_host =
+                parse_browser_adapter_cli_with_host(["ferryx-cli", "browser", verb, "--host"])
+                    .expect("recognized");
+            assert!(
+                missing_host.is_err(),
+                "`browser {verb} --host` with missing value must fail"
+            );
+        }
+
+        // Local MCP admin commands refuse `--host`.
+        let admin_with_host = parse_browser_adapter_cli_with_host([
+            "ferryx-cli",
+            "browser",
+            "mcp",
+            "register",
+            "codex",
+            "--host",
+            "omarchy",
+        ])
+        .expect("recognized");
+        assert!(admin_with_host.is_err());
+
+        // New typed error codes survive daemon_refusal intact.
+        for code in ["OPERATION_OUTCOME_UNKNOWN", "APPROVAL_NEEDS_APP"] {
+            let refusal = daemon_refusal(
+                serde_json::json!({ "ok": false, "code": code, "message": "typed" }).to_string(),
+            );
+            assert_eq!(refusal.code, code);
+        }
     }
 }

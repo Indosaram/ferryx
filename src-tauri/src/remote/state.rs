@@ -826,6 +826,18 @@ pub struct RemoteGatewayState {
     /// gateway and in tests that do not ask for it.
     headless_browser:
         RwLock<Option<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>>>,
+    /// Optional [`BrowserAgentHost`] explicitly installed on this gateway (for `/api/v1/browser/agent`).
+    browser_agent_host: RwLock<Option<Arc<dyn crate::browser::agent::BrowserAgentHost>>>,
+    /// Optional daemon-owned browser registry (`<data>/browser/registry.sqlite`), used for
+    /// Machine + Control tab listing (`instances`, `agent_tabs`, asleep `shared_tabs`).
+    browser_registry: RwLock<Option<Arc<crate::daemon::browser_registry::BrowserRegistryService>>>,
+    /// Optional approval seam for Todo 13's remote-attested approval route on high-risk browser
+    /// operations (`cookies`, `storage`, `state_export`, `state_import`, `upload`, `vault`).
+    remote_browser_approval_hook:
+        RwLock<Option<Arc<dyn crate::remote::browser_agent_ws::RemoteBrowserApprovalHook>>>,
+    /// Bounded audit log of forwarded controller identities received on `/api/v1/browser/agent`.
+    pub forwarded_controller_audit:
+        Arc<crate::remote::browser_agent_ws::ForwardedControllerAudit>,
     pub admission_controller: Arc<AdmissionController>,
     /// The daemon-owned remote desktop host behind `/api/v1/remote-desktop/*`.
     #[cfg(feature = "remote-desktop")]
@@ -1237,6 +1249,12 @@ impl RemoteGatewayState {
             host_lease_wired: std::sync::atomic::AtomicBool::new(false),
             vault: RwLock::new(None),
             headless_browser: RwLock::new(None),
+            browser_agent_host: RwLock::new(None),
+            browser_registry: RwLock::new(None),
+            remote_browser_approval_hook: RwLock::new(None),
+            forwarded_controller_audit: Arc::new(
+                crate::remote::browser_agent_ws::ForwardedControllerAudit::new(),
+            ),
             browser_backend: parking_lot::RwLock::new(Arc::new(
                 crate::remote::browser_backend::LocalIpcBrowserBackend::new(
                     // Platform-correct endpoint, derived from the same helper the
@@ -1371,6 +1389,51 @@ impl RemoteGatewayState {
         &self,
     ) -> Option<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>> {
         self.headless_browser.read().clone()
+    }
+
+    pub fn set_browser_agent_host(
+        &self,
+        host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    ) {
+        *self.browser_agent_host.write() = Some(host);
+    }
+
+    pub fn with_browser_agent_host(
+        self,
+        host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    ) -> Self {
+        self.set_browser_agent_host(host);
+        self
+    }
+
+    pub fn browser_agent_host(&self) -> Option<Arc<dyn crate::browser::agent::BrowserAgentHost>> {
+        self.browser_agent_host.read().clone()
+    }
+
+    pub fn set_browser_registry(
+        &self,
+        registry: Arc<crate::daemon::browser_registry::BrowserRegistryService>,
+    ) {
+        *self.browser_registry.write() = Some(registry);
+    }
+
+    pub fn browser_registry(
+        &self,
+    ) -> Option<Arc<crate::daemon::browser_registry::BrowserRegistryService>> {
+        self.browser_registry.read().clone()
+    }
+
+    pub fn set_remote_browser_approval_hook(
+        &self,
+        hook: Arc<dyn crate::remote::browser_agent_ws::RemoteBrowserApprovalHook>,
+    ) {
+        *self.remote_browser_approval_hook.write() = Some(hook);
+    }
+
+    pub fn remote_browser_approval_hook(
+        &self,
+    ) -> Option<Arc<dyn crate::remote::browser_agent_ws::RemoteBrowserApprovalHook>> {
+        self.remote_browser_approval_hook.read().clone()
     }
 
     pub(crate) async fn workspace_snapshot(

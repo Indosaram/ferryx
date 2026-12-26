@@ -965,6 +965,8 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ReferenceChat { .. } => "referenceChat",
         DaemonRequest::ReferenceChatFile { .. } => "referenceChatFile",
         DaemonRequest::Browser { .. } => "browser",
+        DaemonRequest::BrowserAgentForward { .. } => "browserAgentForward",
+        DaemonRequest::BrowserListAll { .. } => "browserListAll",
         DaemonRequest::BrowserRegistryGet { .. } => "browserRegistryGet",
         DaemonRequest::BrowserRegistryApply { .. } => "browserRegistryApply",
         DaemonRequest::BrowserProfileHandover { .. } => "browserProfileHandover",
@@ -1572,7 +1574,11 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // report a live command as failed while the host still applies it.
         DaemonRequest::Browser {
             host_id: Some(_), ..
-        } => DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT,
+        }
+        | DaemonRequest::BrowserAgentForward { .. } => {
+            DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT
+        }
+        DaemonRequest::BrowserListAll { .. } => DaemonClient::<()>::PAIRED_QUERY_OUTER_TIMEOUT,
         DaemonRequest::HostCapabilities { .. } => DaemonClient::<()>::PAIRED_QUERY_OUTER_TIMEOUT,
         // Routing an SSH host, alone or inside a new SSH pane's spawn, may install Ferryx there
         // first: see `SSH_DAEMON_ROUTE_TIMEOUT`.
@@ -3179,7 +3185,8 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             Operation::Browser { .. }
             | Operation::BrowserSessions
             | Operation::BrowserOpen { .. }
-            | Operation::BrowserClose { .. } => None,
+            | Operation::BrowserClose { .. }
+            | Operation::BrowserAgent => None,
             // Idempotent: a holder's fence push raises a maximum and never types anything.
             Operation::SupervisorFence { .. } => None,
             Operation::AgentControl { op, .. } => op.mutation_request_id(),

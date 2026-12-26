@@ -148,6 +148,8 @@ pub(super) fn gateway_capability_names(
         capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
+        // Full ticketed browser-agent WebSocket (`/api/v1/browser/agent`), Machine + Control only.
+        capabilities.push(BROWSER_AGENT_CAPABILITY);
         #[cfg(feature = "hub")]
         if supervisor {
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);

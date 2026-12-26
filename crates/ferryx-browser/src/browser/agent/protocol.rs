@@ -36,6 +36,10 @@ pub const BROWSER_STALE_LEASE: &str = "BROWSER_STALE_LEASE";
 pub const BROWSER_APPROVAL_CLOSED: &str = "BROWSER_APPROVAL_CLOSED";
 /// The daemon binary was built without the Chromium browser engine (`desktop` feature disabled).
 pub const BROWSER_ENGINE_NOT_IN_BUILD: &str = "BROWSER_ENGINE_NOT_IN_BUILD";
+/// A high-risk browser operation (cookies, storage, state export/import, uploads, vault) needs
+/// interactive user approval, and the target host has no attached desktop app (nor a remote
+/// approval route wired yet).
+pub const APPROVAL_NEEDS_APP: &str = "APPROVAL_NEEDS_APP";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
