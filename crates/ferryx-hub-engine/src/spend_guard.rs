@@ -709,8 +709,12 @@ const HARNESS_SESSION: &str = "harness:";
 /// lost with a line loses nothing.
 const NOTICE_PREFIX: &str = "spend_notice:";
 /// `hub_meta` key prefix of the outbox row a line waits in, kept until the line is emptied: the
-/// row's id, negative while a standby has withdrawn it ([`withdraw_notices`]).
+/// row's id, negative while it is out of the outbox's retry: a standby has withdrawn it
+/// ([`withdraw_notices`]), or it failed and [`send_notices`] puts it back.
 const NOTICE_POST_PREFIX: &str = "spend_notice_post:";
+/// How long a line whose post failed for good, refused or out of time, waits to be posted again:
+/// the owner may have unblocked the bot or connected a messenger since.
+const FAILED_POST_PAUSE: chrono::Duration = chrono::Duration::hours(1);
 /// Whether the outbox row `o` of a line is over: delivered, given up by the owner's rules, or
 /// perhaps read by him already, so that nothing may say it again.
 const POST_OVER: &str = "(o.id IS NULL OR o.delivered_at IS NOT NULL OR o.cancelled_at IS NOT NULL
@@ -1306,26 +1310,30 @@ pub async fn withdraw_notices(pool: &SqlitePool) -> Result<bool> {
     settle_posts(pool, true).await
 }
 
-/// Empties the lines whose outbox row is over and, to `withdraw` them, cancels the rows nothing was
-/// posted of. Returns whether a row is being posted.
+/// Empties the lines whose outbox row is over, lets those that failed [`FAILED_POST_PAUSE`] ago be
+/// queued again and, to `withdraw` them, cancels the rows nothing was posted of. Returns whether a
+/// row is being posted.
 async fn settle_posts(pool: &SqlitePool, withdraw: bool) -> Result<bool> {
     let now = crate::storage::now_rfc3339();
+    let failed_before = (chrono::Utc::now() - FAILED_POST_PAUSE).to_rfc3339();
     let mut tx = pool.begin_write().await?;
-    let rows: Vec<(String, i64, bool, bool)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, i64, bool, bool, bool)> = sqlx::query_as(&format!(
         "SELECT substr(p.key, ?), CAST(p.value AS INTEGER),
                 COALESCE(o.delivered_at IS NULL AND o.send_claim IS NOT NULL
                          AND julianday(o.send_claim_until) > julianday(?), 0),
-                {POST_OVER}
+                {POST_OVER},
+                COALESCE(julianday(o.failed_at) <= julianday(?), 0)
            FROM hub_meta p LEFT JOIN chat_outbox o ON o.id = CAST(p.value AS INTEGER)
           WHERE p.key LIKE ? AND CAST(p.value AS INTEGER) > 0"
     ))
     .bind(after(NOTICE_POST_PREFIX))
     .bind(&now)
+    .bind(failed_before)
     .bind(format!("{NOTICE_POST_PREFIX}%"))
     .fetch_all(&mut *tx)
     .await?;
     let (mut any_posting, mut any_over) = (false, false);
-    for (key, id, posting, over) in rows {
+    for (key, id, posting, over, failed) in rows {
         if posting {
             any_posting = true;
         } else if over {
@@ -1337,6 +1345,8 @@ async fn settle_posts(pool: &SqlitePool, withdraw: bool) -> Result<bool> {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            set_post(&mut tx, &key, -id).await?;
+        } else if failed {
             set_post(&mut tx, &key, -id).await?;
         }
     }
@@ -1389,14 +1399,19 @@ async fn is_delivered(pool: &SqlitePool, key: &str) -> Result<bool> {
     )
 }
 
-/// Puts the withdrawn outbox row `id` back, as if queued now. False when it is gone.
+/// Puts the withdrawn or failed outbox row `id` back, as if queued now: a chat that refuses it may
+/// send it to the owner's other one again, and a time it was to wait for that is past does not
+/// count for its age. False when it is gone.
 async fn requeue(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<bool> {
+    let now = crate::storage::now_rfc3339();
     let back = sqlx::query(
         "UPDATE chat_outbox SET cancelled_at = NULL, failed_at = NULL, failure = NULL,
-                send_attempts = 0, send_next_at = NULL, created_at = ?
-          WHERE id = ?",
+                send_attempts = 0, send_next_at = NULL, rerouted_from = NULL, created_at = ?1,
+                report_not_before = CASE WHEN julianday(report_not_before) < julianday(?1)
+                                         THEN ?1 ELSE report_not_before END
+          WHERE id = ?2",
     )
-    .bind(crate::storage::now_rfc3339())
+    .bind(now)
     .bind(id)
     .execute(conn)
     .await?;
@@ -1747,6 +1762,102 @@ mod tests {
                         .unwrap();
                 }
             }
+        }
+    }
+
+    /// A messenger that refuses every post for good while `refusing`.
+    #[derive(Default)]
+    struct Blocked {
+        refusing: std::sync::atomic::AtomicBool,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::chat::router::Outbound for Blocked {
+        async fn send(
+            &self,
+            _session: &crate::chat::session::SessionKey,
+            _text: &str,
+        ) -> Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.asked.fetch_add(1, SeqCst);
+            if self.refusing.load(SeqCst) {
+                return Err(HubError::TelegramRefused {
+                    code: 403,
+                    description: "bot was blocked by the user".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// A line whose message the messenger refused, or that found no messenger until its time was
+    /// up, is posted again after a pause, until it is delivered and never after that.
+    #[tokio::test]
+    async fn a_line_whose_post_failed_for_good_is_posted_again_later() {
+        use crate::chat::reply::{drain, note_owner_address, with_transport, OUTBOX_MAX_AGE};
+        use crate::chat::session::SessionKey;
+        use std::sync::atomic::Ordering::SeqCst;
+        let chat = SessionKey::new("slack", None::<String>, "U", None::<String>, "U");
+        let chat = chat.storage_key();
+        let ago = |minutes| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        for refused in [true, false] {
+            let pool = crate::storage::memory().await.unwrap();
+            let messenger = std::sync::Arc::new(Blocked::default());
+            messenger.refusing.store(refused, SeqCst);
+            // One pass of the watch, which queues, and one of the outbox, which posts.
+            let pass = async || {
+                with_transport(messenger.clone(), async {
+                    send_notices(&pool, "owner").await.unwrap();
+                    drain(&pool, None, chrono::Duration::zero(), OUTBOX_MAX_AGE)
+                        .await
+                        .unwrap();
+                })
+                .await;
+                messenger.asked.load(SeqCst)
+            };
+            let failed_since = async |minutes| {
+                let failed = "UPDATE chat_outbox SET failed_at = ? WHERE failed_at IS NOT NULL";
+                let failed = sqlx::query(failed)
+                    .bind(ago(minutes))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(failed.rows_affected(), 1);
+            };
+            tell_job_cut_short(&pool, "digest", "run-1", "out of quota")
+                .await
+                .unwrap();
+            let mut asked = 0;
+            if refused {
+                note_owner_address(&pool, &chat).await.unwrap();
+                asked += 1;
+                assert_eq!(pass().await, asked);
+                failed_since(61).await;
+                pass().await;
+                asked += 1;
+                assert_eq!(pass().await, asked, "still refused, it fails again");
+            } else {
+                assert_eq!(pass().await, asked, "no messenger knows the owner yet");
+                sqlx::query("UPDATE chat_outbox SET created_at = ?1, report_not_before = ?1")
+                    .bind(ago(8 * 24 * 60))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(pass().await, asked, "its time is up");
+                note_owner_address(&pool, &chat).await.unwrap();
+            }
+            messenger.refusing.store(false, SeqCst);
+            failed_since(59).await;
+            for _ in 0..2 {
+                assert_eq!(pass().await, asked, "the pause is not over");
+            }
+            failed_since(61).await;
+            pass().await;
+            for _ in 0..3 {
+                assert_eq!(pass().await, asked + 1, "it is posted once");
+            }
+            assert!(is_delivered(&pool, "cut-job:digest:run-1").await.unwrap());
         }
     }
 
