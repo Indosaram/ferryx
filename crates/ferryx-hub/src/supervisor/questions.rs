@@ -846,29 +846,36 @@ async fn open_questions(
     .await?)
 }
 
-/// The question of `open` (newest first) that `post` asks. When it also asked a later one that is
-/// done by now, bare words are no longer for what it asked last, so it is none.
+/// The question of `open` (newest first) that `post` asks: one it names by its id, else one whose
+/// options it lists. When the post is about a done question, which it names alone or asked after
+/// the open one, bare words are no longer for the open one, so it is none.
 async fn shown(
     pool: &SqlitePool,
-    open: Vec<Asked>,
+    mut open: Vec<Asked>,
     post: &str,
 ) -> Result<Option<Asked>, AdmissionError> {
-    let asked = open
-        .into_iter()
-        .find(|asked| shows(post, &asked.question_id, &asked.options_json));
-    let Some(asked) = asked else {
+    let named = open
+        .iter()
+        .position(|asked| post.contains(&asked.question_id));
+    let listed = || {
+        open.iter()
+            .position(|asked| shows(post, &asked.question_id, &asked.options_json))
+    };
+    let Some(index) = named.or_else(listed) else {
         return Ok(None);
     };
-    let later_done: bool = sqlx::query_scalar(
+    let asked = open.swap_remove(index);
+    let done: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_questions
           WHERE status <> 'open' AND instr(?1, question_id) > 0
-            AND rowid > (SELECT rowid FROM supervisor_questions WHERE question_id = ?2))",
+            AND (?3 OR rowid > (SELECT rowid FROM supervisor_questions WHERE question_id = ?2)))",
     )
     .bind(post)
     .bind(&asked.question_id)
+    .bind(named.is_none())
     .fetch_one(pool)
     .await?;
-    Ok((!later_done).then_some(asked))
+    Ok((!done).then_some(asked))
 }
 
 /// Clients whose requests are messages of the app's own conversation. Their requests are stored
