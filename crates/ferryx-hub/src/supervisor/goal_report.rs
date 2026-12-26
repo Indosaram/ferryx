@@ -797,10 +797,7 @@ mod tests {
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
-        assert!(
-            text.starts_with("완료: Finish the fetch cache\n"),
-            "{text}"
-        );
+        assert!(text.starts_with("완료: Finish the fetch cache\n"), "{text}");
         assert!(text.contains("the fetch cache is wired"), "{text}");
         // The same settle again writes nothing.
         assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
@@ -821,10 +818,7 @@ mod tests {
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Degraded)).await;
-        assert!(
-            text.starts_with("실패: Finish the fetch cache\n"),
-            "{text}"
-        );
+        assert!(text.starts_with("실패: Finish the fetch cache\n"), "{text}");
     }
 
     #[tokio::test]
@@ -945,9 +939,7 @@ mod tests {
         assert_eq!(posted.len(), 1, "{posted:?}");
         assert_eq!(posted[0].0, session.storage_key());
         assert!(
-            posted[0]
-                .1
-                .starts_with("완료: Finish the fetch cache\n"),
+            posted[0].1.starts_with("완료: Finish the fetch cache\n"),
             "{}",
             posted[0].1
         );
