@@ -17,7 +17,10 @@ impl PassIssuer for SupervisorPasses {
     }
 
     fn retire(&self, principal: String) {
-        if !self.0.spawn_revocation(principal, String::new(), String::new()) {
+        if !self
+            .0
+            .spawn_revocation(principal, String::new(), String::new())
+        {
             tracing::warn!("The vault pass of a finished supervisor run was not revoked");
         }
     }

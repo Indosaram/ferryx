@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { Input } from "../../ui/input";
 import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
+import { VaultApproversBlock } from "./VaultApproversBlock";
 import {
   createVaultGrant,
   describeVaultError,
@@ -95,6 +96,8 @@ export function VaultGrantsSection() {
           ))}
         </div>
       </div>
+
+      <VaultApproversBlock />
 
       <div className="space-y-2">
         <SubsectionHeading>Approve ahead of time</SubsectionHeading>

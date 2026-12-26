@@ -61,7 +61,7 @@ import {
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
-import { isIosCompanion } from "../lib/clientRuntime";
+import { isIosCompanion, isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
 import {
   harnessDescriptor,
@@ -88,6 +88,7 @@ import { sessionLabel } from "./sessionLabel";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
+import { PhoneVaultApprovals } from "./vault/PhoneVaultApprovals";
 import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
 import {
   RemoteFileViewerSheet,
@@ -10515,6 +10516,14 @@ export const RemoteHostConnection: React.FC<{
           </fieldset>
         </div>
       </MobileSheet>
+
+      {token && isMobileCompanion() ? (
+        <PhoneVaultApprovals
+          key={activeTunnelConnection?.machine.machineId ?? hostId}
+          request={browserHostRequest}
+          hostLabel={activeTunnelConnection?.machine.displayName ?? "your computer"}
+        />
+      ) : null}
 
       {token ? (
         <MobileSheet

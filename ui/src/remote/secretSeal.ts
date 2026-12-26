@@ -258,7 +258,7 @@ export class NativeSecretError extends Error {
 
 const NATIVE_CODES: readonly NativeSecretErrorCode[] = [
   "BIOMETRIC_UNAVAILABLE", "USER_CANCELLED", "BIOMETRY_LOCKED", "SECRET_NOT_FOUND", "INVALID_SECRET_NAME",
-  "INVALID_SECRET_VALUE", "INVALID_KEY", "LOW_ORDER_POINT", "SECRET_STORE_FAILED",
+  "INVALID_SECRET_VALUE", "INVALID_KEY", "INVALID_APPROVAL", "LOW_ORDER_POINT", "SECRET_STORE_FAILED",
 ];
 
 /** Parses the structured `{ code, message }` a native command rejects with. */
@@ -268,7 +268,7 @@ function nativeError(error: unknown): NativeSecretError {
   return new NativeSecretError(code, typeof record.message === "string" ? record.message : "the secret store failed");
 }
 
-async function callNative<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+export async function callNative<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   try {
     return await invoke<T>(command, args);
   } catch (error) {

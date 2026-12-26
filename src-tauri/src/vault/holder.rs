@@ -188,13 +188,12 @@ impl PairedHolder {
         };
         let params = serde_json::to_value(&run)
             .map_err(|error| refusal("BAD_REQUEST", error.to_string()))?;
-        let sealed: SealedRun = serde_json::from_value(
-            self.request(principal, "use.run", params).await?,
-        )
-        .map_err(|_| refusal("UNSEAL_FAILED", "the holder's answer is not a sealed run"))?;
+        let sealed: SealedRun =
+            serde_json::from_value(self.request(principal, "use.run", params).await?)
+                .map_err(|_| refusal("UNSEAL_FAILED", "the holder's answer is not a sealed run"))?;
         let identity = ferryx_foundation::task::spawn_blocking(|| {
-            let dir = crate::paired_host::secure_http::client_attach_dir()
-                .map_err(|error| error.code)?;
+            let dir =
+                crate::paired_host::secure_http::client_attach_dir().map_err(|error| error.code)?;
             crate::remote::attach_client::load_or_generate_client_attach_identity(&dir)
                 .map_err(|_| "ATTACH_IDENTITY_UNAVAILABLE".to_owned())
         })
@@ -363,9 +362,8 @@ pub async fn serve(
                 .await
                 .map_err(|error| broker_refusal(&error));
         }
-        let attach_key = attach_key.ok_or_else(|| {
-            refusal("ATTACH_KEY_MISSING", "pair the two machines again")
-        })?;
+        let attach_key = attach_key
+            .ok_or_else(|| refusal("ATTACH_KEY_MISSING", "pair the two machines again"))?;
         let run: RunRequest = serde_json::from_value(request.params)
             .map_err(|error| refusal("BAD_REQUEST", error.to_string()))?;
         let mut grant = broker

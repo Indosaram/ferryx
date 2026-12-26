@@ -26,6 +26,9 @@ chacha20poly1305 = "=0.10.1"
 aes-gcm = "=0.10.3"
 hmac = "=0.12.1"
 sha2 = "0.10"
+# Vault approver key (src/biometric/approver): signs approvals the vault broker verifies.
+ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+uuid = { version = "1", features = ["v4"] }
 zeroize = "1.9"
 base64 = "0.22"
 rand = "0.8"

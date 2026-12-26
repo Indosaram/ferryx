@@ -12,11 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::ipc::{IpcError, IpcErrorCode};
+use crate::paired_host::service::PairedHostService;
+use crate::vault::approvers::{
+    ApproverRequest, ApproverRequests, VAULT_APPROVER_REQUESTS_EVENT,
+};
 pub use ferryx_daemon_client::vault::broker_host::{
     VaultBrokerErrorCode, VaultBrokerStatus, VAULT_BROKER_CAPABILITY,
 };
-use crate::ipc::{IpcError, IpcErrorCode};
-use crate::paired_host::service::PairedHostService;
 use keyferryx_core::presence::Presence;
 use keyferryx_core::service::holder::Holder;
 use keyferryx_core::service::protocol::{Envelope, Principal};
@@ -366,7 +369,7 @@ impl VaultBrokerHost {
                 ready: false,
                 code: Some(error.status_code()),
                 writer_epoch: 0,
-                },
+            },
             target,
         }
     }
@@ -590,6 +593,8 @@ pub struct VaultBrokerSlot {
         std::sync::Mutex<Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>>>,
     /// Paired machine whose vault answers instead of this one, kept across broker restarts.
     holder: std::sync::Mutex<Option<Arc<dyn Holder>>>,
+    /// Phones waiting for the owner to accept them as approvers.
+    approver_requests: std::sync::Mutex<ApproverRequests>,
     /// Where pending-approval changes go (the daemon's desktop event channel). Set once per
     /// daemon generation; without it the approval card only sees what it read at mount.
     approvals_sink: std::sync::OnceLock<ApprovalsSink>,
@@ -620,6 +625,7 @@ impl VaultBrokerSlot {
             on_ready: std::sync::OnceLock::new(),
             browser_fill_handler: std::sync::Mutex::new(None),
             holder: std::sync::Mutex::new(None),
+            approver_requests: std::sync::Mutex::new(ApproverRequests::default()),
             approvals_sink: std::sync::OnceLock::new(),
         }
     }
@@ -1192,6 +1198,9 @@ impl VaultBrokerSlot {
         if let Some(result) = self.holder_op(&op, paired_hosts.as_ref()).await {
             return result;
         }
+        if let Some(result) = self.approver_op(&op).await {
+            return result;
+        }
         let guard = self.host.lock().await;
         let host = guard.as_ref().ok_or(VaultBrokerError::Unavailable)?;
         let broker = Arc::clone(host.broker().ok_or(VaultBrokerError::Unavailable)?);
@@ -1206,6 +1215,71 @@ impl VaultBrokerSlot {
         })
         .await;
         result
+    }
+
+    /// Records a phone that asks to answer approvals.
+    ///
+    /// # Errors
+    /// Returns an invalid-argument error for a malformed request.
+    pub fn request_approver(&self, request: ApproverRequest) -> Result<(), IpcError> {
+        self.edit_approver_requests(|waiting| waiting.push(request))
+    }
+
+    fn edit_approver_requests<T>(&self, edit: impl FnOnce(&mut ApproverRequests) -> T) -> T {
+        let (result, waiting) = {
+            let mut waiting = self
+                .approver_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = edit(&mut waiting);
+            (result, waiting.to_value())
+        };
+        if let Some(sink) = self.approvals_sink.get() {
+            sink(VAULT_APPROVER_REQUESTS_EVENT, waiting);
+        }
+        result
+    }
+
+    /// Answers `approver.requests`, `approver.accept` and `approver.dismiss`; `None` for every
+    /// other method. The broker itself serves `approver.list` and `approver.remove`.
+    async fn approver_op(&self, op: &serde_json::Value) -> Option<super::owner_ipc::OwnerResult> {
+        let method = op.get("method").and_then(serde_json::Value::as_str)?;
+        let waiting = || {
+            self.approver_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if method == "approver.requests" {
+            return Some(Ok(waiting().to_value()));
+        }
+        if !matches!(method, "approver.accept" | "approver.dismiss") {
+            return None;
+        }
+        let id = op
+            .pointer("/params/id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if method == "approver.accept" {
+            let request = waiting().get(&id);
+            let Some(request) = request else {
+                return Some(Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "that phone is no longer waiting",
+                )
+                .into()));
+            };
+            let Some(broker) = self.broker().await else {
+                return Some(Err(VaultBrokerError::Unavailable.into()));
+            };
+            let accepted =
+                blocking(move || super::approvers::accept(&broker, &request)).await;
+            if accepted.is_err() {
+                return Some(accepted);
+            }
+        }
+        self.edit_approver_requests(|waiting| waiting.remove(&id));
+        Some(Ok(serde_json::json!({ "ok": true })))
     }
 
     /// Answers `holder.get` and `holder.set`; `None` for every other method.
@@ -1252,9 +1326,11 @@ impl VaultBrokerSlot {
         let holder = match &host_id {
             None => None,
             Some(host_id) => {
-                let service = paired_hosts.filter(|_| !host_id.is_empty()).ok_or_else(|| {
-                    IpcError::new(IpcErrorCode::InvalidArgument, "choose a paired machine")
-                })?;
+                let service = paired_hosts
+                    .filter(|_| !host_id.is_empty())
+                    .ok_or_else(|| {
+                        IpcError::new(IpcErrorCode::InvalidArgument, "choose a paired machine")
+                    })?;
                 let hosts = service.list().await.map_err(IpcError::internal)?;
                 if !hosts.iter().any(|host| {
                     host.host_id == *host_id
@@ -1265,7 +1341,10 @@ impl VaultBrokerSlot {
                         "this machine is not paired with that machine",
                     ));
                 }
-                Some(super::holder::PairedHolder::new(service.clone(), host_id.clone()))
+                Some(super::holder::PairedHolder::new(
+                    service.clone(),
+                    host_id.clone(),
+                ))
             }
         };
         let home = home.to_path_buf();
@@ -1767,7 +1846,7 @@ mod tests {
                 ready: false,
                 code: Some(VaultBrokerErrorCode::BrokerBusy),
                 writer_epoch: 0,
-                }
+            }
         );
         assert!(first.status().ready, "the first host keeps serving");
         assert_eq!(first.status().writer_epoch, epoch);

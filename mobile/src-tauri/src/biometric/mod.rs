@@ -27,6 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "android")]
 mod android;
+pub mod approver;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -47,6 +48,7 @@ pub enum BiometricError {
     InvalidName,
     InvalidValue,
     InvalidKey,
+    InvalidApproval,
     LowOrderPoint,
     StoreFailed,
 }
@@ -61,6 +63,7 @@ impl BiometricError {
             Self::InvalidName => "INVALID_SECRET_NAME",
             Self::InvalidValue => "INVALID_SECRET_VALUE",
             Self::InvalidKey => "INVALID_KEY",
+            Self::InvalidApproval => "INVALID_APPROVAL",
             Self::LowOrderPoint => "LOW_ORDER_POINT",
             Self::StoreFailed => "SECRET_STORE_FAILED",
         }
@@ -75,6 +78,7 @@ impl BiometricError {
             Self::InvalidName => "Secret names are 1-200 characters of A-Z, a-z, 0-9, '_', '-' or '.'.",
             Self::InvalidValue => "The secret value must be 1 to 8192 bytes.",
             Self::InvalidKey => "The request carries a malformed key.",
+            Self::InvalidApproval => "This vault request cannot be approved from this app.",
             Self::LowOrderPoint => "The request carries an unsafe key and was refused.",
             Self::StoreFailed => "The device secret store failed.",
         }
@@ -94,16 +98,21 @@ impl From<BiometricError> for CommandError {
     }
 }
 
-/// What the unlock prompt names: the requested secret and the machine asking for it.
-pub struct UnlockPrompt<'a> {
-    pub secret_name: &'a str,
-    pub host_label: &'a str,
+/// What the unlock prompt says the user is agreeing to.
+pub enum UnlockPrompt<'a> {
+    /// Sharing a saved secret with the machine asking for it.
+    ShareSecret { secret_name: &'a str, host_label: &'a str },
+    /// Signing the described vault approval.
+    ApproveVaultRequest { summary: &'a str },
 }
 
 impl UnlockPrompt<'_> {
     #[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
     pub fn reason(&self) -> String {
-        format!("Share {} with {}", self.secret_name, self.host_label)
+        match self {
+            Self::ShareSecret { secret_name, host_label } => format!("Share {secret_name} with {host_label}"),
+            Self::ApproveVaultRequest { summary } => (*summary).to_string(),
+        }
     }
 }
 
@@ -130,6 +139,7 @@ pub struct SealedSecretEnvelope {
 pub fn valid_secret_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
+        && name != approver::KEY_NAME
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
@@ -235,7 +245,7 @@ pub fn approve_and_seal(
     let recipient = decode_key_b64(request.recipient_ephemeral_pubkey_b64)?;
     let machine = decode_key_b64(request.pinned_machine_attach_pubkey_b64)?;
     let sealer = Sealer::new(&machine, request.item_id, request.secret_name, &recipient)?;
-    let prompt = UnlockPrompt { secret_name: request.secret_name, host_label: request.host_label };
+    let prompt = UnlockPrompt::ShareSecret { secret_name: request.secret_name, host_label: request.host_label };
     let plaintext = backend.read_for_sealing(request.secret_name, &prompt)?;
     sealer.seal(&plaintext)
 }
@@ -271,7 +281,12 @@ async fn on_store<T: Send + 'static>(
 /// The names of the secrets saved on this device. Never their values.
 #[tauri::command]
 pub async fn secret_list_names() -> Result<Vec<String>, CommandError> {
-    on_store(|backend| backend.list_names()).await
+    on_store(|backend| {
+        let mut names = backend.list_names()?;
+        names.retain(|name| name != approver::KEY_NAME);
+        Ok(names)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -485,7 +500,7 @@ mod tests {
     #[test]
     fn a_host_without_biometrics_refuses_every_operation() {
         let backend = platform_backend();
-        let prompt = UnlockPrompt { secret_name: "A", host_label: "h" };
+        let prompt = UnlockPrompt::ShareSecret { secret_name: "A", host_label: "h" };
         assert_eq!(backend.list_names().err(), Some(BiometricError::Unavailable));
         assert_eq!(backend.save_secret("A", b"v").err(), Some(BiometricError::Unavailable));
         assert_eq!(backend.delete_secret("A").err(), Some(BiometricError::Unavailable));

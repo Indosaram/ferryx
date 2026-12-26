@@ -215,7 +215,7 @@ type WireApprovalKind =
       origin?: string | null;
     };
 
-type WireApproval = {
+export type WireApproval = {
   id: string;
   kind: WireApprovalKind;
   principal: string;
@@ -288,7 +288,7 @@ function toApprovalKind(wire: WireApproval): VaultApprovalKind {
   }
 }
 
-function toApproval(wire: WireApproval): VaultApproval {
+export function toApproval(wire: WireApproval): VaultApproval {
   return {
     id: wire.id,
     kind: toApprovalKind(wire),
@@ -315,7 +315,7 @@ export function onVaultApprovals(listener: (approvals: VaultApproval[]) => void)
 /** How long and how many times an approval may be reused without asking again. */
 export type VaultGrantLimits = { ttlSecs: number; maxUses: number };
 
-function toWireLimits(limits: VaultGrantLimits) {
+export function toWireLimits(limits: VaultGrantLimits) {
   return { ttl_seconds: limits.ttlSecs, max_uses: limits.maxUses };
 }
 
@@ -334,10 +334,54 @@ export function decideVaultApproval(
   return ownerOp<void>("decide", params);
 }
 
+export type VaultDecision = Parameters<typeof decideVaultApproval>[1];
+export type VaultProvidedItem = { itemId: string } | { item: VaultSecretDraft };
+
+/** Where the approval card reads requests from and sends answers to. */
+export type VaultApprovalSource = {
+  list: () => Promise<VaultApproval[]>;
+  /** Calls back with the whole pending list on every change. */
+  subscribe: (listener: (approvals: VaultApproval[]) => void) => Promise<UnlistenFn>;
+  items: () => Promise<Pick<VaultSecretSummary, "id" | "title">[]>;
+  decide: (id: string, decision: VaultDecision) => Promise<void>;
+  fulfill: (id: string, provided: VaultProvidedItem) => Promise<void>;
+};
+
+/** A phone asking to approve this machine's requests; it counts only once accepted. */
+export type VaultApproverRequest = { id: string; label: string; code: string };
+export type VaultApprover = { id: string; label: string };
+
+export const VAULT_APPROVER_REQUESTS_EVENT = "vault-approver-requests-changed";
+
+export function listVaultApprovers(): Promise<VaultApprover[]> {
+  return ownerOp<VaultApprover[]>("approver.list");
+}
+
+export function listVaultApproverRequests(): Promise<VaultApproverRequest[]> {
+  return ownerOp<VaultApproverRequest[]>("approver.requests");
+}
+
+export function onVaultApproverRequests(listener: (requests: VaultApproverRequest[]) => void): Promise<UnlistenFn> {
+  if (!hasTauriInternals()) return Promise.resolve(() => undefined);
+  return listen<VaultApproverRequest[]>(VAULT_APPROVER_REQUESTS_EVENT, (event) => listener(event.payload ?? []));
+}
+
+export async function acceptVaultApprover(id: string): Promise<void> {
+  await ownerOp("approver.accept", { id });
+}
+
+export async function dismissVaultApprover(id: string): Promise<void> {
+  await ownerOp("approver.dismiss", { id });
+}
+
+export async function removeVaultApprover(id: string): Promise<void> {
+  await ownerOp("approver.remove", { id });
+}
+
 /** Answers a `need` with a new item or one the vault already has. */
 export async function fulfillVaultNeed(
   approvalId: string,
-  provided: { itemId: string } | { item: VaultSecretDraft },
+  provided: VaultProvidedItem,
 ): Promise<void> {
   await ownerOp<{ id: string }>("need.fulfill", {
     approval_id: approvalId,
@@ -392,7 +436,7 @@ export type VaultItemSettingName =
   | "kfx.http.prefix";
 export type VaultItemSettingValues = Partial<Record<VaultItemSettingName, string | null>>;
 
-function toWireDraft(draft: VaultSecretDraft): Record<string, unknown> {
+export function toWireDraft(draft: VaultSecretDraft): Record<string, unknown> {
   const params: Record<string, unknown> = { kind: draft.kind, title: draft.title, secret: draft.secret };
   if (draft.username) params.username = draft.username;
   if (draft.origin) params.origin = draft.origin;

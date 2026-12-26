@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, ShieldQuestion } from "lucide-react";
 
 import {
@@ -9,11 +9,11 @@ import {
   listVaultSecrets,
   onVaultApprovals,
   type VaultApproval,
+  type VaultApprovalSource,
   type VaultPurpose,
   type VaultExecPurpose,
   type VaultHttpPurpose,
   type VaultNeed,
-  type VaultSecretSummary,
 } from "../lib/vault";
 import {
   draftFromForm,
@@ -23,6 +23,17 @@ import {
   type VaultItemForm,
 } from "./settings/vault/VaultItemFields";
 import { Button } from "./ui/button";
+
+type VaultItemName = Awaited<ReturnType<VaultApprovalSource["items"]>>[number];
+
+/** This machine's own broker, answered with its OS presence check. */
+const localVaultApprovals: VaultApprovalSource = {
+  list: listVaultApprovals,
+  subscribe: onVaultApprovals,
+  items: listVaultSecrets,
+  decide: decideVaultApproval,
+  fulfill: fulfillVaultNeed,
+};
 
 /** TTL choices offered on the card, in seconds. */
 export const VAULT_TTL_OPTIONS = [
@@ -46,14 +57,21 @@ export const VAULT_REPEAT_OPTIONS = [5, 20, 100] as const;
  *
  * It mirrors BrowserAgentApprovalCard: it sits in the app chrome above the tab bar so a native
  * browser pane cannot cover it, shows only the metadata the broker publishes, and grants nothing
- * itself — `decideVaultApproval` asks the broker, which runs OS user presence before applying it.
+ * itself — `source.decide` asks the broker, which runs OS user presence before applying it.
  */
-export function VaultApprovalCard() {
+export function VaultApprovalCard({
+  source = localVaultApprovals,
+  approveBlocker,
+}: {
+  source?: VaultApprovalSource;
+  /** Shown instead of the approving controls while this client may only refuse. */
+  approveBlocker?: ReactNode;
+}) {
   const [pending, setPending] = useState<VaultApproval[]>([]);
   const [ttlSecs, setTtlSecs] = useState<number>(DEFAULT_TTL);
   const [interpreterApproved, setInterpreterApproved] = useState(false);
   const [maxUses, setMaxUses] = useState(1);
-  const [items, setItems] = useState<VaultSecretSummary[]>([]);
+  const [items, setItems] = useState<VaultItemName[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -62,7 +80,7 @@ export function VaultApprovalCard() {
     // The event carries the authoritative list; the first read only seeds it until then.
     let heardEvent = false;
     const refresh = () =>
-      listVaultApprovals().then(
+      source.list().then(
         (next) => {
           if (cancelled || heardEvent) return;
           setPending(next);
@@ -72,7 +90,7 @@ export function VaultApprovalCard() {
         },
       );
     // Subscribe before the first read so a request arriving in between is not missed.
-    const unlisten = onVaultApprovals((next) => {
+    const unlisten = source.subscribe((next) => {
       if (cancelled) return;
       heardEvent = true;
       setPending(next);
@@ -82,7 +100,7 @@ export function VaultApprovalCard() {
       cancelled = true;
       void unlisten.then((stop) => stop());
     };
-  }, []);
+  }, [source]);
 
   const current = pending[0];
   const currentId = current?.id;
@@ -96,7 +114,7 @@ export function VaultApprovalCard() {
     if (!currentId) return;
     let cancelled = false;
     // Only names the item; the request is still decidable by id when the list cannot be read.
-    void listVaultSecrets().then(
+    void source.items().then(
       (next) => {
         if (!cancelled) setItems(next);
       },
@@ -105,7 +123,7 @@ export function VaultApprovalCard() {
     return () => {
       cancelled = true;
     };
-  }, [currentId]);
+  }, [currentId, source]);
 
   if (!current) return null;
 
@@ -119,7 +137,8 @@ export function VaultApprovalCard() {
     if (busy) return;
     setBusy(true);
     setError(null);
-    void decideVaultApproval(current.id, {
+    void source
+      .decide(current.id, {
       approve,
       ttlSecs: approve ? ttlSecs : undefined,
       interpreterApproved: approve && isInterpreter ? true : undefined,
@@ -181,11 +200,11 @@ export function VaultApprovalCard() {
             </div>
           ) : null}
 
-          {current.kind.kind === "need" ? (
-            <NeedForm key={current.id} approvalId={current.id} need={current.kind} items={items} onDone={settled} />
+          {current.kind.kind === "need" && !approveBlocker ? (
+            <NeedForm source={source} key={current.id} approvalId={current.id} need={current.kind} items={items} onDone={settled} />
           ) : null}
 
-          {purpose ? (
+          {purpose && !approveBlocker ? (
             <label className="mt-2 flex items-center gap-2 text-[11px]">
               <span>Allow</span>
               <select
@@ -210,7 +229,7 @@ export function VaultApprovalCard() {
               {pending.length - 1} more waiting
             </p>
           ) : null}
-          {current.kind.kind !== "need" && (pending.length === 1 || maxUses > 1) ? (
+          {current.kind.kind !== "need" && !approveBlocker && (pending.length === 1 || maxUses > 1) ? (
             <label className="mt-2 flex items-center gap-2 text-[11px]">
               <span>Access duration</span>
               <select
@@ -235,6 +254,7 @@ export function VaultApprovalCard() {
             </p>
           ) : null}
 
+          {approveBlocker}
           <div className="mt-3 flex flex-wrap justify-end gap-2">
             <Button
               type="button"
@@ -247,21 +267,21 @@ export function VaultApprovalCard() {
             >
               Reject now
             </Button>
-            {current.kind.kind === "need" ? null : (
-            <Button
-              type="button"
-              size="sm"
-              disabled={!canApprove}
-              onClick={() => decide(true)}
-              data-testid="vault-approval-approve"
-              className="h-7 px-3 text-[11px]"
-            >
-              {busy ? "Confirming..." : "Approve"}
-            </Button>
+            {current.kind.kind === "need" || approveBlocker ? null : (
+              <Button
+                type="button"
+                size="sm"
+                disabled={!canApprove}
+                onClick={() => decide(true)}
+                data-testid="vault-approval-approve"
+                className="h-7 px-3 text-[11px]"
+              >
+                {busy ? "Confirming..." : "Approve"}
+              </Button>
             )}
           </div>
           <p className="mt-1 text-right text-[11px] text-muted-foreground">
-            Your operating system confirms it is you. A request never approves itself.
+            Your device confirms it is you. A request never approves itself.
           </p>
         </div>
       </div>
@@ -271,14 +291,16 @@ export function VaultApprovalCard() {
 
 /** Registers the secret an agent asked for, or points the agent at an item that already exists. */
 function NeedForm({
+  source,
   approvalId,
   need,
   items,
   onDone,
 }: {
+  source: VaultApprovalSource;
   approvalId: string;
   need: VaultNeed;
-  items: VaultSecretSummary[];
+  items: VaultItemName[];
   onDone: () => void;
 }) {
   const [form, setForm] = useState<VaultItemForm>(() => formFromNeed(need));
@@ -290,7 +312,8 @@ function NeedForm({
     if (busy) return;
     setBusy(true);
     setError(null);
-    void fulfillVaultNeed(approvalId, existingId ? { itemId: existingId } : { item: draftFromForm(form) })
+    void source
+      .fulfill(approvalId, existingId ? { itemId: existingId } : { item: draftFromForm(form) })
       .then(onDone, (failure: unknown) => setError(describeVaultError(failure)))
       .finally(() => {
         setForm((current) => ({ ...current, secret: "" }));
@@ -370,7 +393,7 @@ function Detail({ label, value, testId }: { label: string; value: string; testId
   );
 }
 
-function describeRequest(approval: VaultApproval, items: VaultSecretSummary[]): string {
+function describeRequest(approval: VaultApproval, items: VaultItemName[]): string {
   const { kind, principal } = approval;
   switch (kind.kind) {
     case "register_agent":

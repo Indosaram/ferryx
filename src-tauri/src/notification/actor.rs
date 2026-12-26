@@ -466,6 +466,7 @@ async fn run_actor_loop<R: Runtime>(
     let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
     let mut paired_owners: HashMap<String, PairedOwner> = HashMap::new();
     let mut active_browser_approvals: HashSet<String> = HashSet::new();
+    let mut active_vault_approvals: HashSet<String> = HashSet::new();
     let mut next_deadline_ms: Option<u64> = None;
 
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -846,6 +847,16 @@ async fn run_actor_loop<R: Runtime>(
                             &app,
                             target,
                             pane_session_id,
+                        );
+                    }
+                    ActorCmd::IngestRemoteEvent(event)
+                        if event.event == crate::vault::broker_host::VAULT_APPROVALS_EVENT =>
+                    {
+                        effects_to_run = sync_vault_approvals(
+                            &mut kernel,
+                            &mut active_vault_approvals,
+                            &event.payload,
+                            t,
                         );
                     }
                     ActorCmd::IngestRemoteEvent(event) => {
@@ -1482,6 +1493,52 @@ fn ingest_paired_pane_event(
     }
     event.payload["sessionId"] = serde_json::Value::String(owner.session_id.clone());
     ingest_daemon_event(kernel, session_meta, event, now_ms)
+}
+
+/// Shows one notice per pending vault approval and withdraws it once the request is answered.
+fn sync_vault_approvals(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    active: &mut HashSet<String>,
+    pending: &serde_json::Value,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    let key = |id: &str| AttentionKey::System {
+        kind: SystemNoticeKind::VaultApproval,
+        id: id.to_string(),
+    };
+    let mut effects = Vec::new();
+    let mut current = HashSet::new();
+    for approval in pending.as_array().into_iter().flatten() {
+        let Some(id) = approval.get("id").and_then(|id| id.as_str()) else {
+            continue;
+        };
+        current.insert(id.to_string());
+        if active.contains(id) {
+            continue;
+        }
+        effects.append(&mut kernel.apply(
+            AttentionInput::LocalSubmit {
+                key: key(id),
+                kind: AttentionKind::System,
+                title: "Vault approval needed".to_string(),
+                body: truncate_text(
+                    &sanitize_text(&crate::vault::approvers::describe(approval)),
+                    MAX_BODY_LEN,
+                ),
+                episode_id: Some(id.to_string()),
+                target: None,
+            },
+            now_ms,
+        ));
+    }
+    for answered in active.difference(&current) {
+        effects.append(&mut kernel.apply(
+            AttentionInput::RemoveItem { key: key(answered) },
+            now_ms,
+        ));
+    }
+    *active = current;
+    effects
 }
 
 fn ingest_daemon_event(

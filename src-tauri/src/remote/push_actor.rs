@@ -162,6 +162,13 @@ enum PushCommand {
         track_completion: bool,
         reply: oneshot::Sender<DispatchAck>,
     },
+    DispatchVaultApproval {
+        state: Weak<RemoteGatewayState>,
+        subject: String,
+        body: String,
+        now: Instant,
+        reply: oneshot::Sender<DispatchAck>,
+    },
     AcknowledgeSession {
         state: Weak<RemoteGatewayState>,
         session_ref_or_id: String,
@@ -828,6 +835,33 @@ impl PushActor {
         Self::finish_dispatch(rx).await
     }
 
+    /// Tells the phones that the vault waits for an answer. `acknowledge_session(subject)`
+    /// withdraws it once someone answered.
+    pub async fn dispatch_vault_approval(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        subject: String,
+        body: String,
+        now: Instant,
+    ) -> usize {
+        self.ensure_started();
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PushCommand::DispatchVaultApproval {
+                state: Arc::downgrade(state),
+                subject,
+                body,
+                now,
+                reply,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        Self::finish_dispatch(rx).await
+    }
+
     pub async fn acknowledge_session(
         &self,
         state: &Arc<RemoteGatewayState>,
@@ -1018,6 +1052,45 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<PushCommand>, initial_muted: 
                     Some(state) => {
                         handle_dispatch_chat_reply(&mut inner, &state, &push, now, track_completion)
                             .await
+                    }
+                    None => DispatchAck {
+                        enqueued: 0,
+                        completions: Vec::new(),
+                    },
+                };
+                let _ = reply.send(ack);
+            }
+            PushCommand::DispatchVaultApproval {
+                state,
+                subject,
+                body,
+                now,
+                reply,
+            } => {
+                let ack = match state.upgrade() {
+                    Some(state) => {
+                        let notice = SubjectNotice {
+                            kind: NotifyPushKind::Decision,
+                            episode_id: subject.clone(),
+                            skey: crate::remote::push_seal::structural_key(
+                                "decision", &subject, "vault",
+                            ),
+                            turn_ms: None,
+                            log_context: "vault approval push",
+                            notification: AgentStateNotification {
+                                agent_id: subject,
+                                agent_name: "Ferryx".to_string(),
+                                worktree: None,
+                                state: PushKind::Decision.state().to_string(),
+                                title: "Vault approval needed".to_string(),
+                                body,
+                                url: Some(
+                                    ferryx_hub_proto::supervisor::push_policy::PANEL_DEEP_LINK
+                                        .to_string(),
+                                ),
+                            },
+                        };
+                        dispatch_subject_notice(&mut inner, &state, &notice, now, true).await
                     }
                     None => DispatchAck {
                         enqueued: 0,
@@ -1579,10 +1652,48 @@ async fn handle_dispatch_goal_report(
     }
 }
 
+/// One alert about a single subject, sent to every registered phone that should hear it.
+struct SubjectNotice {
+    kind: NotifyPushKind,
+    episode_id: String,
+    skey: String,
+    turn_ms: Option<u64>,
+    log_context: &'static str,
+    /// `agent_id` is the subject a later acknowledge withdraws.
+    notification: AgentStateNotification,
+}
+
 async fn handle_dispatch_chat_reply(
     inner: &mut PushActorInner,
     state: &Arc<RemoteGatewayState>,
     push: &ChatReplyPush,
+    now: Instant,
+    track_completion: bool,
+) -> DispatchAck {
+    inner.chat_dispatch_seq = inner.chat_dispatch_seq.saturating_add(1);
+    let notice = SubjectNotice {
+        kind: NotifyPushKind::ChatReply,
+        episode_id: format!("chat:{}:{}", push.thread_id, inner.chat_dispatch_seq),
+        skey: crate::remote::push_seal::structural_key("finished", &push.thread_id, "chat"),
+        turn_ms: Some(u64::try_from(push.turn.as_millis()).unwrap_or(u64::MAX)),
+        log_context: "supervisor chat push",
+        notification: AgentStateNotification {
+            agent_id: push.thread_id.clone(),
+            agent_name: "Ferryx".to_string(),
+            worktree: None,
+            state: PushKind::Finished.state().to_string(),
+            title: push.title.to_string(),
+            body: push.body.to_string(),
+            url: Some(push.url.clone()),
+        },
+    };
+    dispatch_subject_notice(inner, state, &notice, now, track_completion).await
+}
+
+async fn dispatch_subject_notice(
+    inner: &mut PushActorInner,
+    state: &Arc<RemoteGatewayState>,
+    notice: &SubjectNotice,
     now: Instant,
     track_completion: bool,
 ) -> DispatchAck {
@@ -1592,21 +1703,7 @@ async fn handle_dispatch_chat_reply(
             completions: Vec::new(),
         };
     };
-    inner.chat_dispatch_seq = inner.chat_dispatch_seq.saturating_add(1);
-    let episode_id = format!("chat:{}:{}", push.thread_id, inner.chat_dispatch_seq);
-    let skey = crate::remote::push_seal::structural_key("finished", &push.thread_id, "chat");
-    let turn_ms = Some(u64::try_from(push.turn.as_millis()).unwrap_or(u64::MAX));
     let desktop_presence = state.desktop_presence_summary(now);
-    let notification = AgentStateNotification {
-        agent_id: push.thread_id.clone(),
-        agent_name: "Ferryx".to_string(),
-        worktree: None,
-        state: PushKind::Finished.state().to_string(),
-        title: push.title.to_string(),
-        body: push.body.to_string(),
-        url: Some(push.url.clone()),
-    };
-
     let mut enqueued = 0;
     let mut completions = Vec::new();
     for sub in state.push.store.list_apns() {
@@ -1615,12 +1712,12 @@ async fn handle_dispatch_chat_reply(
         }
         match inner.arbitrate_for_device(
             state,
-            NotifyPushKind::ChatReply,
-            &episode_id,
+            notice.kind,
+            &notice.episode_id,
             false,
             &sub,
             desktop_presence,
-            turn_ms,
+            notice.turn_ms,
             now,
         ) {
             MobileDeliveryDecision::EmitMobilePush { loudness } => {
@@ -1628,16 +1725,16 @@ async fn handle_dispatch_chat_reply(
                     .push
                     .prepare_apns_payload_with_options(
                         &sub,
-                        &notification,
+                        &notice.notification,
                         from_notify_loudness(loudness),
-                        &skey,
+                        &notice.skey,
                     )
                     .await
                 {
                     Ok(payload) => {
                         inner.record_delivered(
-                            std::slice::from_ref(&push.thread_id),
-                            &skey,
+                            std::slice::from_ref(&notice.notification.agent_id),
+                            &notice.skey,
                             &sub.device_id,
                         );
                         let done = if track_completion {
@@ -1656,19 +1753,19 @@ async fn handle_dispatch_chat_reply(
                                 sender: Arc::clone(&sender),
                                 sub,
                                 payload,
-                                log_context: "supervisor chat push",
+                                log_context: notice.log_context,
                                 done,
                             },
                         );
                         enqueued += 1;
                     }
                     Err(error) => {
-                        tracing::warn!("supervisor chat push failed: {error}");
+                        tracing::warn!("{} failed: {error}", notice.log_context);
                     }
                 }
             }
             MobileDeliveryDecision::Suppress { reason } => {
-                tracing::debug!(device_id = %sub.device_id, ?reason, "chat reply push suppressed");
+                tracing::debug!(device_id = %sub.device_id, ?reason, "{} suppressed", notice.log_context);
             }
         }
     }

@@ -227,6 +227,9 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/vault/sync/apply", Device, "Merge one signed vault batch."),
     route("GET", "/api/v1/vault/sync/snapshot", Device, "Signed batches of every live vault item."),
     route("POST", "/api/v1/vault/device/remove", Device, "Remove a vault device."),
+    route("GET", "/api/v1/vault/approvals", Device, "Pending vault approvals."),
+    route("POST", "/api/v1/vault/approvals/answer", Device, "Answer a pending vault approval with a signed decision."),
+    route("POST", "/api/v1/vault/approver", Device, "Ask the owner to accept this phone as a vault approver."),
     route("POST", "/api/v1/vault/use", Device, "Use this machine's vault for a paired machine."),
     // Push
     route("POST", "/api/v1/push/test", Device, "Send a test push to the calling device."),

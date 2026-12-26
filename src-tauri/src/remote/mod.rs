@@ -62,6 +62,7 @@ pub mod tcp_forward;
 pub use ferryx_remote_core::tcp_keepalive;
 pub use ferryx_remote_core::terminal_wire;
 pub(crate) mod theme_api;
+pub(crate) mod vault_approval_push;
 pub(crate) mod vault_sync_api;
 pub use ferryx_remote_core::viewer_outbox;
 pub mod webrtc_direct;

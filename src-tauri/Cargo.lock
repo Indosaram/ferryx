@@ -6326,7 +6326,7 @@ dependencies = [
 [[package]]
 name = "keyferryx"
 version = "0.1.0"
-source = "git+https://github.com/Indosaram/keyferryx?rev=975542bb29e83101f248e119e417d5364c918373#975542bb29e83101f248e119e417d5364c918373"
+source = "git+https://github.com/Indosaram/keyferryx?rev=47f0b7751b8f1d483351dc9b9ea6e137f607672f#47f0b7751b8f1d483351dc9b9ea6e137f607672f"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -6344,7 +6344,7 @@ dependencies = [
 [[package]]
 name = "keyferryx-core"
 version = "0.1.0"
-source = "git+https://github.com/Indosaram/keyferryx?rev=975542bb29e83101f248e119e417d5364c918373#975542bb29e83101f248e119e417d5364c918373"
+source = "git+https://github.com/Indosaram/keyferryx?rev=47f0b7751b8f1d483351dc9b9ea6e137f607672f#47f0b7751b8f1d483351dc9b9ea6e137f607672f"
 dependencies = [
  "aes 0.8.4",
  "age",

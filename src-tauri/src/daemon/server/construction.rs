@@ -346,7 +346,13 @@ impl DaemonServer {
         // Pending vault approvals reach the desktop approval card the same way; the GUI bridge
         // re-emits them as `vault-approvals-changed`.
         let approvals_tx = remote_event_tx.clone();
+        let approval_push = crate::remote::vault_approval_push::start(&remote_state);
         vault.set_approvals_sink(Arc::new(move |event, payload| {
+            if event == crate::vault::broker_host::VAULT_APPROVALS_EVENT {
+                if let Some(push) = &approval_push {
+                    let _ = push.send(payload.clone());
+                }
+            }
             let _ = approvals_tx.send(DaemonRemoteEvent {
                 event: event.to_string(),
                 payload,

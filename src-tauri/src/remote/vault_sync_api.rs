@@ -32,8 +32,8 @@ use crate::vault::device_sync::{
     MAX_SYNC_BATCH_BYTES,
 };
 use crate::vault::owner_ipc::OwnerError;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::vault::VaultBrokerError;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 /// Body cap for a join or device command: keys and a name, nothing bulkier.
 pub const VAULT_JOIN_JSON_MAX_BYTES: usize = 16 * 1024;

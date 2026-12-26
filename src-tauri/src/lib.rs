@@ -2096,6 +2096,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                                 | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                                 | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED
                                 | crate::daemon::server::SUPERVISOR_PANEL_EVENT
+                                | crate::vault::broker_host::VAULT_APPROVALS_EVENT
                         ) {
                             if let Some(actor) = relay_app.try_state::<DesktopNotificationActor>() {
                                 actor.ingest_remote_event(event.clone());

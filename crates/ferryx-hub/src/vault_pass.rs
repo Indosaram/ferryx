@@ -39,7 +39,13 @@ fn principal_of(run: &str) -> String {
     // The vault accepts printable ASCII, and `*` marks a scope there.
     let run: String = run
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("ferryx-supervisor:{}:{run}", bot.as_str())
 }

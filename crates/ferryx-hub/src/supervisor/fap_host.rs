@@ -455,8 +455,7 @@ impl FapHost {
                 if !values.is_empty() {
                     params.insert("mcp_values".into(), Value::Array(values));
                 }
-                self.call("thread_send", Value::Object(params), env)
-                    .await?
+                self.call("thread_send", Value::Object(params), env).await?
             }
             None => {
                 params.insert("harness".into(), json!(request.harness_id));

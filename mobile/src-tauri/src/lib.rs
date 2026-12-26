@@ -11,7 +11,8 @@
 /// APNs registration (an iOS WKWebView has no `PushManager`), notification tap deep links and the
 /// iOS screen-capture state (`apns`, `android_notify`), and the native direct-route probe. The
 /// biometric secret store (`biometric`) unlocks and seals a saved secret entirely in Rust and
-/// hands the webview only the sealed envelope.
+/// hands the webview only the sealed envelope; its `approver` half signs vault approvals the same
+/// way and never exports the signing key.
 mod android_notify;
 mod apns;
 mod attach_bridge;
@@ -44,6 +45,8 @@ pub fn run() {
             biometric::secret_save,
             biometric::secret_delete,
             biometric::secret_approve_and_seal,
+            biometric::approver::vault_approver_create,
+            biometric::approver::vault_approver_sign,
             carplay_credentials::write_carplay_credentials,
             carplay_credentials::clear_carplay_credentials,
             haptics::trigger_haptic
