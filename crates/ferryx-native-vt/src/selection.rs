@@ -62,7 +62,7 @@ fn viewport_ref(
     Ok(grid_ref)
 }
 
-fn screen_ref(
+pub(super) fn screen_ref(
     handle: NonNull<GhosttyTerminalImpl>,
     col: u16,
     row: u32,
@@ -572,7 +572,7 @@ fn narrowed_word_selection(
         };
         for col in first_col..=last_col {
             let text = screen_cell_text(handle, col, row)?;
-            // Blank cells read as " "; inside a word they are wide-glyph spacers.
+            // A wide glyph's spacer reads as "" and a blank cell as " ": neither has a character.
             chars.push(text.chars().find(|ch| !ch.is_whitespace()));
             cells.push((col, row));
         }
@@ -710,12 +710,7 @@ pub fn line_wrap_at(
     handle: NonNull<GhosttyTerminalImpl>,
     row: u16,
 ) -> Result<(bool, bool), NativeTerminalError> {
-    let grid_ref = viewport_ref(handle, 0, row)?;
-    let mut raw_row: GhosttyRow = 0;
-    // SAFETY: Category: Foreign Row Extraction.
-    // Invariant: grid_ref was just produced by this live terminal; out_row is writable stack storage.
-    let result = unsafe { ghostty_grid_ref_row(&grid_ref, &mut raw_row) };
-    NativeTerminalError::from_c_result(result, "ghostty_grid_ref_row")?;
+    let raw_row = grid_row(&viewport_ref(handle, 0, row)?)?;
     Ok((
         row_flag(raw_row, GHOSTTY_ROW_DATA_WRAP, "ghostty_row_get(Wrap)")?,
         row_flag(
@@ -724,6 +719,24 @@ pub fn line_wrap_at(
             "ghostty_row_get(WrapContinuation)",
         )?,
     ))
+}
+
+/// Whether the terminal soft-wrapped a screen row into the next one.
+pub(super) fn screen_row_wraps(
+    handle: NonNull<GhosttyTerminalImpl>,
+    row: u32,
+) -> Result<bool, NativeTerminalError> {
+    let raw_row = grid_row(&screen_ref(handle, 0, row)?)?;
+    row_flag(raw_row, GHOSTTY_ROW_DATA_WRAP, "ghostty_row_get(Wrap)")
+}
+
+fn grid_row(grid_ref: &GhosttyGridRef) -> Result<GhosttyRow, NativeTerminalError> {
+    let mut raw_row: GhosttyRow = 0;
+    // SAFETY: Category: Foreign Row Extraction.
+    // Invariant: grid_ref was just produced by a live terminal; out_row is writable stack storage.
+    let result = unsafe { ghostty_grid_ref_row(grid_ref, &mut raw_row) };
+    NativeTerminalError::from_c_result(result, "ghostty_grid_ref_row")?;
+    Ok(raw_row)
 }
 
 fn row_flag(

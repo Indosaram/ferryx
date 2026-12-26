@@ -1,11 +1,12 @@
 //! Cell-boundary matching, independent of the terminal FFI so it can be regression-tested.
 
-pub(super) fn append_row_matches(
+/// Report the first and last cell index of every match that starts in the first `starts` cells.
+pub(super) fn for_each_match(
     cells: &[String],
+    starts: usize,
     normalized_query: &str,
     case_sensitive: bool,
-    row: u16,
-    matches: &mut Vec<(u16, u16, u16)>,
+    mut on_match: impl FnMut(usize, usize),
 ) {
     if normalized_query.is_empty() {
         return;
@@ -14,7 +15,7 @@ pub(super) fn append_row_matches(
     // lowercase individual cells or the entire row. Only ASCII has a bytewise fast path.
     let bytewise =
         case_sensitive || (normalized_query.is_ascii() && cells.iter().all(|cell| cell.is_ascii()));
-    for start in 0..cells.len() {
+    for start in 0..starts {
         if bytewise {
             let mut offset = 0;
             for (end, cell) in cells.iter().enumerate().skip(start) {
@@ -35,7 +36,7 @@ pub(super) fn append_row_matches(
                 }
                 offset += bytes.len();
                 if offset == normalized_query.len() {
-                    matches.push((row, start as u16, end as u16));
+                    on_match(start, end);
                     break;
                 }
             }
@@ -45,7 +46,7 @@ pub(super) fn append_row_matches(
                 candidate.push_str(cell);
                 let normalized_candidate = candidate.to_lowercase();
                 if normalized_candidate == normalized_query {
-                    matches.push((row, start as u16, end as u16));
+                    on_match(start, end);
                     break;
                 }
                 if normalized_candidate.len() >= normalized_query.len() {
@@ -68,8 +69,22 @@ mod tests {
             query.to_lowercase()
         };
         let mut matches = Vec::new();
-        append_row_matches(&cells, &query, sensitive, 7, &mut matches);
+        for_each_match(&cells, cells.len(), &query, sensitive, |start, end| {
+            matches.push((7, start as u16, end as u16));
+        });
         matches
+    }
+
+    #[test]
+    fn matches_start_only_in_the_requested_cells_and_may_end_after_them() {
+        let cells = ["a", "b", "a", "b"].map(str::to_string);
+        for sensitive in [true, false] {
+            let mut matches = Vec::new();
+            for_each_match(&cells, 1, "ab", sensitive, |start, end| {
+                matches.push((start, end));
+            });
+            assert_eq!(matches, vec![(0, 1)]);
+        }
     }
 
     #[test]
@@ -173,7 +188,9 @@ mod tests {
                                 query.to_lowercase()
                             };
                             let mut actual = Vec::new();
-                            append_row_matches(&cells, &query, sensitive, 7, &mut actual);
+                            for_each_match(&cells, 3, &query, sensitive, |start, end| {
+                                actual.push((7, start as u16, end as u16));
+                            });
                             assert_eq!(
                                 actual,
                                 legacy(&cells, &query, sensitive),

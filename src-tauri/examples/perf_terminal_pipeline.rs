@@ -93,7 +93,7 @@ fn search_qa() {
     for (query, sensitive, expected) in [
         ("aa", false, vec![(0, 0, 1), (0, 1, 2), (0, 2, 3)]),
         ("aA", true, vec![(0, 0, 1), (0, 2, 3)]),
-        ("界", true, vec![(1, 0, 0)]),
+        ("界", true, vec![(1, 0, 1)]),
         ("e", true, vec![]),
         ("e\u{301}", true, vec![(1, 4, 4)]),
         ("ος", false, vec![(1, 6, 7)]),
