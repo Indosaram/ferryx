@@ -813,19 +813,13 @@ async fn owner_presence_denied_maps_to_cli_denied_exit_3() {
     fixture.shutdown().await;
 }
 
+/// Serves one daemon connection up to its first request. The CLI also opens connections that end
+/// after the handshake, to learn the daemon's pid.
 #[cfg(unix)]
-#[tokio::test]
-async fn vault_devices_reaches_device_list_handler() {
-    let root = TempDir::new().expect("tempdir");
-    let agent_socket = root.path().join("vault-agent.sock");
-    let socket = root.path().join("daemon.sock");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("secure daemon runtime dir");
-    }
-    let listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon peer");
-    let peer = async {
+async fn accept_owner_request(
+    listener: &tokio::net::UnixListener,
+) -> (DaemonRequest, tokio::net::unix::OwnedWriteHalf) {
+    loop {
         let (stream, _) = listener.accept().await.expect("connect");
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
@@ -841,8 +835,27 @@ async fn vault_devices_reaches_device_list_handler() {
             .await
             .expect("write handshake");
         line.clear();
-        reader.read_line(&mut line).await.expect("read request");
-        let request: DaemonRequest = serde_json::from_str(&line).expect("parse daemon request");
+        if reader.read_line(&mut line).await.expect("read request") > 0 {
+            let request = serde_json::from_str(&line).expect("parse daemon request");
+            return (request, writer);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vault_devices_reaches_device_list_handler() {
+    let root = TempDir::new().expect("tempdir");
+    let agent_socket = root.path().join("vault-agent.sock");
+    let socket = root.path().join("daemon.sock");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("secure daemon runtime dir");
+    }
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon peer");
+    let peer = async {
+        let (request, mut writer) = accept_owner_request(&listener).await;
         let DaemonRequest::VaultOwnerV1 { op } = request else {
             panic!("expected VaultOwnerV1 request");
         };
@@ -942,23 +955,7 @@ async fn vault_holder_and_approver_send_expected_daemon_methods_and_params() {
 
     for (raw_args, expected_method, expected_params) in cases {
         let peer = async {
-            let (stream, _) = listener.accept().await.expect("connect");
-            let (reader, mut writer) = stream.into_split();
-            let mut reader = BufReader::new(reader);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.expect("read handshake");
-            writer
-                .write_all(
-                    format!(
-                        "{{\"type\":\"handshakeOk\",\"version\":{DAEMON_PROTOCOL_VERSION},\"pid\":1,\"epoch\":1}}\n"
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .expect("write handshake");
-            line.clear();
-            reader.read_line(&mut line).await.expect("read request");
-            let request: DaemonRequest = serde_json::from_str(&line).expect("parse daemon request");
+            let (request, mut writer) = accept_owner_request(&listener).await;
             let DaemonRequest::VaultOwnerV1 { op } = request else {
                 panic!("expected VaultOwnerV1 request");
             };
