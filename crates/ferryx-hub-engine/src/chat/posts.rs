@@ -10,11 +10,17 @@ use crate::running_bot::BotSlot;
 use crate::storage::now_rfc3339;
 use crate::supervisor::questions;
 
+/// The questions of a line that only says a turn is still at work ("Still thinking ...",
+/// "Working on ..."), as a JSON list. It says nothing the owner answers, so it is no post and
+/// hides no question. It names no question, so an older hub reads it as a post that shows none.
+pub(crate) const STATUS_LINE: &str = r#"[""]"#;
+
 static POOL: BotSlot<SqlitePool> = BotSlot::new();
 
 tokio::task_local! {
-    /// The store, and the questions of the queued message being posted when they are known.
-    static CARRIED: (SqlitePool, Option<String>);
+    /// The store when the sender brings one, and the questions of the queued message being posted
+    /// when they are known.
+    static CARRIED: (Option<SqlitePool>, Option<String>);
 }
 
 /// The hub store every post of the running bot is recorded in.
@@ -30,7 +36,14 @@ pub fn carrying<F: std::future::Future>(
     asks: Option<String>,
     post: F,
 ) -> impl std::future::Future<Output = F::Output> {
-    CARRIED.scope((pool.clone(), asks), Box::pin(post))
+    CARRIED.scope((Some(pool.clone()), asks), Box::pin(post))
+}
+
+/// Runs `post`, which sends a [`STATUS_LINE`].
+pub fn status_line<F: std::future::Future>(
+    post: F,
+) -> impl std::future::Future<Output = F::Output> {
+    CARRIED.scope((None, Some(STATUS_LINE.to_owned())), Box::pin(post))
 }
 
 /// One message a messenger took.
@@ -47,12 +60,12 @@ pub struct Post<'a> {
 /// where the write would overflow the 2 MiB stack of a default thread, and a message the messenger
 /// took is recorded even when its sender is dropped. Without a store the post is only not recorded.
 pub async fn record(post: Post<'_>) {
-    let (pool, asks) = match CARRIED.try_with(Clone::clone) {
-        Ok(carried) => carried,
-        Err(_) => match POOL.get() {
-            Some(pool) => (pool, None),
-            None => return,
-        },
+    let (pool, asks) = CARRIED.try_with(Clone::clone).unwrap_or_default();
+    if asks.as_deref() == Some(STATUS_LINE) {
+        return;
+    }
+    let Some(pool) = pool.or_else(|| POOL.get()) else {
+        return;
     };
     let platform = post.platform.to_owned();
     let channel = post.channel.to_owned();
@@ -113,7 +126,7 @@ async fn store(pool: &SqlitePool, asks: Option<String>, post: &Post<'_>) -> crat
 pub async fn forget(platform: &str, channel: &str, message: &str) {
     let Some(pool) = CARRIED
         .try_with(|(pool, _)| pool.clone())
-        .ok()
+        .unwrap_or_default()
         .or_else(|| POOL.get())
     else {
         return;

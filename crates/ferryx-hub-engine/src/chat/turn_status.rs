@@ -291,17 +291,13 @@ impl StatusMessage {
                 }
                 // Intentional status line: it counts toward the owner-channel cap, never held.
                 let posted = super::slack_web::post_json("chat.postMessage", &message);
-                match crate::outbound_rate::keep(posted).await {
+                let posted = super::posts::status_line(crate::outbound_rate::keep(posted));
+                match posted.await {
                     Ok(value) => {
                         self.ts = value
                             .get("ts")
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_owned);
-                        // A status line says nothing the owner answers, so it hides no question.
-                        if let Some(ts) = &self.ts {
-                            let platform = super::slack::PLATFORM;
-                            super::posts::forget(platform, &self.channel, ts).await;
-                        }
                     }
                     Err(error) => tracing::warn!(%error, "turn status message was not posted"),
                 }
