@@ -814,11 +814,11 @@ jobs:
 
       # q4_windows_paths above is the only end-to-end check that Git's worktree inventory and
       # WorktreeManager agree on Windows path identity. The step below executes the Windows-only
-      # lib code no other job runs - above all the job-object containment in worktree/git/windows.rs,
-      # which cargo check can only type-check. The worktree filter keeps the POSIX-only unit tests
-      # that share the same test binary from running on this runner. daemon::server::
-      # agent_state_transport_tests is named explicitly beside it: its tests carry no unix cfg, so
-      # this is the only job that compiles and runs them. They cover the non-unix agent-state ingress
+      # lib code no other job runs - above all the job-object containment in
+      # crates/ferryx-worktree/src/git/windows.rs, which cargo check can only type-check. The worktree
+      # filter keeps src-tauri's POSIX-only unit tests from running on this runner; the split crates
+      # run whole. In ferryx-daemon that includes daemon::server::agent_state_transport_tests, whose
+      # tests carry no unix cfg. They cover the non-unix agent-state ingress
       # module's contracts - the rendezvous record shape, token matching, the publish/readiness
       # ordering and the endpoint invariant - not the ingress path itself: nothing here drives the
       # non-unix spawn_agent_state_listener accept loop that publishes agent-state.rendezvous.
@@ -852,11 +852,6 @@ jobs:
             --skip remote::workspace_api::worktrees::authority_tests::followthrough_delete_publication_blocks_spawn \
             --skip remote::workspace_api::worktrees::authority_tests::local_worktree_errors_survive_owner_wire_and_native_adapter \
             --skip remote::workspace_api::worktrees::authority_tests::owner_http_gate_and_eight_admissions
-          cargo test --manifest-path src-tauri/Cargo.toml \
-            --target ${{ matrix.target }} \
-            --lib \
-            -- daemon::server::agent_state_transport_tests \
-            --test-threads=1
           source scripts/lib/split-crates.sh
           split_list=$(fx_split_crates_list .)
           split_runs=$(bun scripts/lib/crate-features.mjs --batch <<< "$split_list")
@@ -873,27 +868,12 @@ jobs:
       #   remote::tests::test_remote_server_health_and_lifecycle and
       #   remote::tests::test_headless_handover_workspace_state_...  require an active Tailscale
       #                                    IPv4 interface ("no active Tailscale IPv4 interface found").
-      #   daemon::client::tests::test_client_workspace_registration_and_remote_apis
-      #                                    requires a reachable relay ("Timed out waiting for
-      #                                    relay registration ACK").
-      #   terminal::tests::test_spawn_startup_command_omo
-      #                                    requires the omo agent CLI on PATH.
       #   remote::server::machine_input_cancellation_tests::,
-      #   remote::tests::security::sockets::a10_pending_machine_input_is_dropped_on_disconnect_and_revoke,
-      #   terminal::tests::a_wedged_pty_does_not_block_the_async_runtime_thread
+      #   remote::tests::security::sockets::a10_pending_machine_input_is_dropped_on_disconnect_and_revoke
       #                                    assert the kernel's socket/PTY queue capacity (11776
       #                                    bytes on Linux) instead of the macOS buffer they were
       #                                    written against.
-      #   ssh::direct::tests::failed_probe_distinguishes_non_utf8_and_empty_stderr
-      #                                    asserts dash's literal `\xff` handling; it is a host-shell
-      #                                    contract, not a product one.
-      #   ssh::transport_unix::own_executable_tests::supervisor_program_survives_replacement_of_the_running_executable
-      #                                    replaces the running executable, which the hosted image's
-      #                                    mount does not permit.
-      #   daemon::server::identity_admission_tests::
-      #   daemon::session_service::machine_tests::
-      #                                    assert behaviour of an installed mhc/omo pane owner, absent
-      #                                    on a clean hosted image.
+      # The split crates below run without exclusions.
       - name: Cargo Test (host-dependent suites excluded)
         if: matrix.os_name == 'linux'
         run: |
@@ -903,38 +883,8 @@ jobs:
             -- --test-threads=1 \
             --skip remote::tests::test_remote_server_health_and_lifecycle \
             --skip remote::tests::test_headless_handover_workspace_state_selects_live_session_without_desktop_selection \
-            --skip daemon::client::tests::test_client_workspace_registration_and_remote_apis \
-            --skip terminal::tests::test_spawn_startup_command_omo \
             --skip remote::server::machine_input_cancellation_tests:: \
-            --skip remote::tests::security::sockets::a10_pending_machine_input_is_dropped_on_disconnect_and_revoke \
-            --skip terminal::tests::a_wedged_pty_does_not_block_the_async_runtime_thread \
-            --skip ssh::direct::tests::failed_probe_distinguishes_non_utf8_and_empty_stderr \
-            --skip ssh::transport_unix::own_executable_tests::supervisor_program_survives_replacement_of_the_running_executable \
-            --skip daemon::server::identity_admission_tests:: \
-            --skip daemon::session_service::machine_tests::
-          cargo test --manifest-path src-tauri/Cargo.toml \
-            --target ${{ matrix.target }} \
-            --test integration \
-            -- --test-threads=1 \
-            backend_hardening:: \
-            daemon_persistence_contract:: \
-            e2e_agent_workflow:: \
-            ghostty_build_contract:: \
-            ghostty_build_info_ffi:: \
-            ipc_hardening_contract:: \
-            native_terminal_capability_contract:: \
-            native_terminal_child_surface_contract:: \
-            native_terminal_composition_contract:: \
-            native_terminal_engine_contract:: \
-            native_terminal_input_boundary_contract:: \
-            native_terminal_surface_host_contract:: \
-            native_terminal_wayland_subsurface_contract:: \
-            notification_seam_e2e:: \
-            rorca_native_contract:: \
-            session_persistence_integration:: \
-            updater_config_contract:: \
-            updater_endpoint_contract:: \
-            worktree_safety::
+            --skip remote::tests::security::sockets::a10_pending_machine_input_is_dropped_on_disconnect_and_revoke
           source scripts/lib/split-crates.sh
           split_list=$(fx_split_crates_list .)
           split_runs=$(bun scripts/lib/crate-features.mjs --batch <<< "$split_list")
