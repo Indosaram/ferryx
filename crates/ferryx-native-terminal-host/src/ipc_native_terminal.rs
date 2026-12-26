@@ -1144,7 +1144,7 @@ pub fn notify_session_visibility<R: Runtime, L: DaemonLifecycle>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn native_terminal_attach_command<R, L, FRollback, FViewer>(
+pub async fn native_terminal_attach_command<R, L, FRollback, FPaired, FViewer>(
     window: tauri::Window<R>,
     session_id: String,
     bounds: Option<NativeTerminalLogicalRect>,
@@ -1153,12 +1153,14 @@ pub async fn native_terminal_attach_command<R, L, FRollback, FViewer>(
     attach_tuple: Option<PaneAttachTuple>,
     remaining_ms: Option<u64>,
     on_rollback: FRollback,
+    on_paired_owner: FPaired,
     on_attached_viewer: FViewer,
 ) -> Result<NativeTerminalAttachReceipt, IpcError>
 where
     R: Runtime,
     L: DaemonLifecycle,
     FRollback: FnOnce(&AppHandle<R>, &str),
+    FPaired: FnOnce(&AppHandle<R>, &str, &ferryx_terminal_runtime::paired_daemon::Descriptor),
     FViewer: FnOnce(&AppHandle<R>, &str, &str),
 {
     let app = window.app_handle().clone();
@@ -1174,7 +1176,7 @@ where
     notify_session_visibility::<R, L>(&app, &session_id, true);
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(remaining_ms.unwrap_or(4_000).min(4_000));
-    native_terminal_attach::<R, L, FRollback>(
+    native_terminal_attach::<R, L, FRollback, FPaired>(
         app.clone(),
         daemon_client.inner(),
         state.inner(),
@@ -1187,6 +1189,7 @@ where
             deadline,
         },
         on_rollback,
+        on_paired_owner,
     )
     .await
     .inspect_err(|error| {
@@ -1263,15 +1266,17 @@ fn binding_epoch_is_honest(bound: &str, served: &str, paired: Option<&str>) -> b
     bound == served || paired == Some(bound)
 }
 
-async fn native_terminal_attach<R: Runtime, L: DaemonLifecycle, FRollback>(
+async fn native_terminal_attach<R: Runtime, L: DaemonLifecycle, FRollback, FPaired>(
     app: AppHandle<R>,
     daemon_client: &Arc<DaemonClient<L>>,
     state: &NativeTerminalSurfaceHostState,
     params: NativeTerminalAttachParams,
     on_rollback: FRollback,
+    on_paired_owner: FPaired,
 ) -> Result<(), IpcError>
 where
     FRollback: FnOnce(&AppHandle<R>, &str),
+    FPaired: FnOnce(&AppHandle<R>, &str, &ferryx_terminal_runtime::paired_daemon::Descriptor),
 {
     let NativeTerminalAttachParams {
         session_id,
@@ -1399,8 +1404,12 @@ where
                     .paired_terminal_descriptor(session_id.clone())
                     .await
                     .ok()
-                    .flatten()
-                    .map(|descriptor| descriptor.target.daemon_epoch.0.to_string())
+                    .flatten();
+                // A banner click then finds this pane's window without asking the daemon.
+                if let Some(descriptor) = &descriptor {
+                    on_paired_owner(&app, &session_id, descriptor);
+                }
+                descriptor.map(|descriptor| descriptor.target.daemon_epoch.0.to_string())
             } else {
                 None
             };
@@ -4431,6 +4440,7 @@ mod tests {
             ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
             _,
             _,
+            _,
         >(
             window.as_ref().window(),
             "no-gpu-session".into(),
@@ -4440,6 +4450,7 @@ mod tests {
             None,
             None,
             |_, _| {},
+            |_, _, _| {},
             |_, _, _| {},
         )
         .await
@@ -4538,6 +4549,7 @@ mod tests {
             ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
             _,
             _,
+            _,
         >(
             window.as_ref().window(),
             "no-surface-session".into(),
@@ -4547,6 +4559,7 @@ mod tests {
             None,
             None,
             |_, _| {},
+            |_, _, _| {},
             |_, _, _| {},
         )
         .await
@@ -4887,6 +4900,7 @@ mod tests {
                     ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
                     _,
                     _,
+                    _,
                 >(
                     attach_window.as_ref().window(),
                     "qa-existing-session".into(),
@@ -4896,6 +4910,7 @@ mod tests {
                     Some(tuple),
                     None,
                     |_, _| {},
+                    |_, _, _| {},
                     |_, _, _| {},
                 ),
             )
@@ -5072,6 +5087,7 @@ mod tests {
                 ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle,
                 _,
                 _,
+                _,
             >(
                 attach_window.as_ref().window(),
                 session_id.into(),
@@ -5081,6 +5097,7 @@ mod tests {
                 Some(tuple),
                 Some(1000),
                 |_, _| {},
+                |_, _, _| {},
                 |_, _, _| {},
             )
             .await;

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::daemon::client::ServerLifecycle;
 use crate::daemon::DaemonClient;
@@ -56,6 +56,7 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
         ServerLifecycle,
         _,
         _,
+        _,
     >(
         window,
         session_id,
@@ -63,205 +64,14 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
         scale_factor,
         after_sequence,
         attach_tuple,
-        deadline,
-    } = params;
-    let rollback_app = app.clone();
-    install_pty_resize_dispatcher(state.inner(), Arc::clone(daemon_client.inner()));
-    let logical_bounds = match (bounds, scale_factor) {
-        (Some(rect), Some(scale)) if scale.is_finite() && scale > 0.0 => Some(LogicalBounds {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            scale_factor: scale,
-        }),
-        _ => None,
-    };
-    if state
-        .reattach_existing_session_with_bounds_and_tuple(
-            &session_id,
-            logical_bounds,
-            attach_tuple.as_ref(),
-        )
-        .map_err(|error| IpcError::internal(error.to_string()))?
-    {
-        return Ok(());
-    }
-
-    // Fence the old pump and capture the replay cursor in one transaction BEFORE awaiting the
-    // daemon. Reading the cursor first and awaiting afterwards lets the old pump keep applying
-    // output across the await, so the response would be a delta against a cursor the grid has
-    // already passed — which classifies as an overlap and destroys resident scrollback.
-    if attach_tuple
-        .as_ref()
-        .is_some_and(|tuple| tuple.backend_session_id != session_id)
-    {
-        return Err(IpcError::from(NativeTerminalError::SessionDetached(
-            session_id,
-        )));
-    }
-    let is_new_reservation =
-        attach_tuple.is_some() && state.session_attempt_generation(&session_id).is_none();
-    if is_new_reservation {
-        // Reserve a resident VT before awaiting the daemon, so even the first two concurrent
-        // attaches have a generation and binding against which their completions are checked.
-        let bounds = logical_bounds.unwrap_or(LogicalBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 480.0,
-            scale_factor: 1.0,
-        });
-        state
-            .prepare_session_layout(
-                NativeTerminalBoundsRequest {
-                    session_id: session_id.clone(),
-                    bounds,
-                },
-                font_metrics_for_bounds(bounds),
-            )
-            .map_err(IpcError::from)?;
-    }
-
-    let initial_attach_tuple = attach_tuple.clone();
-
-    let attach_body = async {
-        let token = state.begin_replay_request_with_tuple(&session_id, attach_tuple.clone());
-        if token.is_none()
-            && (attach_tuple.is_some() || state.session_attach_tuple(&session_id).is_some())
-        {
-            return Err(IpcError::from(NativeTerminalError::SessionDetached(
-                session_id.clone(),
-            )));
-        }
-        let after_seq = replay_request_cursor(
-            token.as_ref().map(|token| token.last_sequence),
-            after_sequence,
-        );
-        let mut attachment = match daemon_client.attach_native(&session_id, after_seq).await {
-            Ok(attachment) => attachment,
-            // The fence already aborted the old stream, so a failed request must not leave the pane
-            // stranded: fall back to a full replay, which needs no cursor to be correct.
-            Err(err) if after_seq.is_some() => {
-                tracing::warn!(
-                    session_id,
-                    %err,
-                    "tail attach failed after fencing the resident stream; retrying with full history"
-                );
-                daemon_client.attach_native(&session_id, None).await?
+        remaining_ms,
+        |app, sid| crate::window_registry::release_owner(app, sid),
+        |app, sid, descriptor| {
+            if let Some(actor) = app.try_state::<crate::notification::DesktopNotificationActor>() {
+                actor.learn_paired_owner(sid, descriptor);
             }
-            Err(err) => return Err(err),
-        };
-        // A restarted daemon numbers sequences from scratch, so a cursor minted under the previous
-        // epoch selects an arbitrary point in a foreign sequence space: the tail it returns can be
-        // empty while carrying no gap, which would leave the pane blank. Re-request the full history
-        // once the response reveals the epoch actually served.
-        // A handover successor serves a new epoch but keeps the PTY lifetime and its sequence
-        // space, so a cursor from the same incarnation still addresses the same bytes.
-        if let Some(token) = token.as_ref() {
-            if after_seq.is_some()
-                && attachment.epoch != token.epoch
-                && !token.continues_pty_lifetime()
-            {
-                attachment.stream_task.abort();
-                attachment = daemon_client.attach_native(&session_id, None).await?;
-            }
-        }
-        // A pane binding and the attach answer can carry epochs from two different domains, and
-        // both are legitimate: `attachment.epoch` is the epoch of the daemon that served this
-        // attach (the sequence space the resident grid will live in), while a paired proxy binding
-        // carries the paired machine's daemon epoch, which is the value `retry_owned`, the remote
-        // status payload and the host's own target validation all speak. Comparing the binding
-        // against the served epoch alone rejected every paired pane, because its binding can never
-        // hold the local value. The guard stays a guard: a binding must match one of the two epochs
-        // it could honestly have been minted with, so a binding from an unrelated daemon or PTY
-        // lifetime is still refused.
-        if let Some(tuple) = attach_tuple.as_ref() {
-            let served_epoch = attachment.epoch.to_string();
-            let paired_epoch = if session_id.starts_with("daemon-session:") {
-                let descriptor = daemon_client
-                    .paired_terminal_descriptor(session_id.clone())
-                    .await
-                    .ok()
-                    .flatten();
-                // A banner click then finds this pane's window without asking the daemon.
-                if let (Some(descriptor), Some(actor)) = (
-                    &descriptor,
-                    app.try_state::<crate::notification::DesktopNotificationActor>(),
-                ) {
-                    actor.learn_paired_owner(&session_id, descriptor);
-                }
-                descriptor.map(|descriptor| descriptor.target.daemon_epoch.0.to_string())
-            } else {
-                None
-            };
-            if !binding_epoch_is_honest(&tuple.daemon_epoch, &served_epoch, paired_epoch.as_deref())
-            {
-                attachment.stream_task.abort();
-                tracing::warn!(
-                    session_id,
-                    bound_epoch = %tuple.daemon_epoch,
-                    served_epoch = %served_epoch,
-                    paired_epoch = ?paired_epoch,
-                    "native terminal attach rejected: bound epoch matches neither the serving daemon nor the paired target"
-                );
-                return Err(IpcError::from(NativeTerminalError::SessionDetached(
-                    session_id.clone(),
-                )));
-            }
-            if tuple.daemon_epoch != served_epoch {
-                tracing::debug!(
-                    session_id,
-                    bound_epoch = %tuple.daemon_epoch,
-                    served_epoch = %served_epoch,
-                    "paired pane binding keeps its target epoch; the resident grid adopts the served one"
-                );
-            }
-        }
-        if let Err(err) = state.attach_daemon_attachment_with_bounds_client_and_token(
-            &session_id,
-            attachment,
-            Some(app),
-            logical_bounds,
-            Some(daemon_client.inner().clone()),
-            token,
-        ) {
-            return Err(IpcError::internal(err.to_string()));
-        }
-        Ok(())
-    };
-
-    // Keep timeout cancellation inside the reservation owner so rollback still runs.
-    let result = tokio::time::timeout_at(deadline, attach_body)
-        .await
-        .unwrap_or_else(|_| {
-            Err(IpcError::new(
-                IpcErrorCode::Timeout,
-                "Terminal attachment timed out. Retry reconnecting this pane.",
-            )
-            .with_details(serde_json::json!({ "sessionId": session_id, "phase": "attach" })))
-        });
-    if result.is_err() && is_new_reservation {
-        let active = state.session_attach_tuple(&session_id);
-        if (active == initial_attach_tuple || active.is_none())
-            && state.close_session_fenced(&session_id, active.as_ref())
-        {
-            crate::window_registry::release_owner(&rollback_app, &session_id);
-        }
-    }
-    result
-}
-
-fn replay_request_cursor(resident: Option<Option<u64>>, explicit: Option<String>) -> Option<u64> {
-    match resident {
-        Some(cursor) => cursor,
-        None => explicit.and_then(|value| value.parse().ok()),
-    }
-}
-
-fn font_metrics_for_bounds(bounds: LogicalBounds) -> CellMetrics {
-    crate::native_terminal::renderer::font_manager::derived_cell_metrics_for_scale(
-        bounds.scale_factor,
+        },
+        |app, sid, label| crate::window_registry::record_viewer(app, sid, label),
     )
     .await
 }
