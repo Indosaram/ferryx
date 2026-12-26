@@ -18,7 +18,7 @@ import {
   type BotsView,
   type SupervisorBot,
 } from '../../lib/supervisorBots';
-import { chatView, useServing } from '../supervisorChat/composerKeep';
+import { chatView, useServing, useUnlistedConversation } from '../supervisorChat/composerKeep';
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
@@ -40,10 +40,15 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
   const selected = useSelectedBot();
   const shown = view ? shownBot(view, selected) : null;
   const idle = view !== null && shown !== null && (shown.deleted || (!shown.hostedHere && servedElsewhere(view, shown) === null));
-  useServing(shown?.id ?? DEFAULT_BOT_ID, chatView('desktop', props.layout !== 'workspace'), idle ? 'nobody' : null);
+  // A list that could not be read does not tell that nobody serves the bot.
+  const nobody = idle && (shown?.deleted || !view?.registryError);
+  // A remembered choice waits for the list: the hosted bot is never shown in its place.
+  const waiting = shown === null && loading && selected !== null;
+  const chat = chatView('desktop', props.layout !== 'workspace');
+  useServing(shown?.id ?? DEFAULT_BOT_ID, chat, nobody ? 'nobody' : null);
+  useUnlistedConversation(shown?.id ?? DEFAULT_BOT_ID, chat, shown === null && !waiting);
   if (!view || !shown) {
-    // A remembered choice waits for the list: the hosted bot is never shown in its place.
-    return loading && selected !== null ? (
+    return waiting ? (
       <div data-testid="supervisor-bot-loading" role="status" className="flex-1 p-4 text-xs text-muted-foreground">
         Loading supervisor…
       </div>

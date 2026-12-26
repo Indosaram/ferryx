@@ -1,7 +1,7 @@
 // What a conversation's composer holds that storage cannot: the staged images, and the sends this
 // window made with the images they carried. It outlives the chat view, which is drawn anew when
 // another computer takes over the bot or another bot is chosen, and is found by bot and thread.
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { loadDraft, loadUnconfirmed, onDraftsRevoked, otherHostTargets, type SupervisorDraftTarget, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import type { TurnAttachment } from "../../lib/supervisorChatTypes";
@@ -95,6 +95,26 @@ export function useServing(supervisorId: string, view: string, serving: string |
     const open = openConversations.get(key);
     if (open && open.serving !== serving) openConversations.set(key, { ...open, serving: null });
   }, [supervisorId, view, serving]);
+}
+
+/**
+ * The panel drawn while the bots are not listed is replaced by the named bot's once they are. The
+ * conversation such a panel showed (`unlisted`) is the one to open again, as after a change of
+ * computer; without a chat in it, the replacement is an ordinary opening.
+ */
+export function useUnlistedConversation(supervisorId: string, view: string, unlisted: boolean): void {
+  const before = useRef<{ readonly key: string; readonly open: unknown } | null>(null);
+  useEffect(() => {
+    const key = openKey(supervisorId, view);
+    const open = openConversations.get(key);
+    if (unlisted) {
+      if (before.current?.key !== key) before.current = { key, open };
+      return;
+    }
+    const was = before.current;
+    before.current = null;
+    if (open && was?.key === key && was.open !== open) openConversations.set(key, { ...open, serving: null });
+  }, [supervisorId, view, unlisted]);
 }
 
 /** Whether a conversation has text, images or a send that nothing confirmed. */

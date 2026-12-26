@@ -1,6 +1,6 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { Ellipsis, PanelRight, Pause, Play } from 'lucide-react';
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 import { cn } from '../../lib/cn';
 import { DEFAULT_BOT_ID } from '../../lib/supervisorBots';
@@ -19,7 +19,7 @@ import { sessionTriageChips } from '../../lib/supervisorPanel/triageChips';
 import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
 import { desktopSupervisorStore, useSupervisor, type SupervisorStore } from '../../lib/supervisor';
 import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
-import { isStandbyRole } from '../../lib/supervisorModel';
+import { isStandbyRole, type SupervisorLeaseRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
@@ -104,6 +104,16 @@ export type SupervisorPanelHostProps = {
 const READ_ERROR = "Couldn't read the supervisor.";
 const SIDEBAR_CHAT_HOLDER_AWAY =
   "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
+
+/**
+ * What the bot list says serves a bot this computer hosts. A list that could not be read does not say
+ * which machine this is, and it is out of date when it names this computer while the hub stands by.
+ */
+function listedServing(bot: SupervisorPanelHostProps['bot'], role: SupervisorLeaseRole | null | undefined): string | null {
+  if (!bot?.holderId || !bot.hereId) return null;
+  if (bot.holderId !== bot.hereId) return bot.holderId;
+  return isStandbyRole(role) ? null : 'here';
+}
 
 /** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
 function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
@@ -432,6 +442,10 @@ export function SupervisorPanelHost({
   // sessions carry a goal and whether it is paused.
   const { snapshot: hub } = useSupervisor(store);
   const holderMachineId = hub.hub.holderMachineId ?? null;
+  // A supervisor of this computer is drawn once its hub answered or failed to: the chat picks its
+  // thread when it is drawn, by who serves the bot. A bot held elsewhere has no hub here.
+  const awaitingFirst = useSyncExternalStore(store.subscribe, store.awaitingFirst, store.awaitingFirst);
+  const hubPending = awaitingFirst && !bot?.heldBy;
 
   // A view is the holder's that served it: when the lease moves (or this computer takes it) the
   // previous holder's panel, read time and failure are dropped and the panel is read again.
@@ -493,8 +507,8 @@ export function SupervisorPanelHost({
   // The base view (the holder's last one read while this panel has none of its own, else this
   // panel's read), with the owner's pending triage marks painted on.
   // Before anything was read from another machine's bot, the empty view would offer to turn it on.
-  const baseSnapshot =
-    holderShown && !fromRead ? store.getLastPanelSnapshot(holderMachineId) : awayBot && readKey === null ? null : snapshot;
+  const unread = hubPending || (awayBot !== null && readKey === null);
+  const baseSnapshot = unread ? null : holderShown && !fromRead ? store.getLastPanelSnapshot(holderMachineId) : snapshot;
   const shownSnapshot = useMemo(() => (baseSnapshot ? applyTriage(baseSnapshot) : null), [baseSnapshot, applyTriage]);
   const shownReadError = holderFailure ? null : readError;
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
@@ -560,13 +574,15 @@ export function SupervisorPanelHost({
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
-  // The hub's own word on the holder lands after the first draw, so a named bot goes by the bot list
-  // until then. A hub that holds the bot itself names no holder: it is this computer, whatever the
-  // list still says. A bot held elsewhere has no hub here.
+  // What serves the bot, null while that is not known. This computer is always 'here', in the panel
+  // drawn before the bot list and in a named bot's. The hub's word comes before the list's, which may
+  // still name the previous holder, and stays while the hub cannot be read.
   const heldHere = Boolean(hub.hub.role) && !isStandbyRole(hub.hub.role);
-  const serving = bot?.heldBy
-    ? (bot.holderId ?? bot.heldBy)
-    : (holderMachineId ?? (heldHere ? (bot?.hereId ?? 'here') : (bot?.holderId ?? null)));
+  const hubServing = heldHere || (holderMachineId && holderMachineId === bot?.hereId) ? 'here' : holderMachineId;
+  const lastHubServing = useRef<string | null>(null);
+  if (hub.hub.role || holderMachineId || store.supported()) lastHubServing.current = hubServing;
+  const servingHosted = hubPending ? null : (lastHubServing.current ?? listedServing(bot, hub.hub.role));
+  const serving = bot?.heldBy ? (bot.holderId ?? bot.heldBy) : servingHosted;
   useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
 
   if (layout === 'workspace') {
