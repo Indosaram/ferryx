@@ -219,16 +219,8 @@ pub async fn warn_near_limits(
 #[cfg(test)]
 pub(crate) async fn use_up_today(pool: &SqlitePool) {
     set_limit(pool, Scope::Day, Some(1)).await.unwrap();
-    // Usage is read from this table alone; the run it names is not needed.
-    let mut connection = pool.acquire().await.unwrap();
-    for sql in [
-        "PRAGMA foreign_keys = OFF",
-        "INSERT INTO supervisor_run_usage(run_id, tokens, updated_at)
-         VALUES('spent', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
-        "PRAGMA foreign_keys = ON",
-    ] {
-        sqlx::query(sql).execute(&mut *connection).await.unwrap();
-    }
+    // A chat's run: no goal run has its id.
+    record_usage(pool, "spent", 1).await.unwrap();
 }
 
 #[cfg(test)]

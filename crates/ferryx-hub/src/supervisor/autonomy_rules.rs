@@ -10,8 +10,8 @@
 //! action is never run on the strength of an `allow` rule.
 //!
 //! **Limit of this control:** it covers what goes through the hub (approval cards, the action
-//! loop, hub tools). A command a harness runs in its own shell without asking the hub is outside
-//! it; that needs the harness's own permission settings or a sandbox.
+//! loop, hub tools) and what [`super::command_guard`] sees of an agent's own shell; that
+//! module lists what gets past it, which needs the harness's permission settings or a sandbox.
 
 use std::path::Path;
 
@@ -93,6 +93,12 @@ pub struct Rule {
 
 /// The rule for `action` in `project_id`: the project's row, else the `''` row, else ask.
 pub async fn decide(pool: &SqlitePool, project_id: &str, action: Action) -> Result<Decision> {
+    Ok(stored(pool, project_id, action)
+        .await?
+        .unwrap_or(Decision::Ask))
+}
+
+async fn stored(pool: &SqlitePool, project_id: &str, action: Action) -> Result<Option<Decision>> {
     let found: Option<String> = sqlx::query_scalar(
         "SELECT decision FROM supervisor_autonomy_rules
           WHERE action = ? AND project_id IN (?, '')
@@ -102,11 +108,12 @@ pub async fn decide(pool: &SqlitePool, project_id: &str, action: Action) -> Resu
     .bind(project_id)
     .fetch_optional(pool)
     .await?;
-    match found {
-        None => Ok(Decision::Ask),
-        Some(value) => Decision::parse(&value)
-            .ok_or_else(|| HubError::message(format!("unknown autonomy decision: {value}"))),
-    }
+    found
+        .map(|value| {
+            Decision::parse(&value)
+                .ok_or_else(|| HubError::message(format!("unknown autonomy decision: {value}")))
+        })
+        .transpose()
 }
 
 pub(crate) async fn set_rule(
@@ -195,6 +202,12 @@ pub async fn project_for_path(pool: &SqlitePool, cwd: Option<&str>) -> Result<St
         .unwrap_or_default())
 }
 
+/// The programs [`governed`] knows, which [`super::command_guard`] shims.
+pub const GUARDED_PROGRAMS: &[&str] = &[
+    "git", "gh", "rm", "rmdir", "wrangler", "vercel", "netlify", "fly", "flyctl", "firebase",
+    "deploy",
+];
+
 /// What a command would do, among the governed actions.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Governed {
@@ -206,13 +219,7 @@ struct Governed {
 
 fn governed(command: &str, effect: Effect) -> Governed {
     let chained = command.contains([';', '&', '|', '$', '`', '<', '>', '(', ')', '\n', '\\']);
-    let mut actions = Vec::new();
-    let mut plain = false;
-    let mut add = |action: Action| {
-        if !actions.contains(&action) {
-            actions.push(action);
-        }
-    };
+    let mut found = Governed::default();
     for segment in command.split([';', '&', '|', '\n', '(', ')', '`']) {
         let words: Vec<&str> = segment
             .split_whitespace()
@@ -220,63 +227,108 @@ fn governed(command: &str, effect: Effect) -> Governed {
             .collect();
         for (index, word) in words.iter().enumerate() {
             let program = word.rsplit('/').next().unwrap_or(word);
-            let rest = &words[index + 1..];
-            let first = index == 0;
-            match program {
-                "git" => {
-                    if let Some(at) = rest.iter().position(|arg| *arg == "push") {
-                        let (action, simple) = push_action(&rest[at + 1..]);
-                        add(action);
-                        plain |= first && at == 0 && simple;
-                    } else if rest.first() == Some(&"clean")
-                        || (rest.first() == Some(&"branch")
-                            && rest
-                                .iter()
-                                .any(|arg| matches!(*arg, "-d" | "-D" | "--delete")))
-                    {
-                        add(Action::Delete);
-                        plain |= first;
-                    }
-                }
-                "gh" => match rest {
-                    ["pr", "create", ..] => {
-                        add(Action::OpenPr);
-                        plain |= first;
-                    }
-                    ["pr", "merge", ..] => {
-                        add(Action::Merge);
-                        plain |= first && !rest.contains(&"--admin");
-                    }
-                    ["repo" | "release", "delete", ..] => add(Action::Delete),
-                    _ => {}
-                },
-                "rm" | "rmdir" => {
-                    add(Action::Delete);
-                    plain |= first
-                        && rest.iter().all(|arg| {
-                            !arg.starts_with(['/', '~']) && !arg.split('/').any(|part| part == "..")
-                        });
-                }
-                "wrangler" | "vercel" | "netlify" | "fly" | "flyctl" | "firebase"
-                    if rest.iter().take(2).any(|arg| *arg == "deploy") =>
-                {
-                    add(Action::Deploy);
-                    plain |= first;
-                }
-                "deploy" => add(Action::Deploy),
-                _ => {}
-            }
+            found.invocation(program, &words[index + 1..], index == 0);
         }
     }
     match effect {
-        Effect::Delete => add(Action::Delete),
-        Effect::Spend => add(Action::Spend),
+        Effect::Delete => found.add(Action::Delete),
+        Effect::Spend => found.add(Action::Spend),
         _ => {}
     }
-    Governed {
-        plain: plain && !chained && actions.len() == 1,
-        actions,
+    found.plain &= !chained && found.actions.len() == 1;
+    found
+}
+
+impl Governed {
+    fn add(&mut self, action: Action) {
+        if !self.actions.contains(&action) {
+            self.actions.push(action);
+        }
     }
+
+    /// Adds what `program` run with `rest` does; `first` when it leads its command.
+    fn invocation(&mut self, program: &str, rest: &[&str], first: bool) {
+        match program {
+            "git" => {
+                let subcommand = git_subcommand(rest).map(|at| (at, rest[at]));
+                if let Some(at) = rest.iter().position(|arg| *arg == "push") {
+                    let (action, simple) = push_action(&rest[at + 1..]);
+                    self.add(action);
+                    self.plain |= first && at == 0 && simple;
+                } else if let Some((at, name)) = subcommand {
+                    let deletes = name == "clean"
+                        || (name == "branch"
+                            && rest
+                                .iter()
+                                .any(|arg| matches!(*arg, "-d" | "-D" | "--delete")));
+                    if deletes {
+                        self.add(Action::Delete);
+                        self.plain |= first && at == 0;
+                    }
+                }
+            }
+            "gh" => match rest {
+                ["pr", "create", ..] => {
+                    self.add(Action::OpenPr);
+                    self.plain |= first;
+                }
+                ["pr", "merge", ..] => {
+                    self.add(Action::Merge);
+                    self.plain |= first && !rest.contains(&"--admin");
+                }
+                ["repo" | "release", "delete", ..] => self.add(Action::Delete),
+                _ => {}
+            },
+            "rm" | "rmdir" => {
+                self.add(Action::Delete);
+                self.plain |= first
+                    && rest.iter().all(|arg| {
+                        !arg.starts_with(['/', '~']) && !arg.split('/').any(|part| part == "..")
+                    });
+            }
+            "wrangler" | "vercel" | "netlify" | "fly" | "flyctl" | "firebase"
+                if rest.iter().take(2).any(|arg| *arg == "deploy") =>
+            {
+                self.add(Action::Deploy);
+                self.plain |= first;
+            }
+            "deploy" => self.add(Action::Deploy),
+            _ => {}
+        }
+    }
+}
+
+/// Where git's subcommand is in its arguments, past the global options and their values.
+fn git_subcommand(args: &[&str]) -> Option<usize> {
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
+        match *arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => at += 2,
+            option if option.starts_with('-') => at += 1,
+            _ => return Some(at),
+        }
+    }
+    None
+}
+
+/// [`governed`] for one program and its arguments as the program gets them: no shell reads
+/// them, so an argument is never another command.
+fn governed_argv(program: &str, argv: &[String]) -> Governed {
+    let rest: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut found = Governed::default();
+    // `git stash push` or `git commit -m push` pushes nothing.
+    let other_git = program == "git"
+        && !git_subcommand(&rest).is_some_and(|at| matches!(rest[at], "push" | "clean" | "branch"));
+    if !other_git {
+        found.invocation(program, &rest, true);
+    }
+    found.plain &= found.actions.len() == 1;
+    found
+}
+
+/// Whether running `program` with `argv` takes an action the rules govern.
+pub fn is_governed(program: &str, argv: &[String]) -> bool {
+    !governed_argv(program, argv).actions.is_empty()
 }
 
 /// The action of `git push <args>`, and whether it is simple enough for an `allow` rule: an
@@ -323,7 +375,41 @@ pub async fn decide_command(
     effect: Effect,
     tainted: bool,
 ) -> Result<Decision> {
-    let governed = governed(command, effect);
+    rule_on(pool, project_id, governed(command, effect), tainted).await
+}
+
+/// [`decide_command`] for one program and its arguments, untainted.
+pub async fn decide_argv(
+    pool: &SqlitePool,
+    project_id: &str,
+    program: &str,
+    argv: &[String],
+) -> Result<Decision> {
+    rule_on(pool, project_id, governed_argv(program, argv), false).await
+}
+
+/// The one action the command takes, and whether the command is plain, when the owner set no rule
+/// for that action; what the run was given then decides it.
+pub async fn unruled(
+    pool: &SqlitePool,
+    project_id: &str,
+    program: &str,
+    argv: &[String],
+) -> Result<Option<(Action, bool)>> {
+    let governed = governed_argv(program, argv);
+    let [action] = governed.actions[..] else {
+        return Ok(None);
+    };
+    let ruled = stored(pool, project_id, action).await?.is_some();
+    Ok((!ruled).then_some((action, governed.plain)))
+}
+
+async fn rule_on(
+    pool: &SqlitePool,
+    project_id: &str,
+    governed: Governed,
+    tainted: bool,
+) -> Result<Decision> {
     let mut allowed = false;
     for action in &governed.actions {
         match decide(pool, project_id, *action).await? {
@@ -457,6 +543,21 @@ mod tests {
         assert_eq!(actions("git branch -D old"), [Action::Delete]);
         assert!(actions("cargo test").is_empty());
         assert!(!governed("rm -rf /", Effect::Delete).plain);
+    }
+
+    #[test]
+    fn an_argument_is_never_another_command() {
+        let governed = |program, argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+            is_governed(program, &argv)
+        };
+        assert!(!governed("git", &["status"]));
+        assert!(!governed("git", &["diff", "--stat"]));
+        assert!(!governed("git", &["commit", "-m", "fix; rm -rf build"]));
+        assert!(!governed("git", &["stash", "push"]));
+        assert!(governed("git", &["-C", "repo", "push", "origin", "x"]));
+        assert!(governed("git", &["-C", "repo", "clean", "-fd"]));
+        assert!(governed("rm", &["a b"]));
     }
 
     #[tokio::test]

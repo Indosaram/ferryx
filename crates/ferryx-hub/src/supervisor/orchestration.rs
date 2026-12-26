@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::Result;
+use crate::error::{HubError, Result};
 
 /// One child goal of a plan, as the bot submits it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,9 @@ pub struct PlanPart {
     /// Registered harness id; the hub's default when absent.
     #[serde(default)]
     pub harness: Option<String>,
+    /// One of the owner's accounts of `harness`; the harness's own sign-in when absent.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,4 +112,23 @@ pub trait AgentHost: Send + Sync {
     async fn answer(&self, thread: &str, request_id: &str, answer: Value) -> Result<()>;
     async fn stop(&self, thread: &str) -> Result<()>;
     async fn close(&self, thread: &str) -> Result<()>;
+
+    /// What a run on `harness` is handed so that it uses the owner's agent account `account`; the
+    /// error says why it cannot and names the accounts there are.
+    async fn account_env(&self, harness: &str, account: &str) -> Result<Vec<(String, String)>> {
+        Err(HubError::config(format!(
+            "this host has no account {account} for harness {harness}"
+        )))
+    }
+}
+
+/// The owner's named agent accounts, which the application around the hub stores. It reads files,
+/// so callers keep it off the async workers.
+pub trait AgentAccounts: Send + Sync {
+    /// [`AgentHost::account_env`].
+    fn env(
+        &self,
+        harness: &str,
+        account: &str,
+    ) -> std::result::Result<Vec<(String, String)>, String>;
 }

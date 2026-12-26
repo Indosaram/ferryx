@@ -2240,9 +2240,6 @@ pub async fn start_claim(pool: &SqlitePool, run_id: &str) -> Result<bool> {
 /// settling as `skipped` and advancing to its next future occurrence.
 pub const BUSY_RETRY_WINDOW_SECS: i64 = 600;
 
-/// When a `once:` job whose run did not start is due again.
-const ONCE_RETRY: TimeDelta = TimeDelta::minutes(10);
-
 /// Payload keys recorded while a claimed run is waiting in the busy-retry window.
 pub const BUSY_RETRY_CLAIMED_AT_KEY: &str = "busy_retry_claimed_at";
 pub const BUSY_RETRY_ATTEMPTS_KEY: &str = "busy_retry_attempts";
@@ -2456,8 +2453,9 @@ async fn roll_back_claim(
 /// Settles a claimed cron run that did not start, because its lane stayed busy past the
 /// busy-retry window or a stop, a limit or a fence held it: marks `cron_runs.status = 'skipped'`
 /// and reschedules `scheduled_jobs.next_run_at` to the next future occurrence without
-/// incrementing `consecutive_failures`. A `once:` job has no other occurrence, so it is due
-/// again after [`ONCE_RETRY`].
+/// incrementing `consecutive_failures`. A job that runs once has no later occurrence and never
+/// started, so it stays due: it is tried again after [`SKIPPED_ONCE_RETRY`], unless it expires
+/// before that.
 pub async fn settle_busy_skipped_run(
     pool: &SqlitePool,
     job_id: &str,
@@ -2508,14 +2506,15 @@ pub async fn settle_busy_skipped_run(
         }
         let next = if enabled != 1 {
             None
-        } else if expression.starts_with("once:") {
-            Some(now + ONCE_RETRY)
+        } else if runs_once(&expression, &payload) {
+            let retry = now + SKIPPED_ONCE_RETRY;
+            (!expired_by(&payload, retry)).then_some(retry)
         } else {
             next_run_tz(&expression, now, tz.as_deref())
                 .ok()
                 .filter(|next| *next > now)
         };
-        let next_enabled = if next.is_some() { enabled } else { 0 };
+        let next_enabled = if next.is_none() { 0_i64 } else { enabled };
         let updated_payload = serde_json::to_string(&payload).unwrap_or(payload_json);
         sqlx::query(
             "UPDATE scheduled_jobs \
@@ -2617,6 +2616,24 @@ fn job_expression(column: &str, payload: &Value) -> String {
         .filter(|expr| !expr.is_empty())
         .unwrap_or("")
         .to_owned()
+}
+
+/// How long after a job that runs once was skipped it is tried again.
+const SKIPPED_ONCE_RETRY: TimeDelta = TimeDelta::minutes(10);
+
+/// Whether the job ends with its first run.
+fn runs_once(expression: &str, payload: &Value) -> bool {
+    expression.starts_with("once:")
+        || payload.get("one_shot").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether the payload's `expires_at` is reached at `at`.
+fn expired_by(payload: &Value, at: DateTime<Utc>) -> bool {
+    payload
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|expiry| expiry.with_timezone(&Utc) <= at)
 }
 
 fn should_disable_after(completed: u64, times: Option<u64>) -> bool {
@@ -2733,12 +2750,8 @@ pub async fn finish_run(
         }
     }
     let limit_reached = should_disable_after(completed, times);
-    let one_shot = payload.get("one_shot").and_then(Value::as_bool) == Some(true);
-    let expired = payload
-        .get("expires_at")
-        .and_then(Value::as_str)
-        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .is_some_and(|ts| ts.with_timezone(&Utc) <= now);
+    let once = runs_once(&expression, &payload);
+    let expired = expired_by(&payload, now);
     let (mut next, consecutive, mut enabled) = if job_enabled == 0 {
         // Disabled while it ran: stays disabled and unscheduled.
         (
@@ -2750,7 +2763,7 @@ pub async fn finish_run(
             },
             0_i64,
         )
-    } else if expression.starts_with("once:") || one_shot || expired || limit_reached {
+    } else if once || expired || limit_reached {
         (
             None,
             if ok {
@@ -7523,7 +7536,7 @@ mod tests {
             .unwrap();
         assert_eq!(run_row(&pool, &run_id).await.0, "skipped");
         assert!(claim_as(&pool, now, 1).await.is_empty());
-        assert_eq!(claim_as(&pool, now + ONCE_RETRY, 1).await.len(), 1);
+        assert_eq!(claim_as(&pool, now + SKIPPED_ONCE_RETRY, 1).await.len(), 1);
     }
 
     /// Cron starts before the hub's core, and a standby never gets the hub's core: the job waits
@@ -7771,5 +7784,67 @@ mod tests {
                 })
                 .await;
         }
+
+    /// A one-time job that a limit, a stop or a busy lane kept from starting is not lost: it is
+    /// tried again, and only a run that started ends it.
+    #[tokio::test]
+    async fn a_held_one_time_job_is_tried_again_until_it_expires() {
+        let pool = crate::storage::memory().await.unwrap();
+        let held = format!("{}limit", crate::supervisor::restricted::JOB_HELD);
+        let soon = (Utc::now() + TimeDelta::minutes(1)).to_rfc3339();
+        for (id, expression, payload) in [
+            ("once", "once:2026-12-08T00:00:00Z", serde_json::json!({})),
+            ("shot", "every 1h", serde_json::json!({"one_shot": true})),
+            (
+                "expiring",
+                "once:2026-12-08T00:00:00Z",
+                serde_json::json!({"expires_at": soon}),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at)
+                 VALUES(?, ?, ?, 1, '2026-12-08T00:00:00+00:00')",
+            )
+            .bind(id)
+            .bind(expression)
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let pinning = crate::cron_pin::Pinning::default();
+        let claimed = claim_due_as(&pool, Utc::now(), std::process::id(), &pinning)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 3);
+        for job in &claimed {
+            finish_run(&pool, &job.id, &job.run_id, false, Some(&held), "", None)
+                .await
+                .unwrap();
+        }
+        let left: Vec<(String, i64, Option<String>)> =
+            sqlx::query_as("SELECT id, enabled, next_run_at FROM scheduled_jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!((left[0].1, left[0].2.as_deref()), (0, None), "expired");
+        assert!(left[1..].iter().all(|job| job.1 == 1 && job.2.is_some()));
+
+        let later = Utc::now() + SKIPPED_ONCE_RETRY + TimeDelta::seconds(1);
+        let again = claim_due_as(&pool, later, std::process::id(), &pinning)
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 2);
+        for job in &again {
+            finish_run(&pool, &job.id, &job.run_id, true, None, "", None)
+                .await
+                .unwrap();
+        }
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE enabled = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 0);
     }
 }

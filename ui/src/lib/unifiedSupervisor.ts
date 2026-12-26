@@ -342,6 +342,8 @@ export type OrchestrationView = {
     reason: string | null;
   };
   limits: { harnessId: string; accountId: string; maxRunning: number }[];
+  /** The owner's own program per harness; a harness without one is found by the hub. */
+  bins: { harnessId: string; path: string }[];
   projects: UnifiedProject[];
   ruleActions: string[];
   rules: { projectId: string; action: string; decision: RuleDecision }[];
@@ -356,6 +358,7 @@ export type OrchestrationOp =
   | { op: "view" | "stop" | "resume" }
   | { op: "setCore"; core: string | null; coreModel: string | null; fallback: string | null; fallbackModel: string | null }
   | { op: "setLimit"; harnessId: string; accountId: string; maxRunning: number | null }
+  | { op: "setBin"; harnessId: string; path: string | null }
   | { op: "setRule"; projectId: string; action: string; decision: RuleDecision | null }
   | { op: "setUsageLimit"; scope: "goal" | "day"; maxTokens: number | null };
 
@@ -432,6 +435,7 @@ export function parseOrchestration(value: Record<string, unknown>): Orchestratio
       accountId: text(limit.accountId) ?? "",
       maxRunning: integer(limit.maxRunning) ?? 0,
     })),
+    bins: records(raw.bins).map((bin) => ({ harnessId: text(bin.harnessId) ?? "", path: text(bin.path) ?? "" })),
     projects: records(raw.projects).map((project) => ({
       projectId: text(project.projectId) ?? "",
       name: text(project.name) ?? "",

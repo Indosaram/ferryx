@@ -43,6 +43,7 @@ const SETTLED_LEDGERS: [(&str, &str, &str); 6] = [
     ),
     ("judge_calls", "created_at", "1"),
     ("supervisor_model_calls", "created_at", "1"),
+    ("supervisor_run_usage", "updated_at", "1"),
     ("report_suppressions", "created_at", "1"),
     ("owner_answer_obligations", "admitted_at", "1"),
 ];

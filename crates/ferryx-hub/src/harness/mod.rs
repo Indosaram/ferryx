@@ -1171,17 +1171,38 @@ pub async fn execute_turn_with_control(
     let paths = images.as_ref().map_or(&[][..], |dir| &dir.paths);
     let run: Result<CliExecutionOutcome> = match &profile.kind {
         kind if kind.one_shot().is_some() => {
-            custom::execute(
-                &profile,
-                &req,
-                effective_model.as_deref(),
-                effective_permission,
-                byok.env_var.as_deref(),
-                cancel,
-                generation_cancel,
-                on_event,
-            )
-            .await
+            let goal = crate::usage::current_cause().and_then(|cause| cause.goal_id);
+            match crate::spend_guard::hold(pool, &profile.id, goal.as_deref()).await {
+                Ok(None) => {
+                    let ran = custom::execute(
+                        pool,
+                        &profile,
+                        &req,
+                        effective_model.as_deref(),
+                        effective_permission,
+                        byok.env_var.as_deref(),
+                        cancel,
+                        generation_cancel,
+                        on_event,
+                    )
+                    .await;
+                    if let Err(error) = &ran {
+                        let message = error.to_string();
+                        let observed = crate::spend_guard::observe_failure(
+                            pool,
+                            &profile.id,
+                            goal.as_deref(),
+                            &message,
+                        );
+                        if let Err(error) = observed.await {
+                            tracing::warn!(%error, "a failed run was not read for a spend signal");
+                        }
+                    }
+                    ran
+                }
+                Ok(Some(why)) => Ok(host_turn::held_reply(&why)),
+                Err(error) => Err(error),
+            }
         }
         kind if kind.is_core() => {
             core_turn::execute(
@@ -1613,6 +1634,63 @@ mod tests {
         assert_eq!(get_runtime_stamp(&pool, "stamp-none").await.unwrap(), None);
     }
 
+    /// The owner's own command is held by the same limits as every harness, and what it reports
+    /// it used counts toward them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_of_the_owner_counts_toward_the_limits_and_is_held_by_them() {
+        let pool = crate::storage::memory().await.unwrap();
+        crate::supervisor::usage_limits::set_limit(
+            &pool,
+            crate::supervisor::usage_limits::Scope::Day,
+            Some(30),
+        )
+        .await
+        .unwrap();
+        let result =
+            r#"{"type":"result","result":"done","usage":{"inputTokens":20,"outputTokens":10}}"#;
+        upsert_harness(
+            &pool,
+            HarnessUpsert {
+                id: Some("counted".into()),
+                name: "Counted".into(),
+                kind: HarnessKind::parse("cursor").unwrap(),
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("printf '%s' '{result}'"),
+                    "--output-format=stream-json".into(),
+                ],
+                default_model: None,
+                byok_provider: None,
+                byok_env_var: None,
+                permission_mode: PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let turn = |id: &str| HarnessTurnRequest {
+            thread_id: "thread".into(),
+            turn_id: id.into(),
+            request_id: None,
+            prompt: "hello".into(),
+            system_context: None,
+            model_override: None,
+            effort_override: None,
+            permission_override: None,
+            workspace_path: None,
+            host_id: "mac-studio".into(),
+            timeout: Duration::from_secs(10),
+            images: vec![],
+            tainted: false,
+        };
+        let first = execute_turn(&pool, "counted", turn("t1")).await.unwrap();
+        assert_eq!(first.reply, "done");
+        let held = execute_turn(&pool, "counted", turn("t2")).await.unwrap();
+        assert!(held.reply.contains("daily usage limit"), "{}", held.reply);
+    }
+
     /// A timed-out turn kills the harness's whole process tree: `sh -c` backgrounds a grandchild
     /// that `kill_on_drop` alone (it ends only `sh`) would leave running. The script never reads
     /// its stdin, so the prompt write must not hold the turn past its timeout either.
@@ -1660,7 +1738,9 @@ mod tests {
         let reg = TurnCancellationRegistry::new();
         let cancel = reg.register(&req.thread_id, &req.turn_id);
         let (_tx, gen_rx) = watch::channel(false);
+        let pool = crate::storage::memory().await.unwrap();
         let turn = custom::execute(
+            &pool,
             &profile,
             &req,
             None,

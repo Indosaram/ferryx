@@ -1587,20 +1587,105 @@ fn message_rate() -> &'static tokio::sync::Mutex<ChannelRate> {
 }
 
 #[cfg(feature = "hub-discord")]
-pub async fn connect_gateway<F, Fut>(mut on_frame: F) -> Result<()>
+pub async fn connect_gateway<F, Fut>(on_frame: F) -> Result<()>
 where
     F: FnMut(Value) -> Fut + Send,
     Fut: std::future::Future<Output = ()> + Send,
 {
     let token = bot_token().ok_or_else(|| HubError::config("DISCORD_TOKEN is not set"))?;
-    let mut attempt = 0u32;
-    loop {
-        match run_gateway_session(&token, &mut on_frame).await {
-            Ok(()) => attempt = 0,
-            Err(error) => tracing::warn!(%error, attempt, "discord gateway session ended"),
+    let (frames, received) = tokio::sync::mpsc::unbounded_channel();
+    let receive = async {
+        let mut attempt = 0u32;
+        loop {
+            match run_gateway_session(&token, &frames).await {
+                Ok(()) => attempt = 0,
+                Err(error) => tracing::warn!(%error, attempt, "discord gateway session ended"),
+            }
+            tokio::time::sleep(reconnect_backoff(attempt)).await;
+            attempt = attempt.saturating_add(1);
         }
-        tokio::time::sleep(reconnect_backoff(attempt)).await;
-        attempt = attempt.saturating_add(1);
+    };
+    // Frames outlive the session they came in, but not this connection.
+    tokio::select! {
+        () = receive => {}
+        () = handle_frames(received, on_frame) => {}
+    }
+    Ok(())
+}
+
+/// What a frame waits for before it is handled.
+#[cfg(feature = "hub-discord")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Order {
+    /// READY catches up on every channel from its cursor: it waits for all frames before it, and
+    /// all frames after it wait for it.
+    Alone,
+    /// The messages of a channel, one at a time: its cursor only moves forward.
+    Channel(String),
+    /// A click or a command, which may be what a message is waiting for.
+    Free,
+}
+
+#[cfg(feature = "hub-discord")]
+fn order_of(frame: &Value) -> Order {
+    match frame.get("t").and_then(Value::as_str) {
+        Some("READY") => Order::Alone,
+        Some("MESSAGE_CREATE") => Order::Channel(
+            frame
+                .pointer("/d/channel_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        _ => Order::Free,
+    }
+}
+
+/// Handles frames beside the socket, so a slow one holds up only its own channel, never the
+/// reading or another channel. Ends when `received` is closed and every frame was handled.
+#[cfg(feature = "hub-discord")]
+async fn handle_frames<F, Fut>(
+    mut received: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    mut on_frame: F,
+) where
+    F: FnMut(Value) -> Fut + Send,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    let mut running = FuturesUnordered::new();
+    let mut busy = std::collections::HashSet::new();
+    let mut waiting = std::collections::VecDeque::new();
+    let mut open = true;
+    while open || !running.is_empty() {
+        tokio::select! {
+            frame = received.recv(), if open => match frame {
+                Some(frame) => waiting.push_back((order_of(&frame), frame)),
+                None => open = false,
+            },
+            Some(order) = running.next() => {
+                busy.remove(&order);
+            }
+        }
+        let mut passed = std::collections::HashSet::new();
+        for (order, frame) in std::mem::take(&mut waiting) {
+            let ready = match &order {
+                _ if busy.contains(&Order::Alone) || passed.contains(&Order::Alone) => false,
+                Order::Alone => running.is_empty() && passed.is_empty(),
+                Order::Channel(_) => !busy.contains(&order) && !passed.contains(&order),
+                Order::Free => true,
+            };
+            if !ready {
+                passed.insert(order.clone());
+                waiting.push_back((order, frame));
+                continue;
+            }
+            busy.insert(order.clone());
+            let handled = on_frame(frame);
+            running.push(async move {
+                handled.await;
+                order
+            });
+        }
     }
 }
 
@@ -1616,11 +1701,10 @@ impl Drop for AbortOnDrop {
 }
 
 #[cfg(feature = "hub-discord")]
-async fn run_gateway_session<F, Fut>(token: &str, on_frame: &mut F) -> Result<()>
-where
-    F: FnMut(Value) -> Fut + Send,
-    Fut: std::future::Future<Output = ()> + Send,
-{
+async fn run_gateway_session(
+    token: &str,
+    frames: &tokio::sync::mpsc::UnboundedSender<Value>,
+) -> Result<()> {
     let client = reqwest::Client::new();
     let gateway_url = "https://discord.com/api/v10/gateway/bot";
     super::slack::refuse_live_endpoint(gateway_url)?;
@@ -1730,7 +1814,9 @@ where
                 tracing::info!("discord gateway ready");
             }
             crate::discord_voice::observe(&frame);
-            on_frame(frame).await;
+            if frames.send(frame).is_err() {
+                break;
+            }
         }
     }
     drop(out_tx);
@@ -2112,5 +2198,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outbox_after, 2);
+    }
+
+    #[cfg(feature = "hub-discord")]
+    #[tokio::test]
+    async fn a_slow_message_holds_up_only_its_own_channel() {
+        let message = |channel: &str, id: &str| json!({"t": "MESSAGE_CREATE", "d": {"channel_id": channel, "id": id}});
+        let (send, received) = tokio::sync::mpsc::unbounded_channel();
+        for frame in [
+            message("a", "a1"),
+            message("a", "a2"),
+            message("b", "b1"),
+            json!({"t": "INTERACTION_CREATE", "d": {"id": "click"}}),
+            json!({"t": "READY", "d": {"id": "ready"}}),
+            message("b", "b2"),
+        ] {
+            send.send(frame).unwrap();
+        }
+        drop(send);
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (done, mut order) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::clone(&release);
+        let handling = tokio::spawn(handle_frames(received, move |frame| {
+            let (done, gate) = (done.clone(), std::sync::Arc::clone(&gate));
+            async move {
+                let id = frame["d"]["id"].as_str().unwrap().to_owned();
+                if id == "a1" {
+                    gate.notified().await;
+                }
+                done.send(id).unwrap();
+            }
+        }));
+        let mut first = [order.recv().await.unwrap(), order.recv().await.unwrap()];
+        first.sort();
+        assert_eq!(first, ["b1", "click"]);
+        release.notify_one();
+        for id in ["a1", "a2", "ready", "b2"] {
+            assert_eq!(order.recv().await.as_deref(), Some(id));
+        }
+        handling.await.unwrap();
     }
 }

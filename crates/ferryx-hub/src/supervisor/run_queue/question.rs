@@ -2,8 +2,15 @@
 //! owner's rules, the goal's contract, his past answers and the engine may answer it, and an
 //! irreversible or external step is his alone. What is left is asked where the work was asked and
 //! answered with `answer <code> <number or text>`. A question whose run ends is reported closed.
+//!
+//! A command of a run that [`super::super::command_guard`] holds is asked the same way, but is
+//! the owner's alone and may be open beside a question of the harness.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 use super::super::answer_history::irreversible_or_external;
 use super::super::panel_contract::{
@@ -15,6 +22,34 @@ use crate::supervisor::{SupervisorError, SupervisorGoal};
 
 /// `hub_meta` key prefix of a goal's question waiting for the owner.
 const QUESTION_KEY: &str = "run_question:";
+/// Request id prefix of a command's question; its key is `<goal key>#<request id>`.
+pub(super) const COMMAND_REQUEST: &str = "command:";
+/// The waiting commands of a queue and its clones.
+pub(super) type Commands = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+
+/// The question of a command being waited for. Dropped unanswered (the wait timed out, or the
+/// command's process is gone) it is closed.
+struct Waiting {
+    queue: RunQueue,
+    goal_id: String,
+    request_id: String,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if self.queue.take_command(&self.request_id).is_none() {
+            return;
+        }
+        let queue = self.queue.clone();
+        let goal_id = std::mem::take(&mut self.goal_id);
+        let request_id = std::mem::take(&mut self.request_id);
+        crate::running_bot::spawn(async move {
+            if let Err(error) = queue.answered(&goal_id, &request_id).await {
+                tracing::warn!(%error, %goal_id, "an abandoned command question was not closed");
+            }
+        });
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct OpenQuestion {
@@ -104,18 +139,117 @@ impl RunQueue {
             question.push_str(&format!("\n{command}"));
         }
         let open = OpenQuestion {
-            code: code.clone(),
+            code,
             request_id: request_id.to_owned(),
             options,
             question,
         };
+        let key = format!("{QUESTION_KEY}{goal_id}");
+        self.open_question(&key, goal_id, run_id, open).await
+    }
+
+    /// Asks the owner whether a run of `goal_id` may run `command` and waits for the answer;
+    /// the caller bounds the wait.
+    pub(crate) async fn ask_command(
+        &self,
+        goal_id: &str,
+        run_id: &str,
+        command: &str,
+    ) -> Result<bool, SupervisorError> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let request_id = format!("{COMMAND_REQUEST}{id}");
+        let (answer, answered) = oneshot::channel();
+        // Registered first: the owner may answer as soon as the question is stored.
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(request_id.clone(), answer);
+        let _waiting = Waiting {
+            queue: self.clone(),
+            goal_id: goal_id.to_owned(),
+            request_id: request_id.clone(),
+        };
+        let asked = crate::locale::text("이 명령을 실행해도 될까요?", "May this command run?");
+        let open = OpenQuestion {
+            code: id[..6].to_owned(),
+            request_id: request_id.clone(),
+            options: vec![
+                (
+                    "allow".to_owned(),
+                    crate::locale::text("허용", "Allow once"),
+                ),
+                ("deny".to_owned(), crate::locale::text("거절", "Refuse")),
+            ],
+            question: format!("{asked}\n{command}"),
+        };
+        let key = format!("{QUESTION_KEY}{goal_id}#{request_id}");
+        self.open_question(&key, goal_id, run_id, open).await?;
+        // A closed question (its run ended) drops the sender: not allowed.
+        Ok(answered.await.unwrap_or(false))
+    }
+
+    fn take_command(&self, request_id: &str) -> Option<oneshot::Sender<bool>> {
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(request_id)
+    }
+
+    pub(super) async fn answer_command(
+        &self,
+        goal_id: &str,
+        request_id: &str,
+        answer: &Value,
+    ) -> Result<(), SupervisorError> {
+        let Some(waiting) = self.take_command(request_id) else {
+            return Err(SupervisorError::NotFound {
+                kind: "waiting command",
+                id: request_id.to_owned(),
+            });
+        };
+        self.answered(goal_id, request_id).await?;
+        if waiting.send(answer["optionId"] == "allow").is_err() {
+            tracing::warn!(goal_id, "the command stopped waiting before its answer");
+        }
+        Ok(())
+    }
+
+    /// Forgets the question `request_id` and the goal's wait for it.
+    pub(super) async fn answered(
+        &self,
+        goal_id: &str,
+        request_id: &str,
+    ) -> Result<(), SupervisorError> {
+        self.forget_question(goal_id, request_id).await?;
+        sqlx::query(
+            "UPDATE supervisor_goals SET state_detail = NULL, updated_at = ?
+              WHERE goal_id = ? AND run_state = 'running' AND instr(state_detail, ?) = 1",
+        )
+        .bind(now_rfc3339())
+        .bind(goal_id)
+        .bind(format!("{RUN_NEEDS_ANSWER}: {request_id}:"))
+        .execute(&self.pool)
+        .await?;
+        self.runtime.changes().announce(goal_id);
+        Ok(())
+    }
+
+    /// Stores `open` under `key` and asks it where the goal's work was asked.
+    async fn open_question(
+        &self,
+        key: &str,
+        goal_id: &str,
+        run_id: &str,
+        open: OpenQuestion,
+    ) -> Result<(), SupervisorError> {
+        let (code, request_id) = (&open.code, &open.request_id);
         let stored = serde_json::to_string(&open)
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
         sqlx::query(
             "INSERT INTO hub_meta(key, value) VALUES(?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
-        .bind(format!("{QUESTION_KEY}{goal_id}"))
+        .bind(key)
         .bind(stored)
         .execute(&self.pool)
         .await?;
@@ -232,7 +366,8 @@ impl RunQueue {
                 let open = serde_json::from_str(&value).map_err(|error| {
                     SupervisorError::Storage(format!("{key} is unreadable: {error}"))
                 })?;
-                Ok((key[QUESTION_KEY.len()..].to_owned(), open))
+                let goal = key[QUESTION_KEY.len()..].split('#').next();
+                Ok((goal.unwrap_or_default().to_owned(), open))
             })
             .collect()
     }
@@ -244,45 +379,47 @@ impl RunQueue {
         request_id: &str,
     ) -> Result<(), SupervisorError> {
         sqlx::query(
-            "DELETE FROM hub_meta WHERE key = ? AND json_extract(value, '$.request_id') = ?",
+            "DELETE FROM hub_meta WHERE key IN (?, ?) AND json_extract(value, '$.request_id') = ?",
         )
         .bind(format!("{QUESTION_KEY}{goal_id}"))
+        .bind(format!("{QUESTION_KEY}{goal_id}#{request_id}"))
         .bind(request_id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Tells the owner that the open question of `goal` can no longer be answered.
+    /// Tells the owner that the open questions of `goal` can no longer be answered.
     pub(super) async fn close_question(
         &self,
         goal: &SupervisorGoal,
         why: &str,
     ) -> Result<(), SupervisorError> {
-        let stored: Option<String> =
-            sqlx::query_scalar("DELETE FROM hub_meta WHERE key = ? RETURNING value")
-                .bind(format!("{QUESTION_KEY}{}", goal.goal_id))
-                .fetch_optional(&self.pool)
-                .await?;
-        let Some(stored) = stored else {
-            return Ok(());
-        };
-        let open: OpenQuestion = serde_json::from_str(&stored)
-            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-        let body = crate::locale::text(
-            &format!(
-                "질문({})은 더 답할 수 없습니다: {why}\n{}",
-                open.code, open.question
-            ),
-            &format!(
-                "Question {} can no longer be answered: {why}\n{}",
-                open.code, open.question
-            ),
-        );
-        let key = format!("run-question-lost:{}:{}", goal.goal_id, open.request_id);
-        super::super::goal_report::report_line(&self.pool, &goal.goal_id, &key, &body)
-            .await
-            .map(drop)
+        let stored: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM hub_meta WHERE key = ?1 OR instr(key, ?1 || '#') = 1 RETURNING value",
+        )
+        .bind(format!("{QUESTION_KEY}{}", goal.goal_id))
+        .fetch_all(&self.pool)
+        .await?;
+        for stored in stored {
+            let open: OpenQuestion = serde_json::from_str(&stored)
+                .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+            // A command still waiting is refused.
+            drop(self.take_command(&open.request_id));
+            let body = crate::locale::text(
+                &format!(
+                    "질문({})은 더 답할 수 없습니다: {why}\n{}",
+                    open.code, open.question
+                ),
+                &format!(
+                    "Question {} can no longer be answered: {why}\n{}",
+                    open.code, open.question
+                ),
+            );
+            let key = format!("run-question-lost:{}:{}", goal.goal_id, open.request_id);
+            super::super::goal_report::report_line(&self.pool, &goal.goal_id, &key, &body).await?;
+        }
+        Ok(())
     }
 
     /// The goals with a question waiting for the owner.

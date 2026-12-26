@@ -1022,6 +1022,7 @@ pub mod assistant;
 pub mod autonomy;
 pub mod autonomy_rules;
 pub mod changes;
+pub mod command_guard;
 pub mod completion;
 pub mod core_agent;
 pub mod core_model;

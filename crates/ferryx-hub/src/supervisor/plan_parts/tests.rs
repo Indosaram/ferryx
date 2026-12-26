@@ -81,6 +81,7 @@ fn part(key: &str, after: &[&str]) -> PlanPart {
         after: after.iter().map(|key| (*key).to_owned()).collect(),
         write_scope: vec![format!("src/{key}")],
         harness: None,
+        account: None,
     }
 }
 
@@ -127,7 +128,9 @@ async fn every_refusal_names_its_reason_and_stores_nothing() {
     unchecked.requirements = vec!["a is nice".into()];
     let mut outside = part("a", &[]);
     outside.write_scope = vec!["../elsewhere".into()];
-    let cases: [(Vec<PlanPart>, &str); 7] = [
+    let mut account_only = part("a", &[]);
+    account_only.account = Some("work".into());
+    let cases: [(Vec<PlanPart>, &str); 8] = [
         (Vec::new(), "PLAN_EMPTY"),
         (vec![part("a", &[]), part("a", &[])], "PLAN_DUPLICATE_KEY"),
         (vec![part("a", &["ghost"])], "PLAN_UNKNOWN_DEPENDENCY"),
@@ -138,6 +141,7 @@ async fn every_refusal_names_its_reason_and_stores_nothing() {
         (vec![part("a", &["a"])], "PLAN_DEPENDENCY_CYCLE"),
         (vec![unchecked], "PLAN_CHECK_INVALID"),
         (vec![outside], "PLAN_SCOPE_EXCEEDED"),
+        (vec![account_only], "PLAN_INVALID_PART"),
     ];
     for (parts, code) in cases {
         let error = plan(&pool, &rt, "m-1", &parts).await.unwrap_err();

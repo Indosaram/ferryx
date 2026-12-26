@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,8 +22,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use super::command_guard::{self, RunGuard, GUARD_RUN_ENV};
 use super::fap_assets::{fap_assets, FapAssets, FapAssetsError};
-use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::orchestration::{AgentAccounts, AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::error::{HubError, Result};
 
 /// The `hub_meta` key of the owner's binary per harness id.
@@ -30,7 +32,7 @@ pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
 
 /// A configured binary of this value is the agent runtime that ships with the hub, wherever this
 /// install put it.
-const BUNDLED_BIN: &str = "@bundled";
+pub(super) const BUNDLED_BIN: &str = "@bundled";
 
 /// The error code of a thread refused because its agent takes no MCP server.
 pub const MCP_UNSUPPORTED: &str = "HARNESS_MCP_UNSUPPORTED";
@@ -85,14 +87,15 @@ pub async fn save_bins(pool: &SqlitePool, bins: &BTreeMap<String, String>) -> Re
     super::core_agent::write_meta(pool, HARNESS_BINS_KEY, bins).await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct FapHostConfig {
     /// The bundled runtime, or why there is none.
     pub assets: std::result::Result<FapAssets, FapAssetsError>,
     /// `FAP_DRIVERS_STATE`, under the hub data directory.
     pub state_dir: PathBuf,
-    /// A binary per harness id, ahead of what its driver locates ([`load_bins`]).
-    pub bins: BTreeMap<String, String>,
+    /// Where the owner's binary per harness id is read from at each call ([`load_bins`]), so a
+    /// change needs no restart.
+    pub pool: SqlitePool,
     /// `PATH` of every child process, behind the bundled bun's folder.
     pub search_path: OsString,
     /// Harness ids whose usage reports are the session's total rather than the turn's
@@ -103,7 +106,6 @@ pub struct FapHostConfig {
 impl FapHostConfig {
     /// The running install's configuration.
     pub async fn bundled(pool: &SqlitePool, hub_data_dir: &Path) -> Result<Self> {
-        let bins = load_bins(pool).await?;
         // These check files or start a login shell.
         let (assets, search_path) =
             crate::running_bot::spawn_blocking(|| (fap_assets(), crate::child_env::init().clone()))
@@ -112,7 +114,7 @@ impl FapHostConfig {
         Ok(Self {
             assets,
             state_dir: hub_data_dir.join("fap-drivers"),
-            bins,
+            pool: pool.clone(),
             search_path,
             session_totals: session_total_harnesses()?,
         })
@@ -172,6 +174,71 @@ fn resolve_bins(
         });
     }
     bins
+}
+
+/// The configured binaries as they are now, so one installed after the hub started is used.
+async fn current_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
+    let bins = load_bins(pool).await?;
+    crate::running_bot::spawn_blocking(move || {
+        resolve_bins(bins, crate::meta::supervisor::local_mhc_bin)
+    })
+    .await
+    .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))
+}
+
+/// The model the owner configured in the agent settings, which only the bundled runtime reads.
+async fn bundled_default_model(pool: &SqlitePool, harness: &str) -> Option<String> {
+    let bins = match load_bins(pool).await {
+        Ok(bins) => bins,
+        Err(error) => {
+            tracing::warn!(harness, %error, "the harness binaries were not read");
+            return None;
+        }
+    };
+    if bins.get(harness).map(String::as_str) != Some(BUNDLED_BIN) {
+        return None;
+    }
+    let settings = crate::meta::supervisor::agent_dir()?.join("settings.json");
+    let (provider, model) = crate::model_policy::configured_default(&settings).await?;
+    Some(format!("{provider}/{model}"))
+}
+
+/// [`AgentHost::account_env`] over the accounts the application stores.
+async fn named_account_env(
+    accounts: Option<Arc<dyn AgentAccounts>>,
+    harness: &str,
+    account: &str,
+) -> Result<Vec<(String, String)>> {
+    let Some(accounts) = accounts else {
+        return Err(HubError::config("this hub has no agent accounts"));
+    };
+    let (harness, account) = (harness.to_owned(), account.to_owned());
+    crate::running_bot::spawn_blocking(move || accounts.env(&harness, &account))
+        .await
+        .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))?
+        .map_err(HubError::config)
+}
+
+/// Refuses `wanted` unless the harness offers it, naming what it offers after `refusal`.
+fn require_offered<'a>(
+    offered: impl Iterator<Item = &'a str>,
+    wanted: &str,
+    code: &'static str,
+    refusal: &str,
+) -> Result<()> {
+    let offered: Vec<&str> = offered.collect();
+    if offered.contains(&wanted) {
+        return Ok(());
+    }
+    let offered = if offered.is_empty() {
+        "none".to_owned()
+    } else {
+        offered.join(", ")
+    };
+    Err(failure(
+        code,
+        format!("{refusal} {wanted} (offered: {offered})"),
+    ))
 }
 
 /// fap-drivers takes whatever `bun` it finds first on `PATH`, so the bundled one leads.
@@ -260,6 +327,11 @@ pub trait CoreHost: AgentHost {
             .collect()
     }
 
+    /// The program that runs `harness` on this machine.
+    async fn program(&self, _harness: &str) -> Option<String> {
+        None
+    }
+
     /// The model this machine's own configuration names for `harness`.
     async fn default_model(&self, _harness: &str) -> Option<String> {
         None
@@ -268,11 +340,21 @@ pub trait CoreHost: AgentHost {
 
 pub struct FapHost {
     config: FapHostConfig,
+    accounts: Option<Arc<dyn AgentAccounts>>,
 }
 
 impl FapHost {
     pub fn new(config: FapHostConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            accounts: None,
+        }
+    }
+
+    /// The accounts a run may name.
+    pub fn with_accounts(mut self, accounts: Option<Arc<dyn AgentAccounts>>) -> Self {
+        self.accounts = accounts;
+        self
     }
 
     fn assets(&self) -> Result<&FapAssets> {
@@ -313,14 +395,23 @@ impl FapHost {
         for (name, spec) in DRIVERS {
             install(&drivers.join(name), spec).await?;
         }
+        let guarded = env.iter().any(|(name, _)| name == GUARD_RUN_ENV);
         let env: Map<String, Value> = env
             .iter()
             .map(|(name, value)| (name.clone(), Value::String(value.clone())))
             .collect();
         // On stdin, so handed environment values never appear in the process list.
-        let input = json!({"op": op, "params": params, "bins": self.bins().await?, "env": env});
+        let input = json!({"op": op, "params": params, "bins": current_bins(&self.config.pool).await?, "env": env});
         let mut command = self.command(launcher)?;
         command.arg(scripts_dir);
+        // Only a run that holds a token meets the guard: what else runs keeps a plain PATH.
+        if guarded {
+            let bun = &self.assets()?.bun;
+            let path = child_path(bun, &self.config.search_path)?;
+            let path = command_guard::guarded_path(&self.config.state_dir, &path)
+                .map_err(|error| failure("HARNESS_HOST_UNAVAILABLE", format!("PATH: {error}")))?;
+            command.env("PATH", path);
+        }
         let mut child = command.spawn().map_err(|error| {
             failure(
                 "HARNESS_HOST_UNAVAILABLE",
@@ -357,23 +448,49 @@ impl FapHost {
         parse_answer(op, answer)
     }
 
-    /// The configured binaries as they are now, so one installed after the hub started is used.
-    async fn bins(&self) -> Result<BTreeMap<String, String>> {
-        let bins = self.config.bins.clone();
-        crate::running_bot::spawn_blocking(move || {
-            resolve_bins(bins, crate::meta::supervisor::local_mhc_bin)
-        })
-        .await
-        .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))
+    /// The call that starts a turn, with the run's token. A harness that takes no environment
+    /// from the hub runs without it, and the gap is recorded.
+    async fn call_turn(
+        &self,
+        op: &str,
+        mut params: Map<String, Value>,
+        request: &RunRequest,
+        guard: &mut Option<RunGuard>,
+    ) -> Result<Value> {
+        if let Some(armed) = guard {
+            let mut env = request.env.clone();
+            env.push(armed.env());
+            match self.call(op, Value::Object(params.clone()), &env).await {
+                Err(error)
+                    if error.code() == Some("HARNESS_UNSUPPORTED")
+                        && error.to_string().contains(GUARD_RUN_ENV) =>
+                {
+                    // A runner still working the thread was guarded with an earlier token.
+                    if !error.to_string().contains("started with other values") {
+                        command_guard::record_gap(format!(
+                            "harness {} takes no environment from the hub: {error}",
+                            request.harness_id
+                        ));
+                    }
+                    *guard = None;
+                    params.insert(
+                        "idempotency_key".into(),
+                        json!(super::sha256_hex(&format!("{}:unguarded", request.run_id))),
+                    );
+                }
+                answer => return answer,
+            }
+        }
+        self.call(op, Value::Object(params), &request.env).await
     }
 
-    /// Sends the request and returns `(thread, turn)`.
+    /// Sends the request and returns `(thread, turn)` with the run's token.
     async fn start(
         &self,
         request: &RunRequest,
         servers: &[McpServer],
         extra_args: &[String],
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, Option<RunGuard>)> {
         if let Some(mode) = &request.permission {
             self.check_permission(request, mode).await?;
         }
@@ -381,6 +498,14 @@ impl FapHost {
             self.check_effort(&request.harness_id, level).await?;
         }
         let message = self.message(&request.prompt).await?;
+        let mut guard = command_guard::arm(
+            &self.config.pool,
+            &self.config.state_dir,
+            &self.config.search_path,
+            &request.run_id,
+            &request.cwd,
+        )
+        .await;
         let mut params = Map::new();
         // Hashed: a worker's environment carries the run id, and fap refuses a request whose
         // arguments show a handed value.
@@ -423,7 +548,7 @@ impl FapHost {
                 if !values.is_empty() {
                     params.insert("mcp_values".into(), Value::Array(values));
                 }
-                self.call("thread_send", Value::Object(params), &request.env)
+                self.call_turn("thread_send", params, request, &mut guard)
                     .await?
             }
             None => {
@@ -463,13 +588,13 @@ impl FapHost {
                     params.insert("mcp_servers".into(), Value::Array(servers));
                 }
                 let mut made = self
-                    .call("thread_create", Value::Object(params), &request.env)
+                    .call_turn("thread_create", params, request, &mut guard)
                     .await?;
                 made["prompt"].take()
             }
         };
         match (receipt["thread"].as_str(), receipt["turn_id"].as_str()) {
-            (Some(thread), Some(turn)) => Ok((thread.to_owned(), turn.to_owned())),
+            (Some(thread), Some(turn)) => Ok((thread.to_owned(), turn.to_owned(), guard)),
             _ => Err(failure(
                 "HARNESS_HOST_FAILED",
                 "the turn receipt names no thread and turn",
@@ -492,21 +617,15 @@ impl FapHost {
             .find(|info| info.id == request.harness_id)
             .map(|info| info.permissions)
             .unwrap_or_default();
-        if offered.iter().any(|offer| offer == mode) {
-            return Ok(());
-        }
-        let offered = if offered.is_empty() {
-            "none".to_owned()
-        } else {
-            offered.join(", ")
-        };
-        Err(failure(
+        require_offered(
+            offered.iter().map(String::as_str),
+            mode,
             PERMISSION_UNSUPPORTED,
-            format!(
-                "harness {} does not offer the permission mode {mode} (offered: {offered})",
+            &format!(
+                "harness {} does not offer the permission mode",
                 request.harness_id
             ),
-        ))
+        )
     }
 
     /// Refuses a reasoning effort the harness does not take, with the reason.
@@ -518,20 +637,12 @@ impl FapHost {
             .find(|info| info.id == harness)
             .map(|info| info.efforts)
             .unwrap_or_default();
-        if offered.iter().any(|offer| offer == level) {
-            return Ok(());
-        }
-        let offered = if offered.is_empty() {
-            "none".to_owned()
-        } else {
-            offered.join(", ")
-        };
-        Err(failure(
+        require_offered(
+            offered.iter().map(String::as_str),
+            level,
             EFFORT_UNSUPPORTED,
-            format!(
-                "harness {harness} does not take the reasoning effort {level} (offered: {offered})"
-            ),
-        ))
+            &format!("harness {harness} does not take the reasoning effort"),
+        )
     }
 
     async fn message(&self, prompt: &str) -> Result<String> {
@@ -554,6 +665,7 @@ impl FapHost {
         harness: &str,
         thread: String,
         turn: String,
+        guard: Option<RunGuard>,
     ) -> Result<mpsc::Receiver<RunEvent>> {
         let totals = self
             .config
@@ -589,6 +701,8 @@ impl FapHost {
         crate::running_bot::spawn(async move {
             // `child` is killed when this task ends; the turn itself goes on in its runner.
             let _child = child;
+            // The run's token lives as long as the hub follows it.
+            let _guard = guard;
             if events.send(RunEvent::Started { thread }).await.is_err() {
                 return;
             }
@@ -698,6 +812,10 @@ impl AgentHost for FapHost {
         .await
         .map(drop)
     }
+
+    async fn account_env(&self, harness: &str, account: &str) -> Result<Vec<(String, String)>> {
+        named_account_env(self.accounts.clone(), harness, account).await
+    }
 }
 
 #[async_trait]
@@ -707,8 +825,8 @@ impl CoreHost for FapHost {
         request: RunRequest,
         servers: &[McpServer],
     ) -> Result<mpsc::Receiver<RunEvent>> {
-        let (thread, turn) = self.start(&request, servers, &[]).await?;
-        self.follow(&request.harness_id, thread, turn)
+        let (thread, turn, guard) = self.start(&request, servers, &[]).await?;
+        self.follow(&request.harness_id, thread, turn, guard)
     }
 
     async fn run_with_args(
@@ -716,8 +834,8 @@ impl CoreHost for FapHost {
         request: RunRequest,
         extra_args: &[String],
     ) -> Result<mpsc::Receiver<RunEvent>> {
-        let (thread, turn) = self.start(&request, &[], extra_args).await?;
-        self.follow(&request.harness_id, thread, turn)
+        let (thread, turn, guard) = self.start(&request, &[], extra_args).await?;
+        self.follow(&request.harness_id, thread, turn, guard)
     }
 
     fn unsupported(&self) -> Option<String> {
@@ -759,13 +877,20 @@ impl CoreHost for FapHost {
     }
 
     async fn default_model(&self, harness: &str) -> Option<String> {
-        // Only the bundled runtime reads the agent settings the owner configured a model in.
-        if self.config.bins.get(harness).map(String::as_str) != Some(BUNDLED_BIN) {
-            return None;
+        bundled_default_model(&self.config.pool, harness).await
+    }
+
+    async fn program(&self, harness: &str) -> Option<String> {
+        match current_bins(&self.config.pool).await {
+            Ok(mut bins) => bins.remove(harness).or_else(|| {
+                let found = crate::child_env::which(harness)?;
+                Some(found.to_string_lossy().into_owned())
+            }),
+            Err(error) => {
+                tracing::warn!(harness, %error, "the harness's program was not found");
+                None
+            }
         }
-        let settings = crate::meta::supervisor::agent_dir()?.join("settings.json");
-        let (provider, model) = crate::model_policy::configured_default(&settings).await?;
-        Some(format!("{provider}/{model}"))
     }
 
     async fn listing(&self) -> Result<Vec<HarnessInfo>> {
@@ -1136,7 +1261,7 @@ mod tests {
                 scripts_dir: dir.join("scripts"),
             }),
             state_dir: dir.join("state"),
-            bins: BTreeMap::new(),
+            pool: crate::storage::memory().await.expect("pool"),
             search_path: std::env::var_os("PATH").unwrap_or_default(),
             session_totals: HashSet::new(),
         });
@@ -1207,7 +1332,7 @@ mod tests {
                 scripts_dir: dir.join("scripts"),
             }),
             state_dir: dir.join("state"),
-            bins: BTreeMap::new(),
+            pool: crate::storage::memory().await.expect("pool"),
             search_path: std::env::var_os("PATH").unwrap_or_default(),
             session_totals: session_total.then(|| "h".to_owned()).into_iter().collect(),
         });

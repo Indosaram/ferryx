@@ -126,6 +126,12 @@ fn check_shape(parts: &[PlanPart], grant: &[OperationClass]) -> Result<(), PlanR
         if !keys.insert(key.as_str()) {
             return Err(PlanRefusal::DuplicateKey { key: key.clone() });
         }
+        if part.account.is_some() && part.harness.is_none() {
+            return Err(PlanRefusal::InvalidPart {
+                key: key.clone(),
+                reason: "an account belongs to a harness; name the harness too".into(),
+            });
+        }
         if !part.write_scope.is_empty() && !grant.contains(&OperationClass::Edit) {
             return Err(PlanRefusal::ScopeExceeded {
                 key: key.clone(),
@@ -316,7 +322,8 @@ pub async fn submit_plan(
         .await
         .map_err(SupervisorError::Sql)?;
         if let Some(harness) = &child.part.harness {
-            request_harness(&mut tx, &goal_id, harness, "").await?;
+            let account = child.part.account.as_deref().unwrap_or_default();
+            request_harness(&mut tx, &goal_id, harness, account).await?;
         }
     }
     let supervisor_id = &parent.supervisor_id;
