@@ -192,7 +192,15 @@ function ticketed(inner: typeof fetch): typeof fetch {
     // probes above: left to fall through, it consumes one response from the sequence a test
     // queued, so the read after the selection answers with the pre-selection snapshot.
     if (url.includes("/api/v1/voice/status")) return jsonResponse({ available: false, sttSource: null, speakAvailable: false, speakReason: null });
-    if (url.includes("/api/v1/voice/live/capabilities")) return jsonResponse({ available: false });
+    // The composer's voice button asks once per mount whether the host offers live voice.
+    if (url.includes("/api/v1/voice/live/capabilities")) {
+      return jsonResponse({
+        available: false,
+        defaultProvider: null,
+        providers: [],
+        settings: { provider: "auto", voice: null, model: null },
+      });
+    }
     const sidebar = sidebarFixtureResponse(url);
     if (sidebar !== null) return sidebar;
     return inner(input, init);
