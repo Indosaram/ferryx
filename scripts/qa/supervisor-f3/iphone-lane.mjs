@@ -12,7 +12,7 @@
 // Safari has none.
 import { join } from 'node:path';
 import { bindIosDevice } from '../herdr-reference-device.mjs';
-import { LaneBlocked, StepFailed, markNotRun, runStep, until } from './steps.mjs';
+import { LaneBlocked, StepFailed, markNotRun, runStep, until, within } from './steps.mjs';
 import { scenariosForLane } from './contract.mjs';
 import { decisionOption, dragInto, namesNonce, pageToScreen, webPageChannel, webViewFrame } from './seams.mjs';
 
@@ -138,9 +138,9 @@ export async function runIphoneLane(lane, { device, run, shared }) {
       }
     };
     await until('phone supervisor home with a decision card', read, (p) => p?.home && p.cards.length > 0, { deadlineMs: 120_000 });
-    // Answering changes the decision card (next nonce); hold until both desktops recorded the
-    // same card, prompt and Reply, so same-card-both-desktops compares one card.
-    await shared.desktopsSawCard;
+    // Answering changes the decision card (next nonce); hold until F3-D2 ended on both
+    // desktops, so same-card-both-desktops compares one card.
+    await within('F3-D2 ended on both desktops', shared.desktopsSawCard, { signal: run.signal });
 
     // One tap per action, the card inside the gesture area, the fixture pane receives exactly
     // the answer and the card for that prompt leaves (the next prompt is a new card).

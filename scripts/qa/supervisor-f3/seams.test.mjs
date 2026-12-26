@@ -10,6 +10,9 @@ import {
   singleLineOcrShows, scrollDelta, startupDsrObserved, classifyFixtureInput, decisionOption, dragInto,
 } from './seams.mjs';
 import { LANE_SCHEMA, RUN_SCHEMA, SCENARIOS, scenariosForLane, validateRun } from './contract.mjs';
+import { runPromptStep } from './desktop-lane.mjs';
+import { laneGates } from './session.mjs';
+import { LaneBlocked, StepFailed, within } from './steps.mjs';
 import './provenance.test.mjs';
 import './native-seams.test.mjs';
 
@@ -590,6 +593,33 @@ describe('session host in the verdict', () => {
     const verdict = validateRun(run(session({ blocked: { code: 'HOST_UNAVAILABLE' } })));
     expect(verdict.errors).toEqual([]);
     expect(verdict.verdict).not.toBe('pass');
+  });
+});
+
+describe('lane gates', () => {
+  test.each([
+    ['blocked', () => { throw new LaneBlocked('CORE_UNSUPPORTED_ON_WINDOWS', 'no core'); }],
+    ['fail', () => { throw new StepFailed('DEADLINE', 'no Reply'); }],
+    ['pass', () => {}],
+  ])('a prompt step that ends as %s holds up neither the phone nor the other desktop', async (status, body) => {
+    const shared = laneGates();
+    const lane = (name) => ({ name, receipt: { steps: [] } });
+    expect((await runPromptStep(lane('macos'), { shared, typing: true }, body)).status).toBe(status);
+    expect(await within('the prompt', shared.promptTyped, { deadlineMs: 5_000 })).toBe(false);
+    await runPromptStep(lane('windows'), { shared, typing: false }, body);
+    await within('the desktops', shared.desktopsSawCard, { deadlineMs: 5_000 });
+  });
+
+  test('a prompt that was typed stays typed when its step ends', async () => {
+    const shared = laneGates();
+    await runPromptStep({ name: 'macos', receipt: { steps: [] } }, { shared, typing: true }, () => shared.promptSettled(true));
+    expect(await within('the prompt', shared.promptTyped, { deadlineMs: 5_000 })).toBe(true);
+  });
+
+  test('a gate nobody opens ends at its deadline, and at once when the run is interrupted', async () => {
+    const { desktopsSawCard } = laneGates();
+    expect(await codeAsync(() => within('the desktops', desktopsSawCard, { deadlineMs: 1 }))).toBe('DEADLINE');
+    expect(await codeAsync(() => within('the desktops', desktopsSawCard, { signal: AbortSignal.abort() }))).toBe('INTERRUPTED');
   });
 });
 
