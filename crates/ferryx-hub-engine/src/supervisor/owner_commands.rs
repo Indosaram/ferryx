@@ -58,7 +58,7 @@ tokio::task_local! {
 }
 
 /// Waits until `turns` are settled, at most [`SETTLE_WAIT`]; how many are not.
-async fn settled(turns: Vec<watch::Receiver<bool>>) -> usize {
+async fn settled(turns: Vec<crate::chat::turns::StoppedTurn>) -> usize {
     let within = SETTLE_WAIT;
     #[cfg(test)]
     let within = SETTLE_WITHIN.try_with(|wait| *wait).unwrap_or(within);
@@ -316,8 +316,17 @@ pub struct Stopped {
     pub failed: Vec<String>,
 }
 
-/// Blocks every new start until [`resume`], then stops all live runs.
+/// Blocks every new start until [`resume`], then stops all live runs. A question that a turn ended
+/// here gives back is shown to the owner where he was asked.
 pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
+    let outcome = stop_work(pool).await?;
+    Box::pin(super::obligations::show_reopened(pool)).await;
+    Ok(outcome)
+}
+
+/// [`stop_all`] for the owner's "stop everything", whose reply shows such a question
+/// ([`with_question`]); whoever posts that reply shows what it left out.
+async fn stop_work(pool: &SqlitePool) -> Result<Stopped> {
     // The block is committed first, so nothing starts while the live runs are being stopped.
     let mut tx = pool.begin_write().await?;
     owner_decision::say(&mut tx, true).await?;
@@ -451,7 +460,7 @@ pub async fn take_holder_stop(
         crate::schedule::poke_scheduler();
     }
     let last = merged.decision;
-    Ok(last.is_news_to(holders).then_some(last))
+    Ok((last != *holders).then_some(last))
 }
 
 /// Settles, on the holder, the decision a standby has for it ([`take_holder_stop`]) with its own.
@@ -466,7 +475,7 @@ pub async fn take_standby_stop(pool: &SqlitePool, standbys: &OwnerDecision) -> R
     if merged.moved || merged.told {
         crate::schedule::poke_scheduler();
     }
-    if !merged.moved || !merged.decision.stopped {
+    if !merged.moved || !merged.decision.stopped() {
         return Ok(());
     }
     // Not the standby's to wait for: its request may end before the turns do.
@@ -482,6 +491,8 @@ pub async fn take_standby_stop(pool: &SqlitePool, standbys: &OwnerDecision) -> R
                 tracing::warn!(%error, "a stop from another computer did not end the running work");
             }
         }
+        // No reply here shows the questions the ended turns gave back.
+        super::obligations::show_reopened(&pool).await;
     });
     Ok(())
 }
@@ -788,7 +799,7 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
         Command::ResendGoal { goal_id } => resend_goal(pool, &goal_id).await?,
         Command::CancelGoal { goal_id } => cancel_goal(pool, &goal_id).await?,
         Command::Stop => {
-            let outcome = stop_all(pool).await?;
+            let outcome = stop_work(pool).await?;
             let stopped = outcome.stopped;
             let mut reply = crate::locale::text(
                 &format!("모두 멈췄습니다. 실행 {stopped}건을 중지했고, '다시 시작'이라고 할 때까지 새 작업을 시작하지 않습니다."),
@@ -1114,13 +1125,13 @@ mod tests {
         let last = stop_state(holder).await.unwrap();
         assert_eq!(stop_state(standby).await.unwrap(), last);
         for pool in [standby, holder] {
-            assert_eq!(is_stopped(pool).await.unwrap(), last.stopped);
+            assert_eq!(is_stopped(pool).await.unwrap(), last.stopped());
         }
-        last.stopped
+        last.stopped()
     }
 
-    /// The lines the two computers have for the owner.
-    async fn told(pools: [&SqlitePool; 2]) -> usize {
+    /// The lines the computers have for the owner.
+    async fn told<const N: usize>(pools: [&SqlitePool; N]) -> usize {
         let mut lines = 0;
         for pool in pools {
             let waiting = crate::spend_guard::waiting_notices(pool).await.unwrap();
@@ -1185,6 +1196,64 @@ mod tests {
         take_standby_stop(&holder, &stop).await.unwrap();
         assert!(!is_stopped(&holder).await.unwrap());
         assert_eq!(told([&former, &holder]).await, 0);
+    }
+
+    /// A computer that was off while the owner stopped and resumed another one for years does not
+    /// bring back the stop it still has.
+    #[tokio::test]
+    async fn a_stop_lifted_long_ago_stays_lifted_on_a_computer_that_was_off() {
+        for holder_was_off in [true, false] {
+            let off = crate::storage::memory().await.unwrap();
+            let on = crate::storage::memory().await.unwrap();
+            let mut conn = on.acquire().await.unwrap();
+            owner_decision::say(&mut conn, true).await.unwrap();
+            drop(conn);
+            assert!(exchange(&off, &on).await);
+            let mut conn = on.acquire().await.unwrap();
+            for _ in 0..1000 {
+                assert!(owner_decision::say(&mut conn, false).await.unwrap());
+                assert!(owner_decision::say(&mut conn, true).await.unwrap());
+            }
+            assert!(owner_decision::say(&mut conn, false).await.unwrap());
+            drop(conn);
+            let (standby, holder) = if holder_was_off {
+                (&on, &off)
+            } else {
+                (&off, &on)
+            };
+            assert!(!exchange(standby, holder).await);
+            assert_eq!(told([&off, &on]).await, 0);
+            assert_eq!(stop_state(&off).await.unwrap().known.len(), 1);
+        }
+    }
+
+    /// "stop everything" said to two computers out of reach of each other, and a "resume" that knew
+    /// one of the two: whichever meets the third first, it stays stopped and the owner is told once.
+    #[tokio::test]
+    async fn a_resume_that_knew_one_of_two_stops_does_not_lift_the_other() {
+        for resume_first in [true, false] {
+            let holder = crate::storage::memory().await.unwrap();
+            let resumed = crate::storage::memory().await.unwrap();
+            let asleep = crate::storage::memory().await.unwrap();
+            stop_all(&resumed).await.unwrap();
+            assert!(exchange(&asleep, &resumed).await);
+            assert!(resume(&resumed).await.unwrap());
+            stop_all(&holder).await.unwrap();
+            let order = if resume_first {
+                [&resumed, &asleep, &resumed]
+            } else {
+                [&asleep, &resumed, &asleep]
+            };
+            for standby in order {
+                assert!(exchange(standby, &holder).await);
+            }
+            assert_eq!(told([&holder, &resumed, &asleep]).await, 1);
+            assert!(resume(&holder).await.unwrap());
+            for standby in order {
+                assert!(!exchange(standby, &holder).await);
+            }
+            assert_eq!(told([&holder, &resumed, &asleep]).await, 1);
+        }
     }
 
     #[tokio::test]

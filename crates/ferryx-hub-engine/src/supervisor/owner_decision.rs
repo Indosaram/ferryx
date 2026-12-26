@@ -3,9 +3,12 @@
 //! the holder) the two are settled the same way ([`merge`]). The row of `supervisor_stop`, which
 //! every start reads, only follows it.
 //!
-//! No clock takes part: each decision names those known where it was said. One that knew the other
-//! is the later one. Of two said apart nothing tells which came last, so a stop wins, and the owner
-//! is told once that a "resume" of his did not count.
+//! No clock takes part: each computer counts the decisions said to it, and every copy carries the
+//! highest count it knows of each computer. A copy that knows all the other does is the later one.
+//! Of two said apart nothing tells which came last, so a stop stays until a "resume" that knew it,
+//! and the owner is told once that a "resume" of his did not count.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
@@ -13,73 +16,83 @@ use sqlx::SqliteConnection;
 use crate::error::{HubError, Result};
 use crate::storage::now_rfc3339;
 
-/// The most earlier decisions one names. Against an older one than these, a stop wins.
-const KNOWN_MAX: usize = 32;
-
-/// Starts the id of a stop recorded by a build without decisions; its `stopped_at` follows.
+/// Starts the name of a stop recorded by a build without decisions; its `stopped_at` follows. Each
+/// such stop is counted as a computer of its own.
 const UNRECORDED_STOP: &str = "stopped_at:";
 
-/// One decision, or the default when the owner never said one here.
+/// What is known of the owner's decisions; the default when he never said one here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerDecision {
-    /// Empty when none is recorded: the owner never said one, or he said "resume" to a build
-    /// without decisions.
-    pub id: String,
-    /// The ids of the decisions known where it was said, newest first, and of those it was
-    /// preferred to since.
-    pub known: Vec<String>,
-    pub stopped: bool,
+    /// How many of the decisions said to each computer are known.
+    pub known: BTreeMap<String, u64>,
+    /// The stops among them that no "resume" has lifted, each by its computer and its count there.
+    pub stops: BTreeMap<String, u64>,
 }
 
 impl OwnerDecision {
-    /// Whether the owner said it to a build that records decisions.
-    pub fn recorded(&self) -> bool {
-        !self.id.is_empty() && !self.id.starts_with(UNRECORDED_STOP)
+    pub fn stopped(&self) -> bool {
+        !self.stops.is_empty()
     }
 
-    /// Whether it was said by someone who knew `earlier`.
-    fn follows(&self, earlier: &Self) -> bool {
-        self.known.contains(&earlier.id)
-            || (earlier.id.is_empty() && !earlier.known.contains(&self.id))
+    /// Whether the owner said a stop that counts to a build that records decisions.
+    pub fn recorded_stop(&self) -> bool {
+        self.stops
+            .keys()
+            .any(|computer| !computer.starts_with(UNRECORDED_STOP))
     }
 
-    /// Whether a computer that has `other` learns something from it.
-    pub(crate) fn is_news_to(&self, other: &Self) -> bool {
-        !self.id.is_empty()
-            && (self.id != other.id || self.known.iter().any(|id| !other.known.contains(id)))
+    /// Whether the decision `count` of `computer` is known here.
+    fn knows(&self, computer: &str, count: u64) -> bool {
+        self.known.get(computer).is_some_and(|last| *last >= count)
     }
 
-    /// The one of the two that counts, which then knows the other as well, and the id of a resume
-    /// that a stop said apart from it won over.
+    /// The stops here that `other` has too or never heard of; the rest it knows to be lifted.
+    fn stops_left_by<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = (String, u64)> + 'a {
+        self.stops
+            .iter()
+            .filter(move |(computer, count)| {
+                other.stops.get(*computer) == Some(*count) || !other.knows(computer, **count)
+            })
+            .map(|(computer, count)| (computer.clone(), *count))
+    }
+
+    /// What both know together, in whichever order copies meet, and the name of a resume that a
+    /// stop said apart from it won over.
     fn settle(holders: &Self, standbys: &Self) -> (Self, Option<String>) {
-        let same = holders.id == standbys.id;
-        // A holder of a build without decisions tells of a "resume" by having no stop. That lifts
-        // the stop such a build left here.
-        let lifted = holders.id.is_empty() && standbys.stopped && !standbys.recorded();
-        let apart = !same && !lifted && !holders.follows(standbys) && !standbys.follows(holders);
-        let standbys_counts = if apart {
-            (standbys.stopped, &standbys.id) > (holders.stopped, &holders.id)
-        } else {
-            !same && !lifted && !holders.follows(standbys)
+        let mut last = Self {
+            known: holders.known.clone(),
+            stops: holders
+                .stops_left_by(standbys)
+                .chain(standbys.stops_left_by(holders))
+                .collect(),
         };
-        let (last, other) = if standbys_counts {
+        for (computer, count) in &standbys.known {
+            let known = last.known.entry(computer.clone()).or_default();
+            *known = (*known).max(*count);
+        }
+        // A holder of a build without decisions tells of a "resume" by having no stop. That lifts
+        // the stops such a build left here.
+        if holders.known.is_empty() {
+            last.stops
+                .retain(|computer, _| !computer.starts_with(UNRECORDED_STOP));
+        }
+        let (resume, stop) = if holders.stopped() {
             (standbys, holders)
         } else {
             (holders, standbys)
         };
-        let mut last = last.clone();
-        if !same && !other.id.is_empty() && !last.known.contains(&other.id) {
-            last.known.insert(0, other.id.clone());
+        if !last.stopped() || resume.stopped() {
+            return (last, None);
         }
-        for id in &other.known {
-            if *id != last.id && !last.known.contains(id) {
-                last.known.push(id.clone());
-            }
-        }
-        last.known.truncate(KNOWN_MAX);
-        let overruled = apart && last.stopped && !other.stopped;
-        (last, overruled.then(|| other.id.clone()))
+        // Named by what the stop did not know, so two computers that both find out say it once.
+        let apart: Vec<String> = resume
+            .known
+            .iter()
+            .filter(|(computer, count)| !stop.knows(computer, **count))
+            .map(|(computer, count)| format!("{computer}:{count}"))
+            .collect();
+        (last, (!apart.is_empty()).then(|| apart.join(",")))
     }
 }
 
@@ -87,7 +100,7 @@ impl OwnerDecision {
 #[derive(Debug, Clone)]
 pub(crate) struct Merged {
     pub decision: OwnerDecision,
-    /// Another decision counts now.
+    /// More is known now than before.
     pub changed: bool,
     /// The bot stopped or resumed with it.
     pub moved: bool,
@@ -97,17 +110,22 @@ pub(crate) struct Merged {
 
 /// The decision in the database attached as `schema`.
 pub(crate) async fn read(conn: &mut SqliteConnection, schema: &str) -> Result<OwnerDecision> {
-    let row: Option<(String, String, bool)> = sqlx::query_as(&format!(
-        "SELECT decision_id, known_json, stopped FROM {schema}.supervisor_stop_decision"
+    let row: Option<(String, String)> = sqlx::query_as(&format!(
+        "SELECT known_json, stops_json FROM {schema}.supervisor_stop_decision"
     ))
     .fetch_optional(conn)
     .await?;
-    let Some((id, known, stopped)) = row else {
+    let Some((known, stops)) = row else {
         return Ok(OwnerDecision::default());
     };
-    let known = serde_json::from_str(&known)
-        .map_err(|error| HubError::message(format!("the owner's last decision: {error}")))?;
-    Ok(OwnerDecision { id, known, stopped })
+    let counts = |json: &str| {
+        serde_json::from_str(json)
+            .map_err(|error| HubError::message(format!("the owner's last decision: {error}")))
+    };
+    Ok(OwnerDecision {
+        known: counts(&known)?,
+        stops: counts(&stops)?,
+    })
 }
 
 /// What the database attached as `other`, of a build without the record, tells of the stop.
@@ -116,29 +134,50 @@ pub(crate) async fn read_unrecorded_other(conn: &mut SqliteConnection) -> Result
         sqlx::query_scalar("SELECT stopped_at FROM other.supervisor_stop")
             .fetch_optional(conn)
             .await?;
-    let Some(stopped_at) = stopped_at else {
-        return Ok(OwnerDecision::default());
-    };
+    let stops: BTreeMap<String, u64> = stopped_at
+        .map(|at| (format!("{UNRECORDED_STOP}{at}"), 1))
+        .into_iter()
+        .collect();
     Ok(OwnerDecision {
-        id: format!("{UNRECORDED_STOP}{stopped_at}"),
-        known: Vec::new(),
-        stopped: true,
+        known: stops.clone(),
+        stops,
     })
+}
+
+/// The name this computer counts its decisions under. It is random and kept with the database, so
+/// one that lost its database does not count from the start again under a name others know.
+async fn this_computer(conn: &mut SqliteConnection) -> Result<String> {
+    sqlx::query("INSERT OR IGNORE INTO main.supervisor_computer(id, computer) VALUES(1, ?)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(
+        sqlx::query_scalar("SELECT computer FROM main.supervisor_computer")
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// Keeps the name of this computer across a take-over, from its replaced database attached as
+/// `other`.
+pub(crate) async fn keep_computer(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO main.supervisor_computer(id, computer)
+         SELECT id, computer FROM other.supervisor_computer",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Records what the owner says now. Returns whether the bot stopped or resumed with it.
 pub(crate) async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bool> {
-    let last = read(conn, "main").await?;
-    let mut known = last.known;
-    if !last.id.is_empty() {
-        known.insert(0, last.id);
-        known.truncate(KNOWN_MAX);
-    }
-    let said = OwnerDecision {
-        id: uuid::Uuid::new_v4().to_string(),
-        known,
-        stopped,
-    };
+    let computer = this_computer(conn).await?;
+    let mut said = read(conn, "main").await?;
+    let count = said.known.entry(computer.clone()).or_default();
+    *count += 1;
+    // Either one knew every stop before it.
+    said.stops = stopped.then_some((computer, *count)).into_iter().collect();
     keep(conn, &said).await
 }
 
@@ -155,12 +194,13 @@ pub(crate) async fn merge(
     } else {
         OwnerDecision::settle(&mine, theirs)
     };
-    let moved = decision != mine && keep(conn, &decision).await?;
+    let changed = decision != mine;
+    let moved = changed && keep(conn, &decision).await?;
     if let Some(resume) = &overruled {
         crate::spend_guard::tell_resume_overruled(conn, resume).await?;
     }
     Ok(Merged {
-        changed: decision.id != mine.id,
+        changed,
         moved,
         told: overruled.is_some(),
         decision,
@@ -169,18 +209,15 @@ pub(crate) async fn merge(
 
 async fn keep(conn: &mut SqliteConnection, decision: &OwnerDecision) -> Result<bool> {
     sqlx::query(
-        "INSERT INTO main.supervisor_stop_decision(id, decision_id, known_json, stopped)
-         VALUES(1, ?, ?, ?)
+        "INSERT INTO main.supervisor_stop_decision(id, known_json, stops_json) VALUES(1, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
-             decision_id = excluded.decision_id, known_json = excluded.known_json,
-             stopped = excluded.stopped",
+             known_json = excluded.known_json, stops_json = excluded.stops_json",
     )
-    .bind(&decision.id)
     .bind(serde_json::json!(decision.known).to_string())
-    .bind(decision.stopped)
+    .bind(serde_json::json!(decision.stops).to_string())
     .execute(&mut *conn)
     .await?;
-    let moved = if decision.stopped {
+    let moved = if decision.stopped() {
         // When it stopped this computer, by the clock of its other rows.
         sqlx::query("INSERT OR IGNORE INTO main.supervisor_stop(id, stopped_at) VALUES(1, ?)")
             .bind(now_rfc3339())
@@ -198,91 +235,105 @@ async fn keep(conn: &mut SqliteConnection, decision: &OwnerDecision) -> Result<b
 mod tests {
     use super::*;
 
-    fn said(id: &str, stopped: bool, known: &[&str]) -> OwnerDecision {
+    fn counts(of: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        of.iter()
+            .map(|(computer, count)| ((*computer).to_owned(), *count))
+            .collect()
+    }
+
+    fn said(known: &[(&str, u64)], stops: &[(&str, u64)]) -> OwnerDecision {
         OwnerDecision {
-            id: id.to_owned(),
-            known: known.iter().map(|id| (*id).to_owned()).collect(),
-            stopped,
+            known: counts(known),
+            stops: counts(stops),
         }
     }
 
-    /// Whichever side has it, and with every decision either knew kept.
+    /// Whichever side has it, and nothing is said to the owner.
     #[test]
     fn a_decision_said_in_knowledge_of_the_other_wins() {
-        for stopped in [true, false] {
-            let earlier = said("b", !stopped, &["a"]);
-            for known in [&["b", "a"][..], &["c", "b"]] {
-                let later = said("d", stopped, known);
-                for (holders, standbys) in [(&later, &earlier), (&earlier, &later)] {
-                    let (last, overruled) = OwnerDecision::settle(holders, standbys);
-                    assert_eq!((last.id.as_str(), last.stopped), ("d", stopped));
-                    assert!(last.known.contains(&"a".to_owned()));
-                    assert_eq!(overruled, None);
-                }
-            }
+        let stop = said(&[("a", 1)], &[("a", 1)]);
+        let resume = said(&[("a", 1), ("b", 1)], &[]);
+        let again = said(&[("a", 2), ("b", 1)], &[("a", 2)]);
+        for (earlier, later) in [(&stop, &resume), (&resume, &again), (&stop, &again)] {
+            let settled = (later.clone(), None);
+            assert_eq!(OwnerDecision::settle(earlier, later), settled);
+            assert_eq!(OwnerDecision::settle(later, earlier), settled);
+            assert_eq!(OwnerDecision::settle(later, later), settled);
         }
     }
 
     #[test]
     fn a_stop_wins_over_a_resume_said_apart_and_then_knows_it() {
-        for (stop, resume) in [("a", "b"), ("b", "a")] {
-            let stop = said(stop, true, &["before"]);
-            let resume = said(resume, false, &["lifted"]);
-            let (last, overruled) = OwnerDecision::settle(&stop, &resume);
-            assert_eq!(last, said(&stop.id, true, &[&resume.id, "before", "lifted"]));
-            assert_eq!(overruled.as_ref(), Some(&resume.id));
-            assert_eq!(OwnerDecision::settle(&resume, &stop), (last.clone(), overruled));
-            // The computer that said the resume hears it as settled.
-            assert!(last.is_news_to(&resume) && last.is_news_to(&stop));
-            assert_eq!(OwnerDecision::settle(&resume, &last), (last.clone(), None));
-            assert!(!last.is_news_to(&last));
-        }
+        let stop = said(&[("a", 2), ("c", 1)], &[("a", 2)]);
+        let resume = said(&[("a", 1), ("b", 3), ("c", 1)], &[]);
+        let settled = said(&[("a", 2), ("b", 3), ("c", 1)], &[("a", 2)]);
+        let told = Some("b:3".to_owned());
+        assert_eq!(
+            OwnerDecision::settle(&stop, &resume),
+            (settled.clone(), told.clone())
+        );
+        assert_eq!(
+            OwnerDecision::settle(&resume, &stop),
+            (settled.clone(), told)
+        );
+        // The computer that said the resume hears it as settled.
+        assert_eq!(
+            OwnerDecision::settle(&resume, &settled),
+            (settled.clone(), None)
+        );
     }
 
-    /// Two alike said apart end as the same one on both computers, and nobody is told.
+    /// Two alike said apart both count, and nobody is told; a resume lifts the ones it knew.
     #[test]
-    fn two_alike_said_apart_settle_on_one() {
-        for stopped in [true, false] {
-            let (a, b) = (said("a", stopped, &[]), said("b", stopped, &[]));
-            let settled = (said("b", stopped, &["a"]), None);
-            assert_eq!(OwnerDecision::settle(&a, &b), settled);
-            assert_eq!(OwnerDecision::settle(&b, &a), settled);
+    fn a_resume_lifts_only_the_stops_it_knew() {
+        let one = said(&[("a", 1)], &[("a", 1)]);
+        let two = said(&[("b", 1)], &[("b", 1)]);
+        let both = said(&[("a", 1), ("b", 1)], &[("a", 1), ("b", 1)]);
+        assert_eq!(OwnerDecision::settle(&one, &two), (both.clone(), None));
+        assert_eq!(OwnerDecision::settle(&two, &one), (both.clone(), None));
+        let knew_two = said(&[("b", 2)], &[]);
+        let (last, told) = OwnerDecision::settle(&both, &knew_two);
+        assert_eq!(last, said(&[("a", 1), ("b", 2)], &[("a", 1)]));
+        assert_eq!(told.as_deref(), Some("b:2"));
+        let knew_both = said(&[("a", 1), ("b", 1), ("c", 1)], &[]);
+        let settled = (knew_both.clone(), None);
+        assert_eq!(OwnerDecision::settle(&both, &knew_both), settled);
+    }
+
+    /// A stop, a resume that knew it and one that did not: the same comes out whoever meets first.
+    #[test]
+    fn the_order_in_which_copies_meet_does_not_matter() {
+        let copies = [
+            said(&[("a", 1)], &[("a", 1)]),
+            said(&[("b", 1)], &[]),
+            said(&[("a", 1), ("c", 1)], &[]),
+        ];
+        for [x, y, z] in [[0, 1, 2], [0, 2, 1], [1, 2, 0]] {
+            let (met, _) = OwnerDecision::settle(&copies[x], &copies[y]);
+            let (last, _) = OwnerDecision::settle(&met, &copies[z]);
+            assert_eq!(last, said(&[("a", 1), ("b", 1), ("c", 1)], &[]));
         }
     }
 
-    /// A stop without a record counts as said apart from everything that does not name it; only a
+    /// A stop without a record counts as said apart from everything that does not know it; only a
     /// holder that has none lifts it, and an older copy of it does not bring it back.
     #[test]
     fn a_stop_without_a_record_yields_to_who_knew_it_and_to_a_holder_without_one() {
-        let stop = said("stopped_at:t", true, &[]);
+        let stop = said(&[("stopped_at:t", 1)], &[("stopped_at:t", 1)]);
         let nothing = OwnerDecision::default();
-        let resume = said("r", false, &[]);
-        assert!(OwnerDecision::settle(&resume, &stop).0.stopped);
-        assert!(OwnerDecision::settle(&stop, &resume).0.stopped);
+        let resume = said(&[("r", 1)], &[]);
+        assert!(OwnerDecision::settle(&resume, &stop).0.stopped());
+        assert!(OwnerDecision::settle(&stop, &resume).0.stopped());
         assert_eq!(OwnerDecision::settle(&stop, &nothing).0, stop);
         let (lifted, _) = OwnerDecision::settle(&nothing, &stop);
-        assert_eq!(lifted, said("", false, &["stopped_at:t"]));
+        assert_eq!(lifted, said(&[("stopped_at:t", 1)], &[]));
         assert_eq!(OwnerDecision::settle(&stop, &lifted).0, lifted);
         assert_eq!(OwnerDecision::settle(&nothing, &lifted).0, lifted);
-        let recorded = said("s", true, &[]);
+        let recorded = said(&[("s", 1)], &[("s", 1)]);
         assert_eq!(OwnerDecision::settle(&nothing, &recorded).0, recorded);
-    }
-
-    #[tokio::test]
-    async fn a_decision_names_its_parent_and_a_bounded_number_before_it() {
-        let pool = crate::storage::memory().await.unwrap();
-        let mut conn = pool.acquire().await.unwrap();
-        let mut last = OwnerDecision::default();
-        for nth in 0..KNOWN_MAX + 3 {
-            let stopped = nth % 2 == 0;
-            assert!(say(&mut conn, stopped).await.unwrap());
-            let now = read(&mut conn, "main").await.unwrap();
-            assert_eq!(now.stopped, stopped);
-            assert_eq!(now.known.len(), nth.min(KNOWN_MAX));
-            if nth > 0 {
-                assert_eq!(now.known[0], last.id);
-            }
-            last = now;
-        }
+        // Of a recorded one and one without a record, that holder lifts only the latter.
+        let (both, _) = OwnerDecision::settle(&stop, &recorded);
+        let (kept, _) = OwnerDecision::settle(&nothing, &both);
+        assert_eq!(kept.stops, recorded.stops);
     }
 }

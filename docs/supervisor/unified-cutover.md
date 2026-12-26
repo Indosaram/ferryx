@@ -641,12 +641,14 @@ own database, which the refused import never touched. A standby that is blocked 
 `HUB_STOPPED`, `CHECKPOINT_MISSING`, `CHECKPOINT_STALE`, `LEASE_HELD` or the relay's refusal
 code. Nothing forces a takeover automatically.
 
-Your last "stop everything" or "resume" is kept on every computer of the bot. Each one names those
-known where it was said, so a "resume" said to a computer that knew the stop lifts it everywhere,
-whatever the clocks of the computers show. When you said "stop everything" to one computer and
-"resume" to another while they were out of reach of each other, nothing tells which came last:
-everything stays stopped, and the supervisor tells you once that you may say "resume" again. The
-same holds for a stop recorded by an older Ferryx, which does not name what it knew.
+Your last "stop everything" or "resume" is kept on every computer of the bot. Each computer counts
+the ones said to it and passes on the highest count it knows of every other, so a "resume" said to a
+computer that knew the stop lifts it everywhere, whatever the clocks of the computers show and
+however long one of them was off. A "resume" lifts only the stops known where it was said. When you
+said "stop everything" to one computer and "resume" to another while they were out of reach of each
+other, nothing tells which came last: everything stays stopped, and the supervisor tells you once
+that you may say "resume" again. The same holds for a stop recorded by an older Ferryx, which does
+not count them.
 
 An old holder that comes back (after sleep or a network cut) finds another machine holding the
 lease and becomes standby; every send it had queued is rejected with `STALE_SUPERVISOR_FENCE`.

@@ -499,7 +499,7 @@ async fn the_owners_stop_is_taken_from_a_standby_and_shown_to_the_others() {
     publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
     let server = DaemonServer::new();
     let before = supervisor_snapshot(server.remote_state()).await;
-    assert_eq!(before["ownerStop"]["stopped"], false);
+    assert_eq!(before["ownerStop"]["stops"], json!({}));
 
     let mut observation = json!(said);
     observation["kind"] = json!(holder_events::OWNER_DECISION);
@@ -571,7 +571,7 @@ async fn a_stop_an_older_holder_cannot_lift_names_the_computer_to_update() {
     assert_eq!(reads(closed).await, (false, None));
     let told = reads(older).await.1.expect("the owner is told");
     assert!(told.contains("Laptop B"), "{told}");
-    let updated = json!({"id": "", "known": [], "stopped": false});
+    let updated = json!({"known": {}, "stops": {}});
     assert_eq!(reads(json!({ "ownerStop": updated })).await, (true, None));
     let handed = hosts.sent.lock().last().unwrap().1.clone();
     assert_eq!(handed["kind"], holder_events::OWNER_DECISION);

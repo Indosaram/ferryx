@@ -273,7 +273,7 @@ pub fn current() -> Pinning {
 /// keeps scheduled jobs of this machine from running.
 pub async fn held_by_stop(pool: &SqlitePool, pinning: &Pinning) -> Result<bool> {
     let last = crate::supervisor::owner_commands::stop_state(pool).await?;
-    if !last.stopped || !last.recorded() {
+    if !last.recorded_stop() {
         return Ok(false);
     }
     Ok(sqlx::query_scalar(
@@ -381,9 +381,9 @@ pub async fn record_import_source(
 
 /// What a staged import gets before it becomes this machine's hub database, once its copy `pool`
 /// is opened and migrated. `previous` is the database it replaces: this machine's run state, its
-/// own jobs the holder does not know yet, its deletions and the owner's stop or resume are taken
-/// from it ([`merge_database`] with the replaced database as the run-state authority). Unpinned
-/// rows stay unpinned: only the lease settles them.
+/// own jobs the holder does not know yet, its deletions and the owner's stop or
+/// resume are taken from it ([`merge_database`] with the replaced database as the run-state
+/// authority). Unpinned rows stay unpinned: only the lease settles them.
 pub async fn settle_opened(
     pool: &SqlitePool,
     previous: Option<&Path>,
@@ -671,6 +671,10 @@ async fn merge_attached(
     let definitions = authority == Authority::Definitions;
     if definitions {
         crate::spend_guard::release_resumed(conn).await?;
+    } else {
+        if table_exists(conn, "other", "supervisor_computer").await? {
+            owner_decision::keep_computer(conn).await?;
+        }
     }
     if let Some(decision) = others_decision(conn).await? {
         let merged = owner_decision::merge(conn, &decision, definitions).await?;
@@ -1321,6 +1325,31 @@ mod tests {
             }
             crate::storage::close_fully(&pool).await;
         }
+    }
+
+    /// After a take-over this machine counts its decisions under its own name still, not under the
+    /// one of the holder whose database it runs on.
+    #[tokio::test]
+    async fn a_take_over_keeps_the_name_this_computer_counts_under() {
+        use crate::supervisor::owner_commands::{resume, stop_all, stop_state};
+        let dir = ScratchDir::new();
+        let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+        stop_all(&previous).await.unwrap();
+        let mut expected = stop_state(&previous).await.unwrap().known;
+        crate::storage::close_fully(&previous).await;
+        let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+        stop_all(&live).await.unwrap();
+        for count in expected.values_mut() {
+            *count += 1;
+        }
+        expected.extend(stop_state(&live).await.unwrap().known);
+        settle_opened(&live, Some(&previous_path), &Pinning::of(Some("m-s")))
+            .await
+            .unwrap();
+        assert!(resume(&live).await.unwrap());
+        let last = stop_state(&live).await.unwrap();
+        assert_eq!((last.stopped(), last.known), (false, expected));
+        crate::storage::close_fully(&live).await;
     }
 
     /// The relay's lease answer survives a restart of the daemon (it is in the database).

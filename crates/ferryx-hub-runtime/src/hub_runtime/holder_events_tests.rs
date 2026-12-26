@@ -470,7 +470,7 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
         hosts: &hosts,
         account: &account,
     };
-    let stop = json!({"id": "stop-1", "known": [], "stopped": true});
+    let stop = json!({"known": {"pro": 1}, "stops": {"pro": 1}});
     let answers = |snapshot: Value| hosts.replies.lock().push_back(Ok(snapshot));
 
     // A holder of an older build says nothing of it.
@@ -504,7 +504,10 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
         } else {
             resume(&pool).await.unwrap();
         }
-        let theirs = json!({"id": "theirs", "known": [], "stopped": !stopped});
+        let mut theirs = stop.clone();
+        if stopped {
+            theirs["stops"] = json!({});
+        }
         answers(json!({ "ownerStop": theirs }));
         agree_on_owner_stop(&pool, &route, || true).await.unwrap();
         assert!(is_stopped(&pool).await.unwrap());

@@ -864,7 +864,7 @@ async fn keep_line(conn: &mut sqlx::SqliteConnection, key: &str, text: &str) -> 
     Ok(kept.rows_affected() > 0)
 }
 
-/// Tells the owner that his "resume" with the id `resume` did not count. Wake the scheduler once
+/// Tells the owner that his "resume" named `resume` did not count. Wake the scheduler once
 /// `conn`'s transaction is committed.
 pub(crate) async fn tell_resume_overruled(
     conn: &mut sqlx::SqliteConnection,
