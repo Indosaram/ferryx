@@ -1,6 +1,6 @@
 //! Desktop daemon reverse tunnel client.
 //!
-//! Counterpart to [`crate::remote::relay_server`]: this is the piece that
+//! Counterpart to `ferryx-relay`: this is the piece that
 //! runs *on the desktop daemon*. It holds a long-lived outbound WebSocket
 //! connection to a `ferryx-relay` instance's `/tunnel/control` endpoint,
 //! authenticated with the daemon's Machine Token. Whenever the relay
@@ -402,7 +402,7 @@ fn jittered(backoff: Duration, rng: &mut impl Rng) -> Duration {
 
 /// Notification pushed down the control channel when a client asks to open
 /// a new session against this daemon. Mirrors
-/// [`crate::remote::relay_server::IncomingSessionNotice`] - kept as a
+/// [`ferryx_remote_core::relay_protocol::IncomingSessionNotice`] - kept as a
 /// separate type here (rather than a shared import) so this module only
 /// depends on the wire shape, not the server's internal types.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1311,7 +1311,7 @@ impl RelayClient {
                     }
                     if let Ok(delivery) = serde_json::from_str::<AccountGrantOfferDelivery>(&text) {
                         if delivery.machine_id == self.machine_id {
-                            let now = crate::account::store::now_secs();
+                            let now = ferryx_foundation::util::now_secs();
                             let auth = self.auth.clone();
                             let envelope = delivery.envelope;
                             let signature = delivery.account_signature;
@@ -1655,7 +1655,7 @@ async fn answer_challenge(
                 challenge
                     .audience
                     .as_deref()
-                    .unwrap_or(crate::remote::relay_server::LEGACY_CONTROL_AUDIENCE),
+                    .unwrap_or(ferryx_remote_core::relay_protocol::LEGACY_CONTROL_AUDIENCE),
                 &challenge.nonce,
                 challenge.timestamp,
             )
@@ -1742,16 +1742,7 @@ pub fn is_insecure_relay_allowed() -> bool {
         || crate::remote::security_settings::insecure_relay_env_enabled()
 }
 
-pub fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
-    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-        return ip.is_loopback();
-    }
-    false
-}
+pub use ferryx_remote_core::relay_url::{is_loopback_host, live_relay_url, RETIRED_RELAY_ORIGIN};
 
 pub fn is_rfc1918_private_host(host: &str) -> bool {
     let clean_host = host.trim_matches(|c| c == '[' || c == ']');
@@ -1852,21 +1843,6 @@ pub fn fallback_relay_urls_from(value: Option<&str>) -> Vec<String> {
 
 pub fn fallback_relay_urls_from_env() -> Vec<String> {
     fallback_relay_urls_from(std::env::var(RELAY_FALLBACK_URLS_ENV).ok().as_deref())
-}
-
-/// The retired public relay hostname. Pairings and daemon configs saved before the move to
-/// relay.ferryx.dev still carry it (host ids embed it), and it no longer resolves to a relay.
-pub const RETIRED_RELAY_ORIGIN: &str = "https://relay.checka.cc";
-
-/// Rewrites a URL on the retired relay origin to the same path on the current default relay,
-/// leaving every other URL untouched. Stored ids keep the old origin; only connections move.
-pub fn live_relay_url(url: &str) -> std::borrow::Cow<'_, str> {
-    match url.strip_prefix(RETIRED_RELAY_ORIGIN) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            std::borrow::Cow::Owned(format!("{}{rest}", crate::remote::state::DEFAULT_RELAY_URL))
-        }
-        _ => std::borrow::Cow::Borrowed(url),
-    }
 }
 
 /// Control-socket non-loopback local IP paired with a monotonic switch counter. The counter
@@ -2090,7 +2066,7 @@ fn ws_bridge_target_allowed(target: &str) -> bool {
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
-    if !crate::remote::relay_server::valid_socket_target(path)
+    if !ferryx_remote_core::relay_protocol::valid_socket_target(path)
         || path
             .rsplit('/')
             .next()
@@ -3840,7 +3816,7 @@ mod tests {
 
     #[tokio::test]
     async fn control_upgrade_header_ignored_by_legacy_relay_contract() {
-        use crate::remote::relay_server::IncomingSessionNotice;
+        use ferryx_remote_core::relay_protocol::IncomingSessionNotice;
         // A notice from a relay that predates the field means "no ws bridge".
         let legacy: SessionRequest =
             serde_json::from_str(r#"{"session_id":"s1","opaque":false}"#).unwrap();

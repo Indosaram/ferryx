@@ -57,17 +57,7 @@ pub fn mask_token(token: &str) -> String {
     format!("{prefix}…{suffix}")
 }
 
-/// Constant-time byte-slice comparison to avoid timing side-channels on Bearer auth.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = u8::from(a.len() != b.len());
-    for i in 0..max_len {
-        let ab = if i < a.len() { a[i] } else { 0 };
-        let bb = if i < b.len() { b[i] } else { 0 };
-        diff |= ab ^ bb;
-    }
-    diff == 0
-}
+pub use ferryx_foundation::util::constant_time_eq;
 
 /// Resolve the MCP config path inside `base_dir`, honoring dev vs prod separation.
 pub fn mcp_config_path_in_dir(base_dir: &Path, is_dev: bool) -> PathBuf {
@@ -248,23 +238,6 @@ mod tests {
         assert_eq!(t1.len(), 64);
         assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(t1, t2);
-    }
-
-    #[test]
-    fn constant_time_eq_checks_value_and_length() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secrex"));
-        assert!(!constant_time_eq(b"secret", b"secret1"));
-        assert!(!constant_time_eq(b"", b"a"));
-        assert!(constant_time_eq(b"", b""));
-    }
-
-    #[test]
-    fn constant_time_eq_rejects_length_diff_multiple_of_256() {
-        let short = vec![0u8; 4];
-        let long = vec![0u8; 4 + 256];
-        assert!(!constant_time_eq(&short, &long));
-        assert!(!constant_time_eq(&long, &short));
     }
 
     #[test]

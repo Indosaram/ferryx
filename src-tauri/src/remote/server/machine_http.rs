@@ -2,60 +2,9 @@
 
 use super::*;
 
-pub(in crate::remote) fn machine_error(status: StatusCode, code: &str) -> Response {
-    use crate::remote::machine_protocol::{ErrorEnvelope, MachineError};
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorEnvelope {
-            error: MachineError {
-                code: code.into(),
-                message: code.into(),
-                retryable: matches!(
-                    code,
-                    "TIMEOUT"
-                        | "HOST_UNAVAILABLE"
-                        | "MACHINE_SERVICE_UNAVAILABLE"
-                        | "RATE_LIMITED"
-                        | "CAPACITY_EXCEEDED"
-                ),
-                request_id: uuid::Uuid::new_v4().to_string(),
-                details: serde_json::Map::new(),
-            },
-        }),
-    )
-        .into_response()
-}
-
-pub(in crate::remote) fn machine_error_with_details(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-    details: serde_json::Map<String, serde_json::Value>,
-) -> Response {
-    use crate::remote::machine_protocol::{ErrorEnvelope, MachineError};
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorEnvelope {
-            error: MachineError {
-                code: code.into(),
-                message: message.into(),
-                retryable: matches!(
-                    code,
-                    "TIMEOUT"
-                        | "HOST_UNAVAILABLE"
-                        | "MACHINE_SERVICE_UNAVAILABLE"
-                        | "RATE_LIMITED"
-                        | "CAPACITY_EXCEEDED"
-                ),
-                request_id: uuid::Uuid::new_v4().to_string(),
-                details,
-            },
-        }),
-    )
-        .into_response()
-}
+pub(in crate::remote) use ferryx_remote_core::machine_http::{
+    machine_error, machine_error_with_details,
+};
 
 pub(crate) fn machine_terminal_ready(state: &RemoteGatewayState) -> bool {
     state.machine_services.as_ref().is_some_and(|services| {

@@ -10,14 +10,15 @@ use crate::remote::protocol::{
     SupervisorBotDelete, SupervisorBotOutcome, SupervisorBotRequest, SupervisorLeaseAcquire,
     SupervisorLeaseOutcome, SupervisorLeaseRelease, SupervisorLeaseRequest,
 };
-use crate::remote::relay_server::tests::{RelayMachine, ReleaseFault};
 use crate::supervisor_checkpoint as cp;
 use crate::supervisor_final_release as final_release;
 use ferryx_hub::supervisor_home::{load_supervisors_in, save_supervisors_in, SupervisorId};
+use relay_machine::{RelayMachine, ReleaseFault};
 use rusqlite::OptionalExtension;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+mod relay_machine;
 mod takeover;
 
 fn bot(id: &str) -> SupervisorId {

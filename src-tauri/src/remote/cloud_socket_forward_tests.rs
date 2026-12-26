@@ -29,7 +29,7 @@ use crate::remote::attach_client::{
 use crate::remote::attach_crypto::{WebSocketByteStream, MAX_ATTACH_FRAME};
 use crate::remote::attach_identity::AttachIdentity;
 use crate::remote::machine_input_fixture::Fixture;
-use crate::remote::relay_server::{relay_router, RelayState};
+use ferryx_relay::relay_server::{relay_router, RelayState};
 use crate::remote::session_transport::{
     establish_session, proxy_secure_to_gateway, SessionTransport,
 };
