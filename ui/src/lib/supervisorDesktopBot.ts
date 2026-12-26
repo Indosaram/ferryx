@@ -38,9 +38,8 @@ export const REMOTE_BOT_REFRESH_MS = 5_000;
 
 const botsCommand = (request: unknown) => invoke<unknown>("cmd_supervisor_bots", { request });
 
-export const desktopBotDirectory: BotDirectory = {
+const desktopBotDirectory: BotDirectory = {
   async list() {
-    if (!isTauri()) return null;
     return parseBotsView(await botsCommand({ action: "list" }));
   },
   async run(action) {
@@ -63,7 +62,6 @@ export const desktopBotDirectory: BotDirectory = {
     return botWorkOf(await sharedPanelRead(bot.id), Date.now());
   },
   subscribe(onChange) {
-    if (!isTauri()) return () => undefined;
     let stop: (() => void) | null = null;
     let disposed = false;
     listen(SUPERVISOR_CHANGED_EVENT, () => onChange()).then(
@@ -79,6 +77,9 @@ export const desktopBotDirectory: BotDirectory = {
     };
   },
 };
+
+/** The bots of this computer's daemon; null outside the desktop app, which has none to ask. */
+export const desktopBots = (): BotDirectory | null => (isTauri() ? desktopBotDirectory : null);
 
 /** Where one bot's supervisor panel reads and writes. */
 export type DesktopBotSources = {
