@@ -14,8 +14,8 @@ use sqlx::SqlitePool;
 use super::store::{self, JobRow, Origin};
 use super::tools::{self, JobKind, SecretaryCall, INVALID, MAX_CALENDAR_DAYS};
 use super::Deps;
-use crate::meta::mhc_supervisor::WorkToolRejection;
 use crate::supervisor::admission::ActorContext;
+use crate::supervisor::work_call::WorkToolRejection;
 
 /// No calendar is connected, or none can take the write.
 pub const CALENDAR_UNAVAILABLE: &str = "SECRETARY_CALENDAR_UNAVAILABLE";
@@ -458,7 +458,7 @@ mod tests {
     fn actor(message_id: &str, body: &str) -> ActorContext {
         ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::Desktop,
+            source_adapter: ChannelProvider::DESKTOP,
             source_message_id: message_id.into(),
             source_body: body.into(),
             original_body: None,
@@ -733,20 +733,20 @@ mod tests {
 
     #[test]
     fn the_engine_parser_routes_secretary_actions_here() {
-        let parsed = crate::meta::mhc_supervisor::parse_work_call(&json!({
+        let parsed = crate::supervisor::work_call::parse_work_call(&json!({
             "action": "supervisor_remind",
             "payload": { "text": "tea", "inSeconds": 60 },
         }))
         .unwrap();
         assert_eq!(
             parsed,
-            crate::meta::mhc_supervisor::WorkToolCall::Secretary(SecretaryCall::Remind {
+            crate::supervisor::work_call::WorkToolCall::Secretary(SecretaryCall::Remind {
                 text: "tea".into(),
                 at: None,
                 in_seconds: Some(60),
             })
         );
-        let refused = crate::meta::mhc_supervisor::parse_work_call(&json!({
+        let refused = crate::supervisor::work_call::parse_work_call(&json!({
             "action": "calendar_list",
             "payload": { "days": 90 },
         }))

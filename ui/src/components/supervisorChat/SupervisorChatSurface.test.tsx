@@ -125,6 +125,7 @@ function harnessView(id: string, name: string, defaultModel: string, models: Har
   return {
     id,
     name,
+    label: name,
     kind: id === "codex" ? "codex" : "claude_code",
     command: id,
     args: [],
@@ -353,6 +354,25 @@ describe("SupervisorChatSurface", () => {
     expect(screen.queryByTestId("chat-composer-attach-note")).toBeNull();
   });
 
+  it("lets the supervisor take images before its models are listed", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [{ ...harnessView("mhc", "Supervisor", "", []), kind: "mhc", defaultModel: null }];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "mhc" } });
+    fake.calls.splice(0);
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    typeAndSend("what is this");
+
+    expect(await screen.findByText("echo: what is this")).toBeInTheDocument();
+    expect(sends(fake)[0].input.attachments).toHaveLength(1);
+    expect(sends(fake)[0].input.modelOverride ?? null).toBeNull();
+  });
+
   it("retries a refused send with the same requestId", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");
@@ -402,6 +422,7 @@ describe("SupervisorChatSurface", () => {
   it("names the turn's harness, model, machine, BYOK status and duration in the stamp pill", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");
+    fake.state.harnesses.push(harnessView("claude", "Claude Code", "claude-sonnet-5", []));
     fake.state.turns.push(
       turn({ turnId: "turn-a1", threadId: "thr-a", role: "user", content: "status?" }),
       turn({ turnId: "turn-a2", threadId: "thr-a", role: "assistant", content: "All green.", stamp: STAMP, stampId: "stamp-1", durationMs: 1500 }),
@@ -438,7 +459,8 @@ describe("SupervisorChatSurface", () => {
   });
 
   it("falls back to the CLI and drops the duration on a compact pill", () => {
-    render(<RuntimeStampPill stamp={{ ...STAMP, model: null, byok: { provider: null, envVar: null, configured: false } }} compact />);
+    render(<RuntimeStampPill stamp={{ ...STAMP, model: null, byok: { provider: null, envVar: null, configured: false } }} harnesses={[]} compact />);
+    expect(screen.getByTestId("runtime-stamp-pill")).toHaveTextContent("claude code");
     const pill = screen.getByTestId("runtime-stamp-pill");
     expect(pill.dataset.compact).toBe("true");
     expect(pill).toHaveTextContent("claude 2.1.0");

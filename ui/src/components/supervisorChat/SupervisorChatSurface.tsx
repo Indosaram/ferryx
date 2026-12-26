@@ -871,6 +871,9 @@ export function SupervisorChatSurface({
     selectedId === null ? defaultHarness : detail ? (harnesses.find((harness) => harness.id === detail.thread.harnessId) ?? null) : null;
   const threadAccess = selectedId === null ? defaultHarness?.permissionMode : detail?.thread.permissionMode;
   const accessMode: PermissionMode = accessByThread[threadKey] ?? threadAccess ?? "supervised";
+  // Only the choices the thread's harness takes, when the hub says which.
+  const takenModes = threadHarness?.permissionModes ?? [];
+  const accessModes = takenModes.length > 0 ? OFFERED_ACCESS_MODES.filter((mode) => takenModes.includes(mode)) : OFFERED_ACCESS_MODES;
   // The thread keeps its stored mode (no op changes it); a different choice rides on every send.
   const accessKnown = threadAccess !== undefined || accessByThread[threadKey] !== undefined;
   const permissionOverride = selectedId !== null && accessKnown && accessMode !== threadAccess ? accessMode : null;
@@ -880,6 +883,8 @@ export function SupervisorChatSurface({
   const threadModel = hubModel ?? harnessModels(threadHarness)[0]?.id ?? null;
   const modelId = modelByThread[threadKey] ?? threadModel;
   const composerModel = harnessModels(threadHarness).find((model) => model.id === modelId) ?? null;
+  // The supervisor answers for its own model when the hub has not listed it yet.
+  const imagesAccepted = composerModel?.images ?? threadHarness?.kind === "mhc";
   const nextModelOverride = (key: string) => modelByThread[key] ?? (hubModel === null ? modelId : null);
 
   // Sent-turn preview URLs live while viewing the thread they were sent in, and are revoked on thread switch or unmount.
@@ -1095,7 +1100,7 @@ export function SupervisorChatSurface({
       });
       return;
     }
-    if (staged.length > 0 && !composerModel?.images) return;
+    if (staged.length > 0 && !imagesAccepted) return;
     const imageIds = staged.map((image) => image.id);
     const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
     const sentFrom = threadKey;
@@ -1182,10 +1187,10 @@ export function SupervisorChatSurface({
 
   const cycleAccessMode = useCallback(() => {
     if (readOnly) return;
-    const idx = OFFERED_ACCESS_MODES.indexOf(accessMode);
-    const next = OFFERED_ACCESS_MODES[(idx + 1) % OFFERED_ACCESS_MODES.length] ?? "supervised";
+    const idx = accessModes.indexOf(accessMode);
+    const next = accessModes[(idx + 1) % accessModes.length] ?? "supervised";
     setAccessByThread((current) => ({ ...current, [threadKey]: next }));
-  }, [accessMode, readOnly, threadKey]);
+  }, [accessMode, accessModes, readOnly, threadKey]);
 
   const stageFiles = useCallback(
     (files: readonly File[]) => {
@@ -1499,7 +1504,6 @@ export function SupervisorChatSurface({
   const efforts = composerModel?.efforts ?? [];
   const shownEffort = efforts.length > 1 ? resolveEffort(composerModel, effortByThread[threadKey] ?? null) : null;
   const hasImages = images.length > 0;
-  const imagesAccepted = composerModel?.images === true;
   const modelName = composerModel?.name ?? modelId ?? "This model";
   const access = ACCESS_MODES[accessMode];
   const AccessIcon = accessMode === "full_access" ? ShieldAlert : Shield;
@@ -1604,7 +1608,7 @@ export function SupervisorChatSurface({
                   ) : null}
                   {turn.stamp ? (
                     <div className="pt-0.5">
-                      <RuntimeStampPill stamp={turn.stamp} durationMs={turn.durationMs} compact={mobile} />
+                      <RuntimeStampPill stamp={turn.stamp} harnesses={harnesses} durationMs={turn.durationMs} compact={mobile} />
                     </div>
                   ) : null}
                 </div>
@@ -2048,7 +2052,7 @@ export function SupervisorChatSurface({
           : "w-full rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
       )}
     >
-      {OFFERED_ACCESS_MODES.map((mode) => {
+      {accessModes.map((mode) => {
         const Icon = mode === "full_access" ? ShieldAlert : Shield;
         const checked = mode === accessMode;
         return (

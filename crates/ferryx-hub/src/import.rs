@@ -1022,7 +1022,7 @@ mod tests {
         let hub = crate::hub::Hub::open(
             crate::config::HubConfig {
                 database_path: Some(dest_path),
-                owner_slack_id: Some("UOWNER".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER")]),
                 ..crate::config::HubConfig::default()
             },
             std::sync::Arc::new(crate::agent_control::RecordingControl::default()),

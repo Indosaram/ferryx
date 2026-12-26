@@ -30,7 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ferryx_hub::harness::HarnessKind;
 use ferryx_hub::supervisor_home::SupervisorId;
 use ferryx_hub::sync::{AgentMemoryRow, RowOutcome};
 use ferryx_hub::usage::sha256_hex;
@@ -368,7 +367,7 @@ impl ClaudePort {
 #[async_trait]
 impl AgentMemoryPort for ClaudePort {
     fn harness(&self) -> &'static str {
-        HarnessKind::ClaudeCode.as_str()
+        "claude_code"
     }
 
     async fn status(&self) -> Result<(), PortError> {

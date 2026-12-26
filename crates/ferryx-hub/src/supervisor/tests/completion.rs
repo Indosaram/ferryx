@@ -61,7 +61,9 @@ const DEADLINE: Duration = Duration::from_secs(10);
 pub(super) const ASSESS_COMPLETE: &str = r#"{"gaps":[],"decision":{"decision":"complete"}}"#;
 const ASSESS_CONTINUE: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"verify.sh failed"}],"decision":{"decision":"continue","instruction":"fix result.txt and rerun verify.sh","gap_ids":["g1"],"expected_change":"verify.sh exits 0","verification":"git:clean"}}"#;
 /// A continue whose instruction asks for an operation the baseline grant withholds.
-const ASSESS_PUSH: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"not on origin"}],"decision":{"decision":"continue","instruction":"push the fix to origin main","gap_ids":["g1"],"expected_change":"pushed","verification":"git:clean"}}"#;
+const ASSESS_PUSH: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"not on origin"}],"decision":{"decision":"continue","instruction":"push the fix to origin main","gap_ids":["g1"],"expected_change":"pushed","verification":"git:clean","operations":["push"]}}"#;
+/// Forbids the push instead of needing it.
+const ASSESS_NO_PUSH: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r1"],"summary":"not committed"}],"decision":{"decision":"continue","instruction":"commit the fix, do not push it","gap_ids":["g1"],"expected_change":"committed","verification":"git:clean"}}"#;
 /// Cites the check Ferryx ran from r1's verifier.
 pub(super) const CONVERGED: &str =
     r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["git:clean","sig:req:r1"]}]}"#;
@@ -141,7 +143,7 @@ pub(super) async fn owner_pool() -> SqlitePool {
 fn actor(message_id: &str) -> ActorContext {
     ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         source_body: BODY.into(),
         original_body: None,
@@ -696,6 +698,36 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     );
     assert!(model.prompts().is_empty(), "nothing graded");
 
+    // A program whose output was fixed at admission is the work itself: it runs as it is now.
+    let product = r#"{"kind":"command","argv":["sh","check.sh"],"stdout_regex":"^READY$"}"#;
+    let mut requirement = contract_of(&pool, &lane)
+        .await
+        .unwrap()
+        .unwrap()
+        .requirements[0]
+        .clone();
+    requirement.verifier = product.into();
+    let requirements = [requirement];
+    let unpinned = crate::goals::evidence::unpinned_verifiers(&pool, &lane, None, &requirements)
+        .await
+        .unwrap();
+    assert!(unpinned.is_empty(), "{unpinned:?}");
+    for (output, passed) in [("echo WRONG", false), ("echo READY", true)] {
+        std::fs::write(repo.0.join("check.sh"), output).unwrap();
+        let bundle = crate::goals::evidence::collect_for_run(
+            &pool,
+            idle_control().as_ref(),
+            &lane,
+            None,
+            None,
+            &requirements,
+        )
+        .await
+        .unwrap();
+        let reference = format!("sig:req:{}", requirements[0].id);
+        assert_eq!(bundle.get(&reference).unwrap().passed, Some(passed));
+    }
+
     // No admitted revision at all: the original verify.sh is not run as the worker left it.
     let unpinned = crate::goals::evidence::unpinned_verifiers(
         &pool,
@@ -1020,9 +1052,27 @@ async fn a_verifier_failure_runs_a_correction_without_the_owner_and_stops_at_the
     assert!(reflections >= 1, "the unconverged goal is reflected on");
 }
 
-/// A corrective instruction that names a withheld operation is held for the owner.
+/// A corrective instruction that only mentions a withheld operation goes to the worker.
 #[tokio::test]
-async fn a_correction_naming_a_withheld_operation_waits_for_the_owner() {
+async fn a_correction_forbidding_a_push_is_not_held() {
+    let pool = owner_pool().await;
+    let (goal, lane) = admit(&pool, "m-1", None).await;
+    let control = idle_control();
+    let dispatch = dispatcher(&pool, control.clone(), PANE);
+    dispatch.drain().await;
+    let _repo = use_clean_repo(&pool, &lane, "NOT READY").await;
+    settle(&pool, PANE, 1_000).await;
+    completion_scheduler(&pool, ScriptedModel::new(&[ASSESS_NO_PUSH]), control)
+        .tick(epoch())
+        .await
+        .unwrap();
+    let (state, detail) = goal_state(&pool, &goal).await;
+    assert_eq!(state, RunState::Ready, "{detail}");
+}
+
+/// A corrective instruction that needs a withheld operation is held for the owner.
+#[tokio::test]
+async fn a_correction_needing_a_withheld_operation_waits_for_the_owner() {
     let pool = owner_pool().await;
     let (goal, lane) = admit(&pool, "m-1", None).await;
     let control = idle_control();
@@ -1107,10 +1157,13 @@ async fn a_goal_the_verifier_completes_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("completed: Write result.txt\n"),
+        reports[0].starts_with("완료: Write result.txt\n"),
         "{reports:?}"
     );
-    assert!(reports[0].contains(VERIFIED), "{reports:?}");
+    assert!(
+        reports[0].contains("모든 요구사항을 직접 확인"),
+        "{reports:?}"
+    );
 }
 
 /// The cron goal's exemption from the unsent-work check is scoped to cron goals: an ordinary
@@ -1186,7 +1239,7 @@ async fn a_goal_the_verifier_holds_for_the_owner_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("needs owner: Write result.txt\n"),
+        reports[0].starts_with("확인 필요: Write result.txt\n"),
         "{reports:?}"
     );
     assert!(reports[0].contains(GRANT_EXCEEDED), "{reports:?}");
@@ -1877,7 +1930,7 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("needs owner: Write result.txt\n"),
+        reports[0].starts_with("확인 필요: Write result.txt\n"),
         "{reports:?}"
     );
     assert!(
@@ -2434,11 +2487,11 @@ impl ModelTurn for CancelledModel {
     async fn complete_typed(
         &self,
         _prompt: &str,
-        _context: crate::meta::mhc_fault::TurnContext,
+        _context: crate::supervisor::fault::TurnContext,
         _deadline: Option<std::time::Duration>,
-    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
-        Err(crate::meta::mhc_fault::TurnFault::Supervisor(
-            crate::meta::mhc_fault::SupervisorFault::Cancelled,
+    ) -> std::result::Result<String, crate::supervisor::fault::TurnFault> {
+        Err(crate::supervisor::fault::TurnFault::Supervisor(
+            crate::supervisor::fault::SupervisorFault::Cancelled,
         ))
     }
 }
@@ -2590,11 +2643,11 @@ impl ModelTurn for LostTaskModel {
     async fn complete_typed(
         &self,
         _prompt: &str,
-        _context: crate::meta::mhc_fault::TurnContext,
+        _context: crate::supervisor::fault::TurnContext,
         _deadline: Option<std::time::Duration>,
-    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
-        Err(crate::meta::mhc_fault::TurnFault::Supervisor(
-            crate::meta::mhc_fault::SupervisorFault::task_lost("the turn's task ended"),
+    ) -> std::result::Result<String, crate::supervisor::fault::TurnFault> {
+        Err(crate::supervisor::fault::TurnFault::Supervisor(
+            crate::supervisor::fault::SupervisorFault::task_lost("the turn's task ended"),
         ))
     }
 }
@@ -3421,12 +3474,18 @@ async fn turn_limit_hurts_latest_settled_turn_without_double_counting_rollup() {
     assert_settling_turn_outcome(false).await;
 }
 
-/// A worker that commits after its grading converged has unsent work when the window closes:
+/// A worker that may push and commits after its grading converged has unsent work when the window closes:
 /// the unpushed commit refuses the close and the goal goes back to its worker.
 #[tokio::test]
 async fn an_unpushed_commit_after_the_claim_blocks_the_close() {
     let pool = owner_pool().await;
     let (goal, lane) = admit(&pool, "m-1", None).await;
+    sqlx::query("UPDATE supervisor_goals SET operation_grant = ? WHERE goal_id = ?")
+        .bind(r#"["edit","test","commit","push"]"#)
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
     let control = idle_control();
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let repo = use_clean_repo(&pool, &lane, "READY").await;

@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::lanes::runner::LaneRunner;
 use crate::lanes::state::{self, transition, LaneStatus};
 use crate::supervisor::admission;
+use crate::supervisor::core_tools;
 use crate::supervisor::request;
 use crate::supervisor::ChannelProvider;
 use crate::tracker::Tracker;
@@ -125,15 +126,71 @@ impl From<&str> for RpcError {
     }
 }
 
+/// The stdio server of one core turn: the supervisor tools its `credential` grants and nothing
+/// else. It holds no database; the running hub answers every call over `route`.
+pub async fn serve_core(route: Arc<dyn OwnerRoute>, credential: String) -> Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(&line) {
+            // A JSON-RPC notification (no id) is never answered.
+            Ok(request) if request.get("id").is_none() => continue,
+            Ok(request) => dispatch_core(route.as_ref(), &credential, &request).await,
+            Err(error) => {
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":error.to_string()}})
+            }
+        };
+        stdout.write_all(response.to_string().as_bytes()).await?;
+        stdout.write_all(b"\n").await?;
+        stdout.flush().await?;
+    }
+    Ok(())
+}
+
+/// One request of [`serve_core`].
+pub async fn dispatch_core(route: &dyn OwnerRoute, credential: &str, request: &Value) -> Value {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let forward = |tool: Option<&str>, arguments: &Value| {
+        route.forward(core_tools::envelope(credential, tool, arguments))
+    };
+    let result = match request.get("method").and_then(Value::as_str).unwrap_or("") {
+        "initialize" => Ok(initialized()),
+        "tools/list" => forward(None, &Value::Null).await,
+        "tools/call" => {
+            let name = request.pointer("/params/name").and_then(Value::as_str);
+            let arguments = request.pointer("/params/arguments").unwrap_or(&Value::Null);
+            forward(Some(name.unwrap_or("")), arguments)
+                .await
+                .map(|value| json!({"content":[{"type":"text","text": value.to_string()}]}))
+        }
+        method => Err(request::RequestFailure::new(
+            "INVALID_REQUEST",
+            format!("unknown method {method}"),
+        )),
+    };
+    match result {
+        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Err(failure) => json!({"jsonrpc":"2.0","id":id,"error":
+            {"code": -32000, "message": format!("{}: {}", failure.code, failure.message)}}),
+    }
+}
+
+fn initialized() -> Value {
+    json!({
+        "protocolVersion": "2024-11-05",
+        "serverInfo": {"name": "ferryx-hub", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": {"tools": {}}
+    })
+}
+
 pub async fn dispatch(context: &McpContext, request: &Value) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "serverInfo": {"name": "ferryx-hub", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": {"tools": {}}
-        })),
+        "initialize" => Ok(initialized()),
         "tools/list" => Ok(json!({"tools": tool_list()})),
         "tools/call" => {
             let name = request
@@ -315,7 +372,7 @@ pub(crate) fn tool_list() -> Vec<Value> {
         ),
         (
             "supervisor.request",
-            "Send owner work and owner decisions to the unified supervisor (owner meta-agent channel only). action=submit with payload {request: the owner's exact words, work: {title, instruction, requirements, projectId?, hostId?, kind?, cwd?, operations?, turnLimit?}} admits one goal in a single transaction and returns the persisted receipt; the hub daemon then starts the worker. Only an outcome of admitted or awaiting_owner means work is registered. action=message with payload {text, work?} is conversation unless work is attached. action=adopt with payload {laneKey, projectId?, hostId?, requirements?} adopts one legacy lane explicitly, keeping its mode and remaining budget. operations lists what the work needs (edit, test, commit, push, publish, spend, destructive): only declared operations are granted, so omitting it makes the request read-only, and anything beyond edit, test and commit holds the goal for the owner. Goal actions need goalId and expectedRevision (a stale revision is REVISION_CONFLICT): correct {text, requirements?}, pause {reason?}, resume {}, cancel {reason?}, approve {} (releases an awaiting_owner hold under the existing grant, never widens it), resolve_delivery {outcome: delivered|not_delivered} (the owner's answer to a delivery_uncertain goal: delivered grades the run without resending, not_delivered queues the same instruction as a new dispatch; the uncertain one is never resent), depend {childGoalId} or {eventKey}. teach {text} and forget {memoryId} reach supervisor memory (MEMORY_* when unavailable). Goal and memory actions are refused from inside a Ferryx pane.",
+            "Send owner work and owner decisions to the unified supervisor (owner meta-agent channel only). action=submit with payload {request: the owner's exact words, work: {title, instruction, requirements, projectId?, hostId?, kind?, cwd?, operations?, turnLimit?}} admits one goal in a single transaction and returns the persisted receipt; the hub daemon then starts the worker. Add payload parts [{key, title, requirements, checks?, after?, writeScope?, harness?}] only when the command holds independent pieces separate workers can do (never for one piece, or steps that edit the same files in turn): work is then the parent that checks the combined result, every part requirement states a runnable check, after names other keys, and the whole plan is stored or nothing is. Submit unrelated commands as separate submits. correct with payload {text, parts: [keys]} reaches only those parts; pause, resume and cancel of the parent apply to its parts. Only an outcome of admitted or awaiting_owner means work is registered. action=message with payload {text, work?} is conversation unless work is attached. action=adopt with payload {laneKey, projectId?, hostId?, requirements?} adopts one legacy lane explicitly, keeping its mode and remaining budget. operations lists what the work needs (edit, test, commit, push, publish, spend, destructive): only declared operations are granted, so omitting it makes the request read-only, and anything beyond edit, test and commit holds the goal for the owner. Goal actions need goalId and expectedRevision (a stale revision is REVISION_CONFLICT): correct {text, requirements?}, pause {reason?}, resume {}, cancel {reason?}, approve {} (releases an awaiting_owner hold under the existing grant, never widens it), resolve_delivery {outcome: delivered|not_delivered} (the owner's answer to a delivery_uncertain goal: delivered grades the run without resending, not_delivered queues the same instruction as a new dispatch; the uncertain one is never resent), depend {childGoalId} or {eventKey}. teach {text} and forget {memoryId} reach supervisor memory (MEMORY_* when unavailable). Goal and memory actions are refused from inside a Ferryx pane.",
             schema(
                 json!({"requestId": request_id, "projectId": {"type": "string"},
                 "goalId": {"type": "string"}, "expectedRevision": {"type": "integer"},
@@ -359,7 +416,7 @@ pub(crate) fn tool_list() -> Vec<Value> {
             "chat.reply",
             "Submit a report through the owner reporting gate. Admission is not a delivery receipt. Use a stable topic and factual state for repeated reports.",
             schema(
-                json!({"platform": {"type": "string", "enum": ["slack", "discord"]}, "channelId": {"type": "string"},
+                json!({"platform": {"type": "string", "enum": crate::chat::adapter::ADAPTERS.iter().map(|adapter| adapter.id()).collect::<Vec<_>>()}, "channelId": {"type": "string"},
                 "userId": {"type": "string"}, "text": {"type": "string"},
                 "topic": {"type": "string"}, "state": {"type": "string"}}),
                 &["channelId", "text", "topic", "state"],
@@ -967,7 +1024,7 @@ async fn call_standard_tool(
             let platform = args
                 .get("platform")
                 .and_then(Value::as_str)
-                .unwrap_or("slack");
+                .unwrap_or_else(|| crate::chat::adapter::default_home().id());
             let channel = required(args, "channelId")?;
             let user = args.get("userId").and_then(Value::as_str).unwrap_or("");
             let text = required(args, "text")?;
@@ -1284,7 +1341,7 @@ async fn supervisor_request(
         .map_err(|error| format!("{}: {error}", error.code()))?;
     let request_context = request::RequestContext {
         principal: owner,
-        adapter: ChannelProvider::Mcp,
+        adapter: ChannelProvider::MCP,
         channel_binding_id: None,
         control: None,
         memory: None,

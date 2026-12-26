@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::admission::{ActorContext, AdmissionError, SubmitWork};
+use super::orchestration::PlanPart;
 use super::{ChannelProvider, SupervisorError};
 use crate::storage::WriteTx as _;
 
@@ -29,6 +30,9 @@ pub struct QuestionOption {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuestionDraft {
     pub work: SubmitWork,
+    /// The parts the work is split into; empty for a single goal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PlanPart>,
     pub supervisor_id: String,
     pub owner_principal: String,
     pub adapter: ChannelProvider,
@@ -95,8 +99,6 @@ pub async fn ask(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    // A new open question keeps the lead awake.
-    crate::meta::mhc_supervisor::poke_installed_lead();
     let message = render(&question_id, &draft.missing, options, None);
     Ok((question_id, message))
 }
@@ -514,19 +516,24 @@ async fn settle_source(
         .await?;
     }
     if ended != TurnEnded::RunsAgain {
-        reopen_answer(conn, source).await?;
+        reopen_answer(conn, source, ended).await?;
     }
     Ok(())
 }
 
 /// Opens the question the message `source` answered, unless its work was admitted or moved to a
-/// question that message asked.
-async fn reopen_answer(conn: &mut SqliteConnection, source: &str) -> sqlx::Result<()> {
+/// question that message asked. A completed turn took the answer to a question of the core.
+async fn reopen_answer(
+    conn: &mut SqliteConnection,
+    source: &str,
+    ended: TurnEnded,
+) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE supervisor_questions
             SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
                 answered_option = NULL
           WHERE status = 'answered' AND answered_by = ?1
+            AND NOT (?2 AND missing = ?3)
             AND NOT EXISTS (
                 SELECT 1 FROM supervisor_requests r
                  WHERE r.owner_principal = supervisor_questions.owner_principal
@@ -537,6 +544,8 @@ async fn reopen_answer(conn: &mut SqliteConnection, source: &str) -> sqlx::Resul
                    AND json_extract(next.draft_json, '$.asked_by') = ?1)",
     )
     .bind(source)
+    .bind(ended == TurnEnded::Completed)
+    .bind(CORE_QUESTION)
     .execute(conn)
     .await?;
     Ok(())
@@ -560,7 +569,7 @@ pub async fn withdraw(
                 .execute(&mut *tx)
                 .await?;
         }
-        reopen_answer(&mut tx, &source_of(actor)).await?;
+        reopen_answer(&mut tx, &source_of(actor), TurnEnded::Cut).await?;
         tx.commit().await
     }
     .await;
@@ -623,7 +632,6 @@ impl Conversation {
     /// The conversation of the Slack scope `key` in `thread_id` of `channel_id`. The thread
     /// under a question of a direct message is that direct message: the owner is told to answer
     /// there, and may as well answer below it. Every other thread is a conversation of its own.
-    #[cfg(feature = "hub-slack")]
     pub(crate) async fn slack(
         pool: &SqlitePool,
         owner: &str,
@@ -647,7 +655,7 @@ impl Conversation {
             None
         };
         Ok(Self {
-            adapter: ChannelProvider::Slack,
+            adapter: ChannelProvider::SLACK,
             channel_id: channel_id.to_owned(),
             thread_id: asked_in.unwrap_or_else(|| thread_id.to_owned()),
             key,
@@ -655,7 +663,6 @@ impl Conversation {
     }
 
     /// The thread a question asked in this conversation is recorded under.
-    #[cfg(feature = "hub-slack")]
     pub(crate) fn thread_id(&self) -> &str {
         &self.thread_id
     }
@@ -919,7 +926,6 @@ pub(crate) async fn remember_message(
 
 /// Whether a reply to `reference`, or a message in that thread, replies to `question_id` or to a
 /// question whose answer led to it.
-#[cfg(feature = "hub-slack")]
 pub(crate) async fn replies_to(
     pool: &SqlitePool,
     question_id: &str,
@@ -966,12 +972,7 @@ async fn mark_answered(
     .bind(option_id)
     .execute(pool)
     .await?;
-    if changed.rows_affected() != 1 {
-        return Ok(false);
-    }
-    // An answered question no longer keeps the lead awake.
-    crate::meta::mhc_supervisor::poke_installed_lead();
-    Ok(true)
+    Ok(changed.rows_affected() == 1)
 }
 
 /// Marks the project question `question_id` answered when `actor`'s message named `project_id` in
@@ -1006,13 +1007,14 @@ pub(crate) async fn answer_in_words(
 /// goal. That build recorded no source, so the turn, run again, would be refused as stale. Such a
 /// question is one a message of its chat, admitted before the answer, may have answered: the
 /// message still has a turn to run and no goal, and no message of that platform admitted a goal
-/// since the answer. An answer this build recorded is never touched. Idempotent; only the hub
+/// since the answer. An answer this build recorded is never touched, and neither is a question of
+/// the core, which any message of its chat closes. Idempotent; only the hub
 /// that runs owner requests may call it, so no turn of an older hub is between the two steps.
 pub async fn reopen_unsourced(pool: &SqlitePool) -> sqlx::Result<u64> {
     let opened = sqlx::query(
         "UPDATE supervisor_questions
             SET status = 'open', answered_at = NULL
-          WHERE status = 'answered' AND answered_by IS NULL
+          WHERE status = 'answered' AND answered_by IS NULL AND missing <> ?
             AND EXISTS (
                 SELECT 1 FROM owner_answer_obligations o
                  WHERE (o.adapter = supervisor_questions.adapter
@@ -1035,9 +1037,74 @@ pub async fn reopen_unsourced(pool: &SqlitePool) -> sqlx::Result<u64> {
                    AND r.source_adapter = supervisor_questions.adapter
                    AND julianday(r.created_at) >= julianday(supervisor_questions.answered_at))",
     )
+    .bind(CORE_QUESTION)
     .execute(pool)
     .await?;
     Ok(opened.rows_affected())
+}
+
+/// The `missing` of a question the core itself asked. Its answer goes back to the core's thread
+/// as a message; no work waits for it.
+pub(crate) const CORE_QUESTION: &str = "core";
+
+/// Whether the core itself asked `question_id`.
+pub(super) async fn is_core(pool: &SqlitePool, question_id: &str) -> Result<bool, AdmissionError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_questions WHERE question_id = ? AND missing = ?)",
+    )
+    .bind(question_id)
+    .bind(CORE_QUESTION)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The core's question `actor`'s message answers by the rule of [`bind`], and what it picked: an
+/// option's name or the owner's own words. The question is marked answered by that message, so a
+/// run of it again finds the same one and its number answers no older question.
+pub(crate) async fn answer_core(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &Conversation,
+    reference: Option<&Reference>,
+    unnamed: bool,
+) -> Result<Option<(String, String)>, AdmissionError> {
+    let question_id = match answered_by(pool, actor).await? {
+        Some(question_id) => question_id,
+        None => match bind(pool, actor, conversation, reference, unnamed).await? {
+            Some(bound) => bound.question_id,
+            None => return Ok(None),
+        },
+    };
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT draft_json, options_json FROM supervisor_questions
+          WHERE question_id = ? AND owner_principal = ? AND missing = ?",
+    )
+    .bind(&question_id)
+    .bind(&actor.principal)
+    .bind(CORE_QUESTION)
+    .fetch_optional(pool)
+    .await?;
+    let Some((draft, options)) = row else {
+        return Ok(None);
+    };
+    let unreadable =
+        |error: serde_json::Error| AdmissionError::Store(SupervisorError::Invalid(error.to_string()));
+    let draft: QuestionDraft = serde_json::from_str(&draft).map_err(unreadable)?;
+    let options: Vec<QuestionOption> = serde_json::from_str(&options).map_err(unreadable)?;
+    let answer = answer_text(&question_id, &options, &actor.source_body);
+    let picked = exact_option(&options, &answer).map_or(answer.clone(), |it| it.name.clone());
+    sqlx::query(
+        "UPDATE supervisor_questions
+            SET status = 'answered', answered_at = ?, answered_by = ?, answered_body = ?
+          WHERE question_id = ? AND status = 'open'",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(source_of(actor))
+    .bind(&actor.source_body)
+    .bind(&question_id)
+    .execute(pool)
+    .await?;
+    Ok(Some((draft.work.title, picked)))
 }
 
 /// Answers the owner's open question `question_id` with `answer_text`: an option number, an

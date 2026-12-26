@@ -128,9 +128,13 @@ pub async fn confirm(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // The run queue stops a hub run when it hears of the pause.
+    context.runtime.changes().announce(&goal.goal_id);
     if let (Some(control), Some(binding)) = (&context.control, binding) {
         if let Some(session_id) = binding.provider_session_id {
-            if goal.run_state == RunState::Running {
+            if goal.run_state == RunState::Running
+                && !super::run_queue::is_run_thread(pool, &session_id).await?
+            {
                 if let Err(error) = control
                     .execute(
                         Some(&binding.host_id),

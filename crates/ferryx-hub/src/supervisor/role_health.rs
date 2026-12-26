@@ -40,7 +40,7 @@ pub const ROLES: [&str; 4] = ["conversation", "decision", "convergence", "owner_
 /// Consecutive failed calls (since the role's last success) that make a role failing.
 pub const FAILING_AFTER: i64 = 3;
 /// Outcomes that say nothing about the model: the owner or the hub ended the turn.
-pub const IGNORED_OUTCOMES: [&str; 1] = ["MHC_CANCELLED"];
+pub const IGNORED_OUTCOMES: [&str; 2] = ["cancelled", "MHC_CANCELLED"];
 /// Status code of a failing role, in the style of the readiness codes.
 pub const ROLE_FAILING: &str = "SUPERVISOR_ROLE_FAILING";
 /// `hub_meta` key prefix of the last owner alert about a role: the value is

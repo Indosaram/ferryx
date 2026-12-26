@@ -29,10 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use super::memory::{IngestOutcome, OwnerMemory};
 use super::memory_import::looks_like_secret;
 use super::reference_docs::keywords;
 use super::SupervisorError;
-use crate::meta::mhc_supervisor::{IngestOutcome, OwnerMemory};
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// Provenance state of an owner message waiting for the next digest.
@@ -43,6 +43,11 @@ pub const SOURCE_AGENT_MEMORY: &str = "omo-memory";
 pub const SOURCE_OWNER: &str = "owner";
 /// Row source of a fact a digest turn returned.
 pub const SOURCE_DIGEST: &str = "digest";
+/// Row source of what was imported once from the retired engine's private memory; the mirror
+/// never removes it.
+pub const SOURCE_ENGINE_IMPORT: &str = "engine-import";
+/// `hub_meta` key prefix of a forgotten memory id.
+const FORGOTTEN_PREFIX: &str = "supervisor_owner_memory_forgotten:";
 /// Call cause of a digest turn, so its cost is attributable in `supervisor_model_calls`.
 pub const DIGEST_CAUSE: &str = "owner_memory_digest";
 /// Longest stored text, in characters; longer text is cut.
@@ -56,6 +61,8 @@ pub const MAX_DIGEST_CHARS: usize = 24_000;
 const MAX_DIGEST_FACTS: usize = 20;
 /// `hub_meta` key of the fingerprint of the last mirrored agent-memory pass.
 const MIRROR_KEY: &str = "supervisor_owner_memory_mirror";
+/// `hub_meta` key set once the retired engine's memory was imported.
+const ENGINE_IMPORT_KEY: &str = "supervisor_owner_memory_engine_import";
 /// `hub_meta` key of a pending digest request ([`request_digest`]).
 const DIGEST_REQUEST_KEY: &str = "supervisor_owner_memory_digest_requested";
 /// `hub_meta` key of the digest state ([`DigestState`]).
@@ -200,10 +207,11 @@ where
     } else {
         source_ref
     };
-    sqlx::query(
+    let stored = sqlx::query(
         "INSERT INTO supervisor_owner_memory(memory_id, kind, text, source, source_ref, project_id,
             keywords, created_at, seen_at)
-         VALUES(?,?,?,?,?,?,?,?,?)
+         SELECT ?,?,?,?,?,?,?,?,?
+          WHERE NOT EXISTS (SELECT 1 FROM hub_meta WHERE key = ?)
          ON CONFLICT(memory_id) DO UPDATE SET seen_at = excluded.seen_at",
     )
     .bind(&id)
@@ -215,9 +223,108 @@ where
     .bind(keywords(&text).join(" "))
     .bind(now)
     .bind(now)
+    .bind(format!("{FORGOTTEN_PREFIX}{id}"))
     .execute(executor)
     .await?;
-    Ok(Some(id))
+    Ok((stored.rows_affected() > 0).then_some(id))
+}
+
+/// Removes one memory and keeps it from being stored again. `Some(true)` when it was removed,
+/// `Some(false)` when it had been forgotten before, `None` when it never existed.
+pub async fn forget(pool: &SqlitePool, id: &str) -> Result<Option<bool>, SupervisorError> {
+    let key = format!("{FORGOTTEN_PREFIX}{id}");
+    let mut tx = pool.begin_write().await?;
+    let removed = sqlx::query("DELETE FROM supervisor_owner_memory WHERE memory_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    if removed {
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&key)
+        .bind(now_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    }
+    let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM hub_meta WHERE key = ?")
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(known.map(|_| removed))
+}
+
+/// Lifts a suppression: the owner teaches the text again.
+pub async fn allow_again(pool: &SqlitePool, text: &str) -> Result<(), SupervisorError> {
+    sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+        .bind(format!("{FORGOTTEN_PREFIX}{}", memory_id(text)))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Stored rows newest first, at most `limit`: `(memory_id, kind, text)`.
+pub async fn newest(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<(String, String, String)>, SupervisorError> {
+    Ok(sqlx::query_as(
+        "SELECT memory_id, kind, text FROM supervisor_owner_memory
+          ORDER BY created_at DESC, memory_id LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Imports the retired engine's private memory once. Reads nothing back from the files and is
+/// safe to repeat: a memory is stored once per text, and a completed import is recorded. Returns
+/// the rows taken over, or `None` when the import had already run or there was nothing to read.
+pub async fn import_engine_memory(
+    pool: &SqlitePool,
+    files: &[MirrorFile],
+) -> Result<Option<usize>, SupervisorError> {
+    let done: Option<i64> = sqlx::query_scalar("SELECT 1 FROM hub_meta WHERE key = ?")
+        .bind(ENGINE_IMPORT_KEY)
+        .fetch_optional(pool)
+        .await?;
+    if done.is_some() || files.is_empty() {
+        return Ok(None);
+    }
+    let now = now_rfc3339();
+    let mut imported = HashSet::new();
+    let mut tx = pool.begin_write().await?;
+    for file in files {
+        for paragraph in &file.paragraphs {
+            let item = NewMemory {
+                kind: file.kind,
+                text: paragraph,
+                source: SOURCE_ENGINE_IMPORT,
+                source_ref: &file.path,
+                project_id: None,
+            };
+            if let Some(id) = remember_on(&mut *tx, item, &now).await? {
+                // A paragraph the mirror already held becomes permanent too.
+                sqlx::query("UPDATE supervisor_owner_memory SET source = ? WHERE memory_id = ?")
+                    .bind(SOURCE_ENGINE_IMPORT)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                imported.insert(id);
+            }
+        }
+    }
+    sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING")
+        .bind(ENGINE_IMPORT_KEY)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(imported.len()))
 }
 
 /// Stores one row ([`remember_on`]); returns whether it is new.

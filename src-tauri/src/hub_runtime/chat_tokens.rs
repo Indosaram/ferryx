@@ -42,8 +42,7 @@ type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// The hashes of the chat tokens `lookup` resolves, as the connectors read them, grouped by
 /// platform: a platform's tokens are claimed together.
 fn configured(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<Claim>> {
-    chat_gate::PLATFORMS
-        .into_iter()
+    chat_gate::platforms()
         .map(|platform| {
             chat_gate::secrets_of(platform)
                 .filter_map(lookup)
@@ -124,9 +123,7 @@ fn unconfirmed(platform: &str, bot: &SupervisorId) -> String {
 }
 
 fn platform_name(platform: &str) -> Option<&'static str> {
-    chat_gate::PLATFORMS
-        .into_iter()
-        .find(|name| *name == platform)
+    chat_gate::platforms().find(|name| *name == platform)
 }
 
 /// One bot's tokens and its home. Everything a round reads comes from here, never from the bot
@@ -532,7 +529,7 @@ pub(super) async fn start_warnings() -> Vec<String> {
 /// Claims the Telegram token about to be saved. It adds only that claim, so a refusal changes
 /// nothing; the saving command records the confirmation itself, under its claims lock.
 async fn claim_saved(bot: &SupervisorId, transport: &Transport, sha256: String) -> Value {
-    let token = Claim::new(chat_gate::TELEGRAM, sha256);
+    let token = Claim::new(ferryx_hub::chat::telegram::PLATFORM, sha256);
     match claim(transport, bot, &[token], None).await {
         Answer::Ok(_) => json!({"status": "ok"}),
         Answer::InUse(conflict) => json!({
@@ -625,7 +622,9 @@ pub(super) fn save_telegram(
     match ask(sha256.clone()) {
         Asked::Refused(refusal) => return Err(format!("{refusal}; nothing was stored")),
         Asked::Unanswered => return write().map(Saved::Inactive),
-        Asked::Confirmed => claims.tokens.push(Claim::new(chat_gate::TELEGRAM, sha256)),
+        Asked::Confirmed => claims
+            .tokens
+            .push(Claim::new(ferryx_hub::chat::telegram::PLATFORM, sha256)),
         Asked::Unchecked => claims.unchecked = true,
     }
     chat_gate::store_claims(&bot_home, &claims).map_err(|error| error.to_string())?;

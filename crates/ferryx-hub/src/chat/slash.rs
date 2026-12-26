@@ -291,12 +291,7 @@ async fn steer(
     let prompt = format!("[Steering] {}", text.trim());
     #[cfg(feature = "hub-slack")]
     if let Some(config) = super::slack_turn::installed() {
-        // The owner's turns are the supervisor's: his guidance never steers or starts an omo turn.
-        if super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await {
-            return Ok(SlashReply::private(
-                super::slack_supervisor::OWNER_SLASH_NOTICE,
-            ));
-        }
+        let owner = super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await;
         let target = match live_turn_target(invocation, key) {
             Ok(Some(target)) => target,
             Ok(None) if invocation.is_dm() || invocation.thread_ts.is_some() => key.storage_key(),
@@ -307,16 +302,18 @@ async fn steer(
                 )))
             }
         };
-        if let Some((thread_id, turn_id)) = super::turns::ids(&target) {
-            let omo = config.omo.clone();
-            match crate::meta::omo_client::steer(&omo, &thread_id, &turn_id, &prompt).await {
-                Ok(true) => {
+        // Only the owner steers his own turn: guidance from anybody else would act with his rights.
+        let running = super::turns::thread(&target).filter(|(_, owners)| owner || !owners);
+        if let (Some((thread, _)), Some(core)) =
+            (running, crate::supervisor::core_agent::installed())
+        {
+            match core.host().steer(&thread, &prompt).await {
+                Ok(()) => {
                     return Ok(SlashReply::private(format!(
                         "🎯 Steering guidance applied to the running turn: `{text}`"
                     )))
                 }
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "turn/steer failed; queuing a new turn"),
+                Err(error) => tracing::warn!(%error, "steer failed; queuing a new turn"),
             }
         }
         let session = SessionKey::from_storage_key(&target)
@@ -333,10 +330,7 @@ async fn steer(
             dm: false,
             bot_user: String::new(),
         };
-        let pool = env.pool.clone();
-        super::slack::spawn_carrying_test_api(async move {
-            super::slack_turn::handle(&config, &pool, admitted).await;
-        });
+        start_turn(config, env.pool.clone(), admitted, owner);
         return Ok(SlashReply::private(format!(
             "🎯 Steering guidance queued: `{text}`"
         )));
@@ -355,6 +349,24 @@ async fn steer(
     Ok(SlashReply::private(format!(
         "🎯 Steering guidance applied to the running turn: `{text}`"
     )))
+}
+
+/// Starts the turn a slash command asks for: the owner's in his supervisor conversation,
+/// anybody else's as a restricted turn.
+#[cfg(feature = "hub-slack")]
+fn start_turn(
+    config: std::sync::Arc<super::slack_turn::SlackTurnConfig>,
+    pool: SqlitePool,
+    admitted: super::slack_turn::Admitted,
+    owner: bool,
+) {
+    super::slack::spawn_carrying_test_api(async move {
+        if owner {
+            super::slack_turn::run_dashboard_turn(&pool, admitted.key, admitted.text).await;
+        } else {
+            super::slack_turn::handle(&config, &pool, admitted).await;
+        }
+    });
 }
 
 const THREAD_ROOT_PREFIX: &str = "🧵 *";
@@ -465,7 +477,7 @@ async fn thread(
         if let Some(starter) = message.filter(|text| !text.trim().is_empty()) {
             let Some(config) = super::slack_turn::installed() else {
                 return Ok(SlashReply::public(format!(
-                    "❌ Created thread {link} but could not start a session: mhc RPC is not configured"
+                    "❌ Created thread {link} but could not start a session: Slack turns are not running"
                 )));
             };
             let admitted = super::slack_turn::Admitted {
@@ -480,10 +492,8 @@ async fn thread(
                 dm: false,
                 bot_user: String::new(),
             };
-            let pool = env.pool.clone();
-            super::slack::spawn_carrying_test_api(async move {
-                super::slack_turn::handle(&config, &pool, admitted).await;
-            });
+            let owner = super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await;
+            start_turn(config, env.pool.clone(), admitted, owner);
         }
         Ok(SlashReply::public(format!("🧵 Created thread {link}.")))
     }

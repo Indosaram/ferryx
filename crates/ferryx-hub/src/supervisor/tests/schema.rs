@@ -129,7 +129,7 @@ fn request(fixture: &Fixture, message_id: &str, body: &str) -> AdmitRequest {
     AdmitRequest {
         supervisor_id: fixture.identity.supervisor_id.clone(),
         owner_principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         body: body.into(),
         project_id: fixture.project.project_id.clone(),
@@ -428,7 +428,7 @@ async fn a_replayed_admission_key_returns_the_same_receipt() {
     assert_eq!(ready[0].instruction, BODY);
 
     let mut other_adapter = request(&fixture, "msg-1", BODY);
-    other_adapter.source_adapter = ChannelProvider::Desktop;
+    other_adapter.source_adapter = ChannelProvider::DESKTOP;
     let distinct = admit_request(
         pool,
         &crate::supervisor::SupervisorRuntime::of_test_thread(),
@@ -723,7 +723,8 @@ async fn concurrent_admissions_of_one_request_write_exactly_one_row() {
 #[tokio::test]
 async fn unknown_vocabulary_and_malformed_input_are_refused() {
     assert_vocabulary(RunState::ALL, RunState::as_str);
-    assert_vocabulary(ChannelProvider::ALL, ChannelProvider::as_str);
+    let providers: Vec<ChannelProvider> = ChannelProvider::all().collect();
+    assert_vocabulary(&providers, ChannelProvider::as_str);
     assert_vocabulary(ExecutionKind::ALL, ExecutionKind::as_str);
     assert_vocabulary(DispatchState::ALL, DispatchState::as_str);
     assert_vocabulary(WaitKind::ALL, WaitKind::as_str);
@@ -765,7 +766,6 @@ async fn unknown_vocabulary_and_malformed_input_are_refused() {
         "UPDATE supervisor_goals SET run_state = 'done'",
         "UPDATE supervisor_execution_bindings SET kind = 'ssh'",
         "UPDATE supervisor_dispatches SET state = 'sent'",
-        "UPDATE supervisor_requests SET source_adapter = 'email'",
     ] {
         assert!(sqlx::query(sql).execute(pool).await.is_err(), "{sql}");
     }
@@ -1719,7 +1719,7 @@ async fn a_goal_owner_is_pinned_to_its_supervisor_identity() {
     assert!(foreign_binding.is_err());
 
     let address = ChannelAddress {
-        provider: ChannelProvider::Slack,
+        provider: ChannelProvider::SLACK,
         workspace_id: "T1".into(),
         account_id: "B1".into(),
         channel_id: "D1".into(),
@@ -1789,7 +1789,7 @@ async fn a_local_owner_moves_to_the_slack_owner_with_every_row_that_names_it() {
     .unwrap()
     .receipt;
     let address = ChannelAddress {
-        provider: ChannelProvider::Slack,
+        provider: ChannelProvider::SLACK,
         workspace_id: "T1".into(),
         account_id: "B1".into(),
         channel_id: "C1".into(),
@@ -3479,11 +3479,15 @@ const REBUILT_0074: &[(&str, &str)] = &[
 
 const SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// A hub at migration 0073 with one row in every table 0074 rebuilds, one inbox decision on
-/// the inbox item, and one admitted request bound to the channel binding.
 async fn pre_telegram_hub() -> Fixture {
+    filled_hub(PRE_TELEGRAM_SCHEMA_VERSION).await
+}
+
+/// A hub at `version` with one row in every table 0074 and 0948 rebuild, one inbox decision on
+/// the inbox item, and one admitted request bound to the channel binding.
+async fn filled_hub(version: i64) -> Fixture {
     let pool = bare_memory_pool().await;
-    Migrator::new(SchemaUpTo(PRE_TELEGRAM_SCHEMA_VERSION))
+    Migrator::new(SchemaUpTo(version))
         .await
         .unwrap()
         .run(&pool)
@@ -3696,11 +3700,11 @@ async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() 
     );
     assert_eq!(
         "telegram".parse::<ChannelProvider>().unwrap(),
-        ChannelProvider::Telegram
+        ChannelProvider::TELEGRAM
     );
     assert_eq!(
         "system".parse::<ChannelProvider>().unwrap(),
-        ChannelProvider::System
+        ChannelProvider::SYSTEM
     );
 }
 
@@ -3741,6 +3745,115 @@ async fn a_row_the_widened_checks_still_refuse_fails_0074_without_losing_it() {
         .await,
         0
     );
+}
+
+/// Every table, index and trigger of the rebuilt tables, as its name and owning table.
+async fn schema_objects(pool: &SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')
+         ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn open_harness_kinds_keep_the_saved_agents_and_take_a_new_one() {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(948))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let insert = "INSERT INTO supervisor_harnesses
+        (id, name, kind, command, args_json, default_model, permission_mode, enabled, created_at, updated_at)
+        VALUES (?1, 'Mine', ?2, 'claude', '[\"-p\"]', 'm1', 'plan', 0, 't1', 't2')";
+    let saved =
+        "SELECT id, name, kind, command, args_json, default_model, permission_mode, enabled,
+        created_at, updated_at FROM supervisor_harnesses WHERE id = 'mine'";
+    type Saved = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+    );
+    sqlx::query(insert)
+        .bind("mine")
+        .bind("claude_code")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before: Saved = sqlx::query_as(saved).fetch_one(&pool).await.unwrap();
+
+    crate::storage::migrate(&pool).await.unwrap();
+
+    let after: Saved = sqlx::query_as(saved).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+    sqlx::query(insert)
+        .bind("new")
+        .bind("omp")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messenger() {
+    let fixture = filled_hub(947).await;
+    let pool = &fixture.pool;
+    let supervisor_id = fixture.identity.supervisor_id.clone();
+    let mut ids_before = BTreeMap::new();
+    for (table, key) in REBUILT_0074 {
+        ids_before.insert(*table, rebuilt_ids(pool, table, key).await);
+    }
+    let counts_before = row_counts(pool).await;
+    let sequences_before = sequences(pool).await;
+    let objects_before = schema_objects(pool).await;
+
+    crate::storage::migrate(pool).await.unwrap();
+
+    for (table, key) in REBUILT_0074 {
+        assert_eq!(
+            rebuilt_ids(pool, table, key).await,
+            ids_before[table],
+            "{table}"
+        );
+    }
+    let counts_after = row_counts(pool).await;
+    for (table, rows) in &counts_before {
+        assert_eq!(counts_after.get(table), Some(rows), "{table}");
+    }
+    assert_eq!(sequences(pool).await, sequences_before);
+    let objects_after = schema_objects(pool).await;
+    for object in &objects_before {
+        assert!(objects_after.contains(object), "{object:?} is gone");
+    }
+    let violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+
+    let binding = |n: u8, provider: &str| {
+        format!(
+            "INSERT INTO supervisor_channel_bindings(binding_id, supervisor_id, provider,
+                    channel_id, owner_principal, created_at, updated_at)
+             VALUES('3333333{n}-3333-3333-3333-333333333333', '{supervisor_id}', '{provider}',
+                    'room-{n}', '{OWNER}', 'now', 'now')"
+        )
+    };
+    assert!(accepted(pool, &binding(1, "matrix")).await);
+    assert!(!accepted(pool, &binding(2, "system")).await);
+    assert!(!accepted(pool, &binding(3, "")).await);
 }
 
 /// Migration 0083 gives every existing goal an empty completion judge streak, and writing the

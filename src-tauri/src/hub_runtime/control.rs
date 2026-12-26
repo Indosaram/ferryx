@@ -155,9 +155,9 @@ pub async fn set_lane_paused_gated(
                 ))
             })?;
             let adapter = if by.starts_with("remote:") {
-                ferryx_hub::supervisor::ChannelProvider::Phone
+                ferryx_hub::supervisor::ChannelProvider::PHONE
             } else {
-                ferryx_hub::supervisor::ChannelProvider::Desktop
+                ferryx_hub::supervisor::ChannelProvider::DESKTOP
             };
             let context = RequestContext {
                 principal: owner,
@@ -623,7 +623,7 @@ pub(super) async fn apply_dispatch_action(
         } => {
             let actor = admission::ActorContext {
                 principal: admission::installation_owner(pool).await?,
-                source_adapter: sv::ChannelProvider::Cli,
+                source_adapter: sv::ChannelProvider::CLI,
                 source_message_id: message_id,
                 source_body: body,
                 original_body: None,

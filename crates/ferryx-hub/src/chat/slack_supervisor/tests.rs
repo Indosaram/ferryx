@@ -1,48 +1,75 @@
 use super::*;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
+use serde_json::json;
+
+use super::owner_turn::Conversation;
+use crate::chat::owner_reply::{claims_acceptance, render_reply, stalled_goal, NO_GOAL_NOTICE};
+use crate::chat::work_tools::ChatWorkTools;
+use crate::supervisor::admission::{ActorContext, OwnerChoices, SubmitOutcome};
+use crate::supervisor::app_work::{
+    AppTurnGuard, OwnerChannel, RetryStatus, TurnOrigin, TurnRecord,
+};
+use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest};
+use crate::supervisor::{goal_of, RunState};
+
+use crate::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION};
 use crate::chat::slack::with_test_api;
 use crate::chat::slack_turn::{admit, handle, AllowBots};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
 use crate::lanes::state::{insert_lane, transition as transition_lane, LaneStatus};
-use crate::meta::mhc_supervisor::WorkerPreference;
-use crate::meta::omo_client::OmoClientConfig;
+use crate::supervisor::work_call::WorkerPreference;
 use crate::supervisor::{
     bind_channel, bind_project_host, create_project, ensure_identity, ChannelAddress,
 };
+
+/// Registers the turn of `actor`'s message in the Slack conversation `scope`, as the adapter
+/// does.
+fn slack_turn(
+    scope: &ConversationScope,
+    actor: ActorContext,
+    reference: Option<String>,
+) -> AppTurnGuard {
+    let part = |index| scope.channel_key.split(':').nth(index).unwrap_or_default();
+    AppTurnGuard::begin_from(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        OwnerChannel {
+            channel_key: scope.channel_key.clone().into(),
+            adapter: ChannelProvider::SLACK,
+            owner_authored: true,
+        },
+        &actor.source_message_id,
+        &actor.source_body,
+        actor.channel_binding_id,
+        reference.map(crate::supervisor::questions::Reference::Message),
+        TurnOrigin {
+            principal: Some(actor.principal),
+            source_message_id: Some(actor.source_message_id.clone()),
+            original_body: actor.original_body,
+            project_id: scope.project_id.clone(),
+            thread: Some((part(3).to_owned(), part(4).to_owned())),
+            conversation_id: Some(scope.key()),
+        },
+    )
+}
 
 const OWNER: &str = "slack:T1:UOWNER";
 const WORK: &str = "Create result.txt containing READY. Run the verifier.";
 const CLAIM: &str = "Done, I registered the task and started work.";
 
-fn pinned_capabilities() -> Vec<String> {
-    crate::meta::mhc_profile::PINNED_ENGINE_CAPABILITIES
-        .iter()
-        .map(|capability| (*capability).to_owned())
-        .collect()
-}
-
-/// An engine older than the pinned one: the pinned set without
-/// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`], so it has no tool that sends
-/// `correct`.
-fn older_capabilities() -> Vec<String> {
-    pinned_capabilities()
-        .into_iter()
-        .filter(|name| name != crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY)
-        .collect()
-}
-
 /// The retained conversation as a stand-in: it records every turn and owner-ingest call,
 /// and when `submit` is set it calls the typed `submit` work tool the way the engine does.
 struct FakeConversation {
-    tools: SlackWorkTools,
+    tools: ChatWorkTools,
     submit: bool,
     /// Whether a turn asks for its own status, before any submit.
     status: bool,
-    /// What the engine advertised at its handshake: an older, non-correcting engine's set
-    /// unless the test builds a [`Self::correcting`] one.
-    capabilities: Vec<String>,
+    /// Whether the turn can send a follow-up to running work as a correction, as the core
+    /// does; off unless the test builds a [`Self::correcting`] one.
+    corrects: bool,
     reply: String,
     fail: AtomicBool,
     error: Mutex<Option<String>>,
@@ -56,19 +83,18 @@ struct FakeConversation {
     fail_after: bool,
     turns: AtomicUsize,
     messages: Mutex<Vec<String>>,
-    ingested: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeConversation {
     fn new(pool: &SqlitePool, submit: bool, reply: &str) -> Arc<Self> {
         Arc::new(Self {
-            tools: SlackWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit,
             status: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: reply.into(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -78,30 +104,26 @@ impl FakeConversation {
             fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
-            ingested: Mutex::new(Vec::new()),
         })
     }
 
-    /// A submitting conversation on the pinned engine, which advertises
-    /// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`].
+    /// A submitting conversation that corrects running work with a follow-up.
     fn correcting(pool: &SqlitePool, reply: &str) -> Arc<Self> {
-        let capabilities = pinned_capabilities();
-        assert!(crate::meta::mhc_profile::engine_corrects(&capabilities));
         Arc::new(Self {
-            capabilities,
+            corrects: true,
             ..Arc::into_inner(Self::new(pool, true, reply)).unwrap()
         })
     }
 
     fn with_error(pool: &SqlitePool, error: &str) -> Arc<Self> {
         Arc::new(Self {
-            tools: SlackWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
             status: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(Some(error.to_owned())),
@@ -111,20 +133,19 @@ impl FakeConversation {
             fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
-            ingested: Mutex::new(Vec::new()),
         })
     }
 
     /// A conversation whose turns never finish on their own; `started` fires per turn.
     fn blocking(pool: &SqlitePool, started: Arc<tokio::sync::Notify>) -> Arc<Self> {
         Arc::new(Self {
-            tools: SlackWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
             status: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -134,16 +155,11 @@ impl FakeConversation {
             fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
-            ingested: Mutex::new(Vec::new()),
         })
     }
 
     fn turns(&self) -> usize {
         self.turns.load(Ordering::SeqCst)
-    }
-
-    fn ingested(&self) -> Vec<(String, String)> {
-        self.ingested.lock().unwrap().clone()
     }
 
     fn messages(&self) -> Vec<String> {
@@ -152,7 +168,7 @@ impl FakeConversation {
 }
 
 #[async_trait]
-impl SupervisorConversation for FakeConversation {
+impl Conversation for FakeConversation {
     async fn converse(
         &self,
         scope: &ConversationScope,
@@ -174,7 +190,7 @@ impl SupervisorConversation for FakeConversation {
         if self.status {
             self.tools
                 .handle(WorkToolRequest {
-                    engine_corrects: crate::meta::mhc_profile::engine_corrects(&self.capabilities),
+                    engine_corrects: self.corrects,
                     request_id: "req-0".into(),
                     scope: scope.clone(),
                     turn: Some(turn),
@@ -186,7 +202,7 @@ impl SupervisorConversation for FakeConversation {
         if self.submit {
             self.tools
                 .handle(WorkToolRequest {
-                    engine_corrects: crate::meta::mhc_profile::engine_corrects(&self.capabilities),
+                    engine_corrects: self.corrects,
                     request_id: "req-1".into(),
                     scope: scope.clone(),
                     turn: Some(turn),
@@ -239,14 +255,6 @@ impl SupervisorConversation for FakeConversation {
         Ok(self.reply.clone())
     }
 
-    async fn ingest_owner(&self, source_message_id: &str, text: &str) -> Result<(), String> {
-        self.ingested
-            .lock()
-            .unwrap()
-            .push((source_message_id.to_owned(), text.to_owned()));
-        Ok(())
-    }
-
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
         crate::supervisor::SupervisorRuntime::of_test_thread()
     }
@@ -254,7 +262,6 @@ impl SupervisorConversation for FakeConversation {
 
 fn slack_config(allow_all_users: bool) -> SlackTurnConfig {
     SlackTurnConfig {
-        omo: OmoClientConfig::new("ws://127.0.0.1:9"),
         allowed_users: vec!["UOWNER".into()],
         free_channels: Vec::new(),
         allowed_channels: Vec::new(),
@@ -363,7 +370,7 @@ async fn thread_goal(
         pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: channel.into(),
@@ -377,7 +384,7 @@ async fn thread_goal(
     .unwrap();
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: format!("{channel}/{root}"),
         source_body: WORK.into(),
         original_body: None,
@@ -471,7 +478,7 @@ async fn mention_then_follow_up(
     ts: &str,
 ) -> (Routed, Routed, Calls) {
     let config = slack_config(false);
-    let conversation: Arc<dyn SupervisorConversation> = fake;
+    let conversation: Arc<dyn Conversation> = fake;
     let root_ts = format!("{ts}.000001");
     let root = mention("UOWNER", channel, &root_ts, WORK);
     let follow = thread_message(
@@ -507,26 +514,6 @@ async fn thread_sources(pool: &SqlitePool) -> Vec<String> {
     .fetch_all(pool)
     .await
     .unwrap()
-}
-
-fn engine_health(
-    state: crate::meta::mhc_supervisor::HealthState,
-    drop: Option<&str>,
-) -> crate::meta::mhc_supervisor::SupervisorHealth {
-    crate::meta::mhc_supervisor::SupervisorHealth {
-        state,
-        generation: 1,
-        pid: None,
-        capabilities: crate::meta::mhc_profile::REQUIRED_CAPABILITIES
-            .iter()
-            .filter(|capability| Some(**capability) != drop)
-            .map(|capability| (*capability).to_owned())
-            .collect(),
-        server_version: None,
-        fault: None,
-        detail: None,
-        queued_decisions: 0,
-    }
 }
 
 async fn multi_project_pool() -> (SqlitePool, String, String, String) {

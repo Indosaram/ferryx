@@ -5,10 +5,11 @@
 import { SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY } from "./storageKeys";
 
 export const SETUP_NEXT_ACTIONS = [
-  "enable_engine",
-  "restart_required",
-  "wait_engine",
-  "fix_engine",
+  "unsupported_platform",
+  "wait_core",
+  "sign_in",
+  "fix_core",
+  "choose_model",
   "create_owner",
   "map_projects",
   "cutover",
@@ -20,15 +21,15 @@ export const SETUP_NEXT_ACTIONS = [
 export type SetupNextAction = (typeof SETUP_NEXT_ACTIONS)[number];
 
 export type SetupStatus = {
-  engineEnabled: boolean;
-  engineInstalled: boolean;
-  /** "absent" | "starting" | "ready" | "waiting" | "degraded" | "stopped", or a newer state. */
-  engineState: string;
-  engineFault: { code: string; message: string } | null;
-  /** False when the engine's recorded calls are failing, whatever its own health says. */
+  /** The harness the supervisor core runs on, and whether it can take a turn. */
+  core: { harness: string | null; available: boolean; reason: string | null; fallback: string | null };
+  /** The model chosen for the core; null leaves it to the harness. */
+  coreModel: string | null;
+  modelRequired: boolean;
+  signInRequired: boolean;
+  fault: { code: string; message: string } | null;
+  /** False when the core cannot run or work is stuck. */
   supervisorHealthy: boolean;
-  missingCapabilities: string[];
-  restartRequired: boolean;
   owner: { supervisorId: string; ownerPrincipal: string } | null;
   projects: number;
   intake: {
@@ -116,22 +117,25 @@ function isNextAction(value: unknown): value is SetupNextAction {
 export function normalizeSetupStatus(raw: unknown): SetupStatus | null {
   const value = record(raw);
   if (!value || !isNextAction(value.nextAction)) return null;
-  const fault = record(value.engineFault);
+  const core = record(value.core);
+  const fault = record(value.fault);
   const owner = record(value.owner);
   const intake = record(value.intake);
   const memory = record(value.memoryImport);
   const install = record(value.mhcInstall);
   return {
-    engineEnabled: bool(value.engineEnabled),
-    engineInstalled: bool(value.engineInstalled),
-    engineState: text(value.engineState, "absent") || "absent",
-    engineFault: fault ? { code: text(fault.code), message: text(fault.message) } : null,
+    core: {
+      harness: text(core?.harness) || null,
+      available: bool(core?.available),
+      reason: text(core?.reason) || null,
+      fallback: text(core?.fallback) || null,
+    },
+    coreModel: text(value.coreModel) || null,
+    modelRequired: bool(value.modelRequired),
+    signInRequired: bool(value.signInRequired),
+    fault: fault ? { code: text(fault.code), message: text(fault.message) } : null,
     // An older daemon does not report it: unknown reads as healthy, so it never nags.
     supervisorHealthy: value.supervisorHealthy !== false,
-    missingCapabilities: Array.isArray(value.missingCapabilities)
-      ? value.missingCapabilities.filter((item): item is string => typeof item === "string" && item.length > 0)
-      : [],
-    restartRequired: bool(value.restartRequired),
     owner:
       owner && typeof owner.supervisorId === "string" && owner.supervisorId
         ? { supervisorId: owner.supervisorId, ownerPrincipal: text(owner.ownerPrincipal) }
@@ -201,19 +205,23 @@ function isRolledBack(status: SetupStatus): boolean {
 /** What the setup state means for the person. Unknown (null) never asks for anything. */
 export function readiness(status: SetupStatus | null): SetupReadiness {
   if (!status) return "unknown";
-  // An engine that is on but failing its own calls is blocked, whatever step would come next:
-  // nothing is decided through it until it works again.
+  switch (status.nextAction) {
+    case "unsupported_platform":
+    case "fix_core":
+      return "blocked";
+    case "sign_in":
+    case "choose_model":
+      return "needs_setup";
+  }
+  // A core that is failing its calls is blocked, whatever step would come next: nothing is
+  // decided through it until it works again.
   if (!status.supervisorHealthy) return "blocked";
   switch (status.nextAction) {
     case "none":
       return "ready";
-    case "restart_required":
-    case "wait_engine":
+    case "wait_core":
     case "import_memory":
       return "working";
-    case "fix_engine":
-      return "blocked";
-    case "enable_engine":
     case "create_owner":
     case "map_projects":
     case "adopt":
@@ -243,7 +251,7 @@ function jobs(n: number): string {
   return `${n} earlier job${n === 1 ? "" : "s"}`;
 }
 
-export type SetupChecklistRowId = "engine_on" | "engine_ready" | "owner" | "projects" | "cutover" | "memory" | "earlier_jobs";
+export type SetupChecklistRowId = "core" | "model" | "owner" | "projects" | "cutover" | "memory" | "earlier_jobs";
 
 /** Done, waiting on something, cannot continue, or the one row in progress right now. */
 export type SetupChecklistState = "done" | "pending" | "blocked" | "active";
@@ -259,24 +267,25 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-function engineOnRow(status: SetupStatus): SetupChecklistRow {
-  const base = { id: "engine_on" as const, label: "Engine on" };
-  if (status.restartRequired) {
-    return { ...base, state: status.nextAction === "restart_required" ? "active" : "pending", detail: "Restarting to apply the change" };
+function coreRow(status: SetupStatus): SetupChecklistRow {
+  const base = { id: "core" as const, label: "Supervisor core" };
+  const { harness, available, reason, fallback } = status.core;
+  const answers = fallback ? `; ${fallback} answers meanwhile` : "";
+  if (status.nextAction === "unsupported_platform") {
+    return { ...base, state: "blocked", detail: "No supervisor core can run on this computer" };
   }
-  if (status.engineEnabled && status.engineInstalled) return { ...base, state: "done", detail: "On" };
-  if (status.engineEnabled && !status.engineInstalled) return { ...base, state: "blocked", detail: "Not included in this install" };
-  return { ...base, state: "pending", detail: "Off" };
+  if (status.nextAction === "wait_core") return { ...base, state: "active", detail: "Starting" };
+  if (status.signInRequired) return { ...base, state: "blocked", detail: `Sign in to ${harness}${answers}` };
+  if (!available) return { ...base, state: "blocked", detail: `${reason ?? "Not available"}${answers}` };
+  if (!status.supervisorHealthy) return { ...base, state: "blocked", detail: status.fault?.code || "failing" };
+  return { ...base, state: "done", detail: harness ?? "Ready" };
 }
 
-function engineReadyRow(status: SetupStatus): SetupChecklistRow {
-  const base = { id: "engine_ready" as const, label: "Engine ready" };
-  if (!status.supervisorHealthy) return { ...base, state: "blocked", detail: status.engineFault?.code || "degraded" };
-  if (status.engineState === "ready" && !status.engineFault) return { ...base, state: "done", detail: "Ready" };
-  if (status.engineFault) return { ...base, state: "blocked", detail: status.engineFault.code || status.engineState };
-  if (status.nextAction === "fix_engine") return { ...base, state: "blocked", detail: status.engineState };
-  if (status.nextAction === "wait_engine") return { ...base, state: "active", detail: "Starting" };
-  return { ...base, state: "pending", detail: status.engineEnabled ? status.engineState : "Waits for the engine to be on" };
+function modelRow(status: SetupStatus): SetupChecklistRow {
+  const base = { id: "model" as const, label: "Model" };
+  if (status.modelRequired) return { ...base, state: "blocked", detail: "Choose a model" };
+  if (!status.core.available) return { ...base, state: "pending", detail: status.coreModel ?? "Waits for the core" };
+  return { ...base, state: "done", detail: status.coreModel ?? "The harness's default" };
 }
 
 function cutoverRow(status: SetupStatus): SetupChecklistRow {
@@ -286,7 +295,7 @@ function cutoverRow(status: SetupStatus): SetupChecklistRow {
   // A fresh install has no earlier job runner to stop: open intake is the whole cutover.
   if (unifiedOpen && !legacyHistory) return { ...base, state: "done", detail: "Taking requests" };
   if (origin === "rollback") return { ...base, state: "pending", detail: "Rolled back; it will not cut over on its own" };
-  if (status.autoCutover && !unifiedOpen) return { ...base, state: "pending", detail: "waiting for the engine" };
+  if (status.autoCutover && !unifiedOpen) return { ...base, state: "pending", detail: "waiting for the core" };
   if (unifiedOpen) return { ...base, state: "pending", detail: "The earlier job runner is still on" };
   return { ...base, state: "pending", detail: "Not yet" };
 }
@@ -298,8 +307,8 @@ function cutoverRow(status: SetupStatus): SetupChecklistRow {
  */
 export function setupChecklist(status: SetupStatus): SetupChecklistRow[] {
   const rows: SetupChecklistRow[] = [
-    engineOnRow(status),
-    engineReadyRow(status),
+    coreRow(status),
+    modelRow(status),
     status.owner
       ? { id: "owner", label: "Owner", state: "done", detail: status.owner.ownerPrincipal || status.owner.supervisorId }
       : { id: "owner", label: "Owner", state: "pending", detail: "Not set yet" },
@@ -326,20 +335,42 @@ export function setupChecklist(status: SetupStatus): SetupChecklistRow[] {
 }
 
 function faultDescription(status: SetupStatus): string {
-  const parts: string[] = [];
-  if (status.engineFault?.message) parts.push(status.engineFault.message);
-  if (status.missingCapabilities.length > 0) {
-    parts.push(`The bundled engine is missing: ${status.missingCapabilities.join(", ")}. Update Ferryx to get a newer engine.`);
-  }
-  if (status.engineFault?.code) parts.push(`Fault code: ${status.engineFault.code}`);
-  return parts.length > 0 ? parts.join(" ") : `The engine reports "${status.engineState}". Nothing is decided automatically until it is fixed.`;
+  const parts = [status.fault?.message, status.core.available ? null : status.core.reason];
+  if (status.fault?.code) parts.push(`Fault code: ${status.fault.code}`);
+  return parts.filter(Boolean).join(" ") || "Nothing is decided automatically until it is fixed.";
 }
 
 /** The one thing to tell (and offer) the person for this setup state. */
 export function actionFor(status: SetupStatus): SetupAction {
   const kind = status.nextAction;
+  const harness = status.core.harness ?? "the harness";
+  switch (kind) {
+    case "unsupported_platform":
+      return {
+        kind,
+        label: "The supervisor can't run on this computer",
+        description: `No supervisor core runs here. Run it on a macOS or Linux computer.${status.core.reason ? ` ${status.core.reason}` : ""}`,
+        primary: null,
+      };
+    case "sign_in":
+      return {
+        kind,
+        label: `Sign in to ${harness}`,
+        description: status.core.reason ?? `Sign in to ${harness} on this computer, then check again.`,
+        primary: null,
+      };
+    case "fix_core":
+      return { kind, label: "The supervisor core can't run", description: faultDescription(status), primary: null };
+    case "choose_model":
+      return {
+        kind,
+        label: `Choose a model for ${harness}`,
+        description: "Open the supervisor's orchestration settings and choose a model for the core.",
+        primary: null,
+      };
+  }
   if (!status.supervisorHealthy) {
-    return { kind, label: "The supervisor engine is failing", description: faultDescription(status), primary: null };
+    return { kind, label: "The supervisor is failing", description: faultDescription(status), primary: null };
   }
   if (isRolledBack(status)) {
     return {
@@ -350,29 +381,13 @@ export function actionFor(status: SetupStatus): SetupAction {
     };
   }
   switch (kind) {
-    case "enable_engine":
+    case "wait_core":
       return {
         kind,
-        label: "Turn on the supervisor",
-        description: "The supervisor engine ships with Ferryx but is off. Turning it on keeps your terminals running.",
-        primary: "run_setup",
-      };
-    case "restart_required":
-      return {
-        kind,
-        label: "Restarting the supervisor...",
-        description: "It restarts to pick up its new settings. Your terminals keep running.",
-        primary: null,
-      };
-    case "wait_engine":
-      return {
-        kind,
-        label: "Starting the supervisor engine",
+        label: "Starting the supervisor core",
         description: "This usually takes a few seconds.",
         primary: null,
       };
-    case "fix_engine":
-      return { kind, label: "The supervisor engine needs attention", description: faultDescription(status), primary: null };
     case "create_owner":
       return {
         kind,

@@ -1177,7 +1177,6 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
     holder_link::LINK.note_holder(None);
     let _ = UNSENT_LINES.send_replace(UnsentLines::default());
-    ferryx_hub::meta::mhc_supervisor::clear_installed();
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         forget_cron_pool();
         install_lease_stop(None);
@@ -1755,12 +1754,19 @@ impl Drop for HttpBound {
 }
 
 #[cfg(unix)]
-pub(super) fn live_hub(
+pub(super) async fn live_hub(
     running: bool,
     config: &HubConfig,
     lease: ferryx_hub::control::LiveLease,
-    telegram_setup: &TelegramSetup,
+    pool: &ferryx_hub::goals::SqlitePool,
 ) -> ferryx_hub::control::LiveHub {
+    let channels =
+        ferryx_hub::chat::adapter::health_of_all(&ferryx_hub::chat::adapter::HealthProbe {
+            pool,
+            running,
+            config,
+        })
+        .await;
     ferryx_hub::control::LiveHub {
         running,
         http_addr: config
@@ -1768,25 +1774,7 @@ pub(super) fn live_hub(
             .clone()
             .unwrap_or_else(|| "127.0.0.1:9119".into()),
         http_bound: running && HTTP_BOUND.load(std::sync::atomic::Ordering::SeqCst),
-        #[cfg(feature = "hub-slack")]
-        slack_configured: ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some(),
-        #[cfg(feature = "hub-slack")]
-        slack: Some(ferryx_hub::chat::slack::socket_mode_status()),
-        #[cfg(not(feature = "hub-slack"))]
-        slack_configured: false,
-        #[cfg(not(feature = "hub-slack"))]
-        slack: None,
-        #[cfg(feature = "hub-discord")]
-        discord_configured: ferryx_hub::chat::discord::enabled()
-            && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some(),
-        #[cfg(not(feature = "hub-discord"))]
-        discord_configured: false,
-        telegram_configured: cfg!(feature = "hub-telegram") && telegram_setup.token,
-        telegram_owner: telegram_setup.owner.is_some(),
-        #[cfg(feature = "hub-telegram")]
-        telegram: Some(ferryx_hub::chat::telegram::connector_status()),
-        #[cfg(not(feature = "hub-telegram"))]
-        telegram: None,
+        channels,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         lease: Some(lease),
     }

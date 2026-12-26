@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ferryx_hub::harness::HarnessKind;
 use ferryx_hub::supervisor_home::SupervisorId;
 use ferryx_hub::sync::{AgentMemoryRow, RowOutcome};
 use ferryx_hub::usage::sha256_hex;
@@ -93,7 +92,7 @@ impl CodexPort {
 #[async_trait]
 impl AgentMemoryPort for CodexPort {
     fn harness(&self) -> &'static str {
-        HarnessKind::Codex.as_str()
+        "codex"
     }
 
     async fn status(&self) -> Result<(), PortError> {

@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
-use crate::meta::mhc_fault::SupervisorFault;
-use crate::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError, OwnerMemory};
+use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::memory::{ingest, learns_from, split_task_only, task_only_block};
+use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::request::{handle, RequestContext};
 use crate::supervisor::{bind_project_host, create_project, ensure_identity, ChannelProvider};
 
@@ -212,7 +212,7 @@ async fn source_rows(pool: &SqlitePool) -> Vec<(String, String, String, Option<S
 #[tokio::test]
 async fn teach_is_receipt_backed_with_provenance_and_idempotent_by_source() {
     let fixture = fixture().await;
-    let desktop = context(&fixture, ChannelProvider::Desktop);
+    let desktop = context(&fixture, ChannelProvider::DESKTOP);
     let teach = json!({"requestId": "t1", "action": "teach",
         "payload": {"text": "always run the full test suite before a commit"}});
     let first = handle(&fixture.pool, &desktop, teach.clone())
@@ -260,7 +260,7 @@ async fn teach_is_receipt_backed_with_provenance_and_idempotent_by_source() {
 #[tokio::test]
 async fn a_forgotten_item_is_not_resurrected_by_replaying_its_old_transcript() {
     let fixture = fixture().await;
-    let phone = context(&fixture, ChannelProvider::Phone);
+    let phone = context(&fixture, ChannelProvider::PHONE);
     let text = "deploy on fridays";
     let taught = handle(
         &fixture.pool,
@@ -285,7 +285,7 @@ async fn a_forgotten_item_is_not_resurrected_by_replaying_its_old_transcript() {
         &fixture.pool,
         fixture.memory.as_ref(),
         OWNER,
-        ChannelProvider::Slack,
+        ChannelProvider::SLACK,
         "C1/1700000000.000100",
         None,
         text,
@@ -301,7 +301,7 @@ async fn a_forgotten_item_is_not_resurrected_by_replaying_its_old_transcript() {
         &fixture.pool,
         fixture.memory.as_ref(),
         OWNER,
-        ChannelProvider::Slack,
+        ChannelProvider::SLACK,
         "C1/1700000000.000100",
         None,
         text,
@@ -323,7 +323,7 @@ async fn a_forgotten_item_is_not_resurrected_by_replaying_its_old_transcript() {
 #[tokio::test]
 async fn a_correction_replaces_the_item_and_applies_to_the_project_identity() {
     let fixture = fixture().await;
-    let desktop = context(&fixture, ChannelProvider::Desktop);
+    let desktop = context(&fixture, ChannelProvider::DESKTOP);
     let taught = handle(
         &fixture.pool,
         &desktop,
@@ -370,7 +370,7 @@ async fn a_task_only_exception_is_never_learned_and_is_absent_from_the_next_goal
     );
     assert!(task_only_block(&[]).is_none());
     let fixture = fixture().await;
-    let desktop = context(&fixture, ChannelProvider::Desktop);
+    let desktop = context(&fixture, ChannelProvider::DESKTOP);
     // A teach that is entirely a one-time exception is refused: it is not a memory.
     let refused = handle(
         &fixture.pool,
@@ -385,7 +385,7 @@ async fn a_task_only_exception_is_never_learned_and_is_absent_from_the_next_goal
         &fixture.pool,
         fixture.memory.as_ref(),
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "m1",
         None,
         "prefer small commits\nonce: skip lint",
@@ -397,7 +397,7 @@ async fn a_task_only_exception_is_never_learned_and_is_absent_from_the_next_goal
         &fixture.pool,
         fixture.memory.as_ref(),
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "m2",
         None,
         "just this once: push without review",
@@ -409,13 +409,13 @@ async fn a_task_only_exception_is_never_learned_and_is_absent_from_the_next_goal
 
 #[tokio::test]
 async fn worker_reachable_adapters_never_teach_implicitly() {
-    assert!(learns_from(ChannelProvider::Desktop));
-    assert!(learns_from(ChannelProvider::Phone));
-    assert!(learns_from(ChannelProvider::Slack));
-    assert!(!learns_from(ChannelProvider::Mcp));
-    assert!(!learns_from(ChannelProvider::Cli));
+    assert!(learns_from(ChannelProvider::DESKTOP));
+    assert!(learns_from(ChannelProvider::PHONE));
+    assert!(learns_from(ChannelProvider::SLACK));
+    assert!(!learns_from(ChannelProvider::MCP));
+    assert!(!learns_from(ChannelProvider::CLI));
     let fixture = fixture().await;
-    let mcp = context(&fixture, ChannelProvider::Mcp);
+    let mcp = context(&fixture, ChannelProvider::MCP);
     // A message through MCP (a worker pane's channel) is answered, never learned.
     let answer = handle(
         &fixture.pool,
@@ -437,7 +437,7 @@ async fn worker_reachable_adapters_never_teach_implicitly() {
 #[tokio::test]
 async fn an_owner_message_from_the_desktop_is_learned_once_with_its_provenance() {
     let fixture = fixture().await;
-    let desktop = context(&fixture, ChannelProvider::Desktop);
+    let desktop = context(&fixture, ChannelProvider::DESKTOP);
     let answer = handle(
         &fixture.pool,
         &desktop,
@@ -687,37 +687,29 @@ mod import {
 
     #[tokio::test]
     async fn an_import_that_finds_nothing_still_completes_setup_memory_step() {
-        use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
-        use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-        use crate::supervisor::setup::{set_setup_flags, setup_status, EngineView, NextAction};
+        use crate::supervisor::core_agent::CoreStatus;
+        use crate::supervisor::setup::{set_setup_flags, setup_status, CoreReading, NextAction};
 
         let fixture = fixture().await;
-        let engine = || EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(SupervisorHealth {
-                state: HealthState::Ready,
-                generation: 1,
-                pid: None,
-                capabilities: REQUIRED_CAPABILITIES
-                    .iter()
-                    .map(|c| (*c).to_owned())
-                    .collect(),
-                server_version: None,
-                fault: None,
-                detail: None,
-                queued_decisions: 0,
-            }),
+        let core = || CoreReading {
+            started: true,
+            unsupported: false,
+            status: CoreStatus {
+                harness: Some("h".to_owned()),
+                available: true,
+                reason: None,
+                fallback: None,
+            },
         };
         set_setup_flags(&fixture.pool, Some(true)).await.unwrap();
-        let before = setup_status(&fixture.pool, engine()).await.unwrap();
+        let before = setup_status(&fixture.pool, core()).await.unwrap();
         assert_eq!(before.next_action, NextAction::ImportMemory);
 
         let report = import_sessions(&fixture.pool, OWNER, Vec::new(), ImportBounds::default())
             .await
             .unwrap();
         assert_eq!((report.sessions, report.turns_ingested), (0, 0));
-        let after = setup_status(&fixture.pool, engine()).await.unwrap();
+        let after = setup_status(&fixture.pool, core()).await.unwrap();
         assert_ne!(after.next_action, NextAction::ImportMemory);
         assert_eq!(
             (after.memory_import.sessions, after.memory_import.turns),
@@ -732,7 +724,7 @@ mod import {
         // The owner chose an existing pane for a goal: the hub drives that session.
         let actor = ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::Desktop,
+            source_adapter: ChannelProvider::DESKTOP,
             source_message_id: "m-bound".into(),
             source_body: "Create result.txt containing READY.".into(),
             original_body: None,

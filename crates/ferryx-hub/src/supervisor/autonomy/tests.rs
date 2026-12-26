@@ -4,8 +4,9 @@
 use std::sync::Mutex;
 
 use super::*;
-use crate::meta::mhc_supervisor::{parse_work_call, FleetSource, SessionTools, WorkToolCall};
 use crate::supervisor::prompt_judge::{JudgeVerdict, PromptJudge};
+use crate::supervisor::session_tools::{FleetSource, SessionTools};
+use crate::supervisor::work_call::{parse_work_call, WorkToolCall};
 use serde_json::json;
 
 #[derive(Default)]
@@ -1126,7 +1127,7 @@ async fn bound_goal_on(
     let request = crate::supervisor::AdmitRequest {
         supervisor_id: identity.0,
         owner_principal: identity.1,
-        source_adapter: crate::supervisor::ChannelProvider::Desktop,
+        source_adapter: crate::supervisor::ChannelProvider::DESKTOP,
         source_message_id: source_message_id.into(),
         body: body.into(),
         project_id: project,

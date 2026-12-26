@@ -197,10 +197,6 @@ pub enum SupervisorError {
     /// was written.
     #[error("SUPERVISOR_STANDBY: goal {goal_id} is held; this machine does not hold the supervisor lease")]
     Standby { goal_id: String },
-    /// New autonomy needs the mhc engine with every required capability; `code` is the engine's
-    /// fault code (`MHC_CAPABILITY_MISSING`, `MHC_NOT_RUNNING`, ...). Nothing was changed.
-    #[error("{code}: {detail}")]
-    EngineUnavailable { code: &'static str, detail: String },
     #[error(transparent)]
     Goal(#[from] GoalError),
     #[error("supervisor storage failed: {0}")]
@@ -238,7 +234,6 @@ impl SupervisorError {
             SupervisorError::SessionAlreadyBound { .. } => SESSION_ALREADY_BOUND,
             SupervisorError::AnswerReopened { .. } => "SUPERVISOR_WORK_STALE",
             SupervisorError::Standby { .. } => crate::holder::SUPERVISOR_STANDBY,
-            SupervisorError::EngineUnavailable { code, .. } => code,
             SupervisorError::Invalid(_)
             | SupervisorError::Unknown { .. }
             | SupervisorError::Goal(_) => "INVALID_REQUEST",
@@ -408,24 +403,91 @@ impl RunState {
     }
 }
 
-supervisor_enum!(
-    /// Channel provider of a binding, and the source adapter of an admitted request. `import`
-    /// is only an owner-memory provenance adapter (owner turns imported from earlier agent
-    /// sessions, migration 0045); no binding or request carries it. `system` is the adapter of
-    /// work the hub admits itself (migration 0074); a request or memory source may carry it,
-    /// a binding or clarification never does.
-    ChannelProvider, "channel provider", {
-        Slack => "slack",
-        Discord => "discord",
-        Desktop => "desktop",
-        Phone => "phone",
-        Cli => "cli",
-        Mcp => "mcp",
-        Import => "import",
-        Telegram => "telegram",
-        System => "system",
+/// Channel provider of a binding, and the source adapter of an admitted request: the stored id
+/// of a messenger in the adapter table ([`crate::chat::adapter`]), or one of the internal
+/// sources below. Serde uses the same string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(into = "&'static str")]
+pub struct ChannelProvider(&'static str);
+
+impl ChannelProvider {
+    pub const DESKTOP: Self = Self("desktop");
+    pub const PHONE: Self = Self("phone");
+    pub const CLI: Self = Self("cli");
+    pub const MCP: Self = Self("mcp");
+    /// Only an owner-memory provenance adapter (owner turns imported from earlier agent
+    /// sessions, migration 0045); no binding or request carries it.
+    pub const IMPORT: Self = Self("import");
+    /// Work the hub admits itself (migration 0074); a request or memory source may carry it, a
+    /// binding or clarification never does.
+    pub const SYSTEM: Self = Self("system");
+
+    const INTERNAL: [Self; 6] = [
+        Self::DESKTOP,
+        Self::PHONE,
+        Self::CLI,
+        Self::MCP,
+        Self::IMPORT,
+        Self::SYSTEM,
+    ];
+
+    /// The id a messenger adapter declares; it is known once the adapter is in the table.
+    pub(crate) const fn messenger(id: &'static str) -> Self {
+        Self(id)
     }
-);
+
+    /// Every known provider.
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::INTERNAL.into_iter().chain(
+            crate::chat::adapter::ADAPTERS
+                .iter()
+                .map(|adapter| adapter.provider()),
+        )
+    }
+
+    /// Whether this is a messenger's conversation rather than an internal source.
+    pub fn is_messenger(self) -> bool {
+        !Self::INTERNAL.contains(&self)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ChannelProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl FromStr for ChannelProvider {
+    type Err = SupervisorError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::all()
+            .find(|provider| provider.0 == text)
+            .ok_or_else(|| SupervisorError::Unknown {
+                kind: "channel provider",
+                value: text.to_owned(),
+            })
+    }
+}
+
+// Written out: the derive reads the `&'static str` field as borrowed input.
+impl<'de> Deserialize<'de> for ChannelProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<ChannelProvider> for &'static str {
+    fn from(provider: ChannelProvider) -> Self {
+        provider.0
+    }
+}
 
 // `ExecutionKind` is defined in `ferryx_hub_proto::supervisor` and re-exported above.
 
@@ -716,6 +778,9 @@ pub struct AdmitTerms {
     /// source message still answers it inside the transaction, the admission is refused
     /// ([`SupervisorError::AnswerReopened`]): a stop that opened the question again starts no goal.
     pub answers: Option<String>,
+    /// The digest of one work item of the source message. With it, the message may admit
+    /// several distinct items, each once; without it the message admits one goal.
+    pub work_item: Option<String>,
 }
 
 /// `(revision, turns_used)` of a legacy lane's `lane_goal`, or `None` when it has none: what
@@ -955,27 +1020,44 @@ pub mod answers;
 pub mod app_work;
 pub mod assistant;
 pub mod autonomy;
+pub mod autonomy_rules;
 pub mod changes;
 pub mod completion;
+pub mod core_agent;
+pub mod core_model;
+pub mod core_tools;
+pub mod core_watch;
 pub mod cutover;
 pub mod delivery;
 pub mod discovery;
 pub mod dispatcher;
+#[cfg(test)]
+pub(crate) mod fake_core_host;
+pub mod fap_assets;
+pub mod fap_host;
+pub mod fault;
 pub mod fence_gate;
 pub mod goal_report;
 pub mod handover;
 pub mod health;
 pub mod hold;
+pub mod instructions;
 pub mod lane_admission;
 pub mod lane_launch;
+pub mod legacy_profile;
 pub mod lessons;
 pub mod measurements;
 pub mod memory;
 pub mod memory_import;
 pub mod obligations;
+pub mod orchestration;
+pub mod orchestration_view;
+pub mod owner_commands;
 pub mod owner_memory;
 pub mod ownership;
 pub mod panel_contract;
+pub mod parts_finish;
+pub mod plan_parts;
 pub mod pr_lane;
 pub mod project_digest;
 pub mod project_memory;
@@ -987,16 +1069,23 @@ pub mod receipts;
 pub mod recovery;
 pub mod reference_docs;
 pub mod request;
+pub mod restricted;
 pub mod role_health;
 pub mod rules;
+pub mod run_queue;
 pub mod runtime;
+pub mod scope;
 pub mod session_control;
+pub mod session_tools;
 pub mod settings;
 pub mod settlement;
 pub mod setup;
 pub mod system_work;
 pub mod transcript;
 pub mod undo;
+pub mod usage_limits;
 pub mod wakes;
+pub mod work_call;
 pub mod work_list;
+pub mod work_router;
 pub mod worker_screen;

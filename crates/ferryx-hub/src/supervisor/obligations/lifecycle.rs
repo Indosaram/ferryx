@@ -67,6 +67,14 @@ pub enum Resume {
     Discord {
         inbound: Box<crate::chat::router::Inbound>,
         facts: crate::chat::discord_supervisor::MessageFacts,
+        #[serde(default)]
+        files: Vec<crate::chat::adapter::Attachment>,
+    },
+    /// A turn of any messenger of the adapter table, which knows how to run it again
+    /// ([`crate::chat::adapter::ChannelAdapter::resume`]).
+    Messenger {
+        adapter: String,
+        data: serde_json::Value,
     },
     App {
         adapter: String,
@@ -117,6 +125,7 @@ impl Drop for Running {
 pub struct OpenRequest {
     pool: SqlitePool,
     running: Running,
+    recorded: bool,
 }
 
 impl OpenRequest {
@@ -124,7 +133,18 @@ impl OpenRequest {
         Self {
             pool: pool.clone(),
             running: Running::hold((adapter.to_owned(), source_message_id.to_owned())),
+            recorded: false,
         }
+    }
+
+    /// The request is stored.
+    pub(super) fn set_recorded(&mut self) {
+        self.recorded = true;
+    }
+
+    /// Whether the request is durable, so a crash from here on runs it again.
+    pub fn recorded(&self) -> bool {
+        self.recorded
     }
 
     /// The turn left its queue and runs now.
@@ -489,7 +509,10 @@ pub async fn resume_forever(
                 continue;
             }
         }
-        if crate::chat::telegram::Engine::Installed.resolve().is_none() {
+        if crate::chat::owner_turn::Engine::Installed
+            .resolve()
+            .is_none()
+        {
             continue;
         }
         let due = match take_due(&pool, Utc::now()).await {
@@ -506,7 +529,7 @@ pub async fn resume_forever(
     }
 }
 
-async fn run_again(
+pub(crate) async fn run_again(
     pool: &SqlitePool,
     control: Arc<dyn crate::agent_control::AgentControl>,
     due: Due,
@@ -527,9 +550,17 @@ async fn run_again(
         Resume::Telegram(message) => {
             crate::chat::telegram::resume(pool, control, &message).await;
         }
-        Resume::Discord { inbound, facts } => {
-            crate::chat::discord_supervisor::resume(pool, &inbound, facts).await;
+        Resume::Discord {
+            inbound,
+            facts,
+            files,
+        } => {
+            crate::chat::discord_supervisor::resume(pool, &inbound, facts, &files).await;
         }
+        Resume::Messenger { adapter, data } => match crate::chat::adapter::adapter_for(&adapter) {
+            Some(messenger) => messenger.resume(pool, control, data).await,
+            None => tracing::warn!(%adapter, "a stored turn names no messenger of this build"),
+        },
         Resume::App { adapter, input } => {
             crate::supervisor::transcript::resume(pool, &adapter, &input).await;
         }

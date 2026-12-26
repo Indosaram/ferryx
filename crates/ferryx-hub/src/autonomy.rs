@@ -327,21 +327,33 @@ impl ActionLoop {
                 command.as_deref().unwrap_or(&summary),
             )
             .is_some();
-            if !may_execute(
-                state.as_str(),
+            let rule = crate::supervisor::autonomy_rules::decide_command(
+                &self.pool,
+                "",
+                command.as_deref().unwrap_or(&summary),
                 parsed,
                 tainted != 0,
-                ledger_on,
-                listed,
-                yolo_on,
-                destructive,
-            ) {
+            )
+            .await?;
+            let ruled = rule == crate::supervisor::autonomy_rules::Decision::Allow;
+            if rule == crate::supervisor::autonomy_rules::Decision::Deny
+                || !(ruled
+                    || may_execute(
+                        state.as_str(),
+                        parsed,
+                        tainted != 0,
+                        ledger_on,
+                        listed,
+                        yolo_on,
+                        destructive,
+                    ))
+            {
                 continue;
             }
             let Some(command) = command else {
                 continue;
             };
-            let approved = state == "approved" || listed;
+            let approved = state == "approved" || listed || ruled;
             let outcome =
                 crate::tools::run_allowed(&command, approved || parsed == Effect::Read).await;
             let (status, detail) = match &outcome {

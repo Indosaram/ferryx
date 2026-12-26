@@ -59,7 +59,7 @@ fn confirm(home: &Path, bot: &Bot) {
     let claims = Claims {
         unchecked: false,
         tokens: vec![Claim::new(
-            chat_gate::SLACK,
+            ferryx_hub::chat::slack::PLATFORM,
             ferryx_hub::usage::sha256_hex(bot.token),
         )],
     };
@@ -93,13 +93,15 @@ async fn serves_only_itself(
         slack_turn::installed().is_none(),
         "a hub that did not install yet answers with nothing of the last one"
     );
-    slack_turn::install(SlackTurnConfig::from_env("mhc", None));
+    slack_turn::install(SlackTurnConfig::from_env(None));
     let config = slack_turn::installed().unwrap();
     assert_eq!(config.allowed_users, [bot.owner]);
     assert_eq!(config.free_channels, [bot.channel]);
     assert_eq!(config.allow_all_users, bot.id.is_default());
-    let turns_run_in = config.omo.workspace.as_ref().unwrap().cwd.clone();
-    assert_eq!(Path::new(&turns_run_in), bot.workspace);
+    assert_eq!(
+        ferryx_hub::hub_env::workspace_root(),
+        Some(bot.workspace.clone())
+    );
 
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let strange = message(other.owner, api, ts);
@@ -225,7 +227,7 @@ fn a_switch_to_another_bot_and_back_uses_nothing_of_the_other() {
         assert!(slack_turn::installed().is_some());
         slack_turn::clear_if(&again);
         assert!(slack_turn::installed().is_none());
-        slack_turn::install(SlackTurnConfig::from_env("mhc", None));
+        slack_turn::install(SlackTurnConfig::from_env(None));
         ferryx_hub::running_bot::leave();
         assert!(
             slack_turn::installed().is_none(),

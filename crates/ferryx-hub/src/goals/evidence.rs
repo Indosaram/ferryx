@@ -236,9 +236,15 @@ async fn git_item(pool: &SqlitePool, lane_key: &str, cwd: &str) -> EvidenceItem 
 }
 
 /// [`git_item`] of a lane worktree on paired host `host`, read with git on that host.
-async fn remote_git_item(host: &str, cwd: &str) -> EvidenceItem {
+async fn remote_git_item(
+    pool: &SqlitePool,
+    lane_key: &str,
+    host: &str,
+    cwd: &str,
+) -> Result<EvidenceItem, GoalError> {
     let reasons = crate::lanes::settle_worktree::remote_worktree_reasons(host, cwd).await;
-    match reasons.first() {
+    let reasons = crate::lanes::settle_worktree::within_grant(pool, lane_key, reasons).await?;
+    Ok(match reasons.first() {
         None => EvidenceItem {
             reference: "git:clean".into(),
             source: EvidenceSource::FerryxGit,
@@ -257,7 +263,7 @@ async fn remote_git_item(host: &str, cwd: &str) -> EvidenceItem {
             passed: Some(false),
             detail: reasons.join("; "),
         },
-    }
+    })
 }
 
 /// [`git_item`] of a cron goal's live checkout: what the worker changed there.
@@ -369,6 +375,22 @@ async fn admitted_revision(pool: &SqlitePool, lane_key: &str) -> Result<Option<S
     .await?)
 }
 
+/// Whether the check runs a program of the worktree and compares what it prints with output that
+/// was fixed at admission. The program is then the thing under test, usually new or changed by
+/// the work, so the admitted version would check the wrong one. A script that only has to exit 0
+/// proves nothing by itself and stays pinned.
+fn runs_the_work(signal: &DoneSignal) -> bool {
+    let DoneSignal::Command {
+        argv,
+        stdout_regex: Some(_),
+        ..
+    } = signal
+    else {
+        return false;
+    };
+    script_index(argv).is_some_and(|index| !argv[index].split('/').any(|part| part == ".."))
+}
+
 /// A verifier script materialized from the admitted revision; its directory is removed on drop.
 struct PinnedScript(std::path::PathBuf);
 
@@ -468,12 +490,16 @@ async fn pin_signal(
 /// admitted revision there, so it runs in place only when that host's git shows it is exactly
 /// the admitted blob (present at `admitted`, no difference from it in the worktree); otherwise
 /// it is unpinned. Checked immediately before the run, on the host that runs it.
+/// A script whose output was fixed at admission runs as the work left it ([`runs_the_work`]).
 async fn pin_for(
     host: Option<&str>,
     cwd: &str,
     admitted: Option<&str>,
     signal: DoneSignal,
 ) -> Result<(DoneSignal, Option<PinnedScript>), String> {
+    if runs_the_work(&signal) {
+        return Ok((signal, None));
+    }
     let Some(host) = host else {
         return pin_signal(cwd, admitted, signal).await;
     };
@@ -617,7 +643,7 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
     {
         items.push(match host_id {
             None => git_item(pool, lane_key, &cwd).await,
-            Some(host) => remote_git_item(host, &cwd).await,
+            Some(host) => remote_git_item(pool, lane_key, host, &cwd).await?,
         });
         let admitted = admitted_revision(pool, lane_key).await?;
         for requirement in requirements {
@@ -630,6 +656,11 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
             let (passed, detail) = match pin_for(host_id, &cwd, admitted.as_deref(), signal).await {
                 Err(detail) => (false, detail),
                 Ok((signal, pinned)) => {
+                    let own = if runs_the_work(&signal) {
+                        " (the program as this work left it)"
+                    } else {
+                        ""
+                    };
                     let check = crate::lanes::signals::check_signals_for_host(
                         std::slice::from_ref(&signal),
                         std::path::Path::new(&cwd),
@@ -639,9 +670,10 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
                     .pop();
                     drop(pinned);
                     match check {
-                        Some(check) => {
-                            (check.passed, format!("{}: {}", check.signal, check.detail))
-                        }
+                        Some(check) => (
+                            check.passed,
+                            format!("{}: {}{own}", check.signal, check.detail),
+                        ),
                         None => (false, "the check did not run".to_owned()),
                     }
                 }

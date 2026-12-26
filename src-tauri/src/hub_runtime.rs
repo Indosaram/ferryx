@@ -20,6 +20,7 @@ mod agent_memory_codex;
 mod agent_memory_files;
 mod agent_memory_mhc;
 mod agent_memory_project;
+mod awake;
 pub(crate) mod chat_dispatch;
 pub(crate) mod chat_events;
 pub(crate) mod chat_outbox;
@@ -87,6 +88,7 @@ mod lease;
 mod lifecycle;
 mod mcp;
 mod observer;
+mod orchestration;
 mod panel;
 
 pub use bridge::*;
@@ -97,6 +99,7 @@ pub use engine_api::*;
 pub use lease::*;
 pub use lifecycle::*;
 pub use mcp::*;
+pub use orchestration::install_orchestration_host;
 pub use panel::*;
 
 pub(crate) use observer::*;
@@ -377,16 +380,6 @@ hub_slot! {
     FENCE_GATE: Arc<ferryx_hub::supervisor::fence_gate::FenceGate>
 }
 
-/// What the Telegram connector would run with now: whether a bot token resolves, and the
-/// owner's numeric id. Both are read fresh, off the runtime threads, so `ferryx hub telegram
-/// set-token` and `set-owner` apply at the next `ferryx hub start` without a daemon restart.
-/// Always empty in a build without `hub-telegram`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct TelegramSetup {
-    token: bool,
-    owner: Option<String>,
-}
-
 /// A lease that answers only on `thread`; every other thread sees a holder.
 #[cfg(test)]
 struct ThreadScopedLease {
@@ -415,7 +408,6 @@ struct HubLaunch {
 
 struct Generation {
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    mhc_supervisor: Option<ferryx_hub::meta::mhc_supervisor::MhcSupervisor>,
     /// This generation's supervisor state ([`ferryx_hub::supervisor::SupervisorRuntime`]):
     /// every task above acts in it, and none of it reaches the next generation.
     supervisor: Arc<ferryx_hub::supervisor::SupervisorRuntime>,
@@ -429,8 +421,8 @@ struct Generation {
 struct Installed {
     paired: Option<Arc<dyn ferryx_hub::paired_lane::PairedLaneHost>>,
     fence_gate: Option<Arc<ferryx_hub::supervisor::fence_gate::FenceGate>>,
-    #[cfg(feature = "hub-slack")]
-    slack_turns: Option<Arc<ferryx_hub::chat::slack_turn::SlackTurnConfig>>,
+    /// What the messengers' connections installed; dropping it withdraws that.
+    connections: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 hub_slot! {

@@ -497,7 +497,7 @@ fn omo_agent_dir(agent: &str) -> String {
 /// The lead bot's memory repo, resolved in order:
 /// 1. `OMON_OWNER_MEMORY_ROOT`;
 /// 2. the lead agent the hub launches for the owner DM, `bot-<OMON_SLACK_PERSONA_FROM>` (the
-///    same key `meta::omo_client::slack_workspace` reads; there is no built-in persona), at
+///    persona name is configuration only; there is no built-in persona), at
 ///    `<home>/.omo/memory/agents/<omo agent dir>/repo`, when it is set and the repo exists;
 /// 3. the only `<home>/.omo/memory/agents/bot-*/repo`, when exactly one exists.
 ///
@@ -1883,12 +1883,12 @@ pub async fn apply_work_directive(
     pool: &SqlitePool,
     owner_words: &str,
     effect: Option<DirectiveEffect>,
-) -> std::result::Result<serde_json::Value, crate::meta::mhc_supervisor::WorkToolRejection> {
+) -> std::result::Result<serde_json::Value, crate::supervisor::work_call::WorkToolRejection> {
     apply_directive(pool, owner_words, effect)
         .await
         .map(|outcome| outcome.to_json())
         .map_err(|error| {
-            crate::meta::mhc_supervisor::WorkToolRejection::new(
+            crate::supervisor::work_call::WorkToolRejection::new(
                 "DIRECTIVE_NOT_APPLIED",
                 &error.to_string(),
             )

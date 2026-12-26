@@ -502,7 +502,7 @@ async fn a_supervisor_owned_lane_is_refused_before_the_transition_is_judged() {
         .unwrap();
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: crate::supervisor::ChannelProvider::Cli,
+        source_adapter: crate::supervisor::ChannelProvider::CLI,
         source_message_id: "m-1".into(),
         source_body: "Create result.txt containing READY. Run the verifier.".into(),
         original_body: None,

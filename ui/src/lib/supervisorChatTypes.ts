@@ -17,7 +17,8 @@ export const CHAT_OFFLINE = "OFFLINE";
 export const CHAT_OP_UNAVAILABLE = "OP_UNAVAILABLE";
 
 export type PermissionMode = "supervised" | "auto" | "plan" | "full_access";
-export type HarnessKind = "mhc" | "claude_code" | "codex" | "opencode" | "cursor" | "acp" | "custom";
+/** A registered harness id, the kind that runs on the supervisor core, or "custom". Older stamps say "claude_code". */
+export type HarnessKind = string;
 export type MemoryScope = "all_projects" | "project" | "thread";
 export type TurnStatus = "running" | "completed" | "error" | "cancelled";
 export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | "idle";
@@ -185,12 +186,17 @@ export type HarnessModelView = {
 export type HarnessView = {
   readonly id: string;
   readonly name: string;
+  /** What the hub's harness host calls the harness; absent from an older hub. */
+  readonly label?: string;
+  /** The permission modes the harness takes; empty or absent when the hub does not say. */
+  readonly permissionModes?: readonly PermissionMode[];
   readonly kind: HarnessKind;
   readonly command: string;
   readonly args: readonly string[];
   readonly defaultModel: string | null;
   /**
-   * The models the harness's kind runs, from the hub's per-kind catalog (Claude Code and Codex). Empty
+   * The models the harness's kind runs, from the hub's per-kind catalog (Claude Code and Codex)
+   * or, for the supervisor, from its running engine. Empty
    * (or absent, from an older hub) for a kind it has no catalog for: the picker then offers only
    * `defaultModel`.
    */

@@ -169,6 +169,9 @@ struct SurfaceGpuResources {
     sampler: wgpu::Sampler,
 }
 
+/// Consecutive frames that may fail on the GPU before the browser canvas takes over.
+const MAX_CONSECUTIVE_GPU_FAILURES: u32 = 3;
+
 /// Owns a swapchain, never an instance/device separate from the terminal's shared context.
 /// GPU handles precede the native target both here and in the explicit Drop implementation.
 pub struct RdNativeSurface {
@@ -181,6 +184,7 @@ pub struct RdNativeSurface {
     visible: bool,
     revealed: bool,
     stretch: bool,
+    gpu_failures: u32,
 }
 
 impl Drop for RdNativeSurface {
@@ -272,8 +276,12 @@ impl RdNativeSurface {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
+        let errors = gpu.error_scope();
         surface.configure(&gpu.device, &config);
         let resources = SurfaceGpuResources::new(&gpu.device, format);
+        errors
+            .finish()
+            .map_err(|error| RdSurfaceUnavailable::SurfaceCreationFailed(error.to_string()))?;
         Ok(Self {
             surface: Some(surface),
             resources: Some(resources),
@@ -284,6 +292,7 @@ impl RdNativeSurface {
             visible: false,
             revealed: false,
             stretch: false,
+            gpu_failures: 0,
         })
     }
 
@@ -323,10 +332,14 @@ impl RdNativeSurface {
         if (self.config.width, self.config.height) != (size.width, size.height) {
             self.config.width = size.width;
             self.config.height = size.height;
+            let errors = self.gpu.error_scope();
             self.surface
                 .as_ref()
                 .expect("live surface")
                 .configure(&self.gpu.device, &self.config);
+            if let Err(error) = errors.finish() {
+                tracing::warn!(%error, "Remote desktop surface resize failed");
+            }
         }
     }
 
@@ -346,6 +359,7 @@ impl RdNativeSurface {
             frame.height,
             self.gpu.device.limits().max_texture_dimension_2d,
         )?;
+        let errors = self.gpu.error_scope();
         let surface = self.surface.as_ref().expect("live surface");
         let status = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
@@ -362,6 +376,9 @@ impl RdNativeSurface {
                 // not latch the surface invisible: nothing re-reports bounds once the window is
                 // back, so the stream froze until an unrelated resize. wgpu checks the window's
                 // occlusion state before nextDrawable, so probing every frame is cheap.
+                if let Err(error) = errors.finish() {
+                    tracing::warn!(%error, "Remote desktop frame acquisition failed");
+                }
                 classify_surface_error(other)
                     .map_err(|error| RdSurfaceError::Presentation(error.to_string()))?;
                 return Ok(dimensions);
@@ -476,6 +493,15 @@ impl RdNativeSurface {
         }
         self.gpu.queue.submit(Some(encoder.finish()));
         self.gpu.queue.present(output);
+        if let Err(error) = errors.finish() {
+            self.gpu_failures += 1;
+            if self.gpu_failures >= MAX_CONSECUTIVE_GPU_FAILURES {
+                return Err(RdSurfaceError::Presentation(error.to_string()));
+            }
+            tracing::warn!(%error, "Remote desktop frame dropped after a GPU error");
+            return Ok(dimensions);
+        }
+        self.gpu_failures = 0;
         if !self.revealed {
             self.target
                 .as_ref()

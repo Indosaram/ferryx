@@ -32,8 +32,8 @@ use super::undo::{ActionUndo, UndoError};
 use crate::error::Result;
 use crate::fleet::EscalationSource;
 use crate::lanes::oversight::Backend;
-use crate::meta::mhc_supervisor::AnswerGate;
 use crate::security::{auto_answer_decided, AutoDecision, Reading};
+use crate::supervisor::session_tools::AnswerGate;
 
 /// Wall clock in epoch milliseconds.
 fn now_ms() -> i64 {

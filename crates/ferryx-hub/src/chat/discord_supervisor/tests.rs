@@ -9,7 +9,9 @@ use sqlx::SqlitePool;
 
 use super::*;
 use crate::agent_control::{AgentOp, RecordingControl};
+use crate::chat::owner_turn::ENGINE_UNAVAILABLE_NOTICE;
 use crate::chat::router::{Outbound, ProfileRouter};
+use crate::supervisor::app_work::QuestionAnswer;
 use crate::supervisor::system_work::tests::{owner_pool, OWNER};
 
 const OWNER_ID: &str = "4242";
@@ -69,8 +71,8 @@ impl Conversation for Scripted {
         self.reply.clone()
     }
 
-    fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-        crate::supervisor::app_work::TurnRegistry::unbound()
+    fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+        crate::supervisor::SupervisorRuntime::of_test_thread()
     }
 }
 
@@ -98,6 +100,7 @@ async fn run(
     let control = Arc::new(RecordingControl::default());
     let posted = Arc::new(Posted::default());
     let message = OwnerMessage {
+        files: Vec::new(),
         inbound,
         facts,
         profiles,
@@ -252,7 +255,7 @@ async fn an_upgraded_hub_routes_the_owner_to_the_supervisor_not_the_legacy_path(
     let engine = Scripted::new(Ok("on it"));
     let (handled, _, _) = run(
         &pool,
-        &inbound(None, "903", "m6", "status?"),
+        &inbound(None, "903", "m6", "how is it going?"),
         MessageFacts::default(),
         &ProfileRouter::default(),
         Engine::Fixed(engine.clone()),
@@ -387,8 +390,8 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
                 "Here is the answer.".to_owned()
             })
         }
-        fn turns(&self) -> Arc<crate::supervisor::app_work::TurnRegistry> {
-            crate::supervisor::app_work::TurnRegistry::unbound()
+        fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+            crate::supervisor::SupervisorRuntime::of_test_thread()
         }
     }
     let engine = Arc::new(EmptyThenAnswer(AtomicUsize::new(0), Mutex::new(Vec::new())));
@@ -467,6 +470,54 @@ async fn a_number_or_a_reply_answers_the_channels_question() {
     assert_eq!(goal_targets(&pool).await, [ferryx, other]);
     say("a4", "2", Some("q-msg-2")).await;
     assert_eq!(goal_targets(&pool).await.len(), 2, "answered once");
+}
+
+#[tokio::test]
+async fn a_number_never_answers_one_of_two_questions_asked_together() {
+    let pool = owner_pool().await;
+    let supervisor_id: String = sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let ids = [
+        "33333333-3333-3333-3333-333333333333",
+        "44444444-4444-4444-4444-444444444444",
+    ];
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+             conversation_id, channel_id, thread_id, question_message_ts, missing, options_json, draft_json, status, created_at)
+             VALUES(?, ?, ?, 'discord', 'discord:908:y', '908', '', 'q-both', 'project', '[]', '{}', 'open', ?)",
+        )
+        .bind(id)
+        .bind(&supervisor_id)
+        .bind(OWNER)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    crate::chat::transcript::record(
+        &pool,
+        &session("908").storage_key(),
+        "assistant",
+        &format!("{} and {}", ids[0], ids[1]),
+    )
+    .await
+    .unwrap();
+    for reply_to in [None, Some("q-both")] {
+        let answer = owner_turn::answered_question(
+            &pool,
+            OWNER,
+            &owner_channel("908"),
+            &session("908"),
+            "2",
+            reply_to,
+            None,
+        )
+        .await;
+        assert_eq!(answer, None, "{reply_to:?}");
+    }
 }
 
 #[test]

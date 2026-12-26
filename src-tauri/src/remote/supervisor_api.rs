@@ -978,8 +978,8 @@ pub(crate) async fn http_transcript(
     }
 }
 
-/// `GET /api/v1/supervisor/memory`: the owner's native memory receipts with their provenance.
-/// Without the engine in this daemon it is 503 `MEMORY_UNAVAILABLE`, never an empty success.
+/// `GET /api/v1/supervisor/memory`: the owner's memory receipts with their provenance, read
+/// from the hub's store. No engine is needed; a closed hub is 503.
 pub(crate) async fn http_memory(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,

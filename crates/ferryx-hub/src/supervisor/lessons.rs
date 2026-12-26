@@ -1617,7 +1617,7 @@ mod tests {
         };
         let actor = ActorContext {
             principal: "slack:T1:U-owner".into(),
-            source_adapter: crate::supervisor::ChannelProvider::Slack,
+            source_adapter: crate::supervisor::ChannelProvider::SLACK,
             source_message_id: message_id.into(),
             source_body: "Create result.txt containing READY.".into(),
             original_body: None,

@@ -5,7 +5,7 @@ async fn a_cron_briefing_rides_on_one_successful_supervisor_turn_and_is_marked()
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "Thanks.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let event = |ts: &str| {
         admit(
             &config,
@@ -70,7 +70,7 @@ async fn a_failed_turn_posts_its_failure_in_the_same_thread() {
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "never posted");
     fake.fail.store(true, Ordering::SeqCst);
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &mention("UOWNER", "CFAIL", "7951.000001", WORK),
@@ -123,7 +123,7 @@ async fn no_owner_reply_failed_event_for_a_supervised_message() {
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "never posted");
     fake.fail.store(true, Ordering::SeqCst);
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "DFAIL2", "7961.000001", WORK),
@@ -236,57 +236,22 @@ async fn without_an_engine_the_owner_gets_the_notice_on_every_hub_and_a_stranger
     assert!(!refuse_without_engine(&pool, &stranger).await);
 }
 
-/// A slash-command turn (`/omo-thread` with a starter, `/omo-steer`) has no Slack event, so
-/// no supervisor route takes it. For the owner it never becomes an omo turn, engine or not:
-/// he gets the typed route notice, and with no supervisor owner set up for him the setup
-/// notice. A stranger's slash turn is not refused (it keeps its omo turn).
+/// The owner's slash-command turn (`/omo-thread` with a starter, `/omo-steer`) has no Slack
+/// event; it starts in his supervisor conversation and the core answers it.
 #[tokio::test]
-async fn an_owner_slash_turn_never_runs_omo_and_gets_a_typed_notice() {
-    let config = slack_config(false);
-    let slash = |user: &str, channel: &str, ts: &str| crate::chat::slack_turn::Admitted {
-        key: crate::chat::session::SessionKey::new("slack", Some("T1"), channel, Some(ts), user),
-        channel: channel.into(),
-        reply_thread: Some(ts.into()),
-        message_ts: ts.into(),
-        user: user.into(),
-        text: WORK.into(),
-        files: Vec::new(),
-        event: Value::Null,
-        dm: false,
-        bot_user: String::new(),
-    };
-    for (set_up, with_engine, channel, notice) in [
-        (true, false, "C-slash-1", OWNER_SLASH_NOTICE),
-        (true, true, "C-slash-2", OWNER_SLASH_NOTICE),
-        (false, false, "C-slash-3", OWNER_NOT_SET_UP_NOTICE),
-    ] {
-        let pool = if set_up {
-            owner_pool().await.0
-        } else {
-            crate::storage::memory().await.unwrap()
-        };
-        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let fake: Arc<dyn SupervisorConversation> =
-            FakeConversation::new(&pool, false, "should not run");
-        let turn = handle(&config, &pool, slash("UOWNER", channel, "8101.000001"));
-        let handled = with_test_api(base, "xoxb-test".into(), async {
-            if with_engine {
-                TEST_CONVERSATION.scope(fake, turn).await
-            } else {
-                turn.await
-            }
-        })
-        .await;
-        assert!(handled, "{channel}");
-        let posts = posted(&calls);
-        assert_eq!(
-            posts.len(),
-            1,
-            "only the notice, no omo turn or status: {posts:?}"
-        );
-        assert_eq!(posts[0]["text"], notice, "{channel}");
-        assert_eq!(goals(&pool).await, 0);
-    }
+async fn an_owner_slash_turn_is_answered_by_the_core() {
+    let (pool, _, _) = owner_pool().await;
+    let fake: Arc<dyn Conversation> = FakeConversation::new(&pool, false, "the core's answer");
+    let key = crate::chat::session::SessionKey::new(
+        "slack",
+        Some("T1"),
+        "C-slash",
+        Some("8101.000001"),
+        "UOWNER",
+    );
+    let turn = crate::chat::slack_turn::run_dashboard_turn(&pool, key, WORK.into());
+    let answer = TEST_CONVERSATION.scope(fake, turn).await;
+    assert_eq!(answer, "the core's answer");
 }
 
 /// An installation set up before the hub knew its Slack owner has a `local:<account>` owner
@@ -311,7 +276,7 @@ async fn a_local_owner_identity_takes_the_owner_dm_once_it_moved_to_the_slack_ow
             assert_eq!(identity.owner_principal, OWNER);
         }
         let fake = FakeConversation::new(&pool, false, "Thanks.");
-        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        let conversation: Arc<dyn Conversation> = fake.clone();
         let admitted = admit(
             &config,
             &dm("UOWNER", channel, "8201.000001", "how did it go?"),
@@ -343,54 +308,8 @@ async fn a_local_owner_identity_takes_the_owner_dm_once_it_moved_to_the_slack_ow
     }
 }
 
-#[test]
-fn only_a_ready_engine_with_every_capability_takes_slack_turns() {
-    use crate::meta::mhc_supervisor::HealthState;
-    assert!(engine_ready(Some(&engine_health(HealthState::Ready, None))));
-    assert!(!engine_ready(Some(&engine_health(
-        HealthState::Ready,
-        Some("memory_forget")
-    ))));
-    assert!(!engine_ready(Some(&engine_health(
-        HealthState::Waiting,
-        None
-    ))));
-    assert!(!engine_ready(None));
-}
-
-/// An engine that exited without a fault relaunches on its next use, so the owner's Slack
-/// turn must still reach it; an exit with a fault does not, including an early exit that
-/// waits out its backoff (the owner gets the unavailable notice). A lead the hub slept for
-/// idleness is the same kind of use.
-#[test]
-fn an_exited_engine_without_a_fault_still_takes_slack_turns() {
-    use crate::meta::mhc_supervisor::HealthState;
-    let exited = engine_health(HealthState::Exited, None);
-    assert!(engine_ready(Some(&exited)));
-    let sleeping = engine_health(HealthState::Sleeping, None);
-    assert!(
-        engine_ready(Some(&sleeping)),
-        "a slept lead wakes on this turn"
-    );
-    let early = crate::meta::mhc_supervisor::SupervisorHealth {
-        fault: Some(crate::meta::mhc_fault::SupervisorFault::engine_exited(
-            "exited 2s after its launch",
-        )),
-        ..exited.clone()
-    };
-    assert!(!engine_ready(Some(&early)));
-    let faulted = crate::meta::mhc_supervisor::SupervisorHealth {
-        fault: Some(crate::meta::mhc_fault::SupervisorFault::Protocol {
-            detail: "bad reply".into(),
-        }),
-        ..exited
-    };
-    assert!(!engine_ready(Some(&faulted)));
-}
-
 #[tokio::test]
-async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice() {
-    use crate::meta::mhc_supervisor::HealthState;
+async fn a_hub_without_a_running_core_refuses_the_owner_with_the_notice() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let owner = admit(
@@ -400,32 +319,7 @@ async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice
         false,
     )
     .unwrap();
-    let fake: Arc<dyn SupervisorConversation> = FakeConversation::new(&pool, true, "On it.");
-    // The installed engine is short of a capability: it does not get the turn.
-    let gap = TEST_CONVERSATION
-        .scope(fake.clone(), async {
-            TEST_ENGINE_HEALTH
-                .scope(
-                    engine_health(HealthState::Ready, Some("memory_forget")),
-                    async { engine().err() },
-                )
-                .await
-        })
-        .await;
-    assert_eq!(gap, Some(EngineGap::NotReady));
-    let ready = TEST_CONVERSATION
-        .scope(fake, async {
-            TEST_ENGINE_HEALTH
-                .scope(engine_health(HealthState::Ready, None), async {
-                    engine().is_ok()
-                })
-                .await
-        })
-        .await;
-    assert!(ready, "a ready engine with every capability takes the turn");
-
     let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-    // While the engine gets ready the owner is told so; no legacy turn answers meanwhile.
     let refused = with_test_api(
         base,
         "xoxb-test".into(),
@@ -434,7 +328,7 @@ async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice
     .await;
     assert!(
         refused,
-        "a not-ready engine refuses the owner with the notice"
+        "a hub without a core refuses the owner with the notice"
     );
     let posts = posted(&calls);
     assert_eq!(posts.len(), 1, "{posts:?}");
@@ -807,7 +701,7 @@ async fn a_slack_answer_cut_off_before_admission_is_finished_once() {
         // The first run got as far as marking the question answered.
         let actor = ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::Slack,
+            source_adapter: ChannelProvider::SLACK,
             source_message_id: format!("{channel}/8301.000003"),
             source_body: "1".into(),
             original_body: None,
@@ -902,7 +796,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
     let (pool, supervisor_id, _, _) = multi_project_pool().await;
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "slack:D9/1".into(),
         source_body: WORK.into(),
         original_body: None,
@@ -920,11 +814,12 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: "slack:T1:UBOT:D9:".into(),
         channel_id: "D9".into(),
         thread_id: "".into(),
         missing: "project".into(),
+        parts: Vec::new(),
         asked_by: None,
         follows: None,
     };
@@ -998,7 +893,7 @@ async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_threa
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "C_WORK".into(),
@@ -1012,7 +907,7 @@ async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_threa
     .unwrap();
 
     let config = slack_config(false);
-    let fault = crate::meta::mhc_fault::SupervisorFault::engine_exited(
+    let fault = crate::supervisor::fault::SupervisorFault::engine_exited(
         "엔진이 재시작되어 작업이 중단됐습니다: process terminated by SIGKILL",
     );
     let fake = FakeConversation::with_error(&pool, &format!("{}: {fault}", fault.code()));
@@ -1070,7 +965,7 @@ async fn a_no_reply_turn_posts_nothing_in_slack() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "NO_REPLY");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "D15", "7115.000001", "ok thanks"),
@@ -1114,7 +1009,7 @@ async fn a_no_reply_turn_posts_nothing_in_slack() {
 #[tokio::test]
 async fn a_slack_follow_up_corrects_the_running_goal() {
     let (pool, _, _) = owner_pool().await;
-    let tools = SlackWorkTools::new(
+    let tools = ChatWorkTools::new(
         pool.clone(),
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );
@@ -1124,20 +1019,20 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
     };
     let actor = |id: &str, body: &str| ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: id.into(),
         source_body: body.into(),
         original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
     };
-    let first = TurnGuard::register(&scope, actor("D16/1.1", WORK), None);
+    let first = slack_turn(&scope, actor("D16/1.1", WORK), None);
     let submitted = tools
         .handle(WorkToolRequest {
             engine_corrects: false,
             request_id: "req-w".into(),
             scope: scope.clone(),
-            turn: Some(first.generation),
+            turn: Some(first.token()),
             call: WorkToolCall::Submit {
                 title: "Write result.txt".into(),
                 requirements: vec![
@@ -1153,13 +1048,13 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
         .unwrap();
     drop(first);
     let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
-    let follow = TurnGuard::register(&scope, actor("D16/1.2", "Use DONE instead of READY"), None);
+    let follow = slack_turn(&scope, actor("D16/1.2", "Use DONE instead of READY"), None);
     let corrected = tools
         .handle(WorkToolRequest {
             engine_corrects: false,
             request_id: "req-c".into(),
             scope: scope.clone(),
-            turn: Some(follow.generation),
+            turn: Some(follow.token()),
             call: WorkToolCall::Correct {
                 goal_id: goal_id.clone(),
                 text: "Use DONE instead of READY".into(),
@@ -1184,13 +1079,13 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
 
     // A refused correction reached no goal: the record keeps its code, so the reply shows
     // the refusal instead of the model's claim alone.
-    let refused_turn = TurnGuard::register(&scope, actor("D16/1.3", "Also log it"), None);
+    let refused_turn = slack_turn(&scope, actor("D16/1.3", "Also log it"), None);
     let refused = tools
         .handle(WorkToolRequest {
             engine_corrects: false,
             request_id: "req-n".into(),
             scope: scope.clone(),
-            turn: Some(refused_turn.generation),
+            turn: Some(refused_turn.token()),
             call: WorkToolCall::Correct {
                 goal_id: "goal-missing".into(),
                 text: "Also log it".into(),
@@ -1212,7 +1107,7 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
 fn slack_actor(id: &str, body: &str) -> ActorContext {
     ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: id.into(),
         source_body: body.into(),
         original_body: None,
@@ -1245,11 +1140,12 @@ async fn ask_for_project(
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: scope.key(),
         channel_id: "D17".into(),
         thread_id: QUESTION_THREAD.into(),
         missing: "project".into(),
+        parts: Vec::new(),
         asked_by: None,
         follows: None,
     };
@@ -1312,7 +1208,7 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
         (Some(QUESTION_THREAD), true),
     ] {
         let (pool, supervisor_id, project_id) = owner_pool().await;
-        let tools = SlackWorkTools::new(
+        let tools = ChatWorkTools::new(
             pool.clone(),
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         );
@@ -1320,9 +1216,9 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
             project_id: None,
             channel_key: "slack:T1:UBOT:D17:cut".into(),
         };
-        let first = TurnGuard::register(&scope, slack_actor("D17/1.1", WORK), None);
+        let first = slack_turn(&scope, slack_actor("D17/1.1", WORK), None);
         let submitted = tools
-            .handle(work_call(&scope, first.generation, submit_result()))
+            .handle(work_call(&scope, first.token(), submit_result()))
             .await
             .unwrap();
         drop(first);
@@ -1335,22 +1231,22 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
             .unwrap()
             .expect("option 1 answers the question");
 
-        let again = TurnGuard::register(&scope, answer, reference.map(str::to_owned));
+        let again = slack_turn(&scope, answer, reference.map(str::to_owned));
         let correct = WorkToolCall::Correct {
             goal_id: goal_id.clone(),
             text: "Take option 1".into(),
         };
         let reply = tools
-            .handle(work_call(&scope, again.generation, correct))
+            .handle(work_call(&scope, again.token(), correct))
             .await
             .unwrap();
         // A later call of the turn changes nothing.
         let status = WorkToolCall::Status { goal_id: None };
         tools
-            .handle(work_call(&scope, again.generation, status))
+            .handle(work_call(&scope, again.token(), status))
             .await
             .unwrap();
-        tools.finish_turn(&scope, again.generation).await;
+        tools.finish_turn(&scope, again.token()).await;
         let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
         let status = question_status(&pool, &question_id).await;
         if starts {
@@ -1374,7 +1270,7 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
 async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
     for reference in [Some(QUESTION_TS), Some(QUESTION_THREAD), None] {
         let (pool, supervisor_id, project_id) = owner_pool().await;
-        let tools = SlackWorkTools::new(
+        let tools = ChatWorkTools::new(
             pool.clone(),
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         );
@@ -1396,13 +1292,13 @@ async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
         .execute(&pool)
         .await
         .unwrap();
-        let stopped = TurnGuard::register(
+        let stopped = slack_turn(
             &scope,
             slack_actor("D17/2.1", "1"),
             reference.map(str::to_owned),
         );
         let refused = tools
-            .handle(work_call(&scope, stopped.generation, submit_result()))
+            .handle(work_call(&scope, stopped.token(), submit_result()))
             .await
             .unwrap_err();
         assert_eq!(refused.code, "SUPERVISOR_WORK_STALE", "{reference:?}");
@@ -1414,13 +1310,13 @@ async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
             .execute(&pool)
             .await
             .unwrap();
-        let next = TurnGuard::register(
+        let next = slack_turn(
             &scope,
             slack_actor("D17/2.2", "1"),
             Some(QUESTION_TS.to_owned()),
         );
         let admitted = tools
-            .handle(work_call(&scope, next.generation, submit_result()))
+            .handle(work_call(&scope, next.token(), submit_result()))
             .await
             .unwrap();
         assert_eq!(admitted["outcome"], "admitted", "{admitted}");
@@ -1547,7 +1443,7 @@ async fn a_slack_project_and_its_host_are_picked_by_two_numbers() {
 async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
     for reference in [Some(QUESTION_TS), Some(QUESTION_THREAD), None] {
         let (pool, supervisor_id, project_id) = owner_pool().await;
-        let tools = SlackWorkTools::new(
+        let tools = ChatWorkTools::new(
             pool.clone(),
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         );
@@ -1557,8 +1453,8 @@ async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
         };
         let question_id = ask_for_project(&pool, supervisor_id, project_id, &scope).await;
         let reference = reference.map(str::to_owned);
-        let turn = TurnGuard::register(&scope, slack_actor("D17/4.1", "1"), reference.clone());
-        let generation = turn.generation;
+        let turn = slack_turn(&scope, slack_actor("D17/4.1", "1"), reference.clone());
+        let generation = turn.token();
         // The turn is gone by the time the call's first write to the question returns.
         let mut stopped = Some(turn);
         {
@@ -1578,13 +1474,13 @@ async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
         assert_eq!(goals(&pool).await, 0);
         assert_eq!(question_status(&pool, &question_id).await, "open");
 
-        let next = TurnGuard::register(
+        let next = slack_turn(
             &scope,
             slack_actor("D17/4.2", "1"),
             Some(QUESTION_TS.to_owned()),
         );
         let admitted = tools
-            .handle(work_call(&scope, next.generation, submit_result()))
+            .handle(work_call(&scope, next.token(), submit_result()))
             .await
             .unwrap();
         assert_eq!(admitted["outcome"], "admitted", "{admitted}");
@@ -1640,7 +1536,7 @@ async fn an_unanswered_lead_turn_is_continued_once_with_the_open_request() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "D17", "7117.000001", "what is running?"),
@@ -1757,7 +1653,7 @@ async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
         None::<String>,
         "UOWNER",
     );
-    let shown = try_dashboard(&pool, &key, "status?").await;
+    let shown = try_dashboard(&pool, &key, "how is it going?").await;
     assert!(shown.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{shown}");
     assert_eq!(unanswered(&pool).await, 1, "a notice is not an answer");
 }
@@ -1768,7 +1664,7 @@ async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
 async fn the_dashboard_chat_is_a_supervisor_turn() {
     let (pool, _, _) = owner_pool().await;
     let fake = FakeConversation::new(&pool, false, "Two goals are running.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let key = crate::chat::session::SessionKey::new(
         "web",
         None::<String>,
@@ -1778,7 +1674,7 @@ async fn the_dashboard_chat_is_a_supervisor_turn() {
     );
     let reply = TEST_CONVERSATION
         .scope(conversation, async {
-            try_dashboard(&pool, &key, "status?").await
+            try_dashboard(&pool, &key, "how is it going?").await
         })
         .await;
     assert_eq!(reply, "Two goals are running.");
@@ -1792,7 +1688,7 @@ async fn the_dashboard_chat_is_a_supervisor_turn() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(adapter, ChannelProvider::Desktop.as_str());
+    assert_eq!(adapter, ChannelProvider::DESKTOP.as_str());
 }
 
 /// The dashboard chat is the owner's own words: naming a record item with a dismiss word
@@ -1813,7 +1709,7 @@ async fn the_dashboard_chat_closes_the_record_items_the_owner_names() {
         .await
         .unwrap();
     let fake = FakeConversation::new(&pool, false, "Noted.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let key = crate::chat::session::SessionKey::new(
         "web",
         None::<String>,

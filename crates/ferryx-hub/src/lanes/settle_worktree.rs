@@ -63,13 +63,48 @@ pub(crate) async fn changed_paths(cwd: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Uncommitted tracked files and unpushed commits on this lane's worktrees. A directory that is
-/// not a git repository has nothing to settle; one whose git state cannot be read is unsent work.
+/// `reasons` without the unpushed commits of a supervisor goal that was not granted a push: its
+/// worker may not push, the lane's branch keeps the commits, and a refusal could never be fixed.
+pub(crate) async fn within_grant(
+    pool: &SqlitePool,
+    key: &str,
+    mut reasons: Vec<String>,
+) -> Result<Vec<String>> {
+    if !reasons.iter().any(|reason| reason.starts_with(UNPUSHED)) {
+        return Ok(reasons);
+    }
+    let goal: Option<String> =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(goal) = goal {
+        let grant = crate::supervisor::admission::goal_grant(pool, &goal)
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
+        if !grant.contains(&ferryx_hub_proto::supervisor::OperationClass::Push) {
+            reasons.retain(|reason| !reason.starts_with(UNPUSHED));
+        }
+    }
+    Ok(reasons)
+}
+
+/// How a reason about commits no remote has starts.
+const UNPUSHED: &str = "unpushed ";
+
+/// [`lane_reasons`] that the lane's worker is allowed to fix ([`within_grant`]).
 pub(crate) async fn worktree_reasons(
     pool: &SqlitePool,
     key: &str,
     cwd: &str,
 ) -> Result<Vec<String>> {
+    let reasons = lane_reasons(pool, key, cwd).await?;
+    within_grant(pool, key, reasons).await
+}
+
+/// Uncommitted tracked files and unpushed commits on this lane's worktrees. A directory that is
+/// not a git repository has nothing to settle; one whose git state cannot be read is unsent work.
+async fn lane_reasons(pool: &SqlitePool, key: &str, cwd: &str) -> Result<Vec<String>> {
     let cwd = std::path::Path::new(cwd);
     let probe = match git_output(cwd, &["rev-parse", "--is-inside-work-tree"]).await {
         Ok(output) => output,

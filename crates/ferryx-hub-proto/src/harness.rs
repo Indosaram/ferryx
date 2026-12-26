@@ -4,56 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
 
-/// Supported supervisor/worker harness kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    Mhc,
-    ClaudeCode,
-    Codex,
-    OpenCode,
-    Cursor,
-    Acp,
-    Custom,
-}
-
-impl HarnessKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mhc => "mhc",
-            Self::ClaudeCode => "claude_code",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-            Self::Cursor => "cursor",
-            Self::Acp => "acp",
-            Self::Custom => "custom",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, ProtoError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "mhc" => Ok(Self::Mhc),
-            "claude_code" | "claude-code" | "claude" => Ok(Self::ClaudeCode),
-            "codex" => Ok(Self::Codex),
-            "opencode" | "open_code" => Ok(Self::OpenCode),
-            "cursor" => Ok(Self::Cursor),
-            "acp" => Ok(Self::Acp),
-            "custom" => Ok(Self::Custom),
-            other => Err(ProtoError::message(format!(
-                "unsupported harness kind: {other}"
-            ))),
-        }
-    }
-
-    pub fn default_byok_env_var(self) -> Option<&'static str> {
-        match self {
-            Self::ClaudeCode => Some("ANTHROPIC_API_KEY"),
-            Self::Codex => Some("OPENAI_API_KEY"),
-            Self::Cursor => Some("CURSOR_API_KEY"),
-            Self::Mhc | Self::OpenCode | Self::Acp | Self::Custom => None,
-        }
-    }
-}
+mod profiles;
+pub use profiles::{
+    runs_configured_model, takes_model, tool_args, unattended_preset, Byok, Format, HarnessKind,
+    OneShot, Output, Unattendee,
+};
 
 /// Execution permission mode recorded on every runtime stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -100,6 +55,8 @@ pub struct HarnessUpsert {
     pub id: Option<String>,
     pub name: String,
     pub kind: HarnessKind,
+    /// The owner's command; only a `custom` profile needs one.
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,

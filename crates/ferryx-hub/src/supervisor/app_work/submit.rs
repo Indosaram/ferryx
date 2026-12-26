@@ -7,6 +7,13 @@ pub(super) fn no_turn() -> WorkToolRejection {
     )
 }
 
+pub(super) fn invalid_answer() -> WorkToolRejection {
+    WorkToolRejection::new(
+        "SUPERVISOR_QUESTION_INVALID",
+        "That clarification is stale or the answer is invalid.",
+    )
+}
+
 pub(super) fn refused(error: &admission::AdmissionError) -> WorkToolRejection {
     WorkToolRejection::new(error.code(), &error.to_string())
 }
@@ -88,6 +95,7 @@ pub(super) async fn resolve_for_turn(
     let Some(identity) = identity_of(pool, owner).await? else {
         return Ok((work, false, None));
     };
+    let origin = turns.origin(turn);
     // A project the request or the owner already named keeps its own host: a name match could
     // otherwise attribute it to a different project.
     let mentions = turns.mentions(turn);
@@ -121,7 +129,10 @@ pub(super) async fn resolve_for_turn(
                 sessions,
                 question_id: question_id.as_deref(),
                 actor: Some(actor),
-                thread: None,
+                thread: origin
+                    .thread
+                    .as_ref()
+                    .map(|(chat, thread)| (chat.as_str(), thread.as_str())),
             };
             let Some(resolved) = resolve_project(
                 pool,
@@ -142,8 +153,36 @@ pub(super) async fn resolve_for_turn(
     if let Some(host_id) = resolved.host_id {
         work.host_id.get_or_insert(host_id);
     }
-    if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
-        work.cwd = validate_cwd_hint(pool, project_id, &cwd).await;
-    }
     Ok((work, inferred, resolved.answers))
+}
+
+/// Puts the model's hints at the project and the working directory on `work`, when they name one
+/// project of `actor`'s owner.
+pub(super) async fn hint_project(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    work: &mut SubmitWork,
+    project: Option<&str>,
+    cwd: Option<String>,
+) -> Result<(), WorkToolRejection> {
+    let Some(identity) = identity_of(pool, &actor.principal)
+        .await
+        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+    else {
+        return Ok(());
+    };
+    let hinted = project_of_hints(pool, &identity.supervisor_id, project, cwd.as_deref())
+        .await
+        .map_err(|error| refused(&error))?;
+    if let Some(hinted) = hinted {
+        work.project_id = Some(hinted);
+        work.cwd = cwd;
+    }
+    Ok(())
+}
+
+/// The answer of a submit: its outcome.
+pub(super) fn outcome_json(outcome: &SubmitOutcome) -> Result<Value, WorkToolRejection> {
+    serde_json::to_value(outcome)
+        .map_err(|error| WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string()))
 }

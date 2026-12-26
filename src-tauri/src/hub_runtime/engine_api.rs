@@ -12,7 +12,7 @@ pub const SUPERVISOR_ENGINE_CAPABILITY: &str = "supervisorEngineV1";
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorEngineError {
     #[error("{0}")]
-    Fault(ferryx_hub::meta::mhc_fault::SupervisorFault),
+    Fault(ferryx_hub::supervisor::fault::SupervisorFault),
     /// The hub database is not open yet, so an assessment could not be recorded.
     #[error("the supervisor hub is not open in this daemon")]
     Unavailable,
@@ -54,10 +54,10 @@ impl SupervisorCaller {
         use ferryx_hub::supervisor::ChannelProvider;
         match self {
             // A standby's owner works at that machine's desktop app.
-            Self::Desktop | Self::Peer { .. } => ChannelProvider::Desktop,
-            Self::Cli => ChannelProvider::Cli,
-            Self::Mcp => ChannelProvider::Mcp,
-            Self::Remote { .. } => ChannelProvider::Phone,
+            Self::Desktop | Self::Peer { .. } => ChannelProvider::DESKTOP,
+            Self::Cli => ChannelProvider::CLI,
+            Self::Mcp => ChannelProvider::MCP,
+            Self::Remote { .. } => ChannelProvider::PHONE,
         }
     }
 
@@ -92,23 +92,25 @@ impl From<ferryx_hub::goals::GoalError> for SupervisorEngineError {
     }
 }
 
-/// The engine side of [`supervisor_engine`]: the installed engine's snapshot, and for
+/// The engine side of [`supervisor_engine`]: the supervisor core's readiness, and for
 /// `Assess` one structured judgment through the supervisor judge, which records its
 /// `judge_calls` row in `pool` (an assessment without the hub pool is refused, never left
-/// unrecorded). Only the installed mhc engine answers; with none installed the action is
+/// unrecorded). Only the running core answers; with none running the action is
 /// `MHC_NOT_RUNNING` and no other model is asked. Nothing is written to goals or dispatches
 /// and nothing is typed into a pane.
 pub(super) async fn engine_view(
-    installed: Option<ferryx_hub::meta::mhc_supervisor::MhcSupervisor>,
+    installed: Option<Arc<ferryx_hub::supervisor::core_agent::AgentCore>>,
     pool: Option<ferryx_hub::goals::SqlitePool>,
     control: Option<Arc<dyn AgentControl>>,
     action: crate::daemon::protocol::SupervisorEngineAction,
 ) -> Result<Value, SupervisorEngineError> {
     use crate::daemon::protocol::SupervisorEngineAction as Action;
-    let Some(supervisor) = installed else {
+    use ferryx_hub::supervisor::core_agent::SupervisorCore;
+    use ferryx_hub::supervisor::core_model::{CoreModel, JUDGE_DEADLINE};
+    let Some(core) = installed else {
         return Err(SupervisorEngineError::Fault(
-            ferryx_hub::meta::mhc_fault::SupervisorFault::not_running(
-                "no mhc supervisor engine is installed in this daemon",
+            ferryx_hub::supervisor::fault::SupervisorFault::not_running(
+                "the supervisor core is not running in this daemon",
             ),
         ));
     };
@@ -118,7 +120,7 @@ pub(super) async fn engine_view(
             let pool = pool.ok_or(SupervisorEngineError::Unavailable)?;
             let judge =
                 ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-                    .with_fallback(Arc::new(supervisor.model()))
+                    .with_fallback(Arc::new(CoreModel::new(core.clone(), JUDGE_DEADLINE)))
                     .with_pool(pool);
             let reply = ferryx_hub::usage::with_cause(
                 ferryx_hub::usage::CallCause::new("owner_probe"),
@@ -139,12 +141,16 @@ pub(super) async fn engine_view(
             let control = control.ok_or(SupervisorEngineError::Unavailable)?;
             let judge =
                 ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-                    .with_fallback(Arc::new(supervisor.model()))
+                    .with_fallback(Arc::new(CoreModel::new(core.clone(), JUDGE_DEADLINE)))
                     .with_pool(pool.clone());
             Some(assess_goal(&pool, &judge, control.as_ref(), &goal_id).await?)
         }
     };
-    let mut view = json!({ "engine": supervisor.engine_snapshot().await });
+    let status = core
+        .readiness()
+        .await
+        .map_err(|error| SupervisorEngineError::Judge(error.to_string()))?;
+    let mut view = json!({ "engine": status });
     if let (Some(assessment), Some(fields)) = (assessment, view.as_object_mut()) {
         fields.insert("assessment".into(), assessment);
     }
@@ -190,7 +196,7 @@ pub(super) async fn assess_goal(
     }))
 }
 
-/// Reads the retained mhc supervisor engine or asks it for one structured judgment, and adds
+/// Reads the supervisor core's readiness or asks it for one structured judgment, and adds
 /// the supervisor's recent pane input (`actions`, as in [`supervisor_snapshot`]) so a caller
 /// can see that nothing was typed. `hubOpen` says whether the hub database is open, which an
 /// assessment needs to record its `judge_calls` row. `supervisorIdentities` are the hub's
@@ -210,10 +216,10 @@ pub async fn supervisor_engine(
         action,
         crate::daemon::protocol::SupervisorEngineAction::Status
     );
-    // engine_view refuses first (MHC_NOT_RUNNING) when no engine is installed, so the identity
+    // engine_view refuses first (MHC_NOT_RUNNING) when no core is running, so the identity
     // rows are read only for a view that is returned.
     let mut view = engine_view(
-        ferryx_hub::meta::mhc_supervisor::installed().filter(|_| admitted_is_hosted()),
+        ferryx_hub::supervisor::core_agent::installed().filter(|_| admitted_is_hosted()),
         pool.clone(),
         control,
         action,
@@ -303,8 +309,34 @@ pub async fn supervisor_request(
     envelope: Value,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::{self, RequestContext, RequestFailure};
+    // A core turn's tool call: its own credential names the scope and turn, so it goes to the
+    // work handlers the hub generation installed, never to the owner-authority service.
+    if let Some(call) = envelope.get(ferryx_hub::supervisor::core_tools::ENVELOPE_KEY) {
+        if !caller.is_local() {
+            return Err(RequestFailure::new(
+                "FORBIDDEN",
+                "core tool calls are served on this computer only",
+            ));
+        }
+        let answer = ferryx_hub::supervisor::core_tools::hub()
+            .dispatch(call)
+            .await?;
+        if answer.mutated {
+            mark_committed();
+            crate::remote::server::agent_control_service::publish_supervisor_changed(
+                state,
+                json!({ "supervisorRequest": "workTool" }),
+            );
+        }
+        return Ok(answer.value);
+    }
     // A malformed envelope is refused before the hub is even consulted.
-    request::parse_envelope(envelope.clone())?;
+    let orchestration = envelope["action"] == orchestration::ORCHESTRATION_ACTION;
+    if orchestration {
+        orchestration::admit(&caller, &envelope)?;
+    } else {
+        request::parse_envelope(envelope.clone())?;
+    }
     // On standby the owner's CLI/MCP request runs on the holder over the paired channel; a
     // phone is answered 409 with the holder instead, so it switches to it.
     if let (Some(holder), true) = (current_holder(), caller.is_local()) {
@@ -325,12 +357,17 @@ pub async fn supervisor_request(
             "this installation has no single supervisor owner",
         )
     })?;
+    if orchestration {
+        return orchestration::serve(state, &pool, &envelope).await;
+    }
     let context = RequestContext {
         principal: owner,
         adapter: caller.adapter(),
         channel_binding_id: None,
         control,
-        memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(
+            pool.clone(),
+        )),
         runtime: generation_runtime(),
     };
     let writes = request_writes(&envelope);
@@ -381,10 +418,10 @@ pub async fn supervisor_conversation(
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorConverseV1`.
 pub const SUPERVISOR_CONVERSE_CAPABILITY: &str = "supervisorConverseV1";
 
-/// The supervisor conversation the app channel talks to for one request: the installed mhc
-/// engine, through the turn-token helper.
+/// The supervisor conversation the app channel talks to for one request: the installed core.
 pub(super) fn app_conversation(
     state: &RemoteGatewayState,
+    pool: &ferryx_hub::goals::SqlitePool,
     input: &ferryx_hub::supervisor::transcript::ConverseInput,
 ) -> Option<Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>> {
     #[cfg(test)]
@@ -392,11 +429,15 @@ pub(super) fn app_conversation(
         return Some(engine);
     }
     let _ = state;
-    ferryx_hub::meta::mhc_supervisor::installed().map(|supervisor| {
-        Arc::new(ferryx_hub::supervisor::transcript::AppTurnEngine::new(
-            supervisor, input,
-        )) as Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>
-    })
+    ferryx_hub::supervisor::core_agent::installed()
+        .filter(|_| admitted_is_hosted())
+        .map(|core| {
+            Arc::new(ferryx_hub::supervisor::transcript::CoreAppTurn {
+                core,
+                pool: pool.clone(),
+                input: input.clone(),
+            }) as Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>
+        })
 }
 
 /// The standing-rule store `supervisor_converse` writes rule changes to: the current hub's,
@@ -431,10 +472,10 @@ pub async fn supervisor_converse(
             "this installation has no single supervisor owner",
         ));
     };
-    let Some(engine) = app_conversation(state, &input) else {
+    let Some(engine) = app_conversation(state, &pool, &input) else {
         return Err(RequestFailure::new(
             "MHC_NOT_RUNNING",
-            "no mhc supervisor engine is installed in this daemon; nothing was stored",
+            "no supervisor core is running in this daemon; nothing was stored",
         ));
     };
     let rules = rule_store(state);
@@ -445,7 +486,9 @@ pub async fn supervisor_converse(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control: None,
-        memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(
+            pool.clone(),
+        )),
         runtime: generation_runtime(),
     };
     let announce = || {
@@ -488,9 +531,8 @@ pub async fn supervisor_transcript(
     page
 }
 
-/// The owner's native memory receipts with their provenance, read from the installed mhc
-/// engine. A closed hub is SUPERVISOR_UNAVAILABLE; a daemon without the engine is
-/// MEMORY_UNAVAILABLE, never an empty success.
+/// The owner's memory receipts with their provenance, read from the hub's store without any
+/// engine. A closed hub is SUPERVISOR_UNAVAILABLE.
 pub async fn supervisor_memory(
     state: &RemoteGatewayState,
     caller: SupervisorCaller,
@@ -508,7 +550,9 @@ pub async fn supervisor_memory(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control: None,
-        memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(
+            pool.clone(),
+        )),
         runtime: generation_runtime(),
     };
     let receipts = request::memory_receipts(&pool, &context).await;

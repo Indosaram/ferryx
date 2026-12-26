@@ -145,7 +145,7 @@ async fn a_refused_holding_line_is_dropped_and_the_next_slot_still_runs() {
 async fn a_queued_message_behind_a_running_turn_still_gets_its_60s_line() {
     let pool = memory_pool_long_timeout().await;
     let key = "slack|C_OBL_QUEUED|T_OBL_QUEUED";
-    let lock = crate::chat::slack_turn::session_lock(key);
+    let lock = crate::chat::owner_turn::session_lock(key);
     let holding_turn = lock.lock().await;
     // The queued message opens its obligation before it waits on the lock, exactly as
     // `try_handle` does.
@@ -288,6 +288,7 @@ async fn resumable(pool: &SqlitePool, source: &str) -> OpenRequest {
         message_id: 1,
         text: "빌드 고쳐줘".into(),
         owner_authored: true,
+        files: Vec::new(),
         reply_to: None,
         bot: String::new(),
     });
@@ -384,7 +385,7 @@ async fn a_late_delivery_of_the_answer_closes_the_request() {
 /// An explicit silence is the owner's answer: nothing is posted and health stays clean.
 #[tokio::test]
 async fn a_chosen_silence_answers_the_request() {
-    use crate::supervisor::setup::{setup_status, EngineView};
+    use crate::supervisor::setup::{setup_status, CoreReading};
 
     let (pool, id) = setup().await;
     let request = OpenRequest::hold(&pool, "slack", "M1");
@@ -392,7 +393,7 @@ async fn a_chosen_silence_answers_the_request() {
     let ob = load(&pool, id).await.unwrap().unwrap();
     assert!(ob.answered_at.is_some(), "the silence answered the owner");
     assert_eq!(ob.delivery_state, "delivered");
-    let status = setup_status(&pool, EngineView::default()).await.unwrap();
+    let status = setup_status(&pool, CoreReading::default()).await.unwrap();
     assert!(status.supervisor_healthy);
 }
 
@@ -858,7 +859,7 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
     };
     let actor = crate::supervisor::admission::ActorContext {
         principal: "desktop:owner".into(),
-        source_adapter: crate::supervisor::ChannelProvider::Desktop,
+        source_adapter: crate::supervisor::ChannelProvider::DESKTOP,
         source_message_id: source_message_id.into(),
         source_body: "Fix the release build".into(),
         original_body: None,
@@ -872,7 +873,7 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
         "Fix the release build",
         &[r#"the release build passes | check: command ["cargo","build","--release"]"#.to_owned()],
         &[],
-        crate::meta::mhc_supervisor::WorkerPreference::Any,
+        crate::supervisor::work_call::WorkerPreference::Any,
         &actor,
     )
     .unwrap();

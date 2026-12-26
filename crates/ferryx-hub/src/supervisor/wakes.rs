@@ -812,9 +812,6 @@ async fn settle_wakes(
             }
         }
     }
-    // Consumed wakes were one reason the lead stayed awake: tell it to look again, so it sleeps
-    // once nothing else is outstanding instead of waiting out another whole window.
-    crate::meta::mhc_supervisor::poke_installed_lead();
     Ok(())
 }
 
@@ -1594,7 +1591,6 @@ impl WakeScheduler {
         .await?;
         if let Some((id, state, judge_score, existing_causes, existing_urgent)) = existing {
             if state == "pending" && existing_causes == causes && existing_urgent == urgent {
-                crate::meta::mhc_supervisor::poke_installed_lead();
                 return Ok((id, state, judge_score));
             }
         }
@@ -1641,11 +1637,6 @@ impl WakeScheduler {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        // A pending wake turn is a waking message nobody handled yet: the lead must not sleep
-        // under it, so it is told to look at its outstanding work again.
-        if row.1 == "pending" {
-            crate::meta::mhc_supervisor::poke_installed_lead();
-        }
         Ok(row)
     }
 }
@@ -1813,6 +1804,28 @@ impl StateHandler {
             // A wait added after the scheduler checked: the result waits for it.
             return Ok(WakeAck::NotApplicable);
         }
+        // A goal that waited before its first send (a plan's parent or a dependent part) starts
+        // its own worker now; there is no run of its own to verify yet.
+        if turn.has(WakeCause::DependencyReady)
+            && matches!(
+                goal.run_state,
+                RunState::WaitingChildren | RunState::WaitingEvent
+            )
+            && has_unsent_intent(&self.pool, &goal.goal_id, goal.revision).await?
+        {
+            transition_goal(
+                &self.pool,
+                &self.runtime,
+                &goal.goal_id,
+                goal.revision,
+                goal.run_state,
+                RunState::Ready,
+                Some(DEPENDENCIES_MET),
+            )
+            .await?;
+            self.runtime.poke_dispatcher();
+            return Ok(WakeAck::Done);
+        }
         let detail = if turn.has(WakeCause::DependencyReady) {
             DEPENDENCIES_MET.to_owned()
         } else {
@@ -1830,6 +1843,21 @@ impl StateHandler {
         .await?;
         Ok(WakeAck::Done)
     }
+}
+
+async fn has_unsent_intent(
+    pool: &SqlitePool,
+    goal_id: &str,
+    revision: i64,
+) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
+          WHERE goal_id = ? AND state = 'ready' AND goal_revision = ?)",
+    )
+    .bind(goal_id)
+    .bind(revision)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// [`TURN_SETTLED`], or [`STALE_SETTLE`] when every settled run in the turn was dispatched at

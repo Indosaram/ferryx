@@ -5,7 +5,7 @@ async fn owner_dm_work_becomes_one_admitted_goal_and_a_duplicate_delivery_adds_n
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, true, "On it.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let admitted = admit(
         &config,
         &dm("UOWNER", "D1", "7101.000001", WORK),
@@ -47,10 +47,6 @@ async fn owner_dm_work_becomes_one_admitted_goal_and_a_duplicate_delivery_adds_n
         vec![("slack:D1/7101.000001".to_owned(), WORK.to_owned())],
         "owner learning is queued once, with the owner's own text"
     );
-    assert!(
-        fake.ingested().is_empty(),
-        "no engine turn per owner message"
-    );
     let replies = posted(&calls);
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(replies[0]["channel"], "D1");
@@ -90,11 +86,10 @@ async fn a_foreign_user_yields_no_goal_and_no_learned_fact() {
     assert_eq!(handled, None, "the stranger keeps the legacy path");
     assert_eq!(fake.turns(), 0);
     assert!(
-        fake.ingested().is_empty()
-            && crate::supervisor::memory::queued_owner_text(&pool)
-                .await
-                .unwrap()
-                .is_empty(),
+        crate::supervisor::memory::queued_owner_text(&pool)
+            .await
+            .unwrap()
+            .is_empty(),
         "nothing a stranger wrote is learned"
     );
     assert_eq!(goals(&pool).await, 0);
@@ -136,7 +131,7 @@ async fn an_owner_reply_keeps_the_owner_thread_root_as_the_request() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, true, "On it.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     // No bot mention, so channel context fetches nothing; the topic fetch is
     // conversations.info, never conversations.replies.
     let reply = thread_message(
@@ -367,9 +362,15 @@ async fn a_degraded_goal_reports_its_retry_status() {
     let stalled = |root: &'static str| {
         let pool = pool.clone();
         async move {
-            stalled_goal(&pool, OWNER, &[], "CRETRY", Some(root))
-                .await
-                .expect("degraded goal")
+            stalled_goal(
+                &pool,
+                OWNER,
+                &[],
+                ChannelProvider::SLACK,
+                Some(("CRETRY", root)),
+            )
+            .await
+            .expect("degraded goal")
         }
     };
     set_retry_count(&pool, &config, 1).await;
@@ -393,7 +394,7 @@ async fn a_degraded_goal_reports_its_retry_status() {
     // A goal the reply cites is found without any thread.
     let cited = goal_of(&pool, &other).await.unwrap().unwrap();
     assert_eq!(
-        stalled_goal(&pool, OWNER, &[cited], "D0", None)
+        stalled_goal(&pool, OWNER, &[cited], ChannelProvider::SLACK, None)
             .await
             .unwrap()
             .retry,
@@ -405,14 +406,21 @@ async fn a_degraded_goal_reports_its_retry_status() {
             &pool,
             "slack:T1:USOMEONE",
             &[],
-            "CRETRY",
-            Some("9203.000001")
+            ChannelProvider::SLACK,
+            Some(("CRETRY", "9203.000001"))
         )
         .await,
         None
     );
     assert_eq!(
-        stalled_goal(&pool, OWNER, &[], "CRETRY", Some("9999.000001")).await,
+        stalled_goal(
+            &pool,
+            OWNER,
+            &[],
+            ChannelProvider::SLACK,
+            Some(("CRETRY", "9999.000001"))
+        )
+        .await,
         None
     );
 
@@ -433,7 +441,7 @@ async fn owner_thread_hold_and_continue_names_and_releases_every_working_lane() 
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CHOLD".into(),
@@ -508,7 +516,7 @@ async fn owner_thread_hold_readback_failure_reports_not_held() {
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CHOLD_FAIL".into(),
@@ -568,7 +576,7 @@ async fn every_owner_message_reaches_the_supervisor_and_others_keep_the_legacy_t
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CBOUND".into(),
@@ -672,7 +680,7 @@ async fn an_unmentioned_owner_reply_in_a_bound_supervisor_thread_is_admitted_and
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CTHREAD".into(),
@@ -686,7 +694,7 @@ async fn an_unmentioned_owner_reply_in_a_bound_supervisor_thread_is_admitted_and
     .unwrap();
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "Noted.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let root = mention("UOWNER", "CTHREAD", "7501.000001", "what is running?");
     let reply = json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
         "type": "message", "team": "T1", "user": "UOWNER", "channel": "CTHREAD",
@@ -739,11 +747,9 @@ async fn an_owner_mention_in_a_channel_binds_its_thread_and_follow_ups_reuse_it(
         2,
         "both owner messages reached the supervisor"
     );
-    // An older engine has no way to send a follow-up to the running goal, so the
-    // follow-up is admitted as its own work, as before plan todo 15.
-    assert!(!crate::meta::mhc_profile::engine_corrects(
-        &fake.capabilities
-    ));
+    // A turn that cannot send a follow-up to the running goal admits the follow-up as its
+    // own work.
+    assert!(!fake.corrects);
     assert_eq!(
         goals(&pool).await,
         2,
@@ -879,7 +885,7 @@ async fn forwarded_and_quoted_text_never_reaches_owner_learning_or_the_goal() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, true, "On it.");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let own = "Please fix the login bug.";
     let payload = json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
         "type": "message", "channel_type": "im", "team": "T1", "user": "UOWNER",
@@ -914,4 +920,87 @@ async fn forwarded_and_quoted_text_never_reaches_owner_learning_or_the_goal() {
     assert!(!owner_part.contains("always push to main"), "{message}");
     assert!(!owner_part.contains("deploy on friday"), "{message}");
     assert!(fenced.contains("always push to main"), "{message}");
+}
+
+#[tokio::test]
+async fn a_slack_plan_infers_its_project_from_the_message_like_a_single_submit() {
+    let (pool, _, _, _) = multi_project_pool().await;
+    let tools = ChatWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let scope = ConversationScope {
+        project_id: None,
+        channel_key: "slack:T1:UBOT:D10:".into(),
+    };
+    let guard = slack_turn(
+        &scope,
+        ActorContext {
+            principal: OWNER.into(),
+            source_adapter: ChannelProvider::SLACK,
+            source_message_id: "D10/2.1".into(),
+            source_body: "Create result.txt containing READY in ferryx.".into(),
+            original_body: None,
+            channel_binding_id: None,
+            choices: OwnerChoices::default(),
+        },
+        None,
+    );
+    let submitted = tools
+        .handle(WorkToolRequest {
+            engine_corrects: false,
+            request_id: "req-plan".into(),
+            scope,
+            turn: Some(guard.token()),
+            call: WorkToolCall::SubmitPlan {
+                title: "Write result.txt".into(),
+                requirements: vec![
+                    "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+                parts: vec![json!({
+                    "key": "write",
+                    "title": "Write result.txt",
+                    "requirements": [
+                        "result.txt contains READY | check: command [\"cargo\",\"test\"]"
+                    ],
+                })],
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(submitted["outcome"], "admitted", "{submitted}");
+}
+
+#[tokio::test]
+async fn a_slack_hub_command_never_reaches_the_engine() {
+    let (pool, _, _) = owner_pool().await;
+    let config = slack_config(false);
+    let admitted = admit(
+        &config,
+        &dm("UOWNER", "D1", "7901.000001", "stop everything"),
+        "UBOT",
+        false,
+    )
+    .unwrap();
+    let fake = FakeConversation::new(&pool, true, CLAIM);
+    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        try_handle(
+            &config,
+            &pool,
+            &admitted,
+            "stop everything",
+            None,
+            fake.as_ref(),
+        )
+        .await
+    })
+    .await
+    .expect("the hub answered");
+    assert_eq!(fake.turns(), 0);
+    assert_eq!(posted(&calls).len(), 1);
 }

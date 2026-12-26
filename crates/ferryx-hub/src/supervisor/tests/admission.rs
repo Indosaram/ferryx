@@ -70,7 +70,7 @@ async fn owner_pool() -> SqlitePool {
 fn actor(message_id: &str, body: &str) -> ActorContext {
     ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         source_body: body.into(),
         original_body: None,
@@ -2087,7 +2087,7 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
         first.state_detail
     );
     let mut desktop = actor("d-adopt", "adopt ledger");
-    desktop.source_adapter = ChannelProvider::Desktop;
+    desktop.source_adapter = ChannelProvider::DESKTOP;
     let again = awaiting(
         adopt_work(
             &pool,
@@ -2346,7 +2346,7 @@ async fn an_adoption_rechecks_its_legacy_lane_inside_the_admission_transaction()
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "adopt:busy".into(),
         body: "Adopt legacy lane busy: Legacy busy".into(),
         project_id,
@@ -2520,9 +2520,9 @@ async fn two_adapters_adopting_one_lane_admit_one_goal() {
     };
     // Both adoptions reach the store as first ones, as when Slack and the desktop both pass
     // adopt_work's lookup before either commits.
-    let slack = adoption_request(&pool, "nightly", ChannelProvider::Slack).await;
+    let slack = adoption_request(&pool, "nightly", ChannelProvider::SLACK).await;
     let desktop = AdmitRequest {
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         ..slack.clone()
     };
     let first = admit_request_with(
@@ -2549,7 +2549,7 @@ async fn two_adapters_adopting_one_lane_admit_one_goal() {
     assert_eq!(second.receipt, first.receipt);
     // A different body from a third adapter is a typed refusal, never a second goal.
     let edited = AdmitRequest {
-        source_adapter: ChannelProvider::Phone,
+        source_adapter: ChannelProvider::PHONE,
         body: "Adopt legacy lane nightly: renamed".into(),
         ..slack.clone()
     };
@@ -2579,7 +2579,7 @@ async fn two_adapters_adopting_one_lane_admit_one_goal() {
 async fn an_adoption_that_finds_the_legacy_goal_turned_off_is_refused_at_commit() {
     let pool = owner_pool().await;
     legacy_lane(&pool, "nightly", GoalMode::Full, 5).await;
-    let request = adoption_request(&pool, "nightly", ChannelProvider::Slack).await;
+    let request = adoption_request(&pool, "nightly", ChannelProvider::SLACK).await;
     let adopts = AdmitTerms {
         owner_hold: None,
         adopts_lane: Some("nightly".into()),
@@ -2886,7 +2886,7 @@ async fn an_adopted_lane_is_not_reopened_or_sent_to_by_the_legacy_paths() {
 async fn an_adoption_that_finds_the_legacy_terms_changed_is_refused_at_commit() {
     let pool = owner_pool().await;
     legacy_lane(&pool, "nightly", GoalMode::Full, 5).await;
-    let request = adoption_request(&pool, "nightly", ChannelProvider::Slack).await;
+    let request = adoption_request(&pool, "nightly", ChannelProvider::SLACK).await;
     let read_now = || async {
         AdmitTerms {
             owner_hold: None,
@@ -3278,7 +3278,7 @@ async fn an_adopted_lanes_worktree_is_never_removed_by_a_legacy_close() {
 async fn bound_actor_factory(pool: &SqlitePool, channel: &str, thread: &str) -> String {
     let identity = identity_of(pool, OWNER).await.unwrap().unwrap();
     let address = crate::supervisor::ChannelAddress {
-        provider: ChannelProvider::Slack,
+        provider: ChannelProvider::SLACK,
         workspace_id: "T1".into(),
         account_id: "UBOT".into(),
         channel_id: channel.into(),
@@ -3603,15 +3603,14 @@ fn ample() -> crate::supervisor::lane_admission::HostReadings {
         disk_free_bytes: Some(500_000_000_000),
         memory_total_bytes: Some(64_000_000_000),
         memory_available_bytes: Some(32_000_000_000),
-        live_agent_panes: Some(2),
     }
 }
 
-/// The resource bar is checked before anything exists: a host short of disk or memory, at its
-/// agent limit, or one whose readings are unknown launches no pane and sends nothing.
+/// The resource bar is checked before anything is claimed: a host short of disk or memory, or
+/// whose readings are unknown, keeps the goal queued with the reason and starts it by itself
+/// once that clears.
 #[tokio::test]
-async fn a_host_short_of_resources_launches_no_lane() {
-    use crate::supervisor::dispatcher::LAUNCH_FAILED_CONFIG;
+async fn a_host_short_of_resources_keeps_the_goal_queued() {
     use crate::supervisor::lane_admission::{
         AdmissionLimits, FixedReadings, HostReadings, LANE_RESOURCES_LOW, LANE_RESOURCES_UNKNOWN,
     };
@@ -3632,14 +3631,7 @@ async fn a_host_short_of_resources_launches_no_lane() {
         ),
         (
             HostReadings {
-                live_agent_panes: Some(20),
-                ..ample()
-            },
-            LANE_RESOURCES_LOW,
-        ),
-        (
-            HostReadings {
-                live_agent_panes: None,
+                memory_total_bytes: None,
                 ..ample()
             },
             LANE_RESOURCES_UNKNOWN,
@@ -3663,55 +3655,32 @@ async fn a_host_short_of_resources_launches_no_lane() {
             .with_admission_limits(AdmissionLimits::default())
             .drain()
             .await;
-        let prefix = format!("{LAUNCH_FAILED_CONFIG}: {code}");
         assert!(
-            matches!(
-                &results[..],
-                [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-                    if detail.starts_with(&prefix)
-            ),
+            matches!(&results[..], [DispatchResult::Skipped { code: held, .. }] if held == code),
             "{readings:?}: {results:?}"
         );
         assert!(launcher.agents.lock().unwrap().is_empty(), "no pane opened");
         assert!(sends(&control).is_empty());
         assert_eq!(
             dispatch_state(&pool, &goal.receipt.dispatch_request_id).await,
-            "released"
+            "ready"
         );
-        let detail = goal_of(&pool, &goal.receipt.goal_id)
+        let stored = goal_of(&pool, &goal.receipt.goal_id)
             .await
             .unwrap()
-            .unwrap()
-            .state_detail
-            .unwrap_or_default();
-        assert!(
-            crate::supervisor::is_config_launch_failure(&detail),
-            "retried by the configuration sweep once the host recovers: {detail}"
-        );
-    }
+            .unwrap();
+        assert_eq!(stored.run_state, RunState::Ready);
+        assert!(stored.state_detail.unwrap_or_default().starts_with(code));
 
-    // Enough of everything launches as before.
-    let pool = owner_pool().await;
-    admitted(
-        submit_work(
-            &pool,
-            &crate::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-1", BODY),
-            &work(),
-        )
-        .await
-        .unwrap(),
-    );
-    let control = Arc::new(RecordingControl::observing());
-    let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone())
-        .with_resource_probe(Arc::new(FixedReadings(ample())))
-        .with_admission_limits(AdmissionLimits::default())
-        .drain()
-        .await;
-    assert!(
-        matches!(&results[..], [DispatchResult::Transmitted { .. }]),
-        "{results:?}"
-    );
-    assert_eq!(launcher.agents.lock().unwrap().len(), 1);
+        let results = dispatcher(&pool, control.clone(), launcher.clone())
+            .with_resource_probe(Arc::new(FixedReadings(ample())))
+            .with_admission_limits(AdmissionLimits::default())
+            .drain()
+            .await;
+        assert!(
+            matches!(&results[..], [DispatchResult::Transmitted { .. }]),
+            "{results:?}"
+        );
+        assert_eq!(launcher.agents.lock().unwrap().len(), 1);
+    }
 }

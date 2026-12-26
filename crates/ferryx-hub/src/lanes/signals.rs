@@ -375,7 +375,10 @@ fn command_result(
         Ok((true, _, stdout)) => SignalResult {
             signal: label,
             passed: stdout_regex.is_none_or(|pattern| {
-                regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&stdout))
+                // An end anchor does not match before a final newline, so the output counts
+                // without it too.
+                regex::Regex::new(pattern)
+                    .is_ok_and(|re| re.is_match(&stdout) || re.is_match(stdout.trim_end()))
             }),
             detail: stdout.trim().to_owned(),
         },

@@ -1532,8 +1532,7 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // import off mid-turn. The hub aborts that turn when this client hangs up, which left the
         // durable ingest session in waiting_human/interrupted_run and every later prompt timed
         // out (todo12 root cause). 180 s is the budget the other long supervisor actions use:
-        // ~7x the measured import turn, still under the hub's own 600 s engine turn ceiling
-        // (crates/ferryx-hub/src/meta/mhc_profile.rs, MhcTimeouts::turn). On macOS and Linux the
+        // ~7x the measured import turn, still under the hub's own turn ceiling. On macOS and Linux the
         // first run also downloads the agent runtime (mhc + bun, about 120 MB; mhc_install.rs),
         // and hanging up cancels that install, so a slow link would never finish it: the run
         // gets SUPERVISOR_SETUP_RUN_TIMEOUT. A stalled download still fails on its own read

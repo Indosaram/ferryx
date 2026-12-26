@@ -427,7 +427,11 @@ where
         let target = if owner_dm_worthy(&event.kind, &event.body) {
             event.lead.clone()
         } else {
-            match super::lead::report_target(pool, &lead_key).await {
+            let report = match crate::chat::adapter::adapter_for(&lead_key.platform) {
+                Some(adapter) => adapter.report_target(pool, &lead_key).await,
+                None => None,
+            };
+            match report {
                 Some(report) => report.storage_key(),
                 None => event.lead.clone(),
             }
@@ -1130,7 +1134,7 @@ mod tests {
             .unwrap();
         let actor = ActorContext {
             principal: owner.into(),
-            source_adapter: ChannelProvider::Slack,
+            source_adapter: ChannelProvider::SLACK,
             source_message_id: "D1/1.1".into(),
             source_body: "Create result.txt containing READY.".into(),
             original_body: None,
@@ -1373,7 +1377,7 @@ mod tests {
             async move {
                 let actor = ActorContext {
                     principal: owner.into(),
-                    source_adapter: ChannelProvider::Slack,
+                    source_adapter: ChannelProvider::SLACK,
                     source_message_id: message.into(),
                     source_body: "Create result.txt containing READY.".into(),
                     original_body: None,

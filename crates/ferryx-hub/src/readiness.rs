@@ -235,8 +235,8 @@ pub struct LivenessIssue {
     pub detail: String,
 }
 
-/// Every liveness check: the database pipelines. Model choice and fallback are mhc's own
-/// configuration, so nothing here judges them. An empty list means nothing is stuck; any entry
+/// Every liveness check: the database pipelines. Model choice and fallback are the core's
+/// settings, which setup status reports, so nothing here judges them. An empty list means nothing is stuck; any entry
 /// makes hub status `degraded`.
 pub async fn liveness(
     pool: &sqlx::SqlitePool,
@@ -953,7 +953,7 @@ async fn preflight_sqlite_integrity(pool: &sqlx::SqlitePool) -> PreflightCheck {
 
 async fn preflight_local_harnesses() -> PreflightCheck {
     let id = "local_harnesses".to_owned();
-    match crate::running_bot::spawn_blocking(crate::harness::discover_local_harnesses).await {
+    match crate::harness::discover_local_harnesses().await {
         Ok(candidates) => {
             let available: Vec<String> = candidates
                 .into_iter()
@@ -964,15 +964,11 @@ async fn preflight_local_harnesses() -> PreflightCheck {
                 PreflightCheck {
                     id,
                     status: PreflightStatus::Warn,
-                    summary: "No local harness CLIs discovered on PATH".to_owned(),
+                    summary: "No harness is available on this computer".to_owned(),
                     why: Some(
-                        "None of claude, codex, opencode, cursor-agent, or mhc were found on PATH"
-                            .to_owned(),
+                        "The harness host reports none of its harnesses as available".to_owned(),
                     ),
-                    fix: Some(
-                        "Install at least one supported harness CLI and ensure it is on PATH"
-                            .to_owned(),
-                    ),
+                    fix: Some("Install a harness and sign in to it".to_owned()),
                     then_run: Some("ferryx hub doctor".to_owned()),
                 }
             } else {
@@ -993,9 +989,9 @@ async fn preflight_local_harnesses() -> PreflightCheck {
         Err(error) => PreflightCheck {
             id,
             status: PreflightStatus::Warn,
-            summary: "Local harness discovery task did not complete".to_owned(),
+            summary: "Harnesses could not be listed".to_owned(),
             why: Some(error.to_string()),
-            fix: Some("Retry preflight or verify PATH is accessible".to_owned()),
+            fix: Some("Start the hub, then run the preflight again".to_owned()),
             then_run: Some("ferryx hub doctor".to_owned()),
         },
     }

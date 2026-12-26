@@ -660,6 +660,10 @@ pub async fn handle_owner_message(
     if text.trim().is_empty() {
         return Ok(None);
     }
+    // The owner's direct commands need no judge and no model.
+    if let Some(reply) = crate::supervisor::owner_commands::handle(pool, text).await {
+        return Ok(Some(reply));
+    }
     let alerts = match thread_ts {
         Some(ts) => alerts_for_thread(pool, platform, channel, ts).await?,
         None => Vec::new(),

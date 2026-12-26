@@ -35,16 +35,8 @@ pub enum Target {
 /// The conversation `origin` came from. An app-side adapter, or a chat turn whose binding is
 /// gone, goes to the app transcript.
 pub async fn target_of(pool: &SqlitePool, origin: &Origin) -> Result<Target> {
-    let provider = ChannelProvider::from_str(&origin.adapter).unwrap_or(ChannelProvider::Desktop);
-    if matches!(
-        provider,
-        ChannelProvider::Desktop
-            | ChannelProvider::Phone
-            | ChannelProvider::Cli
-            | ChannelProvider::Mcp
-            | ChannelProvider::Import
-            | ChannelProvider::System
-    ) {
+    let provider = ChannelProvider::from_str(&origin.adapter).unwrap_or(ChannelProvider::DESKTOP);
+    if !provider.is_messenger() {
         return Ok(Target::App);
     }
     let Some(binding_id) = origin.binding_id.as_deref() else {
@@ -225,7 +217,7 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
         let address = ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "B1".into(),
             channel_id: "C1".into(),
@@ -243,7 +235,7 @@ mod tests {
         };
         let target = target_of(&pool, &origin).await.unwrap();
         let expected = crate::supervisor::goal_report::session_of(
-            ChannelProvider::Slack,
+            ChannelProvider::SLACK,
             "C1",
             "111.222",
             OWNER,

@@ -2,6 +2,11 @@
 //! observer that confirms a turn start lives. The `ferryx-cli mcp` process admits work but
 //! never transmits.
 //!
+//! With a [`RunQueue`] wired, a local worker runs on a registered harness through
+//! [`super::orchestration::AgentHost`] ([`super::run_queue`]) instead of a launched pane; the
+//! pane path below serves paired hosts, panes the owner bound, and hubs without an agent host.
+//! A goal short of a slot, memory or disk stays `ready` with the reason and is offered again.
+//!
 //! It acts only on committed ready intents ([`ready_dispatches`]). For each one it:
 //! 1. checks the grant before claiming;
 //! 2. claims the intent transactionally ([`claim_dispatch`]);
@@ -57,6 +62,7 @@ use super::receipts::{
     record_pty_settle, watch_paired_settle, IdleLedger, PtySettle, PtyWorker, SettleReport,
     SettleWatch, WorkerTransport,
 };
+use super::run_queue::{RunAdmission, RunQueue, RUN_QUEUED};
 use super::{
     attach_session, claim_dispatch, confirm_claim_before_transmit, execution_binding_of, goal_of,
     hold_live_run, identity_of, ready_dispatches, reconcile_claims_after_restart, record_receipt,
@@ -70,7 +76,7 @@ use crate::agent_control::{
 };
 use crate::error::HubError;
 use crate::goals::types::{GoalMode, SendOutcome};
-use crate::paired_lane::{HostReach, PAIRED_HOST_UNREACHABLE};
+use crate::paired_lane::{HostReach, HostRefusal, PAIRED_HOST_UNREACHABLE};
 use crate::storage::WriteTx;
 
 /// How often the dispatcher rereads durable ready intents when nothing wakes it: the path by
@@ -79,6 +85,8 @@ pub const DISPATCH_RESCAN: Duration = Duration::from_secs(5);
 
 /// Most ready intents one drain considers.
 const DRAIN_LIMIT: u32 = 256;
+/// Most pane launches and sends one drain has under way at once.
+const PANE_SENDS_AT_ONCE: usize = 8;
 
 /// Attempts at restart reconciliation before the first drain, and the first retry delay
 /// (doubled after each failure: at most 0.25 + 0.5 + 1 + 2 + 4 seconds in all).
@@ -185,6 +193,53 @@ fn epoch_ms(at: chrono::DateTime<chrono::Utc>) -> i64 {
     at.timestamp_millis()
 }
 
+/// What admitting one ready intent came to.
+enum Admission {
+    Done(DispatchResult),
+    /// Claimed; the launch and send are still to do.
+    Send(Box<ClaimedSend>),
+}
+
+struct ClaimedSend {
+    goal: SupervisorGoal,
+    binding: ExecutionBinding,
+    claimed: Dispatch,
+    unreported: Option<HostRefusal>,
+}
+
+/// Runs `futures` in this task, at most `limit` at a time, and returns their outputs as they
+/// finish.
+async fn join_bounded<F: std::future::Future + Unpin>(
+    futures: Vec<F>,
+    limit: usize,
+) -> Vec<F::Output> {
+    let mut waiting = futures.into_iter();
+    let mut live: Vec<F> = Vec::with_capacity(limit);
+    let mut done = Vec::new();
+    std::future::poll_fn(|cx| loop {
+        live.extend(waiting.by_ref().take(limit - live.len()));
+        let before = done.len();
+        live.retain_mut(
+            |future| match std::future::Future::poll(std::pin::Pin::new(future), cx) {
+                std::task::Poll::Ready(output) => {
+                    done.push(output);
+                    false
+                }
+                std::task::Poll::Pending => true,
+            },
+        );
+        if done.len() == before {
+            return if live.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            };
+        }
+    })
+    .await;
+    done
+}
+
 /// What one drain did with one ready intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchResult {
@@ -208,7 +263,9 @@ pub enum DispatchResult {
         code: String,
         why: String,
     },
-    /// Not eligible right now (lost a race, paused lane). Nothing changed.
+    /// Claimed for a run on a registered harness, which starts on its own task.
+    Launched { request_id: String, run_id: String },
+    /// Not eligible right now (lost a race, paused lane, no slot). It is offered again.
     Skipped { request_id: String, code: String },
 }
 
@@ -244,7 +301,6 @@ pub struct Dispatcher {
     /// Terminal agents on this machine and paired hosts.
     pty: Arc<dyn WorkerTransport>,
     /// Native mhc worker sessions, when an engine for them is wired.
-    mhc: Option<Arc<dyn WorkerTransport>>,
     launcher: Arc<dyn TaskLauncher>,
     /// The host id this dispatcher can launch panes on (`launch_pane` has no host argument).
     local_host_id: String,
@@ -263,11 +319,13 @@ pub struct Dispatcher {
     /// its hub generation (a stand-down aborts [`Dispatcher::run`]) aborts every watch instead
     /// of recording settles on a standby.
     watches: std::sync::Mutex<tokio::task::JoinSet<()>>,
-    /// This host's disk, memory and agent pane readings, checked before a lane pane launches
+    /// This host's disk and memory readings, checked before a worker launches
     /// ([`super::lane_admission`]). `None` checks nothing (tests, hosts without a sampler).
     resources: Option<Arc<dyn ResourceProbe>>,
     /// The admission bounds; `None` reads them from the hub settings at each launch.
     admission_limits: Option<AdmissionLimits>,
+    /// Runs local workers through the agent host; `None` launches panes.
+    queue: Option<RunQueue>,
 }
 
 impl Dispatcher {
@@ -287,7 +345,6 @@ impl Dispatcher {
             runtime,
             control,
             settle_watch: SettleWatch::default(),
-            mhc: None,
             launcher,
             local_host_id: local_host_id.into(),
             rescan: DISPATCH_RESCAN,
@@ -298,11 +355,18 @@ impl Dispatcher {
             watches: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             resources: None,
             admission_limits: None,
+            queue: None,
         }
     }
 
-    /// Checks this host's resources through `probe` before each lane pane launch; a reading
-    /// below its bound, or one that cannot be read, holds the launch
+    /// Runs local workers on registered harnesses through `queue`.
+    pub fn with_run_queue(mut self, queue: RunQueue) -> Self {
+        self.queue = Some(queue);
+        self
+    }
+
+    /// Checks this host's resources through `probe` before each worker launch; a reading
+    /// below its bound, or one that cannot be read, keeps the goal queued
     /// ([`super::lane_admission::admit`]).
     pub fn with_resource_probe(mut self, probe: Arc<dyn ResourceProbe>) -> Self {
         self.resources = Some(probe);
@@ -331,13 +395,6 @@ impl Dispatcher {
     /// Delivers to terminal agents through `worker` instead of the default [`PtyWorker`].
     pub fn with_pty_worker(mut self, worker: Arc<dyn WorkerTransport>) -> Self {
         self.pty = worker;
-        self
-    }
-
-    /// Delivers to native mhc worker sessions through `worker`. Without one, an mhc binding is
-    /// held [`MHC_WORKER_UNAVAILABLE`].
-    pub fn with_mhc_worker(mut self, worker: Arc<dyn WorkerTransport>) -> Self {
-        self.mhc = Some(worker);
         self
     }
 
@@ -378,6 +435,12 @@ impl Dispatcher {
         // pass after admission opened could fail a lane the owner just submitted.
         if !crate::lanes::reconcile::startup_ready() {
             self.reconcile_lanes_at_start().await;
+        }
+        // Before claim reconciliation: a run with a thread is stopped and queued again.
+        if let Some(queue) = &self.queue {
+            if let Err(error) = queue.recover().await {
+                tracing::error!(%error, "runs of an earlier process were not recovered");
+            }
         }
         self.reconcile_at_start().await;
         self.census_started_runs().await;
@@ -471,37 +534,76 @@ impl Dispatcher {
         })
     }
 
-    /// Shows on a `ready` goal and its lane that it waits for a build lane slot, once per change.
-    async fn note_build_wait(
+    /// Shows on a `ready` goal and its lane why it waits, once per `key` (a prefix of
+    /// `detail`, so changing readings are not announced on every pass).
+    async fn note_wait(
         &self,
         goal: &SupervisorGoal,
-        working: u64,
-        cap: u64,
-        configured: u64,
+        key: &str,
+        detail: &str,
+        queue: Option<&RunQueue>,
     ) -> Result<(), SupervisorError> {
-        let detail =
-            crate::lanes::guard::build_lanes_full(&goal.lane_key, working, cap, configured);
-        crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, Some(&detail))
+        crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, Some(detail))
             .await
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        if let Some(queue) = queue {
+            queue.note_queued(&goal.goal_id, detail).await?;
+        }
         let noted = sqlx::query(
             "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
-              WHERE goal_id = ? AND run_state = 'ready' AND revision = ? AND state_detail IS NOT ?",
+              WHERE goal_id = ? AND run_state = 'ready' AND revision = ?
+                AND instr(COALESCE(state_detail, ''), ?) <> 1",
         )
-        .bind(&detail)
+        .bind(detail)
         .bind(crate::storage::now_rfc3339())
         .bind(&goal.goal_id)
         .bind(goal.revision)
-        .bind(&detail)
+        .bind(key)
         .execute(&self.pool)
         .await?
         .rows_affected()
             == 1;
         if noted {
-            tracing::info!(goal_id = %goal.goal_id, working, cap, "a build lane launch waits for a free slot");
+            tracing::info!(goal_id = %goal.goal_id, detail, "a worker launch waits");
             self.runtime.changes().announce(&goal.goal_id);
         }
         Ok(())
+    }
+
+    /// Why the target host cannot take another worker now: free memory or disk below its bound,
+    /// or unreadable. `Err` in the value is a paired host that reports no readings at all: the
+    /// claimed launch holds the goal with that refusal.
+    async fn resource_wait(
+        &self,
+        goal: &SupervisorGoal,
+        host: &str,
+    ) -> Result<Result<Option<String>, HostRefusal>, SupervisorError> {
+        let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
+            .bind(&goal.lane_key)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(cwd) = cwd else {
+            return Ok(Ok(None));
+        };
+        let readings = if host != self.local_host_id {
+            match crate::paired_lane::current().readings(host, &cwd).await {
+                Ok(readings) => Some(readings),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else {
+            match &self.resources {
+                Some(probe) => Some(probe.read(&cwd).await),
+                None => None,
+            }
+        };
+        let limits = self
+            .admission_limits
+            .unwrap_or_else(AdmissionLimits::from_settings);
+        Ok(Ok(readings.and_then(|readings| {
+            super::lane_admission::admit(&limits, &readings, &cwd)
+                .err()
+                .map(|reason| format!("{reason} (host {host})"))
+        })))
     }
 
     async fn note_host_wait(
@@ -678,9 +780,6 @@ impl Dispatcher {
                         {
                             tracing::warn!(%error, "the lead recovery summary was not persisted");
                         }
-                        if let Some(supervisor) = crate::meta::mhc_supervisor::installed() {
-                            supervisor.set_lead_recovery_context(summary);
-                        }
                     }
                     Err(error) => {
                         tracing::warn!(%error, "the lead recovery summary was not built")
@@ -735,6 +834,15 @@ impl Dispatcher {
         if !crate::lanes::reconcile::startup_ready() {
             return Vec::new();
         }
+        // "Stop everything" holds every ready intent; an unreadable stop state holds them too.
+        match super::owner_commands::is_stopped(&self.pool).await {
+            Ok(false) => {}
+            Ok(true) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "the owner's stop state was not read; nothing is dispatched");
+                return Vec::new();
+            }
+        }
         let ready = match ready_dispatches(&self.pool, DRAIN_LIMIT).await {
             Ok(ready) => ready,
             Err(error) => {
@@ -742,17 +850,67 @@ impl Dispatcher {
                 return Vec::new();
             }
         };
-        let mut results = Vec::with_capacity(ready.len());
+        // Admission and claims are one at a time, so every limit counts the claims before it;
+        // the launches and sends behind the claims then go out side by side.
+        let mut results: Vec<Option<DispatchResult>> = Vec::with_capacity(ready.len());
+        let mut sends = Vec::new();
         for dispatch in &ready {
-            match self.dispatch_one(dispatch).await {
-                Ok(result) => results.push(result),
+            let result = match self.dispatch_one(dispatch).await {
+                Ok(Admission::Done(result)) => Some(result),
+                Ok(Admission::Send(send)) => {
+                    let index = results.len();
+                    sends.push(Box::pin(
+                        async move { (index, self.send_claimed(*send).await) },
+                    ));
+                    None
+                }
                 Err(error) => {
                     tracing::warn!(%error, request_id = %dispatch.request_id, "supervisor dispatch failed");
-                    results.push(skipped(&dispatch.request_id, error.code()));
+                    Some(skipped(&dispatch.request_id, error.code()))
                 }
-            }
+            };
+            results.push(result);
         }
-        results
+        for (index, sent) in join_bounded(sends, PANE_SENDS_AT_ONCE).await {
+            results[index] = Some(sent.unwrap_or_else(|error| {
+                let request_id = &ready[index].request_id;
+                tracing::warn!(%error, %request_id, "supervisor dispatch failed");
+                skipped(request_id, error.code())
+            }));
+        }
+        results.into_iter().flatten().collect()
+    }
+
+    /// Launches and transmits one claimed intent.
+    async fn send_claimed(&self, send: ClaimedSend) -> Result<DispatchResult, SupervisorError> {
+        let ClaimedSend {
+            goal,
+            binding,
+            claimed,
+            unreported,
+        } = send;
+        let request_id = claimed.request_id.as_str();
+        // From here the claim is ours: every exit makes one effective confirm call, which
+        // either releases the claim (hold) or clears the transmit that follows it. An error
+        // can only happen while nothing was sent, so it holds the goal and releases the claim
+        // instead of leaving it `claimed` until the next restart.
+        let result = match self
+            .run_claimed(&goal, &binding, &claimed, unreported)
+            .await
+        {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                tracing::warn!(%error, request_id, "supervisor dispatch failed after its claim; holding the goal");
+                self.hold_claimed(
+                    &claimed,
+                    RunState::Degraded,
+                    format!("{DISPATCH_FAILED}: {error}; nothing was sent"),
+                )
+                .await
+            }
+        };
+        self.runtime.revocations().forget(request_id);
+        result
     }
 
     /// Restart census, once per hub generation after [`reconcile_claims_after_restart`]: every
@@ -767,9 +925,6 @@ impl Dispatcher {
     ///   that is not a live session of this daemon holds a `running` goal degraded with
     ///   [`PTY_RUN_LOST`]. A census whose session list cannot be read holds nothing: the
     ///   observer still covers a live pane.
-    ///
-    /// Native mhc worker runs are not reattached here: no daemon wires an mhc worker yet
-    /// (`with_mhc_worker` is test-only), and that wiring must add its own census.
     pub async fn census_started_runs(&self) -> usize {
         let sql = format!(
             "SELECT {} FROM supervisor_dispatches d
@@ -778,6 +933,7 @@ impl Dispatcher {
              JOIN supervisor_goals g ON g.goal_id = d.goal_id
              WHERE d.state = 'started' AND b.kind = 'pty' AND d.run_id = b.run_id
                AND g.run_state NOT IN ('completed','cancelled')
+               AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r WHERE r.fap_thread = d.provider_session_id)
              ORDER BY d.id",
             DISPATCH_COLUMNS
                 .split(", ")
@@ -888,24 +1044,26 @@ impl Dispatcher {
         None
     }
 
-    async fn dispatch_one(&self, dispatch: &Dispatch) -> Result<DispatchResult, SupervisorError> {
+    /// Takes one ready intent as far as its claim.
+    async fn dispatch_one(&self, dispatch: &Dispatch) -> Result<Admission, SupervisorError> {
+        let done = |result| Ok(Admission::Done(result));
         let request_id = dispatch.request_id.as_str();
         let Some(goal) = goal_of(&self.pool, &dispatch.goal_id).await? else {
-            return Ok(skipped(request_id, "NOT_FOUND"));
+            return done(skipped(request_id, "NOT_FOUND"));
         };
         if goal.run_state != RunState::Ready || goal.revision != dispatch.goal_revision {
-            return Ok(skipped(request_id, "REVISION_CONFLICT"));
+            return done(skipped(request_id, "REVISION_CONFLICT"));
         }
         // The resend of a busy-pane refusal waits out its delay; the record is durable, so a
         // restart does not shorten it. Nothing is written: the intent stays `ready`.
         if self.refused_retry_waiting(&goal).await? {
-            return Ok(skipped(request_id, SEND_REFUSED_RETRY));
+            return done(skipped(request_id, SEND_REFUSED_RETRY));
         }
         let Some(binding) = execution_binding_of(&self.pool, &goal.goal_id).await? else {
-            return Ok(skipped(request_id, "NOT_FOUND"));
+            return done(skipped(request_id, "NOT_FOUND"));
         };
         if let Some((to, detail)) = self.grant_hold(&goal, &binding).await? {
-            return match transition_goal(
+            let result = match transition_goal(
                 &self.pool,
                 &self.runtime,
                 &goal.goal_id,
@@ -924,9 +1082,10 @@ impl Dispatcher {
                 Err(SupervisorError::Sql(error)) => Err(SupervisorError::Sql(error)),
                 Err(error) => Ok(skipped(request_id, error.code())),
             };
+            return result.map(Admission::Done);
         }
         if self.lane_paused(&goal).await {
-            return Ok(skipped(request_id, LANE_PAUSED));
+            return done(skipped(request_id, LANE_PAUSED));
         }
         // Nothing is claimed for a paired host that is offline: the intent stays ready, the goal
         // says why, and the dispatch goes out on the first pass after the host answers again.
@@ -936,7 +1095,7 @@ impl Dispatcher {
             {
                 self.note_host_wait(&goal, &binding.host_id, &reason)
                     .await?;
-                return Ok(skipped(request_id, PAIRED_HOST_UNREACHABLE));
+                return done(skipped(request_id, PAIRED_HOST_UNREACHABLE));
             }
         }
         // The target host must hold this holder's fence before anything is claimed for it;
@@ -945,15 +1104,33 @@ impl Dispatcher {
             let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
             if let Err(why) = gate.ensure(host).await {
                 tracing::warn!(request_id, host = %binding.host_id, %why, "the supervisor fence is not on the target host yet; the dispatch waits");
-                return Ok(skipped(request_id, SUPERVISOR_FENCE_PENDING));
+                return done(skipped(request_id, SUPERVISOR_FENCE_PENDING));
+            }
+        }
+        let queue = match &self.queue {
+            Some(queue) if queue.owns(&binding, &self.local_host_id).await? => Some(queue),
+            _ => None,
+        };
+        let launches = queue.is_some() || binding.provider_session_id.is_none();
+        // Nothing is claimed while the target host is short of memory or disk: the goal stays
+        // ready, says why, and goes out on the first pass after that clears.
+        let mut unreported = None;
+        if launches {
+            match self.resource_wait(&goal, &binding.host_id).await? {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    let code = reason.split(':').next().unwrap_or(RUN_QUEUED).to_owned();
+                    self.note_wait(&goal, &code, &reason, queue).await?;
+                    return done(skipped(request_id, &code));
+                }
+                Err(refusal) => unreported = Some(refusal),
             }
         }
         // A local launch of a build lane waits while this machine already runs its limit of build
-        // lanes. Nothing is claimed: the intent stays ready, the goal and its lane say why, and the
-        // next pass after a slot frees launches it, without spending the launch retry budget. The
-        // slot is held until the claim moves this goal to `dispatching`, where it is counted.
-        let mut build_slot = None;
-        if binding.provider_session_id.is_none() && binding.host_id == self.local_host_id {
+        // lanes. The slot is held until the claim moves this goal to `dispatching`, where it is
+        // counted.
+        let mut _build_slot = None;
+        if launches && binding.host_id == self.local_host_id {
             let configured = crate::lanes::guard::GuardThresholds::from_env().build_lanes_max;
             if configured > 0 && self.names_build(&goal, dispatch).await? {
                 let cap = crate::lanes::guard::build_lanes_cap(configured).await;
@@ -963,12 +1140,39 @@ impl Dispatcher {
                         .await
                         .map_err(|error| SupervisorError::Storage(error.to_string()))?;
                 if working >= cap {
-                    self.note_build_wait(&goal, working, cap, configured)
-                        .await?;
-                    return Ok(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
+                    let detail = crate::lanes::guard::build_lanes_full(
+                        &goal.lane_key,
+                        working,
+                        cap,
+                        configured,
+                    );
+                    self.note_wait(&goal, &detail, &detail, queue).await?;
+                    return done(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
                 }
-                build_slot = Some(slot);
+                _build_slot = Some(slot);
             }
+        }
+        if let Some(queue) = queue {
+            let result = match queue.admit(&goal, &binding, dispatch).await {
+                Ok(RunAdmission::Admitted(run)) => {
+                    crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, None)
+                        .await
+                        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+                    let run_id = run.run_id().to_owned();
+                    self.own_watch(queue.clone().execute(*run));
+                    Ok(DispatchResult::Launched {
+                        request_id: request_id.to_owned(),
+                        run_id,
+                    })
+                }
+                Ok(RunAdmission::Waiting(reason)) => {
+                    self.note_wait(&goal, &reason, &reason, Some(queue)).await?;
+                    Ok(skipped(request_id, RUN_QUEUED))
+                }
+                Err(SupervisorError::Sql(error)) => Err(SupervisorError::Sql(error)),
+                Err(error) => Ok(skipped(request_id, error.code())),
+            };
+            return result.map(Admission::Done);
         }
         let claimed = match claim_dispatch(
             &self.pool,
@@ -981,32 +1185,20 @@ impl Dispatcher {
         {
             Ok(claimed) => claimed,
             Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
-            Err(error) => return Ok(skipped(request_id, error.code())),
+            Err(error) => return done(skipped(request_id, error.code())),
         };
-        if build_slot.take().is_some() {
-            crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, None)
-                .await
-                .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-        }
+        // The claim counts this goal now.
+        drop(_build_slot);
+        crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, None)
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
 
-        // From here the claim is ours: every exit makes one effective confirm call, which
-        // either releases the claim (hold) or clears the transmit that follows it. An error
-        // can only happen while nothing was sent, so it holds the goal and releases the claim
-        // instead of leaving it `claimed` until the next restart.
-        let result = match self.run_claimed(&goal, &binding, &claimed).await {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                tracing::warn!(%error, request_id, "supervisor dispatch failed after its claim; holding the goal");
-                self.hold_claimed(
-                    &claimed,
-                    RunState::Degraded,
-                    format!("{DISPATCH_FAILED}: {error}; nothing was sent"),
-                )
-                .await
-            }
-        };
-        self.runtime.revocations().forget(request_id);
-        result
+        Ok(Admission::Send(Box::new(ClaimedSend {
+            goal,
+            binding,
+            claimed,
+            unreported,
+        })))
     }
 
     /// Launch, re-check, confirm and transmit for a claimed intent. Returns `Err` only while
@@ -1017,11 +1209,12 @@ impl Dispatcher {
         goal: &SupervisorGoal,
         binding: &ExecutionBinding,
         claimed: &Dispatch,
+        unreported: Option<HostRefusal>,
     ) -> Result<DispatchResult, SupervisorError> {
         let request_id = claimed.request_id.as_str();
         let session = match binding.provider_session_id.clone() {
             Some(session) => session,
-            None => match self.launch(goal, binding, claimed).await? {
+            None => match self.launch(goal, binding, claimed, unreported).await? {
                 Launch::Session(session) => session,
                 Launch::Held(result) => return Ok(result),
             },
@@ -1047,16 +1240,8 @@ impl Dispatcher {
         if let Some((to, detail)) = self.grant_hold(goal, &binding).await? {
             return self.hold_claimed(claimed, to, detail).await;
         }
-        let transport = match binding.kind {
-            ExecutionKind::Pty => Arc::clone(&self.pty),
-            ExecutionKind::Mhc => match &self.mhc {
-                Some(mhc) => Arc::clone(mhc),
-                None => {
-                    let detail = format!("{MHC_WORKER_UNAVAILABLE}: no native mhc worker is wired to this dispatcher");
-                    return self.hold_claimed(claimed, RunState::Degraded, detail).await;
-                }
-            },
-        };
+        // [`Self::grant_hold`] holds every binding that is not a terminal agent.
+        let transport = Arc::clone(&self.pty);
         // The last check; the transmit follows with no other await in between.
         let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
         let send = WorkerSend {
@@ -1110,14 +1295,10 @@ impl Dispatcher {
         goal: &SupervisorGoal,
         binding: &ExecutionBinding,
     ) -> Result<Option<(RunState, String)>, SupervisorError> {
-        if binding.kind == ExecutionKind::Mhc
-            && (self.mhc.is_none() || binding.provider_session_id.is_none())
-        {
+        if binding.kind == ExecutionKind::Mhc {
             return Ok(Some((
                 RunState::Degraded,
-                format!(
-                    "{MHC_WORKER_UNAVAILABLE}: no native mhc worker session is wired to this dispatcher"
-                ),
+                format!("{MHC_WORKER_UNAVAILABLE}: no transport serves a native worker session"),
             )));
         }
         let owner = identity_of(&self.pool, &goal.owner_principal).await?;
@@ -1226,6 +1407,7 @@ impl Dispatcher {
         goal: &SupervisorGoal,
         binding: &ExecutionBinding,
         claimed: &Dispatch,
+        unreported: Option<HostRefusal>,
     ) -> Result<Launch, SupervisorError> {
         let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
             .bind(&goal.lane_key)
@@ -1240,25 +1422,8 @@ impl Dispatcher {
         };
         if binding.host_id != self.local_host_id {
             return self
-                .launch_remote(goal, claimed, &binding.host_id, cwd)
+                .launch_remote(goal, claimed, &binding.host_id, cwd, unreported)
                 .await;
-        }
-        // Before a worktree or a pane exists: a host short of disk or memory, or already
-        // running its limit of agents, takes no new lane. Held as a setup failure, so the
-        // configuration sweep retries it a bounded number of times once the host recovers.
-        if let Some(probe) = &self.resources {
-            let readings = probe.read(&cwd).await;
-            let limits = self
-                .admission_limits
-                .unwrap_or_else(AdmissionLimits::from_settings);
-            if let Err(reason) = super::lane_admission::admit(&limits, &readings, &cwd) {
-                tracing::warn!(lane = %goal.lane_key, %reason, "a lane launch was held for host resources");
-                let detail = format!("{LAUNCH_FAILED_CONFIG}: {reason}");
-                return Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail)
-                        .await?,
-                ));
-            }
         }
         // A cron goal's worker fixes the job's live checkout, the one its verifier's run-now
         // executes; a task-owned worktree would leave the fix where the job never runs.
@@ -1306,8 +1471,7 @@ impl Dispatcher {
     }
 
     /// [`Self::launch`] on paired host `host`, with the same guarantees as on this machine, each
-    /// decided from that host's own facts ([`crate::paired_lane`]): resource admission on the
-    /// host's readings, the lane's worktree created by the host from its checkout (`cwd`, a host
+    /// decided from that host's own facts ([`crate::paired_lane`]): the lane's worktree created by the host from its checkout (`cwd`, a host
     /// path) and recorded as the hub's, and an agent pane the host launches there with the lane
     /// context (pinned model, auto-trust only for that hub-created worktree of a project the owner
     /// registered on that host). A host that cannot do a step refuses it, and the goal is held
@@ -1319,9 +1483,10 @@ impl Dispatcher {
         claimed: &Dispatch,
         host: &str,
         cwd: String,
+        unreported: Option<HostRefusal>,
     ) -> Result<Launch, SupervisorError> {
         let paired = crate::paired_lane::current();
-        let refused = |step: &str, refusal: crate::paired_lane::HostRefusal| {
+        let refused = |step: &str, refusal: HostRefusal| {
             let code = if refusal.code == PAIRED_HOST_UNREACHABLE {
                 PAIRED_HOST_UNREACHABLE
             } else {
@@ -1332,22 +1497,8 @@ impl Dispatcher {
                 goal.lane_key
             )
         };
-        let readings = match paired.readings(host, &cwd).await {
-            Ok(readings) => readings,
-            Err(refusal) => {
-                let detail = refused("report its resources", refusal);
-                return Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail)
-                        .await?,
-                ));
-            }
-        };
-        let limits = self
-            .admission_limits
-            .unwrap_or_else(AdmissionLimits::from_settings);
-        if let Err(reason) = super::lane_admission::admit(&limits, &readings, &cwd) {
-            tracing::warn!(lane = %goal.lane_key, host, %reason, "a paired-host lane launch was held for host resources");
-            let detail = format!("{LAUNCH_FAILED_CONFIG}: on host {host}: {reason}");
+        if let Some(refusal) = unreported {
+            let detail = refused("report its resources", refusal);
             return Ok(Launch::Held(
                 self.hold_claimed(claimed, RunState::Degraded, detail)
                     .await?,
@@ -1848,19 +1999,7 @@ impl Dispatcher {
             tracing::debug!(%error, goal_id = %sent.goal_id, "the busy-pane refusal record was not cleared");
         }
         // The lane's move to working committed with the start ([`record_start`]).
-        if let Some(origin) = crate::goals::turns::origin_for_request_id(Some(&sent.request_id)) {
-            if let Err(error) = crate::goals::turns::record_turn(
-                &self.pool,
-                &goal.lane_key,
-                origin,
-                Some(&sent.instruction),
-                None,
-            )
-            .await
-            {
-                tracing::warn!(%error, request_id = %sent.request_id, "the dispatch turn was not recorded");
-            }
-        }
+        record_dispatch_turn(&self.pool, &goal.lane_key, sent).await;
         Ok(())
     }
 
@@ -2028,6 +2167,19 @@ impl Dispatcher {
                 }
             }
         });
+    }
+}
+
+/// Records the turn a started dispatch opened, once.
+pub(super) async fn record_dispatch_turn(pool: &SqlitePool, lane_key: &str, sent: &Dispatch) {
+    let Some(origin) = crate::goals::turns::origin_for_request_id(Some(&sent.request_id)) else {
+        return;
+    };
+    if let Err(error) =
+        crate::goals::turns::record_turn(pool, lane_key, origin, Some(&sent.instruction), None)
+            .await
+    {
+        tracing::warn!(%error, request_id = %sent.request_id, "the dispatch turn was not recorded");
     }
 }
 
