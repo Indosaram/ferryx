@@ -406,7 +406,11 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
         }
     };
 
-    let applied = apply_observation(Some("mach-a"), &hosts, observation.clone())
+    let machine = |id| Observer {
+        account_machine: Some(id),
+        ..Observer::default()
+    };
+    let applied = apply_observation(machine("mach-a"), &hosts, observation.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -421,16 +425,58 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
         "the holder's own pane-1 lane did not"
     );
 
-    let anonymous = apply_observation(None, &hosts, observation.clone())
+    let anonymous = apply_observation(Observer::default(), &hosts, observation.clone())
         .await
         .unwrap_err();
     assert_eq!(anonymous.code, "FORBIDDEN");
-    let unpaired = apply_observation(Some("mach-z"), &hosts, observation)
+    let unpaired = apply_observation(machine("mach-z"), &hosts, observation)
         .await
         .unwrap_err();
     assert_eq!(unpaired.code, "NOT_FOUND");
     assert_eq!(remote_rows().await, 1);
     assert!(turn_rows(&pool).await.is_empty());
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+}
+
+/// A standby pairs itself to the holder through their account, which need not have paired it:
+/// its line for the owner is taken all the same, once when the answer was lost and it is offered
+/// again. A device the account does not vouch for is no standby.
+#[tokio::test]
+async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
+    set_lease_gate(None);
+    let pool = lane_pool().await;
+    let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &CountingEffects::new());
+    publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+    let notice = json!({"kind": "ownerNotice", "key": "fence:omo:1000", "text": "omo is fenced"});
+
+    let device = Observer {
+        installation: Some("mach-z"),
+        ..Observer::default()
+    };
+    let refused = apply_observation(device, &[], notice.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "NOT_FOUND");
+    let standby = Observer {
+        account_machine: Some("mach-z"),
+        ..Observer::default()
+    };
+    for _ in 0..2 {
+        let answer = apply_observation(standby, &[], notice.clone())
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({"ok": true}));
+    }
+    let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
+        .await
+        .unwrap();
+    let line = ("fence:omo:1000".to_owned(), "omo is fenced".to_owned());
+    assert_eq!(waiting, [line]);
+    // So "resume" said here is taken as the owner's command.
+    assert!(ferryx_hub::spend_guard::harness_fenced(&pool)
+        .await
+        .unwrap());
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
 }

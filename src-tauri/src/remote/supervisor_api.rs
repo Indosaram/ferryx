@@ -135,10 +135,10 @@ pub(crate) async fn http_observe(
         return response;
     }
     let hosts = crate::supervisor_move::paired_host_views().await;
-    let sender = device
-        .account_machine_id
-        .as_deref()
-        .or(device.installation_id.as_deref());
+    let sender = crate::hub_runtime::Observer {
+        account_machine: device.account_machine_id.as_deref(),
+        installation: device.installation_id.as_deref(),
+    };
     match crate::hub_runtime::apply_observation(sender, &hosts, observation).await {
         Ok(value) => {
             crate::hub_runtime::mark_changed(&value);

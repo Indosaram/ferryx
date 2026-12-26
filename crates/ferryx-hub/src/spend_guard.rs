@@ -845,13 +845,19 @@ async fn tell_fenced(pool: &SqlitePool, harness: &str, reason: &str, now_ms: i64
     .await
 }
 
-/// Keeps one line for the owner under `key`; a key already used says nothing again.
+/// Keeps one line for the owner under `key`; a key already used says nothing again. A new line
+/// wakes the scheduler, which hands those of a standby to the holder.
 async fn tell_owner(pool: &SqlitePool, key: &str, text: &str) -> Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
+    let new = sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
         .bind(format!("{NOTICE_PREFIX}{key}"))
         .bind(text)
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected()
+        > 0;
+    if new {
+        crate::schedule::poke_scheduler();
+    }
     Ok(())
 }
 
@@ -969,9 +975,9 @@ pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usiz
     Ok(waiting.len())
 }
 
-/// Keeps a line standby `host_id` has for the owner under the standby's own `key`: one offered
+/// Keeps a line standby `machine` has for the owner under the standby's own `key`: one offered
 /// again is not said again. A fence it tells of is one the owner's "resume" here lifts.
-pub async fn take_notice(pool: &SqlitePool, host_id: &str, key: &str, text: &str) -> Result<()> {
+pub async fn take_notice(pool: &SqlitePool, machine: &str, key: &str, text: &str) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let new = sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
         .bind(format!("{NOTICE_PREFIX}{key}"))
@@ -989,7 +995,7 @@ pub async fn take_notice(pool: &SqlitePool, host_id: &str, key: &str, text: &str
             "INSERT INTO hub_meta(key, value) VALUES(?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
-        .bind(format!("{REMOTE_FENCE_PREFIX}{host_id}"))
+        .bind(format!("{REMOTE_FENCE_PREFIX}{machine}"))
         .bind(at.to_string())
         .execute(&mut *tx)
         .await?;
@@ -1214,6 +1220,21 @@ mod tests {
         assert_eq!(hold(&pool, "other", None).await.unwrap(), None);
         assert!(release_harness_fences(&pool).await.unwrap());
         assert_eq!(hold(&pool, "h", None).await.unwrap(), None);
+    }
+
+    /// A job cut short ends without another wake of the scheduler, which forwards the line.
+    #[tokio::test]
+    async fn a_line_for_the_owner_wakes_the_scheduler() {
+        let pool = crate::storage::memory().await.unwrap();
+        tell_job_cut_short(&pool, "digest", "run-1", "out of quota")
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::schedule::scheduler_wake().notified(),
+        )
+        .await
+        .expect("the scheduler is woken");
     }
 
     #[tokio::test]
