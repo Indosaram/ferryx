@@ -11,7 +11,9 @@ use super::*;
 use crate::agent_control::{AgentOp, RecordingControl};
 use crate::chat::owner_turn::ENGINE_UNAVAILABLE_NOTICE;
 use crate::chat::router::{Outbound, ProfileRouter};
-use crate::supervisor::system_work::tests::{owner_pool, OWNER};
+use crate::supervisor::system_work::tests::{
+    goal_targets, open_questions, owner_pool, two_host_pool, Submitting, OWNER,
+};
 
 const OWNER_ID: &str = "4242";
 const META: &str = "meta-pane";
@@ -420,55 +422,184 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
     assert_eq!(status, "answered");
 }
 
-/// In a Discord channel a number answers the newest open question, a project first and its host
-/// next, also after a cut-off run of the same message, and a reply to an earlier question's message
-/// answers that one.
-#[tokio::test]
-async fn a_number_or_a_reply_answers_the_channels_question() {
-    use crate::supervisor::system_work::tests::{
-        goal_targets, open_questions, two_host_pool, Submitting,
-    };
-    let pool = two_host_pool().await;
-    let engine = Submitting::new(&pool);
-    let say = |message_id: &'static str, text: &'static str, reply_to: Option<&'static str>| {
+/// The owner's direct message channel `908`, answered by `engine`.
+struct Dm<'a> {
+    pool: &'a SqlitePool,
+    engine: Arc<dyn Conversation>,
+}
+
+impl Dm<'_> {
+    /// The owner writes `text`, as a reply to the message `reply_to` when given.
+    async fn say(&self, message_id: &str, text: &str, reply_to: Option<&str>) {
         let mut inbound = inbound(None, "908", message_id, text);
         inbound.reply_to_message_id = reply_to.map(str::to_owned);
-        let (pool, engine) = (&pool, engine.clone());
-        async move {
-            let profiles = ProfileRouter::default();
-            let engine = Engine::Fixed(engine);
-            run(pool, &inbound, MessageFacts::default(), &profiles, engine).await
-        }
-    };
-    for (message_id, question_message) in [("q1", "q-msg-1"), ("q2", "q-msg-2")] {
-        say(message_id, "고쳐줘", None).await;
+        let profiles = ProfileRouter::default();
+        let engine = Engine::Fixed(self.engine.clone());
+        let facts = MessageFacts::default();
+        run(self.pool, &inbound, facts, &profiles, engine).await;
+    }
+
+    /// The owner asks for work that names no project; `question_message` carries the question.
+    async fn ask(&self, message_id: &str, question_message: &str) {
+        self.say(message_id, "고쳐줘", None).await;
         // The stand-in transport reports no message id.
         sqlx::query(
             "UPDATE supervisor_questions SET question_message_ts = ?
               WHERE question_message_ts IS NULL",
         )
         .bind(question_message)
-        .execute(&pool)
+        .execute(self.pool)
         .await
         .unwrap();
     }
+}
+
+/// In a Discord channel a number answers the newest open question, a project first and its host
+/// next, also after a cut-off run of the same message, and a reply to an earlier question's message
+/// answers that one.
+#[tokio::test]
+async fn a_number_or_a_reply_answers_the_channels_question() {
+    let pool = two_host_pool().await;
+    let engine = Submitting::new(&pool);
+    let dm = Dm {
+        pool: &pool,
+        engine: engine.clone(),
+    };
+    dm.ask("q1", "q-msg-1").await;
+    dm.ask("q2", "q-msg-2").await;
     assert_eq!(open_questions(&pool, "project").await, 2);
 
     engine.cut.store(true, Ordering::SeqCst);
-    say("a1", "1", None).await;
+    dm.say("a1", "1", None).await;
     assert_eq!(open_questions(&pool, "host").await, 0, "nobody read it");
-    say("a1", "1", None).await;
+    dm.say("a1", "1", None).await;
     assert_eq!(open_questions(&pool, "host").await, 1);
-    say("a2", "2", None).await;
+    dm.say("a2", "2", None).await;
     let ferryx = ("ferryx".to_owned(), "host-b".to_owned());
     assert_eq!(goal_targets(&pool).await, [ferryx.clone()]);
 
     // The first question is still open for a reply; the second is done.
-    say("a3", "2", Some("q-msg-1")).await;
+    dm.say("a3", "2", Some("q-msg-1")).await;
     let other = ("other".to_owned(), "host-a".to_owned());
     assert_eq!(goal_targets(&pool).await, [ferryx, other]);
-    say("a4", "2", Some("q-msg-2")).await;
+    dm.say("a4", "2", Some("q-msg-2")).await;
     assert_eq!(goal_targets(&pool).await.len(), 2, "answered once");
+}
+
+/// In a Discord channel a number the model calls no work tool for still answers: the project, then
+/// its host.
+#[tokio::test]
+async fn a_discord_answer_is_finished_without_a_tool_call() {
+    let pool = two_host_pool().await;
+    let engine = Submitting::new(&pool);
+    let dm = Dm {
+        pool: &pool,
+        engine: engine.clone(),
+    };
+    dm.ask("n1", "q-msg-1").await;
+    engine.quiet.store(true, Ordering::SeqCst);
+    dm.say("n2", "1", None).await;
+    assert_eq!(open_questions(&pool, "host").await, 1);
+    assert!(goal_targets(&pool).await.is_empty());
+    dm.say("n3", "2", None).await;
+    let ferryx = ("ferryx".to_owned(), "host-b".to_owned());
+    assert_eq!(goal_targets(&pool).await, [ferryx]);
+    assert_eq!(open_questions(&pool, "host").await, 0);
+}
+
+/// A Discord message that is an option in any form answers the question. A request that names a
+/// project is new work there and leaves the question open for a reply.
+#[tokio::test]
+async fn only_a_whole_discord_answer_answers_the_question() {
+    let other = ("other".to_owned(), "host-a".to_owned());
+    for (text, answers) in [
+        ("2.", true),
+        ("2번", true),
+        ("#2", true),
+        ("other", true),
+        ("the other one", true),
+        ("other로 해줘", true),
+        ("In other, write the release notes", false),
+    ] {
+        let pool = two_host_pool().await;
+        let engine = Submitting::new(&pool);
+        let dm = Dm {
+            pool: &pool,
+            engine: engine.clone(),
+        };
+        dm.ask("e1", "q-msg-1").await;
+        // An answer needs no tool call; a request is the model's to submit.
+        engine.quiet.store(answers, Ordering::SeqCst);
+        dm.say("e2", text, None).await;
+        assert_eq!(goal_targets(&pool).await, [other.clone()], "{text}");
+        let open = i64::from(!answers);
+        assert_eq!(open_questions(&pool, "project").await, open, "{text}");
+        if !answers {
+            dm.say("e3", "2", Some("q-msg-1")).await;
+            assert_eq!(goal_targets(&pool).await, [other.clone(), other.clone()]);
+            assert_eq!(open_questions(&pool, "project").await, 0);
+        }
+    }
+}
+
+/// A Discord reply that picks no option is words for the question it replies to and never refused:
+/// one without a project is asked again, one that names a project starts the work there. Once the
+/// question is done, an answer to it is refused.
+#[tokio::test]
+async fn a_discord_reply_in_words_is_refused_only_for_a_done_question() {
+    let pool = two_host_pool().await;
+    let dm = Dm {
+        pool: &pool,
+        engine: Submitting::new(&pool),
+    };
+    dm.ask("f1", "q-msg-1").await;
+    dm.say("f2", "99", Some("q-msg-1")).await;
+    assert!(goal_targets(&pool).await.is_empty());
+    assert_eq!(open_questions(&pool, "project").await, 2, "asked again");
+
+    let words = "use other for this, please keep it short";
+    dm.say("f3", words, Some("q-msg-1")).await;
+    let other = ("other".to_owned(), "host-a".to_owned());
+    assert_eq!(goal_targets(&pool).await, [other.clone()]);
+    assert_eq!(open_questions(&pool, "project").await, 1);
+
+    // A refused answer neither starts work nor asks anything.
+    dm.say("f4", "1", Some("q-msg-1")).await;
+    assert_eq!(goal_targets(&pool).await, [other]);
+    assert_eq!(open_questions(&pool, "project").await, 1);
+    assert_eq!(open_questions(&pool, "host").await, 0);
+}
+
+/// Once the supervisor offered other choices in a Discord channel, or the question is older than 30
+/// minutes, a bare number starts nothing there, while a reply to the question still does.
+#[tokio::test]
+async fn a_bare_discord_number_answers_only_the_last_recent_question() {
+    let pool = two_host_pool().await;
+    let dm = Dm {
+        pool: &pool,
+        engine: Submitting::new(&pool),
+    };
+    let talking = Dm {
+        pool: &pool,
+        engine: Scripted::new(Ok("Should I 1) merge or 2) wait?")),
+    };
+    let other = ("other".to_owned(), "host-a".to_owned());
+    dm.ask("g1", "q-msg-1").await;
+    talking.say("g2", "안녕", None).await;
+    dm.say("g3", "2", None).await;
+    assert!(goal_targets(&pool).await.is_empty());
+    dm.say("g4", "2", Some("q-msg-1")).await;
+    assert_eq!(goal_targets(&pool).await, [other.clone()]);
+
+    dm.ask("g5", "q-msg-2").await;
+    sqlx::query("UPDATE supervisor_questions SET created_at = '2000-01-01T00:00:00+00:00'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    dm.say("g6", "2", None).await;
+    assert_eq!(goal_targets(&pool).await.len(), 1);
+    dm.say("g7", "2", Some("q-msg-2")).await;
+    assert_eq!(goal_targets(&pool).await, [other.clone(), other]);
 }
 
 /// With two open questions, also when one message carried both, the newest one takes the number.

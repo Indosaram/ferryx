@@ -3817,6 +3817,32 @@ pub(crate) mod stub_tests {
         .await;
     }
 
+    /// A Telegram number the model calls no work tool for still answers: the project, then its
+    /// host.
+    #[tokio::test]
+    async fn a_telegram_answer_is_finished_without_a_tool_call() {
+        use crate::supervisor::system_work::tests::{goal_targets, two_host_pool, Submitting};
+        let pool = two_host_pool().await;
+        let engine = Submitting::new(&pool);
+        let (telegram, _) = connector(&pool, Engine::Fixed(engine.clone()));
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        with_test_api(base, TOKEN.into(), async {
+            let ask = private(1, OWNER_ID, 96, "고쳐줘");
+            telegram.handle_update(parsed(&ask)).await.unwrap();
+            engine
+                .quiet
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            for (update, number) in [(2, "1"), (3, "2")] {
+                assert!(goal_targets(&pool).await.is_empty());
+                let answer = private(update, OWNER_ID, 95 + update, number);
+                telegram.handle_update(parsed(&answer)).await.unwrap();
+            }
+        })
+        .await;
+        let ferryx = ("ferryx".to_owned(), "host-b".to_owned());
+        assert_eq!(goal_targets(&pool).await, [ferryx]);
+    }
+
     /// A conversation that calls the chat's work tools in its turn, as the engine would, and
     /// records what each call returned.
     struct ToolProbe {

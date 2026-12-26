@@ -559,10 +559,12 @@ pub(crate) mod tests {
     }
 
     /// An owner chat's engine: every turn submits work that names no project, as the model does
-    /// whatever the owner wrote. The next turn fails after its submit when `cut` is set.
+    /// whatever the owner wrote, or calls no work tool at all while `quiet` is set. The next
+    /// turn fails after its tool calls when `cut` is set.
     pub(crate) struct Submitting {
         tools: ChatWorkTools,
         pub(crate) cut: std::sync::atomic::AtomicBool,
+        pub(crate) quiet: std::sync::atomic::AtomicBool,
     }
 
     impl Submitting {
@@ -571,6 +573,7 @@ pub(crate) mod tests {
             Arc::new(Self {
                 tools: ChatWorkTools::new(pool.clone(), runtime),
                 cut: Default::default(),
+                quiet: Default::default(),
             })
         }
     }
@@ -583,26 +586,28 @@ pub(crate) mod tests {
             turn: u64,
             _message: &str,
         ) -> std::result::Result<String, String> {
-            let submit = WorkToolCall::Submit {
-                title: "Write result.txt".into(),
-                requirements: vec![
-                    "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
-                ],
-                worker: WorkerPreference::Any,
-                project: None,
-                cwd: None,
-                checks: Vec::new(),
-            };
-            self.tools
-                .handle(WorkToolRequest {
-                    engine_corrects: false,
-                    request_id: "submitting".into(),
-                    scope: scope.clone(),
-                    turn: Some(turn),
-                    call: submit,
-                })
-                .await
-                .map_err(|rejection| rejection.message)?;
+            if !self.quiet.load(std::sync::atomic::Ordering::SeqCst) {
+                let submit = WorkToolCall::Submit {
+                    title: "Write result.txt".into(),
+                    requirements: vec![
+                        "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                    ],
+                    worker: WorkerPreference::Any,
+                    project: None,
+                    cwd: None,
+                    checks: Vec::new(),
+                };
+                self.tools
+                    .handle(WorkToolRequest {
+                        engine_corrects: false,
+                        request_id: "submitting".into(),
+                        scope: scope.clone(),
+                        turn: Some(turn),
+                        call: submit,
+                    })
+                    .await
+                    .map_err(|rejection| rejection.message)?;
+            }
             if self.cut.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Err("MHC_ENGINE_EXITED: gone".into());
             }
