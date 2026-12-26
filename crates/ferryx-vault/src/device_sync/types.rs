@@ -454,5 +454,6 @@ pub const fn method_name(method: PresenceMethod) -> &'static str {
         PresenceMethod::WindowsHello => "windows_hello",
         PresenceMethod::Polkit => "polkit",
         PresenceMethod::Scripted => "scripted",
+        PresenceMethod::RemoteAttested => "remote_attested",
     }
 }

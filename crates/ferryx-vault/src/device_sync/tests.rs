@@ -67,6 +67,8 @@ pub(super) fn sealed_record(mut record: SyncItemRecord, writer: &Fixture) -> Syn
         blob: BASE64.decode(&record.blob_b64).unwrap(),
         writer_device_id: String::new(),
         signature: Vec::new(),
+        tombstone_blob: None,
+        tombstone_signature: None,
     };
     sealed.seal(&writer.identity);
     record.writer_device_id = sealed.writer_device_id;

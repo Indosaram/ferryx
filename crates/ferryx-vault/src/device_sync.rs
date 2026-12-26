@@ -156,6 +156,8 @@ pub fn build_sync_batches_with_lock(
                         blob: blob.clone(),
                         writer_device_id: String::new(),
                         signature: Vec::new(),
+                        tombstone_blob: None,
+                        tombstone_signature: None,
                     };
                     record.seal(identity);
                     (record.writer_device_id, record.signature)
@@ -450,6 +452,8 @@ pub fn apply_sync_batch_with_lock(
                 blob: decode_b64(&record.blob_b64)?,
                 writer_device_id: record.writer_device_id.clone(),
                 signature: signature.clone(),
+                tombstone_blob: None,
+                tombstone_signature: None,
             },
         ) {
             Ok(()) => {}
