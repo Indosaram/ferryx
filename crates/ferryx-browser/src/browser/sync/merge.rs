@@ -19,6 +19,7 @@ use crate::browser::library::bookmarks::{
 use crate::browser::library::history::{ClearedRange, HistoryUrlState, VISITS_PER_URL};
 
 use super::model::{is_syncable_url, newer, BookmarkKind, BookmarkRecord, SettingRecord};
+pub use super::shared_merge::*;
 
 fn fill(device_id: &str, local_device: &str) -> String {
     if device_id.is_empty() {

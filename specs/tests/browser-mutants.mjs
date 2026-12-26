@@ -68,3 +68,21 @@ checkMutants("BrowserDriverLease", {
     "ELSE IF TRUE THEN",
   ],
 });
+
+checkMutants("BrowserSyncMerge", {
+  tab_content_overwrites_placement: [
+    "MoveAndNavigateBothSurvive",
+    "PickPlacement(a, b) ==\n    IF StampNewer(b.pTs, b.pDev, a.pTs, a.pDev)",
+    "PickPlacement(a, b) ==\n    IF StampNewer(b.cTs, b.cDev, a.cTs, a.cDev)",
+  ],
+  newer_navigation_resurrects_closed_tab: [
+    "CloseIsFinal",
+    "ELSE IF b.closed THEN\n        [closed |-> TRUE, closedTs |-> b.closedTs, closedDev |-> b.closedDev]",
+    "ELSE IF b.closed /\\ StampNewer(b.closedTs, b.closedDev, a.cTs, a.cDev) THEN\n        [closed |-> TRUE, closedTs |-> b.closedTs, closedDev |-> b.closedDev]",
+  ],
+  tab_tie_break_dropped: [
+    "TabRegistersConvergeAfterMutualSync",
+    "StampNewer(tsA, devA, tsB, devB) ==\n    \\/ tsA > tsB\n    \\/ (tsA = tsB /\\ devA = \"D2\" /\\ devB = \"D1\")",
+    "StampNewer(tsA, devA, tsB, devB) ==\n    tsA > tsB",
+  ],
+});

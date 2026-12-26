@@ -2,8 +2,11 @@
 //! account client, the vault key broker and the sync cycle live in the app crate.
 
 pub mod crypto;
+pub mod hlc;
 pub mod merge;
 pub mod model;
+pub mod rank;
+pub mod shared_merge;
 pub mod state;
 
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
