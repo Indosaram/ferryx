@@ -1412,12 +1412,12 @@ fn choice(answer: &str) -> String {
             .or_else(|| text.strip_suffix('로'))?;
         (!name.trim().is_empty()).then(|| name.trim_end().to_owned())
     };
-    CHOSEN_ENDINGS
+    let named = CHOSEN_ENDINGS
         .iter()
         .filter_map(|ending| choice.strip_suffix(*ending))
         .chain([choice])
-        .find_map(chosen)
-        .unwrap_or_else(|| choice.to_owned())
+        .find_map(chosen);
+    named.unwrap_or_else(|| choice.to_owned())
 }
 
 /// Whether all of `answer` names `name`, in any of the forms of [`choice`].

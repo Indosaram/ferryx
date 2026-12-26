@@ -2212,7 +2212,7 @@ impl Telegram {
         let chat = chat_id.to_string();
         let text = text.trim();
         let words = match forwarded_from {
-            Some(origin) => quote_forwarded(origin, text),
+            Some(origin) => owner_turn::quote_forwarded(origin, text),
             None => text.to_owned(),
         };
         if let (None, Some(notice)) = (forwarded_from, reply_to) {
@@ -4182,7 +4182,7 @@ pub(crate) mod stub_tests {
                 let api = Api::current().unwrap();
                 assert!(telegram.poll_once(&api).await.unwrap().is_empty());
                 let turns = telegram.poll_once(&api).await.unwrap();
-                let ids: Vec<i64> = turns.iter().map(Update::update_id).collect();
+                let ids: Vec<i64> = turns.iter().map(|turn| turn.message.message_id).collect();
                 assert_eq!(ids, taken);
                 assert!(telegram.poll_once(&api).await.unwrap().is_empty());
             })
@@ -4271,7 +4271,8 @@ pub(crate) mod stub_tests {
     async fn a_notice_stored_without_its_bot_is_answered_only_by_a_reply_to_that_message() {
         // It was posted in two parts; the owner replies to the first.
         let notice = "Deploy to production?\n".repeat(300);
-        let first = split_message(&notice)[0].trim().to_owned();
+        let parts = super::super::adapter::split_text(&notice, MESSAGE_LIMIT, LengthUnit::Utf16);
+        let first = parts[0].trim().to_owned();
         const DAY: i64 = 24 * 60 * 60;
         for (bot, from, later, text, to_pane) in [
             (BOT, 123_456, 0, first.as_str(), true),
