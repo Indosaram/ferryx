@@ -578,6 +578,7 @@ pub async fn adopt_work(
         owner_hold,
         Some((lane_key, legacy_goal_read)),
         None,
+        None,
     )
     .await
 }
