@@ -2423,7 +2423,6 @@ dependencies = [
  "base64 0.23.1",
  "dirs",
  "ed25519-dalek",
- "ferryx-browser",
  "ferryx-daemon-client",
  "ferryx-foundation",
  "ferryx-paired-host-runtime",
