@@ -11,6 +11,7 @@ import {
   type BrowserAgentOverview,
 } from "../lib/browserAgent";
 import { getBrowserScroll, recordBrowserScroll, type BrowserScrollPosition } from "../lib/browserHistory";
+import { browserMediaStore } from "../lib/browserMedia";
 import { extractRegistryErrorCode, startBrowserRegistryBridge } from "../lib/browserRegistry";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import {
@@ -21,11 +22,13 @@ import {
   onBrowserSessionResumed,
   onBrowserStateChanged,
   resolveCreateRequest,
+  setBrowserZoom,
   setSuspendedBrowsers,
   type BrowserStateChangedPayload,
   type SuspendedBrowser,
 } from "../lib/browserTauri";
 import { isPrivateBrowserProfileId, readScrollPosition } from "../lib/sessionPersistence";
+import { isForeignLocalhostTab, sanitizePageState, shouldApplyPageState } from "../lib/syncedTabBehavior";
 import type { BrowserPaneState, BrowserState, BrowserTab, CreateBrowserRequest, LayoutState } from "../lib/types";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -360,10 +363,14 @@ export function browserSessionOpening(browserId: string): Promise<unknown> | und
  * was off screen at launch, a store tab with no session (`suspended`), or one being unloaded.
  */
 export function browserSessionPendingOnShow(browserId: string, store: BrowserStore = browserStore): boolean {
+  const state = store.getState();
+  const tab = state.tabs[browserId];
+  if (isForeignLocalhostTab(tab, state.localMachineId)) return false;
   return (
     sessionTransitions.has(browserId) ||
     deferredLayoutRestores.has(browserId) ||
-    store.getState().tabs[browserId]?.suspended === true
+    tab?.suspended === true ||
+    tab?.state === "asleep"
   );
 }
 
@@ -396,10 +403,17 @@ export async function ensureBrowserSessionOnShow(browserId: string, store: Brows
     deferredRestoreTasks.set(browserId, task);
     return task;
   }
-  const tab = store.getState().tabs[browserId];
-  // A row with no session: unloaded, suspended at launch, or failed. `ensureBrowser` adopts a failed
-  // session that still lives in the host, which refuses to create an id it has.
-  if (!tab || !(tab.suspended || tab.hydrationError)) return;
+  const storeState = store.getState();
+  const tab = storeState.tabs[browserId];
+  // Foreign localhost tabs belong to `originMachineId` (live view / "Only on <machine>")
+  // and must never open a broken local session on this machine.
+  if (isForeignLocalhostTab(tab, storeState.localMachineId)) return;
+  // A row with no session: unloaded, asleep synced tab, suspended at launch, or failed.
+  // `ensureBrowser` adopts a failed session that still lives in the host, which refuses to create an id it has.
+  if (!tab || !(tab.suspended || tab.state === "asleep" || tab.hydrationError)) return;
+  const prePageState = shouldApplyPageState(tab.pageState, tab.url)
+    ? sanitizePageState(tab.pageState)
+    : null;
   let browserState = null as BrowserState | null;
   try {
     // A failure the host reports while this open is still answering outlives it.
@@ -409,6 +423,7 @@ export async function ensureBrowserSessionOnShow(browserId: string, store: Brows
         url: tab.url,
         ...(tab.worktreeTag ? { workspaceId: tab.worktreeTag.workspaceId, worktreePath: tab.worktreeTag.worktreePath } : {}),
         ...(tab.profileId ? { profile: tab.profileId } : {}),
+        ...(prePageState ? { zoomFactor: prePageState.zoom } : {}),
         visible: false,
       });
       browserState = opened;
@@ -419,7 +434,41 @@ export async function ensureBrowserSessionOnShow(browserId: string, store: Brows
     markBrowserSessionFailure(store, browserId, extractBrowserErrorCode(error));
     throw error;
   }
-  if (!store.getState().tabs[browserId]?.hydrationError) applyHydratedSession(store, browserId, browserState);
+  if (!store.getState().tabs[browserId]?.hydrationError) {
+    applyHydratedSession(store, browserId, browserState);
+    const loadedUrl = browserState?.url?.trim() || tab.url;
+    const restoredPageState = shouldApplyPageState(tab.pageState, loadedUrl)
+      ? sanitizePageState(tab.pageState)
+      : null;
+    if (restoredPageState) {
+      const scrollPosition: BrowserScrollPosition = {
+        x: restoredPageState.scrollX,
+        y: restoredPageState.scrollY,
+      };
+      recordBrowserScroll(browserId, loadedUrl, scrollPosition);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent(BROWSER_SCROLL_RESTORED_EVENT, {
+            detail: {
+              browserId,
+              url: loadedUrl,
+              scrollPosition,
+              scrollX: scrollPosition.x,
+              scrollY: scrollPosition.y,
+              zoom: restoredPageState.zoom,
+            },
+          }),
+        );
+      }
+      if (
+        browserState
+        && typeof browserState.zoomFactor === "number"
+        && Math.abs(browserState.zoomFactor - restoredPageState.zoom) > 0.001
+      ) {
+        void setBrowserZoom(browserId, restoredPageState.zoom).catch(() => undefined);
+      }
+    }
+  }
 }
 
 /**
@@ -732,6 +781,7 @@ export function applyAgentOverviewToStore(store: BrowserStore, overview: Browser
   }
   if (changed === 0) return 0;
   store.setState((current) => ({ ...current, tabs: { ...current.tabs, ...tabs } }));
+  store.reapRemotelyClosedTabs();
   return changed;
 }
 
@@ -765,8 +815,25 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
           onError: (error) => {
             if (!disposed) console.warn("Browser registry sync failed:", extractRegistryErrorCode(error));
           },
+          onCloseLocalSession: (liveBrowserId) => {
+            void closeBrowser(liveBrowserId).catch(() => undefined);
+          },
         })
       : undefined;
+
+    const syncMediaFlags = () => {
+      const mediaStates = browserMediaStore.getState();
+      const currentTabs = store.getState().tabs;
+      for (const tab of Object.values(currentTabs)) {
+        const media = mediaStates.get(tab.browserId) ?? (tab.liveBrowserId ? mediaStates.get(tab.liveBrowserId) : undefined);
+        const playingMedia = Boolean(media?.hasMedia && media.playing);
+        if (playingMedia !== Boolean(tab.playingMedia)) {
+          store.setTabRuntimeFlags(tab.browserId, { playingMedia });
+        }
+      }
+    };
+    const unsubscribeMedia = browserMediaStore.subscribe(syncMediaFlags);
+    syncMediaFlags();
 
     const reportSuspended = () => {
       void reportSuspendedBrowsers(store).catch((error: unknown) => {
@@ -823,6 +890,7 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
     return () => {
       disposed = true;
       stopRegistryBridge?.();
+      unsubscribeMedia();
       unsubscribeStore();
       deferredRestoreListeners.delete(reportSuspended);
       unlistenState?.();

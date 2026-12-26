@@ -10,6 +10,12 @@ import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable"
 import { FolderOpen, FolderPlus, Folder as FolderIcon, Palette, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuPoint } from "../../../lib/contextMenu";
+import {
+  findRemoteLiveTabForTab,
+  type LiveViewOffer,
+  type LocalWorkspaceKeysLookup,
+  type RemoteLiveTabsLookup,
+} from "../../../lib/syncedTabBehavior";
 
 import {
   browserStore,
@@ -28,6 +34,7 @@ import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { closeMahoTabFromRow, mahoDragId } from "./mahoBrowserTabActions";
 import { SPACE_PRESETS } from "./mahoSpacePalette";
+import type { SyncedTabActions } from "./mahoTabContextMenu";
 
 export type MahoPinnedSectionProps = {
   store?: BrowserStore;
@@ -39,6 +46,10 @@ export type MahoPinnedSectionProps = {
   /** A row's x ended this tab's session; the host drops any pane that still shows it. */
   onSessionClosed?: (browserId: string) => void;
   showSpaceHeader?: boolean;
+  localWorkspaceKeys?: LocalWorkspaceKeysLookup;
+  remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  syncedTabActions?: SyncedTabActions;
 };
 
 function SpaceColorSwatches({ space, store }: { space: BrowserSpace; store: BrowserStore }) {
@@ -142,6 +153,11 @@ function FolderRow({
   onActivateTab,
   onOpenBesideTerminal,
   onSessionClosed,
+  localMachineId,
+  localWorkspaceKeys,
+  remoteLiveTabsByTabId,
+  onViewLiveOnMachine,
+  syncedTabActions,
 }: {
   folder: BrowserFolder;
   store: BrowserStore;
@@ -152,6 +168,11 @@ function FolderRow({
   onActivateTab: (browserId: string) => void;
   onOpenBesideTerminal?: (browserId: string) => void;
   onSessionClosed?: (browserId: string) => void;
+  localMachineId?: string;
+  localWorkspaceKeys?: LocalWorkspaceKeysLookup;
+  remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  syncedTabActions?: SyncedTabActions;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(folder.name);
@@ -280,6 +301,10 @@ function FolderRow({
                   onActivate={onActivateTab}
                   onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
                   onOpenBesideTerminal={onOpenBesideTerminal}
+                  localWorkspaceKeys={localWorkspaceKeys}
+                  remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}
+                  onViewLiveOnMachine={onViewLiveOnMachine}
+                  syncedTabActions={syncedTabActions}
                 />
               ))}
             </SortableContext>
@@ -290,7 +315,19 @@ function FolderRow({
   );
 }
 
-export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal, onSessionClosed, showSpaceHeader = true }: MahoPinnedSectionProps) {
+export function MahoPinnedSection({
+  store = browserStore,
+  spaceId,
+  activeBrowserId,
+  onActivateTab,
+  onOpenBesideTerminal,
+  onSessionClosed,
+  showSpaceHeader = true,
+  localWorkspaceKeys,
+  remoteLiveTabsByTabId,
+  onViewLiveOnMachine,
+  syncedTabActions,
+}: MahoPinnedSectionProps) {
   const state = useBrowserStore((snapshot) => snapshot, store);
   const targetSpaceId = spaceId ?? state.activeSpaceId;
   const space = useMemo(
@@ -378,6 +415,10 @@ export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowser
               onActivate={activate}
               onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
               onOpenBesideTerminal={onOpenBesideTerminal}
+              localWorkspaceKeys={localWorkspaceKeys}
+              remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, state.localMachineId)}
+              onViewLiveOnMachine={onViewLiveOnMachine}
+              syncedTabActions={syncedTabActions}
             />
           ))}
         </SortableContext>
@@ -395,6 +436,11 @@ export function MahoPinnedSection({ store = browserStore, spaceId, activeBrowser
             onActivateTab={activate}
             onOpenBesideTerminal={onOpenBesideTerminal}
             onSessionClosed={onSessionClosed}
+            localMachineId={state.localMachineId}
+            localWorkspaceKeys={localWorkspaceKeys}
+            remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+            onViewLiveOnMachine={onViewLiveOnMachine}
+            syncedTabActions={syncedTabActions}
           />
         ))}
       </div>

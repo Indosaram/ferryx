@@ -7538,10 +7538,20 @@ function WorkspaceApp({
   // Background-tab attribution: the chip must say the agent is working elsewhere instead of
   // claiming the tab in front of the user, so the hook needs to know which tab that is.
   const browserActivity = useBrowserAgentActivity({ visibleBrowserId });
+  const localWorkspaceKeys = useMemo(() => {
+    const keys: Record<string, string> = {};
+    for (const project of projects) {
+      if (!project.workspaceId || isAccountPlaceholderWorkspaceId(project.workspaceId)) continue;
+      const baseName = project.repoRoot?.split(/[\\/]/).filter(Boolean).pop();
+      keys[project.workspaceId] = baseName || project.workspaceId;
+    }
+    return keys;
+  }, [projects]);
   const mahoBrowser = useMahoBrowserShell({
     active: activityMode === "browser",
     drawerOpen: isSidebarOpen,
     activity: browserActivity,
+    localWorkspaceKeys,
     onRevealBrowser: handleOpenBrowserFullscreen,
     // The rail's beside button: put the clicked tab in a pane next to the focused terminal,
     // which is the one thing Browser mode could not do before (it only had fullscreen).

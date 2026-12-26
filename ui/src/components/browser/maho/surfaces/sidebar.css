@@ -1466,6 +1466,23 @@ aside.maho-sidebar[data-maho-scheme="light"],
   background-color: var(--maho-space-surface-hover);
 }
 
+.maho-sidebar .maho-tab-row__remote-closed {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--destructive) 36%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.maho-sidebar .maho-tab-row__live-view {
+  color: var(--maho-space-accent);
+}
+
 /* ---- Reduced motion ----------------------------------------------------- */
 
 @media (prefers-reduced-motion: reduce) {

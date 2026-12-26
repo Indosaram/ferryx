@@ -18,6 +18,8 @@
 // empty state instead of a blank frame.
 
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -41,16 +43,24 @@ import {
   type BrowserStoreState,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
+import type { HostEndpoint } from "../../../state/remoteHostStore";
 import { browserErrorText } from "../../../lib/browserErrorText";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
 import { useShortcutOverrides, useShortcutPreset } from "../../../lib/shortcutOverrides";
 import { isMacShortcutPlatform, shortcutLabel } from "../../../lib/shortcuts";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
+import {
+  findRemoteLiveTabForTab,
+  resolveSyncedTabOpenStrategy,
+  type LiveViewOffer,
+  type RemoteLiveTabsLookup,
+} from "../../../lib/syncedTabBehavior";
 import { onBrowserPageFocused, type BrowserReloadOptions } from "../../../lib/browserTauri";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { NativeTerminalVisibilityProvider } from "../../../lib/nativeTerminalVisibility";
 import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
+import { SyncedTabBannerStack, SyncedTabOfflineLocalhostView } from "../SyncedTabBanners";
 import { MahoContentsHeader, MAHO_SEARCH_PLACEHOLDER } from "./MahoContentsHeader";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
@@ -58,6 +68,10 @@ import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./maho-split.css";
 import "./surfaces/canvas.css";
+
+const LazyRemoteBrowserPane = lazy(() =>
+  import("../../RemoteBrowserPane").then((mod) => ({ default: mod.RemoteBrowserPane })),
+);
 
 /** Divider limits: neither pane may shrink below a quarter of the canvas. */
 export const MIN_SPLIT_RATIO = 0.25;
@@ -167,6 +181,28 @@ export type BrowserModeCanvasProps = {
   onOpenAddress?: (browserId: string | null) => void;
   onCopyUrl?: (url: string) => void;
   scheme?: MahoScheme;
+  /** Live tabs running on other online paired machines, indexed by shared `tabId`. */
+  remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
+  /** Known paired hosts (determines online status & display name for foreign localhost tabs). */
+  pairedHosts?: readonly HostEndpoint[];
+  /** Per-tab Live View selections when the user explicitly chose `"View live on <machine>"`. */
+  liveViewByTabId?: Readonly<Record<string, LiveViewOffer>>;
+  /** Switches a tab into Live View (`RemoteBrowserPane`). */
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  /** Leaves explicit Live View and returns to the local tab view. */
+  onExitLiveView?: (browserId: string) => void;
+  /** Retries paired-machine discovery from the `"Only on <machine>"` offline card. */
+  onRefreshRemoteTabs?: () => void;
+  /** Navigates a live tab to its pending remote URL when the user clicks "Go". */
+  onGoToRemoteNavigation?: (browserId: string) => void;
+  /** Dismisses a live tab's pending remote navigation until a newer URL arrives. */
+  onDismissRemoteNavigation?: (browserId: string) => void;
+  /** Keeps a protected remotely closed tab open under a brand-new `tabId`. */
+  onKeepRemotelyClosed?: (browserId: string) => void;
+  /** Closes a protected remotely closed tab immediately. */
+  onCloseRemotelyClosed?: (browserId: string) => void;
+  /** Optional renderer for `RemoteBrowserPane` (avoids Suspense delay in `MahoBrowserShell`). */
+  renderRemoteBrowserPane?: (props: { hostId: string; browserId: string; visible: boolean }) => ReactNode;
 };
 
 type CanvasPane = {
@@ -189,6 +225,17 @@ export function BrowserModeCanvas({
   onOpenAddress,
   onCopyUrl,
   scheme = "dark",
+  remoteLiveTabsByTabId,
+  pairedHosts,
+  liveViewByTabId,
+  onViewLiveOnMachine,
+  onExitLiveView,
+  onRefreshRemoteTabs,
+  onGoToRemoteNavigation,
+  onDismissRemoteNavigation,
+  onKeepRemotelyClosed,
+  onCloseRemotelyClosed,
+  renderRemoteBrowserPane,
 }: BrowserModeCanvasProps) {
   const state = useBrowserStore((snapshot) => snapshot, store);
   const targetSpaceId = spaceId ?? state.activeSpaceId;
@@ -268,12 +315,13 @@ export function BrowserModeCanvas({
     };
   }, [active, store]);
 
-  // Closing the active tab leaves the Space without one; claim the next most-recently-used tab
-  // instead of leaving the canvas blank. An empty Space is handled by the empty state below.
+  // Closing the active tab leaves the Space without one; claim the next most-recently-used LIVE
+  // tab instead of leaving the canvas blank. Asleep synced tabs are NEVER auto-claimed (receiving
+  // synced tabs must never create sessions without explicit user selection).
   useEffect(() => {
     if (!active || activeTab) return;
     // The mini page is on its own card; it must not be mounted here as well.
-    const next = mruTabs.find((tab) => tab.browserId !== state.miniBrowserId);
+    const next = mruTabs.find((tab) => tab.browserId !== state.miniBrowserId && tab.state !== "asleep");
     if (!next) return;
     store.touch(next.browserId);
   }, [active, activeTab, mruTabs, state.miniBrowserId, store]);
@@ -359,8 +407,9 @@ export function BrowserModeCanvas({
     );
   }
 
-  // The mini page has its own card, so a Space holding only that one is empty here too.
-  if (!activeTab && spaceTabs.every((tab) => tab.browserId === state.miniBrowserId)) {
+  // The mini page has its own card, and sleeping synced tabs wait for user selection,
+  // so a Space with no active tab and only sleeping/mini tabs renders the empty state.
+  if (!activeTab && spaceTabs.every((tab) => tab.browserId === state.miniBrowserId || tab.state === "asleep")) {
     return (
       <section
         data-testid="browser-mode-canvas"
@@ -477,6 +526,74 @@ export function BrowserModeCanvas({
             const isFocused = pane.tab.browserId === focusedBrowserId;
             const hydrationError = pane.tab.hydrationError;
             const errorDetail = hydrationError ? browserErrorText(hydrationError) : null;
+            const remoteLiveTab = findRemoteLiveTabForTab(pane.tab, remoteLiveTabsByTabId, state.localMachineId);
+            const originHost = pane.tab.originMachineId
+              ? pairedHosts?.find(
+                  (host) => host.machineId === pane.tab.originMachineId || host.hostId === pane.tab.originMachineId,
+                )
+              : undefined;
+            const strategy = resolveSyncedTabOpenStrategy({
+              tab: pane.tab,
+              localMachineId: state.localMachineId,
+              remoteLiveTab,
+              originMachineOnline: originHost ? originHost.online : undefined,
+              originMachineName:
+                originHost?.displayName
+                ?? originHost?.name
+                ?? (pane.tab.originMachineId ? state.deviceNames?.[pane.tab.originMachineId] : undefined),
+              originHostId: originHost?.hostId,
+            });
+            const explicitLiveView = liveViewByTabId?.[pane.tab.browserId] ?? null;
+            const activeLiveView: LiveViewOffer | null = strategy.mode === "live-view"
+              ? {
+                  hostId: strategy.hostId,
+                  machineId: strategy.machineId,
+                  machineName: strategy.machineName,
+                  remoteBrowserId: strategy.remoteBrowserId,
+                  owner: remoteLiveTab?.owner ?? "desktop",
+                  label: strategy.label,
+                }
+              : explicitLiveView;
+            const canReturnToLocal = strategy.mode !== "live-view";
+            const handleGo = () => {
+              if (onGoToRemoteNavigation) {
+                onGoToRemoteNavigation(pane.tab.browserId);
+                return;
+              }
+              const accepted = store.acceptRemoteNavigation(pane.tab.browserId);
+              if (accepted.ok) onNavigate?.(pane.tab.browserId, accepted.value.url);
+            };
+            const handleDismissNav = () => {
+              if (onDismissRemoteNavigation) {
+                onDismissRemoteNavigation(pane.tab.browserId);
+                return;
+              }
+              store.dismissRemoteNavigation(pane.tab.browserId);
+            };
+            const handleKeepClosed = () => {
+              if (onKeepRemotelyClosed) {
+                onKeepRemotelyClosed(pane.tab.browserId);
+                return;
+              }
+              store.undoRemoteClose(pane.tab.browserId);
+            };
+            const handleCloseClosed = () => {
+              if (onCloseRemotelyClosed) {
+                onCloseRemotelyClosed(pane.tab.browserId);
+                return;
+              }
+              store.dismissRemotelyClosedTab(pane.tab.browserId);
+            };
+            const renderRemotePane = (hostId: string, remoteBrowserId: string) => {
+              if (renderRemoteBrowserPane) {
+                return renderRemoteBrowserPane({ hostId, browserId: remoteBrowserId, visible: true });
+              }
+              return (
+                <Suspense fallback={null}>
+                  <LazyRemoteBrowserPane hostId={hostId} browserId={remoteBrowserId} visible />
+                </Suspense>
+              );
+            };
             const paneElement = (
               <div
                 // Keyed by the browser it draws, never by the pane slot: swapping the panes then
@@ -546,45 +663,86 @@ export function BrowserModeCanvas({
                   }
                 />
                 <div className="maho-canvas__page">
-                  {hydrationError && errorDetail !== null ? (
-                    // No live session backs this tab, so a mounted BrowserPane would claim a surface
-                    // nothing draws; offer the same recreate a click on its row performs instead.
-                    <div
-                      className="maho-canvas__empty maho-canvas__empty--error"
-                      role="alert"
-                      data-testid="browser-canvas-session-error"
-                      data-error-code={hydrationError}
-                    >
-                      <div className="maho-canvas__session-error">
-                        <div className="maho-canvas__session-error-icon" aria-hidden="true">
-                          <CircleAlert aria-hidden="true" />
-                        </div>
-                        <div className="maho-canvas__session-error-copy">
-                          <h2 className="maho-canvas__session-error-title">Tab session unavailable</h2>
-                          <p className="maho-canvas__session-error-description">{errorDetail}</p>
-                        </div>
-                        <button
-                          type="button"
-                          className="maho-search-pill maho-canvas__session-error-action"
-                          onClick={() => onRetrySession?.(pane.tab.browserId)}
-                        >
-                          <RefreshCw aria-hidden="true" />
-                          <span>Reopen tab</span>
-                        </button>
+                  {strategy.mode === "offline-only-on-machine" ? (
+                    <SyncedTabOfflineLocalhostView
+                      machineName={strategy.machineName}
+                      url={pane.tab.url}
+                      onRetry={onRefreshRemoteTabs}
+                    />
+                  ) : activeLiveView ? (
+                    <div className="flex h-full min-h-0 w-full flex-col">
+                      <SyncedTabBannerStack
+                        remotelyClosed={pane.tab.remotelyClosed}
+                        activeLiveView={activeLiveView}
+                        canReturnToLocal={canReturnToLocal}
+                        onKeepRemotelyClosed={handleKeepClosed}
+                        onCloseRemotelyClosed={handleCloseClosed}
+                        onOpenLiveView={(offer) => onViewLiveOnMachine?.(pane.tab.browserId, offer)}
+                        onReturnToLocal={canReturnToLocal ? () => onExitLiveView?.(pane.tab.browserId) : undefined}
+                      />
+                      <div className="min-h-0 flex-1">
+                        {renderRemotePane(activeLiveView.hostId, activeLiveView.remoteBrowserId)}
                       </div>
                     </div>
                   ) : (
-                    <NativeTerminalVisibilityProvider visible occluded={dividerDragging}>
-                      <BrowserPane
-                        tab={toBrowserPaneTab(pane.tab)}
-                        visible
-                        chromeMode="maho-minimal"
-                        surfacePriority={isFocused ? 1 : 0}
-                        layoutKey={pane.role}
-                        onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
-                        onReload={(options) => onReload?.(pane.tab.browserId, options)}
+                    <div className="flex h-full min-h-0 w-full flex-col">
+                      <SyncedTabBannerStack
+                        remotelyClosed={pane.tab.remotelyClosed}
+                        pendingRemoteNavigation={pane.tab.pendingRemoteNavigation}
+                        liveViewOffer={strategy.liveViewOffer}
+                        onGoToRemoteNavigation={handleGo}
+                        onDismissRemoteNavigation={handleDismissNav}
+                        onKeepRemotelyClosed={handleKeepClosed}
+                        onCloseRemotelyClosed={handleCloseClosed}
+                        onOpenLiveView={
+                          onViewLiveOnMachine
+                            ? (offer) => onViewLiveOnMachine(pane.tab.browserId, offer)
+                            : undefined
+                        }
                       />
-                    </NativeTerminalVisibilityProvider>
+                      <div className="relative min-h-0 flex-1">
+                        {hydrationError && errorDetail !== null ? (
+                          // No live session backs this tab, so a mounted BrowserPane would claim a surface
+                          // nothing draws; offer the same recreate a click on its row performs instead.
+                          <div
+                            className="maho-canvas__empty maho-canvas__empty--error"
+                            role="alert"
+                            data-testid="browser-canvas-session-error"
+                            data-error-code={hydrationError}
+                          >
+                            <div className="maho-canvas__session-error">
+                              <div className="maho-canvas__session-error-icon" aria-hidden="true">
+                                <CircleAlert aria-hidden="true" />
+                              </div>
+                              <div className="maho-canvas__session-error-copy">
+                                <h2 className="maho-canvas__session-error-title">Tab session unavailable</h2>
+                                <p className="maho-canvas__session-error-description">{errorDetail}</p>
+                              </div>
+                              <button
+                                type="button"
+                                className="maho-search-pill maho-canvas__session-error-action"
+                                onClick={() => onRetrySession?.(pane.tab.browserId)}
+                              >
+                                <RefreshCw aria-hidden="true" />
+                                <span>Reopen tab</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <NativeTerminalVisibilityProvider visible occluded={dividerDragging}>
+                            <BrowserPane
+                              tab={toBrowserPaneTab(pane.tab)}
+                              visible
+                              chromeMode="maho-minimal"
+                              surfacePriority={isFocused ? 1 : 0}
+                              layoutKey={pane.role}
+                              onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
+                              onReload={(options) => onReload?.(pane.tab.browserId, options)}
+                            />
+                          </NativeTerminalVisibilityProvider>
+                        )}
+                      </div>
+                    </div>
                   )}
                 </div>
               </div>

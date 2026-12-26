@@ -26,6 +26,11 @@ import {
 import type { BrowserSyncStatus } from "../../../lib/browserSync";
 import { useBrowserTabNavigation } from "../../../lib/browserTabNavigation";
 import { isMacHost } from "../../../lib/platform";
+import type {
+  LiveViewOffer,
+  LocalWorkspaceKeysLookup,
+  RemoteLiveTabsLookup,
+} from "../../../lib/syncedTabBehavior";
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { MahoCreateSpace } from "./MahoCreateSpace";
 import { MahoActionRow } from "./MahoActionRow";
@@ -37,6 +42,7 @@ import { MahoSyncStatusBadge } from "./MahoSyncStatusBadge";
 import { MahoTodayList } from "./MahoTodayList";
 import { applyMahoDrop, displayHost, parseMahoDragId } from "./mahoBrowserTabActions";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import type { SyncedTabActions } from "./mahoTabContextMenu";
 import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./surfaces/sidebar.css";
@@ -78,6 +84,14 @@ export type MahoBrowserSidebarProps = {
   /** Optional sync status override (defaults to live daemon sync status in Tauri). */
   syncStatus?: BrowserSyncStatus | null;
   onOpenSyncSettings?: (section: "account" | "browser") => void;
+  /** Local workspace keys on this machine (gates worktree tag visibility). */
+  localWorkspaceKeys?: LocalWorkspaceKeysLookup;
+  /** Live tabs currently open on other online paired machines, indexed by `tabId`. */
+  remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
+  /** Opens a synced tab through `RemoteBrowserPane` on the remote machine. */
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  /** Extension hook for synced-tab context-menu actions (Todo 14 & Todo 15). */
+  syncedTabActions?: SyncedTabActions;
 };
 
 export function MahoBrowserSidebar({
@@ -107,6 +121,10 @@ export function MahoBrowserSidebar({
   onToggleAgentPanel,
   syncStatus,
   onOpenSyncSettings,
+  localWorkspaceKeys,
+  remoteLiveTabsByTabId,
+  onViewLiveOnMachine,
+  syncedTabActions,
 }: MahoBrowserSidebarProps) {
   const [creatingSpace, setCreatingSpace] = useState(false);
   const state = useBrowserStore((snapshot) => snapshot, store);
@@ -184,6 +202,9 @@ export function MahoBrowserSidebar({
               onActivateTab={onActivateTab}
               onOpenBesideTerminal={onOpenBesideTerminal}
               onSessionClosed={onSessionClosed}
+              remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+              onViewLiveOnMachine={onViewLiveOnMachine}
+              syncedTabActions={syncedTabActions}
             />
             <MahoSpaceHeader store={store} space={space} />
             {agentSection ? <div className="maho-sidebar__agents">{agentSection}</div> : null}
@@ -222,6 +243,10 @@ export function MahoBrowserSidebar({
                 onActivateTab={onActivateTab}
                 onOpenBesideTerminal={onOpenBesideTerminal}
                 onSessionClosed={onSessionClosed}
+                localWorkspaceKeys={localWorkspaceKeys}
+                remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+                onViewLiveOnMachine={onViewLiveOnMachine}
+                syncedTabActions={syncedTabActions}
               />
               <div className="maho-sidebar__separator" aria-hidden="true" />
               <MahoActionRow store={store} spaceId={space.id} onNewTab={onNewTab} onTidy={onTidy} />
@@ -232,6 +257,10 @@ export function MahoBrowserSidebar({
                 onActivateTab={onActivateTab}
                 onOpenBesideTerminal={onOpenBesideTerminal}
                 onSessionClosed={onSessionClosed}
+                localWorkspaceKeys={localWorkspaceKeys}
+                remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+                onViewLiveOnMachine={onViewLiveOnMachine}
+                syncedTabActions={syncedTabActions}
               />
             </div>
           </>

@@ -99,11 +99,21 @@ const requiredCapability = {
 function browserSession(value: unknown): BrowserSessionSummary {
   const row = object(value);
   if (typeof row.browserId !== "string" || !row.browserId) return invalid();
+  const owner = row.owner === "desktop" || row.owner === "headless" || row.owner === "none" ? row.owner : undefined;
+  const state = row.state === "live" || row.state === "asleep" ? row.state : undefined;
   return {
     browserId: row.browserId,
     ...(typeof row.title === "string" ? { title: row.title } : {}),
     ...(typeof row.url === "string" ? { url: row.url } : {}),
     ...(typeof row.visible === "boolean" ? { visible: row.visible } : {}),
+    ...(typeof row.tabId === "string" && row.tabId ? { tabId: row.tabId } : {}),
+    ...(typeof row.machineId === "string" && row.machineId ? { machineId: row.machineId } : {}),
+    ...(typeof row.hostId === "string" && row.hostId ? { hostId: row.hostId } : {}),
+    ...(typeof row.hostLabel === "string" && row.hostLabel ? { hostLabel: row.hostLabel } : {}),
+    ...(owner ? { owner } : {}),
+    ...(state ? { state } : {}),
+    ...(typeof row.profileId === "string" && row.profileId ? { profileId: row.profileId } : {}),
+    ...(typeof row.isAgentTab === "boolean" ? { isAgentTab: row.isAgentTab } : {}),
   };
 }
 function browserSessions(value: unknown): BrowserSessionSummary[] {

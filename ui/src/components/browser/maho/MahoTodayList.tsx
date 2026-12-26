@@ -8,6 +8,12 @@ import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 
 import {
+  findRemoteLiveTabForTab,
+  type LiveViewOffer,
+  type LocalWorkspaceKeysLookup,
+  type RemoteLiveTabsLookup,
+} from "../../../lib/syncedTabBehavior";
+import {
   browserStore,
   selectActiveBrowserId,
   selectTodayTabs,
@@ -16,6 +22,7 @@ import {
 } from "../../../state/browserStore";
 import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
 import { closeMahoTabFromRow, mahoDragId } from "./mahoBrowserTabActions";
+import type { SyncedTabActions } from "./mahoTabContextMenu";
 
 export type MahoTodayListProps = {
   store?: BrowserStore;
@@ -26,10 +33,26 @@ export type MahoTodayListProps = {
   onOpenBesideTerminal?: (browserId: string) => void;
   /** A row's x ended this tab's session; the host drops any pane that still shows it. */
   onSessionClosed?: (browserId: string) => void;
+  localWorkspaceKeys?: LocalWorkspaceKeysLookup;
+  remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  syncedTabActions?: SyncedTabActions;
 };
 
-export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, onActivateTab, onOpenBesideTerminal, onSessionClosed }: MahoTodayListProps) {
+export function MahoTodayList({
+  store = browserStore,
+  spaceId,
+  activeBrowserId,
+  onActivateTab,
+  onOpenBesideTerminal,
+  onSessionClosed,
+  localWorkspaceKeys,
+  remoteLiveTabsByTabId,
+  onViewLiveOnMachine,
+  syncedTabActions,
+}: MahoTodayListProps) {
   const activeSpaceId = useBrowserStore((state) => state.activeSpaceId, store);
+  const localMachineId = useBrowserStore((state) => state.localMachineId, store);
   const targetSpaceId = spaceId ?? activeSpaceId;
   const tabs = useBrowserStore((state) => selectTodayTabs(state, targetSpaceId), store);
   const storeActiveBrowserId = useBrowserStore(
@@ -72,7 +95,10 @@ export function MahoTodayList({ store = browserStore, spaceId, activeBrowserId, 
               onActivate={activate}
               onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
               onOpenBesideTerminal={onOpenBesideTerminal}
-
+              localWorkspaceKeys={localWorkspaceKeys}
+              remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}
+              onViewLiveOnMachine={onViewLiveOnMachine}
+              syncedTabActions={syncedTabActions}
             />
           ))}
         </SortableContext>

@@ -6,6 +6,7 @@ import {
   isDaemonUpgradeRequiredError,
   isSafeFaviconUrl,
   isSyncableSharedTabUrl,
+  isValidRank,
   rankAfter,
   rankBetweenOpt,
   rankInitial,
@@ -16,6 +17,13 @@ import {
 } from "../lib/browserRegistryModel";
 import { isPrivateBrowserProfileId } from "../lib/browserSettings";
 import { BROWSER_STORE_MIGRATION_KEY, BROWSER_STORE_STORAGE_KEY } from "../lib/storageKeys";
+import {
+  isTabProtectedFromRemoteClose,
+  resolveRemoteNavigationForLiveTab,
+  sanitizePageState,
+  type PendingRemoteNavigation,
+  type TabProtectionSignals,
+} from "../lib/syncedTabBehavior";
 import type { BrowserEngine } from "../lib/types";
 
 /**
@@ -62,6 +70,14 @@ export type BrowserTabPageState = {
   forUrl: string;
 };
 
+export type BrowserTabRemoteNavigation = PendingRemoteNavigation;
+
+export type BrowserTabRemotelyClosed = {
+  machineName: string;
+  machineId?: string;
+  closedAt: number;
+};
+
 export type BrowserSharedProfile = {
   id: string;
   name: string;
@@ -96,6 +112,10 @@ export type BrowserRegistryBridge = {
   localDeviceId?: string;
   getDeviceNames?: () => Readonly<Record<string, string>>;
   onRefusal?: (refusal: BrowserRegistryRefusal) => void;
+  /** Optional runtime hook reporting live protection signals (media/unsaved input/visibility/agent). */
+  getTabProtectionSignals?: (tab: BrowserStoreTab) => Partial<TabProtectionSignals>;
+  /** Fires when a remote close removes an unprotected tab (triggers Undo toast & closes hidden webview). */
+  onRemoteTabClosed?: (entry: BrowserArchiveEntry, liveBrowserId?: string) => void;
 };
 
 export type BrowserSpace = {
@@ -151,6 +171,16 @@ export type BrowserStoreTab = {
   canGoForward?: boolean;
   /** Structured IPC code of a failed startup hydration; the tab offers reload instead. */
   hydrationError?: string;
+  /** Non-blocking incoming navigation from another machine for a live tab; never persisted. */
+  pendingRemoteNavigation?: BrowserTabRemoteNavigation;
+  /** Dismissed remote navigation URL ignored until a newer URL arrives; never persisted. */
+  dismissedRemoteNavigationUrl?: string;
+  /** Live protected tab closed on another machine; stays open until left or kept; never persisted. */
+  remotelyClosed?: BrowserTabRemotelyClosed;
+  /** Live media playback flag mirrored from media events; never persisted. */
+  playingMedia?: boolean;
+  /** Live unsaved form input flag protecting the tab from remote eviction; never persisted. */
+  hasUnsavedInput?: boolean;
 };
 
 export type BrowserFolder = {
@@ -213,6 +243,10 @@ export type BrowserStoreState = {
   registryRevision?: number;
   /** Most recent daemon refusal surfaced after an optimistic rollback. */
   lastRegistryError?: BrowserRegistryRefusal | null;
+  /** Device-local machine id from the attached registry bridge; never synced. */
+  localMachineId?: string;
+  /** Device-local map of known `deviceId -> displayName`; never synced. */
+  deviceNames?: Readonly<Record<string, string>>;
 };
 
 export type BrowserStoreErrorCode =
@@ -317,6 +351,34 @@ export type BrowserStoreActions = {
 
   /** Hides the Now Playing card for one media session; a new session shows it again. */
   dismissMediaSession: (sessionId: string) => void;
+
+  /** Updates `pageState` (`{scrollX, scrollY, zoom, forUrl}`) on a tab and writes `updateTabPageState` in registry mode. */
+  updateTabPageState: (browserId: string, pageState: BrowserTabPageState | null) => BrowserStoreResult<BrowserStoreTab>;
+  /** Updates live protection flags (`playingMedia`, `hasUnsavedInput`) and reaps unprotected remotely closed tabs. */
+  setTabRuntimeFlags: (
+    browserId: string,
+    flags: { playingMedia?: boolean; hasUnsavedInput?: boolean },
+  ) => BrowserStoreResult<BrowserStoreTab>;
+  /** Accepts a live tab's pending remote navigation (user clicked "Go"), returning the new URL. */
+  acceptRemoteNavigation: (browserId: string) => BrowserStoreResult<{ tab: BrowserStoreTab; url: string }>;
+  /** Dismisses a live tab's pending remote navigation until a newer different URL arrives. */
+  dismissRemoteNavigation: (browserId: string) => BrowserStoreResult<BrowserStoreTab>;
+  /**
+   * Undoes a remote close (from the Undo toast/archive or a protected `"Closed on <machine>"` tab)
+   * by opening a brand-new `tabId` with the same URL, space, profile, section, folder, and rank.
+   */
+  undoRemoteClose: (oldTabId: string) => BrowserStoreResult<BrowserStoreTab>;
+  /** Closes and archives a protected `remotelyClosed` tab immediately when the user clicks "Close now". */
+  dismissRemotelyClosedTab: (browserId: string) => BrowserStoreResult<{ tab: BrowserStoreTab; archived: boolean }>;
+  /** Re-evaluates all `remotelyClosed` tabs and archives any whose protection has ended. */
+  reapRemotelyClosedTabs: () => readonly BrowserArchiveEntry[];
+};
+
+export type HydrateFromRegistrySnapshotOptions = {
+  localDeviceId?: string;
+  deviceNames?: Readonly<Record<string, string>>;
+  getProtectionSignals?: (tab: BrowserStoreTab) => Partial<TabProtectionSignals>;
+  onRemoteTabClosed?: (entry: BrowserArchiveEntry, liveBrowserId?: string) => void;
 };
 
 export type BrowserStore = BrowserStoreActions & {
@@ -329,7 +391,7 @@ export type BrowserStore = BrowserStoreActions & {
   /** Projects a daemon `BrowserRegistrySnapshot` into the store while keeping device-only state and private tabs. */
   hydrateFromRegistrySnapshot: (
     snapshot: BrowserRegistrySnapshot,
-    options?: { localDeviceId?: string; deviceNames?: Readonly<Record<string, string>> },
+    options?: HydrateFromRegistrySnapshotOptions,
   ) => void;
   /** Remaps device-only ids (active space, selection, MRU, splits, mini) after one-time UUID import. */
   remapLocalIds: (maps: {
@@ -430,7 +492,34 @@ function withoutLiveState(tab: BrowserStoreTab): BrowserStoreTab {
   delete persisted.canGoForward;
   delete persisted.hydrationError;
   delete persisted.agentControlled;
+  delete persisted.pendingRemoteNavigation;
+  delete persisted.dismissedRemoteNavigationUrl;
+  delete persisted.remotelyClosed;
+  delete persisted.playingMedia;
+  delete persisted.hasUnsavedInput;
   return persisted;
+}
+
+function isTabVisibleInState(state: BrowserStoreState, tab: BrowserStoreTab): boolean {
+  const id = tab.browserId;
+  if (state.miniBrowserId === id) return true;
+  if (state.splitAttachments[id]) return true;
+  if (state.activeBrowserIdBySpace[state.activeSpaceId] === id) return true;
+  if (selectSplitSecondaryId(state, state.activeSpaceId) === id) return true;
+  return false;
+}
+
+function computeTabProtectionSignals(
+  state: BrowserStoreState,
+  tab: BrowserStoreTab,
+  extra?: Partial<TabProtectionSignals>,
+): TabProtectionSignals {
+  return {
+    isVisible: extra?.isVisible ?? isTabVisibleInState(state, tab),
+    isPlayingMedia: extra?.isPlayingMedia ?? Boolean(tab.playingMedia),
+    hasUnsavedInput: extra?.hasUnsavedInput ?? Boolean(tab.hasUnsavedInput),
+    isAgentDriven: extra?.isAgentDriven ?? Boolean(tab.agentControlled),
+  };
 }
 
 function tabsInGroup(
@@ -955,18 +1044,109 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
     };
   }
 
+  function reapUnprotectedRemotelyClosedTabs(
+    candidate: BrowserStoreState,
+  ): {
+    state: BrowserStoreState;
+    reaped: Array<{ entry: BrowserArchiveEntry; liveBrowserId?: string }>;
+  } {
+    const toReap: BrowserStoreTab[] = [];
+    for (const tab of Object.values(candidate.tabs)) {
+      if (!tab.remotelyClosed) continue;
+      const signals = computeTabProtectionSignals(
+        candidate,
+        tab,
+        registryBridge?.getTabProtectionSignals?.(tab),
+      );
+      if (!isTabProtectedFromRemoteClose(signals)) {
+        toReap.push(tab);
+      }
+    }
+    if (toReap.length === 0) return { state: candidate, reaped: [] };
+
+    const removedIds = new Set(toReap.map((tab) => tab.browserId));
+    const tabs: Record<string, BrowserStoreTab> = {};
+    for (const [id, tab] of Object.entries(candidate.tabs)) {
+      if (!removedIds.has(id)) tabs[id] = tab;
+    }
+    const splitAttachments: Record<string, BrowserSplitAttachment> = {};
+    for (const [id, attachment] of Object.entries(candidate.splitAttachments)) {
+      if (!removedIds.has(id)) splitAttachments[id] = attachment;
+    }
+    const activeBrowserIdBySpace: Record<string, string | null> = {};
+    for (const [spaceId, id] of Object.entries(candidate.activeBrowserIdBySpace)) {
+      activeBrowserIdBySpace[spaceId] = id && removedIds.has(id) ? null : id;
+    }
+    const splitSecondaryBySpace = candidate.splitSecondaryBySpace ? { ...candidate.splitSecondaryBySpace } : undefined;
+    if (splitSecondaryBySpace) {
+      for (const [spaceId, id] of Object.entries(splitSecondaryBySpace)) {
+        if (id && removedIds.has(id)) splitSecondaryBySpace[spaceId] = null;
+      }
+    }
+    const focusedBrowserIdBySpace = candidate.focusedBrowserIdBySpace ? { ...candidate.focusedBrowserIdBySpace } : undefined;
+    if (focusedBrowserIdBySpace) {
+      for (const [spaceId, id] of Object.entries(focusedBrowserIdBySpace)) {
+        if (id && removedIds.has(id)) {
+          focusedBrowserIdBySpace[spaceId] = activeBrowserIdBySpace[spaceId] ?? null;
+        }
+      }
+    }
+    const existingArchived = new Set(candidate.archive.map((entry) => entry.tab.browserId));
+    const reaped: Array<{ entry: BrowserArchiveEntry; liveBrowserId?: string }> = [];
+    const newArchiveEntries: BrowserArchiveEntry[] = [];
+    for (const tab of toReap) {
+      const closed = tab.remotelyClosed!;
+      const entry: BrowserArchiveEntry = {
+        tab: withoutLiveState(tab),
+        archivedAt: closed.closedAt || now(),
+        reason: "remote-closed",
+        closedOnMachine: closed.machineName,
+      };
+      if (!existingArchived.has(tab.browserId)) {
+        newArchiveEntries.push(entry);
+        existingArchived.add(tab.browserId);
+      }
+      reaped.push({
+        entry,
+        liveBrowserId: tab.liveBrowserId ?? (tab.state === "live" ? tab.browserId : undefined),
+      });
+    }
+    return {
+      state: {
+        ...candidate,
+        tabs,
+        splitAttachments,
+        activeBrowserIdBySpace,
+        ...(splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+        ...(focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
+        mru: candidate.mru.filter((id) => !removedIds.has(id)),
+        miniBrowserId: candidate.miniBrowserId && removedIds.has(candidate.miniBrowserId) ? null : candidate.miniBrowserId,
+        archive: newArchiveEntries.length > 0 ? [...newArchiveEntries, ...candidate.archive] : candidate.archive,
+      },
+      reaped,
+    };
+  }
+
   function hydrateFromRegistrySnapshot(
     snapshot: BrowserRegistrySnapshot,
-    hydrateOptions?: { localDeviceId?: string; deviceNames?: Readonly<Record<string, string>> },
+    hydrateOptions?: HydrateFromRegistrySnapshotOptions,
   ): void {
     const prev = getState();
+    const localDeviceId = hydrateOptions?.localDeviceId ?? registryBridge?.localDeviceId ?? prev.localMachineId;
+    const deviceNames = hydrateOptions?.deviceNames ?? registryBridge?.getDeviceNames?.() ?? prev.deviceNames ?? {};
     if (snapshot.unchanged || !snapshot.projected) {
       registryRevision = snapshot.revision;
-      if (prev.registryRevision !== snapshot.revision || prev.registryMode !== "registry") {
+      if (
+        prev.registryRevision !== snapshot.revision
+        || prev.registryMode !== "registry"
+        || (localDeviceId && prev.localMachineId !== localDeviceId)
+      ) {
         commit({
           ...prev,
           registryMode: "registry",
           registryRevision: snapshot.revision,
+          ...(localDeviceId ? { localMachineId: localDeviceId } : {}),
+          ...(Object.keys(deviceNames).length > 0 ? { deviceNames } : {}),
         });
       }
       return;
@@ -974,8 +1154,6 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
 
     registryRevision = snapshot.revision;
     const projected = snapshot.projected;
-    const localDeviceId = hydrateOptions?.localDeviceId ?? registryBridge?.localDeviceId;
-    const deviceNames = hydrateOptions?.deviceNames ?? registryBridge?.getDeviceNames?.() ?? {};
 
     // 1. Shared profiles (never `private`).
     const profiles: Record<string, BrowserSharedProfile> = {};
@@ -1097,6 +1275,29 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       const inst = instancesByTabId.get(ptab.tabId);
       const isLive = inst?.state === "live";
 
+      // Non-intrusive remote navigation: a LIVE page is NEVER navigated under the user.
+      // Instead, keep the live tab's current URL/title and surface a non-blocking
+      // "Newer address from <machine>" banner with a Go button. Sleeping tabs update silently.
+      const contentDeviceId = ptab.contentStamp?.deviceId;
+      const isRemoteNavOnLiveTab = isLive
+        && Boolean(prevTab)
+        && prevTab.url !== ptab.url
+        && (!localDeviceId || (Boolean(contentDeviceId) && contentDeviceId !== localDeviceId));
+      const pendingRemoteNavigation = isRemoteNavOnLiveTab
+        ? resolveRemoteNavigationForLiveTab({
+            localLiveUrl: prevTab.url,
+            incomingSharedUrl: ptab.url,
+            incomingTitle: ptab.title,
+            sourceMachineId: contentDeviceId,
+            sourceMachineName: (contentDeviceId && deviceNames[contentDeviceId]) || contentDeviceId,
+            dismissedUrl: prevTab.dismissedRemoteNavigationUrl,
+            now: ptab.contentStamp?.wallMs || now(),
+          })
+        : null;
+      const preservedDismissedUrl = isRemoteNavOnLiveTab && prevTab.dismissedRemoteNavigationUrl === ptab.url
+        ? prevTab.dismissedRemoteNavigationUrl
+        : undefined;
+
       const tab: BrowserStoreTab = {
         browserId: ptab.tabId,
         tabId: ptab.tabId,
@@ -1109,8 +1310,8 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         ...(folderId ? { folderId } : {}),
         order,
         rank: ptab.rank,
-        url: ptab.url,
-        title: ptab.title,
+        url: isRemoteNavOnLiveTab ? prevTab.url : ptab.url,
+        title: isRemoteNavOnLiveTab ? prevTab.title : ptab.title,
         ...(ptab.faviconUrl ? { faviconUrl: ptab.faviconUrl } : {}),
         ...(ptab.engineHint === "system" || ptab.engineHint === "chromium" ? { engine: ptab.engineHint } : {}),
         ...(ptab.originMachineId ? { originMachineId: ptab.originMachineId } : {}),
@@ -1129,6 +1330,8 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         suspended: !isLive,
         private: false,
         agentControlled: prevTab?.agentControlled ?? false,
+        ...(pendingRemoteNavigation ? { pendingRemoteNavigation } : {}),
+        ...(preservedDismissedUrl ? { dismissedRemoteNavigationUrl: preservedDismissedUrl } : {}),
       };
       const worktreeTag = prevTab?.worktreeTag ?? localMeta?.worktreeTag;
       if (worktreeTag) tab.worktreeTag = worktreeTag;
@@ -1137,6 +1340,8 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         if (typeof prevTab.canGoBack === "boolean") tab.canGoBack = prevTab.canGoBack;
         if (typeof prevTab.canGoForward === "boolean") tab.canGoForward = prevTab.canGoForward;
         if (prevTab.hydrationError) tab.hydrationError = prevTab.hydrationError;
+        if (typeof prevTab.playingMedia === "boolean") tab.playingMedia = prevTab.playingMedia;
+        if (typeof prevTab.hasUnsavedInput === "boolean") tab.hasUnsavedInput = prevTab.hasUnsavedInput;
       }
       nextTabs[ptab.tabId] = tab;
       nextSyncedIds.add(ptab.tabId);
@@ -1156,24 +1361,61 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       }
     }
 
-    // 6. Tabs closed on another machine enter THIS device's local archive ("Closed on <machine>").
+    // 6. Safe remote close rules:
+    //    - Sleeping and hidden unprotected tabs are removed at once into local archive with an Undo toast.
+    //    - Live tabs that are visible, playing media, have unsaved input, or are agent-driven STAY open
+    //      marked "Closed on <machine>" until the user leaves/closes them or keeps them (new tabId).
     const archivedIds = new Set(prev.archive.map((entry) => entry.tab.browserId));
     const newlyArchived: BrowserArchiveEntry[] = [];
+    const removedRemoteEvents: Array<{ entry: BrowserArchiveEntry; liveBrowserId?: string }> = [];
     for (const prevTab of Object.values(prev.tabs)) {
       if (isTabPrivate(prevTab) || nextTabs[prevTab.browserId] || archivedIds.has(prevTab.browserId)) continue;
       const closedStamp = rawTabs[prevTab.browserId]?.closedStamp;
-      if (!closedStamp) continue;
-      const closedByLocal = locallyClosedTabIds.has(prevTab.browserId)
-        || (Boolean(localDeviceId) && closedStamp.deviceId === localDeviceId);
-      if (closedByLocal) continue;
-      const machineLabel = (closedStamp.deviceId && deviceNames[closedStamp.deviceId])
-        || closedStamp.deviceId
+      if (!closedStamp && !prevTab.remotelyClosed) continue;
+      if (closedStamp) {
+        const closedByLocal = locallyClosedTabIds.has(prevTab.browserId)
+          || (Boolean(localDeviceId) && closedStamp.deviceId === localDeviceId);
+        if (closedByLocal) continue;
+      }
+      const machineLabel = prevTab.remotelyClosed?.machineName
+        || (closedStamp?.deviceId && deviceNames[closedStamp.deviceId])
+        || closedStamp?.deviceId
         || "another device";
-      newlyArchived.push({
+      const isLive = prevTab.state === "live" || (prevTab.state === undefined && !prevTab.suspended);
+      const extraSignals = hydrateOptions?.getProtectionSignals?.(prevTab)
+        ?? registryBridge?.getTabProtectionSignals?.(prevTab);
+      const signals = computeTabProtectionSignals(prev, prevTab, extraSignals);
+      if (isLive && isTabProtectedFromRemoteClose(signals)) {
+        const keptSpaceId = spaces[prevTab.spaceId] ? prevTab.spaceId : fallbackSpaceId;
+        const keptFolderId = prevTab.section === "pinned"
+          && prevTab.folderId
+          && folders[prevTab.folderId]?.spaceId === keptSpaceId
+          ? prevTab.folderId
+          : undefined;
+        const kept: BrowserStoreTab = {
+          ...prevTab,
+          spaceId: keptSpaceId,
+          remotelyClosed: prevTab.remotelyClosed ?? {
+            machineName: machineLabel,
+            ...(closedStamp?.deviceId ? { machineId: closedStamp.deviceId } : {}),
+            closedAt: closedStamp?.wallMs || now(),
+          },
+        };
+        if (keptFolderId) kept.folderId = keptFolderId;
+        else delete kept.folderId;
+        nextTabs[prevTab.browserId] = kept;
+        continue;
+      }
+      const archiveEntry: BrowserArchiveEntry = {
         tab: withoutLiveState(prevTab),
-        archivedAt: closedStamp.wallMs || now(),
+        archivedAt: prevTab.remotelyClosed?.closedAt ?? closedStamp?.wallMs ?? now(),
         reason: "remote-closed",
         closedOnMachine: machineLabel,
+      };
+      newlyArchived.push(archiveEntry);
+      removedRemoteEvents.push({
+        entry: archiveEntry,
+        liveBrowserId: isLive ? (prevTab.liveBrowserId ?? prevTab.browserId) : undefined,
       });
       archivedIds.add(prevTab.browserId);
     }
@@ -1232,7 +1474,14 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       splitAttachments,
       registryMode: "registry",
       registryRevision: snapshot.revision,
+      ...(localDeviceId ? { localMachineId: localDeviceId } : {}),
+      ...(Object.keys(deviceNames).length > 0 ? { deviceNames } : {}),
     });
+
+    const notifyRemoteClosed = hydrateOptions?.onRemoteTabClosed ?? registryBridge?.onRemoteTabClosed;
+    for (const item of removedRemoteEvents) {
+      notifyRemoteClosed?.(item.entry, item.liveBrowserId);
+    }
   }
 
   function enqueueRegistryTx(
@@ -1294,8 +1543,18 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
   function attachRegistry(bridge: BrowserRegistryBridge): () => void {
     registryBridge = bridge;
     const prev = getState();
-    if (prev.registryMode !== "registry") {
-      commit({ ...prev, registryMode: "registry" });
+    const deviceNames = bridge.getDeviceNames?.();
+    if (
+      prev.registryMode !== "registry"
+      || (bridge.localDeviceId && prev.localMachineId !== bridge.localDeviceId)
+      || (deviceNames && Object.keys(deviceNames).length > 0)
+    ) {
+      commit({
+        ...prev,
+        registryMode: "registry",
+        ...(bridge.localDeviceId ? { localMachineId: bridge.localDeviceId } : {}),
+        ...(deviceNames && Object.keys(deviceNames).length > 0 ? { deviceNames } : {}),
+      });
     }
     return () => {
       if (registryBridge === bridge) {
@@ -1538,7 +1797,11 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
     setActiveSpace(spaceId) {
       const space = spaceById(spaceId);
       if (!space) return failure("unknown-space");
-      setState((prev) => ({ ...prev, activeSpaceId: spaceId }));
+      const reaped = reapUnprotectedRemotelyClosedTabs({ ...getState(), activeSpaceId: spaceId });
+      commit(reaped.state);
+      for (const item of reaped.reaped) {
+        registryBridge?.onRemoteTabClosed?.(item.entry, item.liveBrowserId);
+      }
       return success(space);
     },
 
@@ -1565,8 +1828,13 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         suspended,
         ...(prev.registryMode === "registry" ? { state: suspended ? "asleep" : "live" } : {}),
       };
-      if (suspended && prev.registryMode === "registry") {
-        delete next.liveBrowserId;
+      if (prev.registryMode === "registry") {
+        if (suspended) {
+          delete next.liveBrowserId;
+        } else {
+          next.liveBrowserId = tab.liveBrowserId ?? tabKey;
+          next.instanceOwner = tab.instanceOwner ?? "desktop";
+        }
       }
       const activeBrowserIdBySpace = { ...prev.activeBrowserIdBySpace };
       const splitSecondaryBySpace = prev.splitSecondaryBySpace ? { ...prev.splitSecondaryBySpace } : undefined;
@@ -1597,6 +1865,18 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       });
       if (registryBridge && suspended && syncedTabIds.has(tabKey) && !isTabPrivate(tab)) {
         enqueueRegistryTx(prev, [{ op: "removeInstance", tabId: tabKey }]);
+      } else if (registryBridge && !suspended && syncedTabIds.has(tabKey) && !isTabPrivate(tab)) {
+        enqueueRegistryTx(prev, [{
+          op: "upsertInstance",
+          tabId: tabKey,
+          browserId: next.liveBrowserId ?? tabKey,
+          owner: next.instanceOwner ?? "desktop",
+          state: "live",
+          isAgentTab: false,
+          ...(next.profileId ? { profileId: next.profileId } : {}),
+          url: next.url,
+          title: next.title,
+        }]);
       }
       return success(next);
     },
@@ -1660,6 +1940,17 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       if (existing && typeof existing.canGoBack === "boolean") tab.canGoBack = existing.canGoBack;
       if (existing && typeof existing.canGoForward === "boolean") tab.canGoForward = existing.canGoForward;
       if (existing?.hydrationError) tab.hydrationError = existing.hydrationError;
+      if (existing?.remotelyClosed) tab.remotelyClosed = existing.remotelyClosed;
+      if (existing && typeof existing.playingMedia === "boolean") tab.playingMedia = existing.playingMedia;
+      if (existing && typeof existing.hasUnsavedInput === "boolean" && tab.url === existing.url) {
+        tab.hasUnsavedInput = existing.hasUnsavedInput;
+      }
+      if (existing?.pendingRemoteNavigation && tab.url !== existing.pendingRemoteNavigation.url) {
+        tab.pendingRemoteNavigation = existing.pendingRemoteNavigation;
+      }
+      if (existing?.dismissedRemoteNavigationUrl && tab.url !== existing.dismissedRemoteNavigationUrl) {
+        tab.dismissedRemoteNavigationUrl = existing.dismissedRemoteNavigationUrl;
+      }
 
       setState((current) => ({ ...current, tabs: { ...current.tabs, [resolvedKey]: tab } }));
 
@@ -2160,21 +2451,24 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       const tab = tabKey ? prev.tabs[tabKey] : undefined;
       if (!tab || !tabKey) return failure("unknown-tab");
       const touched = { ...tab, lastActiveAt: now() };
-      setState((current) => {
-        const splitSecondary = current.splitSecondaryBySpace?.[tab.spaceId] === tabKey
-          ? { ...current.splitSecondaryBySpace, [tab.spaceId]: null }
-          : current.splitSecondaryBySpace;
-        return {
-          ...current,
-          tabs: { ...current.tabs, [tabKey]: touched },
-          mru: [tabKey, ...current.mru.filter((id) => id !== tabKey)].slice(0, MAX_MRU_ENTRIES),
-          activeBrowserIdBySpace: { ...current.activeBrowserIdBySpace, [tab.spaceId]: tabKey },
-          // Picking the mini page as a tab moves it out of its card: one page is never shown twice.
-          miniBrowserId: current.miniBrowserId === tabKey ? null : current.miniBrowserId,
-          ...(splitSecondary ? { splitSecondaryBySpace: splitSecondary } : {}),
-          focusedBrowserIdBySpace: { ...current.focusedBrowserIdBySpace, [tab.spaceId]: tabKey },
-        };
-      });
+      const splitSecondary = prev.splitSecondaryBySpace?.[tab.spaceId] === tabKey
+        ? { ...prev.splitSecondaryBySpace, [tab.spaceId]: null }
+        : prev.splitSecondaryBySpace;
+      const nextState: BrowserStoreState = {
+        ...prev,
+        tabs: { ...prev.tabs, [tabKey]: touched },
+        mru: [tabKey, ...prev.mru.filter((id) => id !== tabKey)].slice(0, MAX_MRU_ENTRIES),
+        activeBrowserIdBySpace: { ...prev.activeBrowserIdBySpace, [tab.spaceId]: tabKey },
+        // Picking the mini page as a tab moves it out of its card: one page is never shown twice.
+        miniBrowserId: prev.miniBrowserId === tabKey ? null : prev.miniBrowserId,
+        ...(splitSecondary ? { splitSecondaryBySpace: splitSecondary } : {}),
+        focusedBrowserIdBySpace: { ...prev.focusedBrowserIdBySpace, [tab.spaceId]: tabKey },
+      };
+      const reaped = reapUnprotectedRemotelyClosedTabs(nextState);
+      commit(reaped.state);
+      for (const item of reaped.reaped) {
+        registryBridge?.onRemoteTabClosed?.(item.entry, item.liveBrowserId);
+      }
       return success(touched);
     },
 
@@ -2208,17 +2502,22 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       const targetSpaceId = spaceId ?? prev.activeSpaceId;
       const primaryId = selectActiveBrowserId(prev, targetSpaceId);
       const secondaryId = selectSplitSecondaryId(prev, targetSpaceId);
-      setState((current) => ({
-        ...current,
+      const nextState: BrowserStoreState = {
+        ...prev,
         // On screen until now, so its idle time starts here, not at its last activation.
-        ...(secondaryId && current.tabs[secondaryId]
-          ? { tabs: { ...current.tabs, [secondaryId]: { ...current.tabs[secondaryId], lastActiveAt: now() } } }
+        ...(secondaryId && prev.tabs[secondaryId]
+          ? { tabs: { ...prev.tabs, [secondaryId]: { ...prev.tabs[secondaryId], lastActiveAt: now() } } }
           : {}),
-        ...(current.splitSecondaryBySpace
-          ? { splitSecondaryBySpace: { ...current.splitSecondaryBySpace, [targetSpaceId]: null } }
+        ...(prev.splitSecondaryBySpace
+          ? { splitSecondaryBySpace: { ...prev.splitSecondaryBySpace, [targetSpaceId]: null } }
           : {}),
-        focusedBrowserIdBySpace: { ...current.focusedBrowserIdBySpace, [targetSpaceId]: primaryId },
-      }));
+        focusedBrowserIdBySpace: { ...prev.focusedBrowserIdBySpace, [targetSpaceId]: primaryId },
+      };
+      const reaped = reapUnprotectedRemotelyClosedTabs(nextState);
+      commit(reaped.state);
+      for (const item of reaped.reaped) {
+        registryBridge?.onRemoteTabClosed?.(item.entry, item.liveBrowserId);
+      }
     },
 
     swapSplit(spaceId) {
@@ -2382,6 +2681,255 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
             // history rather than an ever-growing log of every track ever dismissed.
             dismissedMediaSessionIds: [...prev.dismissedMediaSessionIds, id].slice(-MAX_DISMISSED_MEDIA_SESSIONS),
           }));
+    },
+
+    updateTabPageState(browserId, pageState) {
+      const prev = getState();
+      const tabKey = resolveTabKeyFromState(prev, browserId);
+      const tab = tabKey ? prev.tabs[tabKey] : undefined;
+      if (!tab || !tabKey) return failure("unknown-tab");
+      const clean = pageState === null ? null : sanitizePageState(pageState);
+      if (pageState !== null && clean === null) return success(tab);
+      const next: BrowserStoreTab = { ...tab };
+      if (clean) next.pageState = clean;
+      else delete next.pageState;
+      commit({ ...prev, tabs: { ...prev.tabs, [tabKey]: next } });
+      if (registryBridge && !isTabPrivate(tab) && syncedTabIds.has(tabKey)) {
+        enqueueRegistryTx(prev, [{ op: "updateTabPageState", tabId: tabKey, pageState: clean }]);
+      }
+      return success(next);
+    },
+
+    setTabRuntimeFlags(browserId, flags) {
+      const prev = getState();
+      const tabKey = resolveTabKeyFromState(prev, browserId);
+      const tab = tabKey ? prev.tabs[tabKey] : undefined;
+      if (!tab || !tabKey) return failure("unknown-tab");
+      const nextTab: BrowserStoreTab = { ...tab };
+      if (typeof flags.playingMedia === "boolean") nextTab.playingMedia = flags.playingMedia;
+      if (typeof flags.hasUnsavedInput === "boolean") nextTab.hasUnsavedInput = flags.hasUnsavedInput;
+      const unchanged =
+        nextTab.playingMedia === tab.playingMedia
+        && nextTab.hasUnsavedInput === tab.hasUnsavedInput;
+      const candidate: BrowserStoreState = unchanged
+        ? prev
+        : { ...prev, tabs: { ...prev.tabs, [tabKey]: nextTab } };
+      const reaped = reapUnprotectedRemotelyClosedTabs(candidate);
+      if (reaped.state !== prev) {
+        commit(reaped.state);
+      }
+      for (const item of reaped.reaped) {
+        registryBridge?.onRemoteTabClosed?.(item.entry, item.liveBrowserId);
+      }
+      return success(reaped.state.tabs[tabKey] ?? nextTab);
+    },
+
+    acceptRemoteNavigation(browserId) {
+      const prev = getState();
+      const tabKey = resolveTabKeyFromState(prev, browserId);
+      const tab = tabKey ? prev.tabs[tabKey] : undefined;
+      if (!tab || !tabKey || !tab.pendingRemoteNavigation) return failure("unknown-tab");
+      const acceptedUrl = tab.pendingRemoteNavigation.url;
+      const next: BrowserStoreTab = {
+        ...tab,
+        url: acceptedUrl,
+        ...(tab.pendingRemoteNavigation.title ? { title: tab.pendingRemoteNavigation.title } : {}),
+      };
+      delete next.pendingRemoteNavigation;
+      delete next.dismissedRemoteNavigationUrl;
+      delete next.hasUnsavedInput;
+      commit({ ...prev, tabs: { ...prev.tabs, [tabKey]: next } });
+      return success({ tab: next, url: acceptedUrl });
+    },
+
+    dismissRemoteNavigation(browserId) {
+      const prev = getState();
+      const tabKey = resolveTabKeyFromState(prev, browserId);
+      const tab = tabKey ? prev.tabs[tabKey] : undefined;
+      if (!tab || !tabKey) return failure("unknown-tab");
+      if (!tab.pendingRemoteNavigation) return success(tab);
+      const next: BrowserStoreTab = {
+        ...tab,
+        dismissedRemoteNavigationUrl: tab.pendingRemoteNavigation.url,
+      };
+      delete next.pendingRemoteNavigation;
+      commit({ ...prev, tabs: { ...prev.tabs, [tabKey]: next } });
+      return success(next);
+    },
+
+    undoRemoteClose(oldTabId) {
+      const prev = getState();
+      const openKey = resolveTabKeyFromState(prev, oldTabId);
+      const openTab = openKey && prev.tabs[openKey]?.remotelyClosed ? prev.tabs[openKey] : undefined;
+      const archiveIndex = openTab
+        ? -1
+        : prev.archive.findIndex((entry) => entry.tab.browserId === oldTabId || entry.tab.tabId === oldTabId);
+      const sourceTab = openTab ?? (archiveIndex >= 0 ? prev.archive[archiveIndex].tab : undefined);
+      if (!sourceTab) return failure("unknown-archive-entry");
+
+      const spaceId = prev.spaces[sourceTab.spaceId] ? sourceTab.spaceId : prev.activeSpaceId;
+      const section: BrowserSection = sourceTab.section === "favorite" && firstFavoriteCount() >= MAX_FAVORITES
+        ? "today"
+        : sourceTab.section;
+      const folderId = section === "pinned"
+        && sourceTab.folderId
+        && prev.folders[sourceTab.folderId]?.spaceId === spaceId
+        ? sourceTab.folderId
+        : undefined;
+      const siblings = tabsInGroup(prev, spaceId, section, folderId).filter((t) => t.browserId !== openKey);
+      const rank = sourceTab.rank && isValidRank(sourceTab.rank)
+        ? sourceTab.rank
+        : (registryBridge !== null || prev.registryMode === "registry")
+          ? rankBetweenOpt(siblings[siblings.length - 1]?.rank, null)
+          : sourceTab.rank;
+
+      // Closing a tab is final for its old `tabId`: reopening ALWAYS creates a brand-new `tabId`.
+      let newTabId = (registryBridge !== null || prev.registryMode === "registry") && !hasCustomCreateId
+        ? createRegistryUuid()
+        : allocateSharedId("tab");
+      if (newTabId === oldTabId || newTabId === openKey || prev.tabs[newTabId]) {
+        newTabId = createRegistryUuid();
+      }
+
+      const wasLive = Boolean(openTab && (openTab.state === "live" || !openTab.suspended));
+      const liveBrowserId = wasLive ? (openTab?.liveBrowserId ?? openTab?.browserId) : undefined;
+      const reopened: BrowserStoreTab = {
+        ...(wasLive ? { ...sourceTab } : withoutLiveState(sourceTab)),
+        browserId: newTabId,
+        tabId: newTabId,
+        spaceId,
+        section,
+        order: sourceTab.order ?? siblings.length,
+        ...(rank ? { rank } : {}),
+        ...(prev.registryMode === "registry" || registryBridge !== null
+          ? {
+              state: wasLive ? "live" : "asleep",
+              suspended: !wasLive,
+            }
+          : { suspended: !wasLive && Boolean(sourceTab.suspended) }),
+        lastActiveAt: now(),
+      };
+      delete reopened.remotelyClosed;
+      if (folderId) reopened.folderId = folderId;
+      else delete reopened.folderId;
+      if (wasLive && liveBrowserId) {
+        reopened.liveBrowserId = liveBrowserId;
+        reopened.instanceOwner = openTab?.instanceOwner ?? "desktop";
+      } else {
+        delete reopened.liveBrowserId;
+      }
+
+      const tabs: Record<string, BrowserStoreTab> = { ...prev.tabs };
+      if (openKey) delete tabs[openKey];
+      tabs[newTabId] = reopened;
+
+      const remapId = (id: string | null) => (openKey && id === openKey ? newTabId : id);
+      const activeBrowserIdBySpace: Record<string, string | null> = {};
+      for (const [sid, bid] of Object.entries(prev.activeBrowserIdBySpace)) {
+        activeBrowserIdBySpace[sid] = remapId(bid);
+      }
+      const splitSecondaryBySpace = prev.splitSecondaryBySpace
+        ? Object.fromEntries(Object.entries(prev.splitSecondaryBySpace).map(([sid, bid]) => [sid, remapId(bid)]))
+        : undefined;
+      const focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace
+        ? Object.fromEntries(Object.entries(prev.focusedBrowserIdBySpace).map(([sid, bid]) => [sid, remapId(bid)]))
+        : undefined;
+      const splitAttachments: Record<string, BrowserSplitAttachment> = {};
+      for (const [bid, att] of Object.entries(prev.splitAttachments)) {
+        splitAttachments[openKey && bid === openKey ? newTabId : bid] = att;
+      }
+      const mru = openKey
+        ? prev.mru.map((id) => (id === openKey ? newTabId : id)).slice(0, MAX_MRU_ENTRIES)
+        : prev.mru;
+      const archive = archiveIndex >= 0
+        ? prev.archive.filter((_, index) => index !== archiveIndex)
+        : prev.archive;
+
+      commit({
+        ...prev,
+        tabs,
+        archive,
+        mru,
+        activeBrowserIdBySpace,
+        ...(splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+        ...(focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
+        miniBrowserId: remapId(prev.miniBrowserId),
+        splitAttachments,
+      });
+
+      if (registryBridge && !isTabPrivate(reopened) && isSyncableSharedTabUrl(reopened.url)) {
+        const safeFavicon = reopened.faviconUrl && isSafeFaviconUrl(reopened.faviconUrl)
+          ? reopened.faviconUrl
+          : undefined;
+        syncedTabIds.add(newTabId);
+        const ops: BrowserRegistryOp[] = [{
+          op: "openTab",
+          tabId: newTabId,
+          spaceId,
+          ...(reopened.profileId ? { profileId: reopened.profileId } : {}),
+          section,
+          ...(folderId ? { folderId } : {}),
+          ...(rank ? { rank } : {}),
+          url: reopened.url,
+          title: reopened.title,
+          ...(safeFavicon ? { faviconUrl: safeFavicon } : {}),
+          ...(reopened.engine ? { engineHint: reopened.engine } : {}),
+          ...(registryBridge.localDeviceId
+            ? { originMachineId: registryBridge.localDeviceId }
+            : sourceTab.originMachineId
+              ? { originMachineId: sourceTab.originMachineId }
+              : {}),
+          ...(reopened.originWorkspaceKey ? { originWorkspaceKey: reopened.originWorkspaceKey } : {}),
+          ...(reopened.pageState ? { pageState: reopened.pageState } : {}),
+          isPrivate: false,
+        }];
+        if (wasLive && liveBrowserId) {
+          ops.push({
+            op: "upsertInstance",
+            tabId: newTabId,
+            browserId: liveBrowserId,
+            owner: reopened.instanceOwner ?? "desktop",
+            state: "live",
+            isAgentTab: false,
+            ...(reopened.profileId ? { profileId: reopened.profileId } : {}),
+            url: reopened.url,
+            title: reopened.title,
+          });
+        }
+        enqueueRegistryTx(prev, ops, { onRollback: () => syncedTabIds.delete(newTabId) });
+      }
+      return success(reopened);
+    },
+
+    dismissRemotelyClosedTab(browserId) {
+      const prev = getState();
+      const tabKey = resolveTabKeyFromState(prev, browserId);
+      const tab = tabKey ? prev.tabs[tabKey] : undefined;
+      if (!tab || !tabKey || !tab.remotelyClosed) return failure("unknown-tab");
+      const next = removeTab(tab);
+      const archiveEntry: BrowserArchiveEntry = {
+        tab: withoutLiveState(tab),
+        archivedAt: tab.remotelyClosed.closedAt || now(),
+        reason: "remote-closed",
+        closedOnMachine: tab.remotelyClosed.machineName,
+      };
+      const alreadyArchived = next.archive.some((entry) => entry.tab.browserId === tabKey);
+      commit({
+        ...next,
+        archive: alreadyArchived ? next.archive : [archiveEntry, ...next.archive],
+      });
+      return success({ tab, archived: !alreadyArchived });
+    },
+
+    reapRemotelyClosedTabs() {
+      const prev = getState();
+      const reaped = reapUnprotectedRemotelyClosedTabs(prev);
+      if (reaped.reaped.length === 0) return [];
+      commit(reaped.state);
+      for (const item of reaped.reaped) {
+        registryBridge?.onRemoteTabClosed?.(item.entry, item.liveBrowserId);
+      }
+      return reaped.reaped.map((item) => item.entry);
     },
   };
 

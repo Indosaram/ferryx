@@ -114,3 +114,39 @@ checkMutants("BrowserSyncMerge", {
     "StampNewer(tsA, devA, tsB, devB) ==\n    tsA > tsB",
   ],
 });
+
+checkMutants("BrowserTabHandoff", {
+  synced_tab_wakes_on_arrival: [
+    "SyncedTabArrivesAsleep",
+    "    /\\ syncReceived' = TRUE\n    /\\ localState' = \"asleep\"",
+    "    /\\ syncReceived' = TRUE\n    /\\ localState' = \"liveLocal\"",
+  ],
+  foreign_localhost_opens_locally: [
+    "ForeignLocalhostNeverOpensLocally",
+    "    /\\ IF tabKind = \"foreignLocalhost\" THEN",
+    "    /\\ IF FALSE THEN",
+  ],
+  remote_nav_overwrites_live_tab: [
+    "LivePageNeverAutoNavigated",
+    "    /\\ IF localState = \"liveLocal\" THEN\n           /\\ pendingNavBanner' = TRUE\n           /\\ UNCHANGED <<liveUrl, forcedLiveNav>>",
+    "    /\\ IF localState = \"liveLocal\" THEN\n           /\\ liveUrl' = 2\n           /\\ forcedLiveNav' = TRUE\n           /\\ UNCHANGED pendingNavBanner",
+  ],
+  remote_close_evicts_protected_live_tab: [
+    "ProtectedLiveTabNeverRemotelyEvicted",
+    "    /\\ IF localState = \"liveLocal\" /\\ protectedLive THEN\n           /\\ remotelyClosedMark' = TRUE\n           /\\ UNCHANGED <<localState, liveUrl, pendingNavBanner, evictedProtected>>",
+    "    /\\ IF FALSE THEN\n           /\\ remotelyClosedMark' = TRUE\n           /\\ UNCHANGED <<localState, liveUrl, pendingNavBanner, evictedProtected>>",
+    {
+      also: [
+        [
+          "           /\\ UNCHANGED <<remotelyClosedMark, evictedProtected>>",
+          "           /\\ evictedProtected' = (localState = \"liveLocal\" /\\ protectedLive)\n           /\\ UNCHANGED remotelyClosedMark",
+        ],
+      ],
+    },
+  ],
+  undo_remote_close_reuses_old_tab_id: [
+    "UndoRemoteCloseCreatesNewTabId",
+    "    /\\ localTabId' = 2\n    /\\ reopenedSameId' = (2 = localTabId)",
+    "    /\\ localTabId' = localTabId\n    /\\ reopenedSameId' = (localTabId = localTabId)",
+  ],
+});

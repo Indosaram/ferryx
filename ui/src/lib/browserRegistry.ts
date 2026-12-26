@@ -20,6 +20,7 @@ import {
 } from "./browserRegistryModel";
 import { getOrCreateInstallationId } from "./storageKeys";
 import type {
+  BrowserArchiveEntry,
   BrowserRegistryBridge,
   BrowserRegistryRefusal,
   BrowserStore,
@@ -65,6 +66,8 @@ export type StartBrowserRegistryBridgeOptions = {
   deviceSeed?: string;
   onRefusal?: (refusal: BrowserRegistryRefusal) => void;
   onError?: (error: unknown) => void;
+  onRemoteTabClosed?: (entry: BrowserArchiveEntry, liveBrowserId?: string) => void;
+  onCloseLocalSession?: (liveBrowserId: string) => void;
 };
 
 function defaultStorage(): Storage | null {
@@ -131,6 +134,24 @@ export function startBrowserRegistryBridge(
   const onRefusal = options.onRefusal ?? ((refusal: BrowserRegistryRefusal) => {
     toast.error(refusal.message);
   });
+  const onRemoteTabClosed = (entry: BrowserArchiveEntry, liveBrowserId?: string) => {
+    if (liveBrowserId) {
+      options.onCloseLocalSession?.(liveBrowserId);
+    }
+    if (options.onRemoteTabClosed) {
+      options.onRemoteTabClosed(entry, liveBrowserId);
+      return;
+    }
+    const machine = entry.closedOnMachine?.trim() || "another device";
+    toast.info(`Closed on ${machine}`, {
+      action: {
+        label: "Undo",
+        onClick: () => {
+          store.undoRemoteClose(entry.tab.browserId);
+        },
+      },
+    });
+  };
 
   const syncProfilesToSettings = () => {
     const state = store.getState();
@@ -239,6 +260,7 @@ export function startBrowserRegistryBridge(
         localDeviceId,
         getDeviceNames: () => deviceNames,
         onRefusal,
+        onRemoteTabClosed,
       };
       detachStore = store.attachRegistry(bridge);
       lastRevision = activeSnapshot.revision;

@@ -8,6 +8,13 @@ import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
+import {
+  buildLiveViewOffer,
+  findRemoteLiveTabForTab,
+  type LiveViewOffer,
+  type RemoteLiveTabInfo,
+  type RemoteLiveTabsLookup,
+} from "../../../lib/syncedTabBehavior";
 
 import {
   browserStore,
@@ -18,7 +25,7 @@ import {
 } from "../../../state/browserStore";
 import { activateMahoTab, closeMahoTabFromRow, displayHost, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
 import { toast } from "sonner";
-import { openMahoTabContextMenu } from "./mahoTabContextMenu";
+import { openMahoTabContextMenu, type SyncedTabActions } from "./mahoTabContextMenu";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
 export type MahoFavoritesGridProps = {
@@ -28,6 +35,9 @@ export type MahoFavoritesGridProps = {
   /** Absent on a host with no pane system (the mobile app); tiles then omit the action. */
   onOpenBesideTerminal?: (browserId: string) => void;
   onSessionClosed?: (browserId: string) => void;
+  remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  syncedTabActions?: SyncedTabActions;
 };
 
 const FAVORITES = MAHO_LAYOUT_TOKENS.favorites;
@@ -65,6 +75,9 @@ function FavoriteTile({
   onUnpin,
   onOpenBesideTerminal,
   onClose,
+  remoteLiveTab,
+  onViewLiveOnMachine,
+  syncedTabActions,
 }: {
   tab: BrowserStoreTab;
   store: BrowserStore;
@@ -73,6 +86,9 @@ function FavoriteTile({
   onUnpin: (browserId: string) => void;
   onOpenBesideTerminal?: (browserId: string) => void;
   onClose?: (browserId: string) => void;
+  remoteLiveTab?: RemoteLiveTabInfo | null;
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  syncedTabActions?: SyncedTabActions;
 }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id: mahoDragId({ kind: "tab", tabId: tab.browserId }),
@@ -85,6 +101,8 @@ function FavoriteTile({
   const monogram = tab.faviconUrl ? null : favoriteMonogram(tab);
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
+  const liveViewOffer = syncedTabActions?.liveViewOffer ?? buildLiveViewOffer(remoteLiveTab);
+  const handleViewLive = syncedTabActions?.onViewLiveOnMachine ?? onViewLiveOnMachine;
   const openTileMenu = (position: NativeMenuPoint) => {
     menuAbort.current?.abort();
     const controller = new AbortController();
@@ -97,6 +115,13 @@ function FavoriteTile({
       attachment,
       onOpenBesideTerminal,
       onClose,
+      syncedActions: syncedTabActions || liveViewOffer || handleViewLive
+        ? {
+            ...syncedTabActions,
+            liveViewOffer,
+            onViewLiveOnMachine: handleViewLive,
+          }
+        : undefined,
     }).catch(() => toast.error("Could not open tab menu"));
   };
   return (
@@ -190,8 +215,18 @@ function FavoriteTile({
   );
 }
 
-export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null, onActivateTab, onOpenBesideTerminal, onSessionClosed }: MahoFavoritesGridProps) {
+export function MahoFavoritesGrid({
+  store = browserStore,
+  activeBrowserId = null,
+  onActivateTab,
+  onOpenBesideTerminal,
+  onSessionClosed,
+  remoteLiveTabsByTabId,
+  onViewLiveOnMachine,
+  syncedTabActions,
+}: MahoFavoritesGridProps) {
   const favorites = useBrowserStore(selectFavoriteTabs, store);
+  const localMachineId = useBrowserStore((state) => state.localMachineId, store);
   const [hintDismissed, setHintDismissed] = useState(false);
   const columns = favoriteColumns(favorites.length);
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "favorite" }) });
@@ -226,6 +261,9 @@ export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null
             onUnpin={(browserId) => moveTabToToday(store, browserId)}
             onOpenBesideTerminal={onOpenBesideTerminal}
             onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
+            remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}
+            onViewLiveOnMachine={onViewLiveOnMachine}
+            syncedTabActions={syncedTabActions}
           />
         ))}
       </SortableContext>
