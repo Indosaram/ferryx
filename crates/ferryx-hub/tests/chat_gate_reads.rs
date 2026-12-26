@@ -75,7 +75,7 @@ fn confirm(home: &Path, bot: &SupervisorId, token: &str) {
     let claims = Claims {
         unchecked: false,
         tokens: vec![Claim::new(
-            chat_gate::SLACK,
+            ferryx_hub::chat::slack::PLATFORM,
             ferryx_hub::usage::sha256_hex(token),
         )],
     };
@@ -160,7 +160,7 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
             let sha = ferryx_hub::usage::sha256_hex(token);
             let claims = Claims {
                 unchecked: false,
-                tokens: vec![Claim::new(chat_gate::DISCORD, sha)],
+                tokens: vec![Claim::new(ferryx_hub::chat::discord::PLATFORM, sha)],
             };
             chat_gate::store_claims(&lab_home, &claims).unwrap();
             ["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"]

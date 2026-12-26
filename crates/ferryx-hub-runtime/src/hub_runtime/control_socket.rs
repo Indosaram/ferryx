@@ -53,6 +53,8 @@ pub fn serve_control() {
             return;
         }
         let path = ferryx_hub::control::control_socket(&home_dir());
+        // Agent command shims run this executable against this socket.
+        ferryx_hub::supervisor::command_guard::set_control(path.clone(), std::env::current_exe());
         let control = ferryx_foundation::task::spawn(async move {
             let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
             let listener = loop {
@@ -73,44 +75,68 @@ pub fn serve_control() {
                         continue;
                     }
                 };
-                ferryx_foundation::task::spawn(async move {
-                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-                    let mut reader = tokio::io::BufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_err() {
-                        return;
-                    }
-                    let reply = match parse_control_request(&line) {
-                        Ok((op, supervisor_id)) => {
-                            let target_bot = match resolve_control_bot(supervisor_id.as_ref()) {
-                                Ok(bot) => bot,
-                                Err(err_reply) => {
-                                    let mut stream = reader.into_inner();
-                                    let _ = stream.write_all(err_reply.as_bytes()).await;
-                                    return;
-                                }
-                            };
-                            let work = async move {
-                                // Holder-only ops are refused on a standby before anything runs.
-                                match standby_control_refusal(&op) {
-                                    Some(refusal) => format!("{refusal}\n"),
-                                    None => control_reply(Ok(op)).await,
-                                }
-                            };
-                            match target_bot {
-                                Some(bot) => super::with_admitted(Some(bot), work).await.0,
-                                None => work.await,
-                            }
-                        }
-                        Err(err) => control_reply(Err(err)).await,
-                    };
-                    let mut stream = reader.into_inner();
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                });
+                ferryx_foundation::task::spawn(serve_connection(stream));
             }
         });
         HUB_TASKS.track(&control);
     }
+}
+
+/// Answers the one control line of `stream`.
+#[cfg(unix)]
+async fn serve_connection(stream: tokio::net::UnixStream) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await.is_err() {
+        return;
+    }
+    let reply = match parse_control_request(&line) {
+        // The run's token names its bot, and the answer may wait for the owner, so it holds
+        // no bot admission.
+        Ok((
+            ferryx_hub::control::ControlOp::GuardCheck {
+                token,
+                program,
+                argv,
+                cwd,
+            },
+            _,
+        )) => {
+            let mut rest = [0_u8; 1];
+            tokio::select! {
+                reply = ferryx_hub::supervisor::command_guard::reply(
+                    &token, &program, &argv, cwd.as_deref(),
+                ) => reply,
+                // The command's process is gone: stop asking.
+                _ = reader.read(&mut rest) => return,
+            }
+        }
+        Ok((op, supervisor_id)) => {
+            let target_bot = match resolve_control_bot(supervisor_id.as_ref()) {
+                Ok(bot) => bot,
+                Err(err_reply) => {
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(err_reply.as_bytes()).await;
+                    return;
+                }
+            };
+            let work = async move {
+                // Holder-only ops are refused on a standby before anything runs.
+                match standby_control_refusal(&op) {
+                    Some(refusal) => format!("{refusal}\n"),
+                    None => control_reply(Ok(op)).await,
+                }
+            };
+            match target_bot {
+                Some(bot) => super::with_admitted(Some(bot), work).await.0,
+                None => work.await,
+            }
+        }
+        Err(err) => control_reply(Err(err)).await,
+    };
+    let mut stream = reader.into_inner();
+    let _ = stream.write_all(reply.as_bytes()).await;
 }
 
 #[cfg(unix)]
@@ -234,12 +260,8 @@ pub async fn control_reply(
         Ok(ferryx_hub::control::ControlOp::Status) => {
             let running_now = running.lock().await.is_some();
             let lease = live_lease(Some(&launch.hub.pool)).await;
-            let telegram = telegram_setup(launch.config.owner_telegram_id.clone()).await;
-            let report = ferryx_hub::control::status_report(
-                &launch.hub.pool,
-                &live_hub(running_now, &launch.config, lease, &telegram),
-            )
-            .await;
+            let live = live_hub(running_now, &launch.config, lease, &launch.hub.pool).await;
+            let report = ferryx_hub::control::status_report(&launch.hub.pool, &live).await;
             let report = with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason());
             return format!("{report}\n");
         }
@@ -250,8 +272,11 @@ pub async fn control_reply(
             let reply = ferryx_hub::control::report_status_reply(&launch.hub.pool, id).await;
             return format!("{reply}\n");
         }
-        // Answered before the parked check above.
-        Ok(ferryx_hub::control::ControlOp::CronModel { .. }) => CONTROL_USAGE,
+        // Answered before the parked check above, and by `serve_connection`.
+        Ok(
+            ferryx_hub::control::ControlOp::CronModel { .. }
+            | ferryx_hub::control::ControlOp::GuardCheck { .. },
+        ) => CONTROL_USAGE,
         Ok(op @ (ferryx_hub::control::ControlOp::ReportAdopt(_)
         | ferryx_hub::control::ControlOp::ReportMutate(_)
         | ferryx_hub::control::ControlOp::Report(_))) => {
@@ -280,12 +305,50 @@ pub async fn parked_status() -> Value {
         },
     };
     let lease = live_lease(Some(&pool)).await;
-    let telegram = telegram_setup(config.owner_telegram_id.clone()).await;
-    let report =
-        ferryx_hub::control::status_report(&pool, &live_hub(false, &config, lease, &telegram))
-            .await;
+    let live = live_hub(false, &config, lease, &pool).await;
+    let report = ferryx_hub::control::status_report(&pool, &live).await;
     ferryx_hub::storage::close_fully(&pool).await;
     with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason())
+}
+
+#[cfg(all(test, unix))]
+mod guard_connection_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    async fn ask(token: &str, argv: &[&str]) -> Value {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(serve_connection(server));
+        let mut client = tokio::io::BufReader::new(client);
+        let line = ferryx_hub::control::control_line(ferryx_hub::control::ControlOp::GuardCheck {
+            token: token.to_owned(),
+            program: "git".to_owned(),
+            argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd: None,
+        });
+        client.write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        let bound = std::time::Duration::from_secs(10);
+        tokio::time::timeout(bound, client.read_line(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        served.await.unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_control_connection_rules_a_guarded_command_by_its_run_token() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let guard = ferryx_hub::supervisor::command_guard::register(pool, "run", "/nowhere");
+        let token = guard.env().1;
+        assert_eq!(ask(&token, &["status"]).await["verdict"], "allow");
+        assert_eq!(
+            ask(&token, &["push", "origin", "x"]).await["verdict"],
+            "deny"
+        );
+        assert_eq!(ask("forged", &["status"]).await["verdict"], "deny");
+    }
 }
 
 #[cfg(test)]

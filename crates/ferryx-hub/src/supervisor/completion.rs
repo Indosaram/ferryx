@@ -29,7 +29,7 @@
 //!   intent at the same revision, counted as one continuation turn, without any owner input.
 //!   A goal that is not `full`, or whose turn budget is spent, is held for the owner instead.
 //!   Every corrective instruction carries the persisted grant (scope, allowed operations, what
-//!   needs the owner); one that names a withheld operation is held for the owner instead.
+//!   needs the owner); one that needs a withheld operation is held for the owner instead.
 //! - Every write is fenced on the goal revision and state the decision was made against, the
 //!   lane pause and (for completion) the execution generation, in one transaction. An owner
 //!   correction, pause or cancel that commits while the judge runs writes nothing stale.
@@ -73,6 +73,9 @@
 //!   for unsent work and the lane for undelivered messages, and only then completes the goal and
 //!   records the close intent in one transaction; a failure sends the goal back to the worker
 //!   with the reasons, posted to the goal's thread.
+//! - A split goal ([`super::parts_finish`]) is graded only once its parts completed and their
+//!   branches are merged in its own worktree, and claims completion only after an independent
+//!   review of that commit passed: defects go back to it once, then to the owner.
 //! - Completion records its provenance (project, goal revision, host, run, request, session and
 //!   source revision, the latter only for a run on this machine) in the goal's state detail and
 //!   on every met requirement.
@@ -85,6 +88,8 @@ use sqlx::SqlitePool;
 
 use super::admission::{goal_grant, OperationClass};
 use super::dispatcher::{LANE_PAUSED, OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
+use super::orchestration::AgentHost;
+use super::parts_finish::{self, Finisher, Integration, Review, REVIEW_MARKER};
 use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn, STALE_SETTLE};
 use super::{
     check_revision, execution_binding_of, insert_dispatch, require_binding, require_goal,
@@ -100,8 +105,8 @@ use crate::goals::types::{Decision, GoalError, GoalMode, RequirementStatus, Stop
 use crate::goals::{assess, evidence, turns};
 use crate::judge::Judge;
 use crate::lanes::signals::DoneSignal;
-use crate::meta::mhc_fault::SupervisorFault;
 use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::fault::SupervisorFault;
 
 /// State-detail prefix of a completed goal; the rest is its [`RunEvidence`] as JSON.
 pub const VERIFIED: &str = "VERIFIED";
@@ -123,7 +128,7 @@ pub const SETTLE_REFUSED: &str = "SETTLE_REFUSED";
 /// Hold code: a requirement's verifier is not a check Ferryx can run, so only the owner can
 /// accept it (waive it, or give a runnable verifier).
 pub const VERIFIER_NOT_RUNNABLE: &str = "VERIFIER_NOT_RUNNABLE";
-/// Hold code: a corrective instruction names an operation the grant withholds.
+/// Hold code: a corrective instruction needs an operation the grant withholds.
 pub const GRANT_EXCEEDED: &str = "GRANT_EXCEEDED";
 /// Hold code: the run is on another host, where Ferryx cannot run the requirement checks from
 /// this hub (its checkout at the same path is not that host's), so only the owner can accept it.
@@ -137,6 +142,14 @@ pub const SETTLE_PENDING: &str = "SETTLE_PENDING";
 pub const REPORT_INCOMPLETE: &str = "REPORT_INCOMPLETE";
 /// Hold code: a requirement's check is the owner's confirmation; everything else converged.
 pub const OWNER_CONFIRMS: &str = "OWNER_CONFIRMS";
+/// Skip code of a split goal whose parts are still open.
+pub const PARTS_PENDING: &str = "PARTS_PENDING";
+/// Skip code of a split goal whose independent review has not answered yet.
+pub const REVIEW_PENDING: &str = "REVIEW_PENDING";
+/// State-detail prefix of a split goal sent back, or held, over the review's defects.
+pub const REVIEW_DEFECTS: &str = "REVIEW_DEFECTS";
+/// Hold code: the split goal's change could not be reviewed.
+pub const REVIEW_UNAVAILABLE: &str = "REVIEW_UNAVAILABLE";
 /// First judge retry delay after a failure; doubled per consecutive failure up to
 /// [`JUDGE_RETRY_MAX`].
 pub const JUDGE_RETRY: Duration = Duration::from_secs(30);
@@ -258,6 +271,7 @@ enum Judged {
     Continue {
         instruction: String,
         gap_ids: Vec<String>,
+        operations: Vec<OperationClass>,
     },
     Converge(ConvergenceOutcome),
 }
@@ -270,6 +284,8 @@ pub struct CompletionDriver {
     control: Arc<dyn AgentControl>,
     /// The host id agent control reaches without a host argument.
     local_host_id: String,
+    /// Reviews split goals; without an agent host they are held for the owner.
+    finisher: Option<Finisher>,
 }
 
 impl CompletionDriver {
@@ -286,7 +302,18 @@ impl CompletionDriver {
             judge,
             control,
             local_host_id: local_host_id.into(),
+            finisher: None,
         }
+    }
+
+    /// The host that runs the independent review of split goals.
+    pub fn with_agent_host(mut self, host: Arc<dyn AgentHost>) -> Self {
+        self.finisher = Some(Finisher::new(
+            self.pool.clone(),
+            Arc::clone(&self.runtime),
+            host,
+        ));
+        self
     }
 
     /// Whether the goal may be graded: it has no failure streak, or the streak's persisted
@@ -397,7 +424,16 @@ impl CompletionDriver {
             _ => None,
         };
         let Some(run) = current else {
-            return self.stale(&goal, &contract).await;
+            return match parts_finish::integrate(&self.pool, &goal).await? {
+                Integration::NotParent => self.stale(&goal, &contract, None).await,
+                Integration::Waiting => Ok(skipped(PARTS_PENDING)),
+                Integration::Blocked(detail) => {
+                    self.hold(&goal, RunState::AwaitingOwner, detail).await
+                }
+                Integration::Ready { brief, .. } => {
+                    self.stale(&goal, &contract, Some(&brief)).await
+                }
+            };
         };
         let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
         // A worker that asked the owner a question during this run (the typed `lane_ask`, or a
@@ -411,10 +447,38 @@ impl CompletionDriver {
             return self.hold(&goal, RunState::AwaitingOwner, detail).await;
         }
         // The bound pane's agent-control read (its observer state), for the idle check below.
-        let pane = match run.provider_session_id.as_deref() {
+        // A hub run's thread is not a pane: it ended with the run, and nothing is read from it.
+        let pane_session = match run.provider_session_id.clone() {
+            Some(session) if !super::run_queue::is_run_thread(&self.pool, &session).await? => {
+                Some(session)
+            }
+            _ => None,
+        };
+        let pane = match pane_session.as_deref() {
             Some(session_id) => Some(self.read_pane(host, session_id).await),
             None => None,
         };
+        // A split goal is graded on the merged parts, and not while its review reads them or
+        // its agent is still working in the tree.
+        if self
+            .finisher
+            .as_ref()
+            .is_some_and(|finisher| finisher.reviewing(&goal.goal_id))
+        {
+            return Ok(skipped(REVIEW_PENDING));
+        }
+        if pane.as_ref().is_none_or(|read| pane_idle(read.as_ref())) {
+            match parts_finish::integrate(&self.pool, &goal).await? {
+                Integration::NotParent | Integration::Ready { merged: true, .. } => {}
+                Integration::Waiting => return Ok(skipped(PARTS_PENDING)),
+                Integration::Blocked(detail) => {
+                    return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+                }
+                Integration::Ready { brief, .. } => {
+                    return self.correct(&goal, &brief, Vec::new()).await;
+                }
+            }
+        }
         // Every requirement that is not waived needs a check Ferryx itself can run.
         let unrunnable: Vec<&str> = contract
             .requirements
@@ -471,8 +535,12 @@ impl CompletionDriver {
         }
         // A worker run told to end with the final report is graded only with all of it filed as
         // its typed `finished` report; the screen is never read for it.
-        let report =
+        let mut report =
             crate::lanes::evidence::finished_report(&self.pool, &goal.lane_key, started_ms).await?;
+        // A hub run that filed none still ended with its final response.
+        if report.is_none() {
+            report = super::run_queue::final_response(&self.pool, &goal.goal_id).await?;
+        }
         if run.provider_session_id.is_some()
             && run.instruction.contains(super::admission::REPORT_CONTRACT)
         {
@@ -512,7 +580,7 @@ impl CompletionDriver {
             self.control.as_ref(),
             &goal.lane_key,
             host,
-            run.provider_session_id.clone(),
+            pane_session,
             &contract.requirements,
         )
         .await?;
@@ -528,10 +596,12 @@ impl CompletionDriver {
             Decision::Continue {
                 instruction,
                 gap_ids,
+                operations,
                 ..
             } => Judged::Continue {
                 instruction,
                 gap_ids,
+                operations,
             },
             Decision::Complete => match converge::converge(&self.judge, &contract, &bundle).await {
                 Ok(outcome) => Judged::Converge(outcome),
@@ -562,6 +632,7 @@ impl CompletionDriver {
             Judged::Continue {
                 instruction,
                 gap_ids,
+                operations,
             } => {
                 let mut unmet: Vec<String> = assessment
                     .gaps
@@ -571,7 +642,17 @@ impl CompletionDriver {
                     .collect();
                 unmet.sort();
                 unmet.dedup();
-                self.correct(&goal, &instruction, unmet).await
+                correct_goal(
+                    &self.pool,
+                    &self.runtime,
+                    Some(&self.judge),
+                    &goal,
+                    &instruction,
+                    &operations,
+                    unmet,
+                    VERIFIER_FAILED,
+                )
+                .await
             }
             Judged::Converge(ConvergenceOutcome::Diverged { unmet_ids, .. }) => {
                 self.correct(&goal, &verification_instruction(&unmet_ids), unmet_ids)
@@ -652,6 +733,7 @@ impl CompletionDriver {
         &self,
         goal: &SupervisorGoal,
         contract: &Contract,
+        integration: Option<&str>,
     ) -> Result<Verification, SupervisorError> {
         let ready: Option<String> = sqlx::query_scalar(
             "SELECT request_id FROM supervisor_dispatches
@@ -663,6 +745,17 @@ impl CompletionDriver {
         .fetch_optional(&self.pool)
         .await?;
         if let Some(request_id) = ready {
+            if let Some(brief) = integration {
+                sqlx::query(
+                    "UPDATE supervisor_dispatches SET instruction = instruction || char(10, 10) || ?
+                      WHERE request_id = ? AND state = 'ready' AND instr(instruction, ?) = 0",
+                )
+                .bind(brief)
+                .bind(&request_id)
+                .bind(brief)
+                .execute(&self.pool)
+                .await?;
+            }
             let detail = format!(
                 "{STALE_SETTLE}: the last run answered an older revision; {request_id} at revision {} goes out",
                 goal.revision
@@ -705,7 +798,58 @@ impl CompletionDriver {
             goal.revision,
             listed.join("; ")
         );
+        let instruction = match integration {
+            Some(brief) => format!("{brief}\n\n{instruction}"),
+            None => instruction,
+        };
         self.correct(goal, &instruction, unmet).await
+    }
+
+    /// The independent review a split goal needs before it claims completion. `None`: not
+    /// split, or the review passed.
+    async fn review_gate(
+        &self,
+        goal: &SupervisorGoal,
+    ) -> Result<Option<Verification>, SupervisorError> {
+        if super::plan_parts::parts_of(&self.pool, &goal.goal_id)
+            .await?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let review = match &self.finisher {
+            Some(finisher) => finisher.review(goal).await?,
+            None => Review::Unavailable("this hub has no agent host".into()),
+        };
+        let held = |detail: String| self.hold(goal, RunState::AwaitingOwner, detail);
+        Ok(match review {
+            Review::Passed => None,
+            Review::Pending => Some(skipped(REVIEW_PENDING)),
+            Review::Unavailable(why) => Some(held(format!("{REVIEW_UNAVAILABLE}: {why}")).await?),
+            Review::Defects {
+                defects,
+                first: false,
+            } => Some(
+                held(format!(
+                    "{REVIEW_DEFECTS}: the review still finds: {}",
+                    defects.join("; ")
+                ))
+                .await?,
+            ),
+            Review::Defects {
+                defects,
+                first: true,
+            } => {
+                let instruction = format!(
+                    "{REVIEW_MARKER}. Fix each one, commit, and run every check again: {}",
+                    defects.join("; ")
+                );
+                Some(
+                    self.correct_with(goal, &instruction, Vec::new(), REVIEW_DEFECTS)
+                        .await?,
+                )
+            }
+        })
     }
 
     /// The goal ended without converging: its injected lessons hurt, and the judge is asked
@@ -948,6 +1092,7 @@ impl CompletionDriver {
             Some(&self.judge),
             goal,
             instruction,
+            &[],
             unmet,
             code,
         )
@@ -992,6 +1137,9 @@ impl CompletionDriver {
                 questions.join("; ")
             );
             return self.hold(goal, RunState::AwaitingOwner, detail).await;
+        }
+        if let Some(verification) = self.review_gate(goal).await? {
+            return Ok(verification);
         }
         let source_revision = match cwd.as_deref() {
             Some(cwd) if binding.host_id == self.local_host_id => {
@@ -1076,7 +1224,7 @@ fn without(contract: &Contract, confirms: &[(String, String)]) -> Contract {
 /// The corrective instruction of a final report with `gaps`.
 fn report_instruction(gaps: &[&str]) -> String {
     format!(
-        "Your final report is missing {}. Check the work again and file all five lines (Result, Changes, Checks run, Checks not run and Handoff), each label at the start of its own line followed by a colon, as the text of a lane_report call with kind finished.",
+        "Your final report is missing {}. Check the work again and file all five lines (Result, Changes, Checks run, Checks not run and Handoff), each label at the start of its own line followed by a colon.",
         gaps.join(", ")
     )
 }
@@ -1143,20 +1291,26 @@ async fn lessons_hurt(
 
 /// One corrective run at the decision's revision, counted as one continuation turn, in
 /// one transaction with the goal's move back to `ready`. Without `full` mode, or with the
-/// turn budget spent, or when the instruction names an operation the grant withholds, the
+/// turn budget spent, or when `operations` holds one the grant withholds, the
 /// goal is held for the owner instead. A lane pause or an owner instruction already queued
 /// at this revision writes nothing. The instruction carries the persisted grant.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn correct_goal(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     judge: Option<&Arc<Judge>>,
     goal: &SupervisorGoal,
     instruction: &str,
+    operations: &[OperationClass],
     unmet: Vec<String>,
     code: &str,
 ) -> Result<Verification, SupervisorError> {
     let grant = goal_grant(pool, &goal.goal_id).await?;
-    let withheld = withheld_named(instruction, &grant);
+    let withheld: Vec<&str> = operations
+        .iter()
+        .filter(|operation| !grant.contains(operation))
+        .map(|operation| operation.as_str())
+        .collect();
     let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
         .bind(&goal.lane_key)
         .fetch_optional(pool)
@@ -1264,7 +1418,7 @@ pub(super) async fn correct_goal(
             "{TURN_LIMIT}: {used} of {limit} turns are used; unproven {unproven}"
         )),
         Some(_) if !withheld.is_empty() => Some(format!(
-            "{GRANT_EXCEEDED}: the corrective instruction for {unproven} names {}, which the grant withholds; the owner decides",
+            "{GRANT_EXCEEDED}: the corrective instruction for {unproven} needs {}, which the grant withholds; the owner decides",
             withheld.join(", ")
         )),
         Some(_) => None,
@@ -1419,56 +1573,6 @@ fn unproven_by_ferryx(
         .collect()
 }
 
-/// Words that name each operation class in an instruction, matched as whole words.
-fn operation_words(operation: OperationClass) -> &'static [&'static str] {
-    match operation {
-        OperationClass::Edit | OperationClass::Test | OperationClass::Commit => &[],
-        OperationClass::Push => &["push", "git push", "force-push"],
-        OperationClass::Publish => &[
-            "publish",
-            "release",
-            "deploy",
-            "npm publish",
-            "cargo publish",
-        ],
-        OperationClass::Spend => &["purchase", "buy", "pay", "subscribe", "billing"],
-        OperationClass::Destructive => &[
-            "rm -rf",
-            "force-push",
-            "reset --hard",
-            "drop table",
-            "delete the branch",
-        ],
-    }
-}
-
-/// The withheld operations a corrective instruction names. Edit, test and commit are never
-/// withheld words: they are what any correction does within the worktree.
-fn withheld_named(instruction: &str, grant: &[OperationClass]) -> Vec<&'static str> {
-    let lower = instruction.to_ascii_lowercase();
-    let words: Vec<&str> = lower
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
-        .filter(|word| !word.is_empty())
-        .collect();
-    let names = |phrase: &'static str| {
-        if phrase.contains(' ') {
-            lower.contains(phrase)
-        } else {
-            words.contains(&phrase)
-        }
-    };
-    OperationClass::ALL
-        .iter()
-        .filter(|operation| !grant.contains(operation))
-        .filter(|operation| {
-            operation_words(**operation)
-                .iter()
-                .any(|phrase| names(phrase))
-        })
-        .map(|operation| operation.as_str())
-        .collect()
-}
-
 /// The grant every corrective instruction carries, worded like the first instruction's.
 fn grant_text(cwd: &str, host_id: &str, grant: &[OperationClass]) -> String {
     let allowed: Vec<&str> = grant.iter().map(|operation| operation.as_str()).collect();
@@ -1534,6 +1638,24 @@ impl WakeHandler for CompletionHandler {
             return ack;
         }
         if Self::settlement_turn(turn) {
+            // A crash between the completing commit and its report leaves this wake pending;
+            // the report is idempotent, so it is raised again here.
+            match super::goal_of(&self.driver.pool, &turn.goal_id).await {
+                Ok(Some(goal)) => {
+                    super::after_settle(
+                        &self.driver.pool,
+                        &self.driver.runtime,
+                        &goal.goal_id,
+                        goal.run_state,
+                    )
+                    .await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, goal_id = %turn.goal_id, "a settled goal was not read");
+                    return WakeAck::Busy;
+                }
+            }
             return ack;
         }
         match self.driver.verify(&turn.goal_id).await {
@@ -1548,6 +1670,8 @@ impl WakeHandler for CompletionHandler {
                     JUDGE_UNAVAILABLE,
                     SUPERVISOR_DEGRADED,
                     JUDGE_CANCELLED,
+                    PARTS_PENDING,
+                    REVIEW_PENDING,
                 ]
                 .contains(&code.as_str()) =>
             {

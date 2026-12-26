@@ -105,7 +105,7 @@ pub(super) async fn bind_owner_thread(
         }
     };
     let address = crate::supervisor::ChannelAddress {
-        provider: ChannelProvider::Slack,
+        provider: ChannelProvider::SLACK,
         workspace_id: team.unwrap_or_default().to_owned(),
         account_id: admitted.bot_user.clone(),
         channel_id: admitted.channel.clone(),

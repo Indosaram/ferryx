@@ -11,7 +11,7 @@ function host(machineId: string, over: Partial<UnifiedHostView> = {}): UnifiedHo
     label: machineId,
     connection: "live",
     error: null,
-    view: { identity: { supervisorId: "s", ownerPrincipal: "o" }, projects: [], goals: [], health: null, error: null },
+    view: { identity: { supervisorId: "s", ownerPrincipal: "o" }, projects: [], goals: [], error: null },
     client: null,
     ...over,
   };
@@ -29,7 +29,7 @@ describe("pinPanelHost", () => {
   });
 
   it("does not pin a live host whose snapshot names no identity", () => {
-    const view = { identity: null, projects: [], goals: [], health: null, error: null };
+    const view = { identity: null, projects: [], goals: [], error: null };
     expect(pinPanelHost([host("a", { view })])).toBeNull();
   });
 });

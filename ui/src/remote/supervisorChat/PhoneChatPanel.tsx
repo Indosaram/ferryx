@@ -16,7 +16,7 @@ import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEven
 import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { FoldedChildSummary, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
+import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { MobileSheet } from "../chat/MobileSheet";
@@ -147,6 +147,7 @@ function PhoneChatView({
   }, []);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [inspectorTab, setInspectorTab] = useState<SupervisorSidePanelTab>("harnesses");
+  const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
   const [stamp, setStamp] = useState<{ stamp: RuntimeStamp; durationMs: number | null } | null>(null);
   const [children, setChildren] = useState<readonly FoldedChildSummary[]>([]);
   const [threadTitle, setThreadTitle] = useState<string | null>(null);
@@ -157,6 +158,17 @@ function PhoneChatView({
       onThreadChangeRef.current?.(threadId);
     }
   }, [threadId]);
+
+  // The names the holder gives its harnesses, for the stamp.
+  useEffect(() => {
+    let cancelled = false;
+    void client.listHarnesses().then((listed) => {
+      if (!cancelled && listed.ok) setHarnesses(listed.value.harnesses);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, routing.holder?.machineId]);
 
   // The thread's latest stamp and folded children, re-read whenever the thread may have changed.
   useEffect(() => {
@@ -314,7 +326,7 @@ function PhoneChatView({
           </span>
           {stamp ? (
             <span data-testid="phone-chat-stamp" className="min-w-0 max-w-full">
-              <RuntimeStampPill stamp={stamp.stamp} durationMs={stamp.durationMs} compact />
+              <RuntimeStampPill stamp={stamp.stamp} harnesses={harnesses} durationMs={stamp.durationMs} compact />
             </span>
           ) : null}
         </div>

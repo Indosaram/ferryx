@@ -40,7 +40,7 @@ async fn owner_pool() -> SqlitePool {
 fn actor(principal: &str, message_id: &str, choices: OwnerChoices) -> ActorContext {
     ActorContext {
         principal: principal.into(),
-        source_adapter: ChannelProvider::Cli,
+        source_adapter: ChannelProvider::CLI,
         source_message_id: message_id.into(),
         source_body: BODY.into(),
         original_body: None,

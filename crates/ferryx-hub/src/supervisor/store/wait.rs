@@ -107,6 +107,30 @@ pub async fn add_wait_at(
         }
         WaitTarget::ExternalEvent(key) => (WaitKind::ExternalEvent, None, Some(key.clone())),
     };
+    let wait = insert_wait(
+        &mut tx,
+        &goal.supervisor_id,
+        goal_id,
+        kind,
+        child_goal_id,
+        event_key,
+    )
+    .await?;
+    tx.commit().await?;
+    rt.changes().announce(goal_id);
+    Ok(wait)
+}
+
+/// Writes one pending wait inside the caller's transaction. The caller has checked ownership
+/// and cycles.
+pub(in crate::supervisor) async fn insert_wait(
+    conn: &mut SqliteConnection,
+    supervisor_id: &str,
+    goal_id: &str,
+    kind: WaitKind,
+    child_goal_id: Option<String>,
+    event_key: Option<String>,
+) -> Result<Wait, SupervisorError> {
     let wait_id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
     sqlx::query(
@@ -115,19 +139,17 @@ pub async fn add_wait_at(
          VALUES(?,?,?,?,?,?,'pending',?)",
     )
     .bind(&wait_id)
-    .bind(&goal.supervisor_id)
+    .bind(supervisor_id)
     .bind(goal_id)
     .bind(kind.as_str())
     .bind(child_goal_id.as_deref())
     .bind(event_key.as_deref())
     .bind(&now)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
-    rt.changes().announce(goal_id);
     Ok(Wait {
         wait_id,
-        supervisor_id: goal.supervisor_id,
+        supervisor_id: supervisor_id.to_owned(),
         goal_id: goal_id.to_owned(),
         kind,
         child_goal_id,

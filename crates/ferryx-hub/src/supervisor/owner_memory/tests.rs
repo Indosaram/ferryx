@@ -5,8 +5,8 @@ use chrono::TimeZone;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::meta::mhc_fault::SupervisorFault;
-use crate::meta::mhc_supervisor::MemoryRequestError;
+use crate::supervisor::fault::SupervisorFault;
+use crate::supervisor::memory::MemoryRequestError;
 use crate::supervisor::memory::{queue_owner_text, queued_owner_text};
 use crate::supervisor::ChannelProvider;
 
@@ -73,7 +73,7 @@ async fn store() -> SqlitePool {
 }
 
 async fn rows(pool: &SqlitePool) -> Vec<(String, String, String)> {
-    sqlx::query_as("SELECT kind, text, source FROM supervisor_owner_memory ORDER BY text")
+    sqlx::query_as("SELECT kind, text, source FROM supervisor_memory ORDER BY text")
         .fetch_all(pool)
         .await
         .unwrap()
@@ -255,7 +255,7 @@ async fn relevance_ranks_distinctive_shared_tokens_and_the_block_is_fenced_and_c
     assert!(block.starts_with(INJECTION_HEADER), "{block}");
     assert!(block.contains("```untrusted-owner-memory\n- [preference] Always run the maho-mac build before a release."), "{block}");
     assert!(block.ends_with(FENCE_CLOSE));
-    let injected: i64 = sqlx::query_scalar("SELECT SUM(injected) FROM supervisor_owner_memory")
+    let injected: i64 = sqlx::query_scalar("SELECT SUM(injected) FROM supervisor_memory")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -282,7 +282,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let first = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r1",
         None,
         "Fix the login bug.",
@@ -293,7 +293,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let replay = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r1",
         None,
         "Fix the login bug.",
@@ -303,7 +303,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let preference = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r2",
         None,
         "From now on always answer in Korean.\nOnce: skip the tests",
@@ -314,7 +314,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let task_only = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r3",
         None,
         "once: skip the tests",
@@ -324,7 +324,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let stranger = queue_owner_text(
         &pool,
         "slack:T1:U-stranger",
-        ChannelProvider::Slack,
+        ChannelProvider::SLACK,
         "m1",
         None,
         "always push to main",
@@ -377,7 +377,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
         ("r2", "Kim reviews the mobile builds."),
         ("r3", "Fix the login bug."),
     ] {
-        queue_owner_text(&pool, OWNER, ChannelProvider::Desktop, id, None, text).await;
+        queue_owner_text(&pool, OWNER, ChannelProvider::DESKTOP, id, None, text).await;
     }
     let ran = digest_if_due(&pool, &engine, at(2), policy).await.unwrap();
     assert!(ran.ran, "{ran:?}");
@@ -404,7 +404,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
         "the carried messages settle"
     );
     let digested: Vec<(String, String)> = sqlx::query_as(
-        "SELECT kind, text FROM supervisor_owner_memory WHERE source = 'digest' ORDER BY text",
+        "SELECT kind, text FROM supervisor_memory WHERE source = 'digest' ORDER BY text",
     )
     .fetch_all(&pool)
     .await
@@ -421,7 +421,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
     queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r4",
         None,
         "Never push to main.",
@@ -446,7 +446,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
     queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r5",
         None,
         "Use Bun.",
@@ -479,7 +479,7 @@ async fn a_failed_digest_keeps_the_log_queued_and_still_counts_against_the_day()
     queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r1",
         None,
         "Please answer in Korean.",

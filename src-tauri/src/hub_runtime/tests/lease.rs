@@ -538,7 +538,7 @@ async fn a_forwarded_worker_report_matches_the_binding_under_the_senders_host_ke
     let request = sv::AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: owner.into(),
-        source_adapter: sv::ChannelProvider::Desktop,
+        source_adapter: sv::ChannelProvider::DESKTOP,
         source_message_id: "qa-remote-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id.clone(),
@@ -1304,7 +1304,6 @@ async fn a_failed_move_release_restarts_the_generation_and_a_released_one_does_n
                 async {
                     Some(Generation {
                         tasks: Vec::new(),
-                        mhc_supervisor: None,
                         supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
                         installed: Default::default(),
                     })
@@ -1341,7 +1340,6 @@ async fn a_failed_move_starts_no_generation_that_was_not_running() {
         || async {
             Some(Generation {
                 tasks: Vec::new(),
-                mhc_supervisor: None,
                 supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
                 installed: Default::default(),
             })

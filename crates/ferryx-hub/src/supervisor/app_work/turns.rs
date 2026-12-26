@@ -1,4 +1,5 @@
 use super::*;
+use crate::supervisor::execution_binding_of;
 
 /// How a turn's message answers an open question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,18 +20,104 @@ impl QuestionAnswer {
     }
 }
 
+/// What one owner turn did through the typed work tools. The reply is rendered from this
+/// record, never from the model's wording alone ([`crate::chat::owner_reply::render_reply`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnRecord {
+    /// Outcomes of the submits admission answered (persisted or not).
+    pub outcomes: Vec<SubmitOutcome>,
+    /// Codes of submit attempts admission refused or failed; nothing was persisted for them.
+    pub rejected: Vec<String>,
+    /// The turn read an existing goal of this owner through the Status tool.
+    pub status_used: bool,
+    /// Goals this turn's follow-up corrected, with the revision each correction made: the
+    /// owner's message reached work that already runs, so nothing new was registered and
+    /// nothing has to be.
+    pub corrected: Vec<(String, i64)>,
+    /// The reply names an existing goal of this owner.
+    pub cites_owned_goal: bool,
+    /// A goal the reply names or the thread is bound to is held `degraded`, so it is not
+    /// running ([`stalled_goal`]).
+    pub stalled: Option<StalledGoal>,
+    /// Choices this turn made for the owner from the model's recommendation, one line each, so
+    /// the reply names them and the owner can redirect the work.
+    pub picked: Vec<String>,
+}
+
+/// A goal of this owner held `degraded`, as the reply has to report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledGoal {
+    /// The goal's `state_detail`, its failure code first.
+    pub detail: String,
+    pub retry: RetryStatus,
+}
+
+/// Whether a degraded goal comes back by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryStatus {
+    /// A configuration launch failure with automatic retries left.
+    Automatic,
+    /// A configuration launch failure that used all [`crate::supervisor::AUTO_RETRY_LIMIT`]
+    /// retries.
+    UsedUp,
+    /// Any other failure: only the owner brings it back.
+    OwnerOnly,
+}
+
+impl StalledGoal {
+    pub(crate) fn note(&self) -> String {
+        let retry = match self.retry {
+            RetryStatus::Automatic => "It will retry automatically",
+            RetryStatus::UsedUp => "Retries are used up; tell me to retry or correct it",
+            RetryStatus::OwnerOnly => "It will not retry by itself; tell me to retry or correct it",
+        };
+        format!("This work is not running: {}. {retry}.", self.detail)
+    }
+}
+
+impl TurnRecord {
+    pub(crate) fn submit_attempted(&self) -> bool {
+        !self.outcomes.is_empty() || !self.rejected.is_empty()
+    }
+}
+
+/// What a chat adapter authenticated about a turn's message beyond its channel: where in the
+/// chat it is (a thread), and what its binding chose. Empty for a chat with no such identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TurnOrigin {
+    /// The adapter's authenticated owner, when it is not the installation's.
+    pub(crate) principal: Option<String>,
+    /// The admission source id, when it is not `<channel>:<request id>`.
+    pub(crate) source_message_id: Option<String>,
+    /// The owner's own words of the thread root a reply was enriched with.
+    pub(crate) original_body: Option<String>,
+    /// The project the conversation's binding names; also the project of its scope.
+    pub(crate) project_id: Option<String>,
+    /// The chat and thread of a threaded conversation: its goals name the project, its questions
+    /// are asked in it, and `conversation_id` finds them.
+    pub(crate) thread: Option<(String, String)>,
+    pub(crate) conversation_id: Option<String>,
+}
+
 impl TurnRegistry {
+    pub(super) fn origin(&self, turn: Option<u64>) -> TurnOrigin {
+        turn.and_then(|token| self.lock().live.get(&token).map(|live| live.origin.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Changes the record of the live turn `turn`.
+    pub(super) fn update(&self, turn: Option<u64>, change: impl FnOnce(&mut TurnRecord)) {
+        let Some(token) = turn else { return };
+        if let Some(live) = self.lock().live.get_mut(&token) {
+            change(&mut live.record);
+        }
+    }
+
     pub(crate) fn new(runtime: u64) -> Self {
         Self {
             runtime,
             turns: Mutex::new(Registry::default()),
         }
-    }
-
-    /// Turns bound to no generation (an engine no hub generation has bound yet): runtime id 0 is
-    /// never issued, so the work tools of every generation refuse their tokens.
-    pub fn unbound() -> Arc<Self> {
-        Arc::new(Self::new(0))
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, Registry> {
@@ -49,11 +136,19 @@ impl TurnRegistry {
     }
 
     /// Records one submit's outcome on the live turn `turn`.
+    /// The goals the turn registered so far.
+    pub(super) fn admitted(&self, turn: Option<u64>) -> Vec<String> {
+        turn.and_then(|token| {
+            self.lock()
+                .live
+                .get(&token)
+                .map(|live| admission::admitted_goals(&live.record.outcomes))
+        })
+        .unwrap_or_default()
+    }
+
     pub(super) fn push_outcome(&self, turn: Option<u64>, outcome: &SubmitOutcome) {
-        let Some(token) = turn else { return };
-        if let Some(live) = self.lock().live.get_mut(&token) {
-            live.outcomes.push(outcome.clone());
-        }
+        self.update(turn, |record| record.outcomes.push(outcome.clone()));
     }
 }
 
@@ -79,7 +174,8 @@ impl AppTurnGuard {
                 text: owner_text.to_owned(),
                 question: Some(QuestionAnswer::Named(question_id.to_owned())),
                 mentions: Vec::new(),
-                outcomes: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
             },
         )
     }
@@ -91,22 +187,11 @@ impl AppTurnGuard {
         request_id: &str,
         text: &str,
     ) -> Self {
-        Self::begin_bound(turns, channel, request_id, text, None)
+        Self::begin_bound_for_question(turns, channel, request_id, text, None, None)
     }
 
-    /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`: the turn's
-    /// actor carries `binding_id`.
-    pub(crate) fn begin_bound(
-        turns: &Arc<TurnRegistry>,
-        channel: OwnerChannel,
-        request_id: &str,
-        text: &str,
-        binding_id: Option<String>,
-    ) -> Self {
-        Self::begin_bound_for_question(turns, channel, request_id, text, binding_id, None)
-    }
-
-    /// [`Self::begin_bound`] for a message that answers the open question `question` the
+    /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`, whose turn's
+    /// actor carries `binding_id`, and for a message that answers the open question `question` the
     /// channel asked earlier: the turn's submit answers it instead of proposing new work.
     pub(crate) fn begin_bound_for_question(
         turns: &Arc<TurnRegistry>,
@@ -125,7 +210,8 @@ impl AppTurnGuard {
                 text: text.to_owned(),
                 question,
                 mentions: Vec::new(),
-                outcomes: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
             },
         )
     }
@@ -157,12 +243,13 @@ impl AppTurnGuard {
                 text: owner_text.to_owned(),
                 question: None,
                 mentions,
-                outcomes: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
             },
         )
     }
 
-    /// The turn token to pass to `MhcSupervisor::converse_in_turn`.
+    /// The token the turn's work tools carry.
     pub fn token(&self) -> u64 {
         self.token
     }
@@ -173,8 +260,43 @@ impl AppTurnGuard {
             .lock()
             .live
             .get(&self.token)
-            .map(|turn| turn.outcomes.clone())
+            .map(|turn| turn.record.outcomes.clone())
             .unwrap_or_default()
+    }
+
+    /// Everything the turn's work tools did.
+    pub(crate) fn record(&self) -> TurnRecord {
+        self.turns
+            .lock()
+            .live
+            .get(&self.token)
+            .map(|turn| turn.record.clone())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::begin_bound_for_question`] for a conversation with an [`TurnOrigin`].
+    pub(crate) fn begin_from(
+        turns: &Arc<TurnRegistry>,
+        channel: OwnerChannel,
+        request_id: &str,
+        text: &str,
+        binding_id: Option<String>,
+        question: Option<QuestionAnswer>,
+        origin: TurnOrigin,
+    ) -> Self {
+        Self::register(
+            turns,
+            AppTurn {
+                channel,
+                binding_id,
+                request_id: request_id.to_owned(),
+                text: text.to_owned(),
+                question,
+                mentions: Vec::new(),
+                record: TurnRecord::default(),
+                origin,
+            },
+        )
     }
 }
 
@@ -182,41 +304,6 @@ impl Drop for AppTurnGuard {
     fn drop(&mut self) {
         self.turns.lock().live.remove(&self.token);
     }
-}
-
-/// One turn of the app conversation with its owner message registered, so the typed work
-/// tools the turn calls can act for the owner. `request_id` is the app request's id and
-/// `owner_text` the owner's own words; `message` is what the engine receives.
-pub async fn converse(
-    supervisor: &MhcSupervisor,
-    request_id: &str,
-    owner_text: &str,
-    message: &str,
-) -> Result<String, SupervisorFault> {
-    let turn = AppTurnGuard::begin_with_mentions(
-        &supervisor.turns(),
-        request_id,
-        owner_text,
-        super::transcript::addressed_sessions(message),
-    );
-    supervisor
-        .converse_in_turn(&app_scope(), Some(turn.token()), message)
-        .await
-}
-
-/// Like [`converse`], with an explicit clarification question id from the owner.
-pub async fn converse_for_question(
-    supervisor: &MhcSupervisor,
-    request_id: &str,
-    owner_text: &str,
-    question_id: &str,
-    message: &str,
-) -> Result<String, SupervisorFault> {
-    let turn =
-        AppTurnGuard::begin_for_question(&supervisor.turns(), request_id, owner_text, question_id);
-    supervisor
-        .converse_in_turn(&app_scope(), Some(turn.token()), message)
-        .await
 }
 
 /// Whether `turn` may act: no token (an untracked caller) or the token of a live turn of
@@ -261,8 +348,15 @@ pub(super) fn turn_actor(
         .live
         .get(&token)
         .filter(|live| live.channel == *channel)?;
+    let origin = &live.origin;
+    let owner = origin.principal.as_deref().unwrap_or(owner);
     let mut actor = channel.actor(owner, &live.request_id, &live.text);
     actor.channel_binding_id = live.binding_id.clone();
+    if let Some(source) = &origin.source_message_id {
+        actor.source_message_id = source.clone();
+    }
+    actor.original_body = origin.original_body.clone();
+    actor.choices.project_id = origin.project_id.clone();
     Some(actor)
 }
 
@@ -281,18 +375,57 @@ pub(super) fn correction_text(model_text: &str, owner_words: &str) -> String {
     }
 }
 
+/// An open goal as its owner reads it back from any of his channels.
+#[derive(sqlx::FromRow, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpenGoal {
+    goal_id: String,
+    title: String,
+    run_state: String,
+    state_detail: Option<String>,
+    revision: i64,
+}
+
+/// What a status call without a goal id answers: this turn's own outcomes and, when there are
+/// any, every goal of `owner` that is still open, whichever channel asked for it.
+pub(crate) async fn status_reply(
+    pool: &SqlitePool,
+    owner: &str,
+    outcomes: &[SubmitOutcome],
+) -> Result<Value, WorkToolRejection> {
+    let open: Vec<OpenGoal> = sqlx::query_as(
+        "SELECT g.goal_id, l.title, g.run_state, g.state_detail, g.revision
+           FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
+          WHERE g.owner_principal = ? AND g.run_state NOT IN ('completed','cancelled')
+          ORDER BY g.created_at, g.goal_id",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
+    let mut reply = json!({ "outcomes": outcomes });
+    if !open.is_empty() {
+        reply["openGoals"] = json!(open);
+    }
+    Ok(reply)
+}
+
 /// The owner's follow-up to one open goal, for every conversation that has an authenticated
 /// actor (the app, a Telegram chat, a Slack thread): one owner goal correction through the
 /// request service ([`super::request`] `correct`) at the goal's current revision, with the
 /// actor's principal, adapter and channel binding. Its revision fence, supersede of unsent
 /// intents and claimed-send revoke are the request service's own; nothing here widens them. A
 /// goal of another owner is `NOT_FOUND`; a closed one is refused by the request service.
+///
+/// Without a `text` the goal is cancelled instead, and its live worker is stopped through
+/// `sessions`.
 pub(crate) async fn correct_for_actor(
     pool: &SqlitePool,
     runtime: &Arc<SupervisorRuntime>,
     actor: &ActorContext,
     goal_id: &str,
-    text: &str,
+    text: Option<&str>,
+    sessions: Option<&SessionTools>,
 ) -> Result<Value, WorkToolRejection> {
     let goal = goal_of(pool, goal_id)
         .await
@@ -307,7 +440,14 @@ pub(crate) async fn correct_for_actor(
         memory: None,
         runtime: Arc::clone(runtime),
     };
-    let request_id: String = format!("correct:{}:{goal_id}", actor.source_message_id)
+    let (action, payload) = match text {
+        None => ("cancel", json!({})),
+        Some(text) => (
+            "correct",
+            json!({ "text": correction_text(text, &actor.source_body) }),
+        ),
+    };
+    let request_id: String = format!("{action}:{}:{goal_id}", actor.source_message_id)
         .chars()
         .filter(|c| !c.is_control())
         .take(256)
@@ -316,10 +456,35 @@ pub(crate) async fn correct_for_actor(
         "requestId": request_id.trim(),
         "goalId": goal.goal_id,
         "expectedRevision": goal.revision,
-        "action": "correct",
-        "payload": { "text": correction_text(text, &actor.source_body) },
+        "action": action,
+        "payload": payload,
     });
-    super::request::handle(pool, &context, envelope)
+    // Read before the cancel: the binding names the pane to stop.
+    let binding = match text {
+        None => execution_binding_of(pool, goal_id)
+            .await
+            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?,
+        Some(_) => None,
+    };
+    let mut receipt = super::request::handle(pool, &context, envelope)
         .await
-        .map_err(|failure| WorkToolRejection::new(&failure.code, &failure.message))
+        .map_err(|failure| WorkToolRejection::new(&failure.code, &failure.message))?;
+    // The request service has no agent control here, so it left a live worker to this call.
+    if receipt["workerStop"]["state"] == "not_available" {
+        let pane = binding.and_then(|b| Some((b.host_id, b.provider_session_id?)));
+        if let (Some(sessions), Some((host, session))) = (sessions, pane) {
+            let stopped = sessions
+                .execute(WorkToolCall::StopSession {
+                    session_ref: SessionRef::new(&host, &session),
+                })
+                .await;
+            receipt["workerStop"] = match stopped {
+                Ok(_) => json!({"state": "sent", "sessionId": session}),
+                Err(error) => {
+                    json!({"state": "failed", "sessionId": session, "detail": error.message})
+                }
+            };
+        }
+    }
+    Ok(receipt)
 }

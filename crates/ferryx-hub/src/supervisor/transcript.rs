@@ -31,15 +31,17 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
+use super::app_work::AppTurnGuard;
+use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
 use super::obligations::{self, TurnEnd};
 use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
 use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
-use crate::meta::mhc_fault::SupervisorFault;
-use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::MhcSupervisor;
+use crate::chat::owner_turn::{self, Conversation};
+use crate::supervisor::fault::SupervisorFault;
+use crate::supervisor::scope::ConversationScope;
 
 /// The conversation channel of the app transcript.
 pub const APP_CHANNEL: &str = "app";
@@ -112,53 +114,80 @@ pub trait AppConversation: Send + Sync {
     ) -> Result<String, SupervisorFault>;
 }
 
-/// The mhc engine as one app request's conversation: the turn registers the owner's message with
-/// [`super::app_work::converse`], so the work tools the turn calls (submit and the session tools)
-/// act for the installation's owner and only while this turn is live.
-pub struct AppTurnEngine {
-    supervisor: MhcSupervisor,
-    request_id: String,
-    owner_text: String,
-    question_id: Option<String>,
-}
-
-impl AppTurnEngine {
-    pub fn new(supervisor: MhcSupervisor, input: &ConverseInput) -> Self {
-        Self {
-            supervisor,
-            request_id: input.request_id.clone(),
-            owner_text: input.text.trim().to_owned(),
-            question_id: input.question_id.clone(),
-        }
-    }
+/// One app request on the installed core, with its owner message registered so the work tools
+/// the turn calls act for the owner.
+pub struct CoreAppTurn {
+    pub core: std::sync::Arc<AgentCore>,
+    pub pool: SqlitePool,
+    pub adapter: ChannelProvider,
+    pub input: ConverseInput,
 }
 
 #[async_trait]
-impl AppConversation for AppTurnEngine {
+impl AppConversation for CoreAppTurn {
     async fn converse(
         &self,
         scope: &ConversationScope,
         message: &str,
     ) -> Result<String, SupervisorFault> {
-        debug_assert_eq!(scope, &super::app_work::app_scope());
-        if let Some(question_id) = &self.question_id {
-            super::app_work::converse_for_question(
-                &self.supervisor,
-                &self.request_id,
-                &self.owner_text,
-                question_id,
-                message,
-            )
-            .await
-        } else {
-            super::app_work::converse(
-                &self.supervisor,
-                &self.request_id,
-                &self.owner_text,
-                message,
-            )
-            .await
+        let failed = |error: String| {
+            if error.starts_with(TURN_TIMED_OUT) {
+                SupervisorFault::timeout("the supervisor turn")
+            } else {
+                SupervisorFault::provider(&error)
+            }
+        };
+        let input = &self.input;
+        let text = input.text.trim();
+        let runtime = self.core.runtime();
+        let answered = match &input.question_id {
+            Some(question_id) => owner_turn::core_answer(&self.pool, question_id, text).await,
+            None => None,
+        };
+        let owner = owner_turn::owner_principal(&self.pool).await;
+        let place = owner.as_deref().map(|owner| owner_turn::Place {
+            owner,
+            adapter: self.adapter,
+            conversation_id: APP_CHANNEL,
+            channel_id: APP_CHANNEL,
+            thread_id: "",
+            reply_thread: None,
+        });
+        if let Some(place) = &place {
+            let question = input.question_id.as_deref();
+            owner_turn::close_core_questions(&self.pool, place, question).await;
         }
+        let guard = match (&input.question_id, &answered) {
+            (Some(question_id), None) => AppTurnGuard::begin_for_question(
+                runtime.turns(),
+                &input.request_id,
+                text,
+                question_id,
+            ),
+            _ => AppTurnGuard::begin_with_mentions(
+                runtime.turns(),
+                &input.request_id,
+                text,
+                addressed_sessions(message),
+            ),
+        };
+        let request = TurnRequest {
+            request_id: Some(input.request_id.clone()),
+            ..TurnRequest::new(answered.as_deref().unwrap_or(message))
+        };
+        let reply = self
+            .core
+            .converse_request(scope, guard.token(), request)
+            .await
+            .map_err(failed)?;
+        let Some(place) = place else {
+            return Ok(reply.shown());
+        };
+        let record = guard.record();
+        let reply = owner_turn::conclude(&self.pool, &place, reply, record, |text| text)
+            .await
+            .map_err(failed)?;
+        Ok(reply.stored())
     }
 }
 
@@ -673,14 +702,19 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
 /// transcript, where every panel surface reads it, and is announced to the open ones.
 pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
-    let (Some(supervisor), Some(adapter)) = (
-        crate::meta::mhc_supervisor::installed(),
-        adapter.parse::<ChannelProvider>().ok(),
+    let (Some(core), Ok(adapter)) = (
+        super::core_agent::installed(),
+        adapter.parse::<ChannelProvider>(),
     ) else {
         return;
     };
-    let runtime = supervisor.runtime();
-    let engine = AppTurnEngine::new(supervisor, input);
+    let runtime = core.runtime();
+    let engine = CoreAppTurn {
+        core,
+        pool: pool.clone(),
+        adapter,
+        input: input.clone(),
+    };
     let ctx = Converse {
         pool,
         engine: &engine,
@@ -729,10 +763,20 @@ async fn run(
         }
     }
     // The stored text drives the turn, so a retry with different text cannot fork the request.
-    let (answer, evidence) = match change {
-        Some(change) => apply_rule_change(ctx, &owner, change).await?,
+    // The owner's direct commands need no engine: "resume" must work while the core is fenced.
+    let command = match change {
+        None if mentions.is_empty() => super::owner_commands::handle(pool, &owner.text).await,
+        _ => None,
+    };
+    let command = match command {
+        None if change.is_none() => super::owner_commands::stopped_notice(pool).await,
+        command => command,
+    };
+    let (answer, evidence) = match (change, command) {
+        (_, Some(reply)) => (reply, Vec::new()),
+        (Some(change), None) => apply_rule_change(ctx, &owner, change).await?,
         // An engine reply is unattested: no evidence, shown as Unverified.
-        None => {
+        (None, None) => {
             // The owner typed this in the app: it closes the record items it names.
             let message = super::project_record::owner_turn_message(
                 pool,

@@ -2,7 +2,7 @@
 //! docs/design/hub-owner-reporting.md sections 8, 11, 12).
 //!
 //! A lesson is a short rule the supervisor derived from earlier work in one project and one
-//! domain (`goal` or `report`). It lives only in `supervisor_lessons`; it is never written to
+//! domain (`goal` or `report`). It is a `lesson` row of `supervisor_memory`; it is never written to
 //! owner memory, and it never widens a grant: the injected block says so in its header and is
 //! fenced as untrusted text.
 //!
@@ -13,9 +13,9 @@
 //! or when it was injected [`USELESS_INJECTIONS`] times without ever helping. Pinned lessons
 //! are the owner's choice and are only retired explicitly.
 //!
-//! Measuring (A2): goal rollup and report outcomes use `lesson_injections` rows keyed by the
+//! Measuring (A2): goal rollup and report outcomes use `supervisor_memory_injections` rows keyed by the
 //! work's subject (`goal:<goal_id>`, `report:<id>`). Per-turn bookkeeping uses separate
-//! `lesson_turn_injections` rows; a corrective turn may have turn rows without a goal rollup
+//! `turn:<request_id>` rows of the same ledger; a corrective turn may have turn rows without a goal rollup
 //! row. When the work ends, [`settle`] records its rollup outcome once and feeds it to
 //! [`observe`]: a completed goal is `Helped`, a goal that ends without converging is `Hurt`,
 //! and a report nobody objected to within [`REPORT_SETTLE_DAYS`] days is `Helped`
@@ -134,12 +134,17 @@ impl Outcome {
     }
 }
 
-/// Subject ref of a supervisor goal in `lesson_injections` and lesson evidence.
+/// Subject ref of a supervisor goal in the injection ledger and lesson evidence.
 pub fn goal_subject(goal_id: &str) -> String {
     format!("goal:{goal_id}")
 }
 
-/// One `supervisor_lessons` row.
+/// Subject ref of one dispatch turn of a goal: lessons a turn carried settle with that turn.
+pub fn turn_subject(turn_ref: &str) -> String {
+    format!("turn:{turn_ref}")
+}
+
+/// One `lesson` row of `supervisor_memory`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lesson {
@@ -160,8 +165,9 @@ pub struct Lesson {
     pub updated_at: String,
 }
 
-const COLUMNS: &str = "id, domain, project, rule, rationale, keywords, evidence_ref, state, \
-     pinned, injected, helped, hurt, last_injected_at, created_at, updated_at";
+const COLUMNS: &str = "memory_id AS id, domain, project_id AS project, text AS rule, rationale, \
+     keywords, source_ref AS evidence_ref, state, pinned, injected, helped, hurt, \
+     last_injected_at, created_at, updated_at";
 
 fn decode_error(column: &str, value: &str) -> sqlx::Error {
     sqlx::Error::ColumnDecode {
@@ -195,7 +201,7 @@ fn lesson_of(row: &SqliteRow) -> Result<Lesson, sqlx::Error> {
 /// One lesson by id.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Lesson>, sqlx::Error> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM supervisor_lessons WHERE id = ?"
+        "SELECT {COLUMNS} FROM supervisor_memory WHERE memory_id = ? AND kind = 'lesson'"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -251,10 +257,10 @@ pub async fn record(
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "INSERT INTO supervisor_lessons
-            (id, domain, project, rule, rationale, keywords, evidence_ref, state,
-             created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?)",
+        "INSERT INTO supervisor_memory
+            (memory_id, domain, project_id, text, rationale, keywords, source_ref, kind, source,
+             state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'lesson', 'reflection', 'candidate', ?, ?)",
     )
     .bind(&id)
     .bind(domain.as_str())
@@ -355,8 +361,8 @@ pub async fn injection_block_with_ids(
 ) -> Result<Option<(String, Vec<String>)>, sqlx::Error> {
     retire_stale(pool, Utc::now()).await?;
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM supervisor_lessons
-         WHERE domain = ? AND project = ? AND state != 'retired'"
+        "SELECT {COLUMNS} FROM supervisor_memory
+         WHERE kind = 'lesson' AND domain = ? AND project_id = ? AND state != 'retired'"
     ))
     .bind(domain.as_str())
     .bind(project)
@@ -371,9 +377,9 @@ pub async fn injection_block_with_ids(
     let mut tx = pool.begin_write().await?;
     for lesson in &chosen {
         sqlx::query(
-            "UPDATE supervisor_lessons
+            "UPDATE supervisor_memory
              SET injected = injected + 1, last_injected_at = ?, updated_at = ?
-             WHERE id = ?",
+             WHERE memory_id = ?",
         )
         .bind(&now)
         .bind(&now)
@@ -401,8 +407,8 @@ pub async fn injection_block_with_ids_for_turn(
 ) -> Result<Option<(String, Vec<String>)>, sqlx::Error> {
     retire_stale(pool, Utc::now()).await?;
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM supervisor_lessons
-         WHERE domain = ? AND project = ? AND state != 'retired'"
+        "SELECT {COLUMNS} FROM supervisor_memory
+         WHERE kind = 'lesson' AND domain = ? AND project_id = ? AND state != 'retired'"
     ))
     .bind(domain.as_str())
     .bind(project)
@@ -434,36 +440,11 @@ pub async fn note_injected(
     let mut tx = pool.begin_write().await?;
     for id in ids {
         sqlx::query(
-            "INSERT OR IGNORE INTO lesson_injections(lesson_id, subject_ref, injected_at)
+            "INSERT OR IGNORE INTO supervisor_memory_injections(memory_id, subject_ref, injected_at)
              VALUES (?, ?, ?)",
         )
         .bind(id)
         .bind(subject_ref)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await
-}
-
-/// Records lessons once per dispatch turn.
-pub async fn note_turn_injected(
-    pool: &SqlitePool,
-    turn_ref: &str,
-    ids: &[String],
-) -> Result<(), sqlx::Error> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let now = Utc::now().to_rfc3339();
-    let mut tx = pool.begin_write().await?;
-    for id in ids {
-        sqlx::query(
-            "INSERT OR IGNORE INTO lesson_turn_injections(turn_ref, lesson_id, injected_at)
-             VALUES (?, ?, ?)",
-        )
-        .bind(turn_ref)
-        .bind(id)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -489,15 +470,16 @@ pub async fn count_turn_injected(
         return Ok(0);
     }
     let now = Utc::now().to_rfc3339();
+    let subject = turn_subject(turn_ref);
     let mut savepoint = <SqliteConnection as Connection>::begin(&mut *conn).await?;
     let mut added = 0;
     for id in ids {
         let rows = sqlx::query(
-            "INSERT OR IGNORE INTO lesson_turn_injections(turn_ref, lesson_id, injected_at)
+            "INSERT OR IGNORE INTO supervisor_memory_injections(memory_id, subject_ref, injected_at)
              VALUES (?, ?, ?)",
         )
-        .bind(turn_ref)
         .bind(id)
+        .bind(&subject)
         .bind(&now)
         .execute(&mut *savepoint)
         .await?
@@ -506,9 +488,9 @@ pub async fn count_turn_injected(
             continue;
         }
         sqlx::query(
-            "UPDATE supervisor_lessons
+            "UPDATE supervisor_memory
              SET injected = injected + 1, last_injected_at = ?, updated_at = ?
-             WHERE id = ?",
+             WHERE memory_id = ?",
         )
         .bind(&now)
         .bind(&now)
@@ -544,9 +526,9 @@ async fn settle_rows(
     let now = Utc::now().to_rfc3339();
     let mut tx = pool.begin_write().await?;
     let ids: Vec<String> = sqlx::query_scalar(
-        "UPDATE lesson_injections SET outcome = ?, settled_at = ?
+        "UPDATE supervisor_memory_injections SET outcome = ?, settled_at = ?
          WHERE subject_ref = ? AND settled_at IS NULL
-         RETURNING lesson_id",
+         RETURNING memory_id",
     )
     .bind(outcome.as_str())
     .bind(&now)
@@ -567,32 +549,7 @@ pub async fn settle_turns(
     turn_ref: &str,
     outcome: Outcome,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let ids = settle_turn_rows(pool, turn_ref, outcome).await?;
-    observe(pool, &ids, outcome).await?;
-    Ok(ids)
-}
-
-/// [`settle_turns`] without the crediting: closes the turn's open injections and returns the
-/// lesson ids it settled.
-async fn settle_turn_rows(
-    pool: &SqlitePool,
-    turn_ref: &str,
-    outcome: Outcome,
-) -> Result<Vec<String>, sqlx::Error> {
-    let now = Utc::now().to_rfc3339();
-    let mut tx = pool.begin_write().await?;
-    let ids: Vec<String> = sqlx::query_scalar(
-        "UPDATE lesson_turn_injections SET outcome = ?, settled_at = ?
-         WHERE turn_ref = ? AND settled_at IS NULL
-         RETURNING lesson_id",
-    )
-    .bind(outcome.as_str())
-    .bind(&now)
-    .bind(turn_ref)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(ids)
+    settle(pool, &turn_subject(turn_ref), outcome).await
 }
 
 /// Closes earlier dispatch turns of the same goal without crediting their lessons, and
@@ -605,11 +562,11 @@ async fn settle_goal_turns(
     let Some(turn_ref) = turn_ref else {
         return Ok(Vec::new());
     };
-    let ids = settle_turn_rows(pool, turn_ref, outcome).await?;
+    let ids = settle_rows(pool, &turn_subject(turn_ref), outcome).await?;
     sqlx::query(
-        "UPDATE lesson_turn_injections SET outcome = 'neutral', settled_at = ?
-         WHERE settled_at IS NULL AND turn_ref IN (
-             SELECT earlier.request_id FROM supervisor_dispatches earlier
+        "UPDATE supervisor_memory_injections SET outcome = 'neutral', settled_at = ?
+         WHERE settled_at IS NULL AND subject_ref IN (
+             SELECT 'turn:' || earlier.request_id FROM supervisor_dispatches earlier
              JOIN supervisor_dispatches settling ON settling.goal_id = earlier.goal_id
              WHERE settling.request_id = ? AND earlier.id < settling.id
          )",
@@ -691,9 +648,9 @@ pub async fn sweep_report_outcomes(
 ) -> Result<usize, sqlx::Error> {
     let cutoff = now - Duration::days(REPORT_SETTLE_DAYS);
     let open: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT i.lesson_id, i.subject_ref, i.injected_at
-         FROM lesson_injections i JOIN supervisor_lessons l ON l.id = i.lesson_id
-         WHERE l.domain = 'report' AND i.settled_at IS NULL",
+        "SELECT i.memory_id, i.subject_ref, i.injected_at
+         FROM supervisor_memory_injections i JOIN supervisor_memory l ON l.memory_id = i.memory_id
+         WHERE l.domain = 'report' AND i.subject_ref NOT LIKE 'turn:%' AND i.settled_at IS NULL",
     )
     .fetch_all(pool)
     .await?;
@@ -707,8 +664,8 @@ pub async fn sweep_report_outcomes(
             continue;
         }
         let changed = sqlx::query(
-            "UPDATE lesson_injections SET outcome = 'helped', settled_at = ?
-             WHERE lesson_id = ? AND subject_ref = ? AND settled_at IS NULL",
+            "UPDATE supervisor_memory_injections SET outcome = 'helped', settled_at = ?
+             WHERE memory_id = ? AND subject_ref = ? AND settled_at IS NULL",
         )
         .bind(&stamp)
         .bind(&lesson_id)
@@ -770,8 +727,8 @@ pub async fn reflect(
         return Ok(None);
     }
     let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_lessons
-            WHERE domain = ? AND project = ? AND evidence_ref = ?)",
+        "SELECT EXISTS(SELECT 1 FROM supervisor_memory
+            WHERE kind = 'lesson' AND domain = ? AND project_id = ? AND source_ref = ?)",
     )
     .bind(domain.as_str())
     .bind(project)
@@ -855,21 +812,21 @@ pub async fn observe(
     let mut tx = pool.begin_write().await?;
     for id in lesson_ids {
         sqlx::query(&format!(
-            "UPDATE supervisor_lessons SET {column} = {column} + 1, updated_at = ?
-             WHERE id = ? AND state != 'retired'"
+            "UPDATE supervisor_memory SET {column} = {column} + 1, updated_at = ?
+             WHERE memory_id = ? AND state != 'retired'"
         ))
         .bind(&now)
         .bind(id)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE supervisor_lessons
+            "UPDATE supervisor_memory
              SET state = CASE
                      WHEN hurt >= ?1 AND hurt >= helped THEN 'ineffective'
                      WHEN state = 'candidate' AND helped >= ?2 AND helped > hurt THEN 'effective'
                      ELSE state END,
                  updated_at = ?3
-             WHERE id = ?4 AND state IN ('candidate','effective')",
+             WHERE memory_id = ?4 AND state IN ('candidate','effective')",
         )
         .bind(DEMOTE_HURT)
         .bind(PROMOTE_HELPED)
@@ -888,8 +845,8 @@ pub async fn observe(
 /// times that never helped. Returns how many were retired.
 pub async fn retire_stale(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
     let rows: Vec<(String, Option<String>, String, i64, i64)> = sqlx::query_as(
-        "SELECT id, last_injected_at, created_at, injected, helped FROM supervisor_lessons
-         WHERE pinned = 0 AND state != 'retired'",
+        "SELECT memory_id, last_injected_at, created_at, injected, helped FROM supervisor_memory
+         WHERE kind = 'lesson' AND pinned = 0 AND state != 'retired'",
     )
     .fetch_all(pool)
     .await?;
@@ -913,8 +870,8 @@ pub async fn retire_stale(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64, 
     let mut retired = 0;
     for id in &doomed {
         retired += sqlx::query(
-            "UPDATE supervisor_lessons SET state = 'retired', updated_at = ?
-             WHERE id = ? AND state != 'retired'",
+            "UPDATE supervisor_memory SET state = 'retired', updated_at = ?
+             WHERE memory_id = ? AND state != 'retired'",
         )
         .bind(&stamp)
         .bind(id)
@@ -929,8 +886,8 @@ pub async fn retire_stale(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64, 
 /// Every lesson of one project, both domains and all states, newest first.
 pub async fn list(pool: &SqlitePool, project: &str) -> Result<Vec<Lesson>, sqlx::Error> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM supervisor_lessons WHERE project = ?
-         ORDER BY created_at DESC, id"
+        "SELECT {COLUMNS} FROM supervisor_memory
+         WHERE kind = 'lesson' AND project_id = ? ORDER BY created_at DESC, memory_id"
     ))
     .bind(project)
     .fetch_all(pool)
@@ -941,8 +898,8 @@ pub async fn list(pool: &SqlitePool, project: &str) -> Result<Vec<Lesson>, sqlx:
 /// Retires a lesson. False when it does not exist or already was retired.
 pub async fn retire(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let changed = sqlx::query(
-        "UPDATE supervisor_lessons SET state = 'retired', pinned = 0, updated_at = ?
-         WHERE id = ? AND state != 'retired'",
+        "UPDATE supervisor_memory SET state = 'retired', pinned = 0, updated_at = ?
+         WHERE memory_id = ? AND state != 'retired'",
     )
     .bind(Utc::now().to_rfc3339())
     .bind(id)
@@ -956,8 +913,8 @@ pub async fn retire(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
 /// not exist, is retired, or already was pinned.
 pub async fn pin(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let changed = sqlx::query(
-        "UPDATE supervisor_lessons SET pinned = 1, updated_at = ?
-         WHERE id = ? AND state != 'retired' AND pinned = 0",
+        "UPDATE supervisor_memory SET pinned = 1, updated_at = ?
+         WHERE memory_id = ? AND state != 'retired' AND pinned = 0",
     )
     .bind(Utc::now().to_rfc3339())
     .bind(id)
@@ -998,7 +955,7 @@ mod tests {
 
     async fn set(pool: &SqlitePool, id: &str, assignment: &str) {
         sqlx::query(&format!(
-            "UPDATE supervisor_lessons SET {assignment} WHERE id = ?"
+            "UPDATE supervisor_memory SET {assignment} WHERE memory_id = ?"
         ))
         .bind(id)
         .execute(pool)
@@ -1079,10 +1036,10 @@ mod tests {
         let first = ranked_lesson(&pool, "first", "tests", "candidate", 0, 1).await;
         let second = ranked_lesson(&pool, "second", "tests", "candidate", 0, 2).await;
         let ids = vec![first.id, second.id];
-        note_turn_injected(&pool, "turn-1", &ids).await.unwrap();
-        note_turn_injected(&pool, "turn-1", &ids).await.unwrap();
+        note_injected(&pool, "turn:turn-1", &ids).await.unwrap();
+        note_injected(&pool, "turn:turn-1", &ids).await.unwrap();
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM lesson_turn_injections WHERE turn_ref = 'turn-1'",
+            "SELECT COUNT(*) FROM supervisor_memory_injections WHERE subject_ref = 'turn:turn-1'",
         )
         .fetch_one(&pool)
         .await
@@ -1101,7 +1058,7 @@ mod tests {
             .is_empty());
         // A turn's outcome now credits the lessons it carried: a correction can reach a lesson
         // admission never injected, so the turn row is that lesson's only outcome record.
-        let helped: i64 = sqlx::query_scalar("SELECT SUM(helped) FROM supervisor_lessons")
+        let helped: i64 = sqlx::query_scalar("SELECT SUM(helped) FROM supervisor_memory")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -1117,7 +1074,7 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        let helped: i64 = sqlx::query_scalar("SELECT SUM(helped) FROM supervisor_lessons")
+        let helped: i64 = sqlx::query_scalar("SELECT SUM(helped) FROM supervisor_memory")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -1144,7 +1101,7 @@ mod tests {
         .expect("the record helper stores a new lesson");
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE supervisor_lessons SET last_injected_at = ?, created_at = ? WHERE id = ?",
+            "UPDATE supervisor_memory SET last_injected_at = ?, created_at = ? WHERE memory_id = ?",
         )
         .bind(&now)
         .bind(&now)
@@ -1163,7 +1120,7 @@ mod tests {
         .expect("the corrective turn should select the lesson");
         dispatch_turn(&pool, "turn-correction", &block.1).await;
         let injected: i64 =
-            sqlx::query_scalar("SELECT injected FROM supervisor_lessons WHERE id = ?")
+            sqlx::query_scalar("SELECT injected FROM supervisor_memory WHERE memory_id = ?")
                 .bind(&seeded.id)
                 .fetch_one(&pool)
                 .await
@@ -1172,11 +1129,12 @@ mod tests {
         settle_turns(&pool, "turn-correction", Outcome::Helped)
             .await
             .unwrap();
-        let helped: i64 = sqlx::query_scalar("SELECT helped FROM supervisor_lessons WHERE id = ?")
-            .bind(&seeded.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let helped: i64 =
+            sqlx::query_scalar("SELECT helped FROM supervisor_memory WHERE memory_id = ?")
+                .bind(&seeded.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(helped, 1, "the correction outcome credited the lesson");
     }
 
@@ -1331,7 +1289,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let stored: String =
-            sqlx::query_scalar("SELECT keywords FROM supervisor_lessons WHERE id = ?")
+            sqlx::query_scalar("SELECT keywords FROM supervisor_memory WHERE memory_id = ?")
                 .bind(&row.id)
                 .fetch_one(&pool)
                 .await
@@ -1371,7 +1329,7 @@ mod tests {
         assert_eq!(lines[0], "- effective rule 11");
         assert!(lines.iter().all(|line| !line.contains("candidate")));
         let injected: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_lessons WHERE injected = 1")
+            sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_memory WHERE injected = 1")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
@@ -1617,7 +1575,7 @@ mod tests {
         };
         let actor = ActorContext {
             principal: "slack:T1:U-owner".into(),
-            source_adapter: crate::supervisor::ChannelProvider::Slack,
+            source_adapter: crate::supervisor::ChannelProvider::SLACK,
             source_message_id: message_id.into(),
             source_body: "Create result.txt containing READY.".into(),
             original_body: None,
@@ -1657,8 +1615,8 @@ mod tests {
 
     async fn injections_of(pool: &SqlitePool, subject: &str) -> Vec<(String, Option<String>)> {
         sqlx::query_as(
-            "SELECT lesson_id, outcome FROM lesson_injections WHERE subject_ref = ?
-             ORDER BY lesson_id",
+            "SELECT memory_id, outcome FROM supervisor_memory_injections
+              WHERE subject_ref = ? ORDER BY memory_id",
         )
         .bind(subject)
         .fetch_all(pool)
@@ -1704,12 +1662,13 @@ mod tests {
             2
         );
         assert_eq!(injections_of(&pool, &goal_subject(&goal)).await.len(), 2);
-        let foreign: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM lesson_injections WHERE lesson_id = ?")
-                .bind(&elsewhere.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let foreign: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_memory_injections WHERE memory_id = ?",
+        )
+        .bind(&elsewhere.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(foreign, 0);
 
         // Recording the same injection again keeps one row.
@@ -2030,12 +1989,14 @@ mod tests {
             ("report:objected", &old),
             ("goal:open", &old),
         ] {
-            sqlx::query("UPDATE lesson_injections SET injected_at = ? WHERE subject_ref = ?")
-                .bind(at)
-                .bind(subject)
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE supervisor_memory_injections SET injected_at = ? WHERE subject_ref = ?",
+            )
+            .bind(at)
+            .bind(subject)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
         // The owner objected to one report: that subject already settled hurt.
         settle(&pool, "report:objected", Outcome::Hurt)

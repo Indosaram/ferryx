@@ -367,7 +367,7 @@ async fn admit_goal(
     let actor = ActorContext {
         principal: origin.principal.clone(),
         source_adapter: ChannelProvider::from_str(&origin.adapter)
-            .unwrap_or(ChannelProvider::Desktop),
+            .unwrap_or(ChannelProvider::DESKTOP),
         source_message_id: deliver::delivery_key(&job.job_id, due_at),
         source_body: format!("{title}\n\n{}", requirements.join("\n")),
         original_body: None,
@@ -379,7 +379,7 @@ async fn admit_goal(
         title,
         requirements,
         &[],
-        crate::meta::mhc_supervisor::WorkerPreference::Any,
+        crate::supervisor::work_call::WorkerPreference::Any,
         &actor,
     ) {
         Err(rejection) => Some(format!("{}: {}", rejection.code, rejection.message)),
@@ -911,7 +911,7 @@ mod tests {
     fn actor(message_id: &str) -> ActorContext {
         ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::Desktop,
+            source_adapter: ChannelProvider::DESKTOP,
             source_message_id: message_id.into(),
             source_body: "secretary test".into(),
             original_body: None,

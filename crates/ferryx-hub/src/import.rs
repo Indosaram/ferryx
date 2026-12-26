@@ -378,7 +378,6 @@ const PARITY_TABLES: &[&str] = &[
     "bot_profiles",
     "sessions",
     "messages",
-    "memories",
     "lane_thread_bindings",
     "cron_problems",
 ];
@@ -396,6 +395,7 @@ async fn copy_state(from: &SqlitePool, into: &SqlitePool) -> Result<Copied> {
             tables.insert(format!("orphans_skipped.{name}"), skipped);
         }
     }
+    tables.insert("memories".into(), copy_session_notes(from, into).await?);
     let cron_jobs = copy_cron_jobs(from, into).await?;
     tables.insert("cron_jobs".into(), cron_jobs);
     Ok(Copied {
@@ -527,6 +527,38 @@ async fn copy_named(from: &SqlitePool, into: &SqlitePool, table: &str) -> Result
         copied += affected;
     }
     Ok((copied, skipped))
+}
+
+/// Copies the gateway's session memories as `note` rows of `supervisor_memory`.
+async fn copy_session_notes(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
+    if !table_exists(from, "memories").await? {
+        return Ok(0);
+    }
+    let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, session_key, content, metadata_json, created_at, updated_at FROM memories",
+    )
+    .fetch_all(from)
+    .await?;
+    let mut copied = 0;
+    for (id, session_key, content, metadata, created_at, updated_at) in rows {
+        copied += sqlx::query(
+            "INSERT INTO supervisor_memory(memory_id, kind, text, source, source_ref, session_key,
+                metadata_json, created_at, updated_at)
+             VALUES(?, 'note', ?, 'session', ?, ?, ?, ?, ?)
+             ON CONFLICT(memory_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(content)
+        .bind(&session_key)
+        .bind(&session_key)
+        .bind(metadata)
+        .bind(created_at)
+        .bind(updated_at)
+        .execute(into)
+        .await?
+        .rows_affected();
+    }
+    Ok(copied)
 }
 
 /// Single-column destination foreign keys, checked against the source copy of the parent.
@@ -1022,7 +1054,7 @@ mod tests {
         let hub = crate::hub::Hub::open(
             crate::config::HubConfig {
                 database_path: Some(dest_path),
-                owner_slack_id: Some("UOWNER".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER")]),
                 ..crate::config::HubConfig::default()
             },
             std::sync::Arc::new(crate::agent_control::RecordingControl::default()),

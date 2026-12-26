@@ -11,7 +11,7 @@ publish = false
 default = []
 desktop-host = ["ferryx-browser-host/desktop", "ferryx-daemon/desktop-host"]
 cli-full = ["hub", "mail", "calendar", "cloud-host"]
-hub = ["dep:ferryx-hub-runtime", "calendar", "ferryx-daemon/hub"]
+hub = ["dep:ferryx-hub", "dep:ferryx-hub-runtime", "calendar", "ferryx-daemon/hub"]
 hub-slack = ["hub", "ferryx-hub-runtime?/hub-slack", "ferryx-daemon/hub-slack"]
 hub-discord = ["hub", "ferryx-hub-runtime?/hub-discord", "ferryx-daemon/hub-discord"]
 hub-voice = ["hub", "ferryx-hub-runtime?/hub-voice", "ferryx-daemon/hub-voice"]
@@ -71,6 +71,7 @@ ferryx-daemon = { path = "../ferryx-daemon" }
 ferryx-daemon-client = { path = "../ferryx-daemon-client" }
 ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub = { path = "../ferryx-hub", optional = true }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-hub-runtime = { path = "../ferryx-hub-runtime", optional = true }
 ferryx-mail-proto = { path = "../ferryx-mail-proto" }

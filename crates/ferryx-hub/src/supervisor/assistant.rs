@@ -1,7 +1,7 @@
 //! The project assistant's conversation and wake ledger (supervisor-project-assistant todo 3).
 //!
 //! Project wakes run in their own engine conversation, [`assistant_scope`]: channel
-//! `"assistant"`, adapter [`ChannelProvider::System`], not owner-authored. The scope is separate
+//! `"assistant"`, adapter [`ChannelProvider::SYSTEM`], not owner-authored. The scope is separate
 //! from the hub-event conversation ([`system_scope`]), so a wake never holds that conversation's
 //! lock or mixes into its context, and like it, it is not an owner scope ([`is_owner_scope`]).
 //!
@@ -53,24 +53,24 @@ use super::project_digest::{self, ProjectDigest, MAX_TEXT_CHARS as MAX_DIGEST_CH
 use super::project_record::{self, Kind};
 use super::system_work::system_scope;
 use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
+use crate::chat::owner_turn::Conversation;
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
-use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::{
-    FleetSource, MhcSupervisor, SessionTools, WorkToolHandler, WorkToolRejection, WorkToolRequest,
-};
 use crate::report_gate::state_hash;
 use crate::secretary::deliver::{self as secretary_deliver, Delivery};
 use crate::secretary::store as secretary_store;
 use crate::secretary::{ProjectBrief, ProjectBriefKind, ProjectSection};
 use crate::storage::WriteTx;
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::session_tools::{FleetSource, SessionTools};
+use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
 /// The conversation channel of project wakes.
 pub const ASSISTANT_CHANNEL: &str = "assistant";
 
 pub(crate) const ASSISTANT_TURNS: OwnerChannel = OwnerChannel {
     channel_key: Cow::Borrowed(ASSISTANT_CHANNEL),
-    adapter: ChannelProvider::System,
+    adapter: ChannelProvider::SYSTEM,
     owner_authored: false,
 };
 
@@ -738,7 +738,7 @@ pub type PrSource = Arc<dyn Fn() -> Option<PrLane> + Send + Sync>;
 /// [`Self::serve`] ticks on every [`nudge`] and every [`FALLBACK_TICK`].
 pub struct AssistantLoop {
     pool: SqlitePool,
-    supervisor: MhcSupervisor,
+    supervisor: Arc<dyn Conversation>,
     fleet: Arc<dyn FleetSource>,
     prs: PrSource,
     /// The owner home the supervisor's enablement is checked against
@@ -752,7 +752,7 @@ pub struct AssistantLoop {
 impl AssistantLoop {
     pub fn new(
         pool: SqlitePool,
-        supervisor: MhcSupervisor,
+        supervisor: Arc<dyn Conversation>,
         fleet: Arc<dyn FleetSource>,
         prs: PrSource,
         owner_home: Option<String>,
@@ -853,7 +853,7 @@ impl AssistantLoop {
         let wake_id =
             begin_wake(&self.pool, project, &digest.hash, &digest.text, cause, now).await?;
         let turn = AppTurnGuard::begin_on(
-            &self.supervisor.turns(),
+            self.supervisor.runtime().turns(),
             ASSISTANT_TURNS,
             &format!("wake-{wake_id}"),
             &message,
@@ -861,7 +861,7 @@ impl AssistantLoop {
         let reply = crate::usage::with_cause(
             crate::usage::CallCause::new(WAKE_CAUSE),
             self.supervisor
-                .converse_raw(&assistant_scope(), Some(turn.token()), &message),
+                .converse_raw(&assistant_scope(), turn.token(), &message),
         )
         .await;
         drop(turn);
@@ -938,14 +938,18 @@ impl AssistantLoop {
 /// window occurrence, at most three a day (the morning brief and two extra windows).
 pub struct AssistantBrief {
     pool: SqlitePool,
-    supervisor: MhcSupervisor,
+    supervisor: Arc<dyn Conversation>,
     /// The owner home the supervisor's enablement is checked against
     /// ([`settings::is_enabled`]).
     owner_home: Option<String>,
 }
 
 impl AssistantBrief {
-    pub fn new(pool: SqlitePool, supervisor: MhcSupervisor, owner_home: Option<String>) -> Self {
+    pub fn new(
+        pool: SqlitePool,
+        supervisor: Arc<dyn Conversation>,
+        owner_home: Option<String>,
+    ) -> Self {
         Self {
             pool,
             supervisor,
@@ -954,7 +958,7 @@ impl AssistantBrief {
     }
 
     /// The section, or `None` when nothing may or needs to be said. The reply comes through
-    /// [`MhcSupervisor::converse_in_turn`], so it never carries a record block; an explicit
+    /// [`Conversation::converse`] and is stripped of record blocks; an explicit
     /// silence or an empty reply is `None` and kept as delivered ([`ProjectBrief::delivered`]),
     /// a failed turn (logged) is `None` and kept as nothing.
     async fn section(
@@ -999,7 +1003,7 @@ impl AssistantBrief {
             return Ok(None);
         }
         let turn = AppTurnGuard::begin_on(
-            &self.supervisor.turns(),
+            self.supervisor.runtime().turns(),
             ASSISTANT_TURNS,
             &format!("brief-{}", stamp(now)),
             &message,
@@ -1007,7 +1011,7 @@ impl AssistantBrief {
         let reply = crate::usage::with_cause(
             crate::usage::CallCause::new(BRIEF_CAUSE),
             self.supervisor
-                .converse_in_turn(&assistant_scope(), Some(turn.token()), &message),
+                .converse(&assistant_scope(), turn.token(), &message),
         )
         .await;
         drop(turn);
@@ -1018,6 +1022,7 @@ impl AssistantBrief {
                 return Ok(None);
             }
         };
+        let reply = project_record::strip_record_blocks(&reply);
         let text = reply.trim();
         let section = ProjectSection {
             text: text.to_owned(),
@@ -1681,7 +1686,7 @@ mod tests {
         .await
         .unwrap();
         crate::supervisor::goal_report::session_of(
-            ChannelProvider::Slack,
+            ChannelProvider::SLACK,
             "C1",
             "111.222",
             "slack:T1:U-owner",
@@ -2113,11 +2118,11 @@ mod loop_tests {
     use super::*;
     use crate::error::HubError;
     use crate::locale::OwnerLocale;
-    use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
-    use crate::meta::mhc_supervisor::WorkToolCall;
     use crate::supervisor::app_work::SUPERVISOR_TOOL_NOT_ALLOWED;
+    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
     use crate::supervisor::panel_contract::{FleetSession, SessionRef};
     use crate::supervisor::system_work::tests::owner_pool;
+    use crate::supervisor::work_call::WorkToolCall;
 
     const HOME: &str = "/home/owner/.omo";
 
@@ -2172,32 +2177,28 @@ mod loop_tests {
     struct Rig {
         pool: SqlitePool,
         project: String,
-        harness: Harness,
+        host: Arc<FakeCoreHost>,
+        /// The core's data folder, held for the rig's life.
+        _data: DataDir,
         fleet: Arc<Fleet>,
         assistant: AssistantLoop,
     }
 
-    /// An enabled supervisor with the ferryx project, one working session and a scripted engine
-    /// whose assistant-scope tool calls reach [`AssistantWorkTools`].
-    async fn rig(tag: &str) -> Rig {
+    /// An enabled supervisor with the ferryx project, one working session and a core on a
+    /// scripted harness.
+    async fn rig() -> Rig {
         let pool = owner_pool().await;
         settings::set_enabled(&pool, true, HOME).await.unwrap();
         let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
             .fetch_one(&pool)
             .await
             .unwrap();
-        let harness = Harness::new(tag, all_capabilities());
-        let supervisor = harness.supervisor();
-        let runtime = SupervisorRuntime::of_test_thread();
-        supervisor.set_work_handler(
-            Arc::new(AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime))),
-            runtime,
-        );
+        let (core, host, data) = fake_core_host::core(&pool).await;
         let fleet = Arc::new(Fleet::default());
         fleet.set(vec![session("working", "task", None)]);
         let assistant = AssistantLoop::new(
             pool.clone(),
-            supervisor,
+            core,
             fleet.clone(),
             Arc::new(|| None::<PrLane>),
             Some(HOME.to_owned()),
@@ -2206,39 +2207,22 @@ mod loop_tests {
         Rig {
             pool,
             project,
-            harness,
+            host,
+            _data: data,
             fleet,
             assistant,
         }
     }
 
-    /// The prompts the engine received; every conversation it opened is the assistant's.
-    fn wake_prompts(harness: &Harness) -> Vec<String> {
-        let scope = json!(assistant_scope().key());
-        let opens = harness.peer.of_type("open_session");
-        assert!(
-            opens
-                .iter()
-                .all(|open| open["context"]["ferryx_scope"] == scope),
-            "{opens:?}"
-        );
-        harness
-            .peer
-            .of_type("prompt")
-            .into_iter()
-            .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
-            .collect()
-    }
-
     #[tokio::test]
     async fn a_changed_project_wakes_the_supervisor_once() {
-        let rig = rig("assistant-change").await;
+        let rig = rig().await;
         let first = rig.assistant.tick(at(1, 0)).await.unwrap();
         assert!(first.is_some(), "a project never woken is woken once");
         for minute in 1..=5 {
             assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
         }
-        assert_eq!(wake_prompts(&rig.harness).len(), 1);
+        assert_eq!(rig.host.messages().len(), 1);
 
         rig.fleet.set(vec![session("waiting", "task", None)]);
         let woken = rig
@@ -2250,12 +2234,8 @@ mod loop_tests {
         for minute in 11..=20 {
             assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
         }
-        let prompts = wake_prompts(&rig.harness);
+        let prompts = rig.host.messages();
         assert_eq!(prompts.len(), 2, "{prompts:?}");
-        assert!(
-            !rig.harness.peer.of_type("open_session").is_empty(),
-            "the wake opened the assistant conversation"
-        );
         let wake = &prompts[1];
         eprintln!("QA wake prompt:\n{wake}");
         assert!(
@@ -2277,7 +2257,7 @@ mod loop_tests {
 
     #[tokio::test]
     async fn an_unchanged_fleet_costs_no_model_call() {
-        let rig = rig("assistant-unchanged").await;
+        let rig = rig().await;
         // Seoul: 01:00Z to 09:20Z is 10:00 to 18:20, active hours with a 60-minute recheck. The
         // session is already past the last age threshold, so only its shown time moves.
         let working = vec![session("working", "task", past_every_threshold(at(1, 0)))];
@@ -2293,7 +2273,7 @@ mod loop_tests {
             assert_eq!(rig.assistant.tick(now).await.unwrap(), None, "{now}");
         }
         assert_eq!(
-            wake_prompts(&rig.harness).len(),
+            rig.host.messages().len(),
             1,
             "50 ticks over eight hours of a session only ageing in its state cost no prompt"
         );
@@ -2313,7 +2293,7 @@ mod loop_tests {
 
     #[tokio::test]
     async fn a_paused_supervisor_never_wakes_for_projects() {
-        let rig = rig("assistant-paused").await;
+        let rig = rig().await;
         crate::control::set_paused(&rig.pool, true).await.unwrap();
         for minute in 0..5 {
             let state = if minute % 2 == 0 {
@@ -2341,23 +2321,23 @@ mod loop_tests {
             .unwrap();
         settings::set_enabled(&rig.pool, false, HOME).await.unwrap();
         assert_eq!(rig.assistant.tick(at(1, 11)).await.unwrap(), None);
-        assert!(wake_prompts(&rig.harness).is_empty());
+        assert!(rig.host.messages().is_empty());
         assert_eq!(wakes_today(&rig.pool, at(1, 11)).await.unwrap(), 0);
 
         settings::set_enabled(&rig.pool, true, HOME).await.unwrap();
         assert!(rig.assistant.tick(at(1, 12)).await.unwrap().is_some());
-        assert_eq!(wake_prompts(&rig.harness).len(), 1);
+        assert_eq!(rig.host.messages().len(), 1);
     }
 
     #[tokio::test]
     async fn twenty_five_changing_ticks_wake_twenty_four_times_a_day() {
-        let rig = rig("assistant-cap").await;
+        let rig = rig().await;
         for tick in 0..25u32 {
             let state = if tick % 2 == 0 { "blocked" } else { "working" };
             rig.fleet.set(vec![session(state, "task", None)]);
             rig.assistant.tick(at(1, tick)).await.unwrap();
         }
-        assert_eq!(wake_prompts(&rig.harness).len(), 24);
+        assert_eq!(rig.host.messages().len(), 24);
         assert_eq!(wakes_today(&rig.pool, at(1, 24)).await.unwrap(), 24);
         // 15:30Z is the next owner-local (Seoul) day: the cap starts afresh.
         crate::locale::scope(OwnerLocale::korean(), async {
@@ -2365,7 +2345,7 @@ mod loop_tests {
             assert!(rig.assistant.tick(at(15, 30)).await.unwrap().is_some());
         })
         .await;
-        assert_eq!(wake_prompts(&rig.harness).len(), 25);
+        assert_eq!(rig.host.messages().len(), 25);
     }
 
     /// Ticks `rig` every 10 minutes after `from` up to `until`, excluded, asserting no wake.
@@ -2389,7 +2369,7 @@ mod loop_tests {
     async fn the_recheck_waits_four_hours_in_quiet_hours_and_one_hour_otherwise() {
         crate::locale::scope(OwnerLocale::korean(), async {
             // Seoul quiet hours are 15:00Z to 22:59Z (00:00 to 07:59 local).
-            let quiet = rig("assistant-recheck-quiet").await;
+            let quiet = rig().await;
             let since = past_every_threshold(at(15, 0));
             quiet.fleet.set(vec![session("working", "task", since)]);
             quiet
@@ -2425,10 +2405,10 @@ mod loop_tests {
                 .unwrap()
                 .expect("a change");
             assert_eq!(last_cause(&quiet).await, Cause::Recheck, "240 minutes is");
-            assert_eq!(wake_prompts(&quiet.harness).len(), 3);
+            assert_eq!(quiet.host.messages().len(), 3);
 
             // 01:00Z is 10:00 in Seoul: the active recheck is an hour.
-            let active = rig("assistant-recheck-active").await;
+            let active = rig().await;
             active
                 .fleet
                 .set(vec![session("working", "task", Some(at(0, 0)))]);
@@ -2460,14 +2440,14 @@ mod loop_tests {
                 .unwrap()
                 .expect("a change");
             assert_eq!(last_cause(&active).await, Cause::Recheck);
-            assert_eq!(wake_prompts(&active.harness).len(), 3);
+            assert_eq!(active.host.messages().len(), 3);
         })
         .await;
     }
 
     #[tokio::test]
     async fn a_follow_up_coming_due_wakes_the_project_once() {
-        let rig = rig("assistant-follow-up").await;
+        let rig = rig().await;
         let refs: Vec<String> = Vec::new();
         project_record::add(
             &rig.pool,
@@ -2494,13 +2474,13 @@ mod loop_tests {
         assert!(due.is_some());
         // The follow-up is now a due line, so the hash moved too: either cause wakes it once.
         assert_eq!(rig.assistant.tick(at(1, 31)).await.unwrap(), None);
-        assert_eq!(wake_prompts(&rig.harness).len(), 2);
+        assert_eq!(rig.host.messages().len(), 2);
     }
 
     #[tokio::test]
     async fn a_failing_engine_backs_off() {
-        let rig = rig("assistant-backoff").await;
-        rig.harness.fail_launches(true);
+        let rig = rig().await;
+        rig.host.fail_runs();
         let first = rig.assistant.tick(at(1, 0)).await.unwrap().expect("a wake");
         let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
         assert_eq!((last.id, last.outcome), (first, Some(Outcome::Failed)));
@@ -2518,14 +2498,15 @@ mod loop_tests {
         assert_eq!(rig.assistant.tick(at(1, 14)).await.unwrap(), None);
         assert!(rig.assistant.tick(at(1, 15)).await.unwrap().is_some());
         assert_eq!(wakes_today(&rig.pool, at(1, 15)).await.unwrap(), 3);
-        assert!(rig.harness.peer.of_type("prompt").is_empty());
+        assert!(rig.host.messages().is_empty());
     }
 
     #[tokio::test]
     async fn an_identical_reply_is_not_delivered_twice() {
-        let rig = rig("assistant-repeat").await;
-        // The scripted engine answers every RECORD_BLOCK message with the same reply: "seen"
-        // and a record block adding one note.
+        let rig = rig().await;
+        // Every RECORD_BLOCK message gets the same reply: "seen" and a record block adding one
+        // note.
+        rig.host.reply("RECORD_BLOCK", &seen_with("n"));
         rig.fleet
             .set(vec![session("working", "RECORD_BLOCK task", None)]);
         rig.assistant.tick(at(1, 0)).await.unwrap().expect("a wake");
@@ -2534,7 +2515,7 @@ mod loop_tests {
         rig.fleet
             .set(vec![session("blocked", "RECORD_BLOCK task", None)]);
         rig.assistant.tick(at(1, 5)).await.unwrap().expect("a wake");
-        assert_eq!(wake_prompts(&rig.harness).len(), 2);
+        assert_eq!(rig.host.messages().len(), 2);
         let second = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
         assert_eq!(second.outcome, Some(Outcome::Silent));
         assert_eq!(second.reply_hash, first.reply_hash);
@@ -2566,7 +2547,7 @@ mod loop_tests {
 
     #[tokio::test]
     async fn a_repeated_reply_still_applies_its_record_directives() {
-        let rig = rig("assistant-repeat-record").await;
+        let rig = rig().await;
         let first = begin_wake(&rig.pool, &rig.project, "h1", "d", Cause::Change, at(1, 0))
             .await
             .unwrap();
@@ -2621,7 +2602,7 @@ mod loop_tests {
 
     #[tokio::test]
     async fn every_failure_after_a_wake_began_backs_off() {
-        let rig = rig("assistant-settle-fails").await;
+        let rig = rig().await;
         // The engine answers, but the wake cannot end other than failed.
         sqlx::query(
             "CREATE TRIGGER test_refuse_settle BEFORE UPDATE ON supervisor_assistant_wakes
@@ -2677,53 +2658,31 @@ mod loop_tests {
         assert_eq!(last.id, third);
         assert!(last.finished_at.is_some());
         assert_ne!(last.outcome, Some(Outcome::Failed));
-        assert_eq!(wake_prompts(&rig.harness).len(), 3);
+        assert_eq!(rig.host.messages().len(), 3);
     }
 
     #[tokio::test]
     async fn a_second_tick_while_a_wake_is_in_flight_does_nothing() {
-        let rig = rig("assistant-concurrent").await;
-        // The scripted engine holds a HANG turn open; the first wake never ends in this test.
+        let rig = rig().await;
+        // The harness never ends a HANG run; the first wake never ends in this test.
+        rig.host.hold("HANG");
         rig.fleet.set(vec![session("waiting", "HANG task", None)]);
         let first = rig.assistant.tick(at(1, 0));
         tokio::pin!(first);
         // The second tick comes once the held wake's own backoff (FIRST_RETRY from its start)
         // has passed, so only the in-process lock keeps it from a second assistant turn.
         let second = async {
-            rig.harness
-                .peer
-                .wait_for("the first wake's prompt", |frames| {
-                    frames.iter().any(|frame| frame["type"] == "prompt")
-                })
-                .await;
+            rig.host.asked().await;
             rig.assistant.tick(at(1, 0) + FIRST_RETRY).await
         };
         tokio::select! {
             ended = &mut first => panic!("the held wake ended: {ended:?}"),
             second = second => assert_eq!(second.unwrap(), None),
         }
-        assert_eq!(wake_prompts(&rig.harness).len(), 1);
+        assert_eq!(rig.host.messages().len(), 1);
         assert_eq!(wakes_today(&rig.pool, at(1, 5)).await.unwrap(), 1);
         let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
         assert_eq!(last.finished_at, None, "the first wake is still in flight");
-    }
-
-    #[tokio::test]
-    async fn a_wake_is_billed_to_the_project_wake_cause() {
-        let rig = rig("assistant-usage").await;
-        rig.assistant.tick(at(1, 0)).await.unwrap().expect("a wake");
-        assert_eq!(wake_prompts(&rig.harness).len(), 1);
-        // With no sink yet the call is kept; setting the sink writes it before returning.
-        rig.assistant
-            .supervisor
-            .set_usage_sink(rig.pool.clone(), SupervisorRuntime::of_test_thread())
-            .await;
-        let causes: Vec<String> =
-            sqlx::query_scalar("SELECT cause FROM supervisor_model_calls ORDER BY id")
-                .fetch_all(&rig.pool)
-                .await
-                .unwrap();
-        assert_eq!(causes, [WAKE_CAUSE]);
     }
 
     #[derive(Default)]
@@ -2830,10 +2789,11 @@ mod brief_tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
     use crate::secretary::runner;
     use crate::secretary::watch::tests::FakeProbe;
     use crate::secretary::{BriefTarget, Deps, Settings};
+    use crate::supervisor::core_agent::AgentCore;
+    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
     use crate::supervisor::system_work::tests::owner_pool;
 
     const HOME: &str = "/home/owner/.omo";
@@ -2879,34 +2839,34 @@ mod brief_tests {
     struct Rig {
         pool: SqlitePool,
         project: String,
-        harness: Harness,
+        core: Arc<AgentCore>,
+        host: Arc<FakeCoreHost>,
+        /// The core's data folder, held for the rig's life.
+        _data: DataDir,
     }
 
-    /// An enabled supervisor with the ferryx project and a scripted engine.
-    async fn rig(tag: &str) -> Rig {
+    /// An enabled supervisor with the ferryx project and a core on a scripted harness.
+    async fn rig() -> Rig {
         let pool = owner_pool().await;
         settings::set_enabled(&pool, true, HOME).await.unwrap();
         let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
             .fetch_one(&pool)
             .await
             .unwrap();
+        let (core, host, data) = fake_core_host::core(&pool).await;
         Rig {
             pool,
             project,
-            harness: Harness::new(tag, all_capabilities()),
+            core,
+            host,
+            _data: data,
         }
     }
 
-    /// The secretary's dependencies with a brief writer on `harness`'s engine; a restarted hub is
-    /// a new harness over the same store.
-    fn deps(pool: &SqlitePool, harness: &Harness) -> Deps {
-        let supervisor = harness.supervisor();
-        let runtime = SupervisorRuntime::of_test_thread();
-        supervisor.set_work_handler(
-            Arc::new(AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime))),
-            runtime,
-        );
-        let brief = AssistantBrief::new(pool.clone(), supervisor, Some(HOME.to_owned()));
+    /// The secretary's dependencies with a brief writer on `core`; a restarted hub is a new
+    /// core over the same store.
+    fn deps(pool: &SqlitePool, core: &Arc<AgentCore>) -> Deps {
+        let brief = AssistantBrief::new(pool.clone(), core.clone(), Some(HOME.to_owned()));
         Deps {
             probe: Arc::new(FakeProbe::default()),
             projects: Some(Arc::new(brief)),
@@ -2932,14 +2892,9 @@ mod brief_tests {
         .await
     }
 
-    /// Every prompt the engine received; each is a brief's.
-    fn prompts(harness: &Harness) -> Vec<String> {
-        let prompts: Vec<String> = harness
-            .peer
-            .of_type("prompt")
-            .into_iter()
-            .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
-            .collect();
+    /// Every message the core was asked; each is a brief's.
+    fn prompts(host: &FakeCoreHost) -> Vec<String> {
+        let prompts = host.messages();
         assert!(
             prompts.iter().all(|prompt| prompt.starts_with(BRIEF_TAG)),
             "{prompts:?}"
@@ -3007,21 +2962,21 @@ mod brief_tests {
 
     #[tokio::test]
     async fn a_brief_window_with_items_sends_one_brief() {
-        let rig = rig("brief-window").await;
+        let rig = rig().await;
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
         hold(pool, &rig.project, "dependency", "waits on the API change").await;
-        let first = deps(pool, &rig.harness);
+        let first = deps(pool, &rig.core);
         let settings = windows_only();
         tick(pool, &first, &settings, one_pm() - TimeDelta::seconds(1))
             .await
             .unwrap();
-        assert!(prompts(&rig.harness).is_empty(), "not before its time");
+        assert!(prompts(&rig.host).is_empty(), "not before its time");
         tick(pool, &first, &settings, one_pm()).await.unwrap();
         tick(pool, &first, &settings, one_pm() + TimeDelta::seconds(30))
             .await
             .unwrap();
-        let asked = prompts(&rig.harness);
+        let asked = prompts(&rig.host);
         assert_eq!(asked.len(), 1, "{asked:?}");
         let prompt = &asked[0];
         let head = format!(
@@ -3040,14 +2995,14 @@ mod brief_tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         eprintln!("QA project brief window line:\n{}", lines[0]);
         assert!(
-            lines[0].starts_with("프로젝트 브리핑 — 13:00\nanswer:[PROJECT_BRIEF]\n"),
+            lines[0].starts_with("프로젝트 브리핑 — 13:00\nanswer: [PROJECT_BRIEF]\n"),
             "{lines:?}"
         );
         assert!(undelivered(pool).await.is_empty());
 
         // A restarted hub (a new engine over the same store) never sends that window again.
-        let restarted = Harness::new("brief-window-restart", all_capabilities());
-        let again = deps(pool, &restarted);
+        let (core, restarted, _restarted_data) = fake_core_host::core(pool).await;
+        let again = deps(pool, &core);
         hold(pool, &rig.project, "opportunity", "a later finding").await;
         tick(pool, &again, &settings, one_pm() + TimeDelta::seconds(45))
             .await
@@ -3073,7 +3028,7 @@ mod brief_tests {
 
     #[tokio::test]
     async fn an_empty_brief_window_sends_nothing() {
-        let rig = rig("brief-empty").await;
+        let rig = rig().await;
         let pool = &rig.pool;
         // An open note is no reason for a brief; held items and open blockers or risks are.
         let refs: Vec<String> = Vec::new();
@@ -3092,12 +3047,12 @@ mod brief_tests {
         )
         .await
         .unwrap();
-        let deps = deps(pool, &rig.harness);
+        let deps = deps(pool, &rig.core);
         let settings = windows_only();
         for now in [one_pm(), one_pm() + TimeDelta::seconds(30), five_pm()] {
             tick(pool, &deps, &settings, now).await.unwrap();
         }
-        assert!(prompts(&rig.harness).is_empty(), "no model call");
+        assert!(prompts(&rig.host).is_empty(), "no model call");
         assert!(app_lines(pool).await.is_empty());
         assert!(claimed(pool).await.is_empty());
 
@@ -3112,7 +3067,7 @@ mod brief_tests {
         ] {
             tick(pool, &deps, &settings, now).await.unwrap();
         }
-        assert_eq!(prompts(&rig.harness).len(), 1, "a window asks once");
+        assert_eq!(prompts(&rig.host).len(), 1, "a window asks once");
         assert!(app_lines(pool).await.is_empty());
         assert!(claimed(pool).await.is_empty());
         assert!(undelivered(pool).await.is_empty());
@@ -3120,7 +3075,7 @@ mod brief_tests {
 
     #[tokio::test]
     async fn the_morning_brief_ends_with_the_projects_section() {
-        let rig = rig("brief-morning").await;
+        let rig = rig().await;
         let pool = &rig.pool;
         let refs = vec!["session:host-a/s1".to_owned()];
         let blocker = project_record::add(
@@ -3139,13 +3094,13 @@ mod brief_tests {
         .await
         .unwrap();
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
-        let deps = deps(pool, &rig.harness);
+        let deps = deps(pool, &rig.core);
         let settings = with_morning();
         tick(pool, &deps, &settings, morning()).await.unwrap();
         tick(pool, &deps, &settings, morning() + TimeDelta::seconds(20))
             .await
             .unwrap();
-        let asked = prompts(&rig.harness);
+        let asked = prompts(&rig.host);
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert!(
             asked[0].starts_with("[PROJECT_BRIEF]\nWindow: morning brief\n## ferryx\n"),
@@ -3165,7 +3120,7 @@ mod brief_tests {
         // The existing sections stay.
         assert!(brief.contains("오늘 일정"), "{brief}");
         assert!(
-            brief.contains("\n프로젝트\nanswer:[PROJECT_BRIEF]\n"),
+            brief.contains("\n프로젝트\nanswer: [PROJECT_BRIEF]\n"),
             "{brief}"
         );
         assert!(undelivered(pool).await.is_empty());
@@ -3173,7 +3128,7 @@ mod brief_tests {
 
     #[tokio::test]
     async fn a_projects_section_that_cannot_be_kept_still_sends_the_morning_brief() {
-        let rig = rig("brief-morning-unkept").await;
+        let rig = rig().await;
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
         sqlx::query(
@@ -3184,7 +3139,7 @@ mod brief_tests {
         .execute(pool)
         .await
         .unwrap();
-        let deps = deps(pool, &rig.harness);
+        let deps = deps(pool, &rig.core);
         tick(pool, &deps, &with_morning(), morning()).await.unwrap();
         let lines = app_lines(pool).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -3196,10 +3151,10 @@ mod brief_tests {
 
     #[tokio::test]
     async fn a_failed_send_keeps_the_items_for_a_later_brief() {
-        let rig = rig("brief-failed-send").await;
+        let rig = rig().await;
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
-        let deps = deps(pool, &rig.harness);
+        let deps = deps(pool, &rig.core);
         let settings = windows_only();
         refuse_app_lines(pool).await;
         // A failed window send is logged, not returned, so the rest of the pass still runs.
@@ -3211,7 +3166,7 @@ mod brief_tests {
         tick(pool, &deps, &settings, one_pm() + TimeDelta::seconds(20))
             .await
             .unwrap();
-        assert_eq!(prompts(&rig.harness).len(), 1);
+        assert_eq!(prompts(&rig.host).len(), 1);
         assert_eq!(app_lines(pool).await.len(), 1);
         assert!(undelivered(pool).await.is_empty());
 
@@ -3223,13 +3178,13 @@ mod brief_tests {
         tick(pool, &deps, &settings, five_pm() + TimeDelta::minutes(2))
             .await
             .unwrap();
-        assert_eq!(prompts(&rig.harness).len(), 2);
+        assert_eq!(prompts(&rig.host).len(), 2);
         assert_eq!(app_lines(pool).await.len(), 1);
         assert_eq!(undelivered(pool).await, ["waits on the API change"]);
         tick(pool, &deps, &settings, one_pm() + TimeDelta::days(1))
             .await
             .unwrap();
-        let asked = prompts(&rig.harness);
+        let asked = prompts(&rig.host);
         assert_eq!(asked.len(), 3);
         assert!(asked[2].contains("- [dependency] waits on the API change"));
         assert!(undelivered(pool).await.is_empty());
@@ -3237,10 +3192,10 @@ mod brief_tests {
 
     #[tokio::test]
     async fn a_paused_or_disabled_assistant_makes_no_brief_prompt() {
-        let rig = rig("brief-off").await;
+        let rig = rig().await;
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
-        let deps = deps(pool, &rig.harness);
+        let deps = deps(pool, &rig.core);
         let settings = with_morning();
         let day = TimeDelta::days(1);
         // Day 0 paused, day 1 the assistant off, day 2 the supervisor disabled.
@@ -3267,7 +3222,7 @@ mod brief_tests {
                 tick(pool, &deps, &settings, now).await.unwrap();
             }
         }
-        assert!(prompts(&rig.harness).is_empty(), "zero model calls");
+        assert!(prompts(&rig.host).is_empty(), "zero model calls");
         let lines = app_lines(pool).await;
         // The morning brief itself still goes, without the section.
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -3282,7 +3237,7 @@ mod brief_tests {
         tick(pool, &deps, &settings, one_pm() + day * 3)
             .await
             .unwrap();
-        assert_eq!(prompts(&rig.harness).len(), 1);
+        assert_eq!(prompts(&rig.host).len(), 1);
         assert!(undelivered(pool).await.is_empty());
     }
 
@@ -3310,16 +3265,16 @@ mod brief_tests {
     /// about again.
     #[tokio::test]
     async fn an_unchanged_record_is_briefed_once_per_brief_kind() {
-        let rig = rig("brief-unchanged").await;
+        let rig = rig().await;
         let pool = &rig.pool;
         add_open(pool, &rig.project, "blocker", "s1 waits for an answer").await;
-        let deps = deps(pool, &rig.harness);
+        let deps = deps(pool, &rig.core);
         let settings = with_morning();
         let day = TimeDelta::days(1);
         for now in [morning(), one_pm(), five_pm()] {
             tick(pool, &deps, &settings, now).await.unwrap();
         }
-        let asked = prompts(&rig.harness);
+        let asked = prompts(&rig.host);
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert!(asked[0].contains("Window: morning brief"), "{}", asked[0]);
         assert!(asked[1].contains("Window: 13:00 brief"), "{}", asked[1]);
@@ -3329,7 +3284,7 @@ mod brief_tests {
         for now in [morning() + day, one_pm() + day, five_pm() + day] {
             tick(pool, &deps, &settings, now).await.unwrap();
         }
-        assert_eq!(prompts(&rig.harness).len(), 2, "no model call");
+        assert_eq!(prompts(&rig.host).len(), 2, "no model call");
         let lines = app_lines(pool).await;
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[2].starts_with("아침 브리핑"), "{}", lines[2]);
@@ -3340,21 +3295,21 @@ mod brief_tests {
         tick(pool, &deps, &settings, morning() + day * 2)
             .await
             .unwrap();
-        assert_eq!(prompts(&rig.harness).len(), 3);
+        assert_eq!(prompts(&rig.host).len(), 3);
         assert!(undelivered(pool).await.is_empty());
         // So is a new open risk, once per kind.
         add_open(pool, &rig.project, "risk", "a fix may be lost").await;
         for now in [one_pm() + day * 2, five_pm() + day * 2] {
             tick(pool, &deps, &settings, now).await.unwrap();
         }
-        let asked = prompts(&rig.harness);
+        let asked = prompts(&rig.host);
         assert_eq!(asked.len(), 4, "{asked:?}");
         assert!(asked[3].contains("a fix may be lost"), "{}", asked[3]);
         tick(pool, &deps, &settings, morning() + day * 3)
             .await
             .unwrap();
         assert_eq!(
-            prompts(&rig.harness).len(),
+            prompts(&rig.host).len(),
             5,
             "the morning kind had not carried it"
         );

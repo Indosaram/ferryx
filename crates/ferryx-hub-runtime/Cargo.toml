@@ -34,6 +34,7 @@ test-support = [
     "ferryx-agent-control/test-support",
     "ferryx-paired-host/test-support",
     "ferryx-paired-host-runtime/test-support",
+    "ferryx-power/test-support",
     "ferryx-terminal/test-support",
     "ferryx-terminal-runtime/test-support",
     "ferryx-worktree/test-support",
@@ -62,6 +63,7 @@ ferryx-mail-proto = { path = "../ferryx-mail-proto", optional = true }
 ferryx-notify = { path = "../ferryx-notify" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-power = { path = "../ferryx-power" }
 ferryx-reference-chat = { path = "../ferryx-reference-chat" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 ferryx-remote-gateway = { path = "../ferryx-remote-gateway" }
@@ -110,6 +112,7 @@ ferryx-hub = { path = "../ferryx-hub", features = ["telegram-stub-api", "test-en
 ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
 ferryx-paired-host = { path = "../ferryx-paired-host", features = ["test-support"] }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime", features = ["test-support"] }
+ferryx-power = { path = "../ferryx-power", features = ["test-support"] }
 ferryx-reference-chat = { path = "../ferryx-reference-chat", features = ["test-support"] }
 ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
 ferryx-remote-gateway = { path = "../ferryx-remote-gateway", features = ["test-support"] }

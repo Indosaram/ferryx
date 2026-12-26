@@ -55,6 +55,16 @@ strip = "symbols"
 [profile.release.build-override]
 strip = "none"
 
+[profile.release-headless]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release-headless.build-override]
+strip = "none"
+
 # Xcode 27.1 applies the same strip to proc-macro dylibs in dev and test
 # builds (`mis-aligned LINKEDIT` on libsqlx_macros). Keep those unstripped too.
 [profile.dev.build-override]
@@ -63,10 +73,7 @@ strip = "none"
 [profile.test.build-override]
 strip = "none"
 
-# The daemon SHA-256 hashes its own executable for its generation key before it binds the
-# control endpoint and reports FERRYX_DAEMON_READY (owner_admission::current_generation_key).
-# A Linux debug binary is ~900 MB, and unoptimized sha2 takes ~14 s to hash it, past the
-# 10 s readiness bound. `test` inherits this from `dev`.
+# Keep sha2 optimized in dev/test builds (`test` inherits this from `dev`).
 [profile.dev.package.sha2]
 opt-level = 3
 

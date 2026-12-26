@@ -12,12 +12,12 @@ import {
 import { SupervisorSetupBanner } from "./SupervisorSetupBanner";
 
 function status(nextAction: SetupNextAction, adoptable = 0): SetupStatus {
-  return normalizeSetupStatus({ nextAction, adoptable, engineState: "absent" })!;
+  return normalizeSetupStatus({ nextAction, adoptable })!;
 }
 
 function actions(): SetupActions & { run: ReturnType<typeof vi.fn>; adopt: ReturnType<typeof vi.fn> } {
   return {
-    run: vi.fn(async () => ({ kind: "ok" as const, status: status("wait_engine") })),
+    run: vi.fn(async () => ({ kind: "ok" as const, status: status("wait_core") })),
     adopt: vi.fn(async () => ({ kind: "ok" as const, adopted: ["a", "b"], refused: [] })),
   };
 }
@@ -32,23 +32,22 @@ describe("SupervisorSetupBanner", () => {
   it.each<[string, SetupStatus | null]>([
     ["unknown", null],
     ["ready", status("none")],
-    ["working (wait_engine)", status("wait_engine")],
-    ["working (restart_required)", status("restart_required")],
+    ["working (wait_core)", status("wait_core")],
     ["working (import_memory)", status("import_memory")],
   ])("is hidden while %s", (_label, current) => {
     render(<SupervisorSetupBanner surface="desktop" status={current} actions={actions()} />);
     expect(screen.queryByTestId("supervisor-setup-banner")).toBeNull();
   });
 
-  it("turns the supervisor on with memory import off by default and the projects", async () => {
+  it("runs setup with memory import off by default and the projects", async () => {
     const acts = actions();
     render(
-      <SupervisorSetupBanner surface="desktop" status={status("enable_engine")} actions={acts} projects={[{ name: "ferryx", path: "/code/ferryx" }]} />,
+      <SupervisorSetupBanner surface="desktop" status={status("create_owner")} actions={acts} projects={[{ name: "ferryx", path: "/code/ferryx" }]} />,
     );
-    expect(screen.getByTestId("supervisor-setup-label")).toHaveTextContent("Turn on the supervisor");
+    expect(screen.getByTestId("supervisor-setup-label")).toHaveTextContent("Finish supervisor setup");
     expect(screen.getByTestId("supervisor-setup-import-memory")).not.toBeChecked();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Turn on supervisor" }));
+      fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
     });
     expect(acts.run).toHaveBeenCalledWith({ importMemory: false, projects: [{ name: "ferryx", path: "/code/ferryx" }] });
   });
@@ -77,7 +76,7 @@ describe("SupervisorSetupBanner", () => {
     const acts = actions();
     let finish: (value: unknown) => void = () => undefined;
     acts.run.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
-    render(<SupervisorSetupBanner surface="desktop" status={status("enable_engine")} actions={acts} />);
+    render(<SupervisorSetupBanner surface="desktop" status={status("create_owner")} actions={acts} />);
     await act(async () => {
       fireEvent.click(screen.getByTestId("supervisor-setup-primary"));
     });
@@ -91,8 +90,7 @@ describe("SupervisorSetupBanner", () => {
 
   it("shows the last failed runtime install from the status", () => {
     const failed = normalizeSetupStatus({
-      nextAction: "enable_engine",
-      engineState: "absent",
+      nextAction: "create_owner",
       mhcInstall: { code: MHC_INSTALL_FAILED, message: "sha256 mismatch" },
     })!;
     render(<SupervisorSetupBanner surface="desktop" status={failed} actions={actions()} />);
@@ -110,8 +108,8 @@ describe("SupervisorSetupBanner", () => {
     expect(screen.getByTestId("supervisor-setup-notice")).toHaveTextContent("Handed 2 jobs to the supervisor.");
   });
 
-  it("shows a blocked engine as an alert without an action", () => {
-    render(<SupervisorSetupBanner surface="desktop" status={status("fix_engine")} actions={actions()} />);
+  it("shows a blocked core as an alert without an action", () => {
+    render(<SupervisorSetupBanner surface="desktop" status={status("fix_core")} actions={actions()} />);
     const banner = screen.getByTestId("supervisor-setup-banner");
     expect(banner).toHaveAttribute("role", "alert");
     expect(banner).toHaveAttribute("data-readiness", "blocked");
@@ -119,7 +117,7 @@ describe("SupervisorSetupBanner", () => {
   });
 
   it("gives a view-only device the text only", () => {
-    render(<SupervisorSetupBanner surface="phone" status={status("enable_engine")} actions={null} />);
+    render(<SupervisorSetupBanner surface="phone" status={status("create_owner")} actions={null} />);
     expect(screen.getByTestId("supervisor-setup-label")).toBeInTheDocument();
     expect(screen.queryByTestId("supervisor-setup-primary")).toBeNull();
     expect(screen.getByTestId("supervisor-setup-view-only")).toBeInTheDocument();
@@ -136,14 +134,14 @@ describe("SupervisorSetupBanner", () => {
   });
 
   it("dismisses per next action and returns for a different one", () => {
-    const { rerender } = render(<SupervisorSetupBanner surface="desktop" status={status("enable_engine")} actions={actions()} dismissible />);
+    const { rerender } = render(<SupervisorSetupBanner surface="desktop" status={status("create_owner")} actions={actions()} dismissible />);
     fireEvent.click(screen.getByRole("button", { name: "Not now" }));
     expect(screen.queryByTestId("supervisor-setup-banner")).toBeNull();
 
     rerender(<SupervisorSetupBanner surface="desktop" status={status("cutover")} actions={actions()} dismissible />);
     expect(screen.getByTestId("supervisor-setup-banner")).toHaveAttribute("data-kind", "cutover");
 
-    rerender(<SupervisorSetupBanner surface="desktop" status={status("enable_engine")} actions={actions()} dismissible />);
+    rerender(<SupervisorSetupBanner surface="desktop" status={status("create_owner")} actions={actions()} dismissible />);
     expect(screen.queryByTestId("supervisor-setup-banner")).toBeNull();
   });
 
@@ -163,8 +161,8 @@ describe("SupervisorSetupBanner", () => {
   });
 
   it("ignores dismissal where it is not dismissible", () => {
-    localStorage.setItem("ferryx.supervisor.setupBannerDismissed", JSON.stringify(["enable_engine"]));
-    render(<SupervisorSetupBanner surface="phone" status={status("enable_engine")} actions={actions()} />);
+    localStorage.setItem("ferryx.supervisor.setupBannerDismissed", JSON.stringify(["create_owner"]));
+    render(<SupervisorSetupBanner surface="phone" status={status("create_owner")} actions={actions()} />);
     expect(screen.getByTestId("supervisor-setup-banner")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Not now" })).toBeNull();
   });

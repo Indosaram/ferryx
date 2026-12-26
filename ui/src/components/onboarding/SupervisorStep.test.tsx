@@ -23,12 +23,7 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 }));
 
 const setup = (nextAction: string) => ({
-  engineEnabled: nextAction !== "enable_engine",
-  engineInstalled: true,
-  engineState: nextAction === "none" ? "ready" : "absent",
-  engineFault: null,
-  missingCapabilities: [],
-  restartRequired: false,
+  core: { harness: "codex", available: true, reason: null, fallback: null },
   owner: null,
   projects: 0,
   intake: { unifiedOpen: false, legacy: "open", origin: "upgrade", legacyHistory: true },
@@ -131,7 +126,7 @@ afterEach(() => {
 
 describe("SupervisorStep harness discovery", () => {
   it("lists discovered CLIs with logos and key readiness, and registers one in a click", async () => {
-    daemon("enable_engine");
+    daemon("create_owner");
     const { fake, client } = chatWith(found([claude, codex, opencode]));
     const { onReady } = await renderStep({ chat: client });
 
@@ -182,7 +177,7 @@ describe("SupervisorStep harness discovery", () => {
   });
 
   it("never asks for a key: no password field and no input labelled for a key, token or secret", async () => {
-    daemon("enable_engine");
+    daemon("create_owner");
     const { client } = chatWith(found([opencode]));
     const { container } = await renderStep({ chat: client });
     await screen.findByTestId("onboarding-harness-none");
@@ -199,7 +194,7 @@ describe("SupervisorStep harness discovery", () => {
   });
 
   it("offers install hints and a custom command when no CLI is found", async () => {
-    daemon("enable_engine");
+    daemon("create_owner");
     const { fake, client } = chatWith(found([{ ...claude, available: false, resolvedPath: null }, opencode]));
     const { onReady } = await renderStep({ chat: client });
 
@@ -253,7 +248,7 @@ describe("SupervisorStep harness discovery", () => {
   });
 
   it("says the holder is unreachable when discovery is refused, and keeps the setup step", async () => {
-    daemon("enable_engine", { role: "standby", holderLabel: "Studio" });
+    daemon("create_owner", { role: "standby", holderLabel: "Studio" });
     const refused: ChatResult<HarnessDiscovery> = {
       ok: false,
       error: { code: SUPERVISOR_STANDBY, message: "held elsewhere", status: null, holderMachineId: "m-holder", holderLabel: "Studio" },
@@ -268,7 +263,7 @@ describe("SupervisorStep harness discovery", () => {
   });
 
   it("shows a refused registration by its code and does not report ready", async () => {
-    daemon("enable_engine");
+    daemon("create_owner");
     const { fake, client } = chatWith(found([claude]));
     const { onReady } = await renderStep({ chat: client });
     await screen.findByTestId("onboarding-harness-claude");

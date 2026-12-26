@@ -23,7 +23,6 @@ pub mod brief;
 pub mod cli;
 pub mod deliver;
 pub mod handle;
-pub mod instructions;
 pub mod runner;
 pub mod store;
 pub mod tools;

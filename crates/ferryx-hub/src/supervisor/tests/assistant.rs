@@ -1,6 +1,6 @@
 //! The project assistant end to end (supervisor-project-assistant todo 11): scenarios S1-S10
 //! over the real store, digest, wake loop, record directives, speak policy, owner closes and
-//! brief windows, on the scripted engine with a fake fleet, a fixed PR lane and injected time.
+//! brief windows, on the core over a scripted harness with a fake fleet, a fixed PR lane and injected time.
 //! Times are 2026-12-15 UTC; the owner is in Seoul (the test default), so 01:00Z is 10:00 local,
 //! inside active hours, and the extra brief windows are 04:00Z (13:00) and 08:00Z (17:00).
 use std::future::Future;
@@ -12,19 +12,20 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use crate::agent_control::RecordingControl;
-use crate::chat::telegram::{parse_update, Conversation, Engine, Telegram};
-use crate::error::{HubError, Result as HubResult};
-use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness, Script};
-use crate::meta::mhc_supervisor::{FleetSource, MhcSupervisor, SessionTools};
+use crate::chat::owner_turn::{Conversation, Engine};
+use crate::chat::telegram::{parse_update, Telegram};
+use crate::error::HubError;
 use crate::secretary::watch::tests::FakeProbe;
 use crate::secretary::{runner, BriefTarget, Deps, Settings};
-use crate::supervisor::app_work::SUPERVISOR_TOOL_NOT_ALLOWED;
 use crate::supervisor::assistant::{
-    self, AssistantBrief, AssistantLoop, AssistantWorkTools, Outcome, BRIEF_TAG, WAKE_TAG,
+    self, AssistantBrief, AssistantLoop, Outcome, BRIEF_TAG, WAKE_TAG,
 };
-use crate::supervisor::panel_contract::{FleetSession, SessionControl, SessionRef};
+use crate::supervisor::core_agent::AgentCore;
+use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
+use crate::supervisor::panel_contract::FleetSession;
 use crate::supervisor::pr_lane::{CheckState, PrLane, PrLaneKind, PullRequest};
 use crate::supervisor::project_record::{self, Kind, BLOCK_HEADER, PICTURE_HEADER};
+use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::system_work::tests::owner_pool;
 use crate::supervisor::{settings, SupervisorRuntime};
 
@@ -88,104 +89,45 @@ fn session(id: &str, state: &str, branch: &str) -> FleetSession {
     .unwrap()
 }
 
-#[derive(Default)]
-struct Control(Mutex<Vec<String>>);
-
-impl Control {
-    fn calls(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl SessionControl for Control {
-    async fn stop(&self, session: &SessionRef) -> HubResult<()> {
-        self.0.lock().unwrap().push(format!("stop {session}"));
-        Ok(())
-    }
-
-    async fn send(&self, session: &SessionRef, text: &str) -> HubResult<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("send {session} {text}"));
-        Ok(())
-    }
-
-    async fn answer(
-        &self,
-        session: &SessionRef,
-        prompt_id: &str,
-        _screen_revision: Option<&str>,
-        option_index: usize,
-    ) -> HubResult<Option<String>> {
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("answer {session} {prompt_id} {option_index}"));
-        Ok(None)
-    }
-
-    async fn read_tail(&self, session: &SessionRef, lines: usize) -> HubResult<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("read {session} {lines}"));
-        Ok("tail".to_owned())
-    }
-}
-
 struct Rig {
     pool: SqlitePool,
     project: String,
-    harness: Harness,
-    supervisor: MhcSupervisor,
+    host: Arc<FakeCoreHost>,
+    core: Arc<AgentCore>,
+    /// The core's data folder, held for the rig's life.
+    _data: DataDir,
     fleet: Arc<Fleet>,
     prs: Arc<Mutex<Option<PrLane>>>,
-    control: Arc<Control>,
     assistant: AssistantLoop,
-    /// The secretary's dependencies with the Projects section on the same engine.
+    /// The secretary's dependencies with the Projects section on the same core.
     deps: Deps,
 }
 
 /// An enabled supervisor with the ferryx project and one working session s1 on `main`, wired as
-/// the hub wires it: one scripted engine serving the wake loop, the brief windows and owner
-/// turns; its assistant-scope tool calls reach [`AssistantWorkTools`] with the session tools; the
-/// usage sink and the fleet give owner turns their Project picture.
-async fn rig(tag: &str) -> Rig {
+/// the hub wires it: one core on a scripted harness serving the wake loop, the brief windows and
+/// owner turns.
+async fn rig() -> Rig {
     let pool = owner_pool().await;
     settings::set_enabled(&pool, true, HOME).await.unwrap();
     let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
         .fetch_one(&pool)
         .await
         .unwrap();
-    let harness = Harness::new(tag, all_capabilities());
-    let supervisor = harness.supervisor();
-    let runtime = SupervisorRuntime::of_test_thread();
+    let (core, host, data) = fake_core_host::core(&pool).await;
     let fleet = Arc::new(Fleet::default());
     fleet.set(vec![session("s1", "working", "main")]);
-    let control = Arc::new(Control::default());
-    let sessions = SessionTools::new(control.clone(), fleet.clone());
-    supervisor.set_work_handler(
-        Arc::new(
-            AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime))
-                .with_sessions(Arc::new(sessions)),
-        ),
-        Arc::clone(&runtime),
-    );
-    supervisor.set_usage_sink(pool.clone(), runtime).await;
-    supervisor.set_fleet(fleet.clone());
+    core.set_fleet(fleet.clone());
     let prs: Arc<Mutex<Option<PrLane>>> = Arc::default();
     let lane = Arc::clone(&prs);
     let assistant = AssistantLoop::new(
         pool.clone(),
-        supervisor.clone(),
+        core.clone(),
         fleet.clone(),
         Arc::new(move || lane.lock().unwrap().clone()),
         Some(HOME.to_owned()),
         None,
     );
-    let brief = AssistantBrief::new(pool.clone(), supervisor.clone(), Some(HOME.to_owned()));
+    let brief = AssistantBrief::new(pool.clone(), core.clone(), Some(HOME.to_owned()));
     let deps = Deps {
         probe: Arc::new(FakeProbe::default()),
         projects: Some(Arc::new(brief)),
@@ -194,11 +136,11 @@ async fn rig(tag: &str) -> Rig {
     Rig {
         pool,
         project,
-        harness,
-        supervisor,
+        host,
+        core,
+        _data: data,
         fleet,
         prs,
-        control,
         assistant,
         deps,
     }
@@ -206,9 +148,7 @@ async fn rig(tag: &str) -> Rig {
 
 impl Rig {
     fn wake_reply(&self, reply: &str) {
-        self.harness
-            .peer
-            .script(WAKE_TAG, Script::Reply(reply.to_owned()));
+        self.host.reply(WAKE_TAG, reply);
     }
 
     async fn tick(&self, now: DateTime<Utc>) -> Option<i64> {
@@ -232,7 +172,7 @@ impl Rig {
 
     /// The owner's Telegram chat `chat` (also his user id) on this rig's engine.
     fn telegram(&self, chat: i64) -> Telegram {
-        let engine: Arc<dyn Conversation> = Arc::new(self.supervisor.clone());
+        let engine: Arc<dyn Conversation> = self.core.clone();
         Telegram::new(
             self.pool.clone(),
             Arc::new(RecordingControl::default()),
@@ -263,20 +203,11 @@ fn private(chat: i64, message_id: i64, text: &str) -> Value {
         "chat": {"id": chat, "type": "private"}, "from": {"id": chat, "is_bot": false}}})
 }
 
-fn prompts(harness: &Harness) -> Vec<String> {
-    harness
-        .peer
-        .of_type("prompt")
-        .into_iter()
-        .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
-        .collect()
-}
-
-fn tagged(harness: &Harness, tag: &str) -> Vec<String> {
-    prompts(harness)
-        .into_iter()
-        .filter(|prompt| prompt.starts_with(tag))
-        .collect()
+/// The messages the core was asked to answer whose turn is tagged `tag`.
+fn tagged(host: &FakeCoreHost, tag: &str) -> Vec<String> {
+    let mut messages = host.messages();
+    messages.retain(|message| message.contains(tag));
+    messages
 }
 
 async fn app_lines(pool: &SqlitePool) -> Vec<String> {
@@ -361,14 +292,14 @@ async fn wake_on_waiting(rig: &Rig) -> i64 {
 /// windows pass.
 #[tokio::test]
 async fn s1_a_quiet_day_costs_no_model_call_and_sends_nothing() {
-    let rig = rig("assistant-e2e-s1").await;
+    let rig = rig().await;
     rig.wake_reply("NO_REPLY");
     let start = at(1, 0);
     let mut ageing = session("s1", "working", "main");
     ageing.state_since_ms = Some((start - TimeDelta::hours(5)).timestamp_millis());
     rig.fleet.set(vec![ageing]);
     rig.tick(start).await.expect("the first look wakes once");
-    assert_eq!(prompts(&rig.harness).len(), 1);
+    assert_eq!(rig.host.messages().len(), 1);
     let settings = windows_only();
     for minute in 1..=1440 {
         let now = start + TimeDelta::minutes(minute);
@@ -376,7 +307,7 @@ async fn s1_a_quiet_day_costs_no_model_call_and_sends_nothing() {
         rig.brief_tick(&settings, now).await;
     }
     assert_eq!(
-        prompts(&rig.harness).len(),
+        rig.host.messages().len(),
         1,
         "1,440 quiet ticks and two brief windows cost no prompt"
     );
@@ -398,14 +329,14 @@ async fn s1_a_quiet_day_costs_no_model_call_and_sends_nothing() {
     // The loop was live all along: the first change wakes it.
     rig.fleet.set(vec![session("s1", "waiting", "main")]);
     assert!(rig.tick(start + TimeDelta::minutes(1441)).await.is_some());
-    assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2);
+    assert_eq!(tagged(&rig.host, WAKE_TAG).len(), 2);
 }
 
 /// S1, with one open blocker: two quiet days of one-minute ticks and four brief windows ask about
 /// the blocker once, at the first window, and never again while nothing changes.
 #[tokio::test]
 async fn s1_a_standing_blocker_is_briefed_once_on_quiet_days() {
-    let rig = rig("assistant-e2e-s1-blocker").await;
+    let rig = rig().await;
     wake_on_waiting(&rig).await;
     assert_eq!(app_lines(&rig.pool).await, [BLOCKER]);
     let settings = windows_only();
@@ -415,7 +346,7 @@ async fn s1_a_standing_blocker_is_briefed_once_on_quiet_days() {
         assert_eq!(rig.tick(now).await, None, "{now}");
         rig.brief_tick(&settings, now).await;
     }
-    let briefs = tagged(&rig.harness, BRIEF_TAG);
+    let briefs = tagged(&rig.host, BRIEF_TAG);
     assert_eq!(briefs.len(), 1, "{briefs:?}");
     assert!(
         briefs[0].starts_with("[PROJECT_BRIEF]\nWindow: 13:00 brief\n"),
@@ -423,7 +354,7 @@ async fn s1_a_standing_blocker_is_briefed_once_on_quiet_days() {
         briefs[0]
     );
     assert!(briefs[0].contains("R1 [blocker|observed|"), "{}", briefs[0]);
-    assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2, "no wake either");
+    assert_eq!(tagged(&rig.host, WAKE_TAG).len(), 2, "no wake either");
     let lines = app_lines(&rig.pool).await;
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
@@ -437,11 +368,9 @@ async fn s1_a_standing_blocker_is_briefed_once_on_quiet_days() {
 /// never again while nothing changes; no Projects section is sent.
 #[tokio::test]
 async fn s1_a_standing_blocker_answered_with_silence_is_asked_once_per_brief_kind() {
-    let rig = rig("assistant-e2e-s1-silent-blocker").await;
+    let rig = rig().await;
     wake_on_waiting(&rig).await;
-    rig.harness
-        .peer
-        .script(BRIEF_TAG, Script::Reply("NO_REPLY".to_owned()));
+    rig.host.reply(BRIEF_TAG, "NO_REPLY");
     let settings = Settings {
         away_enabled: false,
         brief_target: BriefTarget::App,
@@ -453,7 +382,7 @@ async fn s1_a_standing_blocker_answered_with_silence_is_asked_once_per_brief_kin
         assert_eq!(rig.tick(now).await, None, "{now}");
         rig.brief_tick(&settings, now).await;
     }
-    let briefs = tagged(&rig.harness, BRIEF_TAG);
+    let briefs = tagged(&rig.host, BRIEF_TAG);
     assert_eq!(briefs.len(), 2, "{briefs:?}");
     for window in ["morning", "13:00"] {
         let asked = briefs
@@ -468,7 +397,7 @@ async fn s1_a_standing_blocker_answered_with_silence_is_asked_once_per_brief_kin
             .all(|brief| brief.contains("R1 [blocker|observed|")),
         "{briefs:?}"
     );
-    assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2, "no wake either");
+    assert_eq!(tagged(&rig.host, WAKE_TAG).len(), 2, "no wake either");
     let lines = app_lines(&rig.pool).await;
     assert_eq!(lines[0], BLOCKER, "{lines:?}");
     assert!(lines.len() > 1, "the morning briefs still go: {lines:?}");
@@ -484,17 +413,15 @@ async fn s1_a_standing_blocker_answered_with_silence_is_asked_once_per_brief_kin
 /// prompt, counts as briefed, and the following windows ask and send nothing.
 #[tokio::test]
 async fn s8_a_held_opportunity_answered_with_silence_is_asked_once() {
-    let rig = rig("assistant-e2e-s8-silent").await;
+    let rig = rig().await;
     rig.wake_reply("[opportunity] PR 7 could merge");
     rig.tick(at(1, 0)).await.expect("a wake");
     assert_eq!(held(&rig.pool).await, ["[opportunity] PR 7 could merge"]);
-    rig.harness
-        .peer
-        .script(BRIEF_TAG, Script::Reply("NO_REPLY".to_owned()));
+    rig.host.reply(BRIEF_TAG, "NO_REPLY");
     let settings = windows_only();
     let day = TimeDelta::days(1);
     rig.brief_tick(&settings, one_pm()).await;
-    assert_eq!(tagged(&rig.harness, BRIEF_TAG).len(), 1);
+    assert_eq!(tagged(&rig.host, BRIEF_TAG).len(), 1);
     assert!(held(&rig.pool).await.is_empty(), "briefed, silently");
     for now in [
         one_pm() + TimeDelta::seconds(30),
@@ -505,23 +432,23 @@ async fn s8_a_held_opportunity_answered_with_silence_is_asked_once() {
         rig.brief_tick(&settings, now).await;
     }
     assert_eq!(
-        tagged(&rig.harness, BRIEF_TAG).len(),
+        tagged(&rig.host, BRIEF_TAG).len(),
         1,
         "nothing changed, nothing asked"
     );
     assert!(app_lines(&rig.pool).await.is_empty(), "nothing sent");
-    assert_eq!(prompts(&rig.harness).len(), 2, "one wake, one brief");
+    assert_eq!(rig.host.messages().len(), 2, "one wake, one brief");
 }
 
 /// S2: a session turning to wait for input wakes the project once; the blocker reaches the
 /// owner's app once, without the record block, and is recorded as one open blocker.
 #[tokio::test]
 async fn s2_a_session_waiting_for_input_interrupts_once_and_records_a_blocker() {
-    let rig = rig("assistant-e2e-s2").await;
+    let rig = rig().await;
     let woken = wake_on_waiting(&rig).await;
-    let wakes = tagged(&rig.harness, WAKE_TAG);
+    let wakes = tagged(&rig.host, WAKE_TAG);
     assert_eq!(wakes.len(), 2, "{wakes:?}");
-    assert_eq!(prompts(&rig.harness).len(), 2);
+    assert_eq!(rig.host.messages().len(), 2);
     let wake = &wakes[1];
     eprintln!("QA S2 wake prompt:\n{wake}");
     assert!(wake.contains("| waiting |"), "{wake}");
@@ -568,7 +495,7 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     use crate::supervisor::project_record::{owner_turn_message, CloseReason};
 
     const CHAT: i64 = 4301;
-    let rig = rig("assistant-e2e-s3").await;
+    let rig = rig().await;
     wake_on_waiting(&rig).await;
     let open = project_record::open_entries(&rig.pool, &rig.project)
         .await
@@ -586,14 +513,17 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     let telegram = rig.telegram(CHAT);
     let update = parse_update(&forward).unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let quoted: Vec<String> = prompts(&rig.harness)
+    let quoted: Vec<String> = rig
+        .host
+        .messages()
         .into_iter()
         .filter(|prompt| prompt.contains(dismiss))
         .collect();
     assert!(!quoted.is_empty(), "the forwarded turn reached the engine");
     assert!(quoted[0].contains(&format!("> {dismiss}")), "{quoted:?}");
     assert!(
-        prompts(&rig.harness)
+        rig.host
+            .messages()
             .iter()
             .all(|prompt| !prompt.contains("Owner closed")),
         "no turn was told of a close"
@@ -637,7 +567,7 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     rig.wake_reply(&blocker_with_record());
     rig.fleet.set(vec![session("s1", "waiting", "main")]);
     let again = rig.tick(at(2, 10)).await.expect("the same finding's wake");
-    let wakes = tagged(&rig.harness, WAKE_TAG);
+    let wakes = tagged(&rig.host, WAKE_TAG);
     assert_eq!(wakes.len(), 4, "{wakes:?}");
     let last = assistant::last_wake(&rig.pool, &rig.project)
         .await
@@ -666,7 +596,7 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     );
     // So the 13:00 window has nothing to raise: no Projects prompt, nothing sent.
     rig.brief_tick(&windows_only(), one_pm()).await;
-    assert!(tagged(&rig.harness, BRIEF_TAG).is_empty());
+    assert!(tagged(&rig.host, BRIEF_TAG).is_empty());
     assert_eq!(app_lines(&rig.pool).await, [BLOCKER]);
 
     // Positive control for the Telegram gate: the owner's own Telegram words close an item.
@@ -687,7 +617,8 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     as_standby(telegram.handle_update(update)).await.unwrap();
     let told = format!("Owner closed R{risk} (declined).");
     assert!(
-        prompts(&rig.harness)
+        rig.host
+            .messages()
             .iter()
             .any(|prompt| prompt.contains(&told) && prompt.ends_with(&own_words)),
         "the owner's Telegram turn is told what closed"
@@ -707,7 +638,7 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
 #[tokio::test]
 async fn s4_two_sessions_on_one_branch_are_a_fact_and_the_risk_is_delivered() {
     const RISK: &str = "[risk] session:host-a/s1 and session:host-a/s2 both work on branch main";
-    let rig = rig("assistant-e2e-s4").await;
+    let rig = rig().await;
     rig.wake_reply("NO_REPLY");
     rig.tick(at(1, 0)).await.expect("the first look");
     let mut second = session("s2", "working", "main");
@@ -716,7 +647,7 @@ async fn s4_two_sessions_on_one_branch_are_a_fact_and_the_risk_is_delivered() {
     rig.fleet.set(both);
     rig.wake_reply(RISK);
     rig.tick(at(1, 10)).await.expect("a second session");
-    let wakes = tagged(&rig.harness, WAKE_TAG);
+    let wakes = tagged(&rig.host, WAKE_TAG);
     assert_eq!(wakes.len(), 2, "{wakes:?}");
     let fact = "- same branch in 2 sessions: main";
     assert!(!wakes[0].contains(fact), "{}", wakes[0]);
@@ -787,14 +718,14 @@ fn pr_lane(number: u64, head: &str, checks: CheckState) -> PrLane {
 /// live facts.
 #[tokio::test]
 async fn s5_a_failing_pr_check_is_a_fact_in_the_wake() {
-    let rig = rig("assistant-e2e-s5").await;
+    let rig = rig().await;
     rig.wake_reply("NO_REPLY");
     open_lane_pr(&rig.pool, 7, "feat/x").await;
     *rig.prs.lock().unwrap() = Some(pr_lane(7, "feat/x", CheckState::Success));
     rig.tick(at(1, 0)).await.expect("the first look");
     *rig.prs.lock().unwrap() = Some(pr_lane(7, "feat/x", CheckState::Failure));
     rig.tick(at(1, 10)).await.expect("the red check wakes it");
-    let wakes = tagged(&rig.harness, WAKE_TAG);
+    let wakes = tagged(&rig.host, WAKE_TAG);
     assert_eq!(wakes.len(), 2, "{wakes:?}");
     let pr = "- example/ferryx#7 PR 7 | head feat/x | checks";
     assert!(
@@ -813,65 +744,20 @@ async fn s5_a_failing_pr_check_is_a_fact_in_the_wake() {
     );
 }
 
-/// S6: an assistant turn that calls send_to_session is refused and the session is never typed
-/// into; the same wiring does serve a read, so the refusal is the scope's, not a missing tool.
-#[tokio::test]
-async fn s6_an_assistant_turn_cannot_send_to_a_session() {
-    let rig = rig("assistant-e2e-s6").await;
-    rig.fleet.set(vec![session("s1", "waiting", "main")]);
-    let send = Script::Work {
-        action: "send_to_session".into(),
-        payload: json!({"sessionRef": "host-a:s1", "text": "continue"}),
-    };
-    rig.harness.peer.script(WAKE_TAG, send);
-    let woken = rig.tick(at(1, 0)).await.expect("a wake");
-    let replies = rig.harness.peer.of_type("extension_request");
-    let work: Vec<&Value> = replies
-        .iter()
-        .filter(|reply| reply["data"]["requestId"] == "scripted-1")
-        .collect();
-    assert_eq!(work.len(), 1, "{replies:?}");
-    eprintln!("QA S6 work reply: {}", work[0]["data"]);
-    assert_eq!(work[0]["data"]["ok"], false);
-    assert_eq!(
-        work[0]["data"]["error"]["code"],
-        SUPERVISOR_TOOL_NOT_ALLOWED
-    );
-    assert!(rig.control.calls().is_empty(), "{:?}", rig.control.calls());
-    let last = assistant::last_wake(&rig.pool, &rig.project)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(last.id, woken);
-    assert!(last.finished_at.is_some());
-    assert_ne!(last.outcome, Some(Outcome::Failed));
-    assert!(app_lines(&rig.pool).await.is_empty(), "no interrupt");
-
-    let read = Script::Work {
-        action: "read_session".into(),
-        payload: json!({"sessionRef": "host-a:s1"}),
-    };
-    rig.harness.peer.script(WAKE_TAG, read);
-    rig.fleet.set(vec![session("s1", "working", "main")]);
-    rig.tick(at(1, 10)).await.expect("a second wake");
-    let calls = rig.control.calls();
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    assert!(calls[0].starts_with("read host-a:s1"), "{calls:?}");
-    assert!(calls.iter().all(|call| !call.starts_with("send")));
-}
-
 /// S7: an owner message naming the project reaches the engine with the Project picture: live
 /// facts first, then the record labelled as notes; a message naming no project gets none.
 #[tokio::test]
 async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     const CHAT: i64 = 4307;
-    let rig = rig("assistant-e2e-s7").await;
+    let rig = rig().await;
     wake_on_waiting(&rig).await;
     let telegram = rig.telegram(CHAT);
     let ask = "ferryx 지금 어디까지 됐어?";
     let update = parse_update(&private(CHAT, 1, ask)).unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let asked: Vec<String> = prompts(&rig.harness)
+    let asked: Vec<String> = rig
+        .host
+        .messages()
         .into_iter()
         .filter(|prompt| prompt.ends_with(ask))
         .collect();
@@ -893,7 +779,9 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     let thanks = "고마워";
     let update = parse_update(&private(CHAT, 2, thanks)).unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let plain: Vec<String> = prompts(&rig.harness)
+    let plain: Vec<String> = rig
+        .host
+        .messages()
         .into_iter()
         .filter(|prompt| prompt.ends_with(thanks))
         .collect();
@@ -909,11 +797,30 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     );
 }
 
+#[tokio::test]
+async fn the_recovery_summary_of_a_restart_reaches_the_first_owner_turn_only() {
+    const CHAT: i64 = 4308;
+    const SUMMARY: &str = "RECOVERY-MARKER";
+    let rig = rig().await;
+    crate::lanes::reconcile::persist_lead_recovery_summary(&rig.pool, SUMMARY)
+        .await
+        .unwrap();
+    let telegram = rig.telegram(CHAT);
+    for (id, text) in [(1, "첫 번째 질문"), (2, "두 번째 질문")] {
+        let update = parse_update(&private(CHAT, id, text)).unwrap();
+        as_standby(telegram.handle_update(update)).await.unwrap();
+    }
+    let asked = rig.host.messages();
+    let summarized: Vec<&String> = asked.iter().filter(|m| m.contains(SUMMARY)).collect();
+    assert_eq!(summarized.len(), 1, "{asked:?}");
+    assert!(summarized[0].ends_with("첫 번째 질문"), "{asked:?}");
+}
+
 /// S8: two opportunities a wake held go out in one brief at 13:00 after one [PROJECT_BRIEF]
 /// prompt; the 17:00 window with nothing held asks nothing and sends nothing.
 #[tokio::test]
 async fn s8_a_brief_window_with_two_opportunities_sends_one_brief_and_an_empty_one_nothing() {
-    let rig = rig("assistant-e2e-s8").await;
+    let rig = rig().await;
     rig.wake_reply(
         "[opportunity] PR 7 could merge\n[opportunity] the release notes could ship with it",
     );
@@ -935,14 +842,11 @@ async fn s8_a_brief_window_with_two_opportunities_sends_one_brief_and_an_empty_o
     let settings = windows_only();
     rig.brief_tick(&settings, one_pm() - TimeDelta::seconds(1))
         .await;
-    assert!(
-        tagged(&rig.harness, BRIEF_TAG).is_empty(),
-        "not before 13:00"
-    );
+    assert!(tagged(&rig.host, BRIEF_TAG).is_empty(), "not before 13:00");
     rig.brief_tick(&settings, one_pm()).await;
     rig.brief_tick(&settings, one_pm() + TimeDelta::seconds(30))
         .await;
-    let briefs = tagged(&rig.harness, BRIEF_TAG);
+    let briefs = tagged(&rig.host, BRIEF_TAG);
     assert_eq!(briefs.len(), 1, "{briefs:?}");
     eprintln!("QA S8 brief prompt:\n{}", briefs[0]);
     assert!(
@@ -961,20 +865,16 @@ async fn s8_a_brief_window_with_two_opportunities_sends_one_brief_and_an_empty_o
     rig.brief_tick(&settings, five_pm()).await;
     rig.brief_tick(&settings, five_pm() + TimeDelta::seconds(30))
         .await;
-    assert_eq!(
-        tagged(&rig.harness, BRIEF_TAG).len(),
-        1,
-        "17:00 asks nothing"
-    );
+    assert_eq!(tagged(&rig.host, BRIEF_TAG).len(), 1, "17:00 asks nothing");
     assert_eq!(app_lines(&rig.pool).await.len(), 1, "17:00 sends nothing");
-    assert_eq!(prompts(&rig.harness).len(), 2, "one wake, one brief");
+    assert_eq!(rig.host.messages().len(), 2, "one wake, one brief");
 }
 
 /// S9: a paused supervisor neither wakes nor briefs for 24 hours, however the fleet changes and
 /// though a brief item is held; resumed, the next change wakes it.
 #[tokio::test]
 async fn s9_a_paused_supervisor_does_nothing_for_a_day() {
-    let rig = rig("assistant-e2e-s9").await;
+    let rig = rig().await;
     rig.wake_reply("[opportunity] PR 7 could merge");
     let start = at(1, 0);
     rig.tick(start).await.expect("a wake before the pause");
@@ -992,11 +892,7 @@ async fn s9_a_paused_supervisor_does_nothing_for_a_day() {
         assert_eq!(rig.tick(now).await, None, "{now}");
         rig.brief_tick(&settings, now).await;
     }
-    assert_eq!(
-        prompts(&rig.harness).len(),
-        1,
-        "no wake and no brief prompt"
-    );
+    assert_eq!(rig.host.messages().len(), 1, "no wake and no brief prompt");
     assert_eq!(wake_starts(&rig.pool).await, [start]);
     assert!(app_lines(&rig.pool).await.is_empty());
     assert_eq!(
@@ -1014,8 +910,8 @@ async fn s9_a_paused_supervisor_does_nothing_for_a_day() {
 /// later, and at no other minute; nothing reaches the owner.
 #[tokio::test]
 async fn s10_a_failing_engine_is_retried_after_five_and_fifteen_minutes_only() {
-    let rig = rig("assistant-e2e-s10").await;
-    rig.harness.fail_launches(true);
+    let rig = rig().await;
+    rig.host.fail_runs();
     let start = at(1, 0);
     for minute in 0..35 {
         rig.tick(start + TimeDelta::minutes(minute)).await;
@@ -1036,7 +932,7 @@ async fn s10_a_failing_engine_is_retried_after_five_and_fifteen_minutes_only() {
             .await
             .unwrap();
     assert_eq!(outcomes, vec![Some("failed".to_owned()); 3]);
-    assert!(prompts(&rig.harness).is_empty());
+    assert!(rig.host.messages().is_empty());
     assert!(app_lines(&rig.pool).await.is_empty());
     // The next attempt waits 20 minutes.
     assert!(rig.tick(start + TimeDelta::minutes(35)).await.is_some());
@@ -1051,14 +947,14 @@ async fn s11_a_session_stuck_in_its_state_wakes_the_project_once_per_threshold()
     const STUCK: &str = "[blocker] session:host-a/s1 working an hour, screen unchanged";
     const HOUR: &str = "- in working over 1h: host-a task s1 (host-a:s1)";
     const FOUR: &str = "- in working over 4h: host-a task s1 (host-a:s1)";
-    let rig = rig("assistant-e2e-s11").await;
+    let rig = rig().await;
     let start = at(1, 0);
     let mut stuck = session("s1", "working", "main");
     stuck.state_since_ms = Some(start.timestamp_millis());
     rig.fleet.set(vec![stuck]);
     rig.wake_reply("NO_REPLY");
     rig.tick(start).await.expect("the first look");
-    assert!(!tagged(&rig.harness, WAKE_TAG)[0].contains(" over 1h"));
+    assert!(!tagged(&rig.host, WAKE_TAG)[0].contains(" over 1h"));
     for minute in 1..60 {
         let now = start + TimeDelta::minutes(minute);
         assert_eq!(rig.tick(now).await, None, "{now}");
@@ -1068,7 +964,7 @@ async fn s11_a_session_stuck_in_its_state_wakes_the_project_once_per_threshold()
     rig.tick(start + TimeDelta::hours(1))
         .await
         .expect("an hour in its state wakes the project");
-    let wakes = tagged(&rig.harness, WAKE_TAG);
+    let wakes = tagged(&rig.host, WAKE_TAG);
     assert_eq!(wakes.len(), 2, "{wakes:?}");
     eprintln!("QA S11 wake prompt:\n{}", wakes[1]);
     assert!(
@@ -1084,11 +980,11 @@ async fn s11_a_session_stuck_in_its_state_wakes_the_project_once_per_threshold()
         let now = start + TimeDelta::minutes(minute);
         assert_eq!(rig.tick(now).await, None, "{now}");
     }
-    assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2, "not before 4h");
+    assert_eq!(tagged(&rig.host, WAKE_TAG).len(), 2, "not before 4h");
     rig.tick(start + TimeDelta::hours(4))
         .await
         .expect("four hours in its state wakes it once more");
-    let wakes = tagged(&rig.harness, WAKE_TAG);
+    let wakes = tagged(&rig.host, WAKE_TAG);
     assert_eq!(wakes.len(), 3, "{wakes:?}");
     assert!(wakes[2].contains(&format!("+ {FOUR}")), "{}", wakes[2]);
     assert!(wakes[2].contains(&format!("- {HOUR}")), "{}", wakes[2]);
@@ -1097,7 +993,7 @@ async fn s11_a_session_stuck_in_its_state_wakes_the_project_once_per_threshold()
         assert_eq!(rig.tick(now).await, None, "{now}");
     }
     assert_eq!(
-        prompts(&rig.harness).len(),
+        rig.host.messages().len(),
         3,
         "three wakes in the day, no other prompt"
     );

@@ -423,15 +423,7 @@ pub async fn create_thread(
             if let Some(p) = parent.as_ref() {
                 p.harness_id.clone()
             } else {
-                let all = harness::list_harnesses(pool).await?;
-                all.into_iter()
-                    .find(|h| h.enabled)
-                    .map(|h| h.id)
-                    .ok_or_else(|| {
-                        HubError::message(
-                            "no enabled harness registered; register one via POST /api/supervisor/harnesses",
-                        )
-                    })?
+                harness::core_harness(pool).await?.id
             }
         }
     };
@@ -941,6 +933,13 @@ pub(super) async fn send_turn_for_caller(
         Claim::Inserted(turn) => *turn,
         Claim::Existing(row) => return replay(pool, thread_id, &request_id, *row).await,
     };
+    // The owner's direct commands are answered here, with no harness. A webhook's text and a
+    // delegated child thread's text are not the owner's words.
+    if !is_webhook && thread.parent_thread_id.is_none() {
+        if let Some(reply) = crate::supervisor::owner_commands::handle(pool, &prompt).await {
+            return settle_command(pool, user_turn, &request_id, reply).await;
+        }
+    }
     // The claimed turn runs in its own task, so a caller that goes away (a dropped HTTP
     // connection, a cancelled IPC call) detaches from it instead of stranding it `running`.
     let pool = pool.clone();
@@ -1007,6 +1006,57 @@ pub(super) async fn send_turn_for_caller(
             "INTERNAL",
             format!("the supervisor chat turn stopped before it settled: {join}"),
         ))
+    })
+}
+
+/// Stores the hub's own answer to an owner command as the turn's reply.
+async fn settle_command(
+    pool: &SqlitePool,
+    mut user_turn: SupervisorTurn,
+    request_id: &str,
+    reply: String,
+) -> std::result::Result<SendTurnResult, RequestFailure> {
+    let assistant = SupervisorTurn {
+        turn_id: format!("turn-{}", uuid::Uuid::new_v4()),
+        role: "assistant".to_owned(),
+        content: reply,
+        status: TurnStatus::Completed.as_str().to_owned(),
+        created_at: now_rfc3339(),
+        ..user_turn.clone()
+    };
+    let mut tx = pool.begin_write().await.map_err(storage_failure)?;
+    sqlx::query(
+        "INSERT INTO supervisor_chat_turns
+            (turn_id, thread_id, role, content, status, recalled_memory_ids_json, created_at,
+             request_id)
+         VALUES (?, ?, 'assistant', ?, 'completed', '[]', ?, ?)",
+    )
+    .bind(&assistant.turn_id)
+    .bind(&assistant.thread_id)
+    .bind(&assistant.content)
+    .bind(&assistant.created_at)
+    .bind(request_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(storage_failure)?;
+    sqlx::query("UPDATE supervisor_chat_turns SET status = 'completed' WHERE turn_id = ?")
+        .bind(&user_turn.turn_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_failure)?;
+    tx.commit().await.map_err(storage_failure)?;
+    user_turn.status = TurnStatus::Completed.as_str().to_owned();
+    Ok(SendTurnResult {
+        thread_id: assistant.thread_id.clone(),
+        request_id: request_id.to_owned(),
+        status: TurnStatus::Completed,
+        replayed: false,
+        user_turn,
+        assistant_turn: Some(assistant),
+        stamp: None,
+        error: None,
+        recalled_memories: Vec::new(),
+        session_event_id: None,
     })
 }
 
@@ -1388,15 +1438,8 @@ async fn run_claimed_turn(
         let profile = harness::get_harness(pool, &effective_harness_id)
             .await
             .map_err(hub_failure)?;
-        let retained_mhc = profile.as_ref().is_some_and(|p| {
-            harness::will_use_retained_mhc(
-                p,
-                effective_model.as_deref(),
-                thread.workspace_path.as_deref(),
-                effective_permission,
-                !images.is_empty(),
-            )
-        });
+        // The supervisor's own session already holds the conversation.
+        let retained_mhc = profile.as_ref().is_some_and(|p| p.kind.is_core());
         let harness_switched = prior_rows
             .iter()
             .rev()
@@ -1971,25 +2014,20 @@ mod tests {
         assert!(json.get("effortOverride").is_none());
     }
 
-    /// A send's effort and images reach a Codex-kind harness as `-c model_reasoning_effort` and
-    /// `--image=<file>`; a send over the image limit is refused before any turn is stored.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_send_carries_effort_and_images_to_the_harness_and_limits_are_enforced() {
+    async fn a_send_over_the_image_limit_stores_no_turn() {
         let pool = test_pool().await;
         let memory = test_memory().await;
-        // Prints its arguments, then the bytes of each `--image` file.
-        let script = "printf '%s ' \"$@\"; while [ $# -gt 0 ]; do \
-                      case \"$1\" in --image=*) cat \"${1#--image=}\";; esac; shift; done";
         harness::upsert_harness(
             &pool,
             HarnessUpsert {
-                id: Some("codex-args".to_owned()),
-                name: "Codex args".to_owned(),
-                kind: HarnessKind::Codex,
+                id: Some("sh-limit".to_owned()),
+                name: "Shell".to_owned(),
+                kind: HarnessKind::Custom,
                 command: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
-                default_model: Some("gpt-6-luna".to_owned()),
+                args: vec!["-c".to_owned(), "cat".to_owned()],
+                default_model: None,
                 byok_provider: None,
                 byok_env_var: None,
                 permission_mode: PermissionMode::Supervised,
@@ -2001,54 +2039,33 @@ mod tests {
         let thread = create_thread(
             &pool,
             CreateThreadInput {
-                harness_id: Some("codex-args".to_owned()),
+                harness_id: Some("sh-limit".to_owned()),
                 ..CreateThreadInput::default()
             },
         )
         .await
         .expect("create thread");
-        let send = |attachments: Vec<TurnAttachment>| SendTurnInput {
+        let png = attachment("a.png", "image/png", b"PNG");
+        let input = SendTurnInput {
             request_id: None,
             prompt: "what is this".to_owned(),
             harness_id: None,
             model_override: None,
-            effort_override: Some("high".to_owned()),
+            effort_override: None,
             permission_override: None,
             system_context: None,
             host_id: None,
             timeout_secs: Some(10),
             recall_memories: false,
-            attachments,
+            attachments: vec![png; MAX_TURN_IMAGES + 1],
         };
-
-        let png = attachment("a.png", "image/png", b"PNG");
-        let too_many = vec![png; MAX_TURN_IMAGES + 1];
         let thread_id = thread.thread_id.as_str();
-        let refused = send_turn(&pool, &memory, thread_id, send(too_many), "mac-studio")
+        let refused = send_turn(&pool, &memory, thread_id, input, "mac-studio")
             .await
             .unwrap_err();
         assert_eq!(refused.code, "INVALID_REQUEST");
         let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
         assert!(detail.turns.is_empty(), "a refused send stores no turn");
-
-        let one = vec![attachment("shot.png", "image/png", b"PIXELS")];
-        let res = send_turn(&pool, &memory, thread_id, send(one), "mac-studio")
-            .await
-            .expect("send with an image");
-        assert_eq!(res.status, TurnStatus::Completed, "{:?}", res.error);
-        let reply = res.assistant_turn.expect("assistant turn").content;
-        let flags = "-m gpt-6-luna -c model_reasoning_effort=high -s read-only --image=";
-        assert!(reply.starts_with(flags), "{reply}");
-        assert!(reply.contains("image-1.png"), "{reply}");
-        assert!(reply.ends_with("PIXELS"), "{reply}");
-        // The thread keeps the prompt, not the image.
-        assert_eq!(res.user_turn.content, "what is this");
-        let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
-        assert_eq!(detail.turns.len(), 2);
-        assert!(detail
-            .turns
-            .iter()
-            .all(|turn| turn.request_id.as_deref() == Some(res.request_id.as_str())));
     }
 
     #[cfg(unix)]

@@ -239,11 +239,25 @@ pub fn current_cause() -> Option<CallCause> {
     CALL_CAUSE.try_with(Clone::clone).ok()
 }
 
+tokio::task_local! {
+    static CALL_ROLE: &'static str;
+}
+
+/// Runs `future` with `role` as the role of the one-shot core calls it makes.
+pub async fn with_role<F: std::future::Future>(role: &'static str, future: F) -> F::Output {
+    CALL_ROLE.scope(role, future).await
+}
+
+/// The role the calling task set for its one-shot core calls.
+pub fn current_role() -> Option<&'static str> {
+    CALL_ROLE.try_with(|role| *role).ok()
+}
+
 /// Cause of a call no caller attributed.
 pub const UNATTRIBUTED: &str = "unattributed";
 
-/// Token counts of one call. `None` is unknown: the provider did not report it (the engine
-/// reports an unreported count as zero, so a zero is unknown too). Never summed as zero.
+/// Token counts of one call. `None` is unknown: the harness did not report it. Never summed as
+/// zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
@@ -251,27 +265,11 @@ pub struct TokenUsage {
     pub output: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
+    /// The run's whole usage, which is all a harness reports of a core call.
+    pub total: Option<u64>,
 }
 
-impl TokenUsage {
-    /// Adds one engine `usage` object (`input`, `output`, `cacheRead`, `cacheWrite`); a
-    /// missing or zero field leaves the count as it was.
-    pub fn add_engine_usage(&mut self, usage: &serde_json::Value) {
-        let add = |slot: &mut Option<u64>, key: &str| {
-            if let Some(value) = usage.get(key).and_then(serde_json::Value::as_u64) {
-                if value > 0 {
-                    *slot = Some(slot.unwrap_or(0).saturating_add(value));
-                }
-            }
-        };
-        add(&mut self.input, "input");
-        add(&mut self.output, "output");
-        add(&mut self.cache_read, "cacheRead");
-        add(&mut self.cache_write, "cacheWrite");
-    }
-}
-
-/// One supervisor engine call as recorded in `supervisor_model_calls`.
+/// One core call as recorded in `supervisor_model_calls`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCall {
@@ -284,7 +282,7 @@ pub struct ModelCall {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub usage: TokenUsage,
-    /// `ok` or the typed fault code.
+    /// `ok`, `failed`, `timeout` or `cancelled`.
     pub outcome: String,
     pub ms: u64,
 }
@@ -327,8 +325,8 @@ pub async fn record_call(
         "INSERT INTO supervisor_model_calls(cause, purpose, role, goal_id, goal_revision,
             wake_turn_id, merged_event_ids, prefix_sha256, prefix_bytes, delta_bytes, prompt_bytes,
             provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-            outcome, ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            outcome, ms, created_at, total_tokens)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&call.cause.cause)
     .bind(&call.cause.purpose)
@@ -350,6 +348,7 @@ pub async fn record_call(
     .bind(&call.outcome)
     .bind(i64::try_from(call.ms).unwrap_or(i64::MAX))
     .bind(chrono::Utc::now().to_rfc3339())
+    .bind(to_i64(call.usage.total))
     .execute(pool)
     .await?;
     // A role entering or leaving model failure is logged once; entering it wakes the owner alert
@@ -371,7 +370,7 @@ pub async fn supervisor_calls(
         "SELECT id, cause, purpose, role, goal_id, goal_revision, wake_turn_id, merged_event_ids,
                 prefix_sha256, prefix_bytes, delta_bytes, prompt_bytes, provider, model,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, outcome, ms,
-                created_at
+                created_at, total_tokens
            FROM supervisor_model_calls
           WHERE julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)
           ORDER BY id",
@@ -412,7 +411,7 @@ pub async fn supervisor_calls(
             "promptBytes": row.try_get::<i64, _>(11)?,
             "provider": row.try_get::<Option<String>, _>(12)?,
             "model": row.try_get::<Option<String>, _>(13)?,
-            "usage": {"input": tokens[0], "output": tokens[1], "cacheRead": tokens[2], "cacheWrite": tokens[3]},
+            "usage": {"input": tokens[0], "output": tokens[1], "cacheRead": tokens[2], "cacheWrite": tokens[3], "total": row.try_get::<Option<i64>, _>(21)?},
             "outcome": row.try_get::<String, _>(18)?,
             "ms": row.try_get::<i64, _>(19)?,
             "createdAt": row.try_get::<String, _>(20)?,
@@ -535,9 +534,9 @@ mod tests {
             .events(["goal:c-1:done".to_owned(), "goal:c-2:done".to_owned()]);
         let prompt = with_delta("stable instruction", "goal g-1 evidence");
         let mut known = ModelCall::start("decision", &prompt, Some(cause.clone()));
-        known.usage.add_engine_usage(&serde_json::json!({
-            "input": 120, "output": 30, "cacheRead": 100, "cacheWrite": 0
-        }));
+        known.usage.input = Some(120);
+        known.usage.cache_read = Some(100);
+        known.usage.total = Some(250);
         known.provider = Some("anthropic".into());
         known.model = Some("claude".into());
         known.outcome = "ok".into();
@@ -548,9 +547,6 @@ mod tests {
             ModelCall::start("decision", "no marker", current_cause())
         })
         .await;
-        silent
-            .usage
-            .add_engine_usage(&serde_json::json!({"input": 0, "output": 0}));
         silent.outcome = "ok".into();
         record_call(&pool, &roles, &silent).await.unwrap();
         let unattributed = ModelCall::start("conversation", "x", None);
@@ -571,6 +567,7 @@ mod tests {
         assert_eq!(calls[0]["prefixSha256"], sha256_hex("stable instruction"));
         assert_eq!(calls[0]["usage"]["input"], 120);
         assert_eq!(calls[0]["usage"]["cacheRead"], 100);
+        assert_eq!(calls[0]["usage"]["total"], 250);
         assert!(calls[0]["usage"]["cacheWrite"].is_null());
         assert!(calls[1]["usage"]["input"].is_null());
         assert!(calls[1]["prefixSha256"].is_null());

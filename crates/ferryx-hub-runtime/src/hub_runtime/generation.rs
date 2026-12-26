@@ -6,15 +6,8 @@ pub fn takeover_wait() -> std::time::Duration {
 }
 
 /// Spawns `future` once the previous holder's lease deadline (+5s) has passed on this
-/// machine's monotonic clock, so the Slack socket and backfill and the Discord gateway of a new
-/// holder never overlap the old holder's. The wait is read from the lease now, at spawn.
-#[cfg(any(
-    feature = "hub-slack",
-    feature = "hub-discord",
-    feature = "hub-telegram",
-    test,
-    feature = "test-support"
-))]
+/// machine's monotonic clock, so a messenger's connection (and what runs beside it) of a new
+/// holder never overlaps the old holder's. The wait is read from the lease now, at spawn.
 pub fn spawn_after_takeover<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
@@ -22,114 +15,6 @@ where
 {
     ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
         ferryx_hub::holder::after_takeover(takeover_wait(), future),
-    ))
-}
-
-/// The Discord gateway's spawn: like Slack's, a new holder connects only after the previous
-/// holder's lease deadline (+5s), so two gateways of one bot never run at once.
-#[cfg(any(feature = "hub-discord", test, feature = "test-support"))]
-pub fn spawn_discord_gateway<F>(future: F) -> tokio::task::JoinHandle<F::Output>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    spawn_after_takeover(future)
-}
-
-/// The Telegram connector's spawn: like Discord's, a new holder polls only after the previous
-/// holder's lease deadline (+5s), so two pollers of one bot never run at once (Telegram would
-/// answer one of them with HTTP 409). One per hub generation; the generation's end aborts it.
-#[cfg(any(feature = "hub-telegram", test, feature = "test-support"))]
-pub fn spawn_telegram_poller<F>(future: F) -> tokio::task::JoinHandle<F::Output>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    spawn_after_takeover(future)
-}
-
-/// The owner a hub generation runs the Telegram connector for: only with a bot token and the
-/// owner's numeric user id. Without a token Telegram is simply off (nothing is logged); a
-/// token without an owner is reported by `hub status`.
-#[cfg(any(feature = "hub-telegram", test, feature = "test-support"))]
-pub fn telegram_owner_to_serve(token_present: bool, owner: Option<&str>) -> Option<String> {
-    if !token_present {
-        return None;
-    }
-    owner.and_then(ferryx_hub::config::telegram_owner_from)
-}
-
-#[cfg(any(feature = "hub-telegram", test, feature = "test-support"))]
-pub const TELEGRAM_OWNER_KEY: &str = "FERRYX_HUB_TELEGRAM_OWNER";
-
-/// `config_owner` is the hub config's owner as the daemon opened it.
-pub async fn telegram_setup(config_owner: Option<String>) -> TelegramSetup {
-    #[cfg(feature = "hub-telegram")]
-    {
-        ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
-            TelegramSetup {
-                // A withheld token is still configured: the connector waits for the gate.
-                token: ferryx_hub::chat::telegram::bot_token().is_some()
-                    || ferryx_hub::config::configured_secret(ferryx_hub::chat::telegram::TOKEN_KEY)
-                        .is_some(),
-                owner: telegram_owner_now(
-                    // The daemon environment names the owner of `default` alone.
-                    ferryx_hub::hub_env::process_setting(TELEGRAM_OWNER_KEY),
-                    &ferryx_hub::hub_env::read_file_env(),
-                    config_owner.as_deref(),
-                ),
-            }
-        }))
-        .await
-        .unwrap_or_default()
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = config_owner;
-        TelegramSetup::default()
-    }
-}
-
-/// The owner id in the order the hub config reads it: the daemon environment, then the hub env
-/// file as it is on disk now, then the config the daemon opened with. Only a numeric id counts.
-#[cfg(any(feature = "hub-telegram", test, feature = "test-support"))]
-pub fn telegram_owner_now(
-    process: Option<String>,
-    file: &std::collections::BTreeMap<String, String>,
-    config: Option<&str>,
-) -> Option<String> {
-    process
-        .as_deref()
-        .and_then(ferryx_hub::config::telegram_owner_from)
-        .or_else(|| {
-            file.get(TELEGRAM_OWNER_KEY)
-                .and_then(|id| ferryx_hub::config::telegram_owner_from(id))
-        })
-        .or_else(|| config.and_then(ferryx_hub::config::telegram_owner_from))
-}
-
-/// The Telegram connector a hub generation serves with `setup`, or none: without a token
-/// nothing is built and nothing is logged; a token without an owner is warned about once per
-/// generation (and reported by `hub status`).
-#[cfg(feature = "hub-telegram")]
-pub fn telegram_connector(
-    launch: &HubLaunch,
-    setup: &TelegramSetup,
-) -> Option<ferryx_hub::chat::telegram::Telegram> {
-    let Some(owner) = telegram_owner_to_serve(setup.token, setup.owner.as_deref()) else {
-        if setup.token {
-            tracing::warn!(
-                "a Telegram bot token is set but FERRYX_HUB_TELEGRAM_OWNER is not; the Telegram connector stays off"
-            );
-        }
-        return None;
-    };
-    let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
-    Some(ferryx_hub::chat::telegram::Telegram::new(
-        launch.hub.pool.clone(),
-        control,
-        &owner,
-        ferryx_hub::chat::telegram::Engine::Installed,
     ))
 }
 
@@ -141,17 +26,35 @@ pub fn generation_runtime() -> Arc<ferryx_hub::supervisor::SupervisorRuntime> {
     slot_get(&SUPERVISOR_RUNTIME).unwrap_or_else(ferryx_hub::supervisor::SupervisorRuntime::current)
 }
 
+/// What every messenger of the adapter table connects with.
+pub(super) fn listen_context(launch: &HubLaunch) -> ferryx_hub::chat::adapter::ListenContext {
+    let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
+    ferryx_hub::chat::adapter::ListenContext {
+        pool: launch.hub.pool.clone(),
+        control,
+        config: launch.config.clone(),
+        #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
+        profiles: launch.profiles.clone(),
+        #[cfg(not(any(feature = "hub-slack", feature = "hub-discord")))]
+        profiles: Default::default(),
+        #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
+        meta_session_id: launch.meta_session_id.clone(),
+        #[cfg(not(any(feature = "hub-slack", feature = "hub-discord")))]
+        meta_session_id: String::new(),
+    }
+}
+
+const KIBITZER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const BRIEF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
 impl Generation {
     /// Aborts the generation's tasks and waits for them to end, so a following start
     /// reconciles only after the predecessor dispatcher stopped. On every platform: a setup
     /// restart, a lease stand-down and `hub stop` end the generation before the next starts.
     /// Once its tasks ended, what it installed for the process goes with it: the paired-lane
-    /// transport, the dispatcher's fence gate, the Slack turn config and its supervisor runtime as
-    /// the requests' one.
+    /// transport, the dispatcher's fence gate, what its messengers installed and its supervisor
+    /// runtime as the requests' one.
     pub async fn end(self) {
-        if let Some(mhc) = &self.mhc_supervisor {
-            mhc.begin_stop();
-        }
         self.supervisor.cancel_generation();
         let cancelled = ferryx_hub::supervisor_chat::cancel::cancel_all_active();
         if !ferryx_hub::supervisor_chat::drain_in_flight_turns(std::time::Duration::from_secs(5))
@@ -180,25 +83,14 @@ impl Generation {
         }
         #[cfg(feature = "hub-discord")]
         ferryx_hub::discord_voice::end_calls().await;
-        #[cfg(feature = "hub-slack")]
-        if let Some(mine) = &self.installed.slack_turns {
-            ferryx_hub::chat::slack_turn::clear_if(mine);
-        }
+        // Dropping them withdraws what the messengers' connections installed.
+        drop(self.installed.connections);
         if slot_get(&SUPERVISOR_RUNTIME).is_some_and(|current| current.id() == self.supervisor.id())
         {
             slot_set(&SUPERVISOR_RUNTIME, None);
         }
         ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
-        if let Some(mhc) = self.mhc_supervisor {
-            if tokio::time::timeout(std::time::Duration::from_secs(2), mhc.stop_engine())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    "mhc supervisor engine did not finish stopping within 2s during generation teardown"
-                );
-            }
-        }
+        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
     }
 }
 
@@ -212,6 +104,7 @@ pub fn spawn_supervisor_dispatcher(
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     idle: Arc<ferryx_hub::supervisor::receipts::IdleLedger>,
     mut converted: tokio::sync::watch::Receiver<bool>,
+    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     // Each generation is one holder term: its fence reaches every daemon before a dispatch.
     let fence_gate = crate::agent_control::fence::dispatcher_fence_gate(
@@ -219,7 +112,7 @@ pub fn spawn_supervisor_dispatcher(
         launch.bridge.gateway.clone(),
     );
     slot_set(&FENCE_GATE, Some(Arc::clone(&fence_gate)));
-    let dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
+    let mut dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
         launch.hub.pool.clone(),
         Arc::clone(supervisor),
         launch.bridge.clone(),
@@ -228,9 +121,20 @@ pub fn spawn_supervisor_dispatcher(
     )
     .with_idle_ledger(idle)
     .with_fence_gate(fence_gate)
-    .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe {
-        gateway: launch.bridge.gateway.clone(),
-    }));
+    .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe));
+    // Without a harness host, goals keep launching in panes.
+    if let Some(host) = agent_host {
+        let mut queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
+            launch.hub.pool.clone(),
+            Arc::clone(supervisor),
+            host,
+        );
+        if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
+            queue = queue.with_prompt_gate(autonomy.gate());
+        }
+        ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
+        dispatcher = dispatcher.with_run_queue(queue);
+    }
     // Lanes on a paired host are launched, checked and overseen through that host.
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
     let wake = supervisor.dispatch_wake();
@@ -252,6 +156,7 @@ pub fn spawn_supervisor_wakes(
     launch: &HubLaunch,
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     judge_pool: ferryx_hub::goals::SqlitePool,
+    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     // Settled runs are verified from their durable receipts: the deterministic state moves,
@@ -262,13 +167,16 @@ pub fn spawn_supervisor_wakes(
         ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
             .with_pool(judge_pool),
     );
-    let driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
+    let mut driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
         pool.clone(),
         Arc::clone(supervisor),
         judge,
         launch.bridge.clone(),
         ferryx_hub::agent_control::LOCAL_HOST_ID,
     );
+    if let Some(host) = agent_host {
+        driver = driver.with_agent_host(host);
+    }
     let handler = std::sync::Arc::new(ferryx_hub::supervisor::completion::CompletionHandler::new(
         pool.clone(),
         driver,
@@ -619,13 +527,40 @@ pub async fn spawn_generation(
         }
         conversion_done.send_replace(true);
     })));
+    // The harness host and the core conversation on it; a hub that cannot start them still runs,
+    // and the core watchdog tells the owner.
+    let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
+    let agent_host = match ferryx_hub::supervisor::core_agent::start(
+        &launch.hub.pool,
+        &data_dir,
+        Arc::clone(&supervisor),
+        Some(Arc::new(super::orchestration::StoredAccounts)),
+    )
+    .await
+    {
+        Ok(host) => {
+            // An owner message that names a project gets its Project picture, live sessions
+            // read from this computer and the paired hosts.
+            if let Some(core) = ferryx_hub::supervisor::core_agent::installed() {
+                core.set_fleet(Arc::new(panel_autonomy::FullFleet {
+                    state: Arc::clone(launch.server.remote_state()),
+                }));
+            }
+            super::install_orchestration_host(Arc::clone(&host));
+            Some(host)
+        }
+        Err(error) => {
+            tracing::error!(%error, "the supervisor core did not start");
+            None
+        }
+    };
     tasks.push(spawn_supervisor_dispatcher(
         launch,
         &supervisor,
         idle,
         converted,
+        agent_host.clone(),
     ));
-    #[cfg_attr(not(feature = "hub-slack"), allow(unused_mut))]
     let mut installed = Installed {
         paired: ferryx_hub::paired_lane::installed_host(),
         fence_gate: slot_get(&FENCE_GATE),
@@ -640,6 +575,7 @@ pub async fn spawn_generation(
         launch,
         &supervisor,
         launch.hub.pool.clone(),
+        agent_host,
     ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
@@ -683,81 +619,6 @@ pub async fn spawn_generation(
             }
         }),
     ));
-    // Each Slack turn owns a short-lived mhc stdio RPC child. There is no shared
-    // app-server, token file, readiness probe, or supervisor restart loop.
-    #[cfg(feature = "hub-slack")]
-    if !launch.config.supervisor_pane
-        && !matches!(
-            ferryx_hub::hub_env::var("FERRYX_HUB_SLACK_TURNS")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "off" | "false" | "no")
-        )
-    {
-        let owner = launch.config.owner_slack_id.clone();
-        // mhc_bin and from_env read the hub env file, and from_env creates the Slack workspace
-        // root: off the async runtime threads.
-        let armed = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
-            move || {
-                let binary = ferryx_hub::meta::supervisor::mhc_bin();
-                let config = ferryx_hub::chat::slack_turn::SlackTurnConfig::from_env(
-                    &binary,
-                    owner.as_deref(),
-                );
-                (binary, config)
-            },
-        ))
-        .await;
-        match armed {
-            Ok((binary, config)) => {
-                tracing::info!(
-                    binary = %binary,
-                    workspace = config.omo.workspace.is_some(),
-                    idle_secs = config.omo.idle_timeout.as_secs(),
-                    total_secs = config.omo.total_timeout.as_secs(),
-                    "slack turn path is armed (mhc RPC)"
-                );
-                installed.slack_turns = Some(ferryx_hub::chat::slack_turn::install(config));
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the slack turn config was not read; slack turns stay off")
-            }
-        }
-        // omo's startup sweep: claims a restart left pending are never re-run.
-        match ferryx_hub::chat::report_claims::recover_stale(&launch.hub.pool).await {
-            Ok(0) => {}
-            Ok(swept) => tracing::info!(swept, "stale report claims marked unmeasurable"),
-            Err(error) => tracing::warn!(%error, "stale report claims were not swept"),
-        }
-        // omo's missed-message backfill: answer what arrived while the hub was down, then
-        // reconcile every few minutes. It reads with the bot token; Socket Mode is untouched.
-        if let Some(config) = installed.slack_turns.clone() {
-            if ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some() {
-                // After a takeover the backfill waits out the old holder's lease like the socket.
-                let pool = launch.hub.pool.clone();
-                tasks.push(spawn_after_takeover(async move {
-                    ferryx_hub::chat_gate::gate()
-                        .supervise(
-                            || vec![ferryx_hub::secret_from_env("SLACK_BOT_TOKEN")],
-                            || {
-                                ferryx_hub::chat::slack_backfill::run_forever(
-                                    Arc::clone(&config),
-                                    pool.clone(),
-                                )
-                            },
-                        )
-                        .await;
-                }));
-            }
-        }
-    }
-    // The retained mhc supervisor engine: one owned `mhc --mode rpc --multi-session` stdio host
-    // in `<data>/mhc-supervisor` with role-scoped sessions. Off unless FERRYX_HUB_MHC_SUPERVISOR
-    // in the hub env file turns it on. Hub generations share the one process-wide instance;
-    // each generation supervises it (launch, owned-exit watch, 5s..300s relaunch backoff).
-    // Aborting the generation's tasks (hub stop, handover retirement) closes the engine's stdin
-    // and kills it after a short grace; the next generation's supervise call re-enables it.
     // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
     // the background; then mhc's resolved models are recorded for the setup status.
     tasks.push(ferryx_foundation::task::spawn(
@@ -768,295 +629,99 @@ pub async fn spawn_generation(
     tasks.push(ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(setup::rekey_owner_on_start(
             launch.hub.pool.clone(),
-            launch.config.owner_slack_id.clone(),
+            launch.config.owner_on(ferryx_hub::chat::slack::PLATFORM),
         )),
     ));
-    // from_env reads the hub env file: off the async runtime threads.
-    let mhc_config =
-        match ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
-            ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env,
-        ))
-        .await
-        {
-            Ok(config) => config,
-            Err(error) => {
-                tracing::warn!(%error, "the mhc supervisor engine config was not read");
-                None
-            }
-        };
-    let hosted_bot = match super::hosted_state() {
-        super::HostedBot::Bot(_) => Some(bot.clone()),
-        super::HostedBot::Unhosted => None,
-        super::HostedBot::Unreadable(code) => {
-            tracing::warn!(
-                %code,
-                "supervisors.json cannot be read; mhc supervisor engine stays off"
-            );
-            None
-        }
-    };
-    let mhc_supervisor = mhc_config.zip(hosted_bot).map(|(config, bot)| {
-        ferryx_hub::meta::mhc_supervisor::install_with(|| {
-            let bot = bot.clone();
-            let data_dir = ferryx_hub::hub_env::home_dir()
-                .map(|home| ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot))
-                .unwrap_or_else(|| {
-                    ferryx_hub::supervisor_home::supervisor_home_in(std::path::Path::new(""), &bot)
-                });
-            ferryx_hub::meta::mhc_supervisor::MhcSupervisor::new(
-                ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config)
-                    .with_supervisor_id(bot),
-                std::sync::Arc::new(ferryx_hub::meta::mhc_supervisor::ProcessLauncher::new()),
-            )
-        })
-    });
-    if let Some(runtime) = &mhc_supervisor {
-        tracing::info!(cwd = %runtime.profile().cwd().display(), "mhc supervisor engine is configured");
-        // Every engine call (decision, convergence, conversation, ingest) is recorded with its
-        // cause and usage in this hub's `supervisor_model_calls`.
-        // Each conversation scope has exactly one work-tool handler, registered with the router:
-        // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
-        // system scope (`SystemWorkTools`), the owner's Telegram and Discord chats
-        // (`TelegramWorkTools`), and Slack owner conversations (the Slack handler, which acts only
-        // for the authenticated Slack turn in flight). A scope with no handler is refused.
-        use ferryx_hub::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
-        let sessions = panel_autonomy::session_tools();
-        let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(
+    // Each conversation scope has exactly one work-tool handler, registered with the router:
+    // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
+    // system scope (`SystemWorkTools`), and the owner's Telegram, Discord and Slack chats
+    // (`ChatWorkTools`, which acts only for the authenticated turn in flight). A scope with
+    // no handler is refused.
+    use ferryx_hub::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
+    let sessions = panel_autonomy::session_tools();
+    let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    // Project wakes and briefs converse in their own scope with the hub-event tools.
+    let mut assistant_tools = ferryx_hub::supervisor::assistant::AssistantWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    let mut supervisor_chat_tools = ferryx_hub::supervisor::app_work::SupervisorChatWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    if let Some(sessions) = &sessions {
+        work_tools = work_tools.with_sessions(sessions.clone());
+        system_tools = system_tools.with_sessions(sessions.clone());
+        assistant_tools = assistant_tools.with_sessions(sessions.clone());
+        supervisor_chat_tools = supervisor_chat_tools.with_sessions(sessions.clone());
+    }
+    let mut router = WorkToolRouter::default();
+    router.register(WorkScopeKind::App, std::sync::Arc::new(work_tools));
+    router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
+    router.register(
+        WorkScopeKind::Assistant,
+        std::sync::Arc::new(assistant_tools),
+    );
+    router.register(
+        WorkScopeKind::SupervisorChat,
+        std::sync::Arc::new(supervisor_chat_tools),
+    );
+    #[cfg(any(
+        feature = "hub-telegram",
+        feature = "hub-discord",
+        feature = "hub-slack"
+    ))]
+    {
+        let mut chats = ferryx_hub::chat::work_tools::ChatWorkTools::new(
             launch.hub.pool.clone(),
             Arc::clone(&supervisor),
         );
-        let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(
-            launch.hub.pool.clone(),
-            Arc::clone(&supervisor),
-        );
-        // Project wakes and briefs converse in their own scope with the hub-event tools.
-        let mut assistant_tools = ferryx_hub::supervisor::assistant::AssistantWorkTools::new(
-            launch.hub.pool.clone(),
-            Arc::clone(&supervisor),
-        );
-        let mut supervisor_chat_tools =
-            ferryx_hub::supervisor::app_work::SupervisorChatWorkTools::new(
-                launch.hub.pool.clone(),
-                Arc::clone(&supervisor),
-            );
         if let Some(sessions) = &sessions {
-            work_tools = work_tools.with_sessions(sessions.clone());
-            system_tools = system_tools.with_sessions(sessions.clone());
-            assistant_tools = assistant_tools.with_sessions(sessions.clone());
-            supervisor_chat_tools = supervisor_chat_tools.with_sessions(sessions.clone());
+            chats = chats.with_sessions(sessions.clone());
         }
-        let mut router = WorkToolRouter::default();
-        router.register(WorkScopeKind::App, std::sync::Arc::new(work_tools));
-        router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
-        router.register(
-            WorkScopeKind::Assistant,
-            std::sync::Arc::new(assistant_tools),
-        );
-        router.register(
-            WorkScopeKind::SupervisorChat,
-            std::sync::Arc::new(supervisor_chat_tools),
-        );
-        #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
-        {
-            let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(
-                launch.hub.pool.clone(),
-                Arc::clone(&supervisor),
-            );
-            if let Some(sessions) = &sessions {
-                chats = chats.with_sessions(sessions.clone());
-            }
-            let chats = std::sync::Arc::new(chats);
-            #[cfg(feature = "hub-telegram")]
-            router.register(WorkScopeKind::Telegram, chats.clone());
-            #[cfg(feature = "hub-discord")]
-            router.register(WorkScopeKind::Discord, chats);
-        }
-        #[cfg(feature = "hub-slack")]
-        {
-            let mut slack = ferryx_hub::chat::slack_supervisor::SlackWorkTools::new(
-                launch.hub.pool.clone(),
-                Arc::clone(&supervisor),
-            );
-            if let Some(sessions) = sessions {
-                slack = slack.with_sessions(sessions);
-            }
-            router.register(WorkScopeKind::Slack, std::sync::Arc::new(slack));
-        }
-        runtime.set_work_handler(std::sync::Arc::new(router), Arc::clone(&supervisor));
-        // An owner message that names a project gets its Project picture, live sessions read
-        // from this computer and the paired hosts.
-        runtime.set_fleet(Arc::new(panel_autonomy::FullFleet {
-            state: Arc::clone(launch.server.remote_state()),
-        }));
-        // Bound with no await since the engine was configured, and before any connector of
-        // this generation starts: a turn always takes this generation's runtime.
-        runtime
-            .set_usage_sink(launch.hub.pool.clone(), Arc::clone(&supervisor))
-            .await;
-        // What keeps the lead awake: an open lane, an open owner question, a waking message
-        // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
-        // the next message relaunches it into the same sessions.
-        runtime.set_lead_activity(std::sync::Arc::new(
-            ferryx_hub::meta::mhc_supervisor::SqliteLeadActivity::new(launch.hub.pool.clone()),
-        ));
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(runtime.clone().supervise()),
-        ));
-        // Owner memory seeding runs as this generation's task: only on
-        // the lease holder, and a stand-down ends them with the generation.
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(setup::auto_setup(
-                runtime.clone(),
-                launch.hub.pool.clone(),
-                Arc::clone(launch.server.remote_state()),
-                home_dir(),
-            )),
-        ));
-        // The owner's agent memory (~/.omo/memory) is read on every Ready and hourly while
-        // Ready, as this generation's task.
-        let (engine, pool) = (runtime.clone(), launch.hub.pool.clone());
-        let pass_bot = bot.clone();
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(async move {
-                omo_memory::on_ready_and_hourly(engine.subscribe_health(), move || {
-                let (engine, pool, bot) = (engine.clone(), pool.clone(), pass_bot.clone());
-                async move { omo_memory::pass_if_wanted(&engine, &pool, home_dir(), &bot).await }
+        router.register(WorkScopeKind::Chat, std::sync::Arc::new(chats));
+    }
+    // Every core turn's tools call this one router.
+    ferryx_hub::supervisor::core_tools::install(std::sync::Arc::new(router));
+    // Owner memory seeding runs as this generation's task: only on
+    // the lease holder, and a stand-down ends it with the generation.
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(setup::auto_setup(
+            launch.hub.pool.clone(),
+            Arc::clone(launch.server.remote_state()),
+            home_dir(),
+        )),
+    ));
+    // Owner memory is kept up as this generation's task, whatever core runs: the retired
+    // engine's memory is imported once, the agent-memory mirror and the digest run hourly.
+    let (pool, pass_bot) = (launch.hub.pool.clone(), bot.clone());
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(async move {
+            omo_memory::hourly(move || {
+                let (pool, bot) = (pool.clone(), pass_bot.clone());
+                async move { omo_memory::pass_if_wanted(&pool, home_dir(), &bot).await }
             })
             .await;
-            }),
-        ));
-    }
+        }),
+    ));
     // The cron scheduler and sockets run outside the generation, on every lease role
-    // (`cron::start_cron`).
-    #[cfg(feature = "hub-slack")]
-    if ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some() {
-        let owner = launch.config.owner_slack_id.clone().unwrap_or_default();
-        let slack_bridge = launch.bridge.clone();
-        let slack_profiles = launch.profiles.clone();
-        let slack_meta = launch.meta_session_id.clone();
-        let slack_pool = launch.hub.pool.clone();
-        // Two sockets never overlap: a new holder opens Slack only after the previous holder's
-        // lease deadline (+5s) passed on this machine's monotonic clock.
-        let socket = move || {
-            let (slack_bridge, slack_profiles) = (slack_bridge.clone(), slack_profiles.clone());
-            let (slack_meta, slack_pool) = (slack_meta.clone(), slack_pool.clone());
-            let owner = owner.clone();
-            async move {
-                let owner_for_frames = owner.clone();
-                if let Err(error) = ferryx_hub::chat::slack::connect_socket_mode(move |text| {
-                    let bridge = slack_bridge.clone();
-                    let profiles = slack_profiles.clone();
-                    let meta = slack_meta.clone();
-                    let owner = owner_for_frames.clone();
-                    let pool = slack_pool.clone();
-                    async move {
-                        if let Err(error) = ferryx_hub::chat::slack::apply_frame_with(
-                            &text,
-                            &owner,
-                            &meta,
-                            &profiles,
-                            bridge.as_ref(),
-                            Some(&pool),
-                            ferryx_hub::hub_env::var("SLACK_BOT_USER_ID")
-                                .ok()
-                                .as_deref(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(%error, "slack frame was not applied");
-                        }
-                    }
-                })
-                .await
-                {
-                    tracing::warn!(%error, "slack socket mode stopped");
-                }
-            }
-        };
-        tasks.push(spawn_after_takeover(async move {
-            let tokens = || {
-                vec![
-                    ferryx_hub::secret_from_env("SLACK_APP_TOKEN"),
-                    ferryx_hub::secret_from_env("SLACK_BOT_TOKEN"),
-                ]
-            };
-            ferryx_hub::chat_gate::gate()
-                .supervise(tokens, socket)
-                .await;
-        }));
-    }
-    #[cfg(feature = "hub-discord")]
-    if ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some()
-        && !ferryx_hub::chat::discord::enabled()
-    {
-        tracing::info!("discord is off (set FERRYX_HUB_DISCORD=1 to enable it)");
-    }
-    #[cfg(feature = "hub-discord")]
-    if ferryx_hub::chat::discord::enabled()
-        && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some()
-    {
-        let discord_owner = launch.config.owner_discord_id.clone().unwrap_or_default();
-        let discord_bridge = launch.bridge.clone();
-        let discord_profiles = launch.profiles.clone();
-        let discord_meta = launch.meta_session_id.clone();
-        let discord_pool = launch.hub.pool.clone();
-        let gateway = move || {
-            let (discord_bridge, discord_profiles) =
-                (discord_bridge.clone(), discord_profiles.clone());
-            let (discord_meta, discord_pool) = (discord_meta.clone(), discord_pool.clone());
-            let discord_owner = discord_owner.clone();
-            async move {
-                if let Err(error) = ferryx_hub::chat::discord::connect_gateway(move |frame| {
-                let bridge = discord_bridge.clone();
-                let profiles = discord_profiles.clone();
-                let meta = discord_meta.clone();
-                let pool = discord_pool.clone();
-                let owner = discord_owner.clone();
-                async move {
-                    if let Ok(ferryx_hub::chat::discord::DiscordDispatch::Inbound(inbound)) =
-                        ferryx_hub::chat::discord::handle_dispatch(&frame)
-                    {
-                        if let Err(error) =
-                            ferryx_hub::inbox_watch::note_gateway(&pool, &inbound, &owner).await
-                        {
-                            tracing::warn!(%error, "discord message was not recorded for the inbox");
-                        }
-                    }
-                    if let Err(error) = ferryx_hub::chat::discord::apply_dispatch(&pool, &frame, &meta, &owner, &profiles, bridge.as_ref()).await {
-                        tracing::warn!(%error, "discord frame was not applied");
-                    }
-                }
-            })
-            .await
-            {
-                tracing::warn!(%error, "discord gateway stopped");
-            }
-            }
-        };
-        tasks.push(spawn_discord_gateway(async move {
-            let tokens = || vec![ferryx_hub::chat::discord::bot_token()];
-            ferryx_hub::chat_gate::gate()
-                .supervise(tokens, gateway)
-                .await;
-        }));
-    }
-    #[cfg(feature = "hub-telegram")]
-    {
-        let setup = telegram_setup(launch.config.owner_telegram_id.clone()).await;
-        if telegram_connector(launch, &setup).is_some() {
-            let armed = Arc::new((launch.clone(), setup));
-            tasks.push(spawn_telegram_poller(async move {
-                let tokens = || vec![ferryx_hub::chat::telegram::bot_token()];
-                let connector = || {
-                    let armed = Arc::clone(&armed);
-                    async move {
-                        if let Some(telegram) = telegram_connector(&armed.0, &armed.1) {
-                            telegram.serve().await;
-                        }
-                    }
-                };
+    // (`cron::start_cron`). Every configured messenger connects, one connection per generation
+    // and only after the previous holder's lease deadline.
+    let context = listen_context(launch);
+    for adapter in ferryx_hub::chat::adapter::available() {
+        if let Some(listener) = adapter.connect(&context).await {
+            installed.connections.extend(listener.installed);
+            tasks.extend(listener.beside.into_iter().map(spawn_after_takeover));
+            tasks.push(spawn_after_takeover(async move {
                 ferryx_hub::chat_gate::gate()
-                    .supervise(tokens, connector)
+                    .supervise(listener.tokens, listener.run)
                     .await;
             }));
         }
@@ -1086,16 +751,16 @@ pub async fn spawn_generation(
     // The lead is the owner DM on the home platform: a Discord owner DMs by user id exactly as a
     // Slack owner does, and passing the Slack id on a Discord hub would address nobody.
     let home_platform = ferryx_hub::config::home_platform(launch.config.home_platform.as_deref());
-    let lead_owner = match home_platform {
-        "discord" => launch.config.owner_discord_id.clone(),
-        "telegram" => launch.config.owner_telegram_id.clone(),
-        _ => launch.config.owner_slack_id.clone(),
-    }
-    .filter(|owner| !owner.trim().is_empty())
-    .unwrap_or_default();
-    // A Telegram hub has no Slack DM to find: its lead is the owner's private chat, so lane
-    // events and system-turn reports are queued as Telegram rows the connector posts.
-    let lead_fallback = if home_platform == "telegram" && !lead_owner.is_empty() {
+    let lead_owner = ferryx_hub::chat::adapter::adapter_for(home_platform)
+        .and_then(|adapter| adapter.configured_owner(&launch.config))
+        .filter(|owner| !owner.trim().is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    // Where the owner's private chat is the lead there is no DM to look up: lane events and
+    // system-turn reports are queued there for the connector to post.
+    let owner_chat_leads = ferryx_hub::chat::adapter::adapter_for(home_platform)
+        .is_some_and(|adapter| adapter.leads_with_owner_chat());
+    let lead_fallback = if owner_chat_leads && !lead_owner.is_empty() {
         launch.hub.owner_session().storage_key()
     } else {
         lead_fallback
@@ -1118,42 +783,46 @@ pub async fn spawn_generation(
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
-        let binary = ferryx_hub::meta::supervisor::mhc_bin();
-        let kibitzer_mhc = mhc_supervisor.clone();
         tasks.push(ferryx_foundation::task::spawn(
             ferryx_hub::running_bot::carry(async move {
                 let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
                 if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_lead(&pool, &lead).await {
                     tracing::warn!(%error, %lead, "kibitzer lead was not registered");
                 }
-                // With the mhc supervisor configured it is the only model; there is no fallback.
-                let model: std::sync::Arc<dyn ferryx_hub::lanes::kibitzer::ModelTurn> =
-                    match kibitzer_mhc {
-                        Some(runtime) => std::sync::Arc::new(runtime.model()),
-                        None => {
-                            std::sync::Arc::new(ferryx_hub::meta::backend::RpcModel::new(binary))
-                        }
-                    };
                 loop {
-                    match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, model.as_ref()).await
-                    {
-                        Ok(true) => tracing::info!(%lead, "kibitzer filed a digest topic"),
-                        Ok(false) => {}
-                        Err(error) => tracing::warn!(%error, %lead, "kibitzer evaluation failed"),
+                    // The supervisor core is the only model; there is no fallback.
+                    match ferryx_hub::supervisor::core_agent::installed() {
+                        Some(core) => {
+                            let model = ferryx_hub::supervisor::core_model::CoreModel::new(
+                                core,
+                                KIBITZER_DEADLINE,
+                            );
+                            match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, &model).await
+                            {
+                                Ok(true) => tracing::info!(%lead, "kibitzer filed a digest topic"),
+                                Ok(false) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, %lead, "kibitzer evaluation failed")
+                                }
+                            }
+                        }
+                        None => tracing::warn!(
+                            %lead,
+                            "kibitzer evaluation skipped: the supervisor core is not running"
+                        ),
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
                 }
             }),
         ));
     }
-    // Lane events run as model turns only in the supervisor engine with its work tools, whatever
-    // chat platform is configured. Without an engine (a hub without `FERRYX_HUB_MHC_SUPERVISOR`)
-    // they go to the owner through the report gate as received: no other model answers them,
-    // and none is stranded.
+    // Lane events run as model turns only on the supervisor core with its work tools, whatever
+    // chat platform is configured. Without a core they go to the owner through the report gate as
+    // received: no other model answers them, and none is stranded.
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
-        let engine = mhc_supervisor.clone();
+        let engine = core_conversation();
         let relay_supervisor = Arc::clone(&supervisor);
         tasks.push(ferryx_foundation::task::spawn(
             ferryx_hub::running_bot::carry(async move {
@@ -1177,10 +846,10 @@ pub async fn spawn_generation(
     // The project assistant wakes the engine only when a project changed: on every nudge (a lane
     // event, a lane PR write, a changed PR lane, applied goal state) and on its fallback tick.
     // Each tick reads the pause flag and the settings, so `ferryx-cli supervisor assistant`
-    // takes effect without a restart. Without an engine there is no assistant.
-    if let Some(engine) = mhc_supervisor.clone() {
+    // takes effect without a restart. Without a core there is no assistant.
+    if let Some(engine) = core_conversation() {
         let pool = launch.hub.pool.clone();
-        let fleet: Arc<dyn ferryx_hub::meta::mhc_supervisor::FleetSource> =
+        let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
             Arc::new(panel_autonomy::FullFleet {
                 state: Arc::clone(launch.server.remote_state()),
             });
@@ -1199,20 +868,24 @@ pub async fn spawn_generation(
             }),
         ));
     }
-    // The Slack side of delivery: commitment and report-lesson sweeps and the Slack outbox.
-    #[cfg(feature = "hub-slack")]
-    if installed.slack_turns.is_some() {
-        let pool = launch.hub.pool.clone();
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(ferryx_hub::chat::slack_turn::serve_slack_delivery(
-                pool,
-            )),
-        ));
-    }
     tasks.push(ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(ferryx_hub::owner_alert::serve_delivery(
             launch.hub.pool.clone(),
             launch.hub.owner_session().storage_key(),
+        )),
+    ));
+    // Owner commands stop terminal workers through this bridge; the watchdog and the sleep hold
+    // work without the supervisor's core.
+    ferryx_hub::supervisor::owner_commands::install_agent_control(launch.bridge.clone());
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(ferryx_hub::supervisor::core_watch::serve(
+            launch.hub.pool.clone(),
+            launch.hub.owner_session().storage_key(),
+        )),
+    ));
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(super::awake::keep_awake_while_running(
+            launch.hub.pool.clone(),
         )),
     ));
     // One owner alert per low crossing of the hub data volume, and one when it has space again.
@@ -1228,12 +901,12 @@ pub async fn spawn_generation(
         let pool = launch.hub.pool.clone();
         let secretary_supervisor = Arc::clone(&supervisor);
         let home = launch.hub.owner_session().storage_key();
-        let phraser = mhc_supervisor.as_ref().map(|runtime| {
+        let phraser = ferryx_hub::supervisor::core_agent::installed().map(|core| {
             Arc::new(ferryx_hub::secretary::brief::ModelPhraser(Arc::new(
-                runtime.model(),
+                ferryx_hub::supervisor::core_model::CoreModel::new(core, BRIEF_DEADLINE),
             ))) as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
         });
-        let brief_engine = mhc_supervisor.clone();
+        let brief_engine = core_conversation();
         tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
             // The Projects section of the briefs, written by the project assistant.
             let projects = match brief_engine {
@@ -1387,7 +1060,6 @@ pub async fn spawn_generation(
     }
     Generation {
         tasks,
-        mhc_supervisor,
         supervisor,
         installed,
     }
@@ -1428,73 +1100,30 @@ async fn post_cron_targets(
     use ferryx_hub::schedule::MissedTarget;
     let mut missed = Vec::new();
     for target in &item.targets {
-        let platform = match target.platform.as_str() {
-            "slack" => Some(ferryx_hub::chat_gate::SLACK),
-            "discord" => Some(ferryx_hub::chat_gate::DISCORD),
-            "telegram" => Some(ferryx_hub::chat_gate::TELEGRAM),
-            _ => None,
+        let Some(adapter) = ferryx_hub::chat::adapter::adapter_for(&target.platform) else {
+            missed.extend(MissedTarget::of(target, Ok(false)));
+            continue;
         };
-        if let Some(platform) = platform {
-            // A token nobody answered about yet is waited for, not reported as unconfigured.
-            if let Some(reason) = chat_tokens::settle(platform).await {
-                let refused = Err(ferryx_hub::HubError::Unsent(reason));
-                missed.extend(MissedTarget::of(target, refused));
-                continue;
+        // A token nobody answered about yet is waited for, not reported as unconfigured.
+        let posted = match chat_tokens::settle(adapter.id()).await {
+            Some(reason) => Err(ferryx_hub::HubError::Unsent(reason)),
+            None => {
+                adapter
+                    .deliver(&target.chat_id, target.thread_id.as_deref(), &item.text)
+                    .await
             }
-        }
-        let posted = match target.platform.as_str() {
-            "slack" => {
-                post_slack_delivery(&target.chat_id, target.thread_id.as_deref(), &item.text).await
-            }
-            "discord" => post_discord_delivery(&target.chat_id, &item.text).await,
-            "telegram" => post_telegram_delivery(&target.chat_id, &item.text).await,
-            _ => Ok(false),
         };
         missed.extend(MissedTarget::of(target, posted));
     }
     missed
 }
 
-pub async fn post_slack_delivery(
-    channel: &str,
-    thread: Option<&str>,
-    text: &str,
-) -> ferryx_hub::Result<bool> {
-    #[cfg(feature = "hub-slack")]
-    {
-        return ferryx_hub::chat::slack::deliver(channel, thread, text).await;
-    }
-    #[cfg(not(feature = "hub-slack"))]
-    {
-        let _ = (channel, thread, text);
-        Ok(false)
-    }
-}
-
-pub async fn post_discord_delivery(channel: &str, text: &str) -> ferryx_hub::Result<bool> {
-    #[cfg(feature = "hub-discord")]
-    {
-        return ferryx_hub::chat::discord::deliver(channel, text).await;
-    }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (channel, text);
-        Ok(false)
-    }
-}
-
-pub async fn post_telegram_delivery(chat_id: &str, text: &str) -> ferryx_hub::Result<bool> {
-    #[cfg(feature = "hub-telegram")]
-    {
-        return ferryx_hub::chat::telegram::deliver(chat_id, text).await;
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = (chat_id, text);
-        Ok(false)
-    }
-}
-
 pub fn home_dir() -> std::path::PathBuf {
     ferryx_hub::hub_env::home().unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// The supervisor core as the hub's own conversations use it, when it started.
+fn core_conversation() -> Option<Arc<dyn ferryx_hub::chat::owner_turn::Conversation>> {
+    ferryx_hub::supervisor::core_agent::installed()
+        .map(|core| core as Arc<dyn ferryx_hub::chat::owner_turn::Conversation>)
 }

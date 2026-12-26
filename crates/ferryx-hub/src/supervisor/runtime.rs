@@ -20,8 +20,7 @@
 //!
 //! A process that runs no generation (`ferryx-cli mcp`, the CLI) writes through a runtime of
 //! its own that nothing listens to: its writes are picked up by the daemon's rescans, as before.
-//! What stays process-wide on purpose is not here: compiled regex caches and the one retained
-//! mhc engine (`meta::mhc_supervisor`), which generations share and rebind. Also process-wide
+//! What stays process-wide on purpose is not here: compiled regex caches. Also process-wide
 //! on purpose, because none of them carries state a later generation could act on wrongly:
 //!
 //! - `lanes::oversight::WAKE`: a wake only, the tick re-reads the store;

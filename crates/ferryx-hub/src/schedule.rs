@@ -2,8 +2,9 @@
 //!
 //! A due job is claimed with a lease. An expired lease is reclaimed when its owner
 //! is gone, or after the stale-lease safety net. Retries back off. Delivery targets
-//! come from the job payload (`slack:CHANNEL:THREAD`, `discord:ID`, `origin`).
+//! come from the job payload (`<messenger>:CHAT`, `origin`).
 //! The scheduler sleeps until the next `next_run_at`; it does not poll.
+use crate::chat::adapter::{adapter_for, imported_home, ADAPTERS};
 use crate::storage::WriteTx;
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -158,39 +159,40 @@ pub fn next_run_after_failure(
     Ok(Some(std::cmp::max(scheduled, now + backoff)))
 }
 
-/// `deliver` may be a string or a list. `slack:C1:1700.1` is a thread. `local` is dropped.
+/// `deliver` may be a string or a list. `<messenger>:CHAT` names a chat (some messengers take
+/// `:THREAD` too), a bare messenger name its origin. `local` is dropped.
 pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    let push = |out: &mut Vec<Delivery>,
-                seen: &mut std::collections::BTreeSet<(String, String, String)>,
-                item: Delivery| {
+    let mut push = |platform: &str, chat_id: String, thread_id: Option<String>| {
         let key = (
-            item.platform.clone(),
-            item.chat_id.clone(),
-            item.thread_id.clone().unwrap_or_default(),
+            platform.to_owned(),
+            chat_id.clone(),
+            thread_id.clone().unwrap_or_default(),
         );
         if seen.insert(key) {
-            out.push(item);
+            out.push(Delivery {
+                platform: platform.to_owned(),
+                chat_id,
+                thread_id,
+            });
         }
     };
-    if let Some(chat) = payload.get("channel_id").and_then(|value| {
+    // Bare chats (the legacy `channel_id` and unprefixed targets) belong to one messenger.
+    let bare = ADAPTERS
+        .iter()
+        .find(|adapter| adapter.takes_bare_targets())
+        .map(|adapter| adapter.id());
+    let named = |name: &str| ADAPTERS.iter().find(|adapter| adapter.id() == name);
+    if let Some((platform, chat)) = bare.zip(payload.get("channel_id").and_then(|value| {
         value
             .as_u64()
             .map(|n| n.to_string())
             .or_else(|| value.as_str().map(str::to_owned))
-    }) {
+    })) {
         let chat = chat.trim().to_owned();
         if !chat.is_empty() {
-            push(
-                &mut out,
-                &mut seen,
-                Delivery {
-                    platform: "discord".into(),
-                    chat_id: chat,
-                    thread_id: None,
-                },
-            );
+            push(platform, chat, None);
         }
     }
     let deliver = match payload.get("deliver") {
@@ -207,36 +209,15 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
         if part.is_empty() || part == "local" {
             continue;
         }
-        if let Some(rest) = part
-            .get(6..)
-            .filter(|_| part[..6].eq_ignore_ascii_case("slack:"))
-        {
-            let (chat, thread) = match rest.split_once(':') {
-                Some((chat, thread)) if !thread.trim().is_empty() => {
-                    (chat, Some(thread.trim().to_owned()))
+        if let Some((name, rest)) = part.split_once(':') {
+            if let Some(adapter) = adapter_for(name) {
+                if let Some((chat, thread)) = adapter.cron_target(rest) {
+                    push(adapter.id(), chat, thread);
                 }
-                _ => (rest, None),
-            };
-            let chat = chat.trim().trim_start_matches('#').to_owned();
-            if !chat.is_empty() {
-                push(
-                    &mut out,
-                    &mut seen,
-                    Delivery {
-                        platform: "slack".into(),
-                        chat_id: chat,
-                        thread_id: thread,
-                    },
-                );
             }
             continue;
         }
-        if part == "slack"
-            || part == "origin"
-            || part == "all"
-            || part == "discord"
-            || part == "telegram"
-        {
+        if part == "origin" || part == "all" || named(part).is_some() {
             if let Some(origin) = payload.get("origin") {
                 let platform = origin
                     .get("platform")
@@ -253,80 +234,21 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
                     .get("thread_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if matches!(platform.as_str(), "slack" | "discord" | "telegram") && !chat.is_empty()
-                {
-                    push(
-                        &mut out,
-                        &mut seen,
-                        Delivery {
-                            platform,
-                            chat_id: chat,
-                            thread_id: thread,
-                        },
-                    );
+                if named(&platform).is_some() && !chat.is_empty() {
+                    push(&platform, chat, thread);
                 }
-            } else if part == "slack" {
+            } else if let Some(adapter) = named(part).filter(|adapter| adapter.takes_payload_home())
+            {
                 if let Some(home) = payload.get("home_channel").and_then(Value::as_str) {
-                    push(
-                        &mut out,
-                        &mut seen,
-                        Delivery {
-                            platform: "slack".into(),
-                            chat_id: home.trim().trim_start_matches('#').to_owned(),
-                            thread_id: None,
-                        },
-                    );
+                    let chat = home.trim().trim_start_matches('#').to_owned();
+                    push(adapter.id(), chat, None);
                 }
             }
-            continue;
-        }
-        if let Some(channel) = part.strip_prefix("discord:") {
-            let chat = channel.trim().trim_start_matches('#').to_owned();
-            if !chat.is_empty() {
-                push(
-                    &mut out,
-                    &mut seen,
-                    Delivery {
-                        platform: "discord".into(),
-                        chat_id: chat,
-                        thread_id: None,
-                    },
-                );
-            }
-            continue;
-        }
-        if let Some(chat) = part
-            .get(9..)
-            .filter(|_| part[..9].eq_ignore_ascii_case("telegram:"))
-        {
-            let chat = chat.trim().to_owned();
-            if !chat.is_empty() {
-                push(
-                    &mut out,
-                    &mut seen,
-                    Delivery {
-                        platform: "telegram".into(),
-                        chat_id: chat,
-                        thread_id: None,
-                    },
-                );
-            }
-            continue;
-        }
-        if part.contains(':') {
             continue;
         }
         let chat = part.trim_start_matches('#').trim().to_owned();
-        if !chat.is_empty() {
-            push(
-                &mut out,
-                &mut seen,
-                Delivery {
-                    platform: "discord".into(),
-                    chat_id: chat,
-                    thread_id: None,
-                },
-            );
+        if let Some(platform) = bare.filter(|_| !chat.is_empty()) {
+            push(platform, chat, None);
         }
     }
     out
@@ -1321,7 +1243,7 @@ pub async fn run_native_job(
     .bind(i64::from(std::process::id()))
     .execute(pool)
     .await?;
-    let model = cron_model();
+    let model = crate::supervisor::restricted::JobModel;
     let skills = skills_root_from_env();
     let outcome = crate::cron_exec::with_run(
         &run_id,
@@ -2026,6 +1948,10 @@ pub async fn claim_due_as(
     recover_stale_runs(pool, now, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
     clear_resumed_retirements(pool, now).await?;
+    // Held while the owner has everything stopped; the jobs stay due.
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(Vec::new());
+    }
     let now_text = now.to_rfc3339();
     let lease = (now + LEASE).to_rfc3339();
     // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
@@ -2293,7 +2219,9 @@ pub async fn rollback_unstarted_claim(
 
 /// Settles a claimed cron run that was skipped after waiting in the busy-retry window: marks
 /// `cron_runs.status = 'skipped'` and reschedules `scheduled_jobs.next_run_at` to the next
-/// future occurrence without incrementing `consecutive_failures`.
+/// future occurrence without incrementing `consecutive_failures`. A job that runs once has no
+/// later occurrence and never started, so it stays due: it is tried again after
+/// [`SKIPPED_ONCE_RETRY`], unless it expires before that.
 pub async fn settle_busy_skipped_run(
     pool: &SqlitePool,
     job_id: &str,
@@ -2342,18 +2270,17 @@ pub async fn settle_busy_skipped_run(
             obj.remove(BUSY_RETRY_CLAIMED_AT_KEY);
             obj.remove(BUSY_RETRY_ATTEMPTS_KEY);
         }
-        let next = if enabled == 1 && !expression.starts_with("once:") {
+        let next = if enabled != 1 {
+            None
+        } else if runs_once(&expression, &payload) {
+            let retry = now + SKIPPED_ONCE_RETRY;
+            (!expired_by(&payload, retry)).then_some(retry)
+        } else {
             next_run_tz(&expression, now, tz.as_deref())
                 .ok()
                 .filter(|next| *next > now)
-        } else {
-            None
         };
-        let next_enabled = if enabled == 1 && (expression.starts_with("once:") || next.is_none()) {
-            0_i64
-        } else {
-            enabled
-        };
+        let next_enabled = if next.is_none() { 0_i64 } else { enabled };
         let updated_payload = serde_json::to_string(&payload).unwrap_or(payload_json);
         sqlx::query(
             "UPDATE scheduled_jobs \
@@ -2457,6 +2384,24 @@ fn job_expression(column: &str, payload: &Value) -> String {
         .to_owned()
 }
 
+/// How long after a job that runs once was skipped it is tried again.
+const SKIPPED_ONCE_RETRY: TimeDelta = TimeDelta::minutes(10);
+
+/// Whether the job ends with its first run.
+fn runs_once(expression: &str, payload: &Value) -> bool {
+    expression.starts_with("once:")
+        || payload.get("one_shot").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether the payload's `expires_at` is reached at `at`.
+fn expired_by(payload: &Value, at: DateTime<Utc>) -> bool {
+    payload
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|expiry| expiry.with_timezone(&Utc) <= at)
+}
+
 fn should_disable_after(completed: u64, times: Option<u64>) -> bool {
     matches!(times, Some(limit) if limit > 0 && completed >= limit)
 }
@@ -2502,6 +2447,15 @@ pub async fn finish_run(
     occurrence: Option<&str>,
 ) -> Result<bool> {
     let now = Utc::now();
+    // A run that a stop, a limit or a fence kept from starting is skipped, not failed: it never
+    // counts toward the breaker.
+    if let Some(why) =
+        error.filter(|error| error.starts_with(crate::supervisor::restricted::JOB_HELD))
+    {
+        crate::spend_guard::tell_job_held(pool, job_id, why).await?;
+        settle_busy_skipped_run(pool, job_id, run_id, why, now).await?;
+        return Ok(false);
+    }
     let status = if ok { "succeeded" } else { "failed" };
     let changed = sqlx::query(
         "UPDATE cron_runs SET status = ?, finished_at = ?, error = ?, output = ? WHERE id = ? AND job_id = ? AND status = 'running'",
@@ -2551,7 +2505,9 @@ pub async fn finish_run(
             let err = error.unwrap_or("cron run failed").to_owned();
             let lower = err.to_lowercase();
             obj.insert("last_error".to_owned(), Value::String(err.clone()));
-            if lower.contains("deliver") || lower.contains("discord") {
+            if lower.contains("deliver")
+                || ADAPTERS.iter().any(|adapter| lower.contains(adapter.id()))
+            {
                 obj.insert("last_delivery_error".to_owned(), Value::String(err));
             } else {
                 obj.insert("last_delivery_error".to_owned(), Value::Null);
@@ -2559,12 +2515,8 @@ pub async fn finish_run(
         }
     }
     let limit_reached = should_disable_after(completed, times);
-    let one_shot = payload.get("one_shot").and_then(Value::as_bool) == Some(true);
-    let expired = payload
-        .get("expires_at")
-        .and_then(Value::as_str)
-        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .is_some_and(|ts| ts.with_timezone(&Utc) <= now);
+    let once = runs_once(&expression, &payload);
+    let expired = expired_by(&payload, now);
     let (mut next, consecutive, mut enabled) = if job_enabled == 0 {
         // Disabled while it ran: stays disabled and unscheduled.
         (
@@ -2576,7 +2528,7 @@ pub async fn finish_run(
             },
             0_i64,
         )
-    } else if expression.starts_with("once:") || one_shot || expired || limit_reached {
+    } else if once || expired || limit_reached {
         (
             None,
             if ok {
@@ -2838,6 +2790,9 @@ pub fn poke_scheduler() {
     scheduler_wake().notify_one();
 }
 
+/// How long the scheduler sleeps while the owner has everything stopped.
+const STOPPED_RESCAN: Duration = Duration::from_secs(60);
+
 pub async fn next_wait(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Duration> {
     next_wait_as(pool, now, &crate::cron_pin::current()).await
 }
@@ -2849,6 +2804,11 @@ pub async fn next_wait_as(
     now: DateTime<Utc>,
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Duration> {
+    // Nothing is claimed under a stop, so a due job must not wake the scheduler at once; resume
+    // pokes it.
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(STOPPED_RESCAN);
+    }
     let scheduled_rows: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT id, next_run_at FROM scheduled_jobs
          WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}"
@@ -2938,13 +2898,9 @@ pub async fn drive_due_now(pool: &SqlitePool) -> Result<Vec<DueDelivery>> {
 /// Like [`drive_due_now`], also reporting how many jobs were claimed so callers can distinguish
 /// a silent job execution from an unproductive empty pass.
 pub async fn drive_due_now_outcome(pool: &SqlitePool) -> Result<DriveOutcome> {
-    let model = cron_model();
+    let model = crate::supervisor::restricted::JobModel;
     let skills = skills_root_from_env();
     drive_due_outcome_with(pool, Utc::now(), &model, skills.as_deref()).await
-}
-
-fn cron_model() -> crate::meta::backend::RpcModel {
-    crate::meta::backend::RpcModel::for_cron(crate::meta::supervisor::mhc_bin())
 }
 
 fn skills_root_from_env() -> Option<std::path::PathBuf> {
@@ -3095,7 +3051,7 @@ pub async fn execute_claimed_now(
     pool: &SqlitePool,
     claimed: ClaimedJob,
 ) -> Result<Option<DueDelivery>> {
-    let model = cron_model();
+    let model = crate::supervisor::restricted::JobModel;
     let skills = skills_root_from_env();
     let run_ids = vec![claimed.run_id.clone()];
     let _in_flight = InFlight::new(pool.clone(), &run_ids);
@@ -3282,6 +3238,22 @@ pub(crate) async fn note_run_health(
         }
         _ => None,
     };
+    // A held run is not an outage of the job (a run-now reaches here; `finish_run` skips it).
+    if let Some(("failed", detail)) = &problem {
+        if detail.starts_with(crate::supervisor::restricted::JOB_HELD) {
+            return crate::spend_guard::tell_job_held(pool, job_id, detail).await;
+        }
+    }
+    // A job refused for lack of a proven limit cannot be remediated: the owner is told once,
+    // and again only after a clean run or a changed reason. `payload` is the job before this run.
+    if let Some(("failed", detail)) = &problem {
+        if detail.starts_with(crate::supervisor::restricted::JOB_REFUSED) {
+            if payload.get("last_error").and_then(Value::as_str) != Some(detail.as_str()) {
+                announce_cron_failure(pool, job_id, detail, false).await;
+            }
+            return Ok(());
+        }
+    }
     let Some((kind, detail)) = problem else {
         // A clean run ends the job's known outage: the owner hears "recovered" once.
         // The outage key is the failure signature, which is not prose, so the text is built here.
@@ -3487,7 +3459,9 @@ async fn announce_cron_failure(
     }
     // The remediator either verifies a repair or escalates a concrete owner action. Do not
     // send its input error first, nor a recovery for an outage the owner never had to handle.
-    if remediation_opened || crate::cron_remediate::installed().is_some() {
+    // A refusal has nothing to repair, so it always reaches him.
+    let refused = notice.starts_with(crate::supervisor::restricted::JOB_REFUSED);
+    if !refused && (remediation_opened || crate::cron_remediate::installed().is_some()) {
         return;
     }
     let mode = crate::sessions::watch::effective_notify_mode(pool)
@@ -3496,16 +3470,16 @@ async fn announce_cron_failure(
     if !crate::sessions::watch::owner_post(mode, "failure") {
         return;
     }
-    let channel = match crate::import::imported_slack_home(pool).await {
-        Ok(Some(channel)) => channel,
+    let (adapter, channel) = match imported_home(pool).await {
+        Ok(Some(home)) => home,
         Ok(None) => return,
         Err(error) => {
-            tracing::warn!(%error, %job_id, "cron failure has no slack home to post to");
+            tracing::warn!(%error, %job_id, "cron failure has no home channel to post to");
             return;
         }
     };
     let session = crate::chat::session::SessionKey::new(
-        "slack",
+        adapter.id(),
         None::<String>,
         channel,
         None::<String>,
@@ -3642,14 +3616,17 @@ fn deliver_wants_home(payload: &Value) -> bool {
             .collect(),
         _ => return false,
     };
-    parts
-        .iter()
-        .any(|part| matches!(*part, "origin" | "slack" | "all" | "discord"))
+    parts.iter().any(|part| {
+        matches!(*part, "origin" | "all")
+            || ADAPTERS
+                .iter()
+                .any(|adapter| adapter.id() == *part && adapter.has_home_channel())
+    })
 }
 
-/// Concrete `deliver` targets, then the stored delivery column, then the Slack
-/// home channel copied at import when the job asked for origin, slack, all, or
-/// discord and named no chat.
+/// Concrete `deliver` targets, then the stored delivery column, then the home channel copied at
+/// import when the job asked for origin, all, or a messenger with home channels and named no
+/// chat.
 pub async fn targets_for_job(
     pool: &SqlitePool,
     job_id: &str,
@@ -3669,11 +3646,11 @@ pub async fn targets_for_job(
         }
     }
     if targets.is_empty() && deliver_wants_home(payload) {
-        if let Some(home) = crate::import::imported_slack_home(pool).await? {
+        if let Some((adapter, home)) = imported_home(pool).await? {
             let chat = home.trim().trim_start_matches('#').to_owned();
             if !chat.is_empty() {
                 targets.push(Delivery {
-                    platform: "slack".into(),
+                    platform: adapter.id().into(),
                     chat_id: chat,
                     thread_id: None,
                 });
@@ -3744,9 +3721,11 @@ async fn deliver_run_output(
             target.chat_id,
             target.thread_id.as_deref().unwrap_or("")
         );
-        if target.platform == "slack" {
+        if let Some(adapter) =
+            adapter_for(&target.platform).filter(|adapter| adapter.delivers_through_outbox())
+        {
             let session = crate::chat::session::SessionKey::new(
-                "slack",
+                adapter.id(),
                 None::<String>,
                 &target.chat_id,
                 target.thread_id.clone(),
@@ -3770,8 +3749,10 @@ async fn deliver_run_output(
                                 errors.push(error.to_string());
                             }
                         }
-                        Ok(None) => errors
-                            .push("Slack delivery has no receipt yet; queued for retry".into()),
+                        Ok(None) => errors.push(format!(
+                            "{} delivery has no receipt yet; queued for retry",
+                            adapter.label().1
+                        )),
                         Err(error) => errors.push(error.to_string()),
                     }
                 }
@@ -3861,51 +3842,17 @@ impl MissedTarget {
 pub async fn post_targets(targets: &[Delivery], text: &str) -> Vec<MissedTarget> {
     let mut missed = Vec::new();
     for target in targets {
-        let posted = match target.platform.as_str() {
-            "slack" => post_slack_target(&target.chat_id, target.thread_id.as_deref(), text).await,
-            "discord" => post_discord_target(&target.chat_id, text).await,
-            "telegram" => post_telegram_target(&target.chat_id, text).await,
-            _ => Ok(false),
+        let posted = match adapter_for(&target.platform) {
+            Some(adapter) => {
+                adapter
+                    .deliver(&target.chat_id, target.thread_id.as_deref(), text)
+                    .await
+            }
+            None => Ok(false),
         };
         missed.extend(MissedTarget::of(target, posted));
     }
     missed
-}
-
-async fn post_slack_target(channel: &str, thread: Option<&str>, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-slack")]
-    {
-        crate::chat::slack::deliver(channel, thread, text).await
-    }
-    #[cfg(not(feature = "hub-slack"))]
-    {
-        let _ = (channel, thread, text);
-        Ok(false)
-    }
-}
-
-async fn post_discord_target(channel: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-discord")]
-    {
-        crate::chat::discord::deliver(channel, text).await
-    }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (channel, text);
-        Ok(false)
-    }
-}
-
-async fn post_telegram_target(chat_id: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-telegram")]
-    {
-        crate::chat::telegram::deliver(chat_id, text).await
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = (chat_id, text);
-        Ok(false)
-    }
 }
 
 pub async fn remember_delivery(pool: &SqlitePool, job_id: &str, error: Option<&str>) -> Result<()> {
@@ -4096,6 +4043,59 @@ mod tests {
             crate::report_gate::decide(&report, None, None, false),
             crate::report_gate::Decision::Empty
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_job_loads_and_reaches_the_owner_once() {
+        struct Refused;
+        #[async_trait::async_trait]
+        impl crate::lanes::kibitzer::ModelTurn for Refused {
+            async fn complete(&self, _: &str) -> Result<String> {
+                Err(HubError::message(format!(
+                    "{}no proven limit",
+                    crate::supervisor::restricted::JOB_REFUSED
+                )))
+            }
+        }
+        let pool = crate::storage::memory().await.unwrap();
+        // A stored job as earlier builds wrote it, legacy toolsets included.
+        let payload = serde_json::json!({
+            "prompt": "check status",
+            "enabled_toolsets": ["terminal", "file"],
+        });
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('refused', 'every 10m', ?, 1)",
+        )
+        .bind(payload.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            let now = Utc::now();
+            sqlx::query("UPDATE scheduled_jobs SET next_run_at = ? WHERE id = 'refused'")
+                .bind((now - TimeDelta::seconds(5)).to_rfc3339())
+                .execute(&pool)
+                .await
+                .unwrap();
+            let claimed = claim_due_as(
+                &pool,
+                now,
+                std::process::id(),
+                &crate::cron_pin::Pinning::default(),
+            )
+            .await
+            .unwrap();
+            run_one_claimed(&pool, claimed[0].clone(), &Refused, None)
+                .await
+                .unwrap();
+        }
+        let told: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hub_log WHERE level = 'error' AND message LIKE '%job refused:%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(told, 1);
     }
 
     #[test]
@@ -7058,5 +7058,68 @@ mod tests {
         assert_eq!(parsed["last_status"], serde_json::json!("skipped"));
         assert!(parsed.get(BUSY_RETRY_CLAIMED_AT_KEY).is_none());
         assert!(parsed.get(BUSY_RETRY_ATTEMPTS_KEY).is_none());
+    }
+
+    /// A one-time job that a limit, a stop or a busy lane kept from starting is not lost: it is
+    /// tried again, and only a run that started ends it.
+    #[tokio::test]
+    async fn a_held_one_time_job_is_tried_again_until_it_expires() {
+        let pool = crate::storage::memory().await.unwrap();
+        let held = format!("{}limit", crate::supervisor::restricted::JOB_HELD);
+        let soon = (Utc::now() + TimeDelta::minutes(1)).to_rfc3339();
+        for (id, expression, payload) in [
+            ("once", "once:2026-12-08T00:00:00Z", serde_json::json!({})),
+            ("shot", "every 1h", serde_json::json!({"one_shot": true})),
+            (
+                "expiring",
+                "once:2026-12-08T00:00:00Z",
+                serde_json::json!({"expires_at": soon}),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at)
+                 VALUES(?, ?, ?, 1, '2026-12-08T00:00:00+00:00')",
+            )
+            .bind(id)
+            .bind(expression)
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let pinning = crate::cron_pin::Pinning::default();
+        let claimed = claim_due_as(&pool, Utc::now(), std::process::id(), &pinning)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 3);
+        for job in &claimed {
+            finish_run(&pool, &job.id, &job.run_id, false, Some(&held), "", None)
+                .await
+                .unwrap();
+        }
+        let left: Vec<(String, i64, Option<String>)> =
+            sqlx::query_as("SELECT id, enabled, next_run_at FROM scheduled_jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!((left[0].1, left[0].2.as_deref()), (0, None), "expired");
+        assert!(left[1..].iter().all(|job| job.1 == 1 && job.2.is_some()));
+
+        let later = Utc::now() + SKIPPED_ONCE_RETRY + TimeDelta::seconds(1);
+        let again = claim_due_as(&pool, later, std::process::id(), &pinning)
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 2);
+        for job in &again {
+            finish_run(&pool, &job.id, &job.run_id, true, None, "", None)
+                .await
+                .unwrap();
+        }
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE enabled = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 0);
     }
 }

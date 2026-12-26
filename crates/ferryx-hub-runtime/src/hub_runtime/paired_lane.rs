@@ -390,11 +390,6 @@ impl PairedLaneHost for PairedLanes {
                 "the host answered resources with another result",
             ));
         };
-        let live_agent_panes = self
-            .agent_control(host_id, AgentControlOp::List)
-            .await
-            .ok()
-            .and_then(|listed| lane_launch::agent_panes_of(&listed));
         Ok(HostReadings {
             disk_free_bytes: sample.disk_free_bytes,
             memory_total_bytes: sample.memory_total_bytes,
@@ -402,7 +397,6 @@ impl PairedLaneHost for PairedLanes {
                 .memory_total_bytes
                 .zip(sample.memory_used_bytes)
                 .map(|(total, used)| total.saturating_sub(used)),
-            live_agent_panes,
         })
     }
 

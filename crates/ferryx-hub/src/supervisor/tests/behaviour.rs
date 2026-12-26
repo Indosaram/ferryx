@@ -1,7 +1,7 @@
 //! Supervisor behaviour scenarios (plan todo 20): one test per scenario, named `s<NN>_<what>`.
 //! Each drives the production path end to end on a real SQLite store: the real report gate and
-//! outbox, the real admission and completion code, a scripted engine (`Harness`, the mhc RPC
-//! stand-in) or a scripted conversation where the surface takes one, and a recording agent
+//! outbox, the real admission and completion code, a scripted core host
+//! or a scripted conversation where the surface takes one, and a recording agent
 //! control instead of panes. Only the edges are stand-ins: the model, the Slack and Telegram
 //! APIs (local stubs) and the `ferryx-cli` a cron verifier runs.
 //! No test sleeps: clock-dependent rules take the `now` the code already accepts, and
@@ -14,9 +14,9 @@ use tokio::time::timeout;
 
 use crate::inbox_prefilter::PrefilterRules;
 use crate::lanes::kibitzer::ModelTurn;
-use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
 use crate::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
-use crate::supervisor::system_work::tests::{dm, engine, owner_pool, queue_event, system_prompts};
+use crate::supervisor::fake_core_host;
+use crate::supervisor::system_work::tests::{dm, owner_pool, queue_event};
 use crate::supervisor::system_work::SystemTurns;
 use crate::supervisor::RunState;
 
@@ -616,7 +616,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     let reports = reports_of(&pool, &goal_id).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("completed: Fix cron nightly"),
+        reports[0].starts_with("완료: Fix cron nightly"),
         "{reports:?}"
     );
 
@@ -701,23 +701,21 @@ mod slack {
     use serde_json::Value;
 
     use super::*;
+    use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
     use crate::chat::slack::with_test_api;
-    use crate::chat::slack_supervisor::{
-        route, SlackWorkTools, SupervisorConversation, TEST_CONVERSATION,
-    };
+    use crate::chat::slack_supervisor::route;
     use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
-    use crate::meta::mhc_profile::ConversationScope;
-    use crate::meta::mhc_supervisor::{
+    use crate::chat::work_tools::ChatWorkTools;
+    use crate::supervisor::admission::SUPERVISOR_GOAL_LIVE;
+    use crate::supervisor::scope::ConversationScope;
+    use crate::supervisor::work_call::{
         WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
     };
-    use crate::meta::omo_client::OmoClientConfig;
-    use crate::supervisor::admission::SUPERVISOR_GOAL_LIVE;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     pub(super) fn config() -> SlackTurnConfig {
         SlackTurnConfig {
-            omo: OmoClientConfig::new("ws://127.0.0.1:9"),
             allowed_users: vec!["UOWNER".into()],
             free_channels: Vec::new(),
             allowed_channels: Vec::new(),
@@ -784,7 +782,7 @@ mod slack {
     /// the owner's work, and when the thread's goal still runs (`SUPERVISOR_GOAL_LIVE`) it
     /// sends the message to that goal as `correct`.
     struct FollowsUp {
-        tools: SlackWorkTools,
+        tools: ChatWorkTools,
         turns: AtomicUsize,
         /// The one requirement of the work it submits.
         requirement: &'static str,
@@ -793,7 +791,7 @@ mod slack {
     }
 
     #[async_trait]
-    impl SupervisorConversation for FollowsUp {
+    impl Conversation for FollowsUp {
         async fn converse(
             &self,
             scope: &ConversationScope,
@@ -842,10 +840,6 @@ mod slack {
             }
         }
 
-        async fn ingest_owner(&self, _source_message_id: &str, _text: &str) -> Result<(), String> {
-            Ok(())
-        }
-
         fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
             crate::supervisor::SupervisorRuntime::of_test_thread()
         }
@@ -856,7 +850,7 @@ mod slack {
         let pool = slack_pool().await;
         let config = config();
         let engine = Arc::new(FollowsUp {
-            tools: SlackWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
@@ -864,7 +858,7 @@ mod slack {
             requirement: "result.txt contains READY | check: command [\"cargo\",\"test\"]",
             first_turn_fails: false,
         });
-        let conversation: Arc<dyn SupervisorConversation> = engine.clone();
+        let conversation: Arc<dyn Conversation> = engine.clone();
         let root = mention(
             "CBHV11",
             "8011.000001",
@@ -942,7 +936,7 @@ mod slack {
         let pool = slack_pool().await;
         let config = config();
         let engine = Arc::new(FollowsUp {
-            tools: SlackWorkTools::new(
+            tools: ChatWorkTools::new(
                 pool.clone(),
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
@@ -950,7 +944,7 @@ mod slack {
             requirement: r#"result.txt contains READY | check: command ["sh","verify.sh"]"#,
             first_turn_fails: true,
         });
-        let conversation: Arc<dyn SupervisorConversation> = engine.clone();
+        let conversation: Arc<dyn Conversation> = engine.clone();
         let message = mention(
             "CBHV21",
             "8021.000001",
@@ -1038,9 +1032,9 @@ mod slack {
             status_ts: Some(ts.into()),
             text: "deploy it".into(),
         };
-        let never_acknowledged = || -> crate::Result<crate::meta::omo_client::TurnOutcome> {
+        let never_acknowledged = || -> crate::Result<crate::chat::turn_outcome::TurnOutcome> {
             Err(crate::HubError::message(
-                crate::meta::omo_client::TURN_START_ACK_TIMEOUT,
+                crate::chat::turn_outcome::TURN_START_ACK_TIMEOUT,
             ))
         };
         assert!(matches!(
@@ -1057,16 +1051,77 @@ mod slack {
     }
 }
 
+/// An app request run again is answered under its own request id, and the stored reply is
+/// announced to the open views.
+#[tokio::test]
+async fn an_app_request_run_again_is_answered_and_announced() {
+    use crate::supervisor::changes::Change;
+    use crate::supervisor::core_agent;
+    use crate::supervisor::transcript::{by_request, resume, ConverseInput};
+    use crate::supervisor::ChannelProvider;
+    let pool = owner_pool().await;
+    let (core, host, _data) = fake_core_host::core(&pool).await;
+    let mut changes = core.runtime().changes().subscribe();
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope_sync(|| core_agent::install(core));
+    let input = ConverseInput {
+        text: "how is it going?".into(),
+        mentions: Vec::new(),
+        request_id: "app-again-1".into(),
+        question_id: None,
+    };
+    bot.scope(resume(&pool, ChannelProvider::DESKTOP.as_str(), &input))
+        .await;
+    let reply = by_request(&pool, "reply:app-again-1")
+        .await
+        .unwrap()
+        .expect("the request was answered");
+    assert!(reply.text.starts_with("answer: "), "{}", reply.text);
+    assert_eq!(host.messages().len(), 1);
+    let last = std::iter::from_fn(|| changes.try_recv().ok()).last();
+    assert_eq!(last, Some(Change::Converse("app-again-1".into())));
+}
+
+/// The app conversation takes the owner's direct commands without the engine, so a stopped
+/// supervisor can be started again from the app.
+#[tokio::test]
+async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
+    use crate::supervisor::core_agent;
+    use crate::supervisor::owner_commands::is_stopped;
+    use crate::supervisor::transcript::{by_request, resume, ConverseInput};
+    use crate::supervisor::ChannelProvider;
+    let pool = owner_pool().await;
+    let (core, host, _data) = fake_core_host::core(&pool).await;
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope_sync(|| core_agent::install(core));
+    for (id, text, stopped) in [
+        ("app-stop", "stop everything", true),
+        ("app-resume", "resume", false),
+    ] {
+        let input = ConverseInput {
+            text: text.into(),
+            mentions: Vec::new(),
+            request_id: id.into(),
+            question_id: None,
+        };
+        bot.scope(resume(&pool, ChannelProvider::DESKTOP.as_str(), &input))
+            .await;
+        assert_eq!(is_stopped(&pool).await.unwrap(), stopped, "{text}");
+        assert!(by_request(&pool, &format!("reply:{id}"))
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert!(host.messages().is_empty(), "no command reached the core");
+}
+
 #[tokio::test]
 async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     use crate::supervisor::transcript::{
-        converse, page, AppTurnEngine, Converse, ConverseInput, Flights,
+        converse, page, Converse, ConverseInput, CoreAppTurn, Flights,
     };
     use crate::supervisor::ChannelProvider;
-    // One scripted engine answers NO_REPLY to a message that needs no answer.
-    let harness = Harness::new("behaviour-silence", all_capabilities());
-    let supervisor = harness.supervisor();
-
+    // The scripted core answers NO_REPLY to a message that needs no answer.
     // The app conversation stores the owner's message and no reply.
     let pool = crate::storage::memory().await.unwrap();
     let flights = Flights::default();
@@ -1078,11 +1133,18 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         request_id: "app-silent-1".into(),
         question_id: None,
     };
+    let (core, _, _data) = fake_core_host::core(&pool).await;
+    let app_turn = CoreAppTurn {
+        core,
+        pool: pool.clone(),
+        adapter: ChannelProvider::DESKTOP,
+        input: input.clone(),
+    };
     let done = converse(
         &Converse {
             pool: &pool,
-            engine: &AppTurnEngine::new(supervisor.clone(), &input),
-            adapter: ChannelProvider::Desktop,
+            engine: &app_turn,
+            adapter: ChannelProvider::DESKTOP,
             rules: None,
             flights: &flights,
             now: &now,
@@ -1105,13 +1167,14 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     {
         use std::sync::Arc;
 
+        use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
         use crate::chat::slack::with_test_api;
-        use crate::chat::slack_supervisor::{SupervisorConversation, TEST_CONVERSATION};
         use crate::chat::slack_turn::{admit, handle};
         use crate::chat::slack_web::mock::serve_scripted;
         let pool = slack::slack_pool().await;
         let config = slack::config();
-        let conversation: Arc<dyn SupervisorConversation> = Arc::new(supervisor.clone());
+        let (core, _, _data) = fake_core_host::core(&pool).await;
+        let conversation: Arc<dyn Conversation> = core;
         let admitted = admit(
             &config,
             &slack::direct("DBHV12", "8012.000001", "SAY_NOTHING, thanks"),
@@ -1138,15 +1201,17 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     {
         use std::sync::Arc;
 
+        use crate::chat::owner_turn::Engine;
         use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
-        use crate::chat::telegram::{parse_update, with_test_api, Engine, Handled, Telegram};
+        use crate::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
+        let (core, _, _data) = fake_core_host::core(&pool).await;
         let telegram = Telegram::new(
             pool.clone(),
             Arc::new(crate::agent_control::RecordingControl::default()),
             &OWNER_ID.to_string(),
-            Engine::Fixed(Arc::new(supervisor.clone())),
+            Engine::Fixed(core),
         );
         let handled = with_test_api(base, TOKEN.into(), async {
             let message = parse_update(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks")).unwrap();
@@ -1215,8 +1280,8 @@ async fn s14_the_worker_instruction_carries_the_contract() {
 async fn s15_a_lane_event_runs_once_in_the_engine() {
     let pool = owner_pool().await;
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
-    let (harness, supervisor) = engine("behaviour-engine", &pool);
-    let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+    let turns = SystemTurns::new(pool.clone(), core, dm());
     assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
     assert_eq!(
         turns.tick(Utc::now()).await.unwrap(),
@@ -1226,7 +1291,7 @@ async fn s15_a_lane_event_runs_once_in_the_engine() {
     timeout(DEADLINE, turns.settled())
         .await
         .expect("the lane event turn settles");
-    let prompts = system_prompts(&harness);
+    let prompts = host.messages();
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert!(
         prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
@@ -1249,8 +1314,8 @@ async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
         .await
         .unwrap();
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
-    let (harness, supervisor) = engine("behaviour-upgraded", &pool);
-    let turns = SystemTurns::new(pool.clone(), supervisor, dm());
+    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+    let turns = SystemTurns::new(pool.clone(), core, dm());
     assert_eq!(
         turns.tick(Utc::now()).await.unwrap(),
         1,
@@ -1259,7 +1324,7 @@ async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
     timeout(DEADLINE, turns.settled())
         .await
         .expect("the lane event turn settles");
-    assert_eq!(system_prompts(&harness).len(), 1);
+    assert_eq!(host.messages().len(), 1);
     assert_eq!(
         count(
             &pool,
@@ -1321,26 +1386,17 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
+    use crate::chat::owner_turn::Engine;
     use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
-    use crate::chat::telegram::{
-        parse_update, with_test_api, Engine, Handled, Telegram, TelegramWorkTools,
-    };
+    use crate::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
-    let harness = Harness::new("behaviour-telegram", all_capabilities());
-    let supervisor = harness.supervisor();
-    supervisor.set_work_handler(
-        Arc::new(TelegramWorkTools::new(
-            pool.clone(),
-            crate::supervisor::SupervisorRuntime::of_test_thread(),
-        )),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
+    let (core, host, _data) = fake_core_host::core(&pool).await;
     let telegram = Telegram::new(
         pool.clone(),
         Arc::new(crate::agent_control::RecordingControl::default()),
         &OWNER_ID.to_string(),
-        Engine::Fixed(Arc::new(supervisor)),
+        Engine::Fixed(core),
     );
     let (owner, stranger) = with_test_api(base, TOKEN.into(), async {
         let owner = telegram
@@ -1356,16 +1412,11 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     .await;
     assert_eq!(owner, Handled::Conversed { posted: true });
     assert_eq!(stranger, Handled::Ignored);
-    let prompts: Vec<String> = harness
-        .peer
-        .of_type("prompt")
-        .into_iter()
-        .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
-        .collect();
+    let prompts = host.messages();
     assert_eq!(
         prompts.len(),
         1,
-        "only the owner reached the engine: {prompts:?}"
+        "only the owner reached the core: {prompts:?}"
     );
     assert!(prompts[0].contains("what is running?"), "{prompts:?}");
     let sent = calls_of(&calls, "sendMessage");

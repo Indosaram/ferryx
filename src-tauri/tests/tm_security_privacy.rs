@@ -1112,9 +1112,9 @@ mod guard {
 
 #[cfg(feature = "hub")]
 #[test]
-fn spend_guard_refuses_account_switch_outside_chain_and_enforces_model_pins() {
+fn spend_guard_refuses_account_switch_outside_chain() {
     use ferryx_hub::spend_guard::{
-        authorize_account_switch, check_lane_pin, Refusal, DEFAULT_SUMMARY_DAILY_CAP_MICROUSD,
+        authorize_account_switch, Refusal, DEFAULT_SUMMARY_DAILY_CAP_MICROUSD,
     };
     const PROVIDER: &str = "tm-security-provider";
     assert_eq!(
@@ -1142,25 +1142,6 @@ fn spend_guard_refuses_account_switch_outside_chain_and_enforces_model_pins() {
         ),
         Ok(())
     );
-
-    const OPUS: &str = "mahoquot/claude-opus-5-5";
-    const SMALL: &str = "mahoquot/gpt-6-luna";
-    assert!(check_lane_pin("owner_dm", Some(OPUS), Some(OPUS)).is_ok());
-    let drift =
-        check_lane_pin("owner_dm", Some(OPUS), Some(SMALL)).expect_err("owner DM pin holds");
-    assert_eq!(
-        (
-            drift.lane.as_str(),
-            drift.expected.as_str(),
-            drift.actual.as_str()
-        ),
-        ("owner_dm", OPUS, SMALL)
-    );
-    assert!(
-        check_lane_pin("owner_dm", Some(OPUS), None).is_err(),
-        "an unreported model is refused"
-    );
-    assert!(check_lane_pin("small", Some(SMALL), Some(OPUS)).is_err());
 }
 
 struct ExactLedger(String);

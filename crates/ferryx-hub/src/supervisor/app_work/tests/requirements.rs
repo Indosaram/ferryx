@@ -118,7 +118,7 @@ async fn a_forwarded_telegram_message_can_not_correct_a_goal() {
         .unwrap();
     drop(first);
     let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
-    let telegram = crate::chat::telegram::TelegramWorkTools::new(
+    let telegram = crate::chat::work_tools::ChatWorkTools::new(
         pool.clone(),
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );
@@ -175,12 +175,26 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
     .unwrap();
     assert_eq!((adapter.as_str(), chat.as_str()), ("telegram", "4242"));
 
-    use crate::chat::telegram::answered_question;
+    let answered = |chat: &'static str, text: String| {
+        let pool = pool.clone();
+        async move {
+            crate::chat::owner_turn::answered_question(
+                &pool,
+                OWNER,
+                &crate::chat::telegram::owner_channel(chat),
+                &crate::chat::telegram::Telegram::session(chat),
+                &text,
+                None,
+                None,
+            )
+            .await
+        }
+    };
     let transcript = crate::chat::telegram::Telegram::session("4242").storage_key();
     let named = Some(QuestionAnswer::Named(question_id.clone()));
     let bare = Some(QuestionAnswer::Bare(question_id.clone()));
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", "2").await,
+        answered("4242", "2".to_owned()).await,
         None,
         "no reply asked it yet"
     );
@@ -192,17 +206,11 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
     crate::chat::transcript::record(&pool, &transcript, "user", "2")
         .await
         .unwrap();
-    assert_eq!(answered_question(&pool, OWNER, "4242", "2").await, bare);
+    assert_eq!(answered("4242", "2".to_owned()).await, bare);
+    assert_eq!(answered("4242", format!("{question_id} 2")).await, named);
+    assert_eq!(answered("4242", "fix the build".to_owned()).await, None);
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await,
-        named
-    );
-    assert_eq!(
-        answered_question(&pool, OWNER, "4242", "fix the build").await,
-        None
-    );
-    assert_eq!(
-        answered_question(&pool, OWNER, "99", "2").await,
+        answered("99", "2".to_owned()).await,
         None,
         "another chat's question"
     );
@@ -240,14 +248,11 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
         .await
         .unwrap();
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", "2").await,
+        answered("4242", "2".to_owned()).await,
         None,
         "a later reply asked nothing"
     );
-    assert_eq!(
-        answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await,
-        named
-    );
+    assert_eq!(answered("4242", format!("{question_id} 2")).await, named);
 
     let answer = AppTurnGuard::begin_bound_for_question(
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
@@ -255,7 +260,7 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
         "m-2",
         &format!("{question_id} 2"),
         None,
-        answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await,
+        answered("4242", format!("{question_id} 2")).await,
     );
     let admitted = tools
         .handle(request(channel.scope(), Some(answer.token()), submit()))
@@ -417,4 +422,95 @@ async fn a_submit_without_checks_is_refused_and_admits_nothing() {
 
     assert_eq!(refused.code, SUPERVISOR_CHECK_INVALID);
     assert_eq!(goals(&pool).await, 0);
+}
+
+/// A goal belongs to its owner, not to the channel he asked on.
+#[tokio::test]
+async fn a_goal_of_one_channel_is_listed_read_corrected_and_stopped_from_another() {
+    let pool = owner_pool().await;
+    let app_tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let first = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-cross-1",
+        WORK,
+    );
+    let submitted = app_tools
+        .handle(app(Some(first.token()), submit()))
+        .await
+        .unwrap();
+    drop(first);
+    let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+
+    let channel = crate::chat::telegram::owner_channel("4242");
+    let tools = AppWorkTools::on(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        channel.clone(),
+    );
+    let call = |message: String, call: WorkToolCall| {
+        let (tools, channel) = (&tools, channel.clone());
+        async move {
+            let turn = AppTurnGuard::begin_on(
+                crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+                channel.clone(),
+                &uuid::Uuid::new_v4().to_string(),
+                &message,
+            );
+            tools
+                .handle(request(channel.scope(), Some(turn.token()), call))
+                .await
+                .unwrap()
+        }
+    };
+    let listed = call(
+        "what is open?".into(),
+        WorkToolCall::Status { goal_id: None },
+    )
+    .await;
+    assert_eq!(
+        listed["openGoals"][0]["goalId"],
+        goal_id.as_str(),
+        "{listed}"
+    );
+    let status = WorkToolCall::Status {
+        goal_id: Some(goal_id.clone()),
+    };
+    let read = call("how is it?".into(), status.clone()).await;
+    assert_eq!(read["goal_id"], goal_id.as_str(), "{read}");
+    let corrected = call(
+        "also write DONE".into(),
+        correct(&goal_id, "also write DONE"),
+    )
+    .await;
+    assert_eq!(corrected["action"], "correct", "{corrected}");
+
+    let stranger = APP_TURNS.actor("desktop:stranger", "req-x", &format!("stop goal {goal_id}"));
+    let refused = correct_for_actor(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &stranger,
+        &goal_id,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "NOT_FOUND");
+    let others = status_reply(&pool, "desktop:stranger", &[]).await.unwrap();
+    assert!(others.get("openGoals").is_none(), "{others}");
+
+    let cancel = WorkToolCall::Cancel {
+        goal_id: goal_id.clone(),
+    };
+    let stopped = call("그 작업은 취소해줘".into(), cancel).await;
+    assert_eq!(stopped["action"], "cancel", "{stopped}");
+    let listed = call(
+        "what is open?".into(),
+        WorkToolCall::Status { goal_id: None },
+    )
+    .await;
+    assert!(listed.get("openGoals").is_none(), "{listed}");
 }

@@ -375,7 +375,7 @@ pub async fn import_sessions_budgeted(
             let outcome = queue_owner_text(
                 pool,
                 principal,
-                ChannelProvider::Import,
+                ChannelProvider::IMPORT,
                 &source,
                 project.as_deref(),
                 &fenced,
@@ -427,14 +427,16 @@ pub async fn record_pass(
     report: &ImportReport,
     extra: serde_json::Value,
 ) -> Result<serde_json::Value, SupervisorError> {
-    let (calls, input, output): (i64, Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens) FROM supervisor_model_calls
+    let (calls, input, output, total): (i64, Option<i64>, Option<i64>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(total_tokens)
+           FROM supervisor_model_calls
           WHERE cause = ? AND julianday(created_at) >= julianday(?)",
-    )
-    .bind(cause)
-    .bind(started_at)
-    .fetch_one(pool)
-    .await?;
+        )
+        .bind(cause)
+        .bind(started_at)
+        .fetch_one(pool)
+        .await?;
     let mut value = serde_json::json!({
         "startedAt": started_at,
         "finishedAt": now_rfc3339(),
@@ -442,6 +444,7 @@ pub async fn record_pass(
         "engineCalls": calls,
         "inputTokens": input,
         "outputTokens": output,
+        "totalTokens": total,
     });
     if let (Some(fields), serde_json::Value::Object(more)) = (value.as_object_mut(), extra) {
         fields.extend(more);

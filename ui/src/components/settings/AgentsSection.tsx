@@ -42,7 +42,6 @@ import {
   SettingsGroup,
   SettingsHeading,
 } from "./primitives";
-import { SupervisorHarnessSetting } from "./SupervisorHarnessSetting";
 
 const DEFAULT_AGENT_AUTO = "__auto__";
 const AGENT_DEFAULT_MODE = "__agent_default__";
@@ -440,7 +439,6 @@ export function AgentsSection() {
             </SelectContent>
           </Select>
         </SettingRow>
-        <SupervisorHarnessSetting />
         <SettingRow
           label="Agent state integration"
           description={

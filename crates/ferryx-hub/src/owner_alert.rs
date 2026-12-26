@@ -1,5 +1,6 @@
 //! Owner alerts that do not depend on an agent turn.
 //! A triage verdict that needs the owner is one plain line, recorded as a delivery obligation.
+use crate::chat::adapter::{adapter_for, default_home, imported_home, ADAPTERS};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
@@ -42,13 +43,14 @@ pub struct PendingAlert {
 
 pub(crate) fn source_label(source: &str) -> &str {
     let locale = crate::locale::current();
+    if let Some(adapter) = adapter_for(source) {
+        let (korean, english) = adapter.label();
+        return locale.pick(korean, english);
+    }
     match source {
         "mail" => locale.pick("메일", "Mail"),
         "kakao" => locale.pick("카톡", "KakaoTalk"),
         "imessage" => locale.pick("문자", "SMS"),
-        "slack" => locale.pick("슬랙", "Slack"),
-        "discord" => locale.pick("디스코드", "Discord"),
-        "telegram" => locale.pick("텔레그램", "Telegram"),
         "github" => "GitHub",
         "cron" => locale.pick("크론", "Cron"),
         other => other,
@@ -57,10 +59,18 @@ pub(crate) fn source_label(source: &str) -> &str {
 
 /// Sources whose `title` is the room or chat name, not a subject: the message is the snippet.
 fn is_chat(source: &str) -> bool {
-    matches!(
-        source,
-        "kakao" | "imessage" | "slack" | "discord" | "telegram"
-    )
+    matches!(source, "kakao" | "imessage") || adapter_for(source).is_some()
+}
+
+/// The inbox sources alerts are made of, as an SQL list: the collectors and every messenger's
+/// id (compile-time constants).
+fn alert_sources() -> String {
+    ["mail", "kakao", "imessage", "github", "cron"]
+        .into_iter()
+        .chain(ADAPTERS.iter().map(|adapter| adapter.id()))
+        .map(|source| format!("'{source}'"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Words a chat app puts in place of a message it cannot show as text (photo, sticker, file).
@@ -225,7 +235,7 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
 pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<PendingAlert>> {
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
     let held_since = (now - Duration::minutes(KAKAO_HOLD_MINUTES)).to_rfc3339();
-    let rows = sqlx::query_as::<_, PendingAlert>(
+    let rows = sqlx::query_as::<_, PendingAlert>(&format!(
         "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
                 r.last_read_log_id, d.urgent
            FROM inbox_decisions d
@@ -233,7 +243,7 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
            LEFT JOIN kakao_room_reads r ON i.source = 'kakao' AND r.room_id = i.thread_ref
           WHERE d.class = 'owner'
             AND d.status = 'open'
-            AND i.source IN ('mail','kakao','imessage','slack','discord','telegram','github','cron')
+            AND i.source IN ({sources})
             AND julianday(d.decided_at) >= julianday(?)
             AND (i.source != 'kakao' OR d.urgent = 1 OR julianday(i.received_at) <= julianday(?))
             -- Earlier builds surfaced these through the action loop; do not repeat them.
@@ -245,7 +255,8 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
             )
           ORDER BY d.urgent DESC, d.decided_at ASC
           LIMIT ?",
-    )
+        sources = alert_sources()
+    ))
     .bind(since)
     .bind(held_since)
     .bind(OBLIGATION_PREFIX)
@@ -259,7 +270,7 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
 /// yet delivered: the candidates of [`reissue`] when their body or verdict changed.
 async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<PendingAlert>> {
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
-    let rows = sqlx::query_as::<_, PendingAlert>(
+    let rows = sqlx::query_as::<_, PendingAlert>(&format!(
         "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
                 r.last_read_log_id, d.urgent
            FROM inbox_decisions d
@@ -268,12 +279,13 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
            LEFT JOIN kakao_room_reads r ON i.source = 'kakao' AND r.room_id = i.thread_ref
           WHERE d.class = 'owner'
             AND d.status = 'open'
-            AND i.source IN ('mail','kakao','imessage','slack','discord','telegram','github','cron')
+            AND i.source IN ({sources})
             AND julianday(d.decided_at) >= julianday(?)
             AND NOT EXISTS (SELECT 1 FROM action_loop_outcomes a WHERE a.item_key = 'inbox:' || i.id)
           ORDER BY d.decided_at ASC
           LIMIT ?",
-    )
+        sources = alert_sources()
+    ))
     .bind(OBLIGATION_PREFIX)
     .bind(since)
     .bind(MAX_ALERTS_PER_SWEEP)
@@ -563,8 +575,8 @@ async fn coalesce_target(
         .filter(|anchor| anchor.text.lines().count() < MAX_COALESCED_LINES))
 }
 
-/// Adds `alert` to the conversation's `anchor` alert: a posted alert is edited in Slack, a
-/// queued one grows before it is sent. Returns true when it was added or the gate held it back;
+/// Adds `alert` to the conversation's `anchor` alert: a posted alert is edited where the
+/// messenger can, a queued one grows before it is sent. Returns true when it was added or the gate held it back;
 /// false when it could not be added (too long, the edit failed, a sender took the row), and
 /// the caller posts it as an alert of its own.
 async fn coalesce(
@@ -579,7 +591,7 @@ async fn coalesce(
         anchor.text,
         continuation_line(alert, anchor.first_sender.as_deref())
     ));
-    if crate::chat::slack::outbox_chunks(&text).len() != 1 {
+    if adapter_for(&anchor.platform).is_some_and(|adapter| adapter.split(&text, false).len() != 1) {
         return Ok(false);
     }
     let stamp = crate::storage::now_rfc3339();
@@ -674,20 +686,21 @@ async fn coalesce(
     Ok(true)
 }
 
-/// Replaces the text of the alert posted as `channel`/`ts` for `session`. False when it is not
-/// a Slack post or Slack refused the edit.
-#[cfg(feature = "hub-slack")]
+/// Replaces the text of the alert posted as `channel`/`ts` for `session`. False when its
+/// messenger cannot edit, or the edit did not go through.
 async fn edit_posted(session: &str, channel: Option<&str>, ts: Option<&str>, text: &str) -> bool {
-    let slack = crate::chat::session::SessionKey::from_storage_key(session)
-        .is_ok_and(|key| key.platform.eq_ignore_ascii_case("slack"));
-    let (true, Some(channel), Some(ts)) = (slack, channel, ts) else {
+    let adapter = crate::chat::session::SessionKey::from_storage_key(session)
+        .ok()
+        .and_then(|key| adapter_for(&key.platform))
+        .filter(|adapter| adapter.capabilities().edit);
+    let (Some(adapter), Some(channel), Some(ts)) = (adapter, channel, ts) else {
         return false;
     };
-    let Some(chunk) = crate::chat::slack::outbox_chunks(text).into_iter().next() else {
+    let Some(chunk) = adapter.split(text, false).into_iter().next() else {
         return false;
     };
-    match crate::chat::slack_web::update_message(channel, ts, &chunk).await {
-        Ok(()) => true,
+    match adapter.edit(channel, ts, &chunk).await {
+        Ok(edited) => edited,
         Err(error) => {
             tracing::warn!(%error, "owner alert edit failed; the message gets its own alert");
             false
@@ -695,22 +708,12 @@ async fn edit_posted(session: &str, channel: Option<&str>, ts: Option<&str>, tex
     }
 }
 
-#[cfg(not(feature = "hub-slack"))]
-async fn edit_posted(
-    _session: &str,
-    _channel: Option<&str>,
-    _ts: Option<&str>,
-    _text: &str,
-) -> bool {
-    false
-}
-
 /// The alert [`amend_alert`] changes: outbox id, session, text, channel, ts, and whether it
 /// was posted.
 type AmendRow = (i64, String, String, Option<String>, Option<String>, bool);
 
 /// Ends the first alert of `topic_key` queued no earlier than `since` with `line`, in place of
-/// an earlier line that starts with `marker`: a posted alert is edited in Slack, a queued one
+/// an earlier line that starts with `marker`: a posted alert is edited where the messenger can, a queued one
 /// changes before it is sent. Posts nothing. False when there is no such alert or it could not
 /// be changed.
 pub async fn amend_alert(
@@ -944,7 +947,7 @@ pub async fn repair_orphaned_obligations(
     .execute(&mut *tx).await?.rows_affected();
     if terminated > 0 {
         let platform = crate::chat::session::SessionKey::from_storage_key(owner_session)
-            .map_or_else(|_| "slack".to_owned(), |key| key.platform);
+            .map_or_else(|_| default_home().id().to_owned(), |key| key.platform);
         let text = crate::locale::current()
             .pick(
                 &format!("재시도 기한이 지난 소유자 알림 {terminated}건을 취소했습니다."),
@@ -1137,9 +1140,9 @@ pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
         tracing::warn!(%error, "orphaned owner alert repair failed");
         return;
     }
-    let digest_session = match crate::import::imported_slack_home(pool).await {
-        Ok(Some(channel)) => crate::chat::session::SessionKey::new(
-            "slack",
+    let digest_session = match imported_home(pool).await {
+        Ok(Some((adapter, channel))) => crate::chat::session::SessionKey::new(
+            adapter.id(),
             None::<String>,
             channel,
             None::<String>,

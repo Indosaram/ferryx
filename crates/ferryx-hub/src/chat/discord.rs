@@ -3,12 +3,30 @@
 //! its `_FILE` form or the bot's secrets file ([`crate::chat_gate::names_of`]).
 use serde_json::Value;
 
+use super::adapter::{
+    split_text, Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery,
+    DeliveryError, HealthProbe, LengthUnit, ListenContext, Listener, Received, ScopeOwner, Secret,
+};
 use super::approval::{parse_omon_approval, ApprovalClick};
+use super::intake::{intake, keep, Incoming, Intake};
+use super::reply::PostedMessage;
 use super::router::Inbound;
-use crate::config::secret_from_env;
+use super::session::SessionKey;
+use super::slack::SlackSend;
+use crate::config::{normalize_channel_home, secret_from_env, HubConfig};
 use crate::error::{HubError, Result};
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "discord";
+
+/// Its keys in the hub config file.
+const OWNER_KEY: &str = "ownerDiscordId";
+const HOME_KEY: &str = "discordHomeChannel";
+
+impl ChannelProvider {
+    pub const DISCORD: Self = Self::messenger(PLATFORM);
+}
 pub const INTENT_GUILDS: u64 = 1;
 pub const INTENT_GUILD_VOICE_STATES: u64 = 1 << 7;
 pub const INTENT_GUILD_MESSAGES: u64 = 1 << 9;
@@ -19,7 +37,38 @@ pub const PAIRING_RATE_LIMIT_SECONDS: i64 = 600;
 pub const PAIRING_MAX_ATTEMPTS: i64 = 5;
 pub const PAIRING_LOCKOUT_SECONDS: i64 = 900;
 
+const ADAPTER: DiscordAdapter = DiscordAdapter;
+
+#[cfg(feature = "hub-discord")]
+const API: &str = "https://discord.com/api/v10";
+
+// The REST base and token a test task talks to instead of Discord.
+#[cfg(test)]
+tokio::task_local! {
+    static DISCORD_API_TEST: (String, String);
+}
+
+/// Runs `future` with the REST API pointed at a stand-in (base URL, token).
+#[cfg(all(test, feature = "hub-discord"))]
+pub(crate) async fn with_test_api<F: std::future::Future>(
+    base: String,
+    token: String,
+    future: F,
+) -> F::Output {
+    DISCORD_API_TEST.scope((base, token), future).await
+}
+
+#[cfg(feature = "hub-discord")]
+fn api_base() -> String {
+    #[cfg(test)]
+    if let Ok((base, _)) = DISCORD_API_TEST.try_with(Clone::clone) {
+        return base;
+    }
+    API.to_owned()
+}
+
 /// `GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`, plus voice when asked.
+
 pub fn gateway_intents(voice_receive: bool) -> u64 {
     let base =
         INTENT_GUILDS | INTENT_GUILD_MESSAGES | INTENT_DIRECT_MESSAGES | INTENT_MESSAGE_CONTENT;
@@ -159,6 +208,10 @@ pub fn active_bot_token() -> Option<String> {
 }
 
 pub fn bot_token() -> Option<String> {
+    #[cfg(test)]
+    if let Ok((_, token)) = DISCORD_API_TEST.try_with(Clone::clone) {
+        return Some(token);
+    }
     secret_from_env("DISCORD_BOT_TOKEN")
 }
 
@@ -421,25 +474,159 @@ pub async fn apply_dispatch(
     control: &dyn crate::agent_control::AgentControl,
 ) -> Result<DiscordDispatch> {
     super::discord_supervisor::observe_ready(frame);
+    if frame.get("t").and_then(Value::as_str) == Some("READY") {
+        // A new gateway session redelivers nothing: read what arrived while there was none.
+        for missed in missed_frames(pool, messages_after).await {
+            if let Err(error) =
+                apply_frame(pool, &missed, meta_session_id, owner_id, profiles, control).await
+            {
+                tracing::warn!(%error, "a missed discord message was not applied");
+            }
+        }
+    }
+    apply_frame(pool, frame, meta_session_id, owner_id, profiles, control).await
+}
+
+/// `hub_meta` key prefix of a channel's last finished message.
+const CURSOR_PREFIX: &str = "discord_cursor:";
+
+/// Records `inbound` as finished: a catch-up reads from after it.
+async fn advance_cursor(pool: &sqlx::SqlitePool, inbound: &super::router::Inbound) {
+    let Some(id) = inbound.event_id.as_deref() else {
+        return;
+    };
+    let saved = sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(json_extract(hub_meta.value, '$.id') AS INTEGER)
+             < CAST(json_extract(excluded.value, '$.id') AS INTEGER)",
+    )
+    .bind(format!("{CURSOR_PREFIX}{}", inbound.channel_id))
+    .bind(serde_json::json!({ "id": id, "guild": inbound.guild_id }).to_string())
+    .execute(pool)
+    .await;
+    if let Err(error) = saved {
+        tracing::warn!(%error, "the discord channel cursor was not stored");
+    }
+}
+
+/// The messages newer than each bound channel's last finished one, as gateway frames, oldest
+/// first. `fetch` reads one page after a message id. A REST message names no guild, so the
+/// cursor's is put back: without it a channel message would read as a DM.
+async fn missed_frames<F, Fut>(pool: &sqlx::SqlitePool, fetch: F) -> Vec<Value>
+where
+    F: Fn(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>>>,
+{
+    let cursors: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT b.channel_id, m.value FROM supervisor_channel_bindings b
+         JOIN hub_meta m ON m.key = ? || b.channel_id
+         WHERE b.provider = 'discord'",
+    )
+    .bind(CURSOR_PREFIX)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "discord channel cursors were not read");
+        Vec::new()
+    });
+    let snowflake = |message: &Value| {
+        message
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut frames = Vec::new();
+    for (channel, cursor) in cursors {
+        let cursor: Value = serde_json::from_str(&cursor).unwrap_or(Value::Null);
+        let Some(mut after) = cursor.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        loop {
+            let mut page = match fetch(channel.clone(), after.clone()).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, %channel, "missed discord messages were not read");
+                    break;
+                }
+            };
+            page.sort_by_key(snowflake);
+            let full = page.len() >= CATCH_UP_PAGE;
+            let newest = page.last().map(snowflake).unwrap_or(0);
+            for mut message in page {
+                if let Some(guild) = cursor.get("guild").filter(|guild| guild.is_string()) {
+                    message["guild_id"] = guild.clone();
+                }
+                frames.push(serde_json::json!({"op": 0, "t": "MESSAGE_CREATE", "d": message}));
+            }
+            if !full || newest <= after.parse().unwrap_or(u64::MAX) {
+                break;
+            }
+            after = newest.to_string();
+        }
+    }
+    frames
+}
+
+const CATCH_UP_PAGE: usize = 100;
+
+/// One page of `channel`'s messages after `after`; empty without a bot token.
+async fn messages_after(channel: String, after: String) -> Result<Vec<Value>> {
+    #[cfg(feature = "hub-discord")]
+    {
+        let Some(token) = bot_token() else {
+            return Ok(Vec::new());
+        };
+        let url = format!(
+            "https://discord.com/api/v10/channels/{channel}/messages?after={after}&limit={CATCH_UP_PAGE}"
+        );
+        super::slack::refuse_live_endpoint(&url)?;
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", format!("Bot {token}"))
+            .send()
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(refusal("message history", status, &body));
+        }
+        response
+            .json()
+            .await
+            .map_err(|error| HubError::message(error.to_string()))
+    }
+    #[cfg(not(feature = "hub-discord"))]
+    {
+        let _ = (channel, after);
+        Ok(Vec::new())
+    }
+}
+
+async fn apply_frame(
+    pool: &sqlx::SqlitePool,
+    frame: &Value,
+    meta_session_id: &str,
+    owner_id: &str,
+    profiles: &super::router::ProfileRouter,
+    control: &dyn crate::agent_control::AgentControl,
+) -> Result<DiscordDispatch> {
     let parsed = handle_dispatch(frame)?;
     match &parsed {
         DiscordDispatch::Inbound(inbound) => {
-            if let (Some(message_id), true) = (
-                inbound.reply_to_message_id.as_deref(),
-                !owner_id.trim().is_empty(),
-            ) {
-                if inbound.user_id == owner_id
-                    && super::notice_reply::deliver_watch_reply(
-                        control,
-                        pool,
-                        PLATFORM,
-                        &inbound.channel_id,
-                        message_id,
-                        &inbound.text,
-                    )
-                    .await
-                {
-                    return Ok(parsed);
+            let facts = super::discord_supervisor::MessageFacts::of(frame);
+            if let Some(message_id) = inbound.event_id.as_deref() {
+                let message = incoming(inbound, message_id, facts.forwarded);
+                match intake(pool, Some(control), &ADAPTER, owner_id, &message).await {
+                    Intake::Duplicate => return Ok(parsed),
+                    Intake::NoticeReply => {
+                        advance_cursor(pool, inbound).await;
+                        return Ok(parsed);
+                    }
+                    // Another author's message keeps the routing below.
+                    Intake::Ignored | Intake::Turn { .. } => {}
                 }
             }
             // The owner's message is the supervisor's: his DM,
@@ -449,19 +636,25 @@ pub async fn apply_dispatch(
             if !owner_id.trim().is_empty() && inbound.user_id == owner_id {
                 let message = super::discord_supervisor::OwnerMessage {
                     inbound,
-                    facts: super::discord_supervisor::MessageFacts::of(frame),
+                    facts,
                     profiles,
                     meta_session_id,
                     control,
+                    files: ADAPTER
+                        .receive(frame)
+                        .pop()
+                        .map(|received| received.attachments)
+                        .unwrap_or_default(),
                 };
                 let handled = super::discord_supervisor::handle(
                     pool,
                     message,
-                    &super::telegram::Engine::Installed,
+                    &super::owner_turn::Engine::Installed,
                     true,
                 )
                 .await;
                 if handled != super::discord_supervisor::Handled::Legacy {
+                    keep_taken(pool, inbound).await;
                     return Ok(parsed);
                 }
             }
@@ -472,6 +665,7 @@ pub async fn apply_dispatch(
             {
                 tracing::warn!(%error, "discord chat origin was not stored");
             }
+            keep_taken(pool, inbound).await;
         }
         DiscordDispatch::Approval(click) => {
             let op =
@@ -504,6 +698,28 @@ pub async fn apply_dispatch(
         DiscordDispatch::Ignore => {}
     }
     Ok(parsed)
+}
+
+/// A parsed message in the neutral inbound form.
+fn incoming(inbound: &Inbound, message_id: &str, forwarded: bool) -> Incoming {
+    Incoming {
+        chat: inbound.channel_id.clone(),
+        message_id: message_id.to_owned(),
+        sender: inbound.user_id.clone(),
+        sender_is_bot: false,
+        private: inbound.guild_id.is_none(),
+        text: inbound.text.clone(),
+        reply_to: inbound.reply_to_message_id.clone(),
+        forwarded_from: forwarded.then(|| "a Discord forward".to_owned()),
+    }
+}
+
+/// The handled message is kept: a redelivery does not run it again.
+async fn keep_taken(pool: &sqlx::SqlitePool, inbound: &super::router::Inbound) {
+    if let Some(message_id) = inbound.event_id.as_deref() {
+        keep(pool, "discord", &inbound.channel_id, message_id).await;
+        advance_cursor(pool, inbound).await;
+    }
 }
 
 fn command_values(data: &Value) -> Vec<&str> {
@@ -557,7 +773,7 @@ async fn answer_command(
             let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
                 .fetch_one(pool)
                 .await?;
-            let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_memory")
                 .fetch_one(pool)
                 .await?;
             let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_proposals")
@@ -739,24 +955,24 @@ async fn answer_sessions(
 
 /// Posts `text` when the bot has a Discord token it may use. No token reports that nothing was
 /// sent.
+/// Posts `text` into the session's channel in as many messages as Discord's limit needs, the
+/// first as a reply to `reply_to` when given. Returns the first message.
 #[cfg(feature = "hub-discord")]
-pub async fn post_if_configured(session: &super::session::SessionKey, text: &str) -> Result<bool> {
-    Ok(post_if_configured_posted(session, text).await?.is_some())
+/// The typed error of a Discord call answered with `status` and `body`.
+#[cfg(any(test, feature = "hub-discord"))]
+fn refusal(what: &'static str, status: u16, body: &str) -> HubError {
+    let code = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|body| body.get("code").and_then(Value::as_u64))
+        .unwrap_or(0);
+    HubError::DiscordRefused {
+        what,
+        status,
+        code,
+        detail: body.chars().take(300).collect(),
+    }
 }
 
-/// [`post_if_configured`] that returns where the message landed: Discord answers a created
-/// message with its id, which is what a reply to it references. `None` when no token is
-/// configured.
-#[cfg(feature = "hub-discord")]
-pub async fn post_if_configured_posted(
-    session: &super::session::SessionKey,
-    text: &str,
-) -> Result<Option<super::reply::PostedMessage>> {
-    post_message(session, text, None).await
-}
-
-/// Posts one message into the session's channel, as a Discord reply to `reply_to` when given.
-#[cfg(feature = "hub-discord")]
 async fn post_message(
     session: &super::session::SessionKey,
     text: &str,
@@ -780,16 +996,33 @@ async fn post_message(
     } else {
         session.channel_id.clone()
     };
+    let mut first = None;
+    for (index, part) in ADAPTER.split(text, false).iter().enumerate() {
+        let reply_to = reply_to.filter(|_| index == 0);
+        let posted = post_one(&client, &token, &channel, part, reply_to).await?;
+        first.get_or_insert(posted);
+    }
+    Ok(first)
+}
+
+#[cfg(feature = "hub-discord")]
+async fn post_one(
+    client: &reqwest::Client,
+    token: &str,
+    channel: &str,
+    text: &str,
+    reply_to: Option<&str>,
+) -> Result<super::reply::PostedMessage> {
     let delay = message_rate()
         .lock()
         .await
-        .reserve(&channel, std::time::Instant::now());
+        .reserve(channel, std::time::Instant::now());
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
     let (content, images) =
         crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
-    let url = format!("https://discord.com/api/v10/channels/{channel}/messages");
+    let url = format!("{}/channels/{channel}/messages", api_base());
     super::slack::refuse_live_endpoint(&url)?;
     let mut body = serde_json::json!({ "content": content });
     if let Some(id) = reply_to {
@@ -831,15 +1064,9 @@ async fn post_message(
             .map_err(post_error)?
     };
     if !response.status().is_success() {
-        let status = response.status();
+        let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        let error = format!("discord channel message failed: {status} {body}");
-        // A server error may have come after the message was created.
-        return Err(if status.is_client_error() {
-            HubError::Unsent(error)
-        } else {
-            HubError::message(error)
-        });
+        return Err(refusal("channel message", status, &body));
     }
     let posted: Value = response
         .json()
@@ -850,7 +1077,10 @@ async fn post_message(
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned);
-    Ok(Some(super::reply::PostedMessage { channel, ts: id }))
+    Ok(super::reply::PostedMessage {
+        channel: channel.to_owned(),
+        ts: id,
+    })
 }
 
 /// A message request that got no answer; only one that never connected certainly posted nothing.
@@ -867,21 +1097,19 @@ fn post_error(error: reqwest::Error) -> HubError {
 /// returns the same one afterwards.
 #[cfg(feature = "hub-discord")]
 async fn dm_channel(client: &reqwest::Client, token: &str, user_id: &str) -> Result<String> {
-    let url = "https://discord.com/api/v10/users/@me/channels";
-    super::slack::refuse_live_endpoint(url)?;
+    let url = format!("{}/users/@me/channels", api_base());
+    super::slack::refuse_live_endpoint(&url)?;
     let response = client
-        .post(url)
+        .post(&url)
         .header("Authorization", format!("Bot {token}"))
         .json(&serde_json::json!({ "recipient_id": user_id }))
         .send()
         .await
         .map_err(|error| HubError::message(error.to_string()))?;
     if !response.status().is_success() {
-        let status = response.status();
+        let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        return Err(HubError::message(format!(
-            "discord DM channel for {user_id} failed: {status} {body}"
-        )));
+        return Err(refusal("DM channel", status, &body));
     }
     let opened: Value = response
         .json()
@@ -894,21 +1122,394 @@ async fn dm_channel(client: &reqwest::Client, token: &str, user_id: &str) -> Res
         .ok_or_else(|| HubError::message(format!("discord returned no DM channel for {user_id}")))
 }
 
-/// [`post_if_configured`] that names the posted message, so an owner alert remembers which
-/// Discord message carried it and a reply to that message can be routed back.
-pub async fn publish_posted(
-    session: &super::session::SessionKey,
-    text: &str,
-) -> Result<Option<super::reply::PostedMessage>> {
-    #[cfg(feature = "hub-discord")]
-    {
-        return post_if_configured_posted(session, text).await;
+/// Discord as a [`ChannelAdapter`].
+pub struct DiscordAdapter;
+
+#[async_trait::async_trait]
+impl ChannelAdapter for DiscordAdapter {
+    fn provider(&self) -> ChannelProvider {
+        ChannelProvider::DISCORD
     }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (session, text);
-        Ok(None)
+
+    fn bound_session(&self, channel: &str, thread: Option<String>, _: &str) -> SessionKey {
+        SessionKey::new(PLATFORM, Some(channel), channel, thread, "")
     }
+
+    /// A Discord thread is a channel of its own.
+    fn notice_session(&self, channel: &str, _: Option<String>) -> SessionKey {
+        SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, "")
+    }
+
+    fn available(&self) -> bool {
+        cfg!(feature = "hub-discord")
+    }
+
+    fn abilities(&self) -> Abilities {
+        Abilities {
+            buttons: false,
+            max_text: 2000,
+            unit: LengthUnit::Chars,
+        }
+    }
+
+    /// A text whose tables, once drawn as images, leave it within the limit stays whole, so no
+    /// table is cut in two.
+    fn split(&self, text: &str, _card: bool) -> Vec<String> {
+        let abilities = self.abilities();
+        let (content, images) = crate::table_image::transform_markdown_tables(text);
+        if !images.is_empty() && content.chars().count() <= abilities.max_text {
+            return vec![text.to_owned()];
+        }
+        split_text(text, abilities.max_text, abilities.unit)
+    }
+
+    async fn health(&self, _probe: &HealthProbe<'_>) -> ChannelHealth {
+        #[cfg(feature = "hub-discord")]
+        let configured =
+            enabled() && crate::config::configured_secret("DISCORD_BOT_TOKEN").is_some();
+        #[cfg(not(feature = "hub-discord"))]
+        let configured = false;
+        ChannelHealth {
+            configured,
+            ..ChannelHealth::default()
+        }
+    }
+
+    fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
+        crate::chat::discord_supervisor::channel_of_scope(scope).map(|_| ScopeOwner::Chat)
+    }
+
+    fn attaches_tables(&self) -> bool {
+        true
+    }
+
+    fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
+        config.setting(OWNER_KEY)
+    }
+
+    fn label(&self) -> (&'static str, &'static str) {
+        ("디스코드", "Discord")
+    }
+
+    fn secrets(&self) -> &'static [Secret] {
+        &[Secret {
+            names: &["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"],
+            file: "discord-bot-token",
+            prefix: "",
+        }]
+    }
+
+    fn apply_env(&self, config: &mut HubConfig, lookup: &dyn Fn(&str) -> Option<String>) {
+        if let Some(id) = lookup("FERRYX_HUB_DISCORD_OWNER") {
+            config.set_setting(OWNER_KEY, Some(id));
+        }
+        if let Some(channel) = lookup("DISCORD_HOME_CHANNEL") {
+            config.set_setting(HOME_KEY, normalize_channel_home(&channel));
+        }
+    }
+
+    fn owner_variable(&self) -> &'static str {
+        "FERRYX_HUB_DISCORD_OWNER"
+    }
+
+    fn owner_hint(&self) -> String {
+        "set FERRYX_HUB_DISCORD_OWNER (or ownerDiscordId in the hub config file) to the owner's Discord user id".to_owned()
+    }
+
+    fn has_home_channel(&self) -> bool {
+        true
+    }
+
+    fn home_channel(&self, config: &HubConfig) -> Option<String> {
+        config.setting(HOME_KEY).map(str::to_owned)
+    }
+
+    fn takes_bare_targets(&self) -> bool {
+        true
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let built = self.available();
+        Capabilities {
+            edit: built,
+            upload: built,
+            download: built,
+            typing: built,
+        }
+    }
+
+    /// The gateway, only when Discord is explicitly enabled and has a token.
+    async fn connect(&self, context: &ListenContext) -> Option<Listener> {
+        #[cfg(feature = "hub-discord")]
+        {
+            gateway(context)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = context;
+            None
+        }
+    }
+
+    /// A gateway `MESSAGE_CREATE` frame.
+    fn receive(&self, event: &Value) -> Vec<Received> {
+        let Ok(DiscordDispatch::Inbound(inbound)) = handle_dispatch(event) else {
+            return Vec::new();
+        };
+        let Some(message_id) = inbound.event_id.as_deref() else {
+            return Vec::new();
+        };
+        let forwarded = super::discord_supervisor::MessageFacts::of(event).forwarded;
+        let attachments = event
+            .pointer("/d/attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|file| {
+                let field = |key: &str| file.get(key).and_then(Value::as_str);
+                Some(Attachment {
+                    id: field("id")?.to_owned(),
+                    name: field("filename").unwrap_or("file").to_owned(),
+                    url: field("url").map(str::to_owned),
+                })
+            })
+            .collect();
+        vec![Received {
+            message: incoming(&inbound, message_id, forwarded),
+            thread: inbound.thread_id.clone(),
+            attachments,
+        }]
+    }
+
+    async fn deliver(&self, chat: &str, _thread: Option<&str>, text: &str) -> Result<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            deliver(chat, text).await
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (chat, text);
+            Ok(false)
+        }
+    }
+
+    async fn edit(&self, chat: &str, message_id: &str, text: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let Some(token) = bot_token().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let url = format!("{}/channels/{chat}/messages/{message_id}", api_base());
+            super::slack::refuse_live_endpoint(&url)?;
+            let request = reqwest::Client::new()
+                .patch(&url)
+                .json(&channel_message_body(text));
+            rest(request, &token, "message edit").await?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (chat, message_id, text);
+            Err(DeliveryError::Unsupported("edit a message"))
+        }
+    }
+
+    async fn upload(
+        &self,
+        chat: &str,
+        _thread: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Delivery<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let Some(token) = bot_token().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let url = format!("{}/channels/{chat}/messages", api_base());
+            super::slack::refuse_live_endpoint(&url)?;
+            let form = reqwest::multipart::Form::new().part(
+                "files[0]",
+                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
+            );
+            let request = reqwest::Client::new().post(&url).multipart(form);
+            rest(request, &token, "file upload").await?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (chat, name, bytes);
+            Err(DeliveryError::Unsupported("send a file"))
+        }
+    }
+
+    /// A CDN link is signed by Discord, so it is read without the bot token.
+    async fn download(&self, attachment: &Attachment) -> Delivery<Vec<u8>> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let cdn = |url: &str| {
+                url.starts_with("https://cdn.discordapp.com/")
+                    || url.starts_with("https://media.discordapp.net/")
+                    || (cfg!(test) && url.starts_with(&api_base()))
+            };
+            let url = attachment
+                .url
+                .as_deref()
+                .filter(|url| cdn(url))
+                .ok_or_else(|| {
+                    DeliveryError::Permanent(HubError::message("the file has no Discord CDN URL"))
+                })?;
+            let failed = |error: reqwest::Error| HubError::message(error.without_url().to_string());
+            let response = reqwest::Client::new()
+                .get(url)
+                .timeout(std::time::Duration::from_secs(60))
+                .send()
+                .await
+                .map_err(failed)?;
+            if !response.status().is_success() {
+                return Err(DeliveryError::Retryable(HubError::message(format!(
+                    "discord file download failed: {}",
+                    response.status()
+                ))));
+            }
+            Ok(response.bytes().await.map_err(failed)?.to_vec())
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = attachment;
+            Err(DeliveryError::Unsupported("read a file"))
+        }
+    }
+
+    async fn typing(&self, chat: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let Some(token) = bot_token().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let url = format!("{}/channels/{chat}/typing", api_base());
+            super::slack::refuse_live_endpoint(&url)?;
+            let request = reqwest::Client::new()
+                .post(&url)
+                .header("Content-Length", "0");
+            rest(request, &token, "typing").await?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = chat;
+            Err(DeliveryError::Unsupported("show typing"))
+        }
+    }
+
+    async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
+        #[cfg(feature = "hub-discord")]
+        {
+            post_message(session, text, None).await
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (session, text);
+            Ok(None)
+        }
+    }
+
+    /// Discord has no outbound buttons here. A failed post stays retryable.
+    async fn send_part(
+        &self,
+        session: &SessionKey,
+        part: &str,
+        _buttons: Option<Value>,
+    ) -> SlackSend {
+        match self.send(session, part).await {
+            Ok(Some(posted)) => SlackSend::Posted(posted),
+            Ok(None) => SlackSend::NotSent,
+            Err(error) => SlackSend::Rejected(error),
+        }
+    }
+
+    async fn reply(&self, channel: &str, message_id: &str, text: &str) -> Result<()> {
+        #[cfg(feature = "hub-discord")]
+        {
+            // A reply goes to the channel the notice was posted in; the empty user id keeps the
+            // DM lookup out of the way.
+            let session = SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, "");
+            post_message(&session, text, Some(message_id)).await?;
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (channel, message_id, text);
+        }
+        Ok(())
+    }
+}
+
+/// One authorized REST call whose answer body is not read.
+#[cfg(feature = "hub-discord")]
+async fn rest(request: reqwest::RequestBuilder, token: &str, what: &'static str) -> Result<()> {
+    let response = request
+        .header("Authorization", format!("Bot {token}"))
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|error| HubError::message(error.to_string()))?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        return Err(refusal(what, status, &body));
+    }
+    Ok(())
+}
+
+/// The gateway connection for one hub generation.
+#[cfg(feature = "hub-discord")]
+fn gateway(context: &ListenContext) -> Option<Listener> {
+    crate::config::configured_secret("DISCORD_BOT_TOKEN")?;
+    if !enabled() {
+        tracing::info!("discord is off (set FERRYX_HUB_DISCORD=1 to enable it)");
+        return None;
+    }
+    let context = context.clone();
+    Some(Listener {
+        tokens: Box::new(|| vec![bot_token()]),
+        run: Box::new(move || {
+            let context = context.clone();
+            Box::pin(async move {
+                let ended = connect_gateway(move |frame| {
+                    let context = context.clone();
+                    async move {
+                        let owner = context.config.setting(OWNER_KEY).unwrap_or_default().to_owned();
+                        if let Ok(DiscordDispatch::Inbound(inbound)) = handle_dispatch(&frame) {
+                            if let Err(error) =
+                                crate::inbox_watch::note_gateway(&context.pool, &inbound, &owner)
+                                    .await
+                            {
+                                tracing::warn!(%error, "discord message was not recorded for the inbox");
+                            }
+                        }
+                        if let Err(error) = apply_dispatch(
+                            &context.pool,
+                            &frame,
+                            &context.meta_session_id,
+                            &owner,
+                            &context.profiles,
+                            context.control.as_ref(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "discord frame was not applied");
+                        }
+                    }
+                })
+                .await;
+                if let Err(error) = ended {
+                    tracing::warn!(%error, "discord gateway stopped");
+                }
+            })
+        }),
+        beside: Vec::new(),
+        installed: None,
+    })
 }
 
 /// Adds (or removes) the bot's `emoji` reaction on `message_id` in `channel`: the read receipt
@@ -956,43 +1557,12 @@ pub async fn react(channel: &str, message_id: &str, emoji: &str, add: bool) {
     }
 }
 
-/// Posts `text` as a Discord reply to `message_id` in `channel`.
-pub async fn reply(channel: &str, message_id: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-discord")]
-    {
-        // A reply goes to the channel the notice was posted in; no guild and no member are
-        // involved in addressing it, and the empty user id keeps the DM lookup out of the way.
-        let session =
-            super::session::SessionKey::new("discord", None::<String>, channel, None::<String>, "");
-        return Ok(post_message(&session, text, Some(message_id))
-            .await?
-            .is_some());
-    }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (channel, message_id, text);
-        Ok(false)
-    }
-}
-
 /// Posts one cron or lane delivery into a Discord channel.
 #[cfg(feature = "hub-discord")]
 pub async fn deliver(channel: &str, text: &str) -> Result<bool> {
     let session =
         super::session::SessionKey::new("discord", Some(channel), channel, None::<String>, "");
-    post_if_configured(&session, text).await
-}
-
-pub async fn publish(session: &super::session::SessionKey, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-discord")]
-    {
-        return post_if_configured(session, text).await;
-    }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (session, text);
-        Ok(false)
-    }
+    Ok(ADAPTER.send(&session, text).await?.is_some())
 }
 
 #[cfg(feature = "hub-discord")]
@@ -1002,20 +1572,105 @@ fn message_rate() -> &'static tokio::sync::Mutex<ChannelRate> {
 }
 
 #[cfg(feature = "hub-discord")]
-pub async fn connect_gateway<F, Fut>(mut on_frame: F) -> Result<()>
+pub async fn connect_gateway<F, Fut>(on_frame: F) -> Result<()>
 where
     F: FnMut(Value) -> Fut + Send,
     Fut: std::future::Future<Output = ()> + Send,
 {
     let token = bot_token().ok_or_else(|| HubError::config("DISCORD_TOKEN is not set"))?;
-    let mut attempt = 0u32;
-    loop {
-        match run_gateway_session(&token, &mut on_frame).await {
-            Ok(()) => attempt = 0,
-            Err(error) => tracing::warn!(%error, attempt, "discord gateway session ended"),
+    let (frames, received) = tokio::sync::mpsc::unbounded_channel();
+    let receive = async {
+        let mut attempt = 0u32;
+        loop {
+            match run_gateway_session(&token, &frames).await {
+                Ok(()) => attempt = 0,
+                Err(error) => tracing::warn!(%error, attempt, "discord gateway session ended"),
+            }
+            tokio::time::sleep(reconnect_backoff(attempt)).await;
+            attempt = attempt.saturating_add(1);
         }
-        tokio::time::sleep(reconnect_backoff(attempt)).await;
-        attempt = attempt.saturating_add(1);
+    };
+    // Frames outlive the session they came in, but not this connection.
+    tokio::select! {
+        () = receive => {}
+        () = handle_frames(received, on_frame) => {}
+    }
+    Ok(())
+}
+
+/// What a frame waits for before it is handled.
+#[cfg(feature = "hub-discord")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Order {
+    /// READY catches up on every channel from its cursor: it waits for all frames before it, and
+    /// all frames after it wait for it.
+    Alone,
+    /// The messages of a channel, one at a time: its cursor only moves forward.
+    Channel(String),
+    /// A click or a command, which may be what a message is waiting for.
+    Free,
+}
+
+#[cfg(feature = "hub-discord")]
+fn order_of(frame: &Value) -> Order {
+    match frame.get("t").and_then(Value::as_str) {
+        Some("READY") => Order::Alone,
+        Some("MESSAGE_CREATE") => Order::Channel(
+            frame
+                .pointer("/d/channel_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        _ => Order::Free,
+    }
+}
+
+/// Handles frames beside the socket, so a slow one holds up only its own channel, never the
+/// reading or another channel. Ends when `received` is closed and every frame was handled.
+#[cfg(feature = "hub-discord")]
+async fn handle_frames<F, Fut>(
+    mut received: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    mut on_frame: F,
+) where
+    F: FnMut(Value) -> Fut + Send,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    let mut running = FuturesUnordered::new();
+    let mut busy = std::collections::HashSet::new();
+    let mut waiting = std::collections::VecDeque::new();
+    let mut open = true;
+    while open || !running.is_empty() {
+        tokio::select! {
+            frame = received.recv(), if open => match frame {
+                Some(frame) => waiting.push_back((order_of(&frame), frame)),
+                None => open = false,
+            },
+            Some(order) = running.next() => {
+                busy.remove(&order);
+            }
+        }
+        let mut passed = std::collections::HashSet::new();
+        for (order, frame) in std::mem::take(&mut waiting) {
+            let ready = match &order {
+                _ if busy.contains(&Order::Alone) || passed.contains(&Order::Alone) => false,
+                Order::Alone => running.is_empty() && passed.is_empty(),
+                Order::Channel(_) => !busy.contains(&order) && !passed.contains(&order),
+                Order::Free => true,
+            };
+            if !ready {
+                passed.insert(order.clone());
+                waiting.push_back((order, frame));
+                continue;
+            }
+            busy.insert(order.clone());
+            let handled = on_frame(frame);
+            running.push(async move {
+                handled.await;
+                order
+            });
+        }
     }
 }
 
@@ -1031,11 +1686,10 @@ impl Drop for AbortOnDrop {
 }
 
 #[cfg(feature = "hub-discord")]
-async fn run_gateway_session<F, Fut>(token: &str, on_frame: &mut F) -> Result<()>
-where
-    F: FnMut(Value) -> Fut + Send,
-    Fut: std::future::Future<Output = ()> + Send,
-{
+async fn run_gateway_session(
+    token: &str,
+    frames: &tokio::sync::mpsc::UnboundedSender<Value>,
+) -> Result<()> {
     let client = reqwest::Client::new();
     let gateway_url = "https://discord.com/api/v10/gateway/bot";
     super::slack::refuse_live_endpoint(gateway_url)?;
@@ -1145,7 +1799,9 @@ where
                 tracing::info!("discord gateway ready");
             }
             crate::discord_voice::observe(&frame);
-            on_frame(frame).await;
+            if frames.send(frame).is_err() {
+                break;
+            }
         }
     }
     drop(out_tx);
@@ -1196,6 +1852,109 @@ async fn register_global_commands(token: &str) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_refused_post_is_permanent_only_when_sending_again_cannot_work() {
+        use crate::error::PermanentRefusal::{Address, Content};
+        for (status, body, expected) in [
+            (
+                403,
+                r#"{"message":"Missing Access","code":50001}"#,
+                Some(Address),
+            ),
+            (
+                403,
+                r#"{"message":"Missing Permissions","code":50013}"#,
+                Some(Address),
+            ),
+            (
+                404,
+                r#"{"message":"Unknown Channel","code":10003}"#,
+                Some(Address),
+            ),
+            (
+                403,
+                r#"{"message":"Cannot send messages to this user","code":50007}"#,
+                Some(Address),
+            ),
+            (
+                400,
+                r#"{"message":"Invalid Form Body","code":50035}"#,
+                Some(Content),
+            ),
+            (
+                413,
+                r#"{"message":"Request entity too large","code":40005}"#,
+                Some(Content),
+            ),
+            (403, "", Some(Address)),
+            (401, r#"{"message":"401: Unauthorized","code":0}"#, None),
+            (
+                429,
+                r#"{"message":"You are being rate limited.","retry_after":1.5}"#,
+                None,
+            ),
+            (500, "", None),
+            (502, "<html>Bad Gateway</html>", None),
+        ] {
+            assert_eq!(
+                refusal("channel message", status, body).permanent_refusal(),
+                expected,
+                "{status} {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_reads_what_followed_the_last_finished_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "discord:owner")
+            .await
+            .unwrap();
+        let address = crate::supervisor::ChannelAddress {
+            provider: crate::supervisor::ChannelProvider::DISCORD,
+            workspace_id: String::new(),
+            account_id: String::new(),
+            channel_id: "900".into(),
+            thread_id: String::new(),
+            owner_principal: "discord:owner".into(),
+        };
+        crate::supervisor::bind_channel(&pool, &identity.supervisor_id, &address, None, None)
+            .await
+            .unwrap();
+        let finished = |id: &str| super::super::router::Inbound {
+            platform: PLATFORM.into(),
+            guild_id: Some("g1".into()),
+            channel_id: "900".into(),
+            thread_id: None,
+            user_id: "42".into(),
+            text: "done".into(),
+            parent_chat_id: None,
+            reply_to_message_id: None,
+            event_id: Some(id.into()),
+        };
+        advance_cursor(&pool, &finished("100")).await;
+        // An older message finishing late never moves the cursor back.
+        advance_cursor(&pool, &finished("99")).await;
+        let frames = missed_frames(&pool, |channel, after| async move {
+            assert_eq!((channel.as_str(), after.as_str()), ("900", "100"));
+            Ok(vec![
+                serde_json::json!({"id": "102", "channel_id": "900"}),
+                serde_json::json!({"id": "101", "channel_id": "900"}),
+            ])
+        })
+        .await;
+        let read: Vec<(&str, &str)> = frames
+            .iter()
+            .map(|frame| {
+                (
+                    frame["d"]["id"].as_str().unwrap(),
+                    frame["d"]["guild_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(read, [("101", "g1"), ("102", "g1")]);
+    }
 
     #[test]
     fn a_message_and_an_approval_interaction_parse() {
@@ -1424,5 +2183,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outbox_after, 2);
+    }
+
+    #[cfg(feature = "hub-discord")]
+    #[tokio::test]
+    async fn a_slow_message_holds_up_only_its_own_channel() {
+        let message = |channel: &str, id: &str| json!({"t": "MESSAGE_CREATE", "d": {"channel_id": channel, "id": id}});
+        let (send, received) = tokio::sync::mpsc::unbounded_channel();
+        for frame in [
+            message("a", "a1"),
+            message("a", "a2"),
+            message("b", "b1"),
+            json!({"t": "INTERACTION_CREATE", "d": {"id": "click"}}),
+            json!({"t": "READY", "d": {"id": "ready"}}),
+            message("b", "b2"),
+        ] {
+            send.send(frame).unwrap();
+        }
+        drop(send);
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (done, mut order) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::clone(&release);
+        let handling = tokio::spawn(handle_frames(received, move |frame| {
+            let (done, gate) = (done.clone(), std::sync::Arc::clone(&gate));
+            async move {
+                let id = frame["d"]["id"].as_str().unwrap().to_owned();
+                if id == "a1" {
+                    gate.notified().await;
+                }
+                done.send(id).unwrap();
+            }
+        }));
+        let mut first = [order.recv().await.unwrap(), order.recv().await.unwrap()];
+        first.sort();
+        assert_eq!(first, ["b1", "click"]);
+        release.notify_one();
+        for id in ["a1", "a2", "ready", "b2"] {
+            assert_eq!(order.recv().await.as_deref(), Some(id));
+        }
+        handling.await.unwrap();
     }
 }

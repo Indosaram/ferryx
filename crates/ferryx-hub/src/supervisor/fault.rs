@@ -1,0 +1,285 @@
+//! Typed failures of a supervisor model turn. The `MHC_*` codes are stored in the database.
+//!
+//! Every fault names one structured code, and its free text is secret-redacted when the fault is
+//! built, so a fault can be logged, stored or shown without leaking credentials. The supervisor
+//! never answers a fault by switching to another model: the caller sees the fault instead.
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::Serialize;
+
+use crate::error::HubError;
+
+/// Longest free-text detail a fault keeps, in characters.
+pub const FAULT_DETAIL_MAX_CHARS: usize = 512;
+
+/// Why the supervisor engine could not produce a judgment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SupervisorFault {
+    /// The provider refused the credentials (or none are configured).
+    Auth { detail: String },
+    /// The provider refused for quota, rate limit or billing reasons.
+    Quota { detail: String },
+    /// Any other provider-side turn failure, including a refused model substitution.
+    Provider { detail: String },
+    /// The engine broke the wire contract (bad reply shape, refused command, wrong mode).
+    Protocol { detail: String },
+    /// The engine process could not be started.
+    Launch { detail: String },
+    /// The engine transport ended. An in-flight turn is never retransmitted.
+    EngineExited { detail: String },
+    /// A bounded deadline passed.
+    Timeout { operation: String },
+    /// The engine is not running in this process: the hub stopped it, or this process (the
+    /// MCP server, a CLI) never owned one. Nothing is launched to answer the call.
+    NotRunning { detail: String },
+    /// An explicitly configured supervisor turn budget is spent. There is no budget unless the
+    /// operator configured one; exhaustion is a visible hold, never another model.
+    Budget { detail: String },
+    /// The turn's own task ended without delivering an outcome (it panicked or was dropped).
+    /// A failure of the call, unlike [`Self::Cancelled`].
+    TaskLost { detail: String },
+    /// The decision was cancelled (the hub stopping the engine moves its cancel epoch), or its
+    /// caller went away.
+    Cancelled,
+}
+
+impl SupervisorFault {
+    /// Stable machine code of the fault.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Auth { .. } => "MHC_AUTH",
+            Self::Quota { .. } => "MHC_QUOTA",
+            Self::Provider { .. } => "MHC_PROVIDER",
+            Self::Protocol { .. } => "MHC_PROTOCOL",
+            Self::Launch { .. } => "MHC_LAUNCH_FAILED",
+            Self::EngineExited { .. } => "MHC_ENGINE_EXITED",
+            Self::Timeout { .. } => "MHC_TIMEOUT",
+            Self::NotRunning { .. } => "MHC_NOT_RUNNING",
+            Self::Budget { .. } => "MHC_BUDGET",
+            Self::TaskLost { .. } => "MHC_TASK_LOST",
+            Self::Cancelled => "MHC_CANCELLED",
+        }
+    }
+
+    pub fn auth(detail: &str) -> Self {
+        Self::Auth {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn quota(detail: &str) -> Self {
+        Self::Quota {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn provider(detail: &str) -> Self {
+        Self::Provider {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn protocol(detail: &str) -> Self {
+        Self::Protocol {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn launch(detail: &str) -> Self {
+        Self::Launch {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn engine_exited(detail: &str) -> Self {
+        Self::EngineExited {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn timeout(operation: &str) -> Self {
+        Self::Timeout {
+            operation: redact(operation),
+        }
+    }
+
+    pub fn not_running(detail: &str) -> Self {
+        Self::NotRunning {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn budget(detail: &str) -> Self {
+        Self::Budget {
+            detail: redact(detail),
+        }
+    }
+
+    pub fn task_lost(detail: &str) -> Self {
+        Self::TaskLost {
+            detail: redact(detail),
+        }
+    }
+
+    /// The fault for a turn the engine reported as failed: auth, quota, or a provider failure.
+    pub fn from_turn_error(text: &str) -> Self {
+        match classify_error_text(text) {
+            ErrorClass::Quota => Self::quota(text),
+            ErrorClass::Auth => Self::auth(text),
+            ErrorClass::Other => Self::provider(text),
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::Auth { detail }
+            | Self::Quota { detail }
+            | Self::Provider { detail }
+            | Self::Protocol { detail }
+            | Self::Launch { detail }
+            | Self::EngineExited { detail }
+            | Self::NotRunning { detail }
+            | Self::Budget { detail }
+            | Self::TaskLost { detail } => detail.clone(),
+            Self::Timeout { operation } => format!("{operation} timed out"),
+            Self::Cancelled => "cancelled".to_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for SupervisorFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code(), self.detail())
+    }
+}
+
+impl std::error::Error for SupervisorFault {}
+
+impl From<SupervisorFault> for HubError {
+    fn from(fault: SupervisorFault) -> Self {
+        HubError::message(fault.to_string())
+    }
+}
+
+/// Which context a typed model turn runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnContext {
+    /// A retained decision context.
+    Retained,
+    /// A fresh context that sees only this prompt (the convergence check).
+    Fresh,
+}
+
+/// Failure of a typed model turn: a typed supervisor fault, or a legacy backend error.
+#[derive(Debug)]
+pub enum TurnFault {
+    Supervisor(SupervisorFault),
+    /// The caller's deadline passed on a backend that names no failure of its own.
+    TimedOut,
+    Other(HubError),
+}
+
+impl std::fmt::Display for TurnFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Supervisor(fault) => fault.fmt(formatter),
+            Self::TimedOut => formatter.write_str("the model turn passed its deadline"),
+            Self::Other(error) => error.fmt(formatter),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorClass {
+    Auth,
+    Quota,
+    Other,
+}
+
+/// Whether an error text says that nobody is signed in, or that the sign-in was refused.
+pub(super) fn is_sign_in(text: &str) -> bool {
+    classify_error_text(text) == ErrorClass::Auth
+}
+
+fn classify_error_text(text: &str) -> ErrorClass {
+    let lower = text.to_ascii_lowercase();
+    const QUOTA: [&str; 10] = [
+        "429",
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "usage limit",
+        "billing",
+        "credit balance",
+        "resource_exhausted",
+    ];
+    const AUTH: [&str; 14] = [
+        "key revoked",
+        "401",
+        "403",
+        "unauthorized",
+        "unauthenticated",
+        "authentication",
+        "invalid api key",
+        "invalid x-api-key",
+        "api key",
+        "no api key",
+        "not logged in",
+        "login required",
+        "credential",
+        "oauth token",
+    ];
+    if QUOTA.iter().any(|needle| lower.contains(needle)) {
+        ErrorClass::Quota
+    } else if AUTH.iter().any(|needle| lower.contains(needle)) {
+        ErrorClass::Auth
+    } else {
+        ErrorClass::Other
+    }
+}
+
+fn redaction_rules() -> &'static [(Regex, &'static str)] {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        [
+            (
+                r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{6,}",
+                "$1 [redacted]",
+            ),
+            (
+                r#"(?i)\b(api[_-]?key|x-api-key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)(["']?\s*[:=]\s*["']?)[^\s"',;]{4,}"#,
+                "$1$2[redacted]",
+            ),
+            (r"\b(sk|pk|rk)-[A-Za-z0-9_\-]{8,}", "[redacted]"),
+            (r"\b(ghp|gho|ghs|xox[abprs]|AIza)[A-Za-z0-9_\-]{8,}", "[redacted]"),
+            (r"[A-Za-z0-9+=_\-]{40,}", "[redacted]"),
+        ]
+        .into_iter()
+        .map(|(pattern, replacement)| {
+            (
+                Regex::new(pattern).expect("fault redaction pattern compiles"),
+                replacement,
+            )
+        })
+        .collect()
+    })
+}
+
+/// Masks credential-like material and caps the text at [`FAULT_DETAIL_MAX_CHARS`].
+pub fn redact(text: &str) -> String {
+    let mut redacted = text.to_owned();
+    for (pattern, replacement) in redaction_rules() {
+        redacted = pattern.replace_all(&redacted, *replacement).into_owned();
+    }
+    if redacted.chars().count() > FAULT_DETAIL_MAX_CHARS {
+        let mut capped: String = redacted.chars().take(FAULT_DETAIL_MAX_CHARS).collect();
+        capped.push_str("...");
+        capped
+    } else {
+        redacted
+    }
+}

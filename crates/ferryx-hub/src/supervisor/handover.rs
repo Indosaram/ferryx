@@ -156,7 +156,7 @@ mod tests {
             AdmitRequest {
                 supervisor_id: self.supervisor_id.clone(),
                 owner_principal: OWNER.into(),
-                source_adapter: ChannelProvider::Slack,
+                source_adapter: ChannelProvider::SLACK,
                 source_message_id: handover_source_id(host_id, session_id),
                 body: BODY.into(),
                 project_id: self.project_id.clone(),

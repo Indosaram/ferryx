@@ -20,6 +20,7 @@ pub mod agent_memory_codex;
 pub mod agent_memory_files;
 pub mod agent_memory_mhc;
 pub mod agent_memory_project;
+pub mod awake;
 pub mod chat_dispatch;
 pub mod chat_events;
 pub mod chat_outbox;
@@ -88,6 +89,7 @@ pub mod lease;
 pub mod lifecycle;
 pub mod mcp;
 pub mod observer;
+pub mod orchestration;
 pub mod panel;
 
 pub use bridge::*;
@@ -102,6 +104,7 @@ pub use gateway_bridge::{
 pub use lease::*;
 pub use lifecycle::*;
 pub use mcp::*;
+pub use orchestration::install_orchestration_host;
 pub use panel::*;
 
 pub use observer::*;
@@ -380,16 +383,6 @@ hub_slot! {
     FENCE_GATE: Arc<ferryx_hub::supervisor::fence_gate::FenceGate>
 }
 
-/// What the Telegram connector would run with now: whether a bot token resolves, and the
-/// owner's numeric id. Both are read fresh, off the runtime threads, so `ferryx hub telegram
-/// set-token` and `set-owner` apply at the next `ferryx hub start` without a daemon restart.
-/// Always empty in a build without `hub-telegram`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TelegramSetup {
-    pub token: bool,
-    pub owner: Option<String>,
-}
-
 /// A lease that answers only on `thread`; every other thread sees a holder.
 #[cfg(any(test, feature = "test-support"))]
 pub struct ThreadScopedLease {
@@ -418,7 +411,6 @@ pub struct HubLaunch {
 
 pub struct Generation {
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
-    pub mhc_supervisor: Option<ferryx_hub::meta::mhc_supervisor::MhcSupervisor>,
     /// This generation's supervisor state ([`ferryx_hub::supervisor::SupervisorRuntime`]):
     /// every task above acts in it, and none of it reaches the next generation.
     pub supervisor: Arc<ferryx_hub::supervisor::SupervisorRuntime>,
@@ -432,8 +424,8 @@ pub struct Generation {
 pub struct Installed {
     pub paired: Option<Arc<dyn ferryx_hub::paired_lane::PairedLaneHost>>,
     pub fence_gate: Option<Arc<ferryx_hub::supervisor::fence_gate::FenceGate>>,
-    #[cfg(feature = "hub-slack")]
-    pub slack_turns: Option<Arc<ferryx_hub::chat::slack_turn::SlackTurnConfig>>,
+    /// What the messengers' connections installed; dropping it withdraws that.
+    pub connections: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 hub_slot! {

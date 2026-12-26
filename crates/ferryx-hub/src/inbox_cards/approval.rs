@@ -359,9 +359,6 @@ pub async fn resolve_at(
     now: DateTime<Utc>,
 ) -> Result<Resolution> {
     let resolution = settle_proposal(pool, id, choice, user, now).await?;
-    // An answered approval no longer keeps the lead awake (an aged or stale one expires instead):
-    // either way what is outstanding changed, so the lead looks again.
-    crate::meta::mhc_supervisor::poke_installed_lead();
     Ok(resolution)
 }
 

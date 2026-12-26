@@ -7,6 +7,13 @@ pub(super) fn no_turn() -> WorkToolRejection {
     )
 }
 
+pub(super) fn invalid_answer() -> WorkToolRejection {
+    WorkToolRejection::new(
+        "SUPERVISOR_QUESTION_INVALID",
+        "That clarification is stale or the answer is invalid.",
+    )
+}
+
 pub(super) fn refused(error: &admission::AdmissionError) -> WorkToolRejection {
     WorkToolRejection::new(error.code(), &error.to_string())
 }
@@ -138,6 +145,7 @@ pub(super) async fn resolve_for_turn(
     let Some(identity) = identity_of(pool, owner).await? else {
         return Ok((work, false));
     };
+    let origin = turns.origin(turn);
     // A project the request or the owner already named keeps its own host: a name match could
     // otherwise attribute it to a different project.
     let resolved = match chosen_project {
@@ -148,11 +156,17 @@ pub(super) async fn resolve_for_turn(
         },
         None => {
             let mentions = turns.mentions(turn);
-            let asked = if channel.owner_authored {
-                project_question(pool, owner).await?
-            } else {
-                None
+            // A threaded conversation keeps its own open question; others mark the turn that
+            // asked.
+            let asked = match &origin.conversation_id {
+                Some(conversation) => Some(conversation.clone()),
+                None if channel.owner_authored => project_question(pool, owner).await?,
+                None => None,
             };
+            let chat = origin
+                .thread
+                .as_ref()
+                .map_or(channel.question_channel_id(), |(chat, _)| chat.as_str());
             // The open question that turn asked, whose option numbers this answer may use.
             let question_id = match &asked {
                 Some(conversation) => {
@@ -160,7 +174,7 @@ pub(super) async fn resolve_for_turn(
                         pool,
                         owner,
                         channel.adapter.as_str(),
-                        channel.question_channel_id(),
+                        chat,
                         Some(conversation.as_str()),
                     )
                     .await?
@@ -170,9 +184,15 @@ pub(super) async fn resolve_for_turn(
             let context = TurnContext {
                 mentions: &mentions,
                 sessions,
-                answering: asked.is_some(),
+                answering: match origin.conversation_id {
+                    Some(_) => question_id.is_some(),
+                    None => asked.is_some(),
+                },
                 question_id: question_id.as_deref(),
-                thread: None,
+                thread: origin
+                    .thread
+                    .as_ref()
+                    .map(|(chat, thread)| (chat.as_str(), thread.as_str())),
             };
             let Some(resolved) = resolve_project(
                 pool,
@@ -197,4 +217,65 @@ pub(super) async fn resolve_for_turn(
         work.cwd = validate_cwd_hint(pool, project_id, &cwd).await;
     }
     Ok((work, inferred))
+}
+
+/// The fields of a `submit_plan` work call.
+pub(crate) struct PlanCall {
+    pub(crate) title: String,
+    pub(crate) requirements: Vec<String>,
+    pub(crate) worker: WorkerPreference,
+    pub(crate) project: Option<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) checks: Vec<Value>,
+    pub(crate) parts: Vec<Value>,
+}
+
+/// The parent proposal and the parts of a plan call, with the model's project hint and the
+/// owner's authenticated project and host applied as for a single submit.
+pub(crate) async fn plan_from_call(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    call: PlanCall,
+) -> Result<(SubmitWork, Vec<PlanPart>), WorkToolRejection> {
+    let mut work = submit_from_call(
+        &call.title,
+        &call.requirements,
+        &call.checks,
+        call.worker,
+        actor,
+    )?;
+    let parts = plan_parts::parse_parts(&call.parts)
+        .map_err(|refusal| refused(&PlanError::from(refusal).into()))?;
+    if let Some(identity) = identity_of(pool, &actor.principal)
+        .await
+        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+    {
+        if let Some(hinted) = project_of_hints(
+            pool,
+            &identity.supervisor_id,
+            call.project.as_deref(),
+            call.cwd.as_deref(),
+        )
+        .await
+        .map_err(|error| refused(&error))?
+        {
+            work.project_id = Some(hinted);
+            work.cwd = call.cwd;
+        }
+    }
+    if let Some(project_id) = &actor.choices.project_id {
+        work.project_id = Some(project_id.clone());
+    }
+    if let Some(project_id) = work.project_id.clone() {
+        work.host_id = match &actor.choices.host_id {
+            Some(host_id) => Some(host_id.clone()),
+            None => single_host(pool, &project_id)
+                .await
+                .map_err(|error| refused(&error))?,
+        };
+        if let Some(cwd) = work.cwd.take() {
+            work.cwd = validate_cwd_hint(pool, &project_id, &cwd).await;
+        }
+    }
+    Ok((work, parts))
 }

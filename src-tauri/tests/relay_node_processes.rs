@@ -298,7 +298,6 @@ async fn attach_at_control(world: &World) -> (u16, Value) {
 
 /// QA of todo 7: a client that uses only the canonical origin, over the encrypted attach protocol,
 /// drives a shell on a machine whose home is the node.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_of_the_canonical_origin_opens_a_terminal_on_the_node() {
     use ferryx_lib::paired_host::attach::attach_relay_session;

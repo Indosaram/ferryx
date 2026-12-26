@@ -217,7 +217,6 @@ fn pending_generation() -> (Generation, tokio::sync::oneshot::Receiver<()>) {
     (
         Generation {
             tasks: vec![task],
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         },
@@ -231,7 +230,6 @@ async fn counting_spawn(calls: &std::sync::atomic::AtomicUsize) -> Generation {
     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Generation {
         tasks: Vec::new(),
-        mhc_supervisor: None,
         supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
         installed: Default::default(),
     }
@@ -385,7 +383,6 @@ impl GenerationEffects for CountingEffects {
         self.spawned.send_modify(|spawned| *spawned += 1);
         Generation {
             tasks: Vec::new(),
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         }
@@ -515,7 +512,6 @@ impl GenerationEffects for FlushingEffects {
     async fn spawn(&self, _launch: &HubLaunch) -> Generation {
         Generation {
             tasks: Vec::new(),
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         }

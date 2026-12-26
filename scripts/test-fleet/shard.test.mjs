@@ -354,6 +354,26 @@ test("a roster floor cannot lower the RAM a fleet host job needs", () => {
   expect(pick({ a: ["3 24", 0, 20] }, hostEnv({})).code).toBe(3);
 });
 
+test("an explicit positive FERRYX_BUILD_RAM_FLOOR_GB overrides the fleet host default", () => {
+  const small = { a: ["3 4", 0, 5] };
+  expect(pick(small, hostEnv()).code).toBe(3);
+  expect(pick(small, hostEnv({})).code).toBe(3);
+  expect(pick(small, hostEnv({ FERRYX_BUILD_RAM_FLOOR_GB: "4" })).host).toBe("a");
+  for (const ignored of ["0", "00", "", "   ", "bogus"]) {
+    expect(pick(small, hostEnv({ FERRYX_BUILD_RAM_FLOOR_GB: ignored })).code).toBe(3);
+  }
+});
+
+test("FERRYX_BUILD_RELAY_PROBE_TIMEOUT rejects leading zeros, non-positives, and overflow values", () => {
+  const ok = { a: ["3 4", 0, 16] };
+  expect(pick(ok, { FERRYX_BUILD_RELAY_PROBE_TIMEOUT: "45" }).host).toBe("a");
+  for (const bad of ["0", "00", "000", "08", "09", "030", "3601", "99999999999999999999", "-1", "abc", "$(id)"]) {
+    const r = pick(ok, { FERRYX_BUILD_RELAY_PROBE_TIMEOUT: bad });
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("FERRYX_BUILD_RELAY_PROBE_TIMEOUT");
+  }
+});
+
 test("a fleet host job never lands on a metered line", () => {
   for (const transport of ["instabox", "codespace"]) {
     const refused = pick({ a: ["", 0, 32, transport] }, hostEnv({}));

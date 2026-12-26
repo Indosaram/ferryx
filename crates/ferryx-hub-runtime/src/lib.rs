@@ -39,6 +39,7 @@ pub(crate) use ferryx_foundation::scoped_contracts;
 pub(crate) use ferryx_foundation::util;
 pub(crate) use ferryx_notify as notification;
 pub(crate) use ferryx_notify::permissions;
+pub(crate) use ferryx_power as power;
 pub(crate) use ferryx_remote_core as account;
 pub(crate) use ferryx_worktree as worktree;
 pub(crate) use ferryx_worktree::WorkspaceRegistry;

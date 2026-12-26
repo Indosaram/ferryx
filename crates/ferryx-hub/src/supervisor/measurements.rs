@@ -24,7 +24,7 @@ use crate::storage::now_rfc3339;
 const COLUMNS: &str = "day, model_calls_total, model_calls_ok, model_calls_failed, \
     model_calls_by_cause_json, judge_calls_total, judge_calls_capped, owner_messages_total, \
     owner_messages_answered_60s, goals_admitted, lanes_opened, lanes_closed, lanes_rejected, \
-    reminders_sent, holds_confirmed, engine_exits, wake_latency_p50_ms, wake_latency_p95_ms, \
+    reminders_sent, holds_confirmed, wake_latency_p50_ms, wake_latency_p95_ms, \
     updated_at, memory_model_calls, owner_memories_stored";
 
 /// One persisted row exactly as [`COLUMNS`] selects it. A named row, not a tuple: sqlx
@@ -46,7 +46,6 @@ struct Row {
     lanes_rejected: i64,
     reminders_sent: i64,
     holds_confirmed: i64,
-    engine_exits: i64,
     wake_latency_p50_ms: Option<i64>,
     wake_latency_p95_ms: Option<i64>,
     updated_at: String,
@@ -73,13 +72,12 @@ pub struct DailyMeasurements {
     pub lanes_rejected: i64,
     pub reminders_sent: i64,
     pub holds_confirmed: i64,
-    pub engine_exits: i64,
     pub wake_latency_p50_ms: Option<i64>,
     pub wake_latency_p95_ms: Option<i64>,
     pub updated_at: String,
     /// Owner-memory engine turns (role `owner_ingest`: digests and explicit learning requests).
     pub memory_model_calls: i64,
-    /// Owner-memory rows created that day (`supervisor_owner_memory`).
+    /// Owner-memory rows created that day (`supervisor_memory`).
     pub owner_memories_stored: i64,
 }
 
@@ -225,16 +223,6 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
     .fetch_one(pool)
     .await?;
 
-    // The only engine exit already recorded as a durable typed model-call fault: a launch
-    // that never produced a call is visible in supervisor setup health, not here.
-    let exits: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_model_calls
-         WHERE outcome = 'MHC_ENGINE_EXITED' AND substr(created_at, 1, 10) = ?",
-    )
-    .bind(day)
-    .fetch_one(pool)
-    .await?;
-
     let (p50, p95) = percentiles(pool, day).await?;
 
     // What learning cost and what it stored: owner-memory engine turns and new memory rows.
@@ -247,7 +235,8 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
     .fetch_one(pool)
     .await?;
     let memories_stored: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_owner_memory WHERE substr(created_at, 1, 10) = ?",
+        "SELECT COUNT(*) FROM supervisor_memory
+          WHERE kind NOT IN ('lesson','note') AND substr(created_at, 1, 10) = ?",
     )
     .bind(day)
     .fetch_one(pool)
@@ -257,7 +246,7 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
     let by_cause_json = serde_json::to_string(&Value::Object(by_cause))
         .map_err(|error| crate::error::HubError::message(error.to_string()))?;
     sqlx::query(&format!(
-        "INSERT INTO supervisor_daily_measurements({COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO supervisor_daily_measurements({COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(day) DO UPDATE SET
             model_calls_total = excluded.model_calls_total,
             model_calls_ok = excluded.model_calls_ok,
@@ -273,7 +262,6 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
             lanes_rejected = excluded.lanes_rejected,
             reminders_sent = excluded.reminders_sent,
             holds_confirmed = excluded.holds_confirmed,
-            engine_exits = excluded.engine_exits,
             wake_latency_p50_ms = excluded.wake_latency_p50_ms,
             wake_latency_p95_ms = excluded.wake_latency_p95_ms,
             updated_at = excluded.updated_at,
@@ -295,7 +283,6 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
     .bind(lanes.2)
     .bind(reminders)
     .bind(holds)
-    .bind(exits)
     .bind(p50)
     .bind(p95)
     .bind(&now)
@@ -342,7 +329,6 @@ fn from_row(row: Row) -> Result<DailyMeasurements> {
         lanes_rejected: row.lanes_rejected,
         reminders_sent: row.reminders_sent,
         holds_confirmed: row.holds_confirmed,
-        engine_exits: row.engine_exits,
         wake_latency_p50_ms: row.wake_latency_p50_ms,
         wake_latency_p95_ms: row.wake_latency_p95_ms,
         updated_at: row.updated_at,
@@ -414,7 +400,6 @@ pub async fn last_n_days(pool: &SqlitePool, days: usize) -> Result<Vec<DailyMeas
                 lanes_rejected: 0,
                 reminders_sent: 0,
                 holds_confirmed: 0,
-                engine_exits: 0,
                 wake_latency_p50_ms: None,
                 wake_latency_p95_ms: None,
                 updated_at: String::new(),
@@ -440,7 +425,7 @@ fn percent(part: i64, whole: i64) -> Option<i64> {
 pub fn format_health_table(days: &[DailyMeasurements]) -> String {
     let mut lines = Vec::with_capacity(days.len() + 2);
     lines.push(format!(
-        "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
+        "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
         "day",
         "model",
         "fail%",
@@ -452,16 +437,15 @@ pub fn format_health_table(days: &[DailyMeasurements]) -> String {
         "rej",
         "rem",
         "hold",
-        "exit",
         "wake p50/p95"
     ));
     lines.push(format!(
-        "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
-        "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"
+        "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
+        "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"
     ));
     for day in days {
         lines.push(format!(
-            "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
+            "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
             day.day,
             day.model_calls_total,
             percent(day.model_calls_failed, day.model_calls_total)
@@ -475,7 +459,6 @@ pub fn format_health_table(days: &[DailyMeasurements]) -> String {
             day.lanes_rejected,
             day.reminders_sent,
             day.holds_confirmed,
-            day.engine_exits,
             match (day.wake_latency_p50_ms, day.wake_latency_p95_ms) {
                 (Some(p50), Some(p95)) => format!("{p50}/{p95}"),
                 _ => "-".to_owned(),
@@ -509,7 +492,6 @@ pub async fn health_summary(pool: &SqlitePool) -> Result<Value> {
                 "lanes_rejected": day.lanes_rejected,
                 "reminders_sent": day.reminders_sent,
                 "holds_confirmed": day.holds_confirmed,
-                "engine_exits": day.engine_exits,
                 "wake_latency_p50_ms": day.wake_latency_p50_ms,
                 "wake_latency_p95_ms": day.wake_latency_p95_ms,
                 "memory_model_calls": day.memory_model_calls,
@@ -846,7 +828,6 @@ mod tests {
         assert_eq!(measured.lanes_rejected, 1);
         assert_eq!(measured.reminders_sent, 1);
         assert_eq!(measured.holds_confirmed, 1);
-        assert_eq!(measured.engine_exits, 1);
         assert_eq!(measured.wake_latency_p50_ms, Some(200));
         assert_eq!(measured.wake_latency_p95_ms, Some(500));
     }
@@ -878,8 +859,8 @@ mod tests {
             ("Kim reviews", "2026-11-26T04:00:00+00:00".to_owned()),
         ] {
             sqlx::query(
-                "INSERT INTO supervisor_owner_memory(memory_id, kind, text, source, source_ref, keywords,
-                    created_at, seen_at) VALUES(?, 'fact', ?, 'digest', 'd', '', ?, ?)",
+                "INSERT INTO supervisor_memory(memory_id, kind, text, source, source_ref, keywords,
+                    created_at, updated_at) VALUES(?, 'fact', ?, 'digest', 'd', '', ?, ?)",
             )
             .bind(crate::usage::sha256_hex(text))
             .bind(text)
@@ -1067,7 +1048,6 @@ mod tests {
                 lanes_rejected: 4,
                 reminders_sent: 5,
                 holds_confirmed: 6,
-                engine_exits: 7,
                 wake_latency_p50_ms: Some(120),
                 wake_latency_p95_ms: Some(480),
                 model_calls_ok: 7,
@@ -1090,7 +1070,6 @@ mod tests {
                 lanes_rejected: 0,
                 reminders_sent: 0,
                 holds_confirmed: 0,
-                engine_exits: 0,
                 wake_latency_p50_ms: None,
                 wake_latency_p95_ms: None,
                 model_calls_ok: 0,

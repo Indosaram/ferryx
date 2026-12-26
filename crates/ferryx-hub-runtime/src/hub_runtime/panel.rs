@@ -49,9 +49,10 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
         .or(watched.as_ref().err())
         .map(ToString::to_string);
     let lease = live_lease(Some(&hub.pool)).await;
-    let config_owner =
-        supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
-    let telegram = snapshot_telegram(&hub.pool, &telegram_setup(config_owner).await).await;
+    let config = supervisor_launch()
+        .map(|launch| launch.config.clone())
+        .unwrap_or_default();
+    let telegram = snapshot_telegram(&hub.pool, &config).await;
     json!({
         "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease, memory_sync),
         "lanes": lanes.unwrap_or_default(),
@@ -62,32 +63,34 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
     })
 }
 
-/// The snapshot's `hub.telegram` object (camelCase), null when no Telegram bot token is set:
-/// whether the owner id is set, whether the connector runs and polls, the HTTP 409 hint and
-/// how many Telegram messages are held as uncertain. No token and no message text.
+/// The snapshot's `hub.telegram` object (camelCase), which apps older than `hub.messengers` read:
+/// null when no Telegram bot token is set. No token and no message text.
 pub async fn snapshot_telegram(
     pool: &ferryx_hub::goals::SqlitePool,
-    setup: &TelegramSetup,
+    config: &HubConfig,
 ) -> Value {
-    if !setup.token {
+    let probe = ferryx_hub::chat::adapter::HealthProbe {
+        pool,
+        running: false,
+        config,
+    };
+    let health = match ferryx_hub::chat::adapter::adapter_for(ferryx_hub::chat::telegram::PLATFORM)
+    {
+        Some(adapter) => adapter.health(&probe).await,
+        None => return Value::Null,
+    };
+    if !health.configured {
         return Value::Null;
     }
-    let owner = setup.owner.is_some();
-    #[cfg(feature = "hub-telegram")]
-    let status = ferryx_hub::chat::telegram::connector_status();
-    #[cfg(not(feature = "hub-telegram"))]
-    let status = ferryx_hub::chat::telegram::ConnectorStatus::default();
-    let held = ferryx_hub::chat::telegram::uncertain_rows(pool)
-        .await
-        .unwrap_or(0);
+    let state = |key: &str| health.state.get(key).cloned().unwrap_or(Value::Null);
     json!({
         "configured": true,
-        "owner": owner,
-        "running": status.running,
-        "polling": status.polling,
-        "conflict": status.conflict,
-        "lastError": status.last_error,
-        "uncertainOutbox": held,
+        "owner": state("owner"),
+        "running": state("running"),
+        "polling": state("polling"),
+        "conflict": state("conflict"),
+        "lastError": state("last_error"),
+        "uncertainOutbox": state("uncertain_outbox"),
     })
 }
 
@@ -102,7 +105,8 @@ pub async fn snapshot_setup_unless_standby(pool: &ferryx_hub::goals::SqlitePool)
 /// The snapshot's `hub` object: `base` plus the supervisor lease fields (camelCase), among
 /// them `holderPaired`, and next to it `holderPairing` (`"paired"`, `"not paired to holder"`
 /// or `"no holder"`), and `memorySync` (`memory_sync::snapshot`: the sync status, among it a
-/// holder without `supervisorMemorySyncV1`, and this store's sync peers).
+/// holder without `supervisorMemorySyncV1`, and this store's sync peers), and `messengers`
+/// ([`ferryx_hub::control::messengers`]).
 pub fn snapshot_hub(
     mut base: Value,
     lease: &ferryx_hub::control::LiveLease,
@@ -112,6 +116,7 @@ pub fn snapshot_hub(
         (base.as_object_mut(), serde_json::to_value(lease))
     {
         hub.extend(fields);
+        hub.insert("messengers".into(), ferryx_hub::control::messengers());
         hub.insert("memorySync".into(), memory_sync);
         hub.insert("holderPairing".into(), json!(holder_pairing_state()));
         if let Some(reason) = holder_pairing_reason() {
@@ -487,18 +492,11 @@ pub async fn supervisor_role_in(
     role
 }
 
-/// The unified supervisor's part of the snapshot: identity, engine health and every goal's
+/// The unified supervisor's part of the snapshot: identity and every goal's
 /// run state, wait reason, next trigger and revision. Additive to the legacy lane view.
 pub async fn unified_snapshot(pool: &ferryx_hub::goals::SqlitePool) -> Value {
-    let mut unified = match ferryx_hub::supervisor::request::snapshot(pool).await {
+    match ferryx_hub::supervisor::request::snapshot(pool).await {
         Ok(value) => value,
         Err(error) => json!({ "identity": null, "goals": [], "error": error.to_json() }),
-    };
-    let health = ferryx_hub::meta::mhc_supervisor::installed()
-        .map(|engine| serde_json::to_value(engine.health()).unwrap_or(Value::Null))
-        .unwrap_or(Value::Null);
-    if let Some(fields) = unified.as_object_mut() {
-        fields.insert("health".into(), health);
     }
-    unified
 }

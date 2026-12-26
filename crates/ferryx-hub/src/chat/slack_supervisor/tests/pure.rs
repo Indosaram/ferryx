@@ -130,26 +130,12 @@ fn a_status_answer_about_existing_work_is_not_erased() {
     }
 }
 
-#[test]
-fn thread_hold_commands_are_owner_text_triggers() {
-    assert_eq!(thread_hold_command("멈춰"), Some(true));
-    assert_eq!(thread_hold_command("기다려!"), Some(true));
-    assert_eq!(thread_hold_command("/hold"), Some(true));
-    assert_eq!(thread_hold_command("계속해"), Some(false));
-    assert_eq!(thread_hold_command("/continue"), Some(false));
-    assert_eq!(thread_hold_command("빌드가 왜 멈춰 있어?"), None);
-    assert_eq!(thread_hold_command("잠깐 기다려 봐도 될까?"), None);
-    assert_eq!(thread_hold_command("이대로 계속해도 돼?"), None);
-    assert_eq!(thread_hold_command("멈춰?"), None);
-    assert_eq!(thread_hold_command("other"), None);
-}
-
 #[tokio::test]
 async fn natural_hold_prose_and_unbound_threads_still_reach_the_supervisor() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
     let fake = FakeConversation::new(&pool, false, "supervisor answered");
-    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let conversation: Arc<dyn Conversation> = fake.clone();
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
 
     // 1. Top-level DM with standalone "멈춰" must stay supervised (never drop to legacy None).
@@ -251,7 +237,7 @@ fn owner_text_excludes_forwarded_and_quoted_content() {
 #[tokio::test]
 async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
     let (pool, _, _) = owner_pool().await;
-    let tools = SlackWorkTools::new(
+    let tools = ChatWorkTools::new(
         pool.clone(),
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );
@@ -261,19 +247,19 @@ async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
     };
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "D10/1.1".into(),
         source_body: WORK.into(),
         original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
     };
-    let guard = TurnGuard::register(&scope, actor, None);
+    let guard = slack_turn(&scope, actor, None);
     let status = |goal_id: Option<&str>| WorkToolRequest {
         engine_corrects: false,
         request_id: "req-s".into(),
         scope: scope.clone(),
-        turn: Some(guard.generation),
+        turn: Some(guard.token()),
         call: WorkToolCall::Status {
             goal_id: goal_id.map(str::to_owned),
         },
@@ -298,7 +284,7 @@ async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
             engine_corrects: false,
             request_id: "req-w".into(),
             scope: scope.clone(),
-            turn: Some(guard.generation),
+            turn: Some(guard.token()),
             call: WorkToolCall::Submit {
                 title: "Write result.txt".into(),
                 requirements: vec![
@@ -320,7 +306,7 @@ async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
     let foreign = tools
         .handle(WorkToolRequest {
             engine_corrects: false,
-            turn: Some(guard.generation + 1_000_000),
+            turn: Some(guard.token() + 1_000_000),
             ..status(Some(&goal_id))
         })
         .await

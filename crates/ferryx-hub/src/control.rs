@@ -27,6 +27,13 @@ pub enum ControlOp {
         job: String,
         model: Option<String>,
     },
+    /// `ferryx hub guard`: checks whether a `fap_host` agent command is allowed by autonomy rules.
+    GuardCheck {
+        token: String,
+        program: String,
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -135,6 +142,39 @@ pub fn parse_control(line: &str) -> Result<ControlOp> {
             }
             Ok(ControlOp::Report(Box::new(request)))
         }
+        Some("guard_check") => {
+            let token = value
+                .get("token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HubError::message("guard_check needs a token"))?
+                .to_owned();
+            let program = value
+                .get("program")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HubError::message("guard_check needs a program"))?
+                .to_owned();
+            let argv = value
+                .get("argv")
+                .and_then(Value::as_array)
+                .ok_or_else(|| HubError::message("guard_check needs an argv array"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| HubError::message("guard_check argv must be strings"))
+                })
+                .collect::<Result<Vec<String>>>()?;
+            let cwd = value
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Ok(ControlOp::GuardCheck {
+                token,
+                program,
+                argv,
+                cwd,
+            })
+        }
         _ => Err(HubError::message(
             "hub control expected stop, start, status, approve_rerun, cron_model, report, report_status, report_mutate, or report_adopt",
         )),
@@ -192,11 +232,13 @@ pub async fn set_paused(pool: &sqlx::SqlitePool, paused: bool) -> Result<()> {
 
 /// Whether the owner paused every supervisor action. A hub that never set it is not paused.
 pub async fn is_paused(pool: &sqlx::SqlitePool) -> Result<bool> {
-    let value: Option<String> =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'supervisor_paused'")
-            .fetch_optional(pool)
-            .await?;
-    Ok(value.as_deref() == Some("1"))
+    // The owner's "stop everything" pauses all supervisor automation until he says resume.
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key = 'supervisor_paused' AND value = '1')
+             OR EXISTS(SELECT 1 FROM supervisor_stop)",
+    )
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn is_stopped(pool: &sqlx::SqlitePool) -> Result<bool> {
@@ -249,6 +291,23 @@ pub fn control_line(op: ControlOp) -> String {
             let mut value = json!(request);
             value["op"] = json!("report");
             format!("{value}\n")
+        }
+        ControlOp::GuardCheck {
+            token,
+            program,
+            argv,
+            cwd,
+        } => {
+            format!(
+                "{}\n",
+                json!({
+                    "op": "guard_check",
+                    "token": token,
+                    "program": program,
+                    "argv": argv,
+                    "cwd": cwd,
+                })
+            )
         }
     }
 }
@@ -425,16 +484,8 @@ pub struct LiveHub {
     pub http_addr: String,
     /// The HTTP listener is bound right now.
     pub http_bound: bool,
-    /// The daemon was built with Slack and a Slack app token is present.
-    pub slack_configured: bool,
-    pub slack: Option<crate::chat::slack::SocketModeStatus>,
-    pub discord_configured: bool,
-    /// The daemon was built with Telegram and a bot token resolves.
-    pub telegram_configured: bool,
-    /// The owner's numeric Telegram user id is set (without it the connector stays off).
-    pub telegram_owner: bool,
-    /// The connector as this process sees it; `None` from a build without Telegram.
-    pub telegram: Option<crate::chat::telegram::ConnectorStatus>,
+    /// Every messenger's status entry ([`crate::chat::adapter::health_of_all`]).
+    pub channels: std::collections::BTreeMap<String, crate::chat::adapter::ChannelHealth>,
     pub version: String,
     /// The supervisor lease as this daemon sees it; `None` from a caller without one.
     pub lease: Option<LiveLease>,
@@ -580,6 +631,21 @@ pub async fn unmapped_hosts(pool: &sqlx::SqlitePool) -> Vec<String> {
     hosts.into_iter().collect()
 }
 
+/// The messengers this build can use, as hub status and the app's panel list them:
+/// `[{"id", "buttons", "maxText"}]`.
+pub fn messengers() -> Value {
+    crate::chat::adapter::available()
+        .map(|adapter| {
+            let abilities = adapter.abilities();
+            json!({
+                "id": adapter.id(),
+                "buttons": abilities.buttons,
+                "maxText": abilities.max_text,
+            })
+        })
+        .collect()
+}
+
 /// The `status` reply. Counts and states only: no tokens, message text, or watcher stderr.
 /// `healthy` is false when the hub is stopped, HTTP is not bound, a configured Slack app has
 /// no open socket, an inbox watcher's last run failed, or cron jobs from before machine pinning
@@ -588,31 +654,26 @@ pub async fn unmapped_hosts(pool: &sqlx::SqlitePool) -> Vec<String> {
 /// standby's stopped hub is healthy, unless it has known no holder for longer than the TTL.
 /// `warnings` are informational and never affect `healthy` (account machines without lease
 /// support: a sleeping peer or a restarted relay can list one that is fine).
-/// The supervisor engine is this process's as [`crate::supervisor::setup::EngineView::read`]
-/// sees it (the hub env file is read off the runtime threads); see [`status_report_with`].
+/// The supervisor core is this process's as [`crate::supervisor::setup::CoreReading::current`]
+/// sees it; see [`status_report_with`].
 pub async fn status_report(pool: &sqlx::SqlitePool, live: &LiveHub) -> Value {
-    // Tests never read the developer's hub env file.
-    let engine = if cfg!(test) {
-        crate::supervisor::setup::EngineView::default()
-    } else {
-        crate::supervisor::setup::EngineView::read().await
-    };
-    status_report_with(pool, live, &engine).await
+    let core = crate::supervisor::setup::CoreReading::current().await;
+    status_report_with(pool, live, &core).await
 }
 
-/// [`status_report`] with the supervisor engine given. Supervisor setup is a problem only once
-/// the engine flag is on: the engine needs fixing (a fault, or a required capability missing),
-/// no owner identity exists, or the last runtime install failed. An engine that is merely on its way (absent right after enabling, starting, or
-/// waiting without a fault) is a normal start and leaves `healthy` alone. With the flag off
-/// (fresh and legacy installs) it never affects `healthy`, nor on a standby, whose engine
-/// runs on the lease holder.
+/// [`status_report`] with the supervisor core given. Supervisor setup is a problem once an
+/// owner identity exists and the core cannot do its work (unavailable, needs a sign-in or a
+/// model), or when the last runtime install failed. A core that has not started yet, and a
+/// computer where no core can run, leave `healthy` alone, as does a standby, whose core runs
+/// on the lease holder.
 pub async fn status_report_with(
     pool: &sqlx::SqlitePool,
     live: &LiveHub,
-    engine: &crate::supervisor::setup::EngineView,
+    core: &crate::supervisor::setup::CoreReading,
 ) -> Value {
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
+    warnings.extend(crate::supervisor::command_guard::gap());
     let stopped_flag = is_stopped(pool).await.unwrap_or(true);
     let standby = live.lease.as_ref().is_some_and(LiveLease::standby);
     if !live.running && !standby {
@@ -652,30 +713,9 @@ pub async fn status_report_with(
     if live.running && !live.http_bound {
         problems.push(format!("http {} is not bound", live.http_addr));
     }
-    let slack_connected = live.slack.as_ref().is_some_and(|slack| slack.connected);
-    if live.running && live.slack_configured && !slack_connected {
-        problems.push("slack socket mode is not connected".to_owned());
-    }
-    let telegram = live.telegram.clone().unwrap_or_default();
-    if live.running && live.telegram_configured && !live.telegram_owner {
-        problems.push(
-            "telegram has a bot token but no owner: set FERRYX_HUB_TELEGRAM_OWNER (ferryx hub telegram set-owner <id>)"
-                .to_owned(),
-        );
-    }
-    if live.running && live.telegram_configured {
-        if let Some(hint) = &telegram.conflict {
-            problems.push(format!("telegram: {hint}"));
-        }
-    }
-    // Held rows are counted whatever the build: they stay in the database across a rebuild.
-    let telegram_uncertain = crate::chat::telegram::uncertain_rows(pool)
-        .await
-        .unwrap_or(0);
-    if telegram_uncertain > 0 {
-        warnings.push(format!(
-            "{telegram_uncertain} Telegram message(s) may not have been delivered: Telegram did not confirm them, so they are held and never resent"
-        ));
+    for health in live.channels.values() {
+        problems.extend(health.problems.iter().cloned());
+        warnings.extend(health.warnings.iter().cloned());
     }
     let (jobs, enabled): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) FROM scheduled_jobs",
@@ -743,27 +783,27 @@ pub async fn status_report_with(
     let measurements = crate::supervisor::measurements::health_summary(pool)
         .await
         .ok();
-    let setup = crate::supervisor::setup::setup_status(pool, engine.clone())
+    let setup = crate::supervisor::setup::setup_status(pool, core.clone())
         .await
         .ok();
-    // Goals that cannot launch fail `--check` whatever else the engine says: the work is not
+    // Goals that cannot launch fail `--check` whatever else the core says: the work is not
     // running.
     if let Ok(Some(fault)) = crate::supervisor::setup::goal_launch_fault(pool).await {
         problems.push(fault.message);
     }
-    if let Some(setup) = setup
-        .as_ref()
-        .filter(|setup| setup.engine_enabled && !standby)
-    {
-        if setup.next_action == crate::supervisor::setup::NextAction::FixEngine {
-            let why = setup.engine_fault.as_ref().map_or_else(
-                || setup.engine_state.clone(),
-                |fault| format!("{} ({})", setup.engine_state, fault.code),
-            );
-            problems.push(format!("supervisor engine is enabled but not ready: {why}"));
-        }
-        if setup.owner.is_none() {
-            problems.push("supervisor engine is enabled but no owner identity exists".to_owned());
+    if let Some(setup) = setup.as_ref().filter(|_| !standby) {
+        use crate::supervisor::setup::NextAction;
+        let blocked = matches!(
+            setup.next_action,
+            NextAction::SignIn | NextAction::FixCore | NextAction::ChooseModel
+        );
+        if blocked && setup.owner.is_some() {
+            let why = setup
+                .core
+                .reason
+                .as_deref()
+                .unwrap_or("no model is chosen for it");
+            problems.push(format!("the supervisor core is not ready: {why}"));
         }
         if let Some(fault) = &setup.mhc_install {
             problems.push(format!("{}: {}", fault.code, fault.message));
@@ -812,7 +852,7 @@ pub async fn status_report_with(
         .iter()
         .any(crate::supervisor::role_health::RoleHealth::failing);
     let owner_memory = crate::supervisor::owner_memory::summary(pool).await.ok();
-    json!({
+    let mut report = json!({
         "status": "ok",
         "op": "status",
         "version": live.version,
@@ -825,30 +865,15 @@ pub async fn status_report_with(
         "problems": problems,
         "warnings": warnings,
         "http": {"addr": live.http_addr, "bound": live.http_bound},
-        "slack": {
-            "configured": live.slack_configured,
-            "running": live.slack.as_ref().is_some_and(|slack| slack.running),
-            "connected": slack_connected,
-            "connects": live.slack.as_ref().map_or(0, |slack| slack.connects),
-            "last_error": live.slack.as_ref().and_then(|slack| slack.last_error.clone()),
-        },
-        "discord": {"configured": live.discord_configured},
-        "telegram": {
-            "configured": live.telegram_configured,
-            "owner": live.telegram_owner,
-            "running": telegram.running,
-            "polling": telegram.polling,
-            "conflict": telegram.conflict,
-            "last_error": telegram.last_error,
-            "uncertain_outbox": telegram_uncertain,
-        },
+        "messengers": messengers(),
         "cron": cron,
         "notify_mode": notify,
         "supervisor_intake": setup.as_ref().map(|setup| &setup.intake),
         "supervisor_setup": setup.as_ref().map(|setup| json!({
-            "engine_enabled": setup.engine_enabled,
-            "engine_state": setup.engine_state,
-            "engine_fault": setup.engine_fault.as_ref().map(|fault| fault.code.clone()),
+            "core": setup.core,
+            "core_model": setup.core_model,
+            "next_action": setup.next_action,
+            "fault": setup.fault.as_ref().map(|fault| fault.code.clone()),
             "mhc_install": setup.mhc_install.as_ref().map(|fault| json!({"code": fault.code, "message": fault.message})),
             "identity": setup.owner.is_some(),
             "intake": "unified",
@@ -867,7 +892,14 @@ pub async fn status_report_with(
         // Hub-side owner memory: rows per kind, queued owner messages and the last digest.
         "ownerMemory": owner_memory,
         "status_hint": status_hint,
-    })
+    });
+    // One entry per messenger, under its id.
+    for (id, health) in &live.channels {
+        let mut entry = health.state.clone();
+        entry.insert("configured".to_owned(), health.configured.into());
+        report[id.as_str()] = Value::Object(entry);
+    }
+    report
 }
 
 /// Whether a control reply is `"status":"ok"`. A failed stop or start must not look like one.
@@ -1267,13 +1299,16 @@ mod tests {
         assert!(reply_healthy("{\"status\":\"ok\",\"healthy\":true}"));
     }
 
-    fn live_slack(connected: bool) -> crate::chat::slack::SocketModeStatus {
-        crate::chat::slack::SocketModeStatus {
-            running: true,
-            connected,
-            connects: u64::from(connected),
-            last_error: None,
-        }
+    fn channels(
+        problem: Option<&str>,
+    ) -> std::collections::BTreeMap<String, crate::chat::adapter::ChannelHealth> {
+        let health = crate::chat::adapter::ChannelHealth {
+            configured: true,
+            state: serde_json::Map::from_iter([("connected".to_owned(), problem.is_none().into())]),
+            problems: problem.into_iter().map(str::to_owned).collect(),
+            warnings: vec!["m-one warning".to_owned()],
+        };
+        std::collections::BTreeMap::from([("m-one".to_owned(), health)])
     }
 
     #[tokio::test]
@@ -1314,22 +1349,19 @@ mod tests {
             running: true,
             http_addr: "127.0.0.1:9119".into(),
             http_bound: true,
-            slack_configured: true,
-            slack: Some(live_slack(true)),
-            discord_configured: false,
-            telegram_configured: false,
-            telegram_owner: false,
-            telegram: None,
+            channels: channels(None),
             version: "test".into(),
             lease: None,
         };
         let up = status_report(&pool, &live).await;
         assert_eq!(up["healthy"], true, "{up}");
         assert_eq!(up["stopped_flag"], false);
-        assert_eq!(up["slack"]["connected"], true);
+        assert_eq!(up["m-one"]["configured"], true);
+        assert_eq!(up["m-one"]["connected"], true);
+        assert!(up["warnings"].to_string().contains("m-one warning"), "{up}");
         assert!(reply_healthy(&up.to_string()));
 
-        live.slack = Some(live_slack(false));
+        live.channels = channels(Some("m-one is not connected"));
         live.http_bound = false;
         let down = status_report(&pool, &live).await;
         assert_eq!(down["healthy"], false);
@@ -1338,12 +1370,9 @@ mod tests {
             problems.contains("http 127.0.0.1:9119 is not bound"),
             "{problems}"
         );
-        assert!(
-            problems.contains("slack socket mode is not connected"),
-            "{problems}"
-        );
+        assert!(problems.contains("m-one is not connected"), "{problems}");
 
-        live.slack = Some(live_slack(true));
+        live.channels = channels(None);
         live.http_bound = true;
         sqlx::query("INSERT INTO inbox_watcher_health(source, status, detail, updated_at) VALUES('imsg','failed','secret stderr','2026-10-23T00:00:00Z')")
             .execute(&pool)
@@ -1408,88 +1437,21 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn status_shows_telegram_its_409_hint_and_held_rows() {
-        let pool = crate::storage::memory().await.unwrap();
-        clear_stopped(&pool).await.unwrap();
-        let mut live = LiveHub {
-            running: true,
-            http_addr: "127.0.0.1:9119".into(),
-            http_bound: true,
-            version: "test".into(),
-            ..LiveHub::default()
-        };
-        let off = status_report(&pool, &live).await;
-        assert_eq!(off["healthy"], true, "{off}");
-        assert_eq!(off["telegram"]["configured"], false);
-        assert_eq!(off["telegram"]["running"], false);
-        assert_eq!(off["telegram"]["uncertain_outbox"], 0);
-        assert!(off["telegram"]["conflict"].is_null());
-
-        live.telegram_configured = true;
-        let no_owner = status_report(&pool, &live).await;
-        assert_eq!(no_owner["healthy"], false);
-        assert!(
-            no_owner["problems"]
-                .to_string()
-                .contains("FERRYX_HUB_TELEGRAM_OWNER"),
-            "{no_owner}"
-        );
-
-        live.telegram_owner = true;
-        live.telegram = Some(crate::chat::telegram::ConnectorStatus {
-            running: true,
-            polling: false,
-            conflict: Some(crate::chat::telegram::CONFLICT_HINT.to_owned()),
-            last_error: None,
-        });
-        let conflict = status_report(&pool, &live).await;
-        assert_eq!(conflict["healthy"], false);
-        assert_eq!(
-            conflict["telegram"]["conflict"],
-            crate::chat::telegram::CONFLICT_HINT
-        );
-        assert!(
-            conflict["problems"].to_string().contains("deleteWebhook"),
-            "{conflict}"
-        );
-
-        live.telegram = Some(crate::chat::telegram::ConnectorStatus {
-            running: true,
-            polling: true,
-            conflict: None,
-            last_error: None,
-        });
-        let now = chrono::Utc::now().to_rfc3339();
-        sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at, send_uncertain_at) VALUES('telegram:42', 'telegram', 'secret text', ?, ?)")
-            .bind(&now)
-            .bind(&now)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let held = status_report(&pool, &live).await;
-        assert_eq!(
-            held["healthy"], true,
-            "a held row is a warning, not a problem: {held}"
-        );
-        assert_eq!(held["telegram"]["uncertain_outbox"], 1);
-        assert_eq!(held["telegram"]["polling"], true);
-        assert!(
-            held["warnings"]
-                .to_string()
-                .contains("held and never resent"),
-            "{held}"
-        );
-        assert!(
-            !held.to_string().contains("secret text"),
-            "message text is not part of status"
-        );
+    fn core_reading(available: bool) -> crate::supervisor::setup::CoreReading {
+        crate::supervisor::setup::CoreReading {
+            started: true,
+            unsupported: false,
+            status: crate::supervisor::core_agent::CoreStatus {
+                harness: Some("h".to_owned()),
+                available,
+                reason: (!available).then(|| "binary not found".to_owned()),
+                fallback: None,
+            },
+        }
     }
 
     #[tokio::test]
-    async fn supervisor_setup_is_a_problem_only_once_the_engine_flag_is_on() {
-        use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-        use crate::supervisor::setup::EngineView;
+    async fn a_core_that_cannot_run_is_a_problem_only_once_an_owner_exists() {
         let pool = crate::storage::memory().await.unwrap();
         clear_stopped(&pool).await.unwrap();
         let live = LiveHub {
@@ -1499,82 +1461,26 @@ mod tests {
             version: "test".into(),
             ..LiveHub::default()
         };
-        // A fresh or legacy hub without the engine flag stays healthy.
-        let off = status_report_with(&pool, &live, &EngineView::default()).await;
-        assert_eq!(off["healthy"], true, "{off}");
-        assert_eq!(off["supervisor_setup"]["engine_enabled"], false);
-        assert_eq!(off["supervisor_setup"]["identity"], false);
+        let fresh = status_report_with(&pool, &live, &core_reading(false)).await;
+        assert_eq!(fresh["healthy"], true, "{fresh}");
+        assert_eq!(fresh["supervisor_setup"]["identity"], false);
 
-        // The flag is on but the running generation has no engine yet and no owner exists:
-        // the engine is on its way, the missing owner is the problem.
-        let enabled = EngineView {
-            enabled: true,
-            installed: false,
-            health: None,
-        };
-        let pending = status_report_with(&pool, &live, &enabled).await;
-        assert_eq!(pending["healthy"], false);
-        let problems = pending["problems"].to_string();
-        assert!(!problems.contains("not ready"), "{problems}");
-        assert!(problems.contains("no owner identity"), "{problems}");
-
-        let health = |state: HealthState, generation: u64, drop: Option<&str>| SupervisorHealth {
-            state,
-            generation,
-            pid: None,
-            capabilities: crate::meta::mhc_profile::REQUIRED_CAPABILITIES
-                .iter()
-                .filter(|capability| Some(**capability) != drop)
-                .map(|capability| (*capability).to_owned())
-                .collect(),
-            server_version: None,
-            fault: None,
-            detail: None,
-            queued_decisions: 0,
-        };
-        // An engine that has not started yet, without a fault, is a normal start.
-        let starting = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(health(HealthState::Stopped, 0, None)),
-        };
-        let problems = status_report_with(&pool, &live, &starting).await["problems"].to_string();
-        assert!(!problems.contains("not ready"), "{problems}");
-        // A ready engine short of a required capability needs fixing.
-        let short = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(health(HealthState::Ready, 1, Some("memory_forget"))),
-        };
-        let problems = status_report_with(&pool, &live, &short).await["problems"].to_string();
-        assert!(problems.contains("not ready"), "{problems}");
-        assert!(problems.contains("MHC_CAPABILITY_MISSING"), "{problems}");
-
-        // A ready engine with every capability and an owner, on an upgraded hub: the unified
-        // intake is the only one, so there is no cutover to wait for.
         crate::supervisor::provision_identity(&pool, "local:owner")
             .await
             .unwrap();
-        crate::supervisor::cutover::note_import(&pool)
-            .await
-            .unwrap();
-        let ready = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(health(HealthState::Ready, 1, None)),
-        };
-        let done = status_report_with(&pool, &live, &ready).await;
-        assert_eq!(done["healthy"], true, "{done}");
-        assert_eq!(done["supervisorHealthy"], true, "{done}");
-        assert_eq!(done["supervisor_setup"]["intake"], "unified");
-        assert_eq!(done["supervisor_intake"]["unifiedOpen"], true, "{done}");
-        assert_eq!(done["supervisor_setup"]["engine_state"], "ready");
+        let down = status_report_with(&pool, &live, &core_reading(false)).await;
+        assert_eq!(down["healthy"], false, "{down}");
+        assert_eq!(down["supervisor_setup"]["next_action"], "fix_core");
+        assert_eq!(down["supervisor_setup"]["core"]["harness"], "h");
+
+        let ready = status_report_with(&pool, &live, &core_reading(true)).await;
+        assert_eq!(ready["healthy"], true, "{ready}");
+        assert_eq!(ready["supervisorHealthy"], true, "{ready}");
+        assert_eq!(ready["supervisor_setup"]["intake"], "unified");
     }
 
     #[tokio::test]
-    async fn a_degraded_engine_is_named_beside_the_hub_health_not_inside_it() {
-        use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
-        use crate::supervisor::setup::{EngineView, NextAction};
+    async fn failing_core_calls_are_named_beside_the_hub_health_not_inside_it() {
         let pool = crate::storage::memory().await.unwrap();
         clear_stopped(&pool).await.unwrap();
         let live = LiveHub {
@@ -1584,33 +1490,10 @@ mod tests {
             version: "test".into(),
             ..LiveHub::default()
         };
-        let ready = EngineView {
-            enabled: true,
-            installed: true,
-            health: Some(SupervisorHealth {
-                state: HealthState::Ready,
-                generation: 1,
-                pid: None,
-                capabilities: crate::meta::mhc_profile::REQUIRED_CAPABILITIES
-                    .iter()
-                    .map(|capability| (*capability).to_owned())
-                    .collect(),
-                server_version: None,
-                fault: None,
-                detail: None,
-                queued_decisions: 0,
-            }),
-        };
-        // Everything else about this hub is fine, so `healthy` and `--check` answer for it alone.
         crate::supervisor::provision_identity(&pool, "local:owner")
             .await
             .unwrap();
-        let healthy = status_report_with(&pool, &live, &ready).await;
-        assert_eq!(healthy["healthy"], true, "{healthy}");
-        assert_eq!(healthy["supervisorHealthy"], true, "{healthy}");
-
-        // The engine calls it records decide: three exits in a row are degraded, the hub
-        // process itself stays healthy and `--check` keeps passing.
+        // Three exits in a row make the supervisor unhealthy; the hub process stays healthy.
         for _ in 0..3 {
             sqlx::query(
                 "INSERT INTO supervisor_model_calls(cause, role, prompt_bytes, outcome, ms, created_at)
@@ -1621,21 +1504,12 @@ mod tests {
             .await
             .unwrap();
         }
-        let degraded = status_report_with(&pool, &live, &ready).await;
-        assert_eq!(degraded["supervisorHealthy"], false, "{degraded}");
-        assert_eq!(degraded["healthy"], true, "{degraded}");
-        assert!(reply_healthy(&degraded.to_string()));
-        assert_eq!(degraded["supervisor_setup"]["engine_state"], "degraded");
-        assert_eq!(
-            degraded["supervisor_setup"]["engine_fault"],
-            "MHC_ENGINE_EXITED"
-        );
-        let setup = crate::supervisor::setup::setup_status(&pool, ready)
-            .await
-            .unwrap();
-        assert!(!setup.supervisor_healthy);
-        // The step it was on is untouched: the failing calls only name the engine.
-        assert_eq!(setup.next_action, NextAction::MapProjects);
+        let failing = status_report_with(&pool, &live, &core_reading(true)).await;
+        assert_eq!(failing["supervisorHealthy"], false, "{failing}");
+        assert_eq!(failing["healthy"], true, "{failing}");
+        assert!(reply_healthy(&failing.to_string()));
+        assert_eq!(failing["supervisor_setup"]["fault"], "MHC_ENGINE_EXITED");
+        assert_eq!(failing["supervisor_setup"]["next_action"], "map_projects");
     }
 
     #[tokio::test]
@@ -1653,7 +1527,7 @@ mod tests {
             version: "test".into(),
             ..LiveHub::default()
         };
-        let engine = crate::supervisor::setup::EngineView::default();
+        let core = crate::supervisor::setup::CoreReading::default();
         crate::supervisor::provision_owner(
             &pool,
             "local:owner",
@@ -1666,7 +1540,7 @@ mod tests {
         .unwrap();
         let actor = ActorContext {
             principal: "local:owner".into(),
-            source_adapter: crate::supervisor::ChannelProvider::Cli,
+            source_adapter: crate::supervisor::ChannelProvider::CLI,
             source_message_id: "m-1".into(),
             source_body: "Create result.txt containing READY. Run the verifier.".into(),
             original_body: None,
@@ -1711,14 +1585,14 @@ mod tests {
         set("degraded", "VERIFIER_FAILED: verify.sh exited 1")
             .await
             .unwrap();
-        let verifier = status_report_with(&pool, &live, &engine).await;
+        let verifier = status_report_with(&pool, &live, &core).await;
         assert_eq!(verifier["healthy"], true, "{verifier}");
         assert_eq!(verifier["supervisorHealthy"], true, "{verifier}");
 
         let detail =
             "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
         set("degraded", detail).await.unwrap();
-        let failed = status_report_with(&pool, &live, &engine).await;
+        let failed = status_report_with(&pool, &live, &core).await;
         assert_eq!(failed["supervisorHealthy"], false, "{failed}");
         assert_eq!(failed["healthy"], false, "{failed}");
         assert!(!reply_healthy(&failed.to_string()));
@@ -1726,13 +1600,10 @@ mod tests {
             failed["problems"],
             json!([format!("1 goal(s) failed to launch: {detail}")])
         );
-        assert_eq!(
-            failed["supervisor_setup"]["engine_fault"],
-            "GOAL_LAUNCH_FAILED"
-        );
+        assert_eq!(failed["supervisor_setup"]["fault"], "GOAL_LAUNCH_FAILED");
 
         set("running", detail).await.unwrap();
-        let running = status_report_with(&pool, &live, &engine).await;
+        let running = status_report_with(&pool, &live, &core).await;
         assert_eq!(running["healthy"], true, "{running}");
         assert_eq!(running["supervisorHealthy"], true, "{running}");
     }

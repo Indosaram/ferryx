@@ -43,8 +43,6 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::Notify;
 
 use super::SupervisorError;
-use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
-use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// Wakes a running [`convert_at_startup`] each time [`settle_legacy_turn`] settled a turn.
@@ -330,57 +328,6 @@ async fn log_step(
     .bind(at)
     .execute(conn)
     .await?;
-    Ok(())
-}
-
-/// Whether the engine may take a new owner turn: ready with every required capability
-/// ([`require_engine`]), or sleeping or cleanly exited without a fault, since the turn itself
-/// relaunches it. An engine that exited early keeps its fault until its backoff ends and a launch
-/// succeeds, so it takes no turn. Every chat adapter (Slack, Telegram) reads this one predicate.
-pub fn takes_turns(health: Option<&SupervisorHealth>) -> bool {
-    let Some(health) = health else {
-        return false;
-    };
-    match health.state {
-        HealthState::Sleeping | HealthState::Exited => health.fault.is_none(),
-        _ => require_engine(Some(health)).is_ok(),
-    }
-}
-
-/// Refuses new autonomy unless `health` is a ready mhc engine that advertises every required
-/// capability. The error names the engine's own fault code (`MHC_CAPABILITY_MISSING`,
-/// `MHC_NOT_RUNNING`, ...); there is no fallback engine and nothing else is consulted.
-pub fn require_engine(health: Option<&SupervisorHealth>) -> Result<(), SupervisorError> {
-    let Some(health) = health else {
-        return Err(SupervisorError::EngineUnavailable {
-            code: "MHC_NOT_RUNNING",
-            detail: "no mhc supervisor engine is installed in this daemon (FERRYX_HUB_MHC_SUPERVISOR is off)".into(),
-        });
-    };
-    if health.state != HealthState::Ready {
-        let (code, detail) = match &health.fault {
-            Some(fault) => (fault.code(), fault.to_string()),
-            None => (
-                "MHC_NOT_RUNNING",
-                format!("the mhc supervisor engine is {:?}", health.state).to_lowercase(),
-            ),
-        };
-        return Err(SupervisorError::EngineUnavailable { code, detail });
-    }
-    let missing: Vec<&str> = REQUIRED_CAPABILITIES
-        .iter()
-        .copied()
-        .filter(|capability| !health.capabilities.iter().any(|have| have == capability))
-        .collect();
-    if !missing.is_empty() {
-        return Err(SupervisorError::EngineUnavailable {
-            code: "MHC_CAPABILITY_MISSING",
-            detail: format!(
-                "the mhc supervisor engine does not advertise {}",
-                missing.join(", ")
-            ),
-        });
-    }
     Ok(())
 }
 

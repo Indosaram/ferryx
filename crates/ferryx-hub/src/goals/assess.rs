@@ -280,6 +280,7 @@ mod tests {
                 gap_ids: vec!["g1".into()],
                 expected_change: "README mentions --long-flag".into(),
                 verification: "git:dirty".into(),
+                operations: Vec::new(),
             },
         }
     }

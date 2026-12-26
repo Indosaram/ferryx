@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ferryx_hub::harness::HarnessKind;
 use ferryx_hub::supervisor_home::SupervisorId;
 use ferryx_hub::sync::{self, AgentExport, AgentMemoryRow, ForeignMemory, MemoryStore, RowOutcome};
 use tokio::sync::{watch, Notify};
@@ -611,21 +610,18 @@ fn rewatch(
 }
 
 /// A harness Ferryx runs and has no adapter for. Its status says so; no folder of it is guessed.
-struct Unsupported(HarnessKind);
+struct Unsupported(&'static str);
 
 impl Unsupported {
     fn error(&self) -> PortError {
-        PortError::new(
-            "UNSUPPORTED",
-            format!("{} memory cannot be synced", self.0.as_str()),
-        )
+        PortError::new("UNSUPPORTED", format!("{} memory cannot be synced", self.0))
     }
 }
 
 #[async_trait]
 impl AgentMemoryPort for Unsupported {
     fn harness(&self) -> &'static str {
-        self.0.as_str()
+        self.0
     }
 
     async fn status(&self) -> Result<(), PortError> {
@@ -664,10 +660,10 @@ fn ports(home: &Path, data_dir: &Path, machine: &str) -> Vec<Arc<dyn AgentMemory
         Arc::new(super::agent_memory_codex::CodexPort::new(
             home, &states, machine,
         )),
-        Arc::new(Unsupported(HarnessKind::OpenCode)),
-        Arc::new(Unsupported(HarnessKind::Cursor)),
-        Arc::new(Unsupported(HarnessKind::Acp)),
-        Arc::new(Unsupported(HarnessKind::Custom)),
+        Arc::new(Unsupported("opencode")),
+        Arc::new(Unsupported("cursor")),
+        Arc::new(Unsupported("acp")),
+        Arc::new(Unsupported("custom")),
     ]
 }
 

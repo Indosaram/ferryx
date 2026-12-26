@@ -3,6 +3,7 @@
 //! `admission` covers work admission and the initial dispatcher.
 //! `receipts` covers causal worker receipts: accepted, started and settled per transport.
 //! `wakes` covers dependency waits, the state-event cursor and batched goal wakes (0021).
+//! `finish` covers merging, checking, reviewing and reporting a split goal.
 //! `setup` covers installation set-up ([`super::provision_owner`]).
 //! `bound_session` covers an owner-chosen existing pane bound at admission and the read-only
 //! dispatch status reader.
@@ -27,6 +28,7 @@ mod bound_session;
 mod completion;
 mod cutover;
 mod fence;
+mod finish;
 mod lifecycle;
 mod memory;
 mod memory_import;

@@ -114,7 +114,6 @@ impl GenerationEffects for Reads {
     async fn spawn(&self, _launch: &HubLaunch) -> Generation {
         Generation {
             tasks: Vec::new(),
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         }

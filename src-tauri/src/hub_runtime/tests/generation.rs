@@ -602,7 +602,7 @@ async fn a_promotion_reopens_the_hub_on_the_staged_database_before_the_first_gen
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.into(),
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         source_message_id: "d-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id,
