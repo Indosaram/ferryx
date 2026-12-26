@@ -3,7 +3,10 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use keyferryx_core::store::{ItemId, Store};
 
-use super::tests::{enroll_peer, fixture, sealed_record, signed_batch};
+use super::tests::{
+    encrypted_legacy_record, enroll_peer, fixture, legacy_tombstone_record, new_item,
+    new_item_with_id, signed_batch,
+};
 use super::*;
 
 #[test]
@@ -26,6 +29,8 @@ fn batch_larger_than_one_mib_is_refused() {
             blob_b64: blob,
             writer_device_id: owner.device_id(),
             signature_b64: String::new(),
+            tombstone_blob_b64: None,
+            tombstone_signature_b64: None,
         }],
     );
     let error = apply_sync_batch(&home, &mut store, &owner.device_id(), &batch).unwrap_err();
@@ -45,32 +50,28 @@ fn cumulative_batches_exceeding_item_limit_refuse_second_batch_atomically() {
     let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
     enroll_peer(&mut store, &sender, "sender");
 
-    let blob = BASE64.encode(b"opaque-ciphertext");
-    let make_records = |count: usize| -> Vec<SyncItemRecord> {
+    let recipients = [owner.identity.recipient()];
+    let make_tombstones = |count: usize| -> Vec<SyncItemRecord> {
         (0..count)
-            .map(|_| {
-                sealed_record(
-                    SyncItemRecord {
-                        id: ItemId::new().to_string(),
-                        version: 1,
-                        updated_at: 1,
-                        deleted: false,
-                        blob_b64: blob.clone(),
-                        writer_device_id: sender.device_id(),
-                        signature_b64: String::new(),
-                    },
-                    &sender,
-                )
-            })
+            .map(|_| legacy_tombstone_record(&ItemId::new(), 1, 1, &sender))
             .collect()
     };
 
-    let first_items = make_records(2_600);
-    let first_batch = signed_batch(&sender, 0, 2, first_items.clone());
+    let live_id = ItemId::new();
+    let mut first_items = Vec::with_capacity(2_600);
+    first_items.push(encrypted_legacy_record(
+        &new_item_with_id(live_id.clone(), "live-0", "secret-v1"),
+        1,
+        1,
+        &recipients,
+        &sender,
+    ));
+    first_items.extend(make_tombstones(2_599));
+    let first_batch = signed_batch(&sender, 0, 2, first_items);
     let merged = apply_sync_batch(&home, &mut store, &owner.device_id(), &first_batch).unwrap();
     assert_eq!(merged.written, 2_600);
 
-    let overflow_items = make_records(2_401);
+    let overflow_items = make_tombstones(2_401);
     let overflow_batch = signed_batch(&sender, 1, 2, overflow_items.clone());
     let err = apply_sync_batch(&home, &mut store, &owner.device_id(), &overflow_batch).unwrap_err();
     assert_eq!(err, DeviceSyncError::ItemLimitReached);
@@ -83,16 +84,20 @@ fn cumulative_batches_exceeding_item_limit_refuse_second_batch_atomically() {
         );
     }
 
-    let exact_batch = signed_batch(&sender, 1, 2, make_records(2_400));
+    let exact_batch = signed_batch(&sender, 1, 2, make_tombstones(2_400));
     assert_eq!(
         apply_sync_batch(&home, &mut store, &owner.device_id(), &exact_batch)
             .unwrap()
             .written,
         2_400
     );
-    let mut updated_existing = first_items[0].clone();
-    updated_existing.version = 2;
-    let updated_existing = sealed_record(updated_existing, &sender);
+    let updated_existing = encrypted_legacy_record(
+        &new_item_with_id(live_id, "live-0", "secret-v2"),
+        2,
+        2,
+        &recipients,
+        &sender,
+    );
     let update_batch = signed_batch(&sender, 0, 1, vec![updated_existing]);
     assert_eq!(
         apply_sync_batch(&home, &mut store, &owner.device_id(), &update_batch)
@@ -110,25 +115,18 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
     let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
     enroll_peer(&mut store, &sender, "sender");
 
-    let sender_id = sender.device_id();
+    let recipients = [owner.identity.recipient()];
+    let make_record = |raw_len: usize, updated_at: i64| -> SyncItemRecord {
+        encrypted_legacy_record(
+            &new_item("packed", &"x".repeat(raw_len)),
+            1,
+            updated_at,
+            &recipients,
+            &sender,
+        )
+    };
     let sample_pair = |raw_len: usize| -> Vec<SyncItemRecord> {
-        let blob = BASE64.encode(vec![b'x'; raw_len]);
-        (0..2)
-            .map(|_| {
-                sealed_record(
-                    SyncItemRecord {
-                        id: ItemId::new().to_string(),
-                        version: 1,
-                        updated_at: 1,
-                        deleted: false,
-                        blob_b64: blob.clone(),
-                        writer_device_id: sender_id.clone(),
-                        signature_b64: String::new(),
-                    },
-                    &sender,
-                )
-            })
-            .collect()
+        vec![make_record(raw_len, 1), make_record(raw_len, 1)]
     };
     let pair_len = |raw_len: usize| -> usize {
         serde_json::to_vec(&signed_batch(&sender, 0, 1, sample_pair(raw_len)))
@@ -148,33 +146,7 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
     let slack = MAX_SYNC_BATCH_BYTES - pair_len(lo);
     assert!(slack < 8, "expected tight 1 MiB slack, got {slack}");
     let padded_ts = 10_i64.pow(u32::try_from(slack).unwrap());
-    let blob = BASE64.encode(vec![b'x'; lo]);
-    let exact_pair = vec![
-        sealed_record(
-            SyncItemRecord {
-                id: ItemId::new().to_string(),
-                version: 1,
-                updated_at: 1,
-                deleted: false,
-                blob_b64: blob.clone(),
-                writer_device_id: sender_id.clone(),
-                signature_b64: String::new(),
-            },
-            &sender,
-        ),
-        sealed_record(
-            SyncItemRecord {
-                id: ItemId::new().to_string(),
-                version: 1,
-                updated_at: padded_ts,
-                deleted: false,
-                blob_b64: blob.clone(),
-                writer_device_id: sender_id.clone(),
-                signature_b64: String::new(),
-            },
-            &sender,
-        ),
-    ];
+    let exact_pair = vec![make_record(lo, 1), make_record(lo, padded_ts)];
     assert_eq!(
         serde_json::to_vec(&signed_batch(&sender, 0, 1, exact_pair))
             .unwrap()
@@ -183,20 +155,7 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
     );
 
     let records: Vec<SyncItemRecord> = (0..20)
-        .map(|idx| {
-            sealed_record(
-                SyncItemRecord {
-                    id: ItemId::new().to_string(),
-                    version: 1,
-                    updated_at: if idx % 2 == 0 { 1 } else { padded_ts },
-                    deleted: false,
-                    blob_b64: blob.clone(),
-                    writer_device_id: sender_id.clone(),
-                    signature_b64: String::new(),
-                },
-                &sender,
-            )
-        })
+        .map(|idx| make_record(lo, if idx % 2 == 0 { 1 } else { padded_ts }))
         .collect();
     let batches = pack_batches(&sender.identity, records).unwrap();
     assert!(

@@ -14,6 +14,8 @@ use sha2::{Digest as _, Sha256};
 
 /// Capability advertised by a host that speaks the device-sync protocol.
 pub const VAULT_SYNC_CAPABILITY: &str = "vaultSyncV1";
+/// Capability advertised by a host that supports causal multi-value merge and sealed tombstones.
+pub const VAULT_CAUSAL_CAPABILITY: &str = "vaultCausalV1";
 /// Enrolled devices, including the owning device and revoked records.
 pub const MAX_DEVICES: usize = 10;
 /// Distinct item ids a full vault may contain.
@@ -32,8 +34,23 @@ pub const SYNC_ITEM_INDEX_KEY: &str = "vault.sync_item_ids";
 /// cannot re-sign a record it did not author. Keeping the signature beside the row is what lets
 /// this device forward a peer's record to a third device unchanged.
 pub const SYNC_SIGNATURE_KEY_PREFIX: &str = "vault.sync_signature:";
+/// Metadata key tracking item ids with parked undecryptable sync records.
+pub const PARKED_ITEM_INDEX_KEY: &str = "vault.parked_item_ids";
+/// Metadata key prefix storing parked undecryptable sync records for an item id.
+pub const PARKED_RECORD_KEY_PREFIX: &str = "vault.parked_sync_record:";
 /// Metadata key binding each enrolled device to the broker principals issued to it.
 pub const DEVICE_PRINCIPALS_KEY: &str = "vault.device_principals";
+/// Metadata key storing signed capability lists received from enrolled peers.
+pub const DEVICE_CAPABILITIES_KEY: &str = "vault.device_capabilities";
+
+/// Sorted capability list advertised by this build inside signed causal device introductions.
+#[must_use]
+pub fn local_vault_capabilities() -> Vec<String> {
+    vec![
+        VAULT_CAUSAL_CAPABILITY.to_owned(),
+        VAULT_SYNC_CAPABILITY.to_owned(),
+    ]
+}
 
 /// Canonical broker principal of an enrolled device.
 ///
@@ -155,7 +172,8 @@ impl VaultDeviceJoinV1 {
 }
 
 /// One encrypted item in a sync batch. `blob_b64` is an age ciphertext for the current
-/// recipient set; the clear fields are routing metadata only.
+/// recipient set; the clear fields are routing metadata only and never reveal whether an item has
+/// multiple concurrent versions.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SyncItemRecord {
@@ -169,6 +187,24 @@ pub struct SyncItemRecord {
     /// verbatim across relay hops; the receiving store refuses a record it does not verify.
     #[serde(default)]
     pub signature_b64: String,
+    /// Optional age-encrypted causal tombstone payload (`SealedTombstone`), present only for
+    /// deleted rows sent to peers that support `vaultCausalV1`. Omitted when `None` so older
+    /// builds with `deny_unknown_fields` receive the exact legacy wire shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone_blob_b64: Option<String>,
+    /// Separate Ed25519 signature by `writer_device_id` over the tombstone preimage. Required
+    /// whenever `tombstone_blob_b64` is `Some`; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone_signature_b64: Option<String>,
+}
+
+impl SyncItemRecord {
+    /// Strips any sealed tombstone payload and its signature so the record matches the legacy
+    /// wire shape while keeping [`Self::signature_b64`] valid.
+    pub fn strip_tombstone(&mut self) {
+        self.tombstone_blob_b64 = None;
+        self.tombstone_signature_b64 = None;
+    }
 }
 
 /// One additive sync message. Batches carry an opaque sender id, never a key or a plaintext.
@@ -331,6 +367,10 @@ pub struct IntroducedDevice {
     pub ed25519_pub_b64: String,
     pub name: String,
     pub revoked: bool,
+    /// Optional capabilities known for this device. Sent only to peers that advertise
+    /// `vaultCausalV1`; omitted when `None` so older builds with `deny_unknown_fields` accept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 /// An enrolled device's signed view of the device registry (`vaultSyncV1` device introduction).
@@ -346,6 +386,11 @@ pub struct VaultDeviceIntroV1 {
     pub devices: Vec<IntroducedDevice>,
     #[serde(default)]
     pub signature_b64: String,
+    /// Signed capability list of `sender_device_id`, covered by `signature_b64`. Sent only to
+    /// peers that advertise `vaultCausalV1`; omitted when `None` so older builds with
+    /// `deny_unknown_fields` deserialize the exact legacy shape and signature preimage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -354,6 +399,8 @@ struct SignedIntroBody<'a> {
     domain: &'static str,
     sender_device_id: &'a str,
     devices: &'a [IntroducedDevice],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<&'a [String]>,
 }
 
 impl VaultDeviceIntroV1 {
@@ -362,6 +409,7 @@ impl VaultDeviceIntroV1 {
             domain: "ferryx-vault-device-intro-v1",
             sender_device_id: &self.sender_device_id,
             devices: &self.devices,
+            capabilities: self.capabilities.as_deref(),
         })
         .map_err(|_| DeviceSyncError::InvalidRecord)
     }

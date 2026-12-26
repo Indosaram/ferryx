@@ -57,8 +57,13 @@ pub(super) fn enroll_peer(store: &mut Store<'_>, peer: &Fixture, name: &str) {
         .unwrap();
 }
 
-/// Signs `record` as `writer` would: the keyferryx record signature the receiving store verifies.
+/// Signs `record` as `writer` would: the keyferryx record signature (and optional tombstone
+/// signature) the receiving store verifies.
 pub(super) fn sealed_record(mut record: SyncItemRecord, writer: &Fixture) -> SyncItemRecord {
+    let tombstone_blob = record
+        .tombstone_blob_b64
+        .as_deref()
+        .map(|value| BASE64.decode(value).unwrap());
     let mut sealed = SyncRecord {
         id: ItemId::try_from(record.id.clone()).unwrap(),
         version: record.version,
@@ -67,13 +72,66 @@ pub(super) fn sealed_record(mut record: SyncItemRecord, writer: &Fixture) -> Syn
         blob: BASE64.decode(&record.blob_b64).unwrap(),
         writer_device_id: String::new(),
         signature: Vec::new(),
-        tombstone_blob: None,
+        tombstone_blob,
         tombstone_signature: None,
     };
     sealed.seal(&writer.identity);
     record.writer_device_id = sealed.writer_device_id;
     record.signature_b64 = BASE64.encode(sealed.signature);
+    record.tombstone_signature_b64 = sealed
+        .tombstone_signature
+        .map(|bytes| BASE64.encode(bytes));
     record
+}
+
+/// Builds a legacy-format live sync record (flat `Item` JSON without MVR `heads`/`ancestors`),
+/// age-encrypted to `recipients` and signed by `writer`.
+pub(super) fn encrypted_legacy_record(
+    item: &Item,
+    version: i64,
+    updated_at: i64,
+    recipients: &[age::x25519::Recipient],
+    writer: &Fixture,
+) -> SyncItemRecord {
+    let plaintext = serde_json::to_vec(item).unwrap();
+    let blob = keyferryx_core::crypto::encrypt(&plaintext, recipients).unwrap();
+    sealed_record(
+        SyncItemRecord {
+            id: item.id.to_string(),
+            version,
+            updated_at,
+            deleted: false,
+            blob_b64: BASE64.encode(blob),
+            writer_device_id: writer.device_id(),
+            signature_b64: String::new(),
+            tombstone_blob_b64: None,
+            tombstone_signature_b64: None,
+        },
+        writer,
+    )
+}
+
+/// Builds a pre-upgrade legacy tombstone record (no `tombstone_blob_b64`), signed by `writer`.
+pub(super) fn legacy_tombstone_record(
+    id: &ItemId,
+    version: i64,
+    updated_at: i64,
+    writer: &Fixture,
+) -> SyncItemRecord {
+    sealed_record(
+        SyncItemRecord {
+            id: id.to_string(),
+            version,
+            updated_at,
+            deleted: true,
+            blob_b64: String::new(),
+            writer_device_id: writer.device_id(),
+            signature_b64: String::new(),
+            tombstone_blob_b64: None,
+            tombstone_signature_b64: None,
+        },
+        writer,
+    )
 }
 
 pub(super) fn signed_batch(

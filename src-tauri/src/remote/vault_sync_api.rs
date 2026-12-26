@@ -159,6 +159,25 @@ pub async fn join_auto(
     }
 }
 
+/// Optional query parameters on causal-aware vault sync GET routes.
+///
+/// Older peers omit the query parameter and therefore receive the legacy wire shape without
+/// capability lists or sealed tombstones (preserving `deny_unknown_fields` compatibility).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct VaultCausalQuery {
+    #[serde(default)]
+    pub causal: Option<String>,
+}
+
+impl VaultCausalQuery {
+    #[must_use]
+    pub fn is_causal(&self) -> bool {
+        self.causal
+            .as_deref()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    }
+}
+
 /// Body cap for a device introduction: public keys and names for a bounded number of rows.
 pub const VAULT_INTRO_JSON_MAX_BYTES: usize = 128 * 1024;
 
@@ -166,12 +185,22 @@ pub const VAULT_INTRO_JSON_MAX_BYTES: usize = 128 * 1024;
 pub async fn devices_introduction(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<axum::extract::Query<VaultCausalQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
-    match owner_call(&state, "device.introduction", serde_json::json!({})).await {
+    let causal = query
+        .ok()
+        .is_some_and(|axum::extract::Query(parsed)| parsed.is_causal());
+    match owner_call(
+        &state,
+        "device.introduction",
+        serde_json::json!({ "causal": causal }),
+    )
+    .await
+    {
         Ok(result) => response(200, result),
         Err(error) => sync_failure(error, &id),
     }
@@ -251,12 +280,22 @@ pub async fn sync_apply(
 pub async fn sync_snapshot(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<axum::extract::Query<VaultCausalQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     if let Err(code) = authorize_async(&state, &headers).await {
         return failure(&code, &id);
     }
-    match owner_call(&state, "device.sync_snapshot", serde_json::json!({})).await {
+    let causal = query
+        .ok()
+        .is_some_and(|axum::extract::Query(parsed)| parsed.is_causal());
+    match owner_call(
+        &state,
+        "device.sync_snapshot",
+        serde_json::json!({ "causal": causal }),
+    )
+    .await
+    {
         Ok(result) => response(200, result),
         Err(error) => sync_failure(error, &id),
     }
@@ -402,8 +441,29 @@ fn pending_sas<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_sas, pending_sas};
+    use super::{normalize_sas, pending_sas, VaultCausalQuery};
     use crate::vault::device_sync::DeviceSyncError;
+
+    #[test]
+    fn causal_query_defaults_false_for_legacy_callers() {
+        assert!(!VaultCausalQuery::default().is_causal());
+        assert!(!VaultCausalQuery {
+            causal: Some("false".to_owned()),
+        }
+        .is_causal());
+        assert!(!VaultCausalQuery {
+            causal: Some("0".to_owned()),
+        }
+        .is_causal());
+        assert!(VaultCausalQuery {
+            causal: Some("true".to_owned()),
+        }
+        .is_causal());
+        assert!(VaultCausalQuery {
+            causal: Some("1".to_owned()),
+        }
+        .is_causal());
+    }
 
     #[test]
     fn sas_comparison_ignores_the_separator_only() {

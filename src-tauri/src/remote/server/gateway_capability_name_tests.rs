@@ -100,3 +100,14 @@ fn a_view_device_is_never_offered_exec_or_tcp_forward() {
     assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
     assert!(!names.contains(&crate::remote::ssh_server::SSH_CAPABILITY));
 }
+
+#[test]
+fn vault_causal_capability_is_advertised_beside_vault_sync_for_machine_control_only() {
+    let machine_control = gateway_capability_names(true, true, true, false, false, false);
+    assert!(machine_control.contains(&crate::vault::VAULT_SYNC_CAPABILITY));
+    assert!(machine_control.contains(&crate::vault::VAULT_CAUSAL_CAPABILITY));
+    assert!(!gateway_capability_names(true, true, false, true, true, true)
+        .contains(&crate::vault::VAULT_CAUSAL_CAPABILITY));
+    assert!(!gateway_capability_names(true, false, true, true, true, true)
+        .contains(&crate::vault::VAULT_CAUSAL_CAPABILITY));
+}

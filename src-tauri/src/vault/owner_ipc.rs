@@ -21,8 +21,8 @@ use serde_json::{json, Value};
 
 use super::broker_host::VaultBrokerError;
 use super::device_sync::{
-    apply_device_introduction_with_lock, apply_sync_batch, approve_device_join_with_sink,
-    auto_enroll_device_with_lock, build_device_introduction, build_sync_batches,
+    apply_device_introduction_with_lock, apply_sync_batch_with_sink, approve_device_join_with_sink,
+    auto_enroll_device_with_lock, build_device_introduction_for_peer, build_sync_batches_for_peer,
     open_authorized_store, pending_device_join, reject_device_join_with_sink,
     remove_device_with_sink, request_device_join, AuditSink, DevicePubkeys, DeviceSyncError,
     PendingDeviceJoin, SyncContext, VaultDeviceIntroV1, VaultDeviceJoinV1, VaultSyncV1,
@@ -362,19 +362,33 @@ fn paired_host_error_to_join(err: paired_host_client::ClientError) -> OwnerError
 pub(crate) struct PairedHostSyncTransport {
     service: PairedHostService,
     host_id: String,
+    peer_supports_causal: bool,
 }
 
 impl std::fmt::Debug for PairedHostSyncTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairedHostSyncTransport")
             .field("host_id", &self.host_id)
+            .field("peer_supports_causal", &self.peer_supports_causal)
             .finish_non_exhaustive()
     }
 }
 
 impl PairedHostSyncTransport {
     pub(crate) fn new(service: PairedHostService, host_id: String) -> Self {
-        Self { service, host_id }
+        Self::with_causal(service, host_id, false)
+    }
+
+    pub(crate) fn with_causal(
+        service: PairedHostService,
+        host_id: String,
+        peer_supports_causal: bool,
+    ) -> Self {
+        Self {
+            service,
+            host_id,
+            peer_supports_causal,
+        }
     }
 
     async fn request_json<T: serde::de::DeserializeOwned>(
@@ -407,6 +421,10 @@ struct SnapshotReply {
 }
 
 impl SyncTransport for PairedHostSyncTransport {
+    fn supports_causal(&self) -> bool {
+        self.peer_supports_causal
+    }
+
     fn snapshot<'a>(
         &'a self,
     ) -> std::pin::Pin<
@@ -414,13 +432,13 @@ impl SyncTransport for PairedHostSyncTransport {
     > {
         Box::pin(async move {
             // The host answers `{ "batches": [...] }`, the same envelope `HttpSyncTransport` reads.
+            let path = if self.peer_supports_causal {
+                "/api/v1/vault/sync/snapshot?causal=true"
+            } else {
+                "/api/v1/vault/sync/snapshot"
+            };
             let reply: SnapshotReply = self
-                .request_json(
-                    "GET",
-                    "/api/v1/vault/sync/snapshot",
-                    None,
-                    super::joiner::SNAPSHOT_REPLY_MAX_BYTES,
-                )
+                .request_json("GET", path, None, super::joiner::SNAPSHOT_REPLY_MAX_BYTES)
                 .await?;
             Ok(reply.batches)
         })
@@ -840,8 +858,13 @@ fn dispatch_device_sync(
         "device.remove" => relay_removal(&mut store, &sink, &context, params),
         "devices.remove" => settings_removal(&mut store, &sink, &context, params),
         "device.sync_snapshot" => {
-            let batches = build_sync_batches(home, &mut store, &identity)
-                .map_err(VaultBrokerError::DeviceSync)?;
+            let peer_supports_causal = params
+                .get("causal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let batches =
+                build_sync_batches_for_peer(home, &mut store, &identity, peer_supports_causal)
+                    .map_err(VaultBrokerError::DeviceSync)?;
             Ok(json!({ "batches": batches }))
         }
         "device.sync_apply" => {
@@ -852,14 +875,19 @@ fn dispatch_device_sync(
             }
             let batch: VaultSyncV1 = serde_json::from_value(params.clone())
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord))?;
-            let merged = apply_sync_batch(home, &mut store, &owner_id, &batch)
+            let merged = apply_sync_batch_with_sink(home, &mut store, &sink, &owner_id, &batch)
                 .map_err(VaultBrokerError::DeviceSync)?;
             serde_json::to_value(merged)
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
         }
         "device.introduction" => {
-            let intro = build_device_introduction(&store, &identity)
-                .map_err(VaultBrokerError::DeviceSync)?;
+            let peer_supports_causal = params
+                .get("causal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let intro =
+                build_device_introduction_for_peer(&store, &identity, peer_supports_causal)
+                    .map_err(VaultBrokerError::DeviceSync)?;
             serde_json::to_value(intro)
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
         }
