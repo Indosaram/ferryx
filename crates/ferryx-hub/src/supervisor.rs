@@ -189,6 +189,10 @@ pub enum SupervisorError {
         session_id: String,
         goal_id: String,
     },
+    /// An admission that finishes the owner's answer to a question that his message no longer
+    /// answers: its turn was stopped, which opened the question again. Nothing was written.
+    #[error("question {question_id} is no longer answered by this message; its turn ended")]
+    AnswerReopened { question_id: String },
     /// This machine does not hold the supervisor lease now: the goal write is held, nothing
     /// was written.
     #[error("SUPERVISOR_STANDBY: goal {goal_id} is held; this machine does not hold the supervisor lease")]
@@ -232,6 +236,7 @@ impl SupervisorError {
             SupervisorError::LegacyTermsChanged { .. } => admission::LEGACY_TERMS_CHANGED,
             SupervisorError::SetupConflict(_) => SETUP_CONFLICT,
             SupervisorError::SessionAlreadyBound { .. } => SESSION_ALREADY_BOUND,
+            SupervisorError::AnswerReopened { .. } => "SUPERVISOR_WORK_STALE",
             SupervisorError::Standby { .. } => crate::holder::SUPERVISOR_STANDBY,
             SupervisorError::EngineUnavailable { code, .. } => code,
             SupervisorError::Invalid(_)
@@ -707,6 +712,10 @@ pub struct AdmitTerms {
     /// goal's verifier records `verifier:<goal_id>`). `None` draws a fresh one. A replay keeps
     /// the goal it already admitted.
     pub goal_id: Option<Uuid>,
+    /// The question whose recorded answer this admission turns into work. Unless the request's
+    /// source message still answers it inside the transaction, the admission is refused
+    /// ([`SupervisorError::AnswerReopened`]): a stop that opened the question again starts no goal.
+    pub answers: Option<String>,
 }
 
 /// `(revision, turns_used)` of a legacy lane's `lane_goal`, or `None` when it has none: what

@@ -99,8 +99,9 @@ pub(crate) fn proposal_text(work: &SubmitWork) -> String {
 }
 
 /// The submit with the project and host the owner's turn resolves to, unless the proposal or the
-/// owner's choices already named them, and whether the hub inferred the project
-/// ([`ProjectResolution::inferred`]). A turn whose owner has no supervisor identity resolves
+/// owner's choices already named them, whether the hub inferred the project
+/// ([`ProjectResolution::inferred`]), and the question that answered it
+/// ([`ProjectResolution::answers`]). A turn whose owner has no supervisor identity resolves
 /// nothing and leaves the scope to admission.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_for_turn(
@@ -112,7 +113,7 @@ pub(super) async fn resolve_for_turn(
     work: &SubmitWork,
     turn: Option<u64>,
     sessions: Option<&SessionTools>,
-) -> Result<(SubmitWork, bool), AdmissionError> {
+) -> Result<(SubmitWork, bool, Option<String>), AdmissionError> {
     let mut work = work.clone();
     let chosen_project = actor
         .choices
@@ -126,17 +127,17 @@ pub(super) async fn resolve_for_turn(
         work.project_id = Some(project_id.clone());
         if actor.choices.host_id.is_some() {
             work.host_id = actor.choices.host_id.clone();
-            return Ok((work, false));
+            return Ok((work, false, None));
         } else if let Ok(Some(host_id)) = single_host(pool, project_id).await {
             work.host_id = Some(host_id);
-            return Ok((work, false));
+            return Ok((work, false, None));
         }
     }
     if work.host_id.is_some() && chosen_project.is_some() {
-        return Ok((work, false));
+        return Ok((work, false, None));
     }
     let Some(identity) = identity_of(pool, owner).await? else {
-        return Ok((work, false));
+        return Ok((work, false, None));
     };
     // A project the request or the owner already named keeps its own host: a name match could
     // otherwise attribute it to a different project.
@@ -145,6 +146,7 @@ pub(super) async fn resolve_for_turn(
             host_id: single_host(pool, &project_id).await?,
             project_id,
             inferred: false,
+            answers: None,
         },
         None => {
             let mentions = turns.mentions(turn);
@@ -184,7 +186,7 @@ pub(super) async fn resolve_for_turn(
             )
             .await?
             else {
-                return Ok((work, false));
+                return Ok((work, false, None));
             };
             resolved
         }
@@ -197,5 +199,5 @@ pub(super) async fn resolve_for_turn(
     if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
         work.cwd = validate_cwd_hint(pool, project_id, &cwd).await;
     }
-    Ok((work, inferred))
+    Ok((work, inferred, resolved.answers))
 }

@@ -213,32 +213,26 @@ impl AppWorkTools {
 
     /// Admits a turn's work: the owner's own turn through admission's rules, a hub event's
     /// held for the owner whatever its scope ([`HUB_EVENT_NEEDS_OWNER`]). `engine_corrects` is
-    /// [`WorkToolRequest::engine_corrects`].
+    /// [`WorkToolRequest::engine_corrects`], `answers` the question the work answers
+    /// ([`super::AdmitTerms::answers`]).
     async fn admit(
         &self,
         actor: &ActorContext,
         work: &SubmitWork,
         engine_corrects: bool,
+        answers: Option<&str>,
     ) -> Result<SubmitOutcome, admission::AdmissionError> {
-        if self.channel.owner_authored {
-            admission::handle_message(
-                &self.pool,
-                &self.runtime,
-                actor,
-                Some(work),
-                engine_corrects,
-            )
-            .await
-        } else {
-            admission::submit_work_held(
-                &self.pool,
-                &self.runtime,
-                actor,
-                work,
-                HUB_EVENT_NEEDS_OWNER,
-            )
-            .await
-        }
+        let owner_authored = self.channel.owner_authored;
+        admission::submit_scoped(
+            &self.pool,
+            &self.runtime,
+            actor,
+            work,
+            (!owner_authored).then(|| HUB_EVENT_NEEDS_OWNER.to_owned()),
+            owner_authored && engine_corrects,
+            answers,
+        )
+        .await
     }
 
     /// Answers `question` with `actor`'s message and admits the work it held. `None` when a bare
@@ -294,7 +288,7 @@ impl AppWorkTools {
             }
         }
         let mut outcome = self
-            .admit(actor, &work, engine_corrects)
+            .admit(actor, &work, engine_corrects, Some(question_id))
             .await
             .map_err(|error| refused(&error))?;
         // A typo the hub read as a project name is named in the reply.
@@ -478,7 +472,7 @@ impl WorkToolHandler for AppWorkTools {
                         WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                     });
                 }
-                let (mut work, inferred) = match resolve_for_turn(
+                let (mut work, inferred, answers) = match resolve_for_turn(
                     &self.pool,
                     turns,
                     &self.channel,
@@ -511,7 +505,9 @@ impl WorkToolHandler for AppWorkTools {
                         outcome
                     }
                     _ => {
-                        let mut outcome = self.admit(&actor, &work, request.engine_corrects).await;
+                        let mut outcome = self
+                            .admit(&actor, &work, request.engine_corrects, answers.as_deref())
+                            .await;
                         if let (true, Ok(admitted), Some(project_id)) =
                             (inferred, outcome.as_mut(), work.project_id.as_deref())
                         {

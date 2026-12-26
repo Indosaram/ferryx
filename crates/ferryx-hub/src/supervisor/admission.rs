@@ -293,7 +293,7 @@ pub async fn handle_message(
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects).await,
+        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects, None).await,
     }
 }
 
@@ -309,31 +309,22 @@ pub async fn submit_work(
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, rt, actor, work, None, false).await
+    submit_scoped(pool, rt, actor, work, None, false, None).await
 }
 
-/// Like [`submit_work`], but a goal it admits is held in `awaiting_owner` with `reason` whatever
-/// its scope: the work was proposed by a turn the owner did not write (a hub event), so it waits
-/// for his approval.
-pub async fn submit_work_held(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    actor: &ActorContext,
-    work: &SubmitWork,
-    reason: &str,
-) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, rt, actor, work, Some(reason.to_owned()), false).await
-}
-
-/// `refuse_live_thread`: a submit in a thread whose goal still runs is refused
-/// [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]).
-async fn submit_scoped(
+/// [`submit_work`] with its terms. `owner_hold`: a goal it admits is held in `awaiting_owner` with
+/// that reason whatever its scope, because a turn the owner did not write (a hub event) proposed
+/// the work. `refuse_live_thread`: a submit in a thread whose goal still runs is refused
+/// [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]). `answers`: the question whose answer, recorded
+/// for `actor`'s message, becomes this work ([`AdmitTerms::answers`]).
+pub(crate) async fn submit_scoped(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     actor: &ActorContext,
     work: &SubmitWork,
     owner_hold: Option<String>,
     refuse_live_thread: bool,
+    answers: Option<&str>,
 ) -> Result<SubmitOutcome, AdmissionError> {
     // No new work before the generation has reconciled the lanes it inherited.
     crate::lanes::reconcile::await_startup().await;
@@ -362,7 +353,7 @@ async fn submit_scoped(
         });
     }
     admit_scoped(
-        pool, rt, &identity, actor, &source, work, owner_hold, None, None,
+        pool, rt, &identity, actor, &source, work, owner_hold, None, None, answers,
     )
     .await
 }
@@ -421,6 +412,7 @@ pub async fn submit_hub_work(
         owner_hold,
         None,
         Some(goal_id),
+        None,
     )
     .await
 }
@@ -743,7 +735,10 @@ pub async fn adopt_session(
         operations: adopt.operations.clone(),
         turn_limit: None,
     };
-    admit_scoped(pool, rt, &identity, actor, &source, &work, None, None, None).await
+    admit_scoped(
+        pool, rt, &identity, actor, &source, &work, None, None, None, None,
+    )
+    .await
 }
 
 /// The outcome of the goal `actor`'s message already admitted, `None` when it admitted none:
@@ -782,7 +777,8 @@ async fn replay(
 /// `owner_hold` is a `state_detail` reason that holds the goal for the owner whatever its
 /// scope (an adopted supervised lane). `adopts_lane` names the legacy lane an adoption takes
 /// over and its goal as read; its liveness and that goal are re-checked inside the admission
-/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]).
+/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]) and `answers`
+/// the question this work answers ([`AdmitTerms::answers`]).
 #[allow(clippy::too_many_arguments)]
 async fn admit_scoped(
     pool: &SqlitePool,
@@ -794,6 +790,7 @@ async fn admit_scoped(
     owner_hold: Option<String>,
     adopts_lane: Option<(&str, LegacyGoalRead)>,
     goal_id: Option<uuid::Uuid>,
+    answers: Option<&str>,
 ) -> Result<SubmitOutcome, AdmissionError> {
     if let Some(outcome) = replay(pool, identity, source).await? {
         return Ok(outcome);
@@ -890,6 +887,7 @@ async fn admit_scoped(
         // Only a handover admits an observed goal; a work admission dispatches.
         observed: false,
         goal_id,
+        answers: answers.map(str::to_owned),
     };
     let admission = admit_request_bound(pool, rt, &request, &terms, session.as_ref()).await?;
     if admission.duplicate {

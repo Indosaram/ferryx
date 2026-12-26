@@ -329,6 +329,15 @@ pub async fn admit_request_bound(
             duplicate: true,
         });
     }
+    if let Some(question_id) = &terms.answers {
+        crate::supervisor::questions::require_answered_by(
+            &mut tx,
+            question_id,
+            request.source_adapter,
+            &request.source_message_id,
+        )
+        .await?;
+    }
 
     let owner = owner_of_supervisor(&mut tx, &request.supervisor_id).await?;
     if owner != request.owner_principal {

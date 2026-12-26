@@ -1245,21 +1245,8 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
     assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().revision, 2);
 }
 
-/// A run cut off after it marked a question answered, whose next run sends the owner's words to a
-/// running goal: the work the question held is not admitted on top of it.
-#[tokio::test]
-async fn a_cut_off_slack_answer_that_corrects_running_work_admits_nothing_else() {
-    use crate::supervisor::questions::{answer_question, ask, QuestionDraft, QuestionOption};
-    let (pool, supervisor_id, project_id) = owner_pool().await;
-    let tools = SlackWorkTools::new(
-        pool.clone(),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
-    let scope = ConversationScope {
-        project_id: None,
-        channel_key: "slack:T1:UBOT:D17:".into(),
-    };
-    let actor = |id: &str, body: &str| ActorContext {
+fn slack_actor(id: &str, body: &str) -> ActorContext {
+    ActorContext {
         principal: OWNER.into(),
         source_adapter: ChannelProvider::Slack,
         source_message_id: id.into(),
@@ -1267,45 +1254,37 @@ async fn a_cut_off_slack_answer_that_corrects_running_work_admits_nothing_else()
         original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
-    };
-    let call = |turn: u64, call: WorkToolCall| WorkToolRequest {
-        engine_corrects: false,
-        request_id: "req-w".into(),
-        scope: scope.clone(),
-        turn: Some(turn),
-        call,
-    };
-    let requirements =
-        vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".to_owned()];
-    let first = TurnGuard::register(&scope, actor("D17/1.1", WORK), None);
-    let submit = WorkToolCall::Submit {
-        title: "Write result.txt".into(),
-        requirements: requirements.clone(),
-        worker: WorkerPreference::Any,
-        project: None,
-        cwd: None,
-        checks: Vec::new(),
-    };
-    let submitted = tools.handle(call(first.generation, submit)).await.unwrap();
-    drop(first);
-    let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+    }
+}
 
-    let answer = actor("D17/1.2", "1");
+/// The message and the thread of the question [`ask_for_project`] asks.
+const QUESTION_TS: &str = "9.2";
+const QUESTION_THREAD: &str = "9.1";
+
+/// Asks which project "Write done.txt" belongs to, with `project_id` as option 1.
+async fn ask_for_project(
+    pool: &SqlitePool,
+    supervisor_id: String,
+    project_id: String,
+    scope: &ConversationScope,
+) -> String {
+    use crate::supervisor::questions::{ask, QuestionDraft, QuestionOption};
+    let requirements = ["done.txt contains DONE | check: command [\"cargo\",\"test\"]".to_owned()];
     let draft = QuestionDraft {
         work: crate::supervisor::app_work::submit_from_call(
             "Write done.txt",
             &requirements,
             &[],
             WorkerPreference::Any,
-            &answer,
+            &slack_actor("D17/9.1", WORK),
         )
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
         adapter: ChannelProvider::Slack,
-        conversation_id: "slack:T1:UBOT:D17:".into(),
+        conversation_id: scope.key(),
         channel_id: "D17".into(),
-        thread_id: String::new(),
+        thread_id: QUESTION_THREAD.into(),
         missing: "project".into(),
     };
     let options = [QuestionOption {
@@ -1313,32 +1292,174 @@ async fn a_cut_off_slack_answer_that_corrects_running_work_admits_nothing_else()
         name: "ferryx".into(),
         path: None,
     }];
-    let (question_id, _) = ask(&pool, &draft, &options).await.unwrap();
-    answer_question(&pool, &answer, &question_id, "1")
+    let (question_id, _) = ask(pool, &draft, &options).await.unwrap();
+    sqlx::query("UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = ?")
+        .bind(QUESTION_TS)
+        .bind(&question_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    question_id
+}
+
+async fn question_status(pool: &SqlitePool, question_id: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+        .bind(question_id)
+        .fetch_one(pool)
         .await
         .unwrap()
-        .expect("option 1 answers the question");
+}
 
-    let again = TurnGuard::register(&scope, answer, None);
-    let correct = WorkToolCall::Correct {
-        goal_id,
-        text: "Take option 1".into(),
-    };
-    let corrected = tools.handle(call(again.generation, correct)).await.unwrap();
-    assert_eq!(corrected["revision"], 2);
-    // A later call of the turn does not admit it either.
-    let status = WorkToolCall::Status { goal_id: None };
-    tools.handle(call(again.generation, status)).await.unwrap();
-    tools.finish_turn(&scope, again.generation).await;
-    assert!(again.record().outcomes.is_empty());
-    assert_eq!(goals(&pool).await, 1);
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
-            .bind(&question_id)
-            .fetch_one(&pool)
+fn work_call(scope: &ConversationScope, turn: u64, call: WorkToolCall) -> WorkToolRequest {
+    WorkToolRequest {
+        engine_corrects: false,
+        request_id: "req-w".into(),
+        scope: scope.clone(),
+        turn: Some(turn),
+        call,
+    }
+}
+
+fn submit_result() -> WorkToolCall {
+    WorkToolCall::Submit {
+        title: "Write result.txt".into(),
+        requirements: vec![
+            "result.txt contains READY | check: command [\"cargo\",\"test\"]".to_owned(),
+        ],
+        worker: WorkerPreference::Any,
+        project: None,
+        cwd: None,
+        checks: Vec::new(),
+    }
+}
+
+/// A run cut off after it marked a question answered, whose next run calls `correct` first. A
+/// message that did not reply to the question goes to the running goal, and the work the question
+/// held is not admitted on top of it. A reply to the question, or in its thread, starts that work
+/// as the first run would have.
+#[tokio::test]
+async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply() {
+    for (reference, starts) in [
+        (None, false),
+        (Some("8.1"), false),
+        (Some(QUESTION_TS), true),
+        (Some(QUESTION_THREAD), true),
+    ] {
+        let (pool, supervisor_id, project_id) = owner_pool().await;
+        let tools = SlackWorkTools::new(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        );
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "slack:T1:UBOT:D17:cut".into(),
+        };
+        let first = TurnGuard::register(&scope, slack_actor("D17/1.1", WORK), None);
+        let submitted = tools
+            .handle(work_call(&scope, first.generation, submit_result()))
             .await
             .unwrap();
-    assert_eq!(status, "superseded");
+        drop(first);
+        let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+
+        let question_id = ask_for_project(&pool, supervisor_id, project_id, &scope).await;
+        let answer = slack_actor("D17/1.2", "1");
+        crate::supervisor::questions::answer_question(&pool, &answer, &question_id, "1")
+            .await
+            .unwrap()
+            .expect("option 1 answers the question");
+
+        let again = TurnGuard::register(&scope, answer, reference.map(str::to_owned));
+        let correct = WorkToolCall::Correct {
+            goal_id: goal_id.clone(),
+            text: "Take option 1".into(),
+        };
+        let reply = tools
+            .handle(work_call(&scope, again.generation, correct))
+            .await
+            .unwrap();
+        // A later call of the turn changes nothing.
+        let status = WorkToolCall::Status { goal_id: None };
+        tools
+            .handle(work_call(&scope, again.generation, status))
+            .await
+            .unwrap();
+        tools.finish_turn(&scope, again.generation).await;
+        let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
+        let status = question_status(&pool, &question_id).await;
+        if starts {
+            assert_eq!(reply["outcome"], "admitted", "{reference:?}: {reply}");
+            assert_eq!(again.record().outcomes.len(), 1);
+            assert_eq!(goals(&pool).await, 2);
+            assert_eq!((revision, status.as_str()), (1, "answered"));
+        } else {
+            assert_eq!(reply["revision"], 2, "{reference:?}: {reply}");
+            assert!(again.record().outcomes.is_empty());
+            assert_eq!(goals(&pool).await, 1);
+            assert_eq!((revision, status.as_str()), (2, "superseded"));
+        }
+    }
+}
+
+/// A stop that lands after a Slack answer is marked and before its goal is admitted opens the
+/// question again: that answer starts no goal, whether it replied to the question, was written in
+/// its thread or is a bare number the submit reads. The owner's next answer starts it once.
+#[tokio::test]
+async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
+    for reference in [Some(QUESTION_TS), Some(QUESTION_THREAD), None] {
+        let (pool, supervisor_id, project_id) = owner_pool().await;
+        let tools = SlackWorkTools::new(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        );
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "slack:T1:UBOT:D17:stop".into(),
+        };
+        let question_id = ask_for_project(&pool, supervisor_id, project_id, &scope).await;
+        // The stop's write follows the mark at once.
+        sqlx::query(
+            "CREATE TRIGGER stop_after_answer AFTER UPDATE ON supervisor_questions
+             WHEN NEW.status = 'answered'
+             BEGIN
+                 UPDATE supervisor_questions SET status = 'open', answered_at = NULL,
+                        answered_by = NULL, answered_body = NULL, answered_option = NULL
+                  WHERE question_id = NEW.question_id;
+             END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stopped = TurnGuard::register(
+            &scope,
+            slack_actor("D17/2.1", "1"),
+            reference.map(str::to_owned),
+        );
+        let refused = tools
+            .handle(work_call(&scope, stopped.generation, submit_result()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_STALE", "{reference:?}");
+        assert_eq!(goals(&pool).await, 0);
+        assert_eq!(question_status(&pool, &question_id).await, "open");
+        drop(stopped);
+
+        sqlx::query("DROP TRIGGER stop_after_answer")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let next = TurnGuard::register(
+            &scope,
+            slack_actor("D17/2.2", "1"),
+            Some(QUESTION_TS.to_owned()),
+        );
+        let admitted = tools
+            .handle(work_call(&scope, next.generation, submit_result()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        assert_eq!(goals(&pool).await, 1);
+    }
 }
 
 /// The owner's message the supervisor owns but whose thread cannot be bound gets the bind

@@ -149,6 +149,25 @@ pub(super) fn update_record(
     }
 }
 
+/// Whether a reply to `reference` replies to the question `question_id`: to its message or in the
+/// thread it was asked in, the two ways [`referenced_question`] finds it.
+pub(super) async fn replies_to(
+    pool: &SqlitePool,
+    question_id: &str,
+    reference: &str,
+) -> Result<bool, WorkToolRejection> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_questions
+          WHERE question_id = ? AND (question_message_ts = ? OR thread_id = ?))",
+    )
+    .bind(question_id)
+    .bind(reference)
+    .bind(reference)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))
+}
+
 /// The question the owner's reply answers, with the answer text and whether the reply pointed
 /// at the question message itself (`true`) or was only written in the thread the question was
 /// asked in (`false`). A Slack thread reply carries the thread root as its reference, never

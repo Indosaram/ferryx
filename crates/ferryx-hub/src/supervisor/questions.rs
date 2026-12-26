@@ -369,6 +369,31 @@ pub async fn answered_by(
     Ok(question_id)
 }
 
+/// Refuses, inside the admission's transaction, to turn an answer into work when the message
+/// `source_message_id` no longer answers `question_id`: a stop between the answer and the
+/// admission opened the question again ([`reopen_unfinished`]), so its owner answers it anew.
+pub(super) async fn require_answered_by(
+    conn: &mut SqliteConnection,
+    question_id: &str,
+    adapter: ChannelProvider,
+    source_message_id: &str,
+) -> Result<(), SupervisorError> {
+    let answered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_questions
+          WHERE question_id = ? AND answered_by = ? AND status = 'answered')",
+    )
+    .bind(question_id)
+    .bind(format!("{}:{source_message_id}", adapter.as_str()))
+    .fetch_one(conn)
+    .await?;
+    if answered {
+        return Ok(());
+    }
+    Err(SupervisorError::AnswerReopened {
+        question_id: question_id.to_owned(),
+    })
+}
+
 /// Opens a question again whose answer never became work, once the message that answered it runs
 /// no further turn: its owner may answer it again instead of being refused as stale. An answer
 /// that led to a further question (asked for that message, or in the same thread) went into it and
@@ -494,7 +519,8 @@ pub async fn reopen_unsourced(pool: &SqlitePool) -> sqlx::Result<u64> {
 /// The question is marked before its goal is admitted, so a turn may be cut off in between. The
 /// same message (`actor`'s source id and body) then answers it again with the option it took the
 /// first time, and admission, which is keyed by the same source id, admits the goal once. Any
-/// other message is a second answer and gets `None`.
+/// other message is a second answer and gets `None`. The caller names the question to admission
+/// ([`super::AdmitTerms::answers`]), which refuses when a stop opened it again meanwhile.
 pub async fn answer_question(
     pool: &SqlitePool,
     actor: &ActorContext,
