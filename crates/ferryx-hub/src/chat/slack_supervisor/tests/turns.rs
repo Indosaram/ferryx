@@ -797,28 +797,37 @@ async fn a_thread_reply_with_the_question_id_answers_the_threads_question() {
 
 /// Slack runs a cut-off turn again with the same message (`Resume::Slack`). One that stopped
 /// after marking the question answered finishes that answer once, whether it replied to the
-/// question message or in its thread; another message's answer to it stays refused.
+/// question message or in its thread and whether it submits or only asks for its status; another
+/// message's answer to it stays refused.
 #[tokio::test]
 async fn a_slack_answer_cut_off_before_admission_is_finished_once() {
-    for (channel, to_question) in [("D12", true), ("D13", false)] {
+    for (channel, to_question, submits) in [
+        ("D12", true, true),
+        ("D13", false, true),
+        ("D14", true, false),
+        ("D15", false, false),
+    ] {
         let (pool, _, _, _) = multi_project_pool().await;
         let config = slack_config(false);
         let (base, _) = serve_scripted("UBOT", Vec::new()).await;
         let root = "8301.000001";
-        let turn = |ts: &'static str, thread: String, text: &'static str| {
+        let turn = |ts: &'static str, thread: String, text: &'static str, submit: bool| {
             let event = thread_message("UOWNER", channel, ts, &thread, text);
             let admitted = admit(&config, &event, "UBOT", true).unwrap();
-            let fake = FakeConversation::new(&pool, true, "Starting.");
+            let fake = FakeConversation {
+                status: !submit,
+                ..Arc::into_inner(FakeConversation::new(&pool, submit, "Starting.")).unwrap()
+            };
             let (base, pool, config) = (base.clone(), &pool, &config);
             async move {
                 with_test_api(base, "xoxb-test".into(), async {
-                    try_handle(config, pool, &admitted, text, None, fake.as_ref()).await
+                    try_handle(config, pool, &admitted, text, None, &fake).await
                 })
                 .await
                 .expect("supervised")
             }
         };
-        turn("8301.000002", root.to_owned(), "오타 고쳐줘").await;
+        turn("8301.000002", root.to_owned(), "오타 고쳐줘", true).await;
         let (question_id, question_ts): (String, String) = sqlx::query_as(
             "SELECT question_id, question_message_ts FROM supervisor_questions WHERE status = 'open'",
         )
@@ -849,12 +858,12 @@ async fn a_slack_answer_cut_off_before_admission_is_finished_once() {
         assert_eq!(goals(&pool).await, 0);
 
         if to_question {
-            let other = turn("8301.000004", thread.clone(), "2").await;
+            let other = turn("8301.000004", thread.clone(), "2", true).await;
             assert!(other.contains("SUPERVISOR_QUESTION_INVALID"), "{other}");
             assert_eq!(goals(&pool).await, 0);
         }
         for _ in 0..2 {
-            let text = turn("8301.000003", thread.clone(), "1").await;
+            let text = turn("8301.000003", thread.clone(), "1", submits).await;
             assert!(!text.contains("SUPERVISOR_QUESTION_INVALID"), "{text}");
             assert_eq!(goals(&pool).await, 1, "{text}");
         }

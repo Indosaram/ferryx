@@ -118,12 +118,14 @@ impl WorkToolHandler for SlackWorkTools {
             }
         }
         // A question this message answered before it admitted anything is finished by the first
-        // submit of its next run; every other call of the turn stands on its own.
+        // call of its next run, whatever tool it is, as the first run answered it. Once a turn
+        // tried and was refused, only a submit tries again; every later call stands on its own.
         let question = match questions::answered_by(&self.pool, &actor).await {
             Ok(Some(question_id)) => {
                 let mut unfinished = false;
                 update_record(&request.scope, turn, |record| {
-                    unfinished = submits && record.outcomes.is_empty();
+                    unfinished =
+                        record.outcomes.is_empty() && (submits || record.rejected.is_empty());
                 });
                 Ok(unfinished.then(|| (question_id, actor.source_body.clone(), true)))
             }

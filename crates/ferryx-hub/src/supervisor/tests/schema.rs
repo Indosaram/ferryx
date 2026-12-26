@@ -3788,6 +3788,84 @@ async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing(
     );
 }
 
+/// Migration 0946 opens again a question an older build marked answered in a turn that was cut off
+/// before its goal: that turn runs again and answers it. An answer whose message is settled, or
+/// that a goal followed, stays given.
+#[tokio::test]
+async fn only_an_answer_cut_off_before_its_goal_is_open_again_after_0946() {
+    let pool = bare_memory_pool().await;
+    Migrator::new(SchemaUpTo(945))
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let fixture = fixture_on(pool).await;
+    let pool = &fixture.pool;
+    // The goal of the first answer; the other two came after it.
+    admit(&fixture, "goal-of-c1").await;
+    let now = Utc::now();
+    let before = now - chrono::Duration::hours(1);
+    let after = now + chrono::Duration::minutes(1);
+    let rows = [
+        ("C1", before, "running", None),
+        ("C2", after, "answered", Some(after.to_rfc3339())),
+        ("C3", after, "running", None),
+    ];
+    for (channel, answered_at, turn_status, settled_at) in rows {
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal,
+                    adapter, conversation_id, channel_id, missing, options_json, draft_json,
+                    status, created_at, answered_at)
+             VALUES(?, ?, ?, 'telegram', ?, ?, 'project', '[]', '{}', 'answered', ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&fixture.identity.supervisor_id)
+        .bind(OWNER)
+        .bind(channel)
+        .bind(channel)
+        .bind((before - chrono::Duration::minutes(2)).to_rfc3339())
+        .bind(answered_at.to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+        let admitted_at = (before - chrono::Duration::minutes(1)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO owner_answer_obligations(adapter, conversation_id, source_message_id,
+                    channel_id, turn_status, admitted_at, answered_at, resume_json, retry_at)
+             VALUES('telegram', ?, ?, ?, ?, ?, ?, '{}', ?)",
+        )
+        .bind(channel)
+        .bind(format!("{channel}:5"))
+        .bind(channel)
+        .bind(turn_status)
+        .bind(&admitted_at)
+        .bind(settled_at)
+        .bind(&admitted_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    crate::storage::migrate(pool).await.unwrap();
+
+    let questions: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT channel_id, status, answered_at IS NULL FROM supervisor_questions
+          ORDER BY channel_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        questions,
+        [
+            ("C1".to_owned(), "answered".to_owned(), false),
+            ("C2".to_owned(), "answered".to_owned(), false),
+            ("C3".to_owned(), "open".to_owned(), true),
+        ]
+    );
+}
+
 /// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0946+`) and
 /// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
 /// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.

@@ -38,6 +38,8 @@ fn older_capabilities() -> Vec<String> {
 struct FakeConversation {
     tools: SlackWorkTools,
     submit: bool,
+    /// Whether a turn asks for its own status, before any submit.
+    status: bool,
     /// What the engine advertised at its handshake: an older, non-correcting engine's set
     /// unless the test builds a [`Self::correcting`] one.
     capabilities: Vec<String>,
@@ -61,6 +63,7 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit,
+            status: false,
             capabilities: older_capabilities(),
             reply: reply.into(),
             fail: AtomicBool::new(false),
@@ -91,6 +94,7 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
+            status: false,
             capabilities: older_capabilities(),
             reply: String::new(),
             fail: AtomicBool::new(false),
@@ -111,6 +115,7 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
+            status: false,
             capabilities: older_capabilities(),
             reply: String::new(),
             fail: AtomicBool::new(false),
@@ -155,6 +160,18 @@ impl SupervisorConversation for FakeConversation {
         if let Some(started) = &self.block {
             started.notify_one();
             std::future::pending::<()>().await;
+        }
+        if self.status {
+            self.tools
+                .handle(WorkToolRequest {
+                    engine_corrects: crate::meta::mhc_profile::engine_corrects(&self.capabilities),
+                    request_id: "req-0".into(),
+                    scope: scope.clone(),
+                    turn: Some(turn),
+                    call: WorkToolCall::Status { goal_id: None },
+                })
+                .await
+                .map_err(|rejection| rejection.message)?;
         }
         if self.submit {
             self.tools
