@@ -1,5 +1,7 @@
 // Settings QA harness: SettingsDialog + every section over mocked IPC.
 // Query params: section (default general), theme=light|dark (default dark).
+// Vault: section=vault, vault=empty for a new vault, approval=http,exec,need for waiting requests,
+// phone=1 (accepted) or phone=setup for the approval card a phone shows.
 import { mockIPC } from "@tauri-apps/api/mocks";
 import React, { useEffect } from "react";
 import ReactDOM from "react-dom/client";
@@ -9,6 +11,9 @@ import "../settings-runtime.css";
 import { applyAppearanceSettings, loadAppearanceSettings } from "../lib/appearanceSettings";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
 import { SettingsDialog } from "../components/SettingsDialog";
+import { VaultApprovalCard } from "../components/VaultApprovalCard";
+import { PhoneVaultApprovals } from "../remote/vault/PhoneVaultApprovals";
+import { QA_VAULT_ITEMS, qaApprovals, qaVaultOwnerOp } from "./vaultQaMock";
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
@@ -23,8 +28,17 @@ document.documentElement.dataset.theme = theme;
 window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
 applyAppearanceSettings(loadAppearanceSettings());
 
-mockIPC((cmd) => {
+const approval = params.get("approval");
+const phone = params.get("phone");
+
+mockIPC((cmd, args) => {
   switch (cmd) {
+    case "cmd_vault_status":
+      return { ready: true };
+    case "cmd_vault_owner_op":
+      return qaVaultOwnerOp((args as { op: { method: string } }).op, approval, params.get("vault") === "empty");
+    case "vault_approver_create":
+      return { id: "phone-1", publicKey: "qa" };
     case "get_terminal_settings":
     case "get_terminal_native_preferences":
       return { fontFamily: null, fontSize: null, macosOptionAsAlt: null, shell: null, scrollback: null, scrollbackCompression: null, source: "builtin", status: "none", sourcePath: null };
@@ -54,17 +68,32 @@ mockIPC((cmd) => {
   }
 });
 
+/** The connected computer, as the phone reaches it. */
+async function phoneRequest(path: string): Promise<Response> {
+  return Response.json(
+    path.endsWith("/approvals")
+      ? { approvals: qaApprovals(approval).map((entry) => JSON.stringify(entry)), items: QA_VAULT_ITEMS, approvers: ["phone-1"] }
+      : { code: "K7QM-24TX" },
+  );
+}
+if (phone === "1") window.localStorage.setItem("ferryx.vaultApprover", JSON.stringify({ id: "phone-1", publicKey: "qa" }));
+if (phone === "setup") window.localStorage.removeItem("ferryx.vaultApprover");
+
 function Harness() {
   useEffect(() => {
     document.documentElement.dataset.qaReady = "true";
     return () => { delete document.documentElement.dataset.qaReady; };
   }, []);
+  if (phone) return <PhoneVaultApprovals request={phoneRequest} hostLabel="MacBook Pro" />;
   return (
-    <SettingsDialog
-      open
-      onClose={() => {}}
-      initialSection={section as Parameters<typeof SettingsDialog>[0]["initialSection"]}
-    />
+    <>
+      {approval ? <VaultApprovalCard /> : null}
+      <SettingsDialog
+        open
+        onClose={() => {}}
+        initialSection={section as Parameters<typeof SettingsDialog>[0]["initialSection"]}
+      />
+    </>
   );
 }
 
