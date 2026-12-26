@@ -445,7 +445,8 @@ pub async fn release_summary_budget(
     Ok(())
 }
 
-/// Records an offer and returns whether this offer fenced the session. Uses one write
+/// Records an offer and returns whether this offer fenced the session, which one more on a
+/// fenced session does not. Uses one write
 /// transaction and `INSERT OR IGNORE`, so a replay or two processes recording the same event
 /// cannot double-count.
 pub async fn record_offer(
@@ -492,7 +493,7 @@ pub async fn record_offer(
     .bind(now_ms - FENCE_WINDOW_MS)
     .fetch_all(&mut *tx)
     .await?;
-    let fenced = fence_after(&times, Some(now_ms));
+    let fenced = !is_fenced(&mut tx, session).await? && fence_after(&times, Some(now_ms));
     let reason = if fenced { refusal.as_str() } else { "" };
     sqlx::query(
         "INSERT INTO spend_guard_sessions(session_key, fenced, reason, updated_at_ms)
@@ -508,14 +509,25 @@ pub async fn record_offer(
     Ok(fenced)
 }
 
-/// Fences a session before the next provider request. Idempotent: a second overage signal keeps
-/// the first reason and does not raise a second notice.
+async fn is_fenced(conn: &mut sqlx::SqliteConnection, session: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM spend_guard_sessions WHERE session_key = ? AND fenced = 1)",
+    )
+    .bind(session)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Fences a session before the next provider request and returns whether it was not fenced yet.
+/// Idempotent: a second overage signal keeps the first reason.
 pub async fn fence_overage(
     pool: &SqlitePool,
     session: &str,
     reason: &str,
     now_ms: i64,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut tx = pool.begin_write().await?;
+    let new = !is_fenced(&mut tx, session).await?;
     sqlx::query(
         "INSERT INTO spend_guard_sessions(session_key, fenced, reason, overage, updated_at_ms)
          VALUES(?,1,?,1,?) ON CONFLICT(session_key) DO UPDATE SET fenced = 1, overage = 1,
@@ -524,8 +536,9 @@ pub async fn fence_overage(
            updated_at_ms = excluded.updated_at_ms",
     )
     .bind(session).bind(reason).bind(now_ms)
-    .execute(pool).await?;
-    Ok(())
+    .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(new)
 }
 
 /// Checks a session before a provider request. Both an overage fence and an offer fence stop the
@@ -680,7 +693,10 @@ pub async fn set_pinned_model(pool: &SqlitePool, lane: &str, model: Option<&str>
 
 const HARNESS_SESSION: &str = "harness:";
 /// `hub_meta` key prefix of a line for the owner; the value is emptied once its message is
-/// delivered or the holder took it.
+/// delivered. The rest of the key names the one event the line tells of, on every computer: a line
+/// is told once by its key, however often its words were sent before. A standby offers its lines to
+/// whichever computer holds the bot until that one says they are delivered, so a holder that is
+/// lost with a line loses nothing.
 const NOTICE_PREFIX: &str = "spend_notice:";
 /// `hub_meta` key prefix of the outbox row a line waits in, kept until the line is emptied: the
 /// row's id, negative while a standby has withdrawn it ([`withdraw_notices`]).
@@ -834,8 +850,9 @@ pub async fn observe_failure(
         return Ok(());
     };
     let session = harness_session(harness);
-    if guard_request(pool, &session).await.allow() {
-        fence_overage(pool, &session, reason, now).await?;
+    if guard_request(pool, &session).await.allow()
+        && fence_overage(pool, &session, reason, now).await?
+    {
         tell_fenced(pool, harness, reason, now).await?;
     }
     Ok(())
@@ -961,8 +978,9 @@ pub(crate) async fn tell_job_cut_short(
 }
 
 /// Takes the lines for the owner along from this machine's replaced database, attached as `other`,
-/// at a take-over; those already sent too, so that none is sent again. A line that is still in the
-/// outbox there is sent from here. A fence stays behind with its line.
+/// at a take-over; those already delivered too, so that none is sent again, not even one that still
+/// waits in the outbox here. A line that is still in the outbox there is sent from here. A fence
+/// stays behind with its line.
 pub(crate) async fn carry_notices(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     let queued: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM other.hub_meta WHERE key LIKE ?)")
@@ -971,27 +989,49 @@ pub(crate) async fn carry_notices(conn: &mut sqlx::SqliteConnection) -> Result<(
             .await?;
     if queued {
         sqlx::query(&format!(
-            "INSERT OR IGNORE INTO main.hub_meta(key, value)
+            "INSERT INTO main.hub_meta(key, value)
              SELECT ? || substr(p.key, ?), '' FROM other.hub_meta p
                LEFT JOIN other.chat_outbox o ON o.id = CAST(p.value AS INTEGER)
-              WHERE p.key LIKE ? AND p.key NOT LIKE ? AND CAST(p.value AS INTEGER) > 0
-                AND {POST_OVER}"
+              WHERE p.key LIKE ? AND CAST(p.value AS INTEGER) > 0 AND {POST_OVER}
+             ON CONFLICT(key) DO UPDATE SET value = ''"
         ))
         .bind(NOTICE_PREFIX)
         .bind(after(NOTICE_POST_PREFIX))
         .bind(format!("{NOTICE_POST_PREFIX}%"))
-        .bind(format!("{NOTICE_POST_PREFIX}{FENCE_NOTICE}%"))
         .execute(&mut *conn)
         .await?;
     }
     sqlx::query(
-        "INSERT OR IGNORE INTO main.hub_meta(key, value)
-         SELECT key, value FROM other.hub_meta WHERE key LIKE ? AND key NOT LIKE ?",
+        "INSERT INTO main.hub_meta(key, value)
+         SELECT key, value FROM other.hub_meta
+          WHERE key LIKE ? AND (value = '' OR key NOT LIKE ?)
+         ON CONFLICT(key) DO UPDATE SET value = '' WHERE excluded.value = ''",
     )
     .bind(format!("{NOTICE_PREFIX}%"))
     .bind(format!("{NOTICE_PREFIX}{FENCE_NOTICE}%"))
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    let queued_here: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT substr(p.key, ?1), CAST(p.value AS INTEGER) FROM main.hub_meta p
+           JOIN main.hub_meta l ON l.key = ?2 || substr(p.key, ?1)
+          WHERE p.key LIKE ?3 AND l.value = ''",
+    )
+    .bind(after(NOTICE_POST_PREFIX))
+    .bind(NOTICE_PREFIX)
+    .bind(format!("{NOTICE_POST_PREFIX}%"))
+    .fetch_all(&mut *conn)
+    .await?;
+    for (key, id) in queued_here {
+        sqlx::query(
+            "UPDATE main.chat_outbox SET cancelled_at = ?
+              WHERE id = ? AND delivered_at IS NULL AND cancelled_at IS NULL",
+        )
+        .bind(crate::storage::now_rfc3339())
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+        empty_line(conn, &key).await?;
+    }
     Ok(())
 }
 
@@ -1000,7 +1040,7 @@ fn after(prefix: &str) -> i64 {
     prefix.len() as i64 + 1
 }
 
-/// The lines that are neither sent nor in the outbox, as `(key, text)`.
+/// The lines that are neither delivered nor in the outbox here, as `(key, text)`.
 pub async fn waiting_notices(pool: &SqlitePool) -> Result<Vec<(String, String)>> {
     Ok(sqlx::query_as(
         "SELECT substr(l.key, ?1), l.value FROM hub_meta l
@@ -1016,7 +1056,7 @@ pub async fn waiting_notices(pool: &SqlitePool) -> Result<Vec<(String, String)>>
     .await?)
 }
 
-/// Records that the owner reads the line under `key` without this hub: the holder took it.
+/// Records that the line under `key` is delivered: the holder said so.
 pub async fn notice_sent(pool: &SqlitePool, key: &str) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     empty_line(&mut tx, key).await?;
@@ -1076,21 +1116,25 @@ pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usiz
         }
         sent += 1;
         if let Some(withdrawn) = post {
-            // The gate knows the text by now, so its own row goes back to the outbox's retry.
+            // Its own row goes back to the outbox's retry.
             if requeue(&mut tx, -withdrawn).await? {
                 set_post(&mut tx, &key, -withdrawn).await?;
                 tx.commit().await?;
                 continue;
             }
         }
+        // The line's key says whether it was told. The gate would go by the words, which another
+        // event may share, so each report is a new state to it; the owner's rules still apply.
         let mut report = crate::owner_alert::hub_report(&text);
+        report.state_hash = crate::report_gate::state_hash(&report.id);
+        report.repeat_by_text = false;
         // Of this kind the gate withholds none for the language of the error it quotes.
         report.salience = crate::report_gate::Salience::Decision;
         let (_, queued) =
             crate::report_gate::queue_in(&mut tx, owner_session, &report, false).await?;
         match queued {
             Some(id) => set_post(&mut tx, &key, id).await?,
-            // The gate withholds it: the owner has read the same, or a rule of his mutes it.
+            // A rule of the owner's mutes it or puts it in his digest.
             None => empty_line(&mut tx, &key).await?,
         }
         tx.commit().await?;
@@ -1161,8 +1205,9 @@ async fn requeue(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<bool> {
 }
 
 /// Keeps a line standby `machine` has for the owner under the standby's own `key`: one offered
-/// again is not said again. A fence it tells of is one the owner's "resume" here lifts.
-pub async fn take_notice(pool: &SqlitePool, machine: &str, key: &str, text: &str) -> Result<()> {
+/// again is not said again. Returns whether it is delivered; until then the standby keeps it too.
+/// A fence it tells of is one the owner's "resume" here lifts.
+pub async fn take_notice(pool: &SqlitePool, machine: &str, key: &str, text: &str) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
     let new = keep_line(&mut tx, key, text).await?;
     let fenced_at = key
@@ -1179,8 +1224,12 @@ pub async fn take_notice(pool: &SqlitePool, machine: &str, key: &str, text: &str
         .execute(&mut *tx)
         .await?;
     }
+    let delivered: bool = sqlx::query_scalar("SELECT value = '' FROM hub_meta WHERE key = ?")
+        .bind(format!("{NOTICE_PREFIX}{key}"))
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(delivered)
 }
 
 /// Whether any harness is fenced, here or on a standby that reported it.
@@ -1362,6 +1411,11 @@ mod tests {
                 reason: "credit purchase offer fence"
             }
         );
+        // One more offer finds it fenced: the owner is not told of a second fence.
+        let further = offer_id(&dialog("4"));
+        let credit = Refusal::CreditPurchase;
+        let again = record_offer(&pool, "session-1", credit, further.as_deref(), "", t + 4);
+        assert!(!again.await.unwrap());
         // A replay of the third offer is not a fourth.
         let replay = dialog("3");
         let identity = offer_id(&replay);
@@ -1382,8 +1436,8 @@ mod tests {
     async fn overage_fences_before_the_next_request_and_is_idempotent() {
         let pool = crate::storage::memory().await.unwrap();
         assert!(guard_request(&pool, "s").await.allow());
-        fence_overage(&pool, "s", "overage", 10).await.unwrap();
-        fence_overage(&pool, "s", "overage", 20).await.unwrap();
+        assert!(fence_overage(&pool, "s", "overage", 10).await.unwrap());
+        assert!(!fence_overage(&pool, "s", "overage", 20).await.unwrap());
         assert_eq!(
             guard_request(&pool, "s").await,
             Guard::Fenced {
@@ -1468,6 +1522,65 @@ mod tests {
         assert!(waiting_notices(&pool).await.unwrap().is_empty());
         assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 0);
         assert_eq!(live().await, 1);
+    }
+
+    /// Two events are told in the same words, whether the first message is delivered yet or not:
+    /// two runs cut short, two fences of a harness, two resumes that did not count. Each event is
+    /// told once.
+    #[tokio::test]
+    async fn two_events_with_the_same_words_are_both_told() {
+        for deliver_first in [false, true] {
+            let pool = crate::storage::memory().await.unwrap();
+            let queued = async || {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            };
+            for event in [1, 2, 2] {
+                let run = format!("run-{event}");
+                tell_job_cut_short(&pool, "digest", &run, "out of quota")
+                    .await
+                    .unwrap();
+                tell_fenced(&pool, "omo", "overage", event).await.unwrap();
+                let mut conn = pool.acquire().await.unwrap();
+                tell_resume_overruled(&mut conn, &format!("a:{event}"))
+                    .await
+                    .unwrap();
+                drop(conn);
+                send_notices(&pool, "slack:C:U").await.unwrap();
+                assert_eq!(queued().await, event * 3);
+                if deliver_first {
+                    sqlx::query("UPDATE chat_outbox SET delivered_at = ?")
+                        .bind(crate::storage::now_rfc3339())
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// The withdrawn message of a line may be pruned before this computer holds the bot again: the
+    /// line is queued anew.
+    #[tokio::test]
+    async fn a_line_whose_withdrawn_message_was_pruned_is_still_sent() {
+        let pool = crate::storage::memory().await.unwrap();
+        tell_job_cut_short(&pool, "digest", "run-1", "out of quota")
+            .await
+            .unwrap();
+        send_notices(&pool, "slack:C:U").await.unwrap();
+        assert!(!withdraw_notices(&pool).await.unwrap());
+        sqlx::query("DELETE FROM chat_outbox")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 1);
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 1);
     }
 
     /// A line that is being posted, or whose post has no known outcome, is not handed on.

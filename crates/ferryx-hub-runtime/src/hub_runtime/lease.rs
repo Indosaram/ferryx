@@ -1391,6 +1391,7 @@ pub async fn apply_observation(
 }
 
 /// Keeps a line standby `machine_id` has for the owner, posted once by this holder's own outbox.
+/// The answer says whether it is delivered.
 async fn take_owner_notice(
     pool: &ferryx_hub::goals::SqlitePool,
     machine_id: &str,
@@ -1404,10 +1405,10 @@ async fn take_owner_notice(
             "observation: an owner notice needs key and text",
         ));
     };
-    ferryx_hub::spend_guard::take_notice(pool, machine_id, key, line)
+    let delivered = ferryx_hub::spend_guard::take_notice(pool, machine_id, key, line)
         .await
         .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
-    Ok(json!({ "ok": true }))
+    Ok(json!({ "ok": true, "delivered": delivered }))
 }
 
 /// Takes the stop or resume a standby has for this holder.

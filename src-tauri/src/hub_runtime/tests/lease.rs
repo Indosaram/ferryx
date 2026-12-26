@@ -470,7 +470,7 @@ async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
         let answer = apply_observation(standby, &[], notice.clone())
             .await
             .unwrap();
-        assert_eq!(answer, json!({"ok": true}));
+        assert_eq!(answer, json!({"ok": true, "delivered": false}));
     }
     let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
         .await
@@ -481,6 +481,11 @@ async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
     assert!(ferryx_hub::spend_guard::harness_fenced(&pool)
         .await
         .unwrap());
+    ferryx_hub::spend_guard::notice_sent(&pool, "fence:omo:1000")
+        .await
+        .unwrap();
+    let answer = apply_observation(standby, &[], notice).await.unwrap();
+    assert_eq!(answer, json!({"ok": true, "delivered": true}));
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
 }

@@ -1407,6 +1407,86 @@ mod tests {
         crate::storage::close_fully(&live).await;
     }
 
+    /// Marks every message queued in `pool` delivered.
+    async fn deliver_all(pool: &SqlitePool) {
+        sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE cancelled_at IS NULL")
+            .bind(T2)
+            .execute(pool)
+            .await
+            .unwrap();
+        crate::spend_guard::send_notices(pool, "slack:C:U")
+            .await
+            .unwrap();
+    }
+
+    async fn queued(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE cancelled_at IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The holder is lost after it took a standby's line and before it posted it. The standby takes
+    /// over from an older checkpoint and sends the line; the lost holder, back as a standby, offers
+    /// the same line and it is not sent again.
+    #[tokio::test]
+    async fn a_line_handed_to_a_lost_holder_is_sent_by_the_take_over_once() {
+        use crate::spend_guard::{send_notices, take_notice, tell_job_cut_short, waiting_notices};
+        let dir = ScratchDir::new();
+        let (standby, standby_path) = file_db(&dir.0, "standby.sqlite").await;
+        let (lost, _) = file_db(&dir.0, "lost.sqlite").await;
+        tell_job_cut_short(&standby, "digest", "r", "out of quota")
+            .await
+            .unwrap();
+        for (key, text) in waiting_notices(&standby).await.unwrap() {
+            assert!(!take_notice(&lost, "m-s", &key, &text).await.unwrap());
+        }
+        crate::storage::close_fully(&standby).await;
+
+        let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+        settle_opened(&live, Some(&standby_path), &Pinning::of(Some("m-s")))
+            .await
+            .unwrap();
+        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 1);
+        let offered = waiting_notices(&lost).await.unwrap();
+        assert_eq!(offered.len(), 1);
+        let (key, text) = &offered[0];
+        assert!(!take_notice(&live, "m-h", key, text).await.unwrap());
+        deliver_all(&live).await;
+        // The answer that says so may be lost: the next one says it again.
+        for _ in 0..2 {
+            assert!(take_notice(&live, "m-h", key, text).await.unwrap());
+            assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 0);
+        }
+        assert_eq!(queued(&live).await, 1);
+        crate::storage::close_fully(&live).await;
+        crate::storage::close_fully(&lost).await;
+    }
+
+    /// The holder said a line is delivered and is lost; its last checkpoint still has the line in
+    /// the outbox. The standby that takes over from it does not send the line again.
+    #[tokio::test]
+    async fn a_line_known_to_be_delivered_is_not_sent_from_an_older_checkpoint() {
+        use crate::spend_guard::{notice_sent, send_notices, take_notice, waiting_notices};
+        let dir = ScratchDir::new();
+        let (standby, standby_path) = file_db(&dir.0, "standby.sqlite").await;
+        let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+        for key in ["cut-job:digest:r", "fence:omo:1000"] {
+            take_notice(&standby, "m-s", key, key).await.unwrap();
+            notice_sent(&standby, key).await.unwrap();
+            take_notice(&live, "m-s", key, key).await.unwrap();
+        }
+        crate::storage::close_fully(&standby).await;
+        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 2);
+        settle_opened(&live, Some(&standby_path), &Pinning::of(Some("m-s")))
+            .await
+            .unwrap();
+        assert_eq!(queued(&live).await, 0);
+        assert!(waiting_notices(&live).await.unwrap().is_empty());
+        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 0);
+        crate::storage::close_fully(&live).await;
+    }
+
     /// After a take-over this machine counts its decisions under its own name still, not under the
     /// one of the holder whose database it runs on.
     #[tokio::test]

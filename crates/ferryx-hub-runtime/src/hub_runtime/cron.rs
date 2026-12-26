@@ -707,8 +707,9 @@ async fn send_held_notices(pool: &ferryx_hub::goals::SqlitePool) {
 
 /// Hands the lines this standby keeps for the owner to `holder`, which posts each once however
 /// often it is offered; also those this computer queued while it held the bot and did not post.
-/// Returns whether some are left: the holder is out of reach, or older than this observation, or a
-/// post is still under way here.
+/// Each stays here until `holder` says it is delivered, for a holder that is lost before that.
+/// Returns whether some are left: not delivered yet, the holder is out of reach or does not say
+/// (an older build), or a post is still under way here.
 async fn forward_notices(
     pool: &ferryx_hub::goals::SqlitePool,
     link: &holder_link::HolderLink,
@@ -716,16 +717,17 @@ async fn forward_notices(
     hosts: &dyn holder_link::PairedHosts,
     account: &dyn holder_link::AccountGrants,
 ) -> ferryx_hub::Result<bool> {
-    let posting = ferryx_hub::spend_guard::withdraw_notices(pool).await?;
+    let mut left = ferryx_hub::spend_guard::withdraw_notices(pool).await?;
     for (key, text) in ferryx_hub::spend_guard::waiting_notices(pool).await? {
         let notice = json!({ "kind": "ownerNotice", "key": key, "text": text });
         match link
             .forward(holder, hosts, account, holder_observe(notice))
             .await
         {
-            Ok(answer) if answer["ok"] == true => {
+            Ok(answer) if answer["delivered"] == true => {
                 ferryx_hub::spend_guard::notice_sent(pool, &key).await?;
             }
+            Ok(answer) if answer["ok"] == true => left = true,
             Ok(_) => return Ok(true),
             Err(error) => {
                 tracing::debug!(code = %error.code, "the holder did not take an owner notice");
@@ -733,10 +735,10 @@ async fn forward_notices(
             }
         }
     }
-    Ok(posting)
+    Ok(left)
 }
 
-/// Forwards the waiting lines of a standby until the holder has them all, then never returns.
+/// Forwards the lines of a standby until the holder delivered them all, then never returns.
 async fn keep_forwarding_notices(pool: &ferryx_hub::goals::SqlitePool) {
     while let Some(holder) = current_holder() {
         let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
@@ -1048,16 +1050,16 @@ mod notice_tests {
     use super::holder_link::tests::{holder, host, FakeAccount, FakeHosts};
     use super::*;
 
-    /// A line stays until the holder took it, and is offered to it no more after that; also one
-    /// that waits in the outbox from when this computer held the bot.
+    /// A line stays until the holder delivered it, and is offered to it no more after that; also
+    /// one that waits in the outbox from when this computer held the bot.
     #[tokio::test]
-    async fn a_standby_offers_its_lines_until_the_holder_has_them() {
+    async fn a_standby_offers_its_lines_until_the_holder_delivered_them() {
         for queued in [false, true] {
-            offers_its_line_until_the_holder_has_it(queued).await;
+            offers_its_line_until_the_holder_delivered_it(queued).await;
         }
     }
 
-    async fn offers_its_line_until_the_holder_has_it(queued: bool) {
+    async fn offers_its_line_until_the_holder_delivered_it(queued: bool) {
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::spend_guard::tell_job_held(&pool, "digest", "over the limit")
             .await
@@ -1077,11 +1079,17 @@ mod notice_tests {
         hosts
             .refuse_sends
             .store(1, std::sync::atomic::Ordering::SeqCst);
+        // Refused, taken by an older build, taken, delivered.
+        hosts.replies.lock().extend([
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "ok": true, "delivered": false })),
+            Ok(json!({ "ok": true, "delivered": true })),
+        ]);
         let account = FakeAccount {
             session: false,
             grants: parking_lot::Mutex::new(Vec::new()),
         };
-        for left in [true, false, false] {
+        for left in [true, true, true, false, false] {
             let forwarded = forward_notices(&pool, &link, &holder(), &hosts, &account).await;
             assert_eq!(forwarded.unwrap(), left);
             let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
@@ -1089,7 +1097,7 @@ mod notice_tests {
                 .unwrap();
             assert_eq!(!waiting.is_empty(), left);
         }
-        assert_eq!(hosts.sent.lock().len(), 1);
+        assert_eq!(hosts.sent.lock().len(), 3);
     }
 }
 
