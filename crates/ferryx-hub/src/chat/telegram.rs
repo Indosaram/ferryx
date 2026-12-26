@@ -4144,8 +4144,8 @@ pub(crate) mod stub_tests {
         let posted = second.unwrap().unwrap();
         assert_eq!(
             posted.ts.as_deref(),
-            Some("501"),
-            "the receipt names part 1"
+            Some("123456:501"),
+            "the receipt names part 1 and the bot that sent it"
         );
         let sent = calls_of(&calls, "sendMessage");
         let heads: Vec<(char, usize)> = sent
