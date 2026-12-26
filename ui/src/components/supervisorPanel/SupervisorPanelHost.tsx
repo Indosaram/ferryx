@@ -91,8 +91,8 @@ export type SupervisorPanelHostProps = {
   visible?: boolean;
   /** The hub state of the bot shown; the default follows the bot this daemon hosts. */
   store?: SupervisorStore;
-  /** The bot shown, when it is named: `heldBy` is the other machine whose panel is read, `holderId` the machine the bot list says holds it. */
-  bot?: { readonly name: string; readonly heldBy: string | null; readonly holderId?: string };
+  /** The bot shown, when it is named: `heldBy` is the other machine whose panel is read, `holderId` the machine the bot list says holds it, `hereId` this computer. */
+  bot?: { readonly name: string; readonly heldBy: string | null; readonly holderId?: string; readonly hereId?: string | null };
   /** The bot switcher, drawn beside the title. */
   switcher?: ReactNode;
   /** Desktop dedicated Supervisor rail tab uses the full 2-column workspace layout; sidebar stays compact. */
@@ -561,8 +561,12 @@ export function SupervisorPanelHost({
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
   // The hub's own word on the holder lands after the first draw, so a named bot goes by the bot list
-  // until then. A bot held elsewhere has no hub here.
-  const serving = (bot?.heldBy ? (bot.holderId ?? bot.heldBy) : (holderMachineId ?? bot?.holderId)) ?? null;
+  // until then. A hub that holds the bot itself names no holder: it is this computer, whatever the
+  // list still says. A bot held elsewhere has no hub here.
+  const heldHere = Boolean(hub.hub.role) && !isStandbyRole(hub.hub.role);
+  const serving = bot?.heldBy
+    ? (bot.holderId ?? bot.heldBy)
+    : (holderMachineId ?? (heldHere ? (bot?.hereId ?? 'here') : (bot?.holderId ?? null)));
   useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
 
   if (layout === 'workspace') {
