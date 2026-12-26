@@ -372,6 +372,12 @@ pub trait ChannelAdapter: Send + Sync {
         None
     }
 
+    /// Whether `chat` is a direct message whose messages can have threads below them.
+    fn is_direct(&self, chat: &str) -> bool {
+        let _ = chat;
+        false
+    }
+
     /// Runs again an owner turn that failed or was cut off, from the `data` it stored as
     /// [`crate::supervisor::obligations::Resume::Messenger`].
     async fn resume(&self, pool: &SqlitePool, control: Arc<dyn AgentControl>, data: Value) {

@@ -642,12 +642,12 @@ pub async fn supersede_unfinished(
 pub struct Conversation {
     adapter: ChannelProvider,
     channel_id: String,
-    /// The Slack thread, empty in a direct message ([`Conversation::slack`]); no other channel
-    /// has threads.
+    /// The thread, empty in a direct message ([`Conversation::threaded`]) and in a channel without
+    /// threads.
     thread_id: String,
-    /// The key a Slack question asked in exactly this place is stored under, else empty.
+    /// The key a threaded chat's question asked in exactly this place is stored under, else empty.
     key: String,
-    /// The Slack thread the message itself is in, empty at the top level.
+    /// The thread the message itself is in, empty at the top level.
     place: String,
 }
 
@@ -664,24 +664,30 @@ impl Conversation {
         }
     }
 
-    /// The conversation of the Slack scope `key` in `thread_id` of `channel_id`. The thread
-    /// under a question of a direct message is that direct message: the owner is told to answer
-    /// there, and may as well answer below it. Every other thread is a conversation of its own.
-    pub(crate) async fn slack(
+    /// The conversation of the scope `key` in `thread_id` of `channel_id` of a messenger with
+    /// threads. The thread under a question of a direct message
+    /// ([`crate::chat::adapter::ChannelAdapter::is_direct`]) is that direct message: the owner is
+    /// told to answer there, and may as well answer below it. Every other thread is a
+    /// conversation of its own.
+    pub(crate) async fn threaded(
         pool: &SqlitePool,
         owner: &str,
+        adapter: ChannelProvider,
         key: String,
         channel_id: &str,
         thread_id: &str,
     ) -> Result<Self, AdmissionError> {
-        let asked_in: Option<String> = if channel_id.starts_with('D') && !thread_id.is_empty() {
+        let direct = crate::chat::adapter::adapter_for(adapter.as_str())
+            .is_some_and(|messenger| messenger.is_direct(channel_id));
+        let asked_in: Option<String> = if direct && !thread_id.is_empty() {
             sqlx::query_scalar(
                 "SELECT thread_id FROM supervisor_questions
-                  WHERE owner_principal = ? AND adapter = 'slack' AND channel_id = ?
+                  WHERE owner_principal = ? AND adapter = ? AND channel_id = ?
                     AND question_message_ts = ?
                   ORDER BY rowid DESC LIMIT 1",
             )
             .bind(owner)
+            .bind(adapter.as_str())
             .bind(channel_id)
             .bind(thread_id)
             .fetch_optional(pool)
@@ -690,7 +696,7 @@ impl Conversation {
             None
         };
         Ok(Self {
-            adapter: ChannelProvider::SLACK,
+            adapter,
             channel_id: channel_id.to_owned(),
             thread_id: asked_in.unwrap_or_else(|| thread_id.to_owned()),
             key,
@@ -817,7 +823,7 @@ const ASKED: &str = "SELECT question_id, missing, status, options_json, recommen
      FROM supervisor_questions";
 
 /// The newest question of `conversation` that `actor`'s own message did not ask, or with `open` the
-/// newest open one; with `here` only one asked in exactly this Slack thread.
+/// newest open one; with `here` only one asked in exactly this thread.
 async fn newest(
     pool: &SqlitePool,
     actor: &ActorContext,
@@ -869,7 +875,7 @@ async fn current(
 
 /// The question `actor`'s message answers in `conversation`, by the rule of this module: the one
 /// `reference` or an id in its text names, else, with `unnamed`, the newest open one whose option
-/// its words pick. In a Slack thread below a question, a newer question asked in that thread is
+/// its words pick. In a thread below a question, a newer question asked in that thread is
 /// the one its owner read last, so it goes before the question on top, and a bare number answers
 /// neither once the supervisor said something else in the thread.
 pub async fn bind(

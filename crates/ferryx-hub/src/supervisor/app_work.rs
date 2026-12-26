@@ -295,8 +295,10 @@ impl AppWorkTools {
         let origin = self.runtime.turns().origin(turn);
         match (origin.thread, origin.conversation_id) {
             (Some((channel, thread)), Some(key)) => {
-                let owner = &actor.principal;
-                questions::Conversation::slack(&self.pool, owner, key, &channel, &thread).await
+                let (pool, owner) = (&self.pool, &actor.principal);
+                let adapter = self.channel.adapter;
+                questions::Conversation::threaded(pool, owner, adapter, key, &channel, &thread)
+                    .await
             }
             _ => Ok(questions::Conversation::channel(
                 self.channel.adapter,
