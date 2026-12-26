@@ -993,6 +993,7 @@ impl AppConversation for SubmittingApp {
 #[tokio::test]
 async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
     use crate::supervisor::app_work::AppWorkTools;
+    use crate::supervisor::owner_commands::PASS_BEFORE_REPLY;
     use crate::supervisor::system_work::tests::{open_questions, two_host_pool};
     for end in [AppTurnEnd::Stopped, AppTurnEnd::Failed] {
         let stop = end == AppTurnEnd::Stopped;
@@ -1024,7 +1025,10 @@ async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
                     append(&pool, Role::Supervisor, "All quiet.", &[], "report", 2)
                         .await
                         .unwrap();
-                    return converse_at(&pool, &quiet, &stopping, 3).await.unwrap();
+                    // A pass just before that reply is written leaves it to the reply.
+                    let said = converse_at(&pool, &quiet, &stopping, 3);
+                    let said = PASS_BEFORE_REPLY.scope((), said);
+                    return said.await.unwrap();
                 }
                 Value::Null
             });

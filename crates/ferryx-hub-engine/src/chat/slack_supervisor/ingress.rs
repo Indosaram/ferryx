@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use crate::chat::owner_turn::{Ended, Exchange, Failure, OwnerMessage, Reply, TurnContext};
 use crate::chat::report_claims::{self, ExtractedClaim};
 use crate::chat::slack_turn::{reply_session, say};
+use crate::chat::turns::CommandReply;
 use crate::supervisor::app_work::{OwnerChannel, TurnOrigin, APP_TURNS};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
 use crate::supervisor::{owner_commands, questions};
@@ -354,13 +355,15 @@ async fn open_request(admitted: &Admitted, exchange: &Exchange<'_>) -> OpenReque
     request
 }
 
-/// Answers the owner's hub command ([`owner_turn::hub_command`]) in its thread.
+/// Answers the owner's hub command ([`owner_turn::hub_command`]) in its thread. `held` keeps the
+/// questions it gave back for this reply until that is stored.
 async fn answer_command(
     pool: &SqlitePool,
     admitted: &Admitted,
     source_message_id: &str,
     owner_text: &str,
     reply: &str,
+    held: Option<CommandReply>,
 ) {
     let exchange = exchange(pool, admitted, source_message_id, owner_text);
     let request = open_request(admitted, &exchange).await;
@@ -371,6 +374,7 @@ async fn answer_command(
         silent: false,
     });
     exchange.settle(&request, &answer).await;
+    drop(held);
     Box::pin(obligations::show_reopened(pool)).await;
     close_receipt(&admitted.channel, &admitted.message_ts, "white_check_mark").await;
 }
@@ -571,9 +575,10 @@ pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bo
     let source = format!("{}/{}", admitted.channel, admitted.message_ts);
     // A hub command needs no engine.
     let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
+    let held = owner_commands::hold_questions(&owner_text);
     if let Some(reply) = owner_turn::hub_command(pool, None, None, None, &owner_text).await {
         let reply = keep_question(pool, admitted, &owner_text, reply).await;
-        answer_command(pool, admitted, &source, &owner_text, &reply).await;
+        answer_command(pool, admitted, &source, &owner_text, &reply, held).await;
         return true;
     }
     refuse(pool, admitted, &source, Failure::unavailable()).await;

@@ -923,9 +923,10 @@ pub(super) async fn send_turn_for_caller(
     // The owner's direct commands are answered here, with no harness. A webhook's text and a
     // delegated child thread's text are not the owner's words.
     if !is_webhook && thread.parent_thread_id.is_none() {
+        let held = owner_commands::hold_questions(&prompt);
         if let Some(reply) = owner_commands::handle(pool, &prompt).await {
             let reply = keep_question(pool, &thread.thread_id, &request_id, &prompt, reply).await;
-            return settle_command(pool, user_turn, &request_id, reply).await;
+            return settle_command(pool, user_turn, &request_id, reply, held).await;
         }
     }
     // Held until the turn is settled: "stop everything" waits for it before it answers.
@@ -1081,12 +1082,14 @@ pub(crate) async fn store_reopened(
     })
 }
 
-/// Stores the hub's own answer to an owner command as the turn's reply.
+/// Stores the hub's own answer to an owner command as the turn's reply. `held` keeps the questions
+/// the command gave back for it until then.
 async fn settle_command(
     pool: &SqlitePool,
     mut user_turn: SupervisorTurn,
     request_id: &str,
     reply: String,
+    held: Option<turns::CommandReply>,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     let assistant = SupervisorTurn {
         turn_id: format!("turn-{}", uuid::Uuid::new_v4()),
@@ -1117,6 +1120,7 @@ async fn settle_command(
         .await
         .map_err(storage_failure)?;
     tx.commit().await.map_err(storage_failure)?;
+    drop(held);
     // A stopped turn may have given a question back while this was on its way.
     Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
     user_turn.status = TurnStatus::Completed.as_str().to_owned();
@@ -2577,10 +2581,20 @@ mod tests {
                 prompt: "stop everything".to_owned(),
                 ..send_input(&format!("req-{}", uuid::Uuid::new_v4()))
             };
-            let told = as_holder(send_turn(&pool, &memory, &thread_id, stop, "mach-holder"))
-                .await
-                .unwrap();
+            // A pass that shows hidden questions just before the answer leaves them to it.
+            let told = as_holder(send_turn(&pool, &memory, &thread_id, stop, "mach-holder"));
+            let told = owner_commands::PASS_BEFORE_REPLY.scope((), told);
+            let told = told.await.unwrap();
 
+            let shown: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM supervisor_chat_turns
+                  WHERE role = 'assistant' AND instr(content, ?) > 0",
+            )
+            .bind(&question)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(shown, 1, "in the answer alone");
             assert_eq!(user_status(&pool, &request_id).await, "cancelled");
             assert_eq!(question_status(&pool, &question).await, "open");
             assert!(!question_exists(&pool, &next).await, "nobody read it");

@@ -893,10 +893,13 @@ async fn run(
     }
     // The stored text drives the turn, so a retry with different text cannot fork the request.
     // The owner's direct commands need no engine: "resume" must work while the core is fenced.
+    let held = super::owner_commands::hold_questions(&owner.text);
     let command = match change {
         None if mentions.is_empty() => super::owner_commands::handle(pool, &owner.text).await,
         _ => None,
     };
+    // Until the reply is stored below; a message for a turn holds nothing.
+    let _held = held.filter(|_| command.is_some());
     let command = match command {
         None if change.is_none() => {
             // Registered before the stop is read, so a stop either is read here or ends this turn.

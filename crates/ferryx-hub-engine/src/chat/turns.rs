@@ -27,6 +27,37 @@ fn turns() -> &'static Mutex<(u64, HashMap<String, Entry>)> {
     TURNS.get_or_init(|| Mutex::new((0, HashMap::new())))
 }
 
+/// Reads the count behind [`CommandReply`]. A test counts those of its own thread.
+fn command_replies<T>(read: impl FnOnce(&Arc<()>) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        static REPLIES: OnceLock<Arc<()>> = OnceLock::new();
+        read(REPLIES.get_or_init(Arc::default))
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static REPLIES: Arc<()> = Arc::default();
+        }
+        REPLIES.with(read)
+    }
+}
+
+/// Held from before a command of the owner runs until its reply is stored: that reply shows the
+/// questions the command gave back, so nothing else posts them meanwhile ([`stop_waits`]).
+#[derive(Debug)]
+pub struct CommandReply {
+    _counted: Arc<()>,
+}
+
+impl CommandReply {
+    pub(crate) fn begin() -> Self {
+        Self {
+            _counted: command_replies(Arc::clone),
+        }
+    }
+}
+
 tokio::task_local! {
     static CURRENT: String;
 }
@@ -163,8 +194,12 @@ pub fn stop_all(keep: Option<&str>) -> Vec<StoppedTurn> {
         .collect()
 }
 
-/// Whether a stop waits for a turn that is still registered.
+/// Whether a stop waits for a turn that is still registered, or the reply to a command that may
+/// show a question is not stored yet.
 pub fn stop_waits() -> bool {
+    if command_replies(Arc::strong_count) > 1 {
+        return true;
+    }
     let registry = turns().lock().expect("turn registry");
     let entries = registry.1.values();
     #[cfg(test)]
@@ -252,6 +287,16 @@ mod tests {
         drop(ending);
         assert_eq!(settled(stopped, Duration::ZERO).await, 1);
         assert!(!stop_waits(), "it gave up on the turn that goes on");
+    }
+
+    #[test]
+    fn a_reply_to_a_command_counts_until_the_last_one_is_stored() {
+        let first = CommandReply::begin();
+        let second = CommandReply::begin();
+        drop(first);
+        assert!(stop_waits());
+        drop(second);
+        assert!(!stop_waits());
     }
 
     #[test]

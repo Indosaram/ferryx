@@ -366,6 +366,22 @@ async fn a_stop_shows_a_question_that_a_newer_post_hides_once() {
     .await;
 }
 
+/// A pass that looks for hidden questions just before the reply to a stop is written leaves them to
+/// that reply.
+#[tokio::test]
+async fn a_pass_before_the_reply_to_a_stop_posts_no_question_of_its_own() {
+    on_each(async |chat| {
+        chat.say("1", "고쳐줘", None).await;
+        let stopped = chat.stop_during("1", chat.deliver("All quiet."));
+        owner_commands::PASS_BEFORE_REPLY.scope((), stopped).await;
+        assert_eq!(open_questions(&chat.pool, "project").await, 1);
+        assert_eq!(chat.asking().await.len(), 2, "{}", chat.platform);
+        obligations::show_reopened(&chat.pool).await;
+        assert_eq!(chat.asking().await.len(), 2, "shown once");
+    })
+    .await;
+}
+
 /// A stopped turn that is settled only after "stop everything" and "resume" were answered shows the
 /// question it gives back below them, once, and the same number answers it.
 #[tokio::test]

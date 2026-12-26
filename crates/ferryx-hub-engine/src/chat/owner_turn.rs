@@ -940,6 +940,7 @@ impl<'a> OwnerMessage<'a> {
             .or(self.reply_to)
             .and_then(|at| Some((self.exchange.channel_id?, at)));
         let principal = self.principal().await;
+        let held = owner_commands::hold_questions(text);
         let reply = hub_command(
             self.exchange.pool,
             runtime.as_deref(),
@@ -959,6 +960,7 @@ impl<'a> OwnerMessage<'a> {
             silent: false,
         };
         let outcome = self.settle(request, Ok(reply)).await;
+        drop(held);
         // A stopped turn may have given a question back while this was on its way.
         Box::pin(obligations::show_reopened(self.exchange.pool)).await;
         Some(outcome)

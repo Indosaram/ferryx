@@ -2381,6 +2381,7 @@ async fn owner_report_feedback(
     }
     let thread = reply_thread_ts(&admitted.event);
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
+    let held = crate::supervisor::owner_commands::hold_questions(&admitted.text);
     match crate::report_feedback::handle_owner_message(
         pool,
         &judge,
@@ -2402,6 +2403,7 @@ async fn owner_report_feedback(
             };
             let thread = thread.unwrap_or(admitted.message_ts.as_str());
             say(pool, &admitted.channel, Some(thread), &reply).await;
+            drop(held);
             // The reply to a stop may leave out a question that a stopped turn gave back.
             Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
             true

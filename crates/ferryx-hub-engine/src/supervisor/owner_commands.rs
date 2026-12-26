@@ -22,7 +22,8 @@ use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
 use super::{RunState, SupervisorRuntime};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
-use crate::error::{HubError, Result};
+use crate::chat::turns::CommandReply;
+use crate::error::Result;
 use crate::running_bot::BotSlot;
 use crate::storage::{now_rfc3339, WriteTx};
 
@@ -55,6 +56,9 @@ const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 tokio::task_local! {
     /// How long the stops of a test wait for the turns they end.
     pub(crate) static SETTLE_WITHIN: std::time::Duration;
+    /// Set for a pass of [`super::obligations::show_reopened`] right before a reply takes the
+    /// questions it shows.
+    pub(crate) static PASS_BEFORE_REPLY: ();
 }
 
 /// Waits until `turns` are settled, at most [`SETTLE_WAIT`]; how many are not.
@@ -267,6 +271,14 @@ pub async fn stopped_notice(pool: &SqlitePool) -> Option<String> {
     })
 }
 
+/// Keeps the questions that the command `text` gives back for the reply to it. Take it before the
+/// command runs and hold it until that reply is stored, then call
+/// [`super::obligations::show_reopened`] for what the reply left out. `None` when `text` is no
+/// command.
+pub(crate) fn hold_questions(text: &str) -> Option<CommandReply> {
+    parse(text).map(|_| CommandReply::begin())
+}
+
 /// Whether the hub's own answer to `text` may come between a question and the owner's answer to it:
 /// he stops or resumes everything, or a stop is in force and his answer has to wait for "resume".
 pub(crate) async fn hides_question(pool: &SqlitePool, text: &str) -> bool {
@@ -286,6 +298,10 @@ pub(crate) async fn with_question(
 ) -> String {
     if !hides_question(pool, &actor.source_body).await {
         return said;
+    }
+    #[cfg(test)]
+    if PASS_BEFORE_REPLY.try_with(|()| ()).is_ok() {
+        Box::pin(super::obligations::show_reopened(pool)).await;
     }
     match questions::shown_to(pool, actor, conversation, reference).await {
         Ok(Some(question)) => format!("{said}\n\n{question}"),
