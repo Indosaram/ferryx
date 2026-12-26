@@ -364,7 +364,7 @@ describe("VoiceCallSurface", () => {
 
   it("falls back to turn-by-turn VoiceCallPort when livePort reports available: false", async () => {
     const livePort: LiveVoicePort = {
-      capabilities: vi.fn(async () => ({
+      capabilities: vi.fn(async (): Promise<LiveVoiceCapabilities> => ({
         available: false,
         defaultProvider: null,
         providers: [],
