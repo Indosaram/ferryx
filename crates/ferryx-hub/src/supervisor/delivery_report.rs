@@ -307,6 +307,19 @@ fn words_of(code: &str, reason: &str, target: Option<&str>, pr: Option<&str>) ->
 /// Why the delivery waits or stopped, in the owner's words; `None` when nothing is recorded.
 pub(crate) fn reason_words(row: &DeliveryRecord) -> Option<String> {
     let code = row.reason_code.as_deref()?;
+    if later_update_left(row) {
+        let target = target_words(row.target.as_deref());
+        return Some(text(
+            &format!(
+                "로컬 {target}에는 이전 버전이 있습니다. 이후 수정은 병합하지 않았고 \
+                 아무것도 push하지 않았습니다"
+            ),
+            &format!(
+                "local {target} holds the earlier version; the later update was not merged; \
+                 nothing was pushed"
+            ),
+        ));
+    }
     Some(
         words_of(
             code,
@@ -381,6 +394,11 @@ pub(crate) fn question(title: &str, code: &str, pr: Option<&str>, goal_id: &str)
     )
 }
 
+/// Whether the target holds only an earlier version of the change than the delivery's head.
+fn later_update_left(row: &DeliveryRecord) -> bool {
+    row.reason_code.as_deref() == Some("landed_not_pushed") && row.merged_commit != row.head
+}
+
 /// Where a delivery stands, in one line. Only a recorded `delivered` says the change is merged.
 pub(crate) fn status_line(row: &DeliveryRecord) -> String {
     let id = &row.goal_id;
@@ -398,6 +416,9 @@ pub(crate) fn status_line(row: &DeliveryRecord) -> String {
                 .or(row.head.as_deref())
                 .map_or("?", short);
             match row.reason_code.as_deref() {
+                Some("landed_not_pushed") if later_update_left(row) => {
+                    return reason.map_or_else(String::new, |why| format!("{why}."));
+                }
                 Some("landed_not_pushed") => {
                     return text(
                         &format!("로컬 {target}에는 이미 변경이 있지만 push하지 않았습니다."),

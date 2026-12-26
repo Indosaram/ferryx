@@ -171,25 +171,32 @@ async fn close_refused(
     reason: &str,
 ) -> Result<bool, SupervisorError> {
     let mut landed = None;
-    if let (Mode::LocalPush, Some(head), Some(target)) =
-        (row.mode, row.head.as_deref(), row.target.as_deref())
-    {
+    if let (Mode::LocalPush, Some(target)) = (row.mode, row.target.as_deref()) {
         if let Some(goal) = super::goal_of(pool, &row.goal_id).await? {
             if let Some((tree, _)) = parts_finish::parent_tree(pool, &goal.lane_key).await? {
-                if contained(&tree, head, &format!("refs/heads/{target}")).await? {
-                    landed = Some((head, target));
+                // The head, else the commit an earlier push attempt had already landed.
+                let commits = [row.head.as_deref(), row.merged_commit.as_deref()];
+                for commit in commits.into_iter().flatten() {
+                    if contained(&tree, commit, &format!("refs/heads/{target}")).await? {
+                        landed = Some((commit, target));
+                        break;
+                    }
                 }
             }
         }
     }
     let (next, code, reason) = match landed {
-        Some((head, target)) => {
-            record_merged(pool, row, head).await?;
-            (
-                State::Delivered,
-                "landed_not_pushed",
-                format!("local {target} has the change; it was not pushed"),
-            )
+        Some((commit, target)) => {
+            record_merged(pool, row, commit).await?;
+            let reason = if row.head.as_deref() == Some(commit) {
+                format!("local {target} has the change; it was not pushed")
+            } else {
+                format!(
+                    "local {target} holds the earlier version; the later update was not \
+                     merged; nothing was pushed"
+                )
+            };
+            (State::Delivered, "landed_not_pushed", reason)
         }
         None => (State::Declined, code, reason.to_owned()),
     };
@@ -937,6 +944,8 @@ impl Driver {
             if self.halted().await? {
                 return Ok(());
             }
+            // Kept in case a later head is refused: the target already holds this one.
+            record_merged(&self.pool, row, &head).await?;
             let landed = format!("local {target} moved to {head} but was not pushed");
             match delivery_git::push_target(tree, &head, target).await {
                 Ok(PushOutcome::Pushed) => {}
@@ -1413,6 +1422,8 @@ impl Driver {
                JOIN lane_owned_worktrees o ON o.lane_key = g.lane_key
               WHERE d.state = 'delivered' AND o.host_id IS NULL AND o.branch IS NOT NULL
                 AND o.state <> 'removed'
+                -- A newer head that never reached the target keeps its tree.
+                AND NOT (d.reason_code IS 'landed_not_pushed' AND d.merged_commit IS NOT d.head)
                 AND COALESCE(d.reason_code, '')
                     NOT IN ('worktree_kept', 'landed_not_pushed_kept')",
         )

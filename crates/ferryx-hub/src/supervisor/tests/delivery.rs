@@ -532,6 +532,46 @@ async fn a_later_deny_stops_the_push_and_says_the_landed_change_was_not_pushed()
 }
 
 #[tokio::test]
+async fn a_deny_after_a_moved_push_says_local_main_holds_the_earlier_version() {
+    let (split, tree, first) = ready(Mode::LocalPush).await;
+    let origin = add_origin(&split);
+    set_row(&split, "landing", &first).await;
+    receipt(&split, &first).await;
+    let other = split.repo.parent().unwrap().join("other");
+    git(
+        split.repo.parent().unwrap(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
+    commit(&other, "theirs.txt", "theirs\n");
+    git(&other, &["push", "-q", "origin", "main"]);
+    let theirs = main_of(&origin);
+    let host = Arc::new(PassingReviewer::default());
+    let mut driver = driver(&split, &host);
+
+    // Lands the first head, is refused the push, syncs and waits for the new head's review.
+    driver.pass(Utc::now()).await.unwrap();
+    assert_eq!(main_of(&split.repo), first);
+    rule(&split, Action::Merge, Decision::Deny).await;
+    // The first call waits out the review that is already running, the second acts on it.
+    drive(&split, &mut driver, Utc::now()).await;
+    drive(&split, &mut driver, Utc::now()).await;
+
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::Delivered);
+    assert_eq!(stored.reason_code.as_deref(), Some("landed_not_pushed"));
+    assert_eq!(stored.merged_commit, Some(first.clone()));
+    assert_ne!(stored.head, Some(first.clone()));
+    assert_eq!(main_of(&split.repo), first);
+    assert_eq!(main_of(&origin), theirs);
+    assert!(tree.exists(), "the newer head is only in this tree");
+    let line = status_line(&stored);
+    assert!(
+        line.contains("earlier version") || line.contains("이전 버전"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
 async fn an_untracked_file_is_repaired_before_the_checks() {
     let (split, tree, _) = ready(Mode::Local).await;
     std::fs::write(tree.join("forgot.txt"), "needed\n").unwrap();

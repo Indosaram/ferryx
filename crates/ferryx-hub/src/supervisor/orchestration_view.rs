@@ -112,7 +112,6 @@ fn refusal_error(error: SupervisorError) -> HubError {
     }
 }
 
-/// The item a change names, refused when it does not exist or has already ended.
 /// Refuses a setting for a project that does not exist; "" stands for every project.
 async fn require_known_project(pool: &SqlitePool, project_id: &str) -> Result<()> {
     if project_id.is_empty() {
@@ -129,6 +128,7 @@ async fn require_known_project(pool: &SqlitePool, project_id: &str) -> Result<()
     }
 }
 
+/// The item a change names, refused when it does not exist or has already ended.
 async fn open_item(pool: &SqlitePool, item_id: &str) -> Result<BacklogItem> {
     let item = backlog::get(pool, item_id)
         .await
