@@ -65,9 +65,11 @@ const CLAIM: &str = "Done, I registered the task and started work.";
 struct FakeConversation {
     tools: ChatWorkTools,
     submit: bool,
-    /// Whether the turn can send a follow-up to running work as a correction, as the core
-    /// does; off unless the test builds a [`Self::correcting`] one.
-    corrects: bool,
+    /// Whether a turn asks for its own status, before any submit.
+    status: bool,
+    /// What the engine advertised at its handshake: an older, non-correcting engine's set
+    /// unless the test builds a [`Self::correcting`] one.
+    capabilities: Vec<String>,
     reply: String,
     fail: AtomicBool,
     error: Mutex<Option<String>>,
@@ -87,7 +89,8 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit,
-            corrects: false,
+            status: false,
+            capabilities: older_capabilities(),
             reply: reply.into(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -113,7 +116,8 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
-            corrects: false,
+            status: false,
+            capabilities: older_capabilities(),
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(Some(error.to_owned())),
@@ -132,7 +136,8 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
-            corrects: false,
+            status: false,
+            capabilities: older_capabilities(),
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -171,6 +176,18 @@ impl Conversation for FakeConversation {
         if let Some(started) = &self.block {
             started.notify_one();
             std::future::pending::<()>().await;
+        }
+        if self.status {
+            self.tools
+                .handle(WorkToolRequest {
+                    engine_corrects: crate::meta::mhc_profile::engine_corrects(&self.capabilities),
+                    request_id: "req-0".into(),
+                    scope: scope.clone(),
+                    turn: Some(turn),
+                    call: WorkToolCall::Status { goal_id: None },
+                })
+                .await
+                .map_err(|rejection| rejection.message)?;
         }
         if self.submit {
             self.tools
