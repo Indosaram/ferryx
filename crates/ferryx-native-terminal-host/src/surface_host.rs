@@ -27,7 +27,8 @@ use super::surface_shell::{SurfaceApp, SurfaceWindow};
 pub use super::surface_snapshot::snapshot_for_layout;
 use super::terminal::NativeTerminal;
 use super::thread_ownership::{GpuThread, GpuWorker, LentSlot};
-use ferryx_daemon_client::daemon::client::{DaemonAttachment, DaemonClient, DaemonStreamMessage, RegisteredLifecycle};
+use ferryx_daemon_client::daemon::client::{DaemonAttachment, DaemonClient, RegisteredLifecycle};
+use ferryx_daemon_client::daemon::protocol::DaemonStreamMessage;
 use ferryx_terminal_types::preferences::cached_terminal_preferences;
 use ferryx_terminal_types::session::HistorySegment;
 
@@ -224,7 +225,7 @@ pub struct NativeTerminalAgentStatePayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_session: Option<ferryx_daemon_protocol::AgentProviderSession>,
+    pub provider_session: Option<ferryx_daemon_client::daemon::protocol::AgentProviderSession>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -232,13 +233,13 @@ pub struct NativeTerminalAgentStatePayload {
     /// `protocol` when the pane program reported this state over OSC 7501; `launchArgv` when
     /// `provider_session` is only what the agent was started with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_source: Option<ferryx_daemon_protocol::AgentStateWireSource>,
+    pub state_source: Option<ferryx_daemon_client::daemon::protocol::AgentStateWireSource>,
     /// How the turn behind an `idle` ended, when the producer said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<ferryx_daemon_protocol::AgentOutcome>,
+    pub outcome: Option<ferryx_daemon_client::daemon::protocol::AgentOutcome>,
     /// What a `blocked` session needs from the user, when the producer said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<ferryx_daemon_protocol::AgentBlockedKind>,
+    pub kind: Option<ferryx_daemon_client::daemon::protocol::AgentBlockedKind>,
     /// `agent` is the daemon's settled identity for the pane (see
     /// [`agent_identity_is_authoritative`]). The pane identity follows it: a pane is not bound to
     /// the first agent it ran (`claude`, then `codex`), and a frontend that kept its first guess
@@ -256,7 +257,7 @@ pub struct NativeTerminalAgentStatePayload {
 /// running on top of it, so it settles the identity only from a fresh sighting of that process. An OSC 7501 report's `app` is whatever
 /// string the program chose, so it never settles the identity.
 pub fn agent_identity_is_authoritative(
-    origin: ferryx_daemon_protocol::AgentStateOrigin,
+    origin: ferryx_daemon_client::daemon::protocol::AgentStateOrigin,
     agent: Option<&str>,
 ) -> bool {
     let Some(agent) = agent.map(str::trim).filter(|agent| !agent.is_empty()) else {
@@ -777,7 +778,7 @@ pub struct NativeTerminalSession {
     /// past the replay cursor the new attach just established.
     pub pump_generation: u64,
     /// Active 7-field attach tuple binding frontend/pane/binding/attempt to authoritative backend/incarnation/epoch.
-    pub active_attach_tuple: Option<ferryx_daemon_protocol::PaneAttachTuple>,
+    pub active_attach_tuple: Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     /// Rows below a scrolled-up viewport when an output gap arrived, until
     /// [`restore_reader_after_history`] puts the reader back.
     rows_below_reader: Option<u64>,
@@ -798,7 +799,7 @@ pub struct NativeTerminalSession {
     /// id in place (`/new`) without changing its activity state, so the rotation has to be part
     /// of the change test; otherwise the report is swallowed here and the pane keeps resuming
     /// the conversation it was opened with.
-    pub last_provider_session: Option<ferryx_daemon_protocol::AgentProviderSession>,
+    pub last_provider_session: Option<ferryx_daemon_client::daemon::protocol::AgentProviderSession>,
     /// Last agent identity this pane forwarded to the reducer. A correction moves the identity
     /// without moving the activity (`omo` -> `maho` at the same idle state), so the repeat test
     /// below has to see it; otherwise the corrected identity is swallowed here and the pane keeps
@@ -1193,8 +1194,8 @@ fn qa_coordinator_snapshot(
 /// reason names the field that failed instead of a generic message.
 #[cfg(feature = "local-split-qa")]
 fn qa_tuple_mismatch_field(
-    stale: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
-    active: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+    stale: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
+    active: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
 ) -> &'static str {
     let (Some(stale), Some(active)) = (stale, active) else {
         return "attachTuple";
@@ -1227,8 +1228,8 @@ fn qa_tuple_mismatch_field(
 /// registration rejection names the field that really failed it.
 #[cfg(feature = "local-split-qa")]
 fn qa_registration_mismatch_field(
-    active: &ferryx_daemon_protocol::PaneAttachTuple,
-    incoming: &ferryx_daemon_protocol::PaneAttachTuple,
+    active: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
+    incoming: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
 ) -> &'static str {
     if active.backend_session_id != incoming.backend_session_id {
         return "backendSessionId";
@@ -1262,7 +1263,7 @@ fn emit_native_presentation_receipt_qa(
     frame_generation: u64,
     frame_epoch: u64,
     receipt: &NativeTerminalSurfaceReceipt,
-    presentation_receipt: &ferryx_daemon_protocol::PanePresentationReceipt,
+    presentation_receipt: &ferryx_daemon_client::daemon::protocol::PanePresentationReceipt,
 ) {
     // No correlation identity means no correlatable line: refuse to write one
     // rather than invent an operation nonce the runner would reject.
@@ -1332,9 +1333,9 @@ fn emit_native_presentation_receipt_qa(
 /// not compare, or for a generation that cannot be made strictly older.
 #[cfg(feature = "local-split-qa")]
 fn mutate_attach_tuple_field(
-    active: &ferryx_daemon_protocol::PaneAttachTuple,
+    active: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
     field: &str,
-) -> Option<ferryx_daemon_protocol::PaneAttachTuple> {
+) -> Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple> {
     let mut stale = active.clone();
     match field {
         // The fence requires the incoming generation to continue the live one; an
@@ -1418,8 +1419,8 @@ fn emit_stale_receipt_rejected_qa(
     session_id: &str,
     reason: String,
     mismatched_field: &'static str,
-    stale_tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
-    active_tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+    stale_tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
+    active_tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
 ) {
     // A scenario that pre-arms no barrier still settles a correlatable line, so
     // the operation nonce comes from the private env here; without one no line
@@ -1455,9 +1456,9 @@ fn emit_stale_completion_rejected_qa(
     channel: &Arc<ferryx_foundation::qa_barrier::QaBarrierChannel>,
     session_id: &str,
     current_generation: Option<u64>,
-    current_tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+    current_tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     frame_generation: u64,
-    stale_tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+    stale_tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
 ) {
     let (reason, field) = match current_generation {
         None => (
@@ -1494,8 +1495,8 @@ fn emit_stale_completion_rejected_qa(
 #[cfg(feature = "local-split-qa")]
 fn emit_stale_registration_rejected_qa(
     session_id: &str,
-    active: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
-    incoming: &ferryx_daemon_protocol::PaneAttachTuple,
+    active: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
+    incoming: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
 ) {
     let Some(channel) = ferryx_foundation::qa_barrier::active_channel() else {
         return;
@@ -1523,7 +1524,7 @@ fn emit_stale_registration_rejected_qa(
 fn emit_reattach_marker_qa(
     channel: &Arc<ferryx_foundation::qa_barrier::QaBarrierChannel>,
     session_id: &str,
-    tuple: &ferryx_daemon_protocol::PaneAttachTuple,
+    tuple: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
     bounds_applied: bool,
 ) {
     let Some(operation_id) = channel.operation_id() else {
@@ -3584,7 +3585,7 @@ pub struct ReplayRequestToken {
     pub epoch: u64,
     pub last_sequence: Option<u64>,
     pub attempt_generation: Option<u64>,
-    pub attach_tuple: Option<ferryx_daemon_protocol::PaneAttachTuple>,
+    pub attach_tuple: Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     /// PTY lifetime whose output the resident grid holds, captured before this attach rebinds.
     pub resident_incarnation: Option<String>,
 }
@@ -3613,8 +3614,8 @@ impl ReplayRequestToken {
 }
 
 fn pane_liveness_tuple_matches(
-    active: &ferryx_daemon_protocol::PaneAttachTuple,
-    candidate: &ferryx_daemon_protocol::PaneAttachTuple,
+    active: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
+    candidate: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
 ) -> bool {
     // Compare the full frozen seven-field tuple; this deliberately supersedes the plan's older
     // “five-field” wording by also fencing incarnation and daemonEpoch.
@@ -3628,13 +3629,13 @@ fn pane_liveness_tuple_matches(
 }
 
 fn pane_liveness_presentation_receipt(
-    attach_tuple: Option<ferryx_daemon_protocol::PaneAttachTuple>,
+    attach_tuple: Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     presented: bool,
-) -> Option<ferryx_daemon_protocol::PanePresentationReceipt> {
+) -> Option<ferryx_daemon_client::daemon::protocol::PanePresentationReceipt> {
     if !presented {
         return None;
     }
-    Some(ferryx_daemon_protocol::PanePresentationReceipt {
+    Some(ferryx_daemon_client::daemon::protocol::PanePresentationReceipt {
         attach_tuple: attach_tuple?,
         presented: true,
         presentation_time_unix_ms: std::time::SystemTime::now()
@@ -3645,8 +3646,8 @@ fn pane_liveness_presentation_receipt(
 }
 
 fn pane_liveness_registration_matches(
-    active: &ferryx_daemon_protocol::PaneAttachTuple,
-    incoming: &ferryx_daemon_protocol::PaneAttachTuple,
+    active: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
+    incoming: &ferryx_daemon_client::daemon::protocol::PaneAttachTuple,
 ) -> bool {
     if active.backend_session_id != incoming.backend_session_id
         || active.incarnation != incoming.incarnation
@@ -3665,7 +3666,7 @@ fn pane_liveness_registration_matches(
 #[cfg(test)]
 mod pane_liveness_native_binding_tests {
     use super::pane_liveness_tuple_matches;
-    use ferryx_daemon_protocol::PaneAttachTuple;
+    use ferryx_daemon_client::daemon::protocol::PaneAttachTuple;
     use crate::engine::TerminalEngine;
 
     fn tuple() -> PaneAttachTuple {
@@ -3746,7 +3747,7 @@ mod pane_liveness_native_binding_tests {
         session_id: &str,
     ) -> (
         ferryx_daemon_client::daemon::client::DaemonAttachment,
-        tokio::sync::mpsc::Sender<ferryx_daemon_client::daemon::client::DaemonStreamMessage<'static>>,
+        tokio::sync::mpsc::Sender<ferryx_daemon_client::daemon::protocol::DaemonStreamMessage<'static>>,
     ) {
         let (output, messages) = tokio::sync::mpsc::channel(1);
         (
@@ -3761,7 +3762,7 @@ mod pane_liveness_native_binding_tests {
                 pty_cols: Some(80),
                 pty_rows: Some(24),
                 remote_generation: None,
-                vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -3997,7 +3998,7 @@ mod pane_liveness_native_binding_tests {
         history: &'static [u8],
     ) -> (
         ferryx_daemon_client::daemon::client::DaemonAttachment,
-        tokio::sync::mpsc::Sender<ferryx_daemon_client::daemon::client::DaemonStreamMessage<'static>>,
+        tokio::sync::mpsc::Sender<ferryx_daemon_client::daemon::protocol::DaemonStreamMessage<'static>>,
     ) {
         let (mut offer, output) = attachment(session_id);
         offer.epoch = epoch;
@@ -4419,7 +4420,7 @@ mod pane_liveness_native_binding_tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -4436,7 +4437,7 @@ mod pane_liveness_native_binding_tests {
         assert!(!state.test_session(session_id).lock().output_stream_ended);
 
         output
-            .send(ferryx_daemon_client::daemon::client::DaemonStreamMessage::Exit {
+            .send(ferryx_daemon_client::daemon::protocol::DaemonStreamMessage::Exit {
                 session_id: session_id.into(),
                 exit_code: Some(0),
                 incarnation: None,
@@ -4486,7 +4487,7 @@ mod pane_liveness_native_binding_tests {
             pty_cols: Some(140),
             pty_rows: Some(50),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -5159,7 +5160,7 @@ impl NativeTerminalSurfaceHostState {
         &self,
         session_id: &str,
         bounds: Option<LogicalBounds>,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> Result<bool, NativeTerminalError> {
         validate_session_id(session_id)?;
         // A warm attach may schedule output before the next explicit bounds render. Keep
@@ -5528,10 +5529,10 @@ impl NativeTerminalSurfaceHostState {
                         || sb.offset >= max_offset.saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
                 });
                 let host_answers_vt_queries = attachment.vt_query_ownership
-                    == ferryx_daemon_protocol::VtQueryOwnership::Host;
+                    == ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Host;
                 let suppress_history_pty_writes = !is_fresh_startup
                     || attachment.vt_query_ownership
-                        != ferryx_daemon_protocol::VtQueryOwnership::Client;
+                        != ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client;
                 session.host_answers_vt_queries = host_answers_vt_queries;
                 if suppress_history_pty_writes {
                     // Display reconstruction or daemon-answered history: suppress and discard
@@ -5638,10 +5639,10 @@ impl NativeTerminalSurfaceHostState {
                 let _ = terminal.set_scrollback_limit_lines(Some(prefs.scrollback));
                 terminal.set_remote_generation(initial_generation);
                 let host_answers_vt_queries = attachment.vt_query_ownership
-                    == ferryx_daemon_protocol::VtQueryOwnership::Host;
+                    == ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Host;
                 let suppress_history_pty_writes = !is_fresh_startup
                     || attachment.vt_query_ownership
-                        != ferryx_daemon_protocol::VtQueryOwnership::Client;
+                        != ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client;
                 if suppress_history_pty_writes {
                     // Display reconstruction or daemon-answered history: suppress PTY writes.
                     terminal.set_pty_writes_suppressed(true);
@@ -6399,12 +6400,12 @@ impl NativeTerminalSurfaceHostState {
                         kind,
                         ..
                     } => {
-                        let origin = ferryx_daemon_protocol::AgentStateOrigin::from_wire(
+                        let origin = ferryx_daemon_client::daemon::protocol::AgentStateOrigin::from_wire(
                             origin,
                             state_source,
                         );
                         let launch_argv = state_source
-                            == Some(ferryx_daemon_protocol::AgentStateWireSource::LaunchArgv);
+                            == Some(ferryx_daemon_client::daemon::protocol::AgentStateWireSource::LaunchArgv);
                         if let Some(reported) =
                             ferryx_agent_detect::AgentActivity::from_wire(&state)
                         {
@@ -6838,7 +6839,7 @@ impl NativeTerminalSurfaceHostState {
     pub fn detach_session_fenced(
         &self,
         session_id: &str,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> bool {
         let mut hosts = self.hosts.lock();
         self.detach_session_locked(&mut hosts, session_id, tuple)
@@ -6850,7 +6851,7 @@ impl NativeTerminalSurfaceHostState {
     pub fn detach_viewer_fenced(
         &self,
         session_id: &str,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
         label: &str,
     ) -> bool {
         let mut hosts = self.hosts.lock();
@@ -6890,7 +6891,7 @@ impl NativeTerminalSurfaceHostState {
         &self,
         hosts: &mut HostMap,
         session_id: &str,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> bool {
         let Some(handle) = self.session(session_id) else {
             return false;
@@ -6918,7 +6919,7 @@ impl NativeTerminalSurfaceHostState {
     pub fn close_session_fenced(
         &self,
         session_id: &str,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> bool {
         let mut hosts = self.hosts.lock();
         let handle = self.session(session_id);
@@ -7038,7 +7039,7 @@ impl NativeTerminalSurfaceHostState {
         window: &W,
         session_id: &str,
         bounds: Option<LogicalBounds>,
-    ) -> Result<Option<Option<ferryx_daemon_protocol::PaneAttachTuple>>, NativeTerminalError> {
+    ) -> Result<Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
         self.register_viewer_with(window, session_id, bounds, NativeTerminalSurfaceHost::new)
     }
 
@@ -7048,7 +7049,7 @@ impl NativeTerminalSurfaceHostState {
         session_id: &str,
         bounds: Option<LogicalBounds>,
         create_host: impl FnOnce(&W, f64) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
-    ) -> Result<Option<Option<ferryx_daemon_protocol::PaneAttachTuple>>, NativeTerminalError> {
+    ) -> Result<Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
         validate_session_id(session_id)?;
         if !self.session_is_shareable(session_id) {
             return Ok(None);
@@ -7246,7 +7247,7 @@ impl NativeTerminalSurfaceHostState {
     pub fn begin_replay_request_with_tuple(
         &self,
         session_id: &str,
-        tuple: Option<ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> Option<ReplayRequestToken> {
         let _hosts = self.hosts.lock();
         let handle = self.session(session_id)?;
@@ -7311,7 +7312,7 @@ impl NativeTerminalSurfaceHostState {
     pub fn session_attach_tuple(
         &self,
         session_id: &str,
-    ) -> Option<ferryx_daemon_protocol::PaneAttachTuple> {
+    ) -> Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple> {
         read_session(&self.sessions, session_id, |s| {
             s.active_attach_tuple.clone()
         })
@@ -7422,7 +7423,7 @@ impl NativeTerminalSurfaceHostState {
         &self,
         session_id: &str,
         receipt: &NativeTerminalSurfaceReceipt,
-    ) -> (Option<ferryx_daemon_protocol::PaneAttachTuple>, bool) {
+    ) -> (Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>, bool) {
         let Some(handle) = self.session(session_id) else {
             return (None, false);
         };
@@ -7912,7 +7913,7 @@ impl NativeTerminalSurfaceHostState {
         &self,
         window: &W,
         mut request: NativeTerminalBoundsRequest,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         let session_id = request.session_id.clone();
         let label = window.label().to_string();
@@ -8052,7 +8053,7 @@ impl NativeTerminalSurfaceHostState {
         &self,
         window: &W,
         session_id: &str,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         self.render_current_with_focus(window, session_id, None, tuple)
     }
@@ -8062,7 +8063,7 @@ impl NativeTerminalSurfaceHostState {
         window: &W,
         session_id: &str,
         focused: Option<bool>,
-        tuple: Option<&ferryx_daemon_protocol::PaneAttachTuple>,
+        tuple: Option<&ferryx_daemon_client::daemon::protocol::PaneAttachTuple>,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         validate_session_id(session_id)?;
         // Capture and publish the snapshot before acquiring the global `hosts` mutex so
@@ -8560,7 +8561,7 @@ impl DirectRenderHarness {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -8717,7 +8718,7 @@ impl DirectRenderHarness {
         secondary: &tauri::Window<tauri::test::MockRuntime>,
         bounds: Option<LogicalBounds>,
         events: Arc<Mutex<Vec<FrameEvent>>>,
-    ) -> Option<Option<ferryx_daemon_protocol::PaneAttachTuple>> {
+    ) -> Option<Option<ferryx_daemon_client::daemon::protocol::PaneAttachTuple>> {
         let state = &self.state;
         let session_id = self.request.session_id.clone();
         state
@@ -9180,7 +9181,7 @@ mod tests {
 
     #[test]
     fn only_settled_daemon_identities_are_authoritative() {
-        use ferryx_daemon_protocol::AgentStateOrigin as O;
+        use ferryx_daemon_client::daemon::protocol::AgentStateOrigin as O;
         assert!(agent_identity_is_authoritative(
             O::ProcessObserved,
             Some("codex")
@@ -9338,7 +9339,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -9873,7 +9874,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -9907,7 +9908,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages: stale_messages,
                     stream_task: stale_stream,
                 },
@@ -9955,7 +9956,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages: orphan_messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -10115,7 +10116,7 @@ mod tests {
         use tauri::Listener;
         let mut harness =
             DirectRenderHarness::with_deferred_direct_frames(vec![SimulatedAcquisition::Frame]);
-        let tuple = ferryx_daemon_protocol::PaneAttachTuple {
+        let tuple = ferryx_daemon_client::daemon::protocol::PaneAttachTuple {
             backend_session_id: harness.request.session_id.clone(),
             incarnation: Some("incarnation".into()),
             daemon_epoch: "1".into(),
@@ -10151,7 +10152,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let receipt: ferryx_daemon_protocol::PanePresentationReceipt =
+        let receipt: ferryx_daemon_client::daemon::protocol::PanePresentationReceipt =
             serde_json::from_str(&payload).unwrap();
         assert!(receipt.presented);
         assert_eq!(receipt.attach_tuple, tuple);
@@ -10173,7 +10174,7 @@ mod tests {
             SimulatedAcquisition::Frame,
         ]);
         let session_id = harness.request.session_id.clone();
-        let tuple = ferryx_daemon_protocol::PaneAttachTuple {
+        let tuple = ferryx_daemon_client::daemon::protocol::PaneAttachTuple {
             backend_session_id: session_id.clone(),
             incarnation: Some("incarnation".into()),
             daemon_epoch: "1".into(),
@@ -11274,7 +11275,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         }
@@ -11354,7 +11355,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -11497,7 +11498,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
-                vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             };
@@ -11853,7 +11854,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -11905,7 +11906,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12001,7 +12002,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12084,7 +12085,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12195,7 +12196,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12279,7 +12280,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12574,7 +12575,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         }
@@ -12757,7 +12758,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -12772,7 +12773,7 @@ mod tests {
             provider_session: None,
             detail: None,
             is_snapshot: false,
-            origin: ferryx_daemon_protocol::AgentStateOrigin::Agent,
+            origin: ferryx_daemon_client::daemon::protocol::AgentStateOrigin::Agent,
             state_source: None,
             outcome: None,
             kind: None,
@@ -12836,7 +12837,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12852,7 +12853,7 @@ mod tests {
                 provider_session: None,
                 detail: None,
                 is_snapshot: false,
-                origin: ferryx_daemon_protocol::AgentStateOrigin::Agent,
+                origin: ferryx_daemon_client::daemon::protocol::AgentStateOrigin::Agent,
                 state_source: None,
                 outcome: None,
                 kind: None,
@@ -12917,7 +12918,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
-                    vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                    vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12926,10 +12927,10 @@ mod tests {
             .expect("attach");
 
         for (reported_state, origin) in [
-            ("working", ferryx_daemon_protocol::AgentStateOrigin::Agent),
+            ("working", ferryx_daemon_client::daemon::protocol::AgentStateOrigin::Agent),
             (
                 "idle",
-                ferryx_daemon_protocol::AgentStateOrigin::ProcessReleased,
+                ferryx_daemon_client::daemon::protocol::AgentStateOrigin::ProcessReleased,
             ),
         ] {
             tx.send(DaemonStreamMessage::AgentState {
@@ -12979,7 +12980,7 @@ mod tests {
             provider_session: None,
             detail: None,
             is_snapshot: false,
-            origin: ferryx_daemon_protocol::AgentStateOrigin::ProcessObserved,
+            origin: ferryx_daemon_client::daemon::protocol::AgentStateOrigin::ProcessObserved,
             state_source: None,
             outcome: None,
             kind: None,
@@ -13038,7 +13039,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13051,14 +13052,14 @@ mod tests {
             state: "working".into(),
             agent: Some("omo".into()),
             detail: None,
-            provider_session: Some(ferryx_daemon_protocol::AgentProviderSession {
+            provider_session: Some(ferryx_daemon_client::daemon::protocol::AgentProviderSession {
                 launcher: None,
-                key: ferryx_daemon_protocol::AgentProviderSessionKey::SessionId,
+                key: ferryx_daemon_client::daemon::protocol::AgentProviderSessionKey::SessionId,
                 id: conversation.to_string(),
                 transcript_path: None,
             }),
             is_snapshot: false,
-            origin: ferryx_daemon_protocol::AgentStateOrigin::Agent,
+            origin: ferryx_daemon_client::daemon::protocol::AgentStateOrigin::Agent,
             state_source: None,
             outcome: None,
             kind: None,
@@ -13143,7 +13144,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages: rx,
             stream_task,
         };
@@ -13215,7 +13216,7 @@ mod tests {
             pty_cols: Some(120),
             pty_rows: Some(30),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13260,7 +13261,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13295,7 +13296,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13371,7 +13372,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13464,7 +13465,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13684,7 +13685,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13709,7 +13710,7 @@ mod tests {
             start_sequence: Some(2),
             end_sequence: Some(3),
             history: bytes::Bytes::from_static(b"replayed at narrow width\r\n"),
-            segments: vec![ferryx_daemon_protocol::HistorySegmentWire {
+            segments: vec![ferryx_daemon_client::daemon::protocol::HistorySegmentWire {
                 cols: Some(40),
                 rows: Some(10),
                 bytes: bytes::Bytes::from(b"replayed at narrow width\r\n".to_vec()),
@@ -13766,7 +13767,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13820,7 +13821,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13873,7 +13874,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: Some(1),
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13931,7 +13932,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: Some(1),
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13973,7 +13974,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: Some(1),
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::ClientLiveOnly,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::ClientLiveOnly,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14039,7 +14040,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: Some(1),
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Host,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Host,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14383,7 +14384,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14475,7 +14476,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14601,7 +14602,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14713,7 +14714,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
-            vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+            vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -15082,7 +15083,7 @@ mod liveness_tests {
             // A session that really carries a live seven-field binding plus live
             // stream/pump tasks, i.e. exactly what the registration fence protects.
             let state = NativeTerminalSurfaceHostState::default();
-            let active: ferryx_daemon_protocol::PaneAttachTuple =
+            let active: ferryx_daemon_client::daemon::protocol::PaneAttachTuple =
                 serde_json::from_value(serde_json::json!({
                     "backendSessionId": "backend-stale-1",
                     "incarnation": "incarnation-stale-1",
@@ -15112,7 +15113,7 @@ mod liveness_tests {
                 pty_cols: Some(80),
                 pty_rows: Some(24),
                 remote_generation: None,
-                vt_query_ownership: ferryx_daemon_protocol::VtQueryOwnership::Client,
+                vt_query_ownership: ferryx_daemon_client::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             };
@@ -15300,7 +15301,7 @@ mod qa_native_producer_tests {
             .unwrap_or_default()
     }
 
-    fn full_tuple() -> ferryx_daemon_protocol::PaneAttachTuple {
+    fn full_tuple() -> ferryx_daemon_client::daemon::protocol::PaneAttachTuple {
         serde_json::from_value(serde_json::json!({
             "backendSessionId": "backend-native-1",
             "incarnation": "incarnation-native-1",
@@ -15372,7 +15373,7 @@ mod qa_native_producer_tests {
         let mut receipts = channel.subscribe_receipts();
 
         let tuple = full_tuple();
-        let product_receipt = ferryx_daemon_protocol::PanePresentationReceipt {
+        let product_receipt = ferryx_daemon_client::daemon::protocol::PanePresentationReceipt {
             attach_tuple: tuple.clone(),
             presented: true,
             presentation_time_unix_ms: Some(1_700_000_000_000),
@@ -15575,7 +15576,7 @@ mod qa_native_producer_tests {
     // stale attempt; a generation of 0 has no strictly older value.
     #[test]
     fn stale_attempt_mutation_covers_exactly_the_fenced_fields() {
-        let active: ferryx_daemon_protocol::PaneAttachTuple =
+        let active: ferryx_daemon_client::daemon::protocol::PaneAttachTuple =
             serde_json::from_value(serde_json::json!({
                 "backendSessionId": "backend-1",
                 "incarnation": "incarnation-1",

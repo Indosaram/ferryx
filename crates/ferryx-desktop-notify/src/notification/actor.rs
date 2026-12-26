@@ -17,7 +17,7 @@ use super::permission::{self, query_fresh_permission_status};
 use super::settings_store;
 use ferryx_agent_control_proto::{AgentControlOp, AgentControlState};
 use ferryx_daemon_client::daemon::client::{DaemonClient, RegisteredLifecycle};
-use ferryx_daemon_protocol::{
+use ferryx_daemon_client::daemon::protocol::{
     AgentAttentionDeltaPayload, AgentOutcome, DaemonRemoteEvent, DaemonRequest,
     DesktopPresenceUpdate,
 };
@@ -1421,12 +1421,12 @@ async fn forward_prompt_response(
                 .find(|opt| opt.label.eq_ignore_ascii_case(choice) || opt.key == choice)
                 .map(|opt| opt.key.clone());
             let answer = if let Some(key) = option_key {
-                ferryx_daemon_protocol::AgentPromptAnswerInput {
+                ferryx_daemon_client::daemon::protocol::AgentPromptAnswerInput {
                     key: Some(key),
                     ..Default::default()
                 }
             } else {
-                ferryx_daemon_protocol::AgentPromptAnswerInput {
+                ferryx_daemon_client::daemon::protocol::AgentPromptAnswerInput {
                     text: Some(choice.to_string()),
                     ..Default::default()
                 }
@@ -1530,9 +1530,9 @@ fn ingest_paired_pane_event(
             backend_session_id: owner.session_id.clone(),
         };
         let from_owner = match event.event.as_str() {
-            ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => true,
+            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => true,
             // Closing the pane here does not end the session there.
-            ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => kernel
+            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => kernel
                 .items
                 .get(&key)
                 .is_none_or(|item| item.kind.is_agent()),
@@ -1553,7 +1553,7 @@ fn ingest_daemon_event(
     now_ms: u64,
 ) -> Vec<KernelEffect> {
     match event.event.as_str() {
-        ferryx_daemon_protocol::DAEMON_EVENT_TERMINAL_BELL => {
+        ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL => {
             let Some(session_id) = event
                 .payload
                 .get("sessionId")
@@ -1596,7 +1596,7 @@ fn ingest_daemon_event(
                 now_ms,
             )
         }
-        ferryx_daemon_protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION => {
+        ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION => {
             let Some(session_id) = event
                 .payload
                 .get("sessionId")
@@ -1639,7 +1639,7 @@ fn ingest_daemon_event(
                 now_ms,
             )
         }
-        ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => {
+        ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => {
             let Ok(delta) = serde_json::from_value::<AgentAttentionDeltaPayload>(event.payload)
             else {
                 return Vec::new();
@@ -1779,7 +1779,7 @@ fn ingest_daemon_event(
             }
             effects
         }
-        ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => {
+        ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => {
             let Some(session_id) = event
                 .payload
                 .get("sessionId")
@@ -2219,7 +2219,7 @@ mod tests {
         );
 
         actor.ingest_remote_event(DaemonRemoteEvent {
-            event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
             payload: serde_json::json!({
                 "sequence": 1,
                 "sessionId": "bk-42",
@@ -2299,7 +2299,7 @@ mod tests {
 
         // 2. Delta with read: true on Blocked clears existing active episode.
         actor.ingest_remote_event(DaemonRemoteEvent {
-            event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
             payload: serde_json::json!({
                 "sequence": 1,
                 "sessionId": "bk-rep",
@@ -2313,7 +2313,7 @@ mod tests {
         });
         assert_eq!(actor.get_snapshot().await.counts.dock_badge, 1);
         actor.ingest_remote_event(DaemonRemoteEvent {
-            event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
             payload: serde_json::json!({
                 "sequence": 2,
                 "sessionId": "bk-rep",
@@ -2394,7 +2394,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
                 payload: serde_json::json!({
                     "sequence": 1,
                     "sessionId": "bk-hook",
@@ -2426,7 +2426,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
                 payload: serde_json::json!({
                     "sequence": 2,
                     "sessionId": "bk-plain-idle",
@@ -2460,7 +2460,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
                 payload: serde_json::json!({
                     "sequence": 1,
                     "sessionId": "bk-settle-delta",
@@ -2481,7 +2481,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
                 payload: serde_json::json!({
                     "sequence": 2,
                     "sessionId": "bk-settle-delta",
@@ -2511,7 +2511,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
                 payload: serde_json::json!({
                     "sequence": 3,
                     "sessionId": "bk-settle-delta",
@@ -2573,7 +2573,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_TERMINAL_BELL.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL.to_string(),
                 payload: serde_json::json!({ "sessionId": "bk-bell" }),
             },
             1_000,
@@ -2582,7 +2582,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION.to_string(),
                 payload: serde_json::json!({
                     "sessionId": "bk-osc",
                     "title": "Build finished",
@@ -2595,7 +2595,7 @@ mod tests {
             &mut kernel,
             &mut session_meta,
             DaemonRemoteEvent {
-                event: ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
                 payload: serde_json::json!({
                     "sequence": 1,
                     "sessionId": "bk-agent",
@@ -2678,8 +2678,8 @@ mod tests {
             backend_session_id: "owner-1".into(),
         };
         for event in [
-            ferryx_daemon_protocol::DAEMON_EVENT_TERMINAL_BELL,
-            ferryx_daemon_protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION,
+            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
+            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION,
         ] {
             let alert =
                 || paired_event(event, serde_json::json!({ "title": "Build", "body": "OK" }));
@@ -2727,7 +2727,7 @@ mod tests {
         ingest_fleet_session(&mut kernel, &mut session_meta, &question, 1_000);
         for event in [
             paired_event(
-                ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA,
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA,
                 serde_json::json!({
                     "sequence": 1,
                     "state": "working",
@@ -2736,7 +2736,7 @@ mod tests {
                 }),
             ),
             paired_event(
-                ferryx_daemon_protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED,
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED,
                 serde_json::json!({}),
             ),
         ] {
@@ -2757,7 +2757,7 @@ mod tests {
     async fn a_resolved_proxy_needs_no_daemon_and_names_the_pane_of_a_click() {
         let mut known = HashMap::from([("daemon-session:p1".to_string(), paired_owner())]);
         let bell = paired_event(
-            ferryx_daemon_protocol::DAEMON_EVENT_TERMINAL_BELL,
+            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
             serde_json::json!({}),
         );
         assert_eq!(
@@ -2839,11 +2839,11 @@ mod tests {
                                 DaemonRequest::Handshake { .. } => {
                                     serde_json::json!({
                                         "type": "handshakeOk",
-                                        "version": ferryx_daemon_protocol::DAEMON_PROTOCOL_VERSION,
+                                        "version": ferryx_daemon_client::daemon::protocol::DAEMON_PROTOCOL_VERSION,
                                         "pid": 1,
                                         "epoch": 1,
                                         "capabilities": [
-                                            ferryx_daemon_protocol::HANDSHAKE_FULL_CAPABILITIES_V1
+                                            ferryx_daemon_client::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1
                                         ]
                                     })
                                     .to_string()
@@ -2855,14 +2855,14 @@ mod tests {
                                             .to_string()
                                     } else {
                                         serde_json::to_string(
-                                            &ferryx_daemon_protocol::DaemonResponse::UpdateDesktopPresenceOk,
+                                            &ferryx_daemon_client::daemon::protocol::DaemonResponse::UpdateDesktopPresenceOk,
                                         )
                                         .unwrap()
                                     }
                                 }
                                 DaemonRequest::RemoteSetWindowFocused { .. } => {
                                     serde_json::to_string(
-                                        &ferryx_daemon_protocol::DaemonResponse::RemoteSetWindowFocusedOk,
+                                        &ferryx_daemon_client::daemon::protocol::DaemonResponse::RemoteSetWindowFocusedOk,
                                     )
                                     .unwrap()
                                 }
