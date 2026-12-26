@@ -76,7 +76,7 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         .await
         .unwrap();
         // A job with a model step is held before its script while no core is up.
-        ferryx_hub::supervisor::core_agent::start_for_jobs(&pool, &home.join("core"))
+        ferryx_hub::supervisor::core_agent::start_for_jobs(&pool, &home.join("core"), None)
             .await
             .unwrap();
         let runs: &'static Runs = Box::leak(Box::default());

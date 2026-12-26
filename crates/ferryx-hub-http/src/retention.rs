@@ -28,7 +28,7 @@ pub struct PruneReport {
 
 /// Ledgers whose rows end by themselves, with the time column their age is read from and the
 /// condition under which a row is over.
-const SETTLED_LEDGERS: [(&str, &str, &str); 6] = [
+const SETTLED_LEDGERS: [(&str, &str, &str); 7] = [
     ("outbound_overflow", "created_at", "flushed_at IS NOT NULL"),
     // A post that shows a question is what a reply to it is read by, and one after an open
     // question says that a bare number is no longer for it.
