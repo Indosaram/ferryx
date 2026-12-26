@@ -252,7 +252,11 @@ db() { helper q "$(hub_db)" "$1"; }
 
 held_goal() {
   db "SELECT l.title || ': ' || COALESCE(g.state_detail, 'no detail') FROM supervisor_goals g
-        JOIN lanes l ON l.key = g.lane_key WHERE g.run_state = 'awaiting_owner' LIMIT 1"
+        JOIN lanes l ON l.key = g.lane_key WHERE g.run_state = 'awaiting_owner'
+         AND NOT (COALESCE(g.state_detail, '') LIKE 'RUN_FAILED%' AND (
+           EXISTS(SELECT 1 FROM supervisor_backlog b WHERE b.goal_id = g.goal_id AND b.state = 'started')
+           OR EXISTS(SELECT 1 FROM supervisor_deliveries d
+                      WHERE d.repair_goal_id = g.goal_id AND d.state = 'repairing'))) LIMIT 1"
 }
 
 # No run gets past a goal that waits for the owner, so no wait sits out its limit on one.

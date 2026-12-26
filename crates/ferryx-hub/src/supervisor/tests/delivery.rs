@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::completion::{close_claims, git, ASSESS_COMPLETE};
+use super::completion::{close_claims, git, ASSESS_COMPLETE, HOST};
 use super::finish::{commit, verify_after_review, PassingReviewer, Split};
 use crate::agent_control::{FixedLauncher, RecordingControl};
 use crate::error::Result;
@@ -484,6 +484,16 @@ async fn a_repair_goal_that_fails_for_good_needs_the_owner_and_retry_repairs_aga
 
     fail_repair(&split, &repair_id).await;
     drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    // One message about the failed repair: the delivery's own.
+    let messages: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
+        .fetch_all(&split.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        messages.iter().filter(|text| text.contains("repair")).count(),
+        1,
+        "{messages:?}"
+    );
 
     let failed = row(&split, &split.parent).await;
     assert_eq!(failed.state, State::NeedsOwner);

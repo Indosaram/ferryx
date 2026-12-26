@@ -5,18 +5,16 @@ use std::collections::HashSet;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
 use crate::supervisor::admission::{self, AdmissionError, SubmitOutcome};
 use crate::supervisor::backlog::{self, BacklogItem, GoalEndState};
 use crate::supervisor::memory_import::looks_like_secret;
-use crate::supervisor::receipts::PAIRED_SETTLE_UNOBSERVED;
 use crate::supervisor::request::FAILED_GOAL_CANCELLED;
-use crate::supervisor::run_queue::run_failed_for_good;
+use crate::supervisor::run_queue::failed_for_good;
 use crate::supervisor::system_work::{SYSTEM_CHANNEL, SYSTEM_TURNS};
 use crate::supervisor::transcript::{self, Role};
 use crate::supervisor::{
-    delivery_report, goal_delivery, goal_of, launch_retry_pending, owner_commands, request,
-    RunState, SupervisorError, SupervisorRuntime,
+    delivery_report, goal_delivery, goal_of, owner_commands, request,
+    SupervisorError, SupervisorRuntime,
 };
 
 /// Settles finished `started` backlog items from their goals and deliveries, recovers any
@@ -245,12 +243,8 @@ async fn settle_and_recover(
     Ok(())
 }
 
-/// Settles a failed goal's item. A goal held for the owner counts only when its run failed for
-/// good ([`run_failed_for_good`]). A `degraded` goal counts unless it can still move on without a new goal: a
-/// configuration launch retry is to come, its paired host may return
-/// ([`crate::supervisor::dispatcher::Dispatcher::resume_paired_hosts`]), or its paired run can
-/// no longer be observed and may still be working, which only the owner can tell. The goal is
-/// cancelled first, so it cannot resume beside the goal that replaces it.
+/// Settles the item of a goal that [`failed_for_good`]. The goal is cancelled first, so it cannot
+/// resume beside the goal that replaces it.
 async fn fail_goal_item(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -260,16 +254,10 @@ async fn fail_goal_item(
     let Some(goal) = goal_of(pool, goal_id).await? else {
         return Ok(false);
     };
+    if !failed_for_good(pool, &goal).await? {
+        return Ok(false);
+    }
     let detail = goal.state_detail.as_deref();
-    if goal.run_state != RunState::Degraded && !run_failed_for_good(goal.run_state, detail) {
-        return Ok(false);
-    }
-    let held = detail.is_some_and(|detail| {
-        detail.starts_with(PAIRED_HOST_UNREACHABLE) || detail.starts_with(PAIRED_SETTLE_UNOBSERVED)
-    });
-    if held || launch_retry_pending(pool, goal_id, detail).await? {
-        return Ok(false);
-    }
     let reason = detail.unwrap_or("goal failed").to_owned();
     backlog::note_failure(pool, item_id, &reason).await?;
     request::cancel_failed_goal(pool, rt, &goal).await?;
@@ -445,6 +433,120 @@ mod tests {
         assert_eq!(queued.state, backlog::State::Queued);
         assert_eq!(queued.attempts, 1);
         assert_eq!(goal_state(&pool, &goal_id).await, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn backlog_goal_degraded_twice_tells_the_owner_one_question() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (item_id, first) = started_item(&pool, &rt).await;
+        let mut goal_id = first;
+        for _ in 0..2 {
+            // The dispatcher's own steps for a launch that failed: claim, hold, report.
+            let dispatch = crate::supervisor::ready_dispatches(&pool, 1)
+                .await
+                .unwrap()
+                .remove(0);
+            crate::supervisor::claim_dispatch(
+                &pool,
+                &rt,
+                &dispatch.request_id,
+                dispatch.goal_revision,
+                dispatch.generation,
+            )
+            .await
+            .unwrap();
+            let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+            crate::supervisor::transition_goal(
+                &pool,
+                &rt,
+                &goal_id,
+                goal.revision,
+                goal.run_state,
+                crate::supervisor::RunState::Degraded,
+                Some("DISPATCH_FAILED: nothing was sent"),
+            )
+            .await
+            .unwrap();
+            crate::supervisor::after_settle(
+                &pool,
+                &rt,
+                &goal_id,
+                crate::supervisor::RunState::Degraded,
+            )
+            .await;
+            tick(&pool, &rt).await.unwrap();
+            let item = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+            goal_id = item.goal_id.unwrap_or_default();
+        }
+        let told: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn uncertain_start_is_told_once_and_resend_or_cancel_moves_the_item_on() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        let (item_id, goal_id) = started_item(&pool, &rt).await;
+        // The claim is taken, then the hub restarts before any start is confirmed.
+        let dispatch = crate::supervisor::ready_dispatches(&pool, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        crate::supervisor::claim_dispatch(
+            &pool,
+            &rt,
+            &dispatch.request_id,
+            dispatch.goal_revision,
+            dispatch.generation,
+        )
+            .await
+            .unwrap();
+        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            crate::supervisor::goal_report::announce_uncertain(&pool)
+                .await
+                .unwrap();
+            tick(&pool, &rt).await.unwrap();
+        }
+        let told: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(&goal_id), "{told:?}");
+
+        let resend = format!("resend goal {goal_id}");
+        let chatter = format!("please {resend} when you can");
+        assert!(owner_commands::handle(&pool, &chatter).await.is_none());
+        assert_eq!(goal_state(&pool, &goal_id).await, "delivery_uncertain");
+
+        owner_commands::handle(&pool, &resend).await.unwrap();
+        crate::supervisor::goal_report::announce_uncertain(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        assert_eq!(goal_state(&pool, &goal_id).await, "ready");
+        let resent = crate::supervisor::ready_dispatches(&pool, 1).await.unwrap();
+        assert_eq!(resent[0].goal_id, goal_id);
+        let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_app_transcript")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(told, 1);
+
+        owner_commands::handle(&pool, &format!("cancel goal {goal_id}"))
+            .await
+            .unwrap();
+        tick(&pool, &rt).await.unwrap();
+        let item = backlog::get(&pool, &item_id).await.unwrap().unwrap();
+        assert_eq!(item.state, backlog::State::Cancelled);
     }
 
     #[tokio::test]

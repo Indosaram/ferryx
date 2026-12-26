@@ -19,12 +19,14 @@ use tokio::sync::{broadcast, Mutex};
 use super::autonomy::DecisionGate;
 use super::changes::Change;
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::receipts::PAIRED_SETTLE_UNOBSERVED;
 use super::usage_limits::record_usage;
 use super::{
     attach_session, claim_dispatch, confirm_claim_before_transmit, goal_of, record_start,
     require_goal, transition_goal_in, Dispatch, ExecutionBinding, ExecutionKind, Receipt, RunState,
     SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
+use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// The goal is waiting for a run slot; the reason follows the code.
@@ -42,6 +44,23 @@ const EXHAUSTED: &str = "EXHAUSTED: ";
 /// owner with a [`RUN_FAILED`] detail. Any other hold waits for the owner's answer.
 pub(crate) fn run_failed_for_good(state: RunState, detail: Option<&str>) -> bool {
     state == RunState::AwaitingOwner && detail.is_some_and(|detail| detail.starts_with(RUN_FAILED))
+}
+
+/// Whether `goal` failed for good, so nothing but a new goal gets past it: `degraded` with no
+/// launch retry to come and no paired host that may still finish it, or held for a run that
+/// failed with no harness left.
+pub(crate) async fn failed_for_good(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+) -> Result<bool, SupervisorError> {
+    let detail = goal.state_detail.as_deref();
+    if goal.run_state != RunState::Degraded {
+        return Ok(run_failed_for_good(goal.run_state, detail));
+    }
+    let paired = detail.is_some_and(|detail| {
+        detail.starts_with(PAIRED_HOST_UNREACHABLE) || detail.starts_with(PAIRED_SETTLE_UNOBSERVED)
+    });
+    Ok(!paired && !super::launch_retry_pending(pool, &goal.goal_id, detail).await?)
 }
 
 /// Names the harness (and account, `''` for none) a goal asks to run on, inside the caller's

@@ -4,6 +4,8 @@
 //!
 //! Harnesses come only from the running agent host; nothing here names one.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,6 +16,7 @@ use super::backlog::{self, BacklogItem, State};
 use super::core_agent::{self, CoreChoice, CoreSettings, CoreStatus, SupervisorCore};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
+use super::goal_report::uncertain_words;
 use super::orchestration::HarnessInfo;
 use super::usage_limits::{self, Scope};
 use super::{owner_commands, SupervisorError, SupervisorRuntime};
@@ -515,6 +518,15 @@ async fn parents(pool: &SqlitePool) -> Result<Vec<Value>> {
     Ok(parents)
 }
 
+async fn uncertain_goals(pool: &SqlitePool) -> Result<HashSet<String>> {
+    let goals: Vec<String> = sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_goals WHERE run_state = 'delivery_uncertain'",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(goals.into_iter().collect())
+}
+
 /// Every delivery, split goal or not: the unfinished ones first, then the latest ended.
 async fn deliveries(pool: &SqlitePool) -> Result<Vec<Value>> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -527,6 +539,7 @@ async fn deliveries(pool: &SqlitePool) -> Result<Vec<Value>> {
     .bind(MAX_PARENTS)
     .fetch_all(pool)
     .await?;
+    let uncertain = uncertain_goals(pool).await?;
     let mut entries = Vec::with_capacity(rows.len());
     for (goal_id, project_id, title) in rows {
         if let Some(row) = goal_delivery::get_delivery(pool, &goal_id).await? {
@@ -534,6 +547,11 @@ async fn deliveries(pool: &SqlitePool) -> Result<Vec<Value>> {
             entry["goalId"] = json!(goal_id);
             entry["projectId"] = json!(project_id);
             entry["title"] = json!(title);
+            if let Some(repair) = row.repair_goal_id.as_deref() {
+                if uncertain.contains(repair) {
+                    entry["reason"] = json!(uncertain_words(repair));
+                }
+            }
             entries.push(entry);
         }
     }
@@ -543,6 +561,7 @@ async fn deliveries(pool: &SqlitePool) -> Result<Vec<Value>> {
 /// The open backlog in start order, its settings and why nothing starts now. The stored work
 /// stays out: it carries the whole instruction.
 async fn backlog_view(pool: &SqlitePool, projects: &[(String, String)]) -> Result<Value> {
+    let uncertain = uncertain_goals(pool).await?;
     let items: Vec<Value> = backlog::list(pool, false)
         .await?
         .into_iter()
@@ -559,7 +578,10 @@ async fn backlog_view(pool: &SqlitePool, projects: &[(String, String)]) -> Resul
                 "priority": item.priority,
                 "state": item.state,
                 "attempts": item.attempts,
-                "reason": item.reason,
+                "reason": item.goal_id.as_deref()
+                    .filter(|goal| uncertain.contains(*goal))
+                    .map(uncertain_words)
+                    .or(item.reason),
                 "goalId": item.goal_id,
             })
         })

@@ -16,9 +16,9 @@ use super::goal_delivery::{self, Mode};
 use super::orchestration::AgentHost;
 use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
-use super::SupervisorRuntime;
+use super::{RunState, SupervisorRuntime};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
 use crate::storage::now_rfc3339;
 
@@ -92,6 +92,12 @@ enum Command {
         goal_id: String,
         approve: bool,
     },
+    ResendGoal {
+        goal_id: String,
+    },
+    CancelGoal {
+        goal_id: String,
+    },
 }
 
 /// Whether `word` can only be meant as a goal id, so "deliver yes please" stays conversation.
@@ -123,6 +129,16 @@ fn parse(text: &str) -> Option<Command> {
     match words.as_slice() {
         ["retry", "delivery", id] | ["전달", "재시도", id] if is_goal_id(id) => {
             Some(Command::RetryDelivery {
+                goal_id: (*id).to_owned(),
+            })
+        }
+        ["resend", "goal", id] | ["작업", "다시", "보내기", id] if is_goal_id(id) => {
+            Some(Command::ResendGoal {
+                goal_id: (*id).to_owned(),
+            })
+        }
+        ["cancel", "goal", id] | ["작업", "취소", id] if is_goal_id(id) => {
+            Some(Command::CancelGoal {
                 goal_id: (*id).to_owned(),
             })
         }
@@ -490,8 +506,61 @@ async fn delivery_mode(
     ))
 }
 
+/// Sends the instruction of a goal whose start was never confirmed once more.
+async fn resend_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
+    let failed = |error: String| HubError::message(error);
+    let goal = super::goal_of(pool, goal_id)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let Some(goal) = goal.filter(|goal| goal.run_state == RunState::DeliveryUncertain) else {
+        return Ok(crate::locale::text(
+            &format!("작업 {goal_id}은(는) 시작 확인을 기다리는 상태가 아니어서 다시 보내지 않았습니다."),
+            &format!("Goal {goal_id} is not waiting on an unconfirmed start, so nothing was sent again."),
+        ));
+    };
+    let owner = super::admission::installation_owner(pool)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    super::request::resend_uncertain(pool, &SupervisorRuntime::current(), &goal, &owner)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    Ok(crate::locale::text(
+        &format!("작업 {goal_id}을(를) 다시 보냅니다."),
+        &format!("Sending goal {goal_id} again."),
+    ))
+}
+
+async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
+    let failed = |error: String| HubError::message(error);
+    let goal = super::goal_of(pool, goal_id)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let Some(goal) = goal.filter(|goal| !goal.run_state.is_terminal()) else {
+        return Ok(crate::locale::text(
+            &format!("취소할 수 있는 작업 {goal_id}이(가) 없습니다."),
+            &format!("There is no open goal {goal_id} to cancel."),
+        ));
+    };
+    super::request::cancel_goal(
+        pool,
+        &SupervisorRuntime::current(),
+        &goal,
+        goal.revision,
+        "cancelled by owner",
+        agent_control().as_ref(),
+    )
+    .await
+    .map_err(|error| failed(error.to_string()))?;
+    Ok(crate::locale::text(
+        &format!("작업 {goal_id}을(를) 취소했습니다."),
+        &format!("Cancelled goal {goal_id}."),
+    ))
+}
+
 async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
     Ok(Some(match command {
+        Command::ResendGoal { goal_id } => resend_goal(pool, &goal_id).await?,
+        Command::CancelGoal { goal_id } => cancel_goal(pool, &goal_id).await?,
         Command::Stop => {
             let outcome = stop_all(pool).await?;
             let stopped = outcome.stopped;

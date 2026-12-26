@@ -1529,6 +1529,25 @@ struct Resolved {
 ///   wake grades it like any finished run: the goal moves to `verifying`, or to waiting while
 ///   dependencies are pending. Grading still needs Ferryx's own checks and an idle pane; the
 ///   owner's word proves no requirement.
+/// The owner's `not_delivered` answer for `goal`, at the revision he was shown it.
+pub(crate) async fn resend_uncertain(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    by: &str,
+) -> Result<(), RequestFailure> {
+    resolve_delivery(
+        pool,
+        rt,
+        goal,
+        goal.revision,
+        DeliveryOutcome::NotDelivered,
+        by,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn resolve_delivery(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,

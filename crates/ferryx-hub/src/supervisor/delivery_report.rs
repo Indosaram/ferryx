@@ -473,6 +473,21 @@ pub(crate) fn status_line(row: &DeliveryRecord) -> String {
         State::NeedsOwner => {
             let why = reason.unwrap_or_else(|| text("확인이 필요합니다", "it needs you"));
             let remedy = remedy(row.reason_code.as_deref().unwrap_or_default());
+            let landed = row.mode == Mode::LocalPush
+                && row.merged_commit.is_some()
+                && !why.contains("not pushed")
+                && !why.contains("푸시되지");
+            let pr = if landed {
+                format!(
+                    "{pr} {}",
+                    text(
+                        &format!("로컬 {target}에는 이전 버전이 이미 있고 푸시되지 않았습니다."),
+                        &format!("Local {target} already holds an earlier version; it was not pushed."),
+                    )
+                )
+            } else {
+                pr.to_string()
+            };
             text(
                 &format!("전달하지 못했습니다: {why}.{pr} {remedy} 그런 다음 `전달 재시도 {id}`라고 답해 주세요."),
                 &format!("not delivered: {why}.{pr} {remedy} Then reply `retry delivery {id}`."),

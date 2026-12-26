@@ -23,7 +23,7 @@ use super::goal_delivery::{self, Approval, DeliveryRecord, Mode, State};
 use super::orchestration::AgentHost;
 use super::parts_finish::{self, Finisher, Review};
 use super::request::{self, FAILED_GOAL_CANCELLED};
-use super::run_queue::run_failed_for_good;
+use super::run_queue::failed_for_good;
 use super::system_work::SYSTEM_TURNS;
 use super::{settlement, RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 use crate::goals::contract::RequirementSpec;
@@ -420,7 +420,8 @@ impl Driver {
             self.advance(row, &repo, &mut holders, now).await;
         }
         self.clean_delivered(now).await?;
-        delivery_report::post_ends(&self.pool).await
+        delivery_report::post_ends(&self.pool).await?;
+        super::goal_report::announce_uncertain(&self.pool).await
     }
 
     async fn advance(
@@ -1303,16 +1304,11 @@ impl Driver {
                 self.needs_owner(row, "repair_cancelled", "the repair goal was cancelled")
                     .await
             }
-            state => {
-                let detail = repair.state_detail.as_deref();
-                let failed = if state == RunState::Degraded {
-                    !super::launch_retry_pending(&self.pool, &repair.goal_id, detail).await?
-                } else {
-                    run_failed_for_good(state, detail)
-                };
-                if !failed {
+            _ => {
+                if !failed_for_good(&self.pool, &repair).await? {
                     return Ok(());
                 }
+                let detail = repair.state_detail.as_deref();
                 let reason = format!(
                     "the repair goal failed: {}",
                     detail.unwrap_or("no reason recorded")

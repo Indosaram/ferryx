@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::completion::{git, judge, ScriptedModel, ASSESS_COMPLETE};
+use super::completion::{git, judge, ScriptedModel, ASSESS_COMPLETE, HOST};
 use crate::agent_control::RecordingControl;
 use crate::error::Result;
 use crate::goals::contract::RequirementSpec;
@@ -30,7 +30,6 @@ use crate::supervisor::{
 };
 
 const OWNER: &str = "slack:T1:U-owner";
-const HOST: &str = "host-a";
 const DEADLINE: Duration = Duration::from_secs(10);
 const CONVERGED: &str =
     r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;

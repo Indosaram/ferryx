@@ -539,11 +539,14 @@ pub async fn set_goal_id(
     Ok(result.rows_affected() > 0)
 }
 
-/// Whether an open item is waiting on `goal_id`.
+/// Whether a started item or a repairing delivery is waiting on `goal_id`, and so will answer for
+/// its failure itself.
 pub async fn waits_on(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_backlog
-          WHERE goal_id = ? AND state = 'started')",
+          WHERE goal_id = ?1 AND state = 'started')
+          OR EXISTS(SELECT 1 FROM supervisor_deliveries
+          WHERE repair_goal_id = ?1 AND state = 'repairing')",
     )
     .bind(goal_id)
     .fetch_one(pool)

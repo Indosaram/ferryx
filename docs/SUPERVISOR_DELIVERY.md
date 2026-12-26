@@ -38,6 +38,8 @@ A command is the whole message, sent by you from chat, the desktop app or the ph
 | `deliver default [for <project>]` | `전달 기본 [프로젝트 <project>]` | remove the choice |
 | `deliver yes <goal>` / `deliver no <goal>` | `전달 승인 <goal>` / `전달 거절 <goal>` | answer a question |
 | `retry delivery <goal>` | `전달 재시도 <goal>` | try again from the start |
+| `resend goal <goal>` | `작업 다시 보내기 <goal>` | send a goal whose start was not confirmed again |
+| `cancel goal <goal>` | `작업 취소 <goal>` | give up an open goal |
 | `backlog` | `백로그` | list the backlog |
 | `pause backlog` / `resume backlog` | `백로그 일시정지` (or `백로그 멈춰`) / `백로그 재개` | stop or continue automatic starts |
 
@@ -92,6 +94,19 @@ goals are open at once; the panel changes that limit, reorders, cancels, answers
 Nothing starts while the backlog is paused, everything is stopped, or the day's token limit is
 reached. An item is done once its delivery is. A failed goal is tried once more, then the item
 waits for your answer.
+
+## When a start is not confirmed
+
+If the hub restarts, or a send ends, before a worker is known to have started, the goal waits in
+`delivery_uncertain`. It is not sent again, because the first worker may still be running. You get
+one message naming the goal, and its backlog item or delivery shows the same reason.
+
+The first worker may still be running, so check that first. Then send one of these as the whole
+message (inside a longer message it is not a command):
+
+- `resend goal <id>` / `작업 다시 보내기 <id>` sends it again. The item or delivery then goes on.
+- `cancel goal <id>` / `작업 취소 <id>` gives it up. A backlog item is closed as cancelled. A
+  repair ends its delivery, which `retry delivery <id>` can start again.
 
 ## Limits
 

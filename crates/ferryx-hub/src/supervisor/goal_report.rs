@@ -243,13 +243,19 @@ fn setup_wait_words() -> (String, String) {
 /// The report body: outcome headline, then the five parts, without any line that looks like a
 /// credential. Empty when the state is not a settle.
 fn body_of(facts: &Facts<'_>) -> String {
-    let Some(word) = outcome(facts.state) else {
+    // A run that failed for good asked nothing: it reads as failed, with what he can do.
+    let state = if super::run_queue::run_failed_for_good(facts.state, facts.detail) {
+        RunState::Degraded
+    } else {
+        facts.state
+    };
+    let Some(word) = outcome(state) else {
         return String::new();
     };
     let (word, next) = if facts.setup_wait && facts.state == RunState::Degraded {
         setup_wait_words()
     } else {
-        (word, next_step(facts.state))
+        (word, next_step(state))
     };
     let next = match &facts.delivery {
         Some(delivery) if delivery.state.is_open() => crate::locale::text(
@@ -475,6 +481,34 @@ pub async fn report_line(
     Ok(true)
 }
 
+/// Why a goal in `delivery_uncertain` waits and how the owner ends it.
+pub(crate) fn uncertain_words(goal_id: &str) -> String {
+    crate::locale::text(
+        &format!("작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요. 그다음 다시 보내려면 '작업 다시 보내기 {goal_id}', 그만두려면 '작업 취소 {goal_id}'라고만 보내 주세요."),
+        &format!("It was not confirmed that a worker started, so nothing was sent again. The first worker may still be running, so check that first. Then send just 'resend goal {goal_id}' to send it again, or 'cancel goal {goal_id}' to give it up."),
+    )
+}
+
+/// Tells the owner, once per goal and revision, about each goal in `delivery_uncertain`. Read
+/// from the stored state, so a restart between that write and the message loses nothing.
+pub(crate) async fn announce_uncertain(pool: &SqlitePool) -> Result<(), SupervisorError> {
+    let goals: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT g.goal_id, g.revision, l.title FROM supervisor_goals g
+           JOIN lanes l ON l.key = g.lane_key
+          WHERE g.run_state = 'delivery_uncertain'",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (goal_id, revision, title) in goals {
+        let key = format!("delivery-uncertain:{goal_id}:r{revision}");
+        let body = format!("{title}: {}", uncertain_words(&goal_id));
+        if let Err(error) = report_line(pool, &goal_id, &key, &body).await {
+            tracing::warn!(%goal_id, %error, "an uncertain delivery was not reported");
+        }
+    }
+    Ok(())
+}
+
 /// Report the settle of `goal_id` in the conversation it came from, once. Returns whether
 /// something new was written; `false` when the goal is not settled, when it is already reported,
 /// or when the report would be empty.
@@ -501,8 +535,8 @@ pub async fn report_settled(
     if !is_settled(goal.run_state) {
         return Ok(false);
     }
-    // The backlog retries this one or asks its own question: nothing is needed from the owner yet.
-    if super::run_queue::run_failed_for_good(goal.run_state, goal.state_detail.as_deref())
+    // The backlog or the delivery waiting on it speaks for this failure.
+    if super::run_queue::failed_for_good(pool, &goal).await?
         && super::backlog::waits_on(pool, goal_id).await?
     {
         return Ok(false);
