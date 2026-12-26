@@ -594,6 +594,120 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
     }
 }
 
+/// A hub that died after a turn asked for the host takes that question back, whichever client sent
+/// the message: the message runs again and asks anew. A question whose reply the transcript already
+/// shows stays the owner's to answer.
+#[tokio::test]
+async fn a_dead_hubs_question_goes_unless_the_transcript_shows_it() {
+    use crate::supervisor::{admission, app_work, questions, transcript, ChannelProvider};
+
+    let pool = memory_pool_long_timeout().await;
+    admit_goal(&pool, "app:earlier", "running").await;
+    let owner = admission::installation_owner(&pool).await.unwrap();
+    let identity = crate::supervisor::identity_of(&pool, &owner).await.unwrap();
+    let supervisor_id = identity.unwrap().supervisor_id;
+    let option = questions::QuestionOption {
+        id: "ferryx".into(),
+        name: "ferryx".into(),
+        path: None,
+    };
+    for (adapter, shown) in [
+        ("desktop", false),
+        ("cli", false),
+        ("mcp", false),
+        ("phone", true),
+    ] {
+        let request_id = format!("dead-hub-{adapter}");
+        let actor = app_work::APP_TURNS.actor(&owner, &request_id, "1");
+        let check = r#"it builds | check: command ["cargo","build"]"#.to_owned();
+        let work = app_work::submit_from_call(
+            "Fix the release build",
+            &[check],
+            &[],
+            crate::meta::mhc_supervisor::WorkerPreference::Any,
+            &actor,
+        )
+        .unwrap();
+        let project = questions::QuestionDraft {
+            work,
+            supervisor_id: supervisor_id.clone(),
+            owner_principal: owner.clone(),
+            adapter: ChannelProvider::Desktop,
+            conversation_id: request_id.clone(),
+            channel_id: app_work::APP_CHANNEL.into(),
+            thread_id: String::new(),
+            missing: "project".into(),
+            asked_by: None,
+            follows: None,
+        };
+        let options = std::slice::from_ref(&option);
+        let (project_question, _) = questions::ask(&pool, &project, options).await.unwrap();
+        let resume = Resume::App {
+            adapter: adapter.into(),
+            input: transcript::ConverseInput {
+                text: "1".into(),
+                mentions: Vec::new(),
+                request_id: request_id.clone(),
+                question_id: None,
+            },
+        };
+        open_owner_request(
+            &pool,
+            &OwnerRequest {
+                adapter,
+                conversation_id: app_work::APP_CHANNEL,
+                source_message_id: &request_id,
+                channel_id: None,
+                thread_id: None,
+                text: "1",
+                resume: Some(&resume),
+            },
+        )
+        .await
+        .unwrap();
+        questions::answer_question(&pool, &actor, &project_question, "1")
+            .await
+            .unwrap()
+            .expect("the option answers the question");
+        let host = questions::QuestionDraft {
+            missing: "host".into(),
+            asked_by: Some(questions::source_of(&actor)),
+            follows: Some(project_question.clone()),
+            ..project
+        };
+        let (host_question, asked) = questions::ask(&pool, &host, options).await.unwrap();
+        if shown {
+            let reply_id = format!("reply:{request_id}");
+            transcript::append(
+                &pool,
+                transcript::Role::Supervisor,
+                &asked,
+                &[],
+                &reply_id,
+                1,
+            )
+            .await
+            .unwrap();
+        }
+        lifecycle::settle_cut_off(&pool).await.unwrap();
+        let left: Vec<(String, String)> = sqlx::query_as(
+            "SELECT question_id, status FROM supervisor_questions
+              WHERE question_id IN (?, ?) ORDER BY rowid",
+        )
+        .bind(&project_question)
+        .bind(&host_question)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // The run that follows finds the answer it recorded.
+        let mut expected = vec![(project_question, "answered".to_owned())];
+        if shown {
+            expected.push((host_question, "open".to_owned()));
+        }
+        assert_eq!(left, expected, "{adapter}");
+    }
+}
+
 /// Holding lines read like a person wrote them, in the owner's language, and never show a raw
 /// status name.
 #[test]
