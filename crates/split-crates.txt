@@ -16,3 +16,5 @@ crates/ferryx-native-terminal/Cargo.toml
 crates/ferryx-notify/Cargo.toml
 crates/ferryx-hub-proto/Cargo.toml
 crates/ferryx-mail-proto/Cargo.toml
+crates/ferryx-account/Cargo.toml
+crates/ferryx-relay/Cargo.toml
