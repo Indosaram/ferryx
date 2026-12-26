@@ -581,7 +581,7 @@ impl AccountGrants for AccountService {
                 &identity,
                 &record_id,
                 &attach_public_key,
-                crate::account::store::now_secs(),
+                ferryx_foundation::util::now_secs(),
             )?),
             attach_public_key,
         };
@@ -652,26 +652,7 @@ where
         .map_err(|error| error.to_string())
 }
 
-/// This machine's proof, by its enrolled machine key, that it asks for the grant on
-/// `target_machine_record_id` for its own device key `attach_public_key`
-/// ([`crate::remote::account_protocol::grant_requester_nonce`]).
-pub(crate) fn requester_proof(
-    identity: &crate::remote::auth::MachineIdentity,
-    target_machine_record_id: &str,
-    attach_public_key: &str,
-    now: u64,
-) -> Result<crate::remote::account_protocol::GrantRequesterProof, String> {
-    let nonce = crate::remote::account_protocol::grant_requester_nonce(
-        &identity.machine_id,
-        target_machine_record_id,
-        attach_public_key,
-    );
-    Ok(crate::remote::account_protocol::GrantRequesterProof {
-        machine_id: identity.machine_id.clone(),
-        timestamp: now,
-        signature: crate::remote::auth::sign_challenge(identity, &nonce, now)?,
-    })
-}
+pub(crate) use ferryx_remote_core::account_protocol::requester_proof;
 
 #[cfg(test)]
 pub(crate) mod tests {

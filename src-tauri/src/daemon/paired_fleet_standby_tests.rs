@@ -139,7 +139,7 @@ impl Machines {
             .unwrap();
         let relay_keys = root.path().join("relay-keys.json");
         let relay_state = ferryx_foundation::blocking::run_blocking(move || {
-            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_keys).map_err(
+            ferryx_relay::relay_server::RelayState::new_with_key_store(vec![], relay_keys).map_err(
                 |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
             )
         })
@@ -150,7 +150,7 @@ impl Machines {
         let relay = tokio::spawn(async move {
             axum::serve(
                 relay_listener,
-                crate::remote::relay_server::relay_router(relay_state)
+                ferryx_relay::relay_server::relay_router(relay_state)
                     .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await

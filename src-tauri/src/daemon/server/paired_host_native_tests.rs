@@ -64,7 +64,7 @@ async fn exercise(root: &Path) -> anyhow::Result<()> {
             }
         }
     });
-    let relay_state = crate::remote::relay_server::RelayState::new_with_key_store(
+    let relay_state = ferryx_relay::relay_server::RelayState::new_with_key_store(
         vec![],
         root.join("relay-keys.json"),
     )
@@ -74,7 +74,7 @@ async fn exercise(root: &Path) -> anyhow::Result<()> {
     tasks.spawn(async move {
         axum::serve(
             relay_listener,
-            crate::remote::relay_server::relay_router(relay_state)
+            ferryx_relay::relay_server::relay_router(relay_state)
                 .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .await

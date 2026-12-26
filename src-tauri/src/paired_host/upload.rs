@@ -408,4 +408,22 @@ mod tests {
         };
         assert!(is_retryable_client_error(&ambiguous_transport));
     }
+
+    #[test]
+    fn paste_upload_chunk_fits_the_forwarded_body_cap() {
+        let request = crate::remote::machine_protocol::PasteUploadChunkRequest {
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            upload_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f5".into(),
+            file_name: "x".repeat(255),
+            chunk_index: u32::MAX,
+            total_chunks: u32::MAX,
+            data: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                vec![0u8; UPLOAD_CHUNK_BYTES],
+            ),
+            offset: Some(u64::MAX),
+            total_bytes: Some(u64::MAX),
+        };
+        assert!(serde_json::to_vec(&request).unwrap().len() < 64 * 1024);
+    }
 }

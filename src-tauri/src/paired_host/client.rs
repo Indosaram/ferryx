@@ -382,11 +382,11 @@ fn map_ticket_error(status: reqwest::StatusCode, bytes: &[u8]) -> ClientError {
 
 fn sanitize_relay_stage(raw: &str) -> Option<&'static str> {
     match raw {
-        crate::remote::relay_server::RELAY_STAGE_DATA_PAIRING_TIMEOUT => {
-            Some(crate::remote::relay_server::RELAY_STAGE_DATA_PAIRING_TIMEOUT)
+        ferryx_remote_core::relay_protocol::RELAY_STAGE_DATA_PAIRING_TIMEOUT => {
+            Some(ferryx_remote_core::relay_protocol::RELAY_STAGE_DATA_PAIRING_TIMEOUT)
         }
-        crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT => {
-            Some(crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT)
+        ferryx_remote_core::relay_protocol::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT => {
+            Some(ferryx_remote_core::relay_protocol::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT)
         }
         _ => None,
     }
@@ -822,11 +822,11 @@ pub const REMOTE_DESKTOP_STREAM_TARGET: &str = "/api/v1/remote-desktop/stream";
 
 /// The relay lifetime class of a socket opened for `ticket_target`: the remote desktop
 /// bridge is a long-lived stream, every other socket keeps the default.
-fn relay_session_kind(ticket_target: &str) -> crate::remote::relay_server::SessionKind {
+fn relay_session_kind(ticket_target: &str) -> ferryx_remote_core::relay_protocol::SessionKind {
     if ticket_target == REMOTE_DESKTOP_STREAM_TARGET {
-        crate::remote::relay_server::SessionKind::RemoteDesktop
+        ferryx_remote_core::relay_protocol::SessionKind::RemoteDesktop
     } else {
-        crate::remote::relay_server::SessionKind::Http
+        ferryx_remote_core::relay_protocol::SessionKind::Http
     }
 }
 /// Largest bridge message: one channel byte plus a TCP chunk of at most 60000 bytes or one
@@ -1959,7 +1959,7 @@ impl MachineClient {
             attach,
             bearer: &bearer,
             published_origins: &host.published_origins,
-            session_kind: crate::remote::relay_server::SessionKind::Http,
+            session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
         };
         let mut cancellation = lease.cancellation();
         let response = tokio::select! { biased;
@@ -2067,7 +2067,7 @@ impl MachineClient {
                 let content_type = response.headers().get("content-type").cloned();
                 let relay_stage = response
                     .headers()
-                    .get(crate::remote::relay_server::RELAY_STAGE_HEADER)
+                    .get(ferryx_remote_core::relay_protocol::RELAY_STAGE_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(sanitize_relay_stage);
                 let rotated = response
@@ -2903,7 +2903,7 @@ pub async fn supervisor_secure_request(
         attach,
         bearer: &bearer,
         published_origins: &host.published_origins,
-        session_kind: crate::remote::relay_server::SessionKind::Http,
+        session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
     };
     let mut cancellation = lease.cancellation();
     tokio::select! { biased;
@@ -3007,7 +3007,7 @@ pub async fn host_secure_request_with(
         attach,
         bearer: &bearer,
         published_origins: &host.published_origins,
-        session_kind: crate::remote::relay_server::SessionKind::Http,
+        session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
     };
     let mut cancellation = lease.cancellation();
     tokio::select! { biased;

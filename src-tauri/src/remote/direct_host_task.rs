@@ -518,19 +518,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_enrolled_host_direct_route_active_suspended_recovery_lifecycle() {
-        use crate::account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
-        use crate::account::billing::lemonsqueezy::LemonSqueezyConfig;
-        use crate::account::billing::routes::billing_routes;
         use crate::account::enroll_client::AccountEnrollmentRecord;
-        use crate::account::mailer::FileMailer;
-        use crate::account::origin::DeploymentMode;
-        use crate::account::service::AccountState;
-        use crate::account::store::{AccountStore, MachineRecord, UserRecord};
         use crate::remote::auth::MachineIdentity;
         use crate::remote::direct_lease::{
             renew_host_lease, spawn_lease_cancellation_watch, HostLeaseContext, HostLeaseState,
             LeaseAttempt,
         };
+        use ferryx_account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
+        use ferryx_account::billing::lemonsqueezy::LemonSqueezyConfig;
+        use ferryx_account::billing::routes::billing_routes;
+        use ferryx_account::mailer::FileMailer;
+        use ferryx_account::origin::DeploymentMode;
+        use ferryx_account::service::AccountState;
+        use ferryx_account::store::{AccountStore, MachineRecord, UserRecord};
         use base64::Engine;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
@@ -979,7 +979,7 @@ mod tests {
                     let mut store = AccountStore::load(&db_path).expect("load store");
                     store.billing_states.insert(
                         user_id.clone(),
-                        crate::account::store::BillingStateRecord {
+                        ferryx_account::store::BillingStateRecord {
                             owner_key: user_id,
                             grace_started_at: Some(grace_started),
                             stopped_at: Some(now.saturating_sub(3600)),

@@ -793,10 +793,10 @@ mod tests {
 
     #[test]
     fn a_session_that_control_served_itself_is_no_forwarded_one() {
-        let paired = "DEBUG ferryx_lib::remote::relay_server: relay session paired\n";
+        let paired = "DEBUG ferryx_relay::relay_server: relay session paired\n";
         let forwarded = |route: &str| {
             format!(
-                "INFO ferryx_lib::remote::relay_server::relay_forward: serving a request that \
+                "INFO ferryx_relay::relay_server::relay_forward: serving a request that \
                  control forwarded peer=127.0.0.1 route={route:?}\n"
             )
         };
