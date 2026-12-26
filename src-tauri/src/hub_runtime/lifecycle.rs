@@ -583,36 +583,10 @@ pub(super) fn staged_database(database: &std::path::Path) -> Option<std::path::P
         .map(|dir| dir.join(ferryx_hub::checkpoint_import::INCOMING_DB))
 }
 
-/// Folds the staged database's WAL into its main file and switches it to a rollback journal,
-/// so the one file the staged swap moves into place carries every committed row (a `-wal`
-/// beside `.incoming` would not follow the rename).
-pub(super) async fn seal_staged_database(incoming: std::path::PathBuf) -> Result<(), HubError> {
-    ferryx_foundation::task::spawn_blocking(move || -> Result<(), String> {
-        let conn = rusqlite::Connection::open(&incoming).map_err(|error| error.to_string())?;
-        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
-            .map_err(|error| error.to_string())?;
-        let busy: i64 = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        if busy != 0 {
-            return Err("its WAL is still in use".into());
-        }
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            return Err(format!("journal mode stayed {mode}"));
-        }
-        conn.close().map_err(|(_, error)| error.to_string())
-    })
-    .await
-    .map_err(|error| HubError::message(format!("staged hub database: {error}")))?
-    .map_err(|error| HubError::message(format!("staged hub database was not sealed: {error}")))
-}
-
 /// Seals a database a checkpoint import staged next to `database` and closes `pool`, so the
-/// next hub open swaps it in through the import's own swap (under the open lock; the old file
-/// and its `-wal`/`-shm` are kept as `hub.sqlite.pre-move-<ts>`, a failed swap is rolled back).
+/// next hub open merges this machine's rows into it and swaps it in through the import's own swap
+/// (under the open lock; the old file and its `-wal`/`-shm` are kept as
+/// `hub.sqlite.pre-move-<ts>`, and one that fails leaves the old database).
 /// Returns whether one was staged. Only called while no generation runs, so nothing else
 /// writes the closed pool.
 pub(super) async fn close_for_staged_swap(
@@ -625,7 +599,9 @@ pub(super) async fn close_for_staged_swap(
     if !tokio::fs::try_exists(&incoming).await.unwrap_or(false) {
         return Ok(false);
     }
-    seal_staged_database(incoming.clone()).await?;
+    ferryx_hub::storage::seal(&incoming)
+        .await
+        .map_err(|error| HubError::message(format!("staged hub database not sealed: {error}")))?;
     // Nothing may keep using the stores of the pool about to close.
     panel_autonomy::uninstall();
     // Resolves once every connection of the old pool is closed, so the swap can rename the file.
@@ -648,7 +624,8 @@ async fn take_over_state(launch: HubLaunch) -> Option<HubLaunch> {
             .map(|()| launch)
             .map_err(HubError::message),
         Err(error) => {
-            // Whatever was staged or swapped in is not trusted: the next attempt imports again.
+            // Whatever was staged or swapped in is not trusted: the next attempt imports again. The
+            // live database has this machine's rows still, whichever of the two it is.
             state.forget_own();
             Err(error)
         }
@@ -695,8 +672,8 @@ async fn swap_staged_state(mut launch: HubLaunch) -> Result<HubLaunch, HubError>
     let owes = state.pending_import().is_some();
     // An attempt that failed after the swap left the hub closed: this one opens it again.
     let closed = launch.hub.pool.is_closed();
-    // An attempt that failed may have swapped the other machine's stop in already. Without one,
-    // unreadable counts as stopped, as everywhere.
+    // An attempt that failed late may have swapped the other machine's stop in already. Without
+    // one, unreadable counts as stopped, as everywhere.
     let stopped_here = if owes || closed {
         state.hub_stopped()
     } else {

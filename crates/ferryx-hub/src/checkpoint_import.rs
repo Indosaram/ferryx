@@ -4,7 +4,7 @@
 //! types and archive names, checks the size budget and the target's supervisor identity, maps
 //! host ids back to this machine's view, and stages the database as `hub.sqlite.incoming`. The
 //! swap into `hub.sqlite` happens only at the next hub open, before any pool is created (see
-//! [`apply_staged_swap`]); the previous file is kept as `hub.sqlite.pre-move-<ts>`.
+//! [`open_with_staged_swap`]); the previous file is kept as `hub.sqlite.pre-move-<ts>`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -32,6 +32,13 @@ const LIVE_DB: &str = "hub.sqlite";
 /// Staged database, swapped into `hub.sqlite` at the next hub open.
 pub const INCOMING_DB: &str = "hub.sqlite.incoming";
 const INCOMING_TMP: &str = "hub.sqlite.incoming.tmp";
+/// The copy of the staged database that this machine's own rows are merged into.
+const MERGING_DB: &str = "hub.sqlite.merging";
+/// Follows the live name on that copy once it is complete, up to its place under the live name. The
+/// stamp after it is that of the backup.
+const MERGED_SUFFIX: &str = ".merged-";
+/// Follows the live name, with a stamp, on the database a swap replaced.
+const BACKUP_SUFFIX: &str = ".pre-move-";
 /// Written next to the hub database: what the last import left unmapped.
 pub const IMPORT_STATUS_FILE: &str = "checkpoint-import-status.json";
 /// A `hub.sqlite.pre-lease-<ts>` file marks an archived (handed-over) hub: it counts as fresh.
@@ -861,7 +868,7 @@ pub async fn import(
 /// staging the database.
 ///
 /// `paired` lists every machine paired with this one (its local host id and machine id).
-/// Nothing is live until the next hub open calls [`apply_staged_swap`]; any failure here
+/// Nothing is live until the next hub open ([`open_with_staged_swap`]); any failure here
 /// rolls back the memory repo, the env file, the profile and the staged file.
 ///
 /// For a [`ImportKind::Restore`] the provider gate runs first, before the staging directory
@@ -1006,52 +1013,49 @@ async fn import_staged(
     Ok(outcome)
 }
 
-/// Swaps a staged `hub.sqlite.incoming` into place. Call at hub open, before any pool is
-/// created: nothing may hold the old file open (Windows refuses to rename an open file). Only
-/// the daemon's hub open swaps; other processes (`ferryx-cli mcp`) open the database plainly.
-/// The swap runs under the `hub.sqlite.open-lock` that [`crate::storage::connect`] takes, so
-/// it never overlaps another opener's open or migration.
-///
-/// The old database and its `-wal`/`-shm` sidecars are kept as `hub.sqlite.pre-move-<ts>`
-/// (plus the same suffixes); a stale WAL must never meet the incoming file. Returns the path
-/// of the kept database, `None` when nothing was staged or no database existed before. A
-/// failed swap puts the old files back.
-pub fn apply_staged_swap(hub_dir: &Path, now_ts: i64) -> io::Result<Option<PathBuf>> {
-    swap_under_open_lock(hub_dir, now_ts, &|from: &Path, to: &Path| {
-        fs::rename(from, to)
-    })
-}
-
-/// [`apply_staged_swap`] with the install step passed in, so a test can look at the open
-/// lock from inside the swap.
-fn swap_under_open_lock(
-    hub_dir: &Path,
-    now_ts: i64,
-    install: &dyn Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<Option<PathBuf>> {
-    if !hub_dir.join(INCOMING_DB).exists() {
-        return Ok(None);
+/// Finishes a swap that ended after it began to move the files of `live`: the merged database
+/// goes to the live name, which nothing has then, and what is left of the old one to its backup. A
+/// merged file beside a live database is of a swap that never began and is removed. The caller
+/// holds the open lock of `live`. Blocking.
+pub(crate) fn finish_interrupted_swap(live: &Path) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (live.parent(), live.file_name()) else {
+        return Ok(());
+    };
+    if dir.as_os_str().is_empty() {
+        return Ok(());
     }
-    let _open_lock = crate::storage::lock_open(&hub_dir.join(LIVE_DB))?;
-    // Checked again under the lock: another opener may have swapped it in meanwhile.
-    swap_in(hub_dir, now_ts, install)
+    let prefix = format!("{}{MERGED_SUFFIX}", name.to_string_lossy());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(stamp) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+            continue;
+        };
+        if live.try_exists()? {
+            fs::remove_file(entry.path())?;
+        } else {
+            swap_in(live, &entry.path(), stamp, &|from: &Path, to: &Path| {
+                fs::rename(from, to)
+            })?;
+        }
+    }
+    Ok(())
 }
 
-/// The swap itself; `install` moves the incoming file onto the live name.
+/// Moves the old database aside and the sealed `merged` one to the live name. The old one and its
+/// `-wal`/`-shm` sidecars are kept as `hub.sqlite.pre-move-<stamp>` (plus the same suffixes); a
+/// stale WAL must never meet the new file. A failed swap puts the old files back. `install` moves
+/// `merged` onto the live name.
 fn swap_in(
-    hub_dir: &Path,
-    now_ts: i64,
+    live: &Path,
+    merged: &Path,
+    stamp: &str,
     install: &dyn Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<Option<PathBuf>> {
-    let incoming = hub_dir.join(INCOMING_DB);
-    if !incoming.exists() {
-        return Ok(None);
-    }
-    let live = hub_dir.join(LIVE_DB);
-    let backup = hub_dir.join(format!("{LIVE_DB}.pre-move-{now_ts}"));
+) -> io::Result<()> {
+    let backup = suffixed(live, &format!("{BACKUP_SUFFIX}{stamp}"));
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for suffix in ["", "-wal", "-shm"] {
-        let from = suffixed(&live, suffix);
+        let from = suffixed(live, suffix);
         if !from.exists() {
             continue;
         }
@@ -1062,14 +1066,34 @@ fn swap_in(
         }
         moved.push((from, to));
     }
-    if let Err(error) = install(&incoming, &live) {
+    if let Err(error) = install(merged, live) {
         undo_moves(&moved);
         return Err(error);
     }
-    Ok(moved
-        .first()
-        .filter(|(from, _)| *from == live)
-        .map(|(_, to)| to.clone()))
+    sync_dir_of(live)
+}
+
+/// Makes the renames beside `path` durable. Windows cannot open a directory plainly; NTFS
+/// journals the rename.
+fn sync_dir_of(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Removes the working copy `merging` with everything SQLite and its open lock left beside it.
+fn clear_merging(merging: &Path) -> io::Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal", ".open-lock"] {
+        match fs::remove_file(suffixed(merging, suffix)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn undo_moves(moved: &[(PathBuf, PathBuf)]) {
@@ -1121,30 +1145,123 @@ async fn stage_database(
     Ok(mapped?)
 }
 
+/// Runs blocking file work of the staged swap off the runtime.
+async fn swap_files<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> crate::error::Result<T> {
+    let done = crate::running_bot::spawn_blocking(work)
+        .await
+        .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))?;
+    Ok(done?)
+}
+
+/// Copies the staged `incoming` to `merging`, migrates the copy, puts this machine's own rows of
+/// `live` into it ([`crate::cron_pin::settle_opened`]) and seals it.
+async fn merge_staged(
+    incoming: &Path,
+    live: &Path,
+    merging: &Path,
+    pinning: &crate::cron_pin::Pinning,
+) -> crate::error::Result<()> {
+    let (from, to) = (incoming.to_owned(), merging.to_owned());
+    swap_files(move || {
+        clear_merging(&to)?;
+        // Owner-only like every staging copy: the database carries the hub's whole state.
+        io::copy(&mut fs::File::open(&from)?, &mut create_private(&to)?)
+    })
+    .await?;
+    let previous = tokio::fs::try_exists(live).await?.then_some(live);
+    let pool = crate::storage::connect(merging).await?;
+    let settled = crate::cron_pin::settle_opened(&pool, previous, pinning).await;
+    crate::storage::close_fully(&pool).await;
+    settled?;
+    crate::storage::seal(merging).await
+}
+
+/// Swaps a staged `hub.sqlite.incoming` into place of `live`, with this machine's own rows merged
+/// into it first. The live database and the staged file stay as they are until the merged copy is
+/// complete and on disk, so an end at any step leaves the old database or the merged one under the
+/// live name ([`finish_interrupted_swap`]), and the next open starts from the same staged file
+/// again; merging a second time changes nothing. All of it runs under the `hub.sqlite.open-lock`
+/// that [`crate::storage::connect`] takes, so no other opener comes between. `reach` is asked after
+/// each step, so a test can end there.
+async fn swap_staged(
+    live: &Path,
+    now_ts: i64,
+    pinning: &crate::cron_pin::Pinning,
+    reach: &(dyn Fn(&str) -> io::Result<()> + Sync),
+) -> crate::error::Result<()> {
+    let incoming = live.with_file_name(INCOMING_DB);
+    if !tokio::fs::try_exists(&incoming).await? {
+        return Ok(());
+    }
+    let locked = live.to_owned();
+    let _open_lock = swap_files(move || {
+        let lock = crate::storage::lock_open(&locked)?;
+        finish_interrupted_swap(&locked)?;
+        Ok(lock)
+    })
+    .await?;
+    // Checked again under the lock: another opener may have swapped it in meanwhile.
+    if !tokio::fs::try_exists(&incoming).await? {
+        return Ok(());
+    }
+    reach("staged")?;
+    let merging = live.with_file_name(MERGING_DB);
+    if let Err(error) = merge_staged(&incoming, live, &merging, pinning).await {
+        if let Err(error) = swap_files(move || clear_merging(&merging)).await {
+            tracing::warn!(%error, "an unfinished merge of a staged hub database was not removed");
+        }
+        return Err(error);
+    }
+    let to = live.to_owned();
+    let (merged, stamp) = swap_files(move || {
+        // A swap repeated within the same second keeps the first backup.
+        let stamp = (now_ts..)
+            .find(|stamp| !suffixed(&to, &format!("{BACKUP_SUFFIX}{stamp}")).exists())
+            .unwrap_or(now_ts)
+            .to_string();
+        let merged = suffixed(&to, &format!("{MERGED_SUFFIX}{stamp}"));
+        fs::rename(&merging, &merged)?;
+        clear_merging(&merging)?;
+        sync_dir_of(&merged)?;
+        Ok((merged, stamp))
+    })
+    .await?;
+    reach("merged")?;
+    let to = live.to_owned();
+    swap_files(move || {
+        swap_in(&to, &merged, &stamp, &|from: &Path, to: &Path| {
+            fs::rename(from, to)
+        })
+    })
+    .await?;
+    reach("swapped")?;
+    swap_files(move || {
+        fs::remove_file(&incoming)?;
+        sync_dir_of(&incoming)
+    })
+    .await
+}
+
 /// Hub open with the staged swap: applies a pending `hub.sqlite.incoming` next to `db_path`
-/// (on a blocking thread), then opens and migrates the database. The swap runs before the
-/// pool exists, so no connection of this process holds the old file. Only the daemon's
-/// [`crate::hub::Hub::open`] calls this; a process opening beside the daemon (`ferryx-cli mcp`)
-/// uses [`crate::storage::connect`] and leaves the staged file for the daemon.
+/// ([`swap_staged`]), then opens and migrates the database. The swap runs before the pool exists,
+/// so no connection of this process holds the old file (Windows refuses to rename an open file).
+/// Only the daemon's [`crate::hub::Hub::open`] calls this; a process opening beside the daemon
+/// (`ferryx-cli mcp`) uses [`crate::storage::connect`] and leaves the staged file for the daemon.
 ///
-/// After a swap this machine's run state, its own jobs the holder does not know yet and its
-/// deletions are put back from the replaced database, so the import never replays, rewinds or
-/// revives them ([`crate::cron_pin::settle_opened`]).
+/// This machine's run state, its own jobs the holder does not know yet, its deletions and a newer
+/// stop or resume come along from the replaced database, so the import never replays, rewinds or
+/// revives them.
 pub async fn open_with_staged_swap(
     db_path: &Path,
     now_ts: i64,
 ) -> crate::error::Result<SqlitePool> {
-    let mut replaced = None;
-    if let Some(dir) = db_path.parent() {
-        let dir = dir.to_owned();
-        replaced = crate::running_bot::spawn_blocking(move || apply_staged_swap(&dir, now_ts))
-            .await
-            .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))??;
-    }
-    let pool = crate::storage::connect(db_path).await?;
-    let pinning = crate::cron_pin::current();
-    crate::cron_pin::settle_opened(&pool, replaced.as_deref(), &pinning).await?;
-    Ok(pool)
+    swap_staged(db_path, now_ts, &crate::cron_pin::current(), &|_: &str| {
+        Ok(())
+    })
+    .await?;
+    crate::storage::connect(db_path).await
 }
 
 #[cfg(test)]
@@ -2066,11 +2183,125 @@ mod tests {
         assert!(!hub.join(INCOMING_DB).exists());
         let kept = hub.join("hub.sqlite.pre-move-1800000050");
         assert!(kept.exists(), "the old database is kept");
-        assert_eq!(
-            apply_staged_swap(&hub, 1_800_000_060).unwrap(),
-            None,
-            "nothing staged twice"
-        );
+        assert_eq!(swap_leftovers(&hub), Vec::<String>::new());
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    /// The working files a finished swap leaves none of.
+    fn swap_leftovers(hub: &Path) -> Vec<String> {
+        fs::read_dir(hub)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(MERGING_DB) || name.contains(MERGED_SUFFIX))
+            .collect()
+    }
+
+    /// Gives the live database what only this machine knows: the owner's stop and a job.
+    async fn stop_with_own_job(live: &Path) {
+        let pool = crate::storage::connect(live).await.unwrap();
+        exec(
+            &pool,
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at,
+                 delivery_json, machine_id)
+             VALUES('mine', 'every 1h', '{}', 1, '2026-11-01T10:00:00Z', '[]', 'machine-a')",
+            &[],
+        )
+        .await;
+        let mut conn = pool.acquire().await.unwrap();
+        crate::supervisor::owner_decision::say(&mut conn, true)
+            .await
+            .unwrap();
+        drop(conn);
+        crate::storage::close_fully(&pool).await;
+    }
+
+    /// Opens `live` plainly and returns its goals, having checked that it has what
+    /// [`stop_with_own_job`] gave this machine.
+    async fn goals_beside_own_rows(live: &Path) -> Vec<String> {
+        let pool = crate::storage::connect(live).await.unwrap();
+        assert!(crate::supervisor::owner_commands::is_stopped(&pool)
+            .await
+            .unwrap());
+        let next: Option<String> =
+            sqlx::query_scalar("SELECT next_run_at FROM scheduled_jobs WHERE id = 'mine'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(next.as_deref(), Some("2026-11-01T10:00:00Z"));
+        let (_, goals) = hub_rows(&pool).await;
+        crate::storage::close_fully(&pool).await;
+        goals
+    }
+
+    /// The swap of [`staged_target`] on machine-a, ended by an error at `step`.
+    async fn swap_cut_off_at(live: &Path, step: &str) {
+        let here = crate::cron_pin::Pinning::of(Some("machine-a"));
+        let error = swap_staged(live, 1_800_000_050, &here, &|at: &str| {
+            if at == step {
+                return Err(io::Error::other("cut off"));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cut off");
+    }
+
+    /// Wherever a take-over ends early, the live database is the complete old one or the complete
+    /// merged one, and the next one starts from the unmerged import again.
+    #[tokio::test]
+    async fn a_take_over_cut_off_at_any_step_keeps_this_machines_rows() {
+        for step in ["staged", "merged", "swapped"] {
+            let (fx, hub) = staged_target(&format!("cut-{step}")).await;
+            let live = hub.join(LIVE_DB);
+            stop_with_own_job(&live).await;
+            let staged = fs::read(hub.join(INCOMING_DB)).unwrap();
+            swap_cut_off_at(&live, step).await;
+            assert_eq!(fs::read(hub.join(INCOMING_DB)).unwrap(), staged, "{step}");
+            let goals = goals_beside_own_rows(&live).await;
+            assert_eq!(goals.is_empty(), step != "swapped", "{step}");
+
+            let here = crate::cron_pin::Pinning::of(Some("machine-a"));
+            swap_staged(&live, 1_800_000_050, &here, &|_: &str| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(goals_beside_own_rows(&live).await, [G1], "{step}");
+            assert!(!hub.join(INCOMING_DB).exists());
+            assert_eq!(swap_leftovers(&hub), Vec::<String>::new());
+            // The first backup is the database from before the take-over, also after a repeat.
+            let kept = hub.join("hub.sqlite.pre-move-1800000050");
+            assert!(goals_beside_own_rows(&kept).await.is_empty(), "{step}");
+            fs::remove_dir_all(&fx.root).unwrap();
+        }
+    }
+
+    /// The process died between the two renames, when nothing had the live name: any opener puts
+    /// the merged database there, instead of creating an empty one.
+    #[tokio::test]
+    async fn an_open_finishes_a_swap_that_died_between_its_renames() {
+        let (fx, hub) = staged_target("half-swap").await;
+        let live = hub.join(LIVE_DB);
+        stop_with_own_job(&live).await;
+        swap_cut_off_at(&live, "merged").await;
+        let kept = hub.join("hub.sqlite.pre-move-1800000050");
+        fs::rename(&live, &kept).unwrap();
+        fs::write(hub.join("hub.sqlite-wal"), b"old wal").unwrap();
+        assert_eq!(goals_beside_own_rows(&live).await, [G1]);
+        assert_eq!(fs::read(suffixed(&kept, "-wal")).unwrap(), b"old wal");
+        assert_eq!(swap_leftovers(&hub), Vec::<String>::new());
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    /// A staged file that cannot be merged is an error that leaves the live database in use.
+    #[tokio::test]
+    async fn an_unusable_staged_database_leaves_the_live_one() {
+        let (fx, hub) = staged_target("unusable").await;
+        let live = hub.join(LIVE_DB);
+        stop_with_own_job(&live).await;
+        fs::write(hub.join(INCOMING_DB), [b'x'; 4096]).unwrap();
+        assert!(open_with_staged_swap(&live, 1_800_000_050).await.is_err());
+        assert!(goals_beside_own_rows(&live).await.is_empty());
+        assert_eq!(swap_leftovers(&hub), Vec::<String>::new());
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -2099,65 +2330,51 @@ mod tests {
     #[test]
     fn a_failed_swap_puts_the_old_database_back() {
         let hub = temp_root("swap-rollback");
-        fs::write(hub.join(LIVE_DB), b"old db").unwrap();
+        let (live, merged) = (hub.join(LIVE_DB), hub.join("hub.sqlite.merged-1800000070"));
+        fs::write(&live, b"old db").unwrap();
         fs::write(hub.join("hub.sqlite-wal"), b"old wal").unwrap();
-        fs::write(hub.join(INCOMING_DB), b"new db").unwrap();
-        let error = swap_in(&hub, 1_800_000_070, &|_: &Path,
-                                                   _: &Path|
-         -> io::Result<()> {
+        fs::write(&merged, b"new db").unwrap();
+        let fail = |_: &Path, _: &Path| -> io::Result<()> {
             Err(io::Error::other("forced install failure"))
-        })
-        .unwrap_err();
+        };
+        let error = swap_in(&live, &merged, "1800000070", &fail).unwrap_err();
         assert_eq!(error.to_string(), "forced install failure");
-        assert_eq!(fs::read(hub.join(LIVE_DB)).unwrap(), b"old db");
+        assert_eq!(fs::read(&live).unwrap(), b"old db");
         assert_eq!(fs::read(hub.join("hub.sqlite-wal")).unwrap(), b"old wal");
-        assert_eq!(
-            fs::read(hub.join(INCOMING_DB)).unwrap(),
-            b"new db",
-            "still staged"
-        );
+        assert_eq!(fs::read(&merged).unwrap(), b"new db");
         assert!(!hub.join("hub.sqlite.pre-move-1800000070").exists());
         assert!(!hub.join("hub.sqlite.pre-move-1800000070-wal").exists());
         fs::remove_dir_all(&hub).unwrap();
     }
 
-    /// The swap moves files only while it holds the open lock [`crate::storage::connect`]
-    /// takes, so no opener migrates a file that is being replaced: from inside the install
-    /// step a second handle cannot take that lock, and after the swap it can.
-    #[test]
-    fn the_swap_runs_under_the_open_lock() {
-        let hub = temp_root("swap-lock");
-        fs::write(hub.join(LIVE_DB), b"old db").unwrap();
-        fs::write(hub.join(INCOMING_DB), b"new db").unwrap();
+    /// The merge and the swap run while the open lock [`crate::storage::connect`] takes is held, so
+    /// no opener writes or migrates a database that is being replaced: a second handle cannot take
+    /// that lock at any step, and after the swap it can.
+    #[tokio::test]
+    async fn the_swap_runs_under_the_open_lock() {
+        let (fx, hub) = staged_target("swap-lock").await;
         let lock_path = hub.join("hub.sqlite.open-lock");
-        let try_lock = || -> Result<(), fs::TryLockError> {
+        let locked = || {
             let file = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(&lock_path)
                 .unwrap();
-            file.try_lock()
+            matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
         };
-        let held_during_install = std::cell::Cell::new(None);
-        let kept = swap_under_open_lock(&hub, 1_800_000_080, &|from: &Path, to: &Path| {
-            held_during_install.set(Some(matches!(
-                try_lock(),
-                Err(fs::TryLockError::WouldBlock)
-            )));
-            fs::rename(from, to)
+        let here = crate::cron_pin::Pinning::of(Some("machine-a"));
+        let steps = std::sync::Mutex::new(Vec::new());
+        swap_staged(&hub.join(LIVE_DB), 1_800_000_080, &here, &|at: &str| {
+            steps.lock().unwrap().push((at.to_owned(), locked()));
+            Ok(())
         })
+        .await
         .unwrap();
-        assert_eq!(
-            held_during_install.get(),
-            Some(true),
-            "the install ran under the open lock"
-        );
-        assert!(try_lock().is_ok(), "the lock is released after the swap");
-        assert_eq!(kept, Some(hub.join("hub.sqlite.pre-move-1800000080")));
-        assert_eq!(fs::read(hub.join(LIVE_DB)).unwrap(), b"new db");
-        assert!(!hub.join(INCOMING_DB).exists());
-        fs::remove_dir_all(&hub).unwrap();
+        let held = ["staged", "merged", "swapped"].map(|step| (step.to_owned(), true));
+        assert_eq!(*steps.lock().unwrap(), held);
+        assert!(!locked(), "the lock is released after the swap");
+        fs::remove_dir_all(&fx.root).unwrap();
     }
 
     /// A hand-built archive whose manifest lists machine-local env keys: import drops them,
