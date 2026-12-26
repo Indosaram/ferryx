@@ -547,6 +547,12 @@ impl Driver {
         else {
             return Ok(());
         };
+        // The cause of a failed repair is already stored: the error that stopped the move to
+        // the owner must not replace it.
+        let (code, reason) = match (current.reason_code.as_deref(), current.reason.as_deref()) {
+            (Some("repair_failed"), Some(stored)) => ("repair_failed", stored),
+            _ => (code, reason),
+        };
         let count = current.transient_errors + 1;
         if count >= MAX_TRANSIENT_ERRORS {
             return self.needs_owner(&current, code, reason).await;

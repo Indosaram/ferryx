@@ -1297,10 +1297,10 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
             let why = if failed.iter().any(|(id, _)| *id == harness.id) {
                 crate::locale::text("이 작업에서 이미 실패함", "already failed this task")
             } else {
-                harness
-                    .unavailable_reason
-                    .clone()
-                    .unwrap_or_else(|| crate::locale::text("이유 없음", "no reason given"))
+                harness.unavailable_reason.as_deref().map_or_else(
+                    || crate::locale::text("이유 없음", "no reason given"),
+                    plain_reason,
+                )
             };
             let why: String = why.chars().take(REASON_CHARS).collect();
             format!("{}: {why}", harness.id)
@@ -1316,6 +1316,35 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
         );
     }
     lines.join("; ")
+}
+
+/// A listing's unavailable reason in the owner's words. It reads `code` or `code: next action`
+/// (fap-drivers' codes); one that is already a sentence stays as it is.
+fn plain_reason(reason: &str) -> String {
+    let code = reason.split(':').next().unwrap_or(reason).trim();
+    if code.contains(char::is_whitespace) {
+        return reason.to_owned();
+    }
+    let (korean, english) = match code {
+        "not_located" => ("프로그램을 찾을 수 없음", "its program was not found"),
+        "not_signed_in" | "sign_in_refused" => ("로그인이 필요함", "it needs a sign-in"),
+        "not_runnable" => ("프로그램을 실행할 수 없음", "its program does not run"),
+        "probe_failed" | "handshake_failed" => {
+            ("상태 확인에 실패함", "it did not answer its check")
+        }
+        "no_running_server" => ("실행 중인 서버가 없음", "its server is not running"),
+        "sdk_not_installed" | "hc_not_installed" => {
+            ("필요한 구성 요소가 설치되지 않음", "a part it needs is not installed")
+        }
+        "sdk_unusable" | "sdk_version_unsupported" | "t3_too_old" => {
+            ("설치된 버전을 사용할 수 없음", "the installed version cannot be used")
+        }
+        "device_offline" | "relay_only" => {
+            ("해당 컴퓨터에 연결할 수 없음", "its computer cannot be reached")
+        }
+        _ => ("지금 사용할 수 없음", "it cannot be used now"),
+    };
+    crate::locale::text(korean, english)
 }
 
 /// The harness of the attempt after `failed`: the same one after a first real failure, else one

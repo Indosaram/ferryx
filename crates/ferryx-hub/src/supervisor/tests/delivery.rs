@@ -473,6 +473,42 @@ async fn fail_repair(split: &Split, repair_id: &str) {
 }
 
 #[tokio::test]
+async fn a_failed_final_write_keeps_the_cause_of_the_failed_repair() {
+    let (split, _, _) = ready(Mode::Local).await;
+    commit(&split.repo, "a.txt", "owner\n");
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    let repair_id = row(&split, &split.parent).await.repair_goal_id.unwrap();
+    fail_repair(&split, &repair_id).await;
+    sqlx::query(
+        "CREATE TRIGGER no_needs_owner BEFORE UPDATE ON supervisor_deliveries
+          WHEN NEW.state = 'needs_owner' BEGIN SELECT RAISE(ABORT, 'disk gone'); END",
+    )
+    .execute(&split.pool)
+    .await
+    .unwrap();
+
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let kept = row(&split, &split.parent).await;
+    assert_eq!(kept.state, State::Repairing);
+    assert_eq!(kept.transient_errors, 1);
+    assert_eq!(kept.reason_code.as_deref(), Some("repair_failed"));
+    let reason = kept.reason.unwrap();
+    assert!(!reason.contains("disk gone"), "{reason}");
+
+    sqlx::query("DROP TRIGGER no_needs_owner")
+        .execute(&split.pool)
+        .await
+        .unwrap();
+    let later = Utc::now() + Duration::hours(1);
+    drive(&split, &mut driver(&split, &host), later).await;
+    let asked = row(&split, &split.parent).await;
+    assert_eq!(asked.state, State::NeedsOwner);
+    assert_eq!(asked.reason, Some(reason));
+}
+
+#[tokio::test]
 async fn a_repair_goal_that_fails_for_good_needs_the_owner_and_retry_repairs_again() {
     let (split, _, _) = ready(Mode::Local).await;
     commit(&split.repo, "a.txt", "owner\n");

@@ -1507,7 +1507,8 @@ struct Resolved {
     resend: Option<String>,
 }
 
-/// The owner's `not_delivered` answer for `goal`, at the revision he was shown it.
+/// The owner's `not_delivered` answer for `goal`, at the revision it has now, when the command
+/// arrives; not necessarily the one of the message he answers.
 pub(crate) async fn resend_uncertain(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,

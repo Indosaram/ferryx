@@ -303,6 +303,7 @@ fail() {
 wait_for() {
   local what="$1" limit="$2" deadline
   shift 2
+  NO_HARNESS_SINCE=""
   deadline=$((SECONDS + limit))
   until "$@" >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "no '$what' within ${limit}s"
@@ -603,6 +604,7 @@ scenario_backlog() {
   command_owner "resume backlog" "resumed"
   # No further message: the hub starts them.
   deadline=$((SECONDS + TIMEOUT * 2))
+  NO_HARNESS_SINCE=""
   until all_done; do
     open_within_limit || fail "more than two backlog goals are open"
     [ "$SECONDS" -lt "$deadline" ] || fail "the backlog did not finish within $((TIMEOUT * 2))s"

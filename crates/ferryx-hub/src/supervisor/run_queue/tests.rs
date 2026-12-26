@@ -301,8 +301,9 @@ async fn no_available_harness_for_a_minute_tells_the_owner_once_for_all_waiting_
     }
     let messages = no_agent_notices(&f.pool).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
-    assert!(messages[0].contains("alpha: not_signed_in"), "{messages:?}");
-    assert!(messages[0].contains("beta: not_signed_in"), "{messages:?}");
+    assert!(messages[0].contains("alpha:"), "{messages:?}");
+    assert!(messages[0].contains("beta:"), "{messages:?}");
+    assert!(!messages[0].contains("not_signed_in"), "{messages:?}");
 
     f.host.signed_out.store(false, Ordering::SeqCst);
     start(&mut f, "thread-1").await;

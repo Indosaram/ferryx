@@ -646,6 +646,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_uncertain_message_leaves_out_a_title_that_looks_like_a_secret() {
+        let (pool, _) = owner_pool().await;
+        let rt = SupervisorRuntime::new();
+        backlog::set_max_open(&pool, 20).await.unwrap();
+        // One goal is told on its own, the four after it in one summary.
+        for (batch, goals) in [1_usize, 4].into_iter().enumerate() {
+            for n in 0..goals {
+                let source = format!("m22:c{batch}-{n}");
+                let work = sample_work(&format!("hidden-{batch}-{n}"));
+                backlog::add(&pool, &work, 0, Some(&source)).await.unwrap();
+                tick(&pool, &rt).await.unwrap();
+                claim_ready(&pool, &rt).await;
+            }
+            sqlx::query("UPDATE lanes SET title = 'rotate ghp_0123456789abcdefghij'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
+                .await
+                .unwrap();
+            crate::supervisor::goal_report::announce_uncertain(&pool)
+                .await
+                .unwrap();
+        }
+        let messages: Vec<String> =
+            sqlx::query_scalar("SELECT text FROM supervisor_app_transcript ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages.iter().all(|message| !message.contains("ghp_")),
+            "{messages:?}"
+        );
+        let goals: Vec<String> = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(goals.len(), 5);
+        assert!(goals.iter().all(|goal| messages
+            .iter()
+            .any(|message| message.contains(goal.as_str()))));
+    }
+
+    #[tokio::test]
     async fn many_uncertain_goals_get_one_summary_and_a_later_one_its_own_message() {
         let (pool, _) = owner_pool().await;
         let rt = SupervisorRuntime::new();

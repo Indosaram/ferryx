@@ -513,7 +513,12 @@ pub(crate) async fn announce_uncertain(pool: &SqlitePool) -> Result<(), Supervis
     const MARK: &str = "INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, '')";
     if goals.len() <= UNCERTAIN_SINGLES {
         for (goal_id, title, key) in goals {
-            let body = format!("{title}: {}", uncertain_words(&goal_id));
+            let name = if looks_like_secret(&title) {
+                &goal_id
+            } else {
+                &title
+            };
+            let body = format!("{name}: {}", uncertain_words(&goal_id));
             match report_line(pool, &goal_id, &key, &body).await {
                 Ok(_) => {
                     sqlx::query(MARK).bind(&key).execute(pool).await?;
@@ -530,7 +535,7 @@ pub(crate) async fn announce_uncertain(pool: &SqlitePool) -> Result<(), Supervis
         .iter()
         .enumerate()
         .map(|(index, (goal_id, title, _))| {
-            if index < UNCERTAIN_TITLED {
+            if index < UNCERTAIN_TITLED && !looks_like_secret(title) {
                 format!("\n- {title} ({goal_id})")
             } else {
                 format!("\n- {goal_id}")
