@@ -140,6 +140,78 @@ async fn a_forwarded_telegram_message_can_not_correct_a_goal() {
     assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().revision, 1);
 }
 
+/// Carried from the todo 13 review: a project question a Telegram turn asks is recorded as
+/// that chat's (adapter `telegram`, the chat as `channel_id`), and the owner answers it in the
+/// chat, by its id plus an option or by a bare option number, also after later messages. The goal
+/// is the chat's. A number in another chat, and one that picks no option, leave the question open
+/// and the turn's submit the model's own.
+#[tokio::test]
+async fn a_telegram_question_is_the_chats_and_is_answered_there() {
+    let pool = many_project_pool().await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let say = |chat: &'static str, message_id: &'static str, text: String| {
+        let (pool, runtime) = (pool.clone(), Arc::clone(&runtime));
+        async move {
+            let channel = crate::chat::telegram::owner_channel(chat);
+            let tools = AppWorkTools::on(pool, Arc::clone(&runtime), channel.clone());
+            let turn = AppTurnGuard::begin_on(runtime.turns(), channel.clone(), message_id, &text);
+            tools
+                .handle(request(channel.scope(), Some(turn.token()), submit()))
+                .await
+                .unwrap()
+        }
+    };
+    let status = |question_id: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM supervisor_questions WHERE question_id = ?",
+            )
+            .bind(question_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let asked = say("4242", "m-1", "고쳐줘".into()).await;
+    assert_eq!(asked["missing"], "project");
+    let (question_id, adapter, chat): (String, String, String) = sqlx::query_as(
+        "SELECT question_id, adapter, channel_id FROM supervisor_questions WHERE status = 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((adapter.as_str(), chat.as_str()), ("telegram", "4242"));
+    assert!(asked["detail"].as_str().unwrap().contains(&question_id));
+
+    for (chat, message_id, text) in [
+        ("99", "m-2", "2".to_owned()),
+        ("99", "m-3", format!("{question_id} 2")),
+        ("4242", "m-4", "99".to_owned()),
+    ] {
+        let own = say(chat, message_id, text).await;
+        assert_eq!(own["outcome"], "needs_choice", "{message_id}: {own}");
+        assert_eq!(status(question_id.clone()).await, "open", "{message_id}");
+    }
+    assert_eq!(goals(&pool).await, 0);
+
+    // The question id picks the older question; an option's own id then answers the one of `m-4`.
+    let admitted = say("4242", "m-5", format!("{question_id} 2")).await;
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    assert_eq!(status(question_id).await, "answered");
+    let option_id = projects(&pool).await[0].0.clone();
+    let admitted = say("4242", "m-6", option_id).await;
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT source_message_id FROM supervisor_requests
+          WHERE source_adapter = 'telegram' ORDER BY rowid",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sources, ["telegram:4242:m-5", "telegram:4242:m-6"]);
+}
+
 /// A requirement with only prose has nothing Ferryx can run: the submit is refused at
 /// admission with the requirement named and the accepted forms, so the model fixes it in
 /// the same turn.
