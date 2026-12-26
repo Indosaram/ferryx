@@ -427,3 +427,21 @@ fn a_holder_chat_frame_reaches_the_desktop_as_a_chat_event() {
         ))
     );
 }
+
+/// A standby reads the holder's owner stop when the holder says that it changed and after each
+/// connect, and on nothing else.
+#[test]
+fn an_owner_stop_is_read_on_its_change_and_on_connect() {
+    let names = names();
+    let change = |payload: Value| {
+        let frame = json!({"type": SUPERVISOR_CHANGED_MACHINE_EVENT, "payload": payload});
+        let (event, payload) = relayed(&names, &frame.to_string()).unwrap();
+        tells_of_owner_stop(event, &payload)
+    };
+    assert!(change(json!({ OWNER_STOP_CHANGED: true })));
+    assert!(!change(json!({ "goalId": "g1" })));
+    for (reason, reads) in [("holderConnected", true), ("holderUnreachable", false)] {
+        let resync = json!({ "type": "panel.resync", "reason": reason });
+        assert_eq!(tells_of_owner_stop(SUPERVISOR_PANEL_EVENT, &resync), reads);
+    }
+}
