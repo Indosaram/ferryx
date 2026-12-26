@@ -452,6 +452,17 @@ async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
     let pool = lane_pool().await;
     let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &CountingEffects::new());
     publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+    // The configuration names no owner: his chat is the one he last wrote from.
+    let owner = ferryx_hub::chat::session::SessionKey::new(
+        "slack",
+        None::<String>,
+        "U1",
+        None::<String>,
+        "U1",
+    );
+    ferryx_hub::chat::reply::note_owner_address(&pool, &owner.storage_key())
+        .await
+        .unwrap();
     let notice = json!({"kind": "ownerNotice", "key": "fence:omo:m-z:1", "text": "omo is fenced"});
 
     let device = Observer {
