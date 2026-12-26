@@ -706,8 +706,9 @@ async fn send_held_notices(pool: &ferryx_hub::goals::SqlitePool) {
 }
 
 /// Hands the lines this standby keeps for the owner to `holder`, which posts each once however
-/// often it is offered. Returns whether some are left: the holder is out of reach, or older than
-/// this observation.
+/// often it is offered; also those this computer queued while it held the bot and did not post.
+/// Returns whether some are left: the holder is out of reach, or older than this observation, or a
+/// post is still under way here.
 async fn forward_notices(
     pool: &ferryx_hub::goals::SqlitePool,
     link: &holder_link::HolderLink,
@@ -715,6 +716,7 @@ async fn forward_notices(
     hosts: &dyn holder_link::PairedHosts,
     account: &dyn holder_link::AccountGrants,
 ) -> ferryx_hub::Result<bool> {
+    let posting = ferryx_hub::spend_guard::withdraw_notices(pool).await?;
     for (key, text) in ferryx_hub::spend_guard::waiting_notices(pool).await? {
         let notice = json!({ "kind": "ownerNotice", "key": key, "text": text });
         match link
@@ -731,7 +733,7 @@ async fn forward_notices(
             }
         }
     }
-    Ok(false)
+    Ok(posting)
 }
 
 /// Forwards the waiting lines of a standby until the holder has them all, then never returns.
@@ -1046,13 +1048,26 @@ mod notice_tests {
     use super::holder_link::tests::{holder, host, FakeAccount, FakeHosts};
     use super::*;
 
-    /// A line stays until the holder took it, and is offered to it no more after that.
+    /// A line stays until the holder took it, and is offered to it no more after that; also one
+    /// that waits in the outbox from when this computer held the bot.
     #[tokio::test]
     async fn a_standby_offers_its_lines_until_the_holder_has_them() {
+        for queued in [false, true] {
+            offers_its_line_until_the_holder_has_it(queued).await;
+        }
+    }
+
+    async fn offers_its_line_until_the_holder_has_it(queued: bool) {
         let pool = ferryx_hub::storage::memory().await.unwrap();
         ferryx_hub::spend_guard::tell_job_held(&pool, "digest", "over the limit")
             .await
             .unwrap();
+        if queued {
+            let as_holder: ferryx_hub::holder::HolderGate = std::sync::Arc::new(|| true);
+            let sent = ferryx_hub::spend_guard::send_notices(&pool, "slack:C:U");
+            let sent = ferryx_hub::holder::scope(as_holder, sent).await;
+            assert_eq!(sent.unwrap(), 1);
+        }
         let link = holder_link::HolderLink::new();
         let hosts = FakeHosts::default();
         hosts.hosts.lock().push(host(

@@ -961,17 +961,26 @@ pub async fn queue(
     stale: bool,
 ) -> Result<(Decision, Option<i64>)> {
     let mut tx = pool.begin_write().await?;
-    let queued = if report.repeat_by_text
-        && !report.reply_to_owner
-        && recent_identical_in(&mut tx, session, &report.body, IDENTICAL_WINDOW).await?
-    {
-        record_duplicate_in(&mut tx, report).await?;
-        (Decision::Duplicate, None)
-    } else {
-        queue_delivery_in(&mut tx, session, report, stale, &report.body, None).await?
-    };
+    let queued = queue_in(&mut tx, session, report, stale).await?;
     tx.commit().await?;
     Ok(queued)
+}
+
+/// [`queue`] in the caller's write transaction.
+pub(crate) async fn queue_in(
+    conn: &mut sqlx::SqliteConnection,
+    session: &str,
+    report: &Report,
+    stale: bool,
+) -> Result<(Decision, Option<i64>)> {
+    if report.repeat_by_text
+        && !report.reply_to_owner
+        && recent_identical_in(conn, session, &report.body, IDENTICAL_WINDOW).await?
+    {
+        record_duplicate_in(conn, report).await?;
+        return Ok((Decision::Duplicate, None));
+    }
+    queue_delivery_in(conn, session, report, stale, &report.body, None).await
 }
 
 /// The durable receipt of a notice withheld as an identical text repeat.

@@ -1369,6 +1369,44 @@ mod tests {
         crate::storage::close_fully(&live).await;
     }
 
+    /// A line in the outbox of the replaced database is sent by the take-over unless its message
+    /// was delivered or may have been.
+    #[tokio::test]
+    async fn a_take_over_sends_the_queued_lines_that_were_not_delivered() {
+        use crate::spend_guard::{send_notices, tell_job_cut_short, waiting_notices};
+        let dir = ScratchDir::new();
+        let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+        for job in ["queued", "delivered", "uncertain"] {
+            tell_job_cut_short(&previous, job, "r", "out of quota")
+                .await
+                .unwrap();
+        }
+        assert_eq!(send_notices(&previous, "slack:C:U").await.unwrap(), 3);
+        for (column, job) in [
+            ("delivered_at", "delivered"),
+            ("send_uncertain_at", "uncertain"),
+        ] {
+            let sql = format!("UPDATE chat_outbox SET {column} = 'x' WHERE instr(text, ?) > 0");
+            let ended = sqlx::query(&sql).bind(job).execute(&previous).await;
+            assert_eq!(ended.unwrap().rows_affected(), 1);
+        }
+        crate::storage::close_fully(&previous).await;
+        let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+        let here = Pinning::of(Some("m-s"));
+        settle_opened(&live, Some(&previous_path), &here)
+            .await
+            .unwrap();
+        let waiting = waiting_notices(&live).await.unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].0, "cut-job:queued:r");
+        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 1);
+        settle_opened(&live, Some(&previous_path), &here)
+            .await
+            .unwrap();
+        assert!(waiting_notices(&live).await.unwrap().is_empty());
+        crate::storage::close_fully(&live).await;
+    }
+
     /// After a take-over this machine counts its decisions under its own name still, not under the
     /// one of the holder whose database it runs on.
     #[tokio::test]
