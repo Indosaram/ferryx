@@ -358,7 +358,7 @@ export function SupervisorChatSurface({
   const keptThread = useRef(initialKept);
   /**
    * False while the thread was only opened automatically and nothing told what serves the bot: which
-   * thread to open is decided at the first answer, unless the owner picks or writes before it.
+   * thread to open is decided at the first answer, unless the owner picks, writes or sends before it.
    */
   const decided = useRef(serving !== null || threadId !== undefined || initialKept !== null);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
@@ -1102,6 +1102,7 @@ export function SupervisorChatSurface({
     const imageIds = staged.map((image) => image.id);
     const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
     const sentFrom = threadKey;
+    remember(sentFrom);
     clearStoredDraft(sentFrom);
     setDraft("");
     let attachments: readonly TurnAttachment[];
@@ -1150,6 +1151,7 @@ export function SupervisorChatSurface({
       restoreDraft(currentThreadId ?? NEW_THREAD_KEY, prompt);
       return "";
     }
+    remember(currentThreadId ?? NEW_THREAD_KEY);
     const effortOverride = resolveEffort(composerModel, effortByThread[currentThreadId ?? NEW_THREAD_KEY] ?? null);
     const requestId = newRequestId();
     if (!currentThreadId) {
@@ -1304,6 +1306,7 @@ export function SupervisorChatSurface({
 
   const retry = (send: UnconfirmedSend, threadId: string) => {
     const images = ownSends.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
+    remember(threadId);
     void runSend({ ...send, ...images, threadId }, { retry: true });
   };
 
