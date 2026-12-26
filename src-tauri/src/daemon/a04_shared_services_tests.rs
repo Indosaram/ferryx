@@ -61,7 +61,10 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
         .as_ref()
         .context("machine services")?;
     ensure!(
-        Arc::ptr_eq(&services.sessions, &server.session_service),
+        std::ptr::eq(
+            crate::daemon::session_service::daemon_sessions(services.sessions.as_ref()),
+            Arc::as_ptr(&server.session_service),
+        ),
         "session authority differs"
     );
     ensure!(

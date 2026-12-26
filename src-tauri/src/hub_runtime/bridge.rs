@@ -794,8 +794,7 @@ impl TaskLauncher for DaemonBridge {
                 .as_ref()
                 .and_then(|gateway| gateway.machine_services.as_ref())
             {
-                return services
-                    .sessions
+                return crate::daemon::session_service::daemon_sessions(services.sessions.as_ref())
                     .handle_spawn_with_pane_env(
                         &hub_spawn_request_id(),
                         &workspace,

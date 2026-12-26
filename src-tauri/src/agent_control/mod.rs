@@ -25,7 +25,7 @@ pub use ferryx_agent_control::{
 
 pub mod delivery;
 pub mod fence;
-pub mod outcome;
+pub use ferryx_remote_gateway::agent_control::outcome;
 pub mod pending_input;
 
 #[cfg(test)]

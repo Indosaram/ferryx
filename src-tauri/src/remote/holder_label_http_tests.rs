@@ -52,7 +52,7 @@ async fn refusal_body_for_holder_named_with(
         // releases its controller reservation on a teardown schedule no assertion can observe.
         let services = fixture.state.machine_services.as_ref().unwrap();
         let lease = DaemonSessionService::acquire_machine_controller(
-            &mut *services.sessions.machine_controllers.lock().await,
+            &mut *services.sessions.machine_controllers().lock().await,
             &id,
             &holder.id,
         )
@@ -249,7 +249,16 @@ async fn owner_hop_preserves_negotiated_conflict() {
             tokio::fs::write(&path, listener.local_addr().unwrap().port().to_string()).await.unwrap();
             listener
         };
-        fixture.state.machine_services.as_ref().unwrap().sessions.router()
+        crate::daemon::session_service::daemon_sessions(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        )
+        .router()
             .add_legacy_peer(Arc::new(LegacyPeer::new(path, vec![ID.into()])));
 
         let client = reqwest::Client::builder().no_proxy().timeout(DEADLINE).build().unwrap();

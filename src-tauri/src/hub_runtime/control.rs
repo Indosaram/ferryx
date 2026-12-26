@@ -345,7 +345,7 @@ pub(super) fn undo_hub(
         return Err(SupervisorControlError::Unavailable);
     }
     #[cfg(test)]
-    if let Some((pool, _)) = state.supervisor_test_hub.read().clone() {
+    if let Some((pool, _)) = super::supervisor_ext(state).test_hub.read().clone() {
         return Ok((pool, None));
     }
     let _ = state;

@@ -7,10 +7,14 @@ use crate::worktree::WorkspaceRegistry;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const SERVER_RS: &str = include_str!("server.rs");
-const ATTACH_ROUTER_RS: &str = include_str!("attach_router.rs");
+const SERVER_RS: &str =
+    include_str!("../../../crates/ferryx-remote-gateway/src/remote/server.rs");
+const ATTACH_ROUTER_RS: &str =
+    include_str!("../../../crates/ferryx-remote-gateway/src/remote/attach_router.rs");
+const HUB_BRIDGE_RS: &str = include_str!("../hub_runtime/gateway_bridge.rs");
 #[cfg(feature = "remote-desktop")]
-const REMOTE_DESKTOP_RS: &str = include_str!("remote_desktop.rs");
+const REMOTE_DESKTOP_RS: &str =
+    include_str!("../../../crates/ferryx-remote-rd-gateway/src/lib.rs");
 
 /// Routers `create_remote_router` merges; each one's `.route(` calls are read from its source.
 const MERGED_ROUTERS: [&str; 2] = [
@@ -154,6 +158,7 @@ fn router_and_catalog_mount_the_same_routes() {
     );
 
     let mut mounted = mounted_routes(&body);
+    mounted.extend(mounted_routes(HUB_BRIDGE_RS));
     mounted.extend(mounted_routes(ATTACH_ROUTER_RS));
     #[cfg(feature = "remote-desktop")]
     mounted.extend(mounted_routes(REMOTE_DESKTOP_RS));

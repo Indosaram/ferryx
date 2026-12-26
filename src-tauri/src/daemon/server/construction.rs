@@ -262,6 +262,7 @@ impl DaemonServer {
                     });
                 }
             }));
+        crate::remote::ensure_gateway_bridges_installed();
         #[cfg(test)]
         let remote_state = Arc::new(RemoteGatewayState::new_with_paths_and_service(
             Arc::clone(&session_router) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
@@ -323,7 +324,10 @@ impl DaemonServer {
         #[cfg(feature = "hub")]
         if tokio::runtime::Handle::try_current().is_ok() {
             let fallback = ferryx_hub::supervisor::SupervisorRuntime::fallback();
-            drop(remote_state.spawn_goal_report_push(&fallback));
+            drop(crate::hub_runtime::spawn_goal_report_push(
+                &remote_state,
+                &fallback,
+            ));
         } else {
             tracing::warn!("goal report push not started: no async runtime");
         }

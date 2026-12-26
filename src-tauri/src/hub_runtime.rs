@@ -82,6 +82,7 @@ mod control;
 mod control_socket;
 mod cron;
 mod engine_api;
+pub(crate) mod gateway_bridge;
 mod generation;
 mod lease;
 mod lifecycle;
@@ -94,6 +95,9 @@ pub use checkpoint::*;
 pub use cli::*;
 pub use control::*;
 pub use engine_api::*;
+pub(crate) use gateway_bridge::{
+    push_goal_report, spawn_goal_report_push, supervisor_ext, HubSupervisorGatewayBridge,
+};
 pub use lease::*;
 pub use lifecycle::*;
 pub use mcp::*;

@@ -996,7 +996,9 @@ async fn a_reattach_resize_leaves_a_desktop_sized_terminal_alone_until_the_viewe
         .get_session(&fixture.session_id)
         .expect("session exists");
     let state = fixture.owner.remote_state().clone();
-    let sessions = &state.machine_services.as_ref().unwrap().sessions;
+    let sessions = crate::daemon::session_service::daemon_sessions(
+        state.machine_services.as_ref().unwrap().sessions.as_ref(),
+    );
     let path = format!(
         "/api/v1/terminal/{}?daemonEpoch={}",
         fixture.session_id, fixture.epoch

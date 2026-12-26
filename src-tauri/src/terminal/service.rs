@@ -34,6 +34,12 @@ impl Deref for TerminalService {
     }
 }
 
+impl ferryx_remote_gateway::IntoTerminalRuntimeArc for Arc<TerminalService> {
+    fn into_terminal_runtime_arc(self) -> Arc<ferryx_terminal_runtime::service::TerminalService> {
+        self.inner_arc()
+    }
+}
+
 impl Default for TerminalService {
     fn default() -> Self {
         Self::new(
@@ -88,6 +94,11 @@ impl TerminalService {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::ensure_local_owner_control();
         service
+    }
+
+    /// Shared handle to the inner headless terminal runtime service.
+    pub fn inner_arc(&self) -> Arc<ferryx_terminal_runtime::service::TerminalService> {
+        Arc::new(self.inner.clone())
     }
 
     /// The predecessor routes; every `SessionRouter` built over this service shares this list.

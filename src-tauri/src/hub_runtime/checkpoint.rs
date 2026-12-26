@@ -213,7 +213,7 @@ pub async fn adopt_archived_in_process(
 /// The hub directory the phone's Adopt action reads its archive from.
 pub(super) fn adopt_hub_dir(state: &RemoteGatewayState) -> std::path::PathBuf {
     #[cfg(test)]
-    if let Some(dir) = state.supervisor_test_hub_dir.read().clone() {
+    if let Some(dir) = super::supervisor_ext(state).test_hub_dir.read().clone() {
         return dir;
     }
     let _ = state;

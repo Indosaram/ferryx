@@ -116,6 +116,7 @@ local-split-qa = [
     "ferryx-paired-host-runtime/local-split-qa",
     "ferryx-ssh/local-split-qa",
     "ferryx-terminal-runtime/local-split-qa",
+    "ferryx-remote-gateway/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
     "ferryx-native-terminal-host?/local-split-qa",
 ]
@@ -163,6 +164,7 @@ remote-desktop = [
     "dep:ferryx-rd-decode",
     "dep:ferryx-rd-app",
     "dep:ferryx-remote-rd-gateway",
+    "ferryx-remote-gateway/remote-desktop",
 ]
 # QA-only presence script for the in-process broker. Never enabled in a default or release build.
 # The plan calls this `--features qa-scripted-presence`; that name is an alias of this feature so
@@ -190,6 +192,7 @@ ferryx-remote-rd-gateway = { path = "../crates/ferryx-remote-rd-gateway", option
 ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client" }
 ferryx-remote-direct = { path = "../crates/ferryx-remote-direct" }
 ferryx-remote-ssh-server = { path = "../crates/ferryx-remote-ssh-server" }
+ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway" }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-notify = { path = "../crates/ferryx-notify" }
@@ -519,6 +522,7 @@ ferryx-remote-push = { path = "../crates/ferryx-remote-push", features = ["test-
 ferryx-remote-rd-gateway = { path = "../crates/ferryx-remote-rd-gateway", features = ["test-support"] }
 ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client", features = ["test-support"] }
 ferryx-remote-direct = { path = "../crates/ferryx-remote-direct", features = ["test-support"] }
+ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"
@@ -718,4 +722,7 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-remote-ssh-server]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-gateway]
 debug = "line-tables-only"

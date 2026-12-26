@@ -1,9 +1,5 @@
 use super::workspace_service::DaemonWorkspaceService;
-use crate::remote::machine_protocol::{
-    drop_retired_shared_panes, validate_shared_agent_type, validate_shared_file_rel_path,
-    validate_shared_pane_kind, validate_shared_provider_session, SharedLayout, SharedPane,
-    SharedTab,
-};
+use crate::remote::machine_protocol::{drop_retired_shared_panes, SharedLayout, SharedTab};
 #[path = "predecessor_retire.rs"]
 pub(crate) mod predecessor_retire;
 #[path = "retained_recovery.rs"]
@@ -48,96 +44,17 @@ const SPAWN_REQUEST_TTL: Duration = Duration::from_secs(30);
 /// reports TIMEOUT instead of blocking indefinitely.
 const LOCAL_SPAWN_GATE_BUDGET: Duration = Duration::from_secs(10);
 
-/// One layout long-poll parks at most this long before it answers with the stored document.
-pub(crate) const LAYOUT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
-pub(crate) const MAX_SHARED_LAYOUT_TABS: usize = 128;
-pub(crate) const MAX_SHARED_PANE_DEPTH: usize = 16;
-pub(crate) const MAX_SHARED_PANE_LEAVES: usize = 32;
-pub(crate) const MAX_LAYOUT_BUCKETS: usize = 256;
+pub use ferryx_remote_gateway::machine_backend::{
+    acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
+    validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
+    MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
+    LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS,
+    MAX_SHARED_PANE_DEPTH, MAX_SHARED_PANE_LEAVES,
+};
 
 /// One document's identity: the workspace, scoped to a worktree when the publisher named one.
 /// `None` is the workspace-level document legacy `layoutSyncV1` clients publish and read.
 pub(super) type LayoutKey = (String, Option<String>);
-
-pub(crate) fn validate_layout_workspace_id(id: &str) -> bool {
-    !id.is_empty()
-        && id == id.trim()
-        && id.len() <= 128
-        && !id.contains("..")
-        && !id
-            .chars()
-            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
-}
-
-pub(crate) fn validate_layout_tabs(tabs: &[SharedTab]) -> bool {
-    if tabs.len() > MAX_SHARED_LAYOUT_TABS {
-        return false;
-    }
-    let mut tab_ids = std::collections::HashSet::new();
-    for tab in tabs {
-        if tab.id.trim().is_empty() || !tab_ids.insert(tab.id.as_str()) {
-            return false;
-        }
-        let mut leaf_ids = std::collections::HashSet::new();
-        let mut pending = Vec::new();
-        if let Some(tree) = &tab.pane_tree {
-            pending.push((tree, 1));
-        }
-        while let Some((pane, depth)) = pending.pop() {
-            if depth > MAX_SHARED_PANE_DEPTH {
-                return false;
-            }
-            match pane {
-                SharedPane::Leaf {
-                    leaf_id,
-                    pane_kind,
-                    file_rel_path,
-                    agent_type,
-                    provider_session,
-                    ..
-                } => {
-                    if leaf_id.trim().is_empty()
-                        || !leaf_ids.insert(leaf_id.as_str())
-                        || leaf_ids.len() > MAX_SHARED_PANE_LEAVES
-                    {
-                        return false;
-                    }
-                    // Additive leaf metadata is optional, but a value that is present must be
-                    // one the contract can carry, or a paired reader would reject the document.
-                    if pane_kind
-                        .as_deref()
-                        .is_some_and(|kind| !validate_shared_pane_kind(kind))
-                    {
-                        return false;
-                    }
-                    if file_rel_path
-                        .as_deref()
-                        .is_some_and(|path| !validate_shared_file_rel_path(path))
-                    {
-                        return false;
-                    }
-                    if agent_type
-                        .as_deref()
-                        .is_some_and(|agent| !validate_shared_agent_type(agent))
-                    {
-                        return false;
-                    }
-                    if provider_session
-                        .as_ref()
-                        .is_some_and(|session| !validate_shared_provider_session(session))
-                    {
-                        return false;
-                    }
-                }
-                SharedPane::Split { first, second, .. } => {
-                    pending.push((first.as_ref(), depth + 1));
-                    pending.push((second.as_ref(), depth + 1));
-                }
-            }
-        }
-    }
-    true
-}
 
 // The counter lives outside the map so forgetting/evicting buckets cannot rewind recency.
 static LAYOUT_ACCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -343,14 +260,6 @@ pub(crate) struct MachineSpawn {
     pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 
-pub(crate) struct MachineClose<'a> {
-    pub device: &'a str,
-    pub request: &'a str,
-    pub digest: &'a str,
-    pub id: &'a str,
-    pub expected_epoch: crate::scoped_contracts::Epoch,
-    pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-}
 tokio::task_local! { pub(crate) static MACHINE_SPAWN: Arc<MachineSpawn>; }
 tokio::task_local! { static LOCAL_SPLIT_SPAWN: tokio::time::Instant; }
 tokio::task_local! { static REQUESTED_SESSION_ID: Option<String>; }
@@ -672,38 +581,6 @@ const SPAWN_REFUSED_HANDOVER: &str =
 const SPAWN_REQUEST_REUSED: &str = "was reused with a different spawn request";
 
 /// Why agent control could not open a pane: the scope code, the wire code the caller sees
-/// (`DAEMON_DRAINING`, `REQUEST_CONFLICT`, ...) and the daemon's message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SpawnPaneFailure {
-    pub code: crate::scoped_contracts::ScopeErrorCode,
-    pub wire: &'static str,
-    pub message: String,
-}
-
-/// One agent-control pane spawn: the request that makes a retry idempotent, the agent and the
-/// workspace it belongs to, the pane's cwd/startup, and the lineage it inherits.
-pub(crate) struct AgentPaneRequest<'a> {
-    pub client_request_id: &'a str,
-    pub agent: &'a str,
-    pub workspace_id: &'a str,
-    pub worktree: Option<WorktreeIdentity>,
-    pub cwd: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub lineage: Option<ferryx_agent_control_proto::Lineage>,
-}
-
-/// What an earlier agent-control spawn with one request id asked for, read back for a retry.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct AgentSpawnRecord {
-    pub session_id: String,
-    pub agent: Option<String>,
-    pub parent: Option<String>,
-    pub workspace_id: String,
-    pub cwd: Option<String>,
-    pub startup: Option<TerminalStartup>,
-}
-
 /// The typed refusal for one spawn failure, classified like `spawn_machine` classifies them,
 /// so a draining daemon, a handover or a reused request id is never an invalid request.
 fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
@@ -1005,22 +882,6 @@ impl Drop for RemoteSnapshotFileLock {
     }
 }
 
-/// Entries share disconnect state only with their own socket generation.
-pub(crate) struct MachineController {
-    pub device: String,
-    pub generation: u64,
-    pub geometry_fence: Arc<tokio::sync::Mutex<()>>,
-    /// Set when this session's PTY has been moved off the desktop baseline and
-    /// therefore owes a restore at teardown. It is carried across a takeover
-    /// because the debt belongs to the session's geometry, not to the socket
-    /// that created it: a holder that resizes and is then displaced never
-    /// restores (it is no longer current), so a successor that never resizes
-    /// would otherwise inherit an unrestored PTY and no record of it.
-    pub resized: Arc<std::sync::atomic::AtomicBool>,
-    pub cancelled: tokio::sync::watch::Sender<bool>,
-    pub disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
-}
-
 /// The size a session returns to when a remote viewer leaves.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DesktopGeometry {
@@ -1044,59 +905,6 @@ pub(crate) enum SizeDriver {
     Released {
         device: String,
     },
-}
-
-/// Replies a terminal emulator writes on its own (cursor position, device attributes, colour and
-/// mode reports). They are not typing, so they never move the size driver.
-pub(crate) fn is_terminal_report(data: &[u8]) -> bool {
-    match data {
-        [0x1b, b']' | b'P' | b'_', ..] => true,
-        [0x1b, b'[', body @ .., last] => {
-            matches!(last, b'R' | b'c' | b'n' | b't' | b'y' | b'I' | b'O')
-                && body
-                    .iter()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b';' | b'?' | b'>' | b'$' | b'='))
-        }
-        _ => false,
-    }
-}
-
-impl From<&str> for MachineController {
-    fn from(device: &str) -> Self {
-        Self {
-            device: device.into(),
-            generation: 0,
-            geometry_fence: Arc::new(tokio::sync::Mutex::new(())),
-            resized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            cancelled: tokio::sync::watch::channel(false).0,
-            disconnected: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-impl MachineController {
-    pub(crate) fn reserved(&self) -> bool {
-        self.reserved_at(tokio::time::Instant::now())
-    }
-
-    pub(crate) fn reserved_at(&self, now: tokio::time::Instant) -> bool {
-        self.disconnected
-            .lock()
-            .is_none_or(|at| now.duration_since(at) < Duration::from_secs(15))
-    }
-}
-
-pub(crate) struct MachineSocketLease {
-    pub generation: u64,
-    pub cancelled: tokio::sync::watch::Receiver<bool>,
-    pub resized: Arc<std::sync::atomic::AtomicBool>,
-    disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
-}
-
-impl Drop for MachineSocketLease {
-    fn drop(&mut self) {
-        *self.disconnected.lock() = Some(tokio::time::Instant::now());
-    }
 }
 
 /// Per-workspace admission gates, taken by local splits and local spawns before their worktree
@@ -1285,6 +1093,505 @@ pub struct DaemonSessionService {
     /// Runs in the spawn worker of a local spawn right before the PTY fork.
     #[cfg(test)]
     pub(super) local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
+}
+
+/// Thin `Arc<DaemonSessionService>` adapter implementing `ferryx_remote_gateway::machine_backend::MachineDaemonBackend`.
+pub struct DaemonSessionBackend(pub Arc<DaemonSessionService>);
+
+/// Downcasts a `MachineDaemonBackend` trait object back to `DaemonSessionService` for
+/// `src-tauri`-only daemon/hub callers and integration tests.
+pub fn daemon_sessions(
+    backend: &dyn ferryx_remote_gateway::machine_backend::MachineDaemonBackend,
+) -> &DaemonSessionService {
+    backend
+        .as_any()
+        .downcast_ref::<DaemonSessionService>()
+        .expect("gateway machine_services backed by DaemonSessionService")
+}
+
+impl ferryx_remote_gateway::machine_backend::IntoMachineDaemonBackend for Arc<DaemonSessionService> {
+    fn into_machine_daemon_backend(
+        self,
+    ) -> Arc<dyn ferryx_remote_gateway::machine_backend::MachineDaemonBackend> {
+        Arc::new(DaemonSessionBackend(self))
+    }
+}
+
+impl crate::remote::backend::RemoteSessionBackend for DaemonSessionBackend {
+    fn acknowledge_agent_outcome<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), crate::remote::backend::OutcomeAckError>>
+    {
+        self.0.acknowledge_agent_outcome(session_id)
+    }
+    fn recovery<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<crate::remote::backend::RecoveryStream>, String>>
+    {
+        self.0.recovery(id)
+    }
+    fn write_generation<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+        data: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        self.0.write_generation(id, generation, data)
+    }
+    fn resize_generation<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        self.0.resize_generation(id, generation, cols, rows)
+    }
+    fn list_sessions(&self) -> futures_util::future::BoxFuture<'_, Vec<String>> {
+        crate::remote::backend::RemoteSessionBackend::list_sessions(&*self.0)
+    }
+    fn grid_hub(&self, id: &str) -> Option<Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        self.0.grid_hub(id)
+    }
+    fn screen_hub(&self, id: &str) -> Option<Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        self.0.screen_hub(id)
+    }
+    fn describe_session<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::backend::RemoteSessionDetails, String>>
+    {
+        self.0.describe_session(id)
+    }
+    fn live_cwd<'a>(&'a self, id: &'a str) -> futures_util::future::BoxFuture<'a, Option<PathBuf>> {
+        self.0.live_cwd(id)
+    }
+    fn pty_incarnation(&self, id: &str) -> Option<String> {
+        self.0.pty_incarnation(id)
+    }
+    fn paired_recovery_outcome<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<crate::remote::backend::RemotePairedRecoveryOutcome>, String>,
+    > {
+        self.0.paired_recovery_outcome(id)
+    }
+    fn attach_with_sequence<'a>(
+        &'a self,
+        id: &'a str,
+        after: Option<u64>,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>> {
+        self.0.attach_with_sequence(id, after)
+    }
+    fn snapshot_with_sequence<'a>(
+        &'a self,
+        id: &'a str,
+        after: Option<u64>,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::AttachmentSnapshot, String>> {
+        self.0.snapshot_with_sequence(id, after)
+    }
+    fn write_input<'a>(
+        &'a self,
+        id: &'a str,
+        data: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        self.0.write_input(id, data)
+    }
+    fn resize<'a>(
+        &'a self,
+        id: &'a str,
+        cols: u16,
+        rows: u16,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        self.0.resize(id, cols, rows)
+    }
+    fn signal<'a>(
+        &'a self,
+        id: &'a str,
+        signal: crate::terminal::TerminalSignal,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        self.0.signal(id, signal)
+    }
+    fn restore_desktop_geometry<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        self.0.restore_desktop_geometry(id)
+    }
+}
+
+impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSessionBackend {
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        &*self.0
+    }
+
+    fn as_session_backend(&self) -> Arc<dyn crate::remote::backend::RemoteSessionBackend> {
+        Arc::clone(&self.0) as Arc<dyn crate::remote::backend::RemoteSessionBackend>
+    }
+
+    fn workspaces(&self) -> Arc<DaemonWorkspaceService> {
+        Arc::clone(&self.0.workspace_service)
+    }
+
+    fn set_session_removed_sink(&self, sink: crate::agent_control::events::RemovalSink) {
+        self.0.set_session_removed_sink(sink);
+    }
+
+    fn remote_sessions_store_path(&self) -> &std::path::Path {
+        self.0.remote_sessions_store_path()
+    }
+
+    fn machine_only(&self, id: &str) -> bool {
+        self.0.machine_only(id)
+    }
+
+    fn machine_only_async<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, String>> {
+        Box::pin(self.0.machine_only_async(id))
+    }
+
+    fn owns_machine_session(&self, id: &str) -> bool {
+        self.0.owns_machine_session(id)
+    }
+
+    fn machine_pty(&self, id: &str) -> Option<Arc<crate::terminal::PtySession>> {
+        self.0.machine_pty(id)
+    }
+
+    fn machine_exit_status(&self, id: &str) -> Option<crate::terminal::PtySessionState> {
+        self.0.machine_exit_status(id)
+    }
+
+    fn agent_state_hub(&self) -> Arc<AgentStateHub> {
+        self.0.agent_state_hub()
+    }
+
+    fn subscribe_agent_states(
+        &self,
+        session_id: &str,
+    ) -> crate::daemon::agent_state::AgentStateSubscription {
+        self.0.subscribe_agent_states(session_id)
+    }
+
+    fn agent_control_report(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::agent_control::ProviderReport> {
+        self.0.agent_control_report(session_id)
+    }
+
+    fn agent_control_failed(&self, session_id: &str) -> bool {
+        self.0.agent_control_failed(session_id)
+    }
+
+    fn lineage_for(&self, session_id: &str) -> Option<ferryx_agent_control_proto::Lineage> {
+        self.0.lineage_for(session_id)
+    }
+
+    fn session_is_live(&self, session_id: &str) -> bool {
+        self.0.session_is_live(session_id)
+    }
+
+    fn subscribe_lineage(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.subscribe_lineage()
+    }
+
+    fn has_lineage_children(&self) -> bool {
+        self.0.has_lineage_children()
+    }
+
+    fn session_activity_state(&self, session_id: &str) -> Option<String> {
+        self.0.session_activity_state(session_id)
+    }
+
+    fn session_agent_type(&self, session_id: &str) -> Option<String> {
+        self.0.session_agent_type(session_id)
+    }
+
+    fn session_agent_released(&self, session_id: &str) -> bool {
+        self.0.session_agent_released(session_id)
+    }
+
+    fn session_provider_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        self.0.session_provider_session(session_id)
+    }
+
+    fn session_launch_provider_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        self.0.session_launch_provider_session(session_id)
+    }
+
+    fn session_shown_provider_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        self.0.session_shown_provider_session(session_id)
+    }
+
+    fn live_spawn_for_request(&self, client_request_id: &str) -> Option<AgentSpawnRecord> {
+        self.0.live_spawn_for_request(client_request_id)
+    }
+
+    fn live_spawned_children(&self, parent: &str) -> usize {
+        self.0.live_spawned_children(parent)
+    }
+
+    fn spawn_parent_scope(&self, parent: &str) -> Option<(String, Option<WorktreeIdentity>)> {
+        self.0.spawn_parent_scope(parent)
+    }
+
+    fn spawn_agent_pane<'a>(
+        &'a self,
+        request: AgentPaneRequest<'a>,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, SpawnPaneFailure>> {
+        Box::pin(self.0.spawn_agent_pane(request))
+    }
+
+    fn spawn_machine<'a>(
+        &'a self,
+        request: crate::remote::machine_protocol::CreateSessionRequest,
+        device: String,
+        digest: String,
+        target: crate::remote::machine_protocol::RemoteTerminalTarget,
+        deadline: Instant,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        Box::pin(
+            self.0
+                .spawn_machine(request, device, digest, target, deadline, check),
+        )
+    }
+
+    fn close_machine<'a>(
+        &'a self,
+        close: MachineClose<'a>,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.close_machine(close))
+    }
+
+    fn machine_detail_routed<'a>(
+        &'a self,
+        id: &'a str,
+        epoch: crate::scoped_contracts::Epoch,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::machine_protocol::SessionDetail, String>>
+    {
+        Box::pin(self.0.machine_detail_routed(id, epoch))
+    }
+
+    fn machine_sessions_routed<'a>(
+        &'a self,
+        epoch: crate::scoped_contracts::Epoch,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::machine_protocol::Sessions, String>>
+    {
+        Box::pin(self.0.machine_sessions_routed(epoch))
+    }
+
+    fn merge_legacy_peer_sessions<'a>(
+        &'a self,
+        inventory: &'a mut crate::remote::machine_protocol::Sessions,
+        token: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(self.0.merge_legacy_peer_sessions(inventory, token))
+    }
+
+    fn machine_controllers(&self) -> &tokio::sync::Mutex<HashMap<String, MachineController>> {
+        &self.0.machine_controllers
+    }
+
+    fn machine_input_generation(&self, id: &str) -> u64 {
+        self.0.machine_input_generation(id)
+    }
+
+    fn validate_machine_input_generation(&self, id: &str, generation: u64) -> Result<(), String> {
+        self.0.validate_machine_input_generation(id, generation)
+    }
+
+    fn validate_machine_target<'a>(
+        &'a self,
+        target: &'a crate::remote::machine_protocol::RemoteTerminalTarget,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::machine_protocol::Session, String>>
+    {
+        Box::pin(self.0.validate_machine_target(target))
+    }
+
+    fn validate_session_ssh_target<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), ferryx_foundation::ipc_error::IpcError>>
+    {
+        Box::pin(self.0.validate_session_ssh_target(session_id))
+    }
+
+    fn attach_machine_output(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Option<
+        Result<
+            crate::terminal::output_hub::machine_output::MachineAttachment,
+            crate::terminal::output_hub::machine_output::MachineOutputError,
+        >,
+    > {
+        self.0.attach_machine_output(session_id, after_sequence)
+    }
+
+    fn subscribe_machine_input_recovery(
+        &self,
+        id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>>
+    {
+        self.0.subscribe_machine_input_recovery(id)
+    }
+
+    fn write_machine_input<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+        data: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.write_machine_input(id, generation, data))
+    }
+
+    fn resize_machine_input<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.resize_machine_input(id, generation, cols, rows))
+    }
+
+    fn interrupt_machine_input<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.interrupt_machine_input(id, generation))
+    }
+
+    fn desktop_geometry(&self, session_id: &str) -> Option<(u16, u16)> {
+        self.0.desktop_geometry(session_id)
+    }
+
+    fn claim_remote_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
+        self.0.claim_remote_size(session_id, device, generation)
+    }
+
+    fn release_remote_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
+        self.0.release_remote_size(session_id, device, generation)
+    }
+
+    fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool {
+        self.0.remote_may_resume_size(session_id, device)
+    }
+
+    fn layout_for(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) -> crate::remote::machine_protocol::SharedLayout {
+        self.0.layout_for(workspace_id, worktree_key)
+    }
+
+    fn put_layout_for(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+        base_revision: u64,
+        tabs: Vec<crate::remote::machine_protocol::SharedTab>,
+    ) -> Result<
+        crate::remote::machine_protocol::SharedLayout,
+        crate::remote::machine_protocol::SharedLayout,
+    > {
+        self.0
+            .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+    }
+
+    fn wait_layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
+        after_revision: u64,
+        timeout: Duration,
+    ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::SharedLayout> {
+        Box::pin(
+            self.0
+                .wait_layout_for(workspace_id, worktree_key, after_revision, timeout),
+        )
+    }
+
+    fn has_legacy_peer_for_session(&self, session_id: &str) -> bool {
+        self.0
+            .session_router
+            .find_legacy_peer_for_session(session_id)
+            .is_some()
+    }
+
+    fn forward_metadata<'a>(
+        &'a self,
+        target: crate::remote::machine_protocol::RemoteTerminalTarget,
+        status: tokio::sync::watch::Sender<bool>,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.forward_metadata(target, status))
+    }
+
+    fn try_close_legacy_peer_http<'a>(
+        &'a self,
+        session_id: &'a str,
+        token: &'a str,
+        body: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Option<Result<(u16, Vec<u8>), String>>> {
+        Box::pin(async move {
+            let peer = self
+                .0
+                .session_router
+                .find_legacy_peer_for_session(session_id)?;
+            Some(peer.close_machine_http(session_id, token, body).await)
+        })
+    }
+
+    fn upgrade_legacy_owner_socket<'a>(
+        &'a self,
+        ws: axum::extract::ws::WebSocketUpgrade,
+        session_id: String,
+        query: crate::remote::server::AuthQuery,
+        token: String,
+        revoked: tokio::sync::watch::Receiver<bool>,
+        json_refusal: bool,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<axum::response::Response, (axum::http::StatusCode, String)>,
+    > {
+        Box::pin(async move {
+            let peer = self
+                .0
+                .session_router
+                .find_legacy_peer_for_session(&session_id)
+                .ok_or_else(|| crate::remote::server::machine_socket_error("HOST_UNAVAILABLE"))?;
+            crate::remote::server::machine_owner_socket::upgrade(
+                ws,
+                peer,
+                session_id,
+                query,
+                token,
+                revoked,
+                json_refusal,
+            )
+            .await
+        })
+    }
 }
 
 impl DaemonSessionService {
@@ -2617,17 +2924,6 @@ impl DaemonSessionService {
     /// True when `device` would be refused because a *different* device is holding `id`.
     /// One predicate for both the refusal and the holder lookup, so the name reported to the
     /// user can never disagree with the decision that refused them.
-    fn controller_conflict(
-        controllers: &HashMap<String, MachineController>,
-        id: &str,
-        device: &str,
-        takeover: bool,
-    ) -> bool {
-        controllers
-            .get(id)
-            .is_some_and(|previous| previous.device != device && previous.reserved() && !takeover)
-    }
-
     /// The device id currently holding `id`, when `device` would be refused. Display only:
     /// it is resolved to a name for the refusal message, never used as an authorization proof.
     pub(crate) fn machine_controller_holder(
@@ -2636,10 +2932,7 @@ impl DaemonSessionService {
         device: &str,
         takeover: bool,
     ) -> Option<String> {
-        if !Self::controller_conflict(controllers, id, device, takeover) {
-            return None;
-        }
-        controllers.get(id).map(|holder| holder.device.clone())
+        machine_controller_holder(controllers, id, device, takeover)
     }
 
     /// `takeover` displaces a *reserved* foreign holder instead of refusing. It is a
@@ -2652,43 +2945,7 @@ impl DaemonSessionService {
         device: &str,
         takeover: bool,
     ) -> Result<MachineSocketLease, String> {
-        let generation = if let Some(previous) = controllers.get(id) {
-            if Self::controller_conflict(controllers, id, device, takeover) {
-                return Err("CONTROL_CONFLICT".into());
-            }
-            previous
-                .generation
-                .checked_add(1)
-                .ok_or("CAPACITY_EXCEEDED")?
-        } else {
-            1
-        };
-        let (cancelled, receiver) = tokio::sync::watch::channel(false);
-        let disconnected = Arc::new(Mutex::new(None));
-        let resized = controllers
-            .get(id)
-            .map(|previous| previous.resized.clone())
-            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        let entry = MachineController {
-            device: device.into(),
-            generation,
-            geometry_fence: controllers
-                .get(id)
-                .map(|previous| previous.geometry_fence.clone())
-                .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(()))),
-            resized: resized.clone(),
-            cancelled,
-            disconnected: disconnected.clone(),
-        };
-        if let Some(previous) = controllers.insert(id.into(), entry) {
-            previous.cancelled.send_replace(true);
-        }
-        Ok(MachineSocketLease {
-            generation,
-            cancelled: receiver,
-            resized,
-            disconnected,
-        })
+        acquire_machine_controller_with(controllers, id, device, takeover)
     }
 
     pub(crate) fn project_desktop_gui_session(

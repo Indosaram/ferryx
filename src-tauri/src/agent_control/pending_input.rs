@@ -1,10 +1,7 @@
-//! Re-export of [`ferryx_agent_control::pending_input`] plus the daemon's concrete [`Journal`]
-//! alias and durable `MachineOperationJournal` integration test suite.
+//! Re-export of [`ferryx_remote_gateway::agent_control::pending_input`] plus the durable
+//! `MachineOperationJournal` integration test suite.
 
-pub use ferryx_agent_control::pending_input::*;
-
-/// The daemon journal this module writes to, when the process has one.
-pub type Journal = crate::remote::machine_operation_journal::MachineOperationJournal;
+pub use ferryx_remote_gateway::agent_control::pending_input::*;
 
 #[cfg(test)]
 #[path = "pending_input_tests.rs"]

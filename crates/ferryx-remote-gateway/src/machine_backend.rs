@@ -1,0 +1,529 @@
+//! Headless daemon session authority seam for the remote gateway.
+//!
+//! Holds the pure layout/controller DTOs and helpers lifted out of `daemon::session_service`
+//! alongside the [`MachineDaemonBackend`] trait and [`MachineServices`] handle that `src-tauri`'s
+//! `DaemonSessionService` implements without creating a cycle back into `ferryx_lib`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::WebSocketUpgrade;
+use axum::http::StatusCode;
+use axum::response::Response;
+use ferryx_agent_control::events::RemovalSink;
+use ferryx_agent_control::ProviderReport;
+use ferryx_agent_control_proto::Lineage;
+use ferryx_daemon_client::daemon::agent_state::{AgentStateHub, AgentStateSubscription};
+use ferryx_daemon_client::daemon::protocol::{AgentProviderSession, TerminalStartup};
+use ferryx_daemon_client::remote::machine_protocol::{
+    validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
+    validate_shared_provider_session, CreateSessionRequest, RemoteTerminalTarget, Session,
+    SessionDetail, Sessions, SharedLayout, SharedPane, SharedTab,
+};
+use ferryx_foundation::ipc_error::IpcError;
+use ferryx_foundation::scoped_contracts::{Epoch, ScopeErrorCode};
+use ferryx_terminal::output_hub::machine_output::{MachineAttachment, MachineOutputError};
+use ferryx_terminal::{PtySession, PtySessionState};
+use ferryx_terminal_runtime::paired_runtime::PairedRecoveryOutcome;
+use ferryx_terminal_runtime::remote_backend::RemoteSessionBackend;
+use ferryx_worktree::WorktreeIdentity;
+use futures_util::future::BoxFuture;
+use parking_lot::Mutex;
+
+use crate::daemon::workspace_service::DaemonWorkspaceService;
+use crate::remote::server::AuthQuery;
+
+/// One layout long-poll parks at most this long before it answers with the stored document.
+pub const LAYOUT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
+pub const MAX_SHARED_LAYOUT_TABS: usize = 128;
+pub const MAX_SHARED_PANE_DEPTH: usize = 16;
+pub const MAX_SHARED_PANE_LEAVES: usize = 32;
+pub const MAX_LAYOUT_BUCKETS: usize = 256;
+
+pub fn validate_layout_workspace_id(id: &str) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id.len() <= 128
+        && !id.contains("..")
+        && !id
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+}
+
+pub fn validate_layout_tabs(tabs: &[SharedTab]) -> bool {
+    if tabs.len() > MAX_SHARED_LAYOUT_TABS {
+        return false;
+    }
+    let mut tab_ids = HashSet::new();
+    for tab in tabs {
+        if tab.id.trim().is_empty() || !tab_ids.insert(tab.id.as_str()) {
+            return false;
+        }
+        let mut leaf_ids = HashSet::new();
+        let mut pending = Vec::new();
+        if let Some(tree) = &tab.pane_tree {
+            pending.push((tree, 1));
+        }
+        while let Some((pane, depth)) = pending.pop() {
+            if depth > MAX_SHARED_PANE_DEPTH {
+                return false;
+            }
+            match pane {
+                SharedPane::Leaf {
+                    leaf_id,
+                    pane_kind,
+                    file_rel_path,
+                    agent_type,
+                    provider_session,
+                    ..
+                } => {
+                    if leaf_id.trim().is_empty()
+                        || !leaf_ids.insert(leaf_id.as_str())
+                        || leaf_ids.len() > MAX_SHARED_PANE_LEAVES
+                    {
+                        return false;
+                    }
+                    // Additive leaf metadata is optional, but a value that is present must be
+                    // one the contract can carry, or a paired reader would reject the document.
+                    if pane_kind
+                        .as_deref()
+                        .is_some_and(|kind| !validate_shared_pane_kind(kind))
+                    {
+                        return false;
+                    }
+                    if file_rel_path
+                        .as_deref()
+                        .is_some_and(|path| !validate_shared_file_rel_path(path))
+                    {
+                        return false;
+                    }
+                    if agent_type
+                        .as_deref()
+                        .is_some_and(|agent| !validate_shared_agent_type(agent))
+                    {
+                        return false;
+                    }
+                    if provider_session
+                        .as_ref()
+                        .is_some_and(|session| !validate_shared_provider_session(session))
+                    {
+                        return false;
+                    }
+                }
+                SharedPane::Split { first, second, .. } => {
+                    pending.push((first.as_ref(), depth + 1));
+                    pending.push((second.as_ref(), depth + 1));
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Replies a terminal emulator writes on its own (cursor position, device attributes, colour and
+/// mode reports). They are not typing, so they never move the size driver.
+pub fn is_terminal_report(data: &[u8]) -> bool {
+    match data {
+        [0x1b, b']' | b'P' | b'_', ..] => true,
+        [0x1b, b'[', body @ .., last] => {
+            matches!(last, b'R' | b'c' | b'n' | b't' | b'y' | b'I' | b'O')
+                && body
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b';' | b'?' | b'>' | b'$' | b'='))
+        }
+        _ => false,
+    }
+}
+
+/// Typed failure returned by [`MachineDaemonBackend::spawn_agent_pane`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnPaneFailure {
+    pub code: ScopeErrorCode,
+    pub wire: &'static str,
+    pub message: String,
+}
+
+/// One agent-control pane spawn: the request that makes a retry idempotent, the agent and the
+/// workspace it belongs to, the pane's cwd/startup, and the lineage it inherits.
+pub struct AgentPaneRequest<'a> {
+    pub client_request_id: &'a str,
+    pub agent: &'a str,
+    pub workspace_id: &'a str,
+    pub worktree: Option<WorktreeIdentity>,
+    pub cwd: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub lineage: Option<Lineage>,
+}
+
+/// What an earlier agent-control spawn with one request id asked for, read back for a retry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSpawnRecord {
+    pub session_id: String,
+    pub agent: Option<String>,
+    pub parent: Option<String>,
+    pub workspace_id: String,
+    pub cwd: Option<String>,
+    pub startup: Option<TerminalStartup>,
+}
+
+/// Parameters for a machine-scoped session close.
+pub struct MachineClose<'a> {
+    pub device: &'a str,
+    pub request: &'a str,
+    pub digest: &'a str,
+    pub id: &'a str,
+    pub expected_epoch: Epoch,
+    pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+/// Entries share disconnect state only with their own socket generation.
+pub struct MachineController {
+    pub device: String,
+    pub generation: u64,
+    pub geometry_fence: Arc<tokio::sync::Mutex<()>>,
+    /// Set when this session's PTY has been moved off the desktop baseline and
+    /// therefore owes a restore at teardown. It is carried across a takeover
+    /// because the debt belongs to the session's geometry, not to the socket
+    /// that created it: a holder that resizes and is then displaced never
+    /// restores (it is no longer current), so a successor that never resizes
+    /// would otherwise inherit an unrestored PTY and no record of it.
+    pub resized: Arc<std::sync::atomic::AtomicBool>,
+    pub cancelled: tokio::sync::watch::Sender<bool>,
+    pub disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
+}
+
+impl From<&str> for MachineController {
+    fn from(device: &str) -> Self {
+        Self {
+            device: device.into(),
+            generation: 0,
+            geometry_fence: Arc::new(tokio::sync::Mutex::new(())),
+            resized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: tokio::sync::watch::channel(false).0,
+            disconnected: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl MachineController {
+    pub fn reserved(&self) -> bool {
+        self.reserved_at(tokio::time::Instant::now())
+    }
+
+    pub fn reserved_at(&self, now: tokio::time::Instant) -> bool {
+        self.disconnected
+            .lock()
+            .is_none_or(|at| now.duration_since(at) < Duration::from_secs(15))
+    }
+}
+
+pub struct MachineSocketLease {
+    pub generation: u64,
+    pub cancelled: tokio::sync::watch::Receiver<bool>,
+    pub resized: Arc<std::sync::atomic::AtomicBool>,
+    disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
+}
+
+impl Drop for MachineSocketLease {
+    fn drop(&mut self) {
+        *self.disconnected.lock() = Some(tokio::time::Instant::now());
+    }
+}
+
+/// True when `device` would be refused because a *different* device is holding `id`.
+/// One predicate for both the refusal and the holder lookup, so the name reported to the
+/// user can never disagree with the decision that refused them.
+fn controller_conflict(
+    controllers: &HashMap<String, MachineController>,
+    id: &str,
+    device: &str,
+    takeover: bool,
+) -> bool {
+    controllers
+        .get(id)
+        .is_some_and(|previous| previous.device != device && previous.reserved() && !takeover)
+}
+
+/// The device id currently holding `id`, when `device` would be refused. Display only:
+/// it is resolved to a name for the refusal message, never used as an authorization proof.
+pub fn machine_controller_holder(
+    controllers: &HashMap<String, MachineController>,
+    id: &str,
+    device: &str,
+    takeover: bool,
+) -> Option<String> {
+    if !controller_conflict(controllers, id, device, takeover) {
+        return None;
+    }
+    controllers.get(id).map(|holder| holder.device.clone())
+}
+
+/// Test-only convenience for the non-takeover admission path; production admission always
+/// states its `takeover` intent through [`acquire_machine_controller_with`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn acquire_machine_controller(
+    controllers: &mut HashMap<String, MachineController>,
+    id: &str,
+    device: &str,
+) -> Result<MachineSocketLease, String> {
+    acquire_machine_controller_with(controllers, id, device, false)
+}
+
+/// `takeover` displaces a *reserved* foreign holder instead of refusing. It is a
+/// single-attempt authorization from the caller, never a stored preference: a
+/// reconnect that does not repeat the flag goes through ordinary admission and
+/// gets `CONTROL_CONFLICT` again while the new holder is still connected.
+pub fn acquire_machine_controller_with(
+    controllers: &mut HashMap<String, MachineController>,
+    id: &str,
+    device: &str,
+    takeover: bool,
+) -> Result<MachineSocketLease, String> {
+    let generation = if let Some(previous) = controllers.get(id) {
+        if controller_conflict(controllers, id, device, takeover) {
+            return Err("CONTROL_CONFLICT".into());
+        }
+        previous
+            .generation
+            .checked_add(1)
+            .ok_or("CAPACITY_EXCEEDED")?
+    } else {
+        1
+    };
+    let (cancelled, receiver) = tokio::sync::watch::channel(false);
+    let disconnected = Arc::new(Mutex::new(None));
+    let resized = controllers
+        .get(id)
+        .map(|previous| previous.resized.clone())
+        .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let entry = MachineController {
+        device: device.into(),
+        generation,
+        geometry_fence: controllers
+            .get(id)
+            .map(|previous| previous.geometry_fence.clone())
+            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(()))),
+        resized: resized.clone(),
+        cancelled,
+        disconnected: disconnected.clone(),
+    };
+    if let Some(previous) = controllers.insert(id.into(), entry) {
+        previous.cancelled.send_replace(true);
+    }
+    Ok(MachineSocketLease {
+        generation,
+        cancelled: receiver,
+        resized,
+        disconnected,
+    })
+}
+
+/// Headless daemon session authority trait implemented by `src-tauri`'s `DaemonSessionService`.
+pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
+    /// Downcast escape hatch for `src-tauri`-only callers and integration tests.
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
+
+    /// Returns this backend as an `Arc<dyn RemoteSessionBackend>` without extra indirection.
+    fn as_session_backend(&self) -> Arc<dyn RemoteSessionBackend>;
+
+    fn workspaces(&self) -> Arc<DaemonWorkspaceService>;
+
+    fn set_session_removed_sink(&self, sink: RemovalSink);
+
+    fn remote_sessions_store_path(&self) -> &Path;
+
+    fn machine_only(&self, id: &str) -> bool;
+
+    fn machine_only_async<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+
+    fn owns_machine_session(&self, id: &str) -> bool;
+
+    fn machine_pty(&self, id: &str) -> Option<Arc<PtySession>>;
+
+    fn machine_exit_status(&self, id: &str) -> Option<PtySessionState>;
+
+    fn agent_state_hub(&self) -> Arc<AgentStateHub>;
+
+    fn subscribe_agent_states(&self, session_id: &str) -> AgentStateSubscription;
+
+    fn agent_control_report(&self, session_id: &str) -> Option<ProviderReport>;
+
+    fn agent_control_failed(&self, session_id: &str) -> bool;
+
+    fn lineage_for(&self, session_id: &str) -> Option<Lineage>;
+
+    fn session_is_live(&self, session_id: &str) -> bool;
+
+    fn subscribe_lineage(&self) -> tokio::sync::watch::Receiver<u64>;
+
+    fn has_lineage_children(&self) -> bool;
+
+    fn session_activity_state(&self, session_id: &str) -> Option<String>;
+
+    fn session_agent_type(&self, session_id: &str) -> Option<String>;
+
+    fn session_agent_released(&self, session_id: &str) -> bool;
+
+    fn session_provider_session(&self, session_id: &str) -> Option<AgentProviderSession>;
+
+    fn session_launch_provider_session(&self, session_id: &str) -> Option<AgentProviderSession>;
+
+    fn session_shown_provider_session(&self, session_id: &str) -> Option<AgentProviderSession>;
+
+    fn live_spawn_for_request(&self, client_request_id: &str) -> Option<AgentSpawnRecord>;
+
+    fn live_spawned_children(&self, parent: &str) -> usize;
+
+    fn spawn_parent_scope(&self, parent: &str) -> Option<(String, Option<WorktreeIdentity>)>;
+
+    fn spawn_agent_pane<'a>(
+        &'a self,
+        request: AgentPaneRequest<'a>,
+    ) -> BoxFuture<'a, Result<String, SpawnPaneFailure>>;
+
+    fn spawn_machine<'a>(
+        &'a self,
+        request: CreateSessionRequest,
+        device: String,
+        digest: String,
+        target: RemoteTerminalTarget,
+        deadline: Instant,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
+    fn close_machine<'a>(&'a self, close: MachineClose<'a>) -> BoxFuture<'a, Result<(), String>>;
+
+    fn machine_detail_routed<'a>(
+        &'a self,
+        id: &'a str,
+        epoch: Epoch,
+    ) -> BoxFuture<'a, Result<SessionDetail, String>>;
+
+    fn machine_sessions_routed<'a>(&'a self, epoch: Epoch) -> BoxFuture<'a, Result<Sessions, String>>;
+
+    fn merge_legacy_peer_sessions<'a>(
+        &'a self,
+        inventory: &'a mut Sessions,
+        token: &'a str,
+    ) -> BoxFuture<'a, ()>;
+
+    fn machine_controllers(&self) -> &tokio::sync::Mutex<HashMap<String, MachineController>>;
+
+    fn machine_input_generation(&self, id: &str) -> u64;
+
+    fn validate_machine_input_generation(&self, id: &str, generation: u64) -> Result<(), String>;
+
+    fn validate_machine_target<'a>(
+        &'a self,
+        target: &'a RemoteTerminalTarget,
+    ) -> BoxFuture<'a, Result<Session, String>>;
+
+    fn validate_session_ssh_target<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), IpcError>>;
+
+    fn attach_machine_output(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Option<Result<MachineAttachment, MachineOutputError>>;
+
+    fn subscribe_machine_input_recovery(
+        &self,
+        id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<PairedRecoveryOutcome>>;
+
+    fn write_machine_input<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn resize_machine_input<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn interrupt_machine_input<'a>(
+        &'a self,
+        id: &'a str,
+        generation: u64,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn desktop_geometry(&self, session_id: &str) -> Option<(u16, u16)>;
+
+    fn claim_remote_size(&self, session_id: &str, device: &str, generation: u64) -> bool;
+
+    fn release_remote_size(&self, session_id: &str, device: &str, generation: u64) -> bool;
+
+    fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool;
+
+    fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout;
+
+    fn put_layout_for(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+        base_revision: u64,
+        tabs: Vec<SharedTab>,
+    ) -> Result<SharedLayout, SharedLayout>;
+
+    fn wait_layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
+        after_revision: u64,
+        timeout: Duration,
+    ) -> BoxFuture<'a, SharedLayout>;
+
+    fn has_legacy_peer_for_session(&self, session_id: &str) -> bool;
+
+    fn forward_metadata<'a>(
+        &'a self,
+        target: RemoteTerminalTarget,
+        status: tokio::sync::watch::Sender<bool>,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn try_close_legacy_peer_http<'a>(
+        &'a self,
+        session_id: &'a str,
+        token: &'a str,
+        body: &'a [u8],
+    ) -> BoxFuture<'a, Option<Result<(u16, Vec<u8>), String>>>;
+
+    fn upgrade_legacy_owner_socket<'a>(
+        &'a self,
+        ws: WebSocketUpgrade,
+        session_id: String,
+        query: AuthQuery,
+        token: String,
+        revoked: tokio::sync::watch::Receiver<bool>,
+        json_refusal: bool,
+    ) -> BoxFuture<'a, Result<Response, (StatusCode, String)>>;
+}
+
+/// Conversion into `Arc<dyn MachineDaemonBackend>` so `src-tauri` can pass
+/// `Arc<DaemonSessionService>` directly to `RemoteGatewayState::with_machine_services`.
+pub trait IntoMachineDaemonBackend {
+    fn into_machine_daemon_backend(self) -> Arc<dyn MachineDaemonBackend>;
+}
+
+impl IntoMachineDaemonBackend for Arc<dyn MachineDaemonBackend> {
+    fn into_machine_daemon_backend(self) -> Arc<dyn MachineDaemonBackend> {
+        self
+    }
+}
+
+/// Shared headless authority supplied only by the session-owning daemon.
+pub struct MachineServices {
+    pub sessions: Arc<dyn MachineDaemonBackend>,
+    pub workspaces: Arc<DaemonWorkspaceService>,
+}

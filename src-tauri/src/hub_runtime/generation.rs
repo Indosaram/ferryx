@@ -633,12 +633,10 @@ pub(super) async fn spawn_generation(
         ..Installed::default()
     };
     tasks.push(spawn_supervisor_change_forwarder(launch, &supervisor));
-    tasks.push(
-        launch
-            .server
-            .remote_state()
-            .spawn_goal_report_push(&supervisor),
-    );
+    tasks.push(super::spawn_goal_report_push(
+        launch.server.remote_state(),
+        &supervisor,
+    ));
     tasks.push(spawn_supervisor_wakes(
         launch,
         &supervisor,

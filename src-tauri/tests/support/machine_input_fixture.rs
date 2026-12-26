@@ -168,12 +168,15 @@ impl Fixture {
             eprintln!("A10 cleanup phase 3: awaiting wait_machine_lifecycle for id={id}");
             match tokio::time::timeout(
                 Duration::from_secs(5),
-                self.state
-                    .machine_services
-                    .as_ref()
-                    .unwrap()
-                    .sessions
-                    .wait_machine_lifecycle(&id),
+                crate::daemon::session_service::daemon_sessions(
+                    self.state
+                        .machine_services
+                        .as_ref()
+                        .unwrap()
+                        .sessions
+                        .as_ref(),
+                )
+                .wait_machine_lifecycle(&id),
             )
             .await
             {

@@ -25,7 +25,7 @@ pub use ferryx_daemon_client::daemon::mail_service::{
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 /// Wire code of a mail method refused to a process inside a Ferryx pane.
-pub const MAIL_OWNER_ONLY: &str = "MAIL_OWNER_ONLY";
+pub use ferryx_remote_gateway::mail_service::MAIL_OWNER_ONLY;
 
 #[cfg(feature = "mail")]
 mod enabled {
@@ -778,6 +778,50 @@ mod enabled {
 
 #[cfg(feature = "mail")]
 pub use enabled::*;
+
+/// Gateway adapter wiring `ferryx-remote-gateway`'s `/api/v1/mail/*` routes into the daemon-owned
+/// mail backend without pulling `ferryx-mail` into `ferryx-remote-gateway`.
+#[cfg(feature = "mail")]
+pub struct DaemonMailGatewayService;
+
+#[cfg(feature = "mail")]
+impl ferryx_remote_gateway::mail_service::MailGatewayService for DaemonMailGatewayService {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: serde_json::Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<serde_json::Value, IpcError>> {
+        Box::pin(call(method, args))
+    }
+
+    fn status(&self) -> futures_util::future::BoxFuture<'_, MailStatus> {
+        Box::pin(status())
+    }
+
+    fn wait_until_opened(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, ferryx_remote_gateway::mail_service::MailEventSender>
+    {
+        Box::pin(wait_until_opened())
+    }
+
+    fn ensure_open(
+        &self,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<ferryx_remote_gateway::mail_service::MailEventSender, IpcError>,
+    > {
+        Box::pin(ensure_open())
+    }
+
+    fn cached_attachment(&self, path: &str) -> Result<std::path::PathBuf, IpcError> {
+        cached_attachment(path)
+    }
+}
 
 #[cfg(not(feature = "mail"))]
 mod disabled {

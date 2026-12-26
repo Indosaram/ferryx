@@ -32,7 +32,15 @@ async fn unattached_paired_machine_upgrade_refuses_before_takeover() {
         )
         .unwrap();
         let id = terminal.paired().install(proxy).unwrap();
-        let sessions = &fixture.state.machine_services.as_ref().unwrap().sessions;
+        let sessions = crate::daemon::session_service::daemon_sessions(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        );
         sessions
             .retain_paired_metadata_for_test(source["target"]["sessionId"].as_str().unwrap(), &id);
         sessions.record_desktop_geometry(&id, 80, 24);
@@ -174,7 +182,15 @@ async fn retained_paired_blocked_and_exited_output_survives_pruning_without_inpu
     let result = std::panic::AssertUnwindSafe(async {
         let source = fixture.create().await;
         let terminal = fixture.owner.terminal_service();
-        let sessions = &fixture.state.machine_services.as_ref().unwrap().sessions;
+        let sessions = crate::daemon::session_service::daemon_sessions(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        );
         for (failure, expected) in [
             ("PERMISSION_DENIED", "blocked"),
             ("PAIRED_SESSION_EXITED", "affirmative_exit"),
@@ -358,7 +374,15 @@ async fn ssh_machine_exit_status_does_not_infer_exit_from_connection_state() {
     let fixture = Fixture::new().await;
     let result = std::panic::AssertUnwindSafe(async {
         let terminal = fixture.owner.terminal_service();
-        let sessions = &fixture.state.machine_services.as_ref().unwrap().sessions;
+        let sessions = crate::daemon::session_service::daemon_sessions(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        );
         let id = "ssh-exit-observation";
         let descriptor = serde_json::from_value(serde_json::json!({
             "backendSessionId":id,
@@ -426,7 +450,15 @@ async fn paired_machine_exit_status_requires_affirmative_exit() {
     let fixture = Fixture::new().await;
     let result = std::panic::AssertUnwindSafe(async {
         let terminal = fixture.owner.terminal_service();
-        let sessions = &fixture.state.machine_services.as_ref().unwrap().sessions;
+        let sessions = crate::daemon::session_service::daemon_sessions(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        );
         assert!(sessions.machine_exit_status("missing").is_none());
         for failure in [None, Some("SESSION_EXPIRED"), Some("PAIRED_SESSION_EXITED")] {
             let descriptor = Descriptor {
@@ -583,8 +615,9 @@ async fn a11c_teardown_fence_outlives_a_replacement_that_resizes_first() {
         let id = session["target"]["sessionId"].as_str().unwrap();
         let mut first = fixture.attach(&session).await;
         let services = fixture.state.machine_services.as_ref().unwrap();
-        services.sessions.record_desktop_geometry(id, 80, 24);
-        let generation = services.sessions.machine_controllers.lock().await[id].generation;
+        crate::daemon::session_service::daemon_sessions(services.sessions.as_ref())
+            .record_desktop_geometry(id, 80, 24);
+        let generation = services.sessions.machine_controllers().lock().await[id].generation;
         let pty = fixture.owner.terminal_service().get_session(id).unwrap();
         resize(&mut first, generation, 90, 30).await;
         assert_eq!(pty.get_size(), (90, 30));
@@ -630,7 +663,7 @@ async fn a11c_teardown_fence_outlives_a_replacement_that_resizes_first() {
         release.send(()).unwrap();
         tokio::time::timeout(DEADLINE, finished).await.unwrap().unwrap();
         assert_eq!(pty.get_size(), (110, 40), "displaced socket restored over successor geometry");
-        assert_eq!(services.sessions.machine_controllers.lock().await[id].device, other.id);
+        assert_eq!(services.sessions.machine_controllers().lock().await[id].device, other.id);
         let client = reqwest::Client::builder().no_proxy().timeout(DEADLINE).build().unwrap();
         let close = || serde_json::json!({"requestId":uuid::Uuid::new_v4(),"daemonEpoch":session["target"]["daemonEpoch"]}).to_string();
         let url = format!("{}/api/v1/sessions/{id}", fixture.base);
@@ -697,8 +730,9 @@ async fn blocked_geometry_restore_does_not_block_another_sessions_input() {
         let services = fixture.state.machine_services.as_ref().unwrap();
         let mut first_socket = fixture.attach(&first).await;
         let first_generation =
-            services.sessions.machine_controllers.lock().await[first_id].generation;
-        services.sessions.record_desktop_geometry(first_id, 80, 24);
+            services.sessions.machine_controllers().lock().await[first_id].generation;
+        crate::daemon::session_service::daemon_sessions(services.sessions.as_ref())
+            .record_desktop_geometry(first_id, 80, 24);
         resize(&mut first_socket, first_generation).await;
         let (entered, release, finished) =
             machine_teardown_probe::register(&format!("restore:{first_id}"));
@@ -709,7 +743,7 @@ async fn blocked_geometry_restore_does_not_block_another_sessions_input() {
             .unwrap();
         let mut second_socket = fixture.attach(&second).await;
         let second_generation =
-            services.sessions.machine_controllers.lock().await[second_id].generation;
+            services.sessions.machine_controllers().lock().await[second_id].generation;
         resize(&mut second_socket, second_generation).await;
         assert_eq!(
             fixture
@@ -767,7 +801,7 @@ async fn spawn_records_the_desktop_baseline_so_a_phone_resize_restores_without_a
             );
 
             let mut socket = fixture.attach(&session).await;
-            let generation = services.machine_controllers.lock().await[id].generation;
+            let generation = services.machine_controllers().lock().await[id].generation;
             socket.send(Message::Text(serde_json::json!({
             "type": "resize", "generation": generation.to_string(), "cols": 52, "rows": 17,
         }).to_string().into())).await.unwrap();
@@ -934,9 +968,9 @@ async fn a10_real_socket_reservation_transfers_http_close_authority() {
         write_client_ws_frame(&mut first, 8, &[]).await;
         while !matches!(frame(&mut first).await, ServerWebSocketFrame::Close) {}
         drop(first);
-        assert!(services.sessions.machine_controllers.lock().await[id].disconnected.lock().is_some());
+        assert!(services.sessions.machine_controllers().lock().await[id].disconnected.lock().is_some());
         assert_eq!(ws_handshake_status(server.addr, &path, Some(&other)).await, 409);
-        *services.sessions.machine_controllers.lock().await[id].disconnected.lock() = Some(tokio::time::Instant::now() - Duration::from_secs(15));
+        *services.sessions.machine_controllers().lock().await[id].disconnected.lock() = Some(tokio::time::Instant::now() - Duration::from_secs(15));
         let mut second = open_ws_stream(server.addr, &path, Some(&other)).await;
         assert!(matches!(frame(&mut second).await, ServerWebSocketFrame::Text(_)));
         assert_eq!(pty.pid(), pid);
@@ -953,7 +987,10 @@ async fn a10_real_socket_reservation_transfers_http_close_authority() {
     let _ = state.auth_manager.revoke_device(&other_device.id);
     for id in backend.list_sessions() {
         backend.close_session(&id).await.unwrap();
-        services.sessions.wait_machine_lifecycle(&id).await.unwrap();
+        crate::daemon::session_service::daemon_sessions(services.sessions.as_ref())
+            .wait_machine_lifecycle(&id)
+            .await
+            .unwrap();
     }
     server.stop().await;
     drop(services);
@@ -2067,7 +2104,15 @@ async fn retained_pane_keeps_answering_ping_and_scroll_after_input_generation_ad
     let result = std::panic::AssertUnwindSafe(async {
         let source = fixture.create().await;
         let terminal = fixture.owner.terminal_service();
-        let sessions = &fixture.state.machine_services.as_ref().unwrap().sessions;
+        let sessions = crate::daemon::session_service::daemon_sessions(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        );
         let mut proxy = Proxy::new(
             Descriptor {
                 host_id: "https://read-only.invalid".into(),

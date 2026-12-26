@@ -1472,8 +1472,7 @@ async fn a_view_device_is_forbidden_from_mutating_a_mirror_visible_pane() {
         serde_json::json!({"timestamp":"2026-10-06T09:00:04.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c-diff","input":patch}}),
     );
     std::fs::write(&path, transcript).expect("transcript");
-    services
-        .sessions
+    crate::daemon::session_service::daemon_sessions(services.sessions.as_ref())
         .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: desktop.clone(),
             state: "idle".into(),
@@ -1845,8 +1844,7 @@ async fn a_history_read_naming_a_rotated_provider_session_is_refused_target_expi
         .as_ref()
         .expect("machine services");
     // The pane's agent started a new conversation: the daemon now publishes the rotated id.
-    services
-        .sessions
+    crate::daemon::session_service::daemon_sessions(services.sessions.as_ref())
         .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: fixture.session_id.clone(),
             state: "working".into(),
@@ -2694,12 +2692,15 @@ impl crate::remote::backend::RemoteSessionBackend for ScreenStubBackend {
 }
 
 fn publish_reference_provider(state: &RemoteGatewayState, session_id: &str, provider: &str) {
-    state
-        .machine_services
-        .as_ref()
-        .expect("machine services")
-        .sessions
-        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+    crate::daemon::session_service::daemon_sessions(
+        state
+            .machine_services
+            .as_ref()
+            .expect("machine services")
+            .sessions
+            .as_ref(),
+    )
+    .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: session_id.into(),
             state: "working".into(),
             agent: Some("omo".into()),
@@ -2733,7 +2734,8 @@ async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
     let rotate_services = Arc::clone(&services);
     let rotate_session = session_id.clone();
     let rotate = move || {
-        rotate_services.sessions.publish_agent_state_for_test(
+        crate::daemon::session_service::daemon_sessions(rotate_services.sessions.as_ref())
+            .publish_agent_state_for_test(
             crate::daemon::agent_state::AgentState {
                 session_id: rotate_session.clone(),
                 state: "working".into(),
@@ -5269,13 +5271,16 @@ async fn a_payload_route_returns_the_body_and_types_stale_missing_and_oversize()
         serde_json::json!({"timestamp":"2026-10-06T09:00:04.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c-diff","input":patch}}),
     );
     std::fs::write(&path, &transcript).expect("transcript");
-    fixture
-        .state
-        .machine_services
-        .as_ref()
-        .expect("services")
-        .sessions
-        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+    crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .expect("services")
+            .sessions
+            .as_ref(),
+    )
+    .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: fixture.session_id.clone(),
             state: "idle".into(),
             agent: Some("codex".into()),
@@ -6334,12 +6339,15 @@ async fn a_phone_first_answer_on_a_claude_pane_needs_the_provider_wait_not_the_p
         ("phone-wait-daemon", Some(("waiting", observed))),
     ] {
         if let Some((word, origin)) = published {
-            state
-                .machine_services
-                .as_ref()
-                .expect("daemon journal")
-                .sessions
-                .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+            crate::daemon::session_service::daemon_sessions(
+                state
+                    .machine_services
+                    .as_ref()
+                    .expect("daemon journal")
+                    .sessions
+                    .as_ref(),
+            )
+            .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
                     session_id: session_id.to_string(),
                     state: word.into(),
                     agent: None,
@@ -6404,12 +6412,15 @@ async fn a_phone_first_answer_on_a_claude_pane_needs_the_provider_wait_not_the_p
 
     // When: the program in that pane reports its own wait, scoped to this session - the provider
     // origin, the only evidence `omo_form_is_trusted` takes.
-    state
-        .machine_services
-        .as_ref()
-        .expect("daemon journal")
-        .sessions
-        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+    crate::daemon::session_service::daemon_sessions(
+        state
+            .machine_services
+            .as_ref()
+            .expect("daemon journal")
+            .sessions
+            .as_ref(),
+    )
+    .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: session_id.to_string(),
             state: "blocked".into(),
             agent: None,
@@ -6748,13 +6759,16 @@ async fn plain_shell_submit_guard_refuses_shell_and_allows_detected_agent() {
     assert!(body.contains("UNSUPPORTED"), "{body}");
 
     // Once the daemon detects an agent on the session, submit without explicit registryId succeeds.
-    fixture
-        .state
-        .machine_services
-        .as_ref()
-        .expect("machine services")
-        .sessions
-        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+    crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .expect("machine services")
+            .sessions
+            .as_ref(),
+    )
+    .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: fixture.session_id.clone(),
             state: "idle".into(),
             agent: Some("droid".into()),
@@ -6780,13 +6794,16 @@ async fn plain_shell_submit_guard_refuses_shell_and_allows_detected_agent() {
     assert!(body.contains("\"stage\":\"accepted\""), "{body}");
 
     // Once the agent leaves the pane back to a plain shell, submit is refused again.
-    fixture
-        .state
-        .machine_services
-        .as_ref()
-        .expect("machine services")
-        .sessions
-        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+    crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .expect("machine services")
+            .sessions
+            .as_ref(),
+    )
+    .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: fixture.session_id.clone(),
             state: "idle".into(),
             agent: None,

@@ -2027,7 +2027,7 @@ impl DaemonServer {
                         if let Err(err) = services.sessions.validate_machine_target(&target).await {
                             return daemon_error(err);
                         }
-                        let controllers = services.sessions.machine_controllers.lock().await;
+                        let controllers = services.sessions.machine_controllers().lock().await;
                         let Some(c) = controllers.get(&target.session_id) else {
                             return daemon_error("CONTROLLER_NOT_FOUND");
                         };

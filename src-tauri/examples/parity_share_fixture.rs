@@ -78,7 +78,7 @@ mod unix_fixture {
 
     struct PtyGuard {
         id: String,
-        service: Arc<ferryx_lib::terminal::TerminalService>,
+        service: Arc<ferryx_terminal_runtime::service::TerminalService>,
         pty: Arc<ferryx_lib::terminal::PtySession>,
         output_task: Option<JoinHandle<()>>,
         receipt: Arc<Mutex<PtyReceipt>>,

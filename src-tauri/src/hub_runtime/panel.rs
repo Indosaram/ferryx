@@ -30,7 +30,7 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
     let memory_sync = super::memory_sync::snapshot().await;
     let Some((hub, running)) = supervisor_view() else {
         #[cfg(test)]
-        let test_hub = state.supervisor_test_hub.read().clone();
+        let test_hub = super::supervisor_ext(state).test_hub.read().clone();
         #[cfg(test)]
         if let Some((pool, _)) = test_hub {
             let lease = live_lease(Some(&pool)).await;
@@ -279,13 +279,9 @@ pub const PANEL_PRS_EVENT: &str = "panel.prs";
 
 pub const PANEL_LANES_EVENT: &str = "panel.lanes";
 
-/// Owner-scoped panel frames on their way to owner event sockets. The supervisor workers that
-/// own decisions, the action log and rules call the `publish_panel_*` functions below; the
-/// machine events socket forwards each frame to owner subscribers only, so a prompt body never
-/// reaches any other device. A frame with no subscriber is dropped: a client re-reads
-/// `GET /api/v1/supervisor/panel` when it connects.
-pub(super) static PANEL_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<Value>> =
-    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+/// Owner-scoped panel frames on their way to owner event sockets. Shared with
+/// `ferryx-remote-gateway` so every subscriber sees every frame regardless of bridge init order.
+pub(super) use ferryx_remote_gateway::supervisor_bridge::PANEL_EVENTS;
 
 /// A receiver of the owner panel frames published from now on.
 pub fn subscribe_panel_events() -> tokio::sync::broadcast::Receiver<Value> {
@@ -385,7 +381,7 @@ pub fn set_panel_paused(paused: bool) {
 pub(super) async fn hub_running(state: &RemoteGatewayState) -> bool {
     let Some((_, running)) = supervisor_view() else {
         #[cfg(test)]
-        return state.supervisor_test_hub.read().is_some();
+        return super::supervisor_ext(state).test_hub.read().is_some();
         #[cfg(not(test))]
         {
             let _ = state;

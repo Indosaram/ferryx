@@ -1,6 +1,6 @@
 pub mod agent_extension;
 pub mod agent_hook_install;
-pub(crate) mod agent_observer;
+pub use ferryx_remote_gateway::daemon::agent_observer;
 pub(crate) use ferryx_daemon_client::daemon::agent_state;
 pub mod browser_command;
 pub mod client;
@@ -10,7 +10,7 @@ pub use ferryx_daemon_protocol::control;
 // supervised restart off unless a PTY keeper an older release left running is still registered
 // (`crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
-pub mod dag_service;
+pub use ferryx_remote_gateway::daemon::dag_service;
 pub(crate) mod gateway_restore;
 pub mod git_hook_install;
 pub mod git_shim_install;
@@ -67,9 +67,9 @@ pub mod qa_producers;
 // QA-only compile-time salt that makes builds B and C hash to distinct generation keys (todo 12).
 #[cfg(feature = "local-split-qa")]
 pub mod qa_build_salt;
-pub mod resource_usage;
+pub use ferryx_remote_gateway::daemon::resource_usage;
 // Heavy/quiet workload windows: the daemon semaphore behind `ferryx-cli run --window`.
-pub mod workload_window;
+pub use ferryx_remote_gateway::daemon::workload_window;
 // The production daemon rollback: refused while any keeper-owned session lives (a session the daemon
 // could not adopt), with the typed count, plus the plist-only switch that a successful rollback
 // performs. `service rollback` reaches this, and nothing here signals, stops or restarts a daemon.
@@ -103,7 +103,7 @@ pub mod supervisor_lease_client;
 // Todo 9: the pending-update state when the live owner speaks another data protocol; only the
 // control channel is used, and the owner is never ended without the user's exact-count consent.
 pub mod update_pending;
-pub mod workspace_service;
+pub use ferryx_remote_gateway::daemon::workspace_service;
 // Todo 9: the end-to-end forwarding proof runs a real loopback sshd, so it is Unix-only.
 #[cfg(all(test, unix))]
 pub mod tunnel_forwarding;
@@ -113,11 +113,7 @@ pub mod recovery_consistency_tests;
 pub mod supervisor_peer;
 pub mod supervisor_peer_win;
 
-/// Shared headless authority supplied only by the session-owning daemon.
-pub struct MachineServices {
-    pub sessions: std::sync::Arc<session_service::DaemonSessionService>,
-    pub workspaces: std::sync::Arc<workspace_service::DaemonWorkspaceService>,
-}
+pub use ferryx_remote_gateway::machine_backend::MachineServices;
 
 /// Whether a refusal to arm a socket timeout is Darwin's `EINVAL` for a socket whose peer has already
 /// both half-closed, rather than a real failure to bound the socket.

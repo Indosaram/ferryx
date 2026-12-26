@@ -106,7 +106,7 @@ pub(super) async fn hub_pool(
         return Err(SetupError::Standby(refusal));
     }
     #[cfg(test)]
-    if let Some((pool, _)) = state.supervisor_test_hub.read().clone() {
+    if let Some((pool, _)) = super::supervisor_ext(state).test_hub.read().clone() {
         return Ok((pool, false));
     }
     let _ = state;
@@ -2147,7 +2147,7 @@ mod tests {
                 .await
             }
         };
-        *state.supervisor_test_hub.write() = Some((pool.clone(), "desktop:owner".into()));
+        *super::supervisor_ext(&state).test_hub.write() = Some((pool.clone(), "desktop:owner".into()));
         let dir = |path: &Path| path.to_string_lossy().into_owned();
         assert_eq!(
             agent_memory_block(&state, dir(&repo_x), None).await,

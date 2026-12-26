@@ -597,7 +597,7 @@ async fn populate(gateway: &Gateway) -> (ferryx_hub::goals::SqlitePool, String, 
     .expect("admit")
     .receipt
     .goal_id;
-    *gateway.state().supervisor_test_hub.write() = Some((pool.clone(), OWNER.into()));
+    *crate::hub_runtime::supervisor_ext(gateway.state()).test_hub.write() = Some((pool.clone(), OWNER.into()));
     (pool, goal_id, project.project_id)
 }
 
@@ -837,8 +837,8 @@ impl ferryx_hub::supervisor::transcript::AppConversation for EchoEngine {
 
 async fn converse_hub(gateway: &Gateway) -> ferryx_hub::goals::SqlitePool {
     let pool = ferryx_hub::storage::memory().await.expect("hub db");
-    *gateway.state().supervisor_test_hub.write() = Some((pool.clone(), OWNER.into()));
-    *gateway.state().supervisor_test_engine.write() = Some(std::sync::Arc::new(EchoEngine));
+    *crate::hub_runtime::supervisor_ext(gateway.state()).test_hub.write() = Some((pool.clone(), OWNER.into()));
+    *crate::hub_runtime::supervisor_ext(gateway.state()).test_engine.write() = Some(std::sync::Arc::new(EchoEngine));
     pool
 }
 
@@ -1712,7 +1712,7 @@ async fn archived_hub() -> (tempfile::TempDir, String, String) {
 async fn adopt_archived_refuses_a_view_only_device() {
     let gateway = Gateway::start().await;
     let (dir, _, goal_id) = archived_hub().await;
-    *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
+    *crate::hub_runtime::supervisor_ext(gateway.state()).test_hub_dir.write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
     let device = gateway
         .state()
@@ -1759,13 +1759,13 @@ async fn adopt_archived_submits_an_archived_goal_in_process_for_an_owner_control
     )
     .await
     .expect("holder owner setup");
-    *gateway.state().supervisor_test_hub.write() = Some((holder.clone(), OWNER.into()));
+    *crate::hub_runtime::supervisor_ext(gateway.state()).test_hub.write() = Some((holder.clone(), OWNER.into()));
     let (dir, archived_supervisor, goal_id) = archived_hub().await;
     assert_ne!(
         holder_identity.supervisor_id, archived_supervisor,
         "two identities before adoption"
     );
-    *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
+    *crate::hub_runtime::supervisor_ext(gateway.state()).test_hub_dir.write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
     let path = "/api/v1/supervisor/adopt-archived";
     let source = format!("archived:{archived_supervisor}:{goal_id}");
@@ -1823,7 +1823,7 @@ async fn adopt_archived_submits_an_archived_goal_in_process_for_an_owner_control
 async fn adopt_archived_answers_a_refused_send_with_its_typed_error() {
     let gateway = Gateway::start().await;
     let (dir, _, goal_id) = archived_hub().await;
-    *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
+    *crate::hub_runtime::supervisor_ext(gateway.state()).test_hub_dir.write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
 
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));

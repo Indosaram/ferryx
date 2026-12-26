@@ -213,12 +213,15 @@ async fn desktop_plain_shell_submit_is_refused_until_an_agent_is_present() {
     );
 
     // After an agent exits back to a plain shell, submit is refused even with a stale registry id.
-    state
-        .machine_services
-        .as_ref()
-        .expect("machine services")
-        .sessions
-        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+    crate::daemon::session_service::daemon_sessions(
+        state
+            .machine_services
+            .as_ref()
+            .expect("machine services")
+            .sessions
+            .as_ref(),
+    )
+    .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
             session_id: session.clone(),
             state: "idle".into(),
             agent: None,

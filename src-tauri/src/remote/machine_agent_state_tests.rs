@@ -1395,7 +1395,15 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
             target: session.target.clone(), after_sequence: None,
         };
         let terminal = desktop.owner.terminal_service();
-        let sessions = &desktop.state.machine_services.as_ref().unwrap().sessions;
+        let sessions = crate::daemon::session_service::daemon_sessions(
+            desktop
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        );
         let mut proxy = Proxy::new(descriptor.clone(), terminal.output_hub().clone()).unwrap();
         let id = proxy.id().to_owned();
         assert_eq!(terminal.paired().install(proxy).unwrap(), id);

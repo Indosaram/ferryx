@@ -269,7 +269,7 @@ pub(super) async fn supervisor_service(
         return Err(refusal);
     }
     #[cfg(test)]
-    let test_hub = state.supervisor_test_hub.read().clone();
+    let test_hub = super::supervisor_ext(state).test_hub.read().clone();
     #[cfg(test)]
     if let Some((pool, owner)) = test_hub {
         return Ok((pool, Some(owner), None));
@@ -388,7 +388,7 @@ pub(super) fn app_conversation(
     input: &ferryx_hub::supervisor::transcript::ConverseInput,
 ) -> Option<Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>> {
     #[cfg(test)]
-    if let Some(engine) = state.supervisor_test_engine.read().clone() {
+    if let Some(engine) = super::supervisor_ext(state).test_engine.read().clone() {
         return Some(engine);
     }
     let _ = state;
@@ -405,7 +405,7 @@ pub(super) fn rule_store(
     state: &RemoteGatewayState,
 ) -> Option<Arc<dyn ferryx_hub::supervisor::panel_contract::RuleStore>> {
     #[cfg(test)]
-    if let Some(store) = state.supervisor_test_rules.read().clone() {
+    if let Some(store) = super::supervisor_ext(state).test_rules.read().clone() {
         return Some(store);
     }
     let _ = state;
@@ -464,7 +464,7 @@ pub async fn supervisor_converse(
         // turn is not recorded (and re-armed on restart) as the app's.
         adapter: caller.adapter(),
         rules: rules.as_deref(),
-        flights: &state.supervisor_flights,
+        flights: &super::supervisor_ext(state).flights,
         now: &transcript::now_ms,
         changed: &announce,
         learning: Some(&learning),

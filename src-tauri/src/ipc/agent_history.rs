@@ -1,64 +1,25 @@
 #[cfg(feature = "desktop")]
-use crate::agent_history::history::index::IndexStatus;
-use crate::agent_history::history::index::{
-    HistoryIndex, HistoryRootSet, IndexConfig, IndexedSearchPage, IndexedSearchQuery, SearchError,
-};
-use crate::agent_history::history::{History, HistoryError};
+use crate::agent_history::history::index::{IndexStatus, IndexedSearchQuery};
+#[cfg(any(feature = "desktop", test))]
+use crate::agent_history::history::index::IndexedSearchPage;
+#[cfg(test)]
+use crate::agent_history::history::HistoryError;
 #[cfg(any(feature = "desktop", test))]
 use crate::agent_history::history::{Message, Page};
 #[cfg(feature = "desktop")]
 use crate::ipc::run_blocking;
-use crate::ipc::{IpcError, IpcErrorCode};
+#[cfg(any(feature = "desktop", test))]
+use crate::ipc::IpcErrorCode;
+#[cfg(feature = "desktop")]
+use crate::ipc::IpcError;
 #[cfg(test)]
 use crate::scoped_contracts::CanonicalProvider;
-use std::sync::{Mutex, OnceLock};
 
-pub use ferryx_scope::agent_discovery::{
-    history_root_for, provider_history_roots, provider_history_roots_with_env,
+pub use ferryx_remote_gateway::remote_ipc::agent_history::{
+    history_now_ms, history_root_for, history_store, index_roots, map_history_error,
+    map_search_error, open_index, provider_history_roots, provider_history_roots_with_env,
+    sanitize_remote_page, search_for_remote, search_local,
 };
-
-pub fn map_history_error(error: HistoryError) -> IpcError {
-    match error {
-        HistoryError::Unsupported => {
-            IpcError::new(IpcErrorCode::InvalidRequest, "unsupported history provider")
-        }
-        HistoryError::InvalidRequest => {
-            IpcError::new(IpcErrorCode::InvalidRequest, "invalid history request")
-        }
-        HistoryError::NotFound => IpcError::new(IpcErrorCode::NotFound, "history entry not found"),
-        HistoryError::SourceChanged => IpcError::new(
-            IpcErrorCode::InternalError,
-            "history source modified during scan",
-        ),
-        HistoryError::OutsideRoot => IpcError::new(
-            IpcErrorCode::InternalError,
-            "history path escapes root directory",
-        ),
-        HistoryError::Io => IpcError::new(IpcErrorCode::IoError, "history i/o error"),
-        HistoryError::ProviderOwned => IpcError::new(
-            IpcErrorCode::InternalError,
-            "history conversation already owned",
-        ),
-        HistoryError::InvalidIdentity => IpcError::new(
-            IpcErrorCode::InternalError,
-            "invalid history session identity",
-        ),
-    }
-}
-
-fn history_store() -> Result<&'static Mutex<History>, IpcError> {
-    static STORE: OnceLock<Option<Mutex<History>>> = OnceLock::new();
-    let store_opt = STORE.get_or_init(|| {
-        crate::ipc::file_link::home_dir()
-            .map(|home| Mutex::new(History::new(provider_history_roots(&home))))
-    });
-    store_opt.as_ref().ok_or_else(|| {
-        IpcError::new(
-            IpcErrorCode::InternalError,
-            "failed to resolve user home directory for history store",
-        )
-    })
-}
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -91,95 +52,6 @@ pub async fn cmd_agent_history_search(
         })
     })
     .await
-}
-
-fn map_search_error(error: SearchError) -> IpcError {
-    match error {
-        SearchError::InvalidRequest => IpcError::new(
-            IpcErrorCode::InvalidRequest,
-            "invalid history search request",
-        ),
-        SearchError::DeadlineExceeded => IpcError::new(
-            IpcErrorCode::InternalError,
-            "DEADLINE_EXCEEDED: history search exceeded 1000 ms",
-        ),
-        SearchError::Io => IpcError::new(IpcErrorCode::IoError, "history index i/o error"),
-        SearchError::SourceChanged => {
-            IpcError::new(IpcErrorCode::InternalError, "history source changed")
-        }
-    }
-}
-
-fn index_roots() -> Result<HistoryRootSet, IpcError> {
-    let home = crate::ipc::file_link::home_dir()
-        .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "history home unavailable"))?;
-    Ok(HistoryRootSet::resolve(
-        &[("default".into(), home)],
-        provider_history_roots,
-    ))
-}
-
-fn open_index() -> Result<HistoryIndex, IpcError> {
-    let data = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)).ok_or_else(
-        || IpcError::new(IpcErrorCode::IoError, "history data directory unavailable"),
-    )?;
-    HistoryIndex::open(&data, IndexConfig::default()).map_err(map_search_error)
-}
-
-fn history_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
-fn search_local(query: IndexedSearchQuery<'_>) -> Result<IndexedSearchPage, IpcError> {
-    if query.query.len() > 4096 || query.limit == 0 {
-        return Err(map_search_error(SearchError::InvalidRequest));
-    }
-    let store = history_store()?;
-    let mut history = store
-        .lock()
-        .map_err(|_| IpcError::new(IpcErrorCode::InternalError, "history store mutex poisoned"))?;
-    let mut index = open_index()?;
-    index
-        .refresh(&index_roots()?, &mut history, history_now_ms())
-        .map_err(map_search_error)?;
-    index.search_indexed(query).map_err(map_search_error)
-}
-
-/// Blocking adapter used by remote routes, which must invoke it through `run_blocking`.
-pub(crate) fn search_for_remote(
-    query: IndexedSearchQuery<'_>,
-) -> Result<IndexedSearchPage, IpcError> {
-    let terms = query.query.to_owned();
-    let mut page = search_local(query)?;
-    sanitize_remote_page(&mut page, &terms);
-    Ok(page)
-}
-
-fn sanitize_remote_page(page: &mut IndexedSearchPage, query: &str) {
-    use crate::remote::browser_security::sanitize_public_string;
-    for hit in &mut page.items {
-        hit.entry.cwd.clear();
-        hit.entry.provider_session.transcript_path = None;
-        hit.entry.provider_session.id = sanitize_public_string(&hit.entry.provider_session.id);
-        hit.entry.provider_session.launcher = None;
-        hit.entry.version = hit.entry.version.as_deref().map(sanitize_public_string);
-        hit.entry.parent_id = hit.entry.parent_id.as_deref().map(sanitize_public_string);
-        hit.account_id = sanitize_public_string(&hit.account_id);
-        hit.message_id = sanitize_public_string(&hit.message_id);
-        hit.role = sanitize_public_string(&hit.role);
-        let text = sanitize_public_string(&hit.snippet.text);
-        hit.snippet = crate::agent_history::history::index::make_snippet(&text, query);
-    }
-    for warning in &mut page.warnings {
-        *warning = sanitize_public_string(warning);
-    }
-    for root in &mut page.coverage.excluded_roots {
-        *root = sanitize_public_string(root);
-    }
 }
 
 #[cfg(feature = "desktop")]
