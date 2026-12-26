@@ -445,7 +445,7 @@ async fn unified_status_inbox_badge_e2e_body() {
     use std::os::unix::fs::PermissionsExt;
 
     const APPROVAL_SCREEN: &str = include_str!(
-        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        "../../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
     );
     const IDLE_TURN_SCREEN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
 

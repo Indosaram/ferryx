@@ -698,7 +698,8 @@ mod tests {
         assert!(matches!(error, HandoverWireError::Closed));
     }
 
-    const HANDOVER_V1_FIXTURE: &str = include_str!("../../tests/fixtures/handover-v1.json");
+    const HANDOVER_V1_FIXTURE: &str =
+        include_str!("../../../../src-tauri/tests/fixtures/handover-v1.json");
 
     fn handover_v1_fixture() -> Value {
         serde_json::from_str(HANDOVER_V1_FIXTURE).expect("handover-v1 fixture is valid JSON")
