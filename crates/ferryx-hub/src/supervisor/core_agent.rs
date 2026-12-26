@@ -1222,7 +1222,11 @@ impl AgentCore {
             .push((clipped(&request.message), clipped(&reply.text)));
         let excess = state.history.len().saturating_sub(HISTORY_TURNS);
         state.history.drain(..excess);
-        state.answered = request.request_id.clone().map(|id| (id, reply.clone()));
+        // The question a tool of the turn asked is taken back when the turn is cut off before its
+        // reply is out, so a repeat has to ask it again instead of getting this reply.
+        let asked = self.runtime.turns().asked(token);
+        let saved = request.request_id.clone().filter(|_| !asked);
+        state.answered = saved.map(|id| (id, reply.clone()));
         self.save_state(&scope_key, &state).await?;
         Ok(reply)
     }
