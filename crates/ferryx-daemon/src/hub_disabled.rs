@@ -70,6 +70,17 @@ pub fn note_agent_control_input(_op: &AgentControlOp) {}
 
 pub fn mark_committed() {}
 
+pub fn hand_over_cron(
+    _exiting: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(std::future::ready(()))
+}
+
+pub fn settle_cron_before_exit() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+{
+    Box::pin(std::future::ready(()))
+}
+
 pub fn subscribe_panel_events() -> broadcast::Receiver<Value> {
     PANEL_EVENTS.subscribe()
 }
