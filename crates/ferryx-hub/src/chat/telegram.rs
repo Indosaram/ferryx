@@ -2419,6 +2419,8 @@ pub(crate) mod stub_tests {
     pub(crate) const TOKEN: &str = "123456:stub-token";
     /// The user id of [`TOKEN`]'s bot.
     pub(crate) const BOT: &str = "123456";
+    /// The token of another bot the stand-in serves.
+    const OTHER_TOKEN: &str = "654321:stub-token";
     pub(crate) const OWNER_ID: i64 = 4242;
 
     pub(crate) type Calls = Arc<Mutex<Vec<(String, Value)>>>;
@@ -2435,7 +2437,7 @@ pub(crate) mod stub_tests {
         axum::extract::Path((bot, method)): axum::extract::Path<(String, String)>,
         body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, axum::Json<Value>) {
-        if bot != format!("bot{TOKEN}") {
+        if ![TOKEN, OTHER_TOKEN].contains(&bot.strip_prefix("bot").unwrap_or_default()) {
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
                 axum::Json(json!({"ok": false, "error_code": 401, "description": "Unauthorized"})),
@@ -2799,10 +2801,7 @@ pub(crate) mod stub_tests {
         let pool = owner_pool().await;
         let (base, _calls) = serve_stub(Vec::new()).await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
-        for (token, text) in [
-            (TOKEN, "to the old bot"),
-            ("654321:stub-token", "to the new bot"),
-        ] {
+        for (token, text) in [(TOKEN, "to the old bot"), (OTHER_TOKEN, "to the new bot")] {
             with_test_api(base.clone(), token.into(), async {
                 let bot = Api::current().unwrap().bot_id().to_owned();
                 let update = parse_update(&private(1, OWNER_ID, 5, text), &bot).unwrap();
