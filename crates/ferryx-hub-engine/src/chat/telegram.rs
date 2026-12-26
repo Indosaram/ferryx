@@ -124,6 +124,8 @@ pub const OWNER_KEY: &str = "FERRYX_HUB_TELEGRAM_OWNER";
 pub const OFFSET_KEY: &str = "telegram_update_offset";
 /// `hub_meta` key of when the offset was last stored.
 pub const OFFSET_AT_KEY: &str = "telegram_update_offset_at";
+/// `hub_meta` key of the user id of the bot whose updates the offset numbers.
+pub const OFFSET_BOT_KEY: &str = "telegram_update_offset_bot";
 /// An offset stored longer ago than this is not sent: Telegram may restart `update_id` from a
 /// random value after a week without updates, so an older offset could confirm away every new
 /// update. Within six days the numbering cannot have restarted, so a hub that was off for a
@@ -551,15 +553,24 @@ pub async fn stored_offset(pool: &SqlitePool) -> Result<Option<i64>> {
     Ok(value.and_then(|value| value.trim().parse().ok()))
 }
 
-/// The stored offset when it was stored within [`OFFSET_FRESH_HOURS`] of `now`; `None` when
-/// there is none or it is too old to send.
+/// The stored offset when it was stored for `bot` within [`OFFSET_FRESH_HOURS`] of `now`; `None`
+/// when there is none, it is too old to send or it numbers another bot's updates. An offset
+/// stored before the bot was recorded is taken as this bot's.
 pub async fn fresh_offset(
     pool: &SqlitePool,
+    bot: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<i64>> {
     let Some(offset) = stored_offset(pool).await? else {
         return Ok(None);
     };
+    let stored_for: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(OFFSET_BOT_KEY)
+        .fetch_optional(pool)
+        .await?;
+    if stored_for.is_some_and(|stored_for| stored_for != bot) {
+        return Ok(None);
+    }
     let at: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(OFFSET_AT_KEY)
         .fetch_optional(pool)
@@ -572,9 +583,9 @@ pub async fn fresh_offset(
     Ok(fresh.then_some(offset))
 }
 
-/// Records the next offset and when. It only moves forward, unless `reset`: a poll that sent
-/// no offset takes whatever Telegram numbers its updates from now on.
-pub async fn store_offset(pool: &SqlitePool, offset: i64, reset: bool) -> Result<()> {
+/// Records the next offset of `bot` and when. It only moves forward, unless `reset`: a poll that
+/// sent no offset takes whatever Telegram numbers its updates from now on.
+pub async fn store_offset(pool: &SqlitePool, bot: &str, offset: i64, reset: bool) -> Result<()> {
     use crate::storage::WriteTx;
     let mut tx = pool.begin_write().await?;
     sqlx::query(
@@ -587,14 +598,19 @@ pub async fn store_offset(pool: &SqlitePool, offset: i64, reset: bool) -> Result
     .bind(reset)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(OFFSET_AT_KEY)
-    .bind(crate::storage::now_rfc3339())
-    .execute(&mut *tx)
-    .await?;
+    for (key, value) in [
+        (OFFSET_AT_KEY, crate::storage::now_rfc3339()),
+        (OFFSET_BOT_KEY, bot.to_owned()),
+    ] {
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -765,23 +781,34 @@ pub struct OwnerText {
     pub message_id: i64,
     pub text: String,
     pub owner_authored: bool,
-    /// The files that came with it.
+    /// The user id of the bot that got the message. Empty without a configured bot and in a
+    /// request stored before the bot was recorded, which keeps the source id it was stored under.
     #[serde(default)]
-    pub files: Vec<Attachment>,
-    /// The message it replies to: a notice's pane takes the reply instead of a turn.
-    #[serde(default)]
-    pub reply_to: Option<String>,
+    pub bot: String,
 }
 
-/// An owner message whose request is stored and whose turn has not run yet.
-pub struct Queued {
-    message: OwnerText,
-    request: OpenRequest,
+impl OwnerText {
+    /// The message's id among its chat's messages of every bot: each bot numbers a chat's
+    /// messages itself, so the number alone may name an earlier bot's message.
+    fn turn_id(&self) -> String {
+        if self.bot.is_empty() {
+            self.message_id.to_string()
+        } else {
+            format!("{}:{}", self.bot, self.message_id)
+        }
+    }
 }
 
-enum Accepted {
-    Done(Handled),
-    Turn(Queued),
+/// The configured bot's own user id; empty without one.
+fn current_bot() -> String {
+    #[cfg(feature = "hub-telegram")]
+    {
+        Api::current().map_or_else(String::new, |api| api.bot_id().to_owned())
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        String::new()
+    }
 }
 
 /// The connector: the hub database, the pane control approvals answer through, the owner's
@@ -841,50 +868,17 @@ impl Telegram {
                 ..
             } => {
                 let chat = chat_id.to_string();
-                let message = incoming(
-                    chat_id,
-                    private,
-                    from_id,
-                    from_bot,
-                    message_id,
-                    text,
-                    reply_to,
-                    forwarded_from,
-                );
-                // No control: typing a notice reply into its pane can take long, so it waits in
-                // the queue with the turns ([`Self::run`]) and never holds up the poller.
-                let (prompt, owner_authored) =
-                    match intake(&self.pool, None, &ADAPTER, &self.owner_id, &message).await {
-                        Intake::Ignored => {
-                            tracing::debug!(chat_id, private, "telegram message ignored");
-                            return done(Handled::Ignored);
-                        }
-                        Intake::Duplicate => return done(Handled::Ignored),
-                        Intake::NoticeReply => return done(Handled::NoticeReply),
-                        Intake::Turn {
-                            prompt,
-                            owner_authored,
-                        } => (prompt, owner_authored),
-                    };
-                let message = OwnerText {
-                    chat,
-                    message_id,
-                    text: prompt,
-                    owner_authored,
-                    files,
-                    reply_to: message.reply_to,
-                };
-                let id = message.message_id.to_string();
-                let turn = self.owner_message(&message, &id);
-                if owner_turn::already_owned(
-                    &self.pool,
-                    ChannelProvider::TELEGRAM,
-                    &turn.exchange.source_message_id,
-                )
-                .await
-                {
-                    super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
-                    return done(Handled::Ignored);
+                // Someone else's words never reach a pane, even as a reply to a notice.
+                if let Some(origin) = forwarded_from {
+                    return Ok(self
+                        .converse(&OwnerText {
+                            chat,
+                            message_id,
+                            text: quote_forwarded(&origin, text),
+                            owner_authored: false,
+                            bot: current_bot(),
+                        })
+                        .await);
                 }
                 acknowledge_receipt(&message.chat, message.message_id).await;
                 let request = self.open(&turn, &message).await;
@@ -903,6 +897,15 @@ impl Telegram {
                 } else {
                     done(self.run(Queued { message, request }).await)
                 }
+                Ok(self
+                    .converse(&OwnerText {
+                        chat,
+                        message_id,
+                        text: text.to_owned(),
+                        owner_authored: true,
+                        bot: current_bot(),
+                    })
+                    .await)
             }
             Update::Callback {
                 id, from_id, data, ..
@@ -975,48 +978,170 @@ impl Telegram {
         owner_turn::bind(&self.pool, &address).await
     }
 
-    /// Runs an accepted message in the chat's conversation ([`super::owner_turn`]).
-    pub async fn run(&self, queued: Queued) -> Handled {
-        let Queued { message, request } = queued;
-        let id = message.message_id.to_string();
-        let turn = self.owner_message(&message, &id);
-        if self.answered_notice(&message).await {
-            let nothing = Ok(owner_turn::Reply {
-                text: String::new(),
-                silent: true,
-            });
-            turn.exchange.settle(&request, &nothing).await;
-            super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
-            return Handled::NoticeReply;
-        }
+    /// One turn for the owner's message, which gets the same request lifecycle as on Slack: a
+    /// read receipt at once, holding lines in this chat, an answer or a failure notice, and one
+    /// continuation of the lead when a turn settled with requests still unanswered.
+    async fn converse(&self, message: &OwnerText) -> Handled {
+        let OwnerText {
+            chat,
+            message_id,
+            text,
+            owner_authored,
+            ..
+        } = message;
+        let (message_id, owner_authored) = (*message_id, *owner_authored);
+        let conversation = format!("{CHANNEL_PREFIX}{chat}");
+        // The admission source id of this message ([`OwnerChannel::actor`]), so the obligation
+        // finds the goal the message admitted.
+        let turn_id = message.turn_id();
+        let source = format!("{conversation}:{turn_id}");
+        let session = Self::session(chat);
+        acknowledge_receipt(chat, message_id).await;
+        let request = obligations::open_and_arm(
+            &self.pool,
+            &obligations::OwnerRequest {
+                adapter: PLATFORM,
+                conversation_id: &conversation,
+                source_message_id: &source,
+                channel_id: Some(chat),
+                thread_id: None,
+                text,
+                resume: Some(&obligations::Resume::Telegram(message.clone())),
+            },
+        )
+        .await;
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;
         };
-        let binding = self.binding(&message.chat).await;
-        let ended = turn.answer(&request, engine.as_ref(), binding).await.ended;
-        if !request.recorded() {
-            super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+        let owner = match crate::supervisor::admission::installation_owner(&self.pool).await {
+            Ok(owner) => owner,
+            Err(error) => {
+                tracing::warn!(%error, "a Telegram owner message has no supervisor owner to act for");
+                request
+                    .settle(Some(&session), TurnEnd::Refused(NO_OWNER_NOTICE))
+                    .await;
+                return Handled::Unavailable;
+            }
+        };
+        let binding = self.binding(chat, &owner).await;
+        let _turn = turn_lock().lock().await;
+        request.started().await;
+        let storage_key = session.storage_key();
+        if let Err(error) = super::transcript::record_owner_message(
+            &self.pool,
+            &storage_key,
+            PLATFORM,
+            &source,
+            text,
+        )
+        .await
+        {
+            tracing::warn!(%error, "telegram owner message was not stored");
         }
-        match ended {
-            Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
-            Ended::Silent | Ended::Nothing | Ended::Stopped => Handled::Silent,
-            Ended::NoOwner => Handled::Unavailable,
+        let channel = if owner_authored {
+            owner_channel(chat)
+        } else {
+            quoted_channel(chat)
+        };
+        let scope = channel.scope();
+        // The owner's answer to a question this chat asked carries its id, so the turn's submit
+        // answers it here instead of in the app. Quoted text answers nothing.
+        let question = match owner_authored {
+            true => answered_question(&self.pool, &owner, chat, text).await,
+            false => None,
+        };
+        let guard = AppTurnGuard::begin_bound_for_question(
+            &engine.turns(),
+            channel,
+            &turn_id,
+            text,
+            binding,
+            question,
+        );
+        let cause = crate::usage::CallCause::new("owner_message:telegram")
+            .events([format!("telegram:{chat}/{message_id}")]);
+        // Only the owner's own words close record items he names; a forward closes nothing.
+        let turn_text = match owner_authored {
+            true => {
+                crate::supervisor::project_record::owner_turn_message(
+                    &self.pool,
+                    text,
+                    text,
+                    chrono::Utc::now(),
+                )
+                .await
+            }
+            false => text.to_owned(),
+        };
+        let reply =
+            crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &turn_text))
+                .await;
+        let outcomes = guard.outcomes();
+        drop(guard);
+        let handled = match reply {
+            Ok(model) => {
+                // An explicit silence drops only the model's own words: what admission did (a
+                // receipt, a question to answer) is still the owner's to read.
+                let silent = super::reply::is_explicit_silence(&model);
+                let reply = render_reply(if silent { "" } else { &model }, &outcomes);
+                if reply.trim().is_empty() {
+                    let end = if silent {
+                        TurnEnd::Silence
+                    } else {
+                        TurnEnd::Nothing
+                    };
+                    request.settle(None, end).await;
+                    Handled::Silent
+                } else {
+                    self.record_reply(&storage_key, &reply).await;
+                    let posted = request
+                        .settle(Some(&session), TurnEnd::Answer(&reply))
+                        .await;
+                    Handled::Conversed {
+                        posted: posted.is_some(),
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "telegram supervisor turn failed");
+                let notice = failure_text(&error);
+                self.record_reply(&storage_key, &notice).await;
+                let end = TurnEnd::Failed {
+                    error: &error,
+                    notice: &notice,
+                };
+                let posted = request.settle(Some(&session), end).await;
+                Handled::Conversed {
+                    posted: posted.is_some(),
+                }
+            }
+        };
+        self.continue_open_requests(engine.as_ref(), message, &conversation)
+            .await;
+        handled
+    }
+
+    async fn record_reply(&self, storage_key: &str, reply: &str) {
+        if let Err(error) =
+            super::transcript::record(&self.pool, storage_key, "assistant", reply).await
+        {
+            tracing::warn!(%error, "telegram supervisor reply was not stored");
         }
     }
 
-    /// Whether the message was the owner's reply to a notice and went to that notice's pane.
-    async fn answered_notice(&self, message: &OwnerText) -> bool {
-        // Someone else's words never reach a pane, even as a reply to a notice.
-        let Some(notice) = message
-            .reply_to
-            .as_deref()
-            .filter(|_| message.owner_authored)
-        else {
-            return false;
-        };
-        super::notice_reply::deliver_watch_reply(
-            self.control.as_ref(),
+    /// Cataly's stop gate for this chat: when the lead turn settled and requests here are still
+    /// unanswered, it continues once with the notice listing them, and a delivered answer
+    /// answers all of them. The notice is the hub's text, not the owner's: the continuation runs
+    /// as a quoted turn, which reads and reports status but starts nothing.
+    async fn continue_open_requests(
+        &self,
+        engine: &dyn Conversation,
+        settled: &OwnerText,
+        conversation: &str,
+    ) {
+        let chat = settled.chat.as_str();
+        let continuation = match obligations::take_continuation(
             &self.pool,
             PLATFORM,
             &message.chat,
@@ -1024,6 +1149,22 @@ impl Telegram {
             &message.text,
         )
         .await
+        {
+            Ok(Some(continuation)) => continuation,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "open Telegram owner requests were not read");
+                return;
+            }
+        };
+        let cause = crate::usage::CallCause::new("owner_continuation:telegram")
+            .events([format!("telegram:{chat}/{}", settled.message_id)]);
+        let message = format!("{}:continue", settled.turn_id());
+        let turn = continue_as_quoted(engine, quoted_channel(chat), &message, &continuation);
+        let end = crate::usage::with_cause(cause, turn).await;
+        continuation
+            .settle(&self.pool, &Self::session(chat), end.as_turn_end())
+            .await;
     }
 
     async fn answer_click(&self, callback_id: &str, data: &str) -> Result<Handled> {
@@ -1939,7 +2080,8 @@ impl Telegram {
             "allowed_updates": ALLOWED_UPDATES,
         });
         // An offset older than six days is not sent: Telegram may have restarted its numbering.
-        let fresh = fresh_offset(&self.pool, chrono::Utc::now()).await?;
+        // Nor is one that numbers another bot's updates.
+        let fresh = fresh_offset(&self.pool, api.bot_id(), chrono::Utc::now()).await?;
         if let Some(offset) = fresh {
             body["offset"] = json!(offset);
         }
@@ -1953,7 +2095,9 @@ impl Telegram {
             .map(|updates| updates.iter().filter_map(parse_update).collect())
             .unwrap_or_default();
         updates.sort_by_key(Update::update_id);
-        let next = updates.iter().map(Update::update_id).max();
+        if let Some(next) = updates.iter().map(Update::update_id).max() {
+            store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
+        }
         let mut turns = Vec::new();
         for update in updates {
             match self.accept(update).await {
@@ -2238,22 +2382,24 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         assert_eq!(stored_offset(&pool).await.unwrap(), None);
         let now = chrono::Utc::now();
-        assert_eq!(fresh_offset(&pool, now).await.unwrap(), None);
-        store_offset(&pool, 10, false).await.unwrap();
-        store_offset(&pool, 4, false).await.unwrap();
+        assert_eq!(fresh_offset(&pool, "1", now).await.unwrap(), None);
+        store_offset(&pool, "1", 10, false).await.unwrap();
+        store_offset(&pool, "1", 4, false).await.unwrap();
         assert_eq!(stored_offset(&pool).await.unwrap(), Some(10));
-        assert_eq!(fresh_offset(&pool, now).await.unwrap(), Some(10));
+        assert_eq!(fresh_offset(&pool, "1", now).await.unwrap(), Some(10));
+        // Another bot numbers its own updates.
+        assert_eq!(fresh_offset(&pool, "2", now).await.unwrap(), None);
         // Past the freshness window the offset is not sent; a reset then takes Telegram's new
         // numbering. Inside it (a hub off for a few days) the offset is still sent.
         assert_eq!(
-            fresh_offset(&pool, now + chrono::Duration::hours(5 * 24))
+            fresh_offset(&pool, "1", now + chrono::Duration::hours(5 * 24))
                 .await
                 .unwrap(),
             Some(10)
         );
         let later = now + chrono::Duration::hours(OFFSET_FRESH_HOURS + 1);
-        assert_eq!(fresh_offset(&pool, later).await.unwrap(), None);
-        store_offset(&pool, 3, true).await.unwrap();
+        assert_eq!(fresh_offset(&pool, "1", later).await.unwrap(), None);
+        store_offset(&pool, "1", 3, true).await.unwrap();
         assert_eq!(stored_offset(&pool).await.unwrap(), Some(3));
         let mut conn = pool.acquire().await.unwrap();
         remember_card(&mut conn, &card("fresh")).await.unwrap();
@@ -2548,22 +2694,200 @@ pub mod stub_tests {
             ],
         )])
         .await;
-            let conversation = scripted(&pool, "all quiet");
-            let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
-            with_test_api(base, TOKEN.into(), async {
-                let api = Api::current().unwrap();
-                for queued in telegram.poll_once(&api).await.unwrap() {
-                    telegram.run(queued).await;
-                }
-                // A restarted connector reads the stored offset: update 8 is never fetched again.
-                let (restarted, _) = connector(&pool, Engine::Fixed(conversation.clone()));
-                assert!(restarted.poll_once(&api).await.unwrap().is_empty());
-            })
-            .await;
-            assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
-            let polls = calls_of(&calls, "getUpdates");
-            assert_eq!(polls.len(), 2);
-            assert_eq!(polls[0]["timeout"], 50);
+        let conversation = scripted(&pool, "all quiet");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        with_test_api(base, TOKEN.into(), async {
+            let api = Api::current().unwrap();
+            for queued in telegram.poll_once(&api).await.unwrap() {
+                telegram.run(queued).await;
+            }
+            // A restarted connector reads the stored offset: update 8 is never fetched again.
+            let (restarted, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+            assert!(restarted.poll_once(&api).await.unwrap().is_empty());
+        })
+        .await;
+        assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
+        let polls = calls_of(&calls, "getUpdates");
+        assert_eq!(polls.len(), 2);
+        assert_eq!(polls[0]["timeout"], 50);
+        assert_eq!(
+            polls[0]["allowed_updates"],
+            json!(["message", "callback_query"])
+        );
+        assert!(polls[0].get("offset").is_none(), "{}", polls[0]);
+        assert_eq!(polls[1]["offset"], 9);
+        // The owner's turn ran once, after the offset was already stored.
+        let seen = conversation.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [(
+                "telegram:4242".to_owned(),
+                "how is it going?".to_owned(),
+                Some(9)
+            )]
+        );
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["chat_id"], "4242");
+    }
+
+    #[tokio::test]
+    async fn a_batch_delivered_again_after_a_crash_is_answered_once() {
+        let pool = owner_pool().await;
+        let update = json!({"ok": true, "result": [private(8, OWNER_ID, 2, "how is it going?")]});
+        let (base, calls) = serve_stub(vec![(
+            "getUpdates",
+            vec![(200, update.clone()), (200, update)],
+        )])
+        .await;
+        let conversation = scripted(&pool, "all quiet");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        with_test_api(base, TOKEN.into(), async {
+            let api = Api::current().unwrap();
+            // The process dies with the turn still queued, before the offset reached Telegram.
+            let queued = telegram.poll_once(&api).await.unwrap();
+            assert_eq!(queued.len(), 1);
+            drop(queued);
+            for lost in [
+                "DELETE FROM hub_meta WHERE key LIKE 'telegram_update_offset%'",
+                "DELETE FROM slack_inbound_seen",
+            ] {
+                sqlx::query(lost).execute(&pool).await.unwrap();
+            }
+            assert!(telegram.poll_once(&api).await.unwrap().is_empty());
+        })
+        .await;
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM owner_answer_obligations").await,
+            1
+        );
+        assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
+        assert!(conversation.seen.lock().unwrap().is_empty());
+        assert!(calls_of(&calls, "sendMessage").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_non_owner_message_is_ignored_and_answered_by_nobody() {
+        let pool = owner_pool().await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let conversation = scripted(&pool, "should not run");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        let group = json!({"update_id": 3, "message": {"message_id": 5, "text": "hi bot",
+            "chat": {"id": -100, "type": "group"}, "from": {"id": OWNER_ID, "is_bot": false}}});
+        let bot = json!({"update_id": 4, "message": {"message_id": 6, "text": "hi",
+            "chat": {"id": OWNER_ID, "type": "private"}, "from": {"id": OWNER_ID, "is_bot": true}}});
+        let click = json!({"update_id": 5, "callback_query": {"id": "cb", "from": {"id": 999}, "data": "ap:p:0"}});
+        with_test_api(base, TOKEN.into(), async {
+            for update in [private(1, 999, 1, "hello"), group, bot, click] {
+                let handled = telegram
+                    .handle_update(parse_update(&update).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(handled, Handled::Ignored, "{update}");
+            }
+        })
+        .await;
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+        assert!(conversation.seen.lock().unwrap().is_empty());
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_message_reaches_the_engine_and_its_reply_is_sent() {
+        let pool = owner_pool().await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let (core, host, _data) = fake_core_host::core(&pool).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(core));
+        let handled = with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(1, OWNER_ID, 77, "hello there")).unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(handled, Handled::Conversed { posted: true });
+        let sent = calls_of(&calls, "sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["chat_id"], "4242");
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("answer:") && text.contains("hello there"),
+            "{text}"
+        );
+        assert_eq!(host.messages().len(), 1);
+        // The core conversed in the chat's own scope.
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_meta WHERE key = ?")
+            .bind(format!("supervisor_core_scope:{}", scope("4242").key()))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 1);
+        // The chat is bound once, without a thread, to the installation owner.
+        let bound: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT provider, channel_id, thread_id FROM supervisor_channel_bindings",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            bound,
+            [("telegram".to_owned(), "4242".to_owned(), String::new())]
+        );
+        let delivered: i64 = count(&pool, "SELECT COUNT(*) FROM chat_outbox WHERE platform = 'telegram' AND delivered_at IS NOT NULL").await;
+        assert_eq!(delivered, 1);
+        // A submit in the same chat goes through the shared scope-to-actor path as the owner,
+        // with adapter telegram and the chat's binding, so its report comes back here.
+        let work = with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(2, OWNER_ID, 78, "WORK please")).unwrap())
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(matches!(work, Handled::Conversed { .. }), "{work:?}");
+        let (adapter, source, binding, principal): (String, String, Option<String>, String) = sqlx::query_as(
+            "SELECT r.source_adapter, r.source_message_id, r.channel_binding_id, g.owner_principal
+               FROM supervisor_requests r JOIN supervisor_goals g ON g.goal_id = r.goal_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (adapter.as_str(), source.as_str(), principal.as_str()),
+            ("telegram", "telegram:4242:123456:78", OWNER)
+        );
+        let bound_id: String =
+            sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(binding.as_deref(), Some(bound_id.as_str()));
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silence_token_posts_nothing_and_no_engine_says_so() {
+        let pool = owner_pool().await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let (quiet, _) = connector(&pool, Engine::Fixed(scripted(&pool, "NO_REPLY")));
+        let (absent, _) = connector(&pool, Engine::Installed);
+        with_test_api(base, TOKEN.into(), async {
+            let message = parse_update(&private(1, OWNER_ID, 5, "anything new?")).unwrap();
+            assert_eq!(quiet.handle_update(message).await.unwrap(), Handled::Silent);
+            assert!(calls_of(&calls, "sendMessage").is_empty());
+            let message = parse_update(&private(2, OWNER_ID, 6, "anything new?")).unwrap();
+            // No mhc engine is installed in this test process.
             assert_eq!(
                 polls[0]["allowed_updates"],
                 json!(["message", "callback_query"])
@@ -2585,103 +2909,26 @@ pub mod stub_tests {
             assert_eq!(sent[0]["chat_id"], "4242");
         }
 
-        #[tokio::test]
-        async fn a_batch_delivered_again_after_a_crash_is_answered_once() {
-            let pool = owner_pool().await;
-            let update =
-                json!({"ok": true, "result": [private(8, OWNER_ID, 2, "how is it going?")]});
-            let (base, calls) = serve_stub(vec![(
-                "getUpdates",
-                vec![(200, update.clone()), (200, update)],
-            )])
-            .await;
-            let conversation = scripted(&pool, "all quiet");
-            let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
-            with_test_api(base, TOKEN.into(), async {
-                let api = Api::current().unwrap();
-                // The process dies with the turn still queued, before the offset reached Telegram.
-                let queued = telegram.poll_once(&api).await.unwrap();
-                assert_eq!(queued.len(), 1);
-                drop(queued);
-                for lost in [
-                    "DELETE FROM hub_meta WHERE key LIKE 'telegram_update_offset%'",
-                    "DELETE FROM slack_inbound_seen",
-                ] {
-                    sqlx::query(lost).execute(&pool).await.unwrap();
-                }
-                assert!(telegram.poll_once(&api).await.unwrap().is_empty());
-            })
-            .await;
-            assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM owner_answer_obligations").await,
-                1
-            );
-            assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
-            assert!(conversation.seen.lock().unwrap().is_empty());
-            assert!(calls_of(&calls, "sendMessage").is_empty());
-        }
-
-        #[tokio::test]
-        async fn a_non_owner_message_is_ignored_and_answered_by_nobody() {
-            let pool = owner_pool().await;
-            let (base, calls) = serve_stub(Vec::new()).await;
-            let conversation = scripted(&pool, "should not run");
-            let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
-            let group = json!({"update_id": 3, "message": {"message_id": 5, "text": "hi bot",
-            "chat": {"id": -100, "type": "group"}, "from": {"id": OWNER_ID, "is_bot": false}}});
-            let bot = json!({"update_id": 4, "message": {"message_id": 6, "text": "hi",
-            "chat": {"id": OWNER_ID, "type": "private"}, "from": {"id": OWNER_ID, "is_bot": true}}});
-            let click = json!({"update_id": 5, "callback_query": {"id": "cb", "from": {"id": 999}, "data": "ap:p:0"}});
-            with_test_api(base, TOKEN.into(), async {
-                for update in [private(1, 999, 1, "hello"), group, bot, click] {
-                    let handled = telegram
-                        .handle_update(parse_update(&update).unwrap())
-                        .await
-                        .unwrap();
-                    assert_eq!(handled, Handled::Ignored, "{update}");
-                }
-            })
-            .await;
-            assert!(
-                calls.lock().unwrap().is_empty(),
-                "{:?}",
-                calls.lock().unwrap()
-            );
-            assert!(conversation.seen.lock().unwrap().is_empty());
-            assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
-            assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await,
-                0
-            );
-        }
-
-        #[tokio::test]
-        async fn an_owner_message_reaches_the_engine_and_its_reply_is_sent() {
-            let pool = owner_pool().await;
-            let (base, calls) = serve_stub(Vec::new()).await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            let (telegram, _) = connector(&pool, Engine::Fixed(core));
-            let handled = with_test_api(base, TOKEN.into(), async {
-                telegram
-                    .handle_update(parse_update(&private(1, OWNER_ID, 77, "hello there")).unwrap())
-                    .await
-                    .unwrap()
-            })
-            .await;
-            assert_eq!(handled, Handled::Conversed { posted: true });
-            let sent = calls_of(&calls, "sendMessage");
-            assert_eq!(sent.len(), 1, "{sent:?}");
-            assert_eq!(sent[0]["chat_id"], "4242");
-            let text = sent[0]["text"].as_str().unwrap();
-            assert!(
-                text.starts_with("answer:") && text.contains("hello there"),
-                "{text}"
-            );
-            assert_eq!(host.messages().len(), 1);
-            // The core conversed in the chat's own scope.
-            let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_meta WHERE key = ?")
-                .bind(format!("supervisor_core_scope:{}", scope("4242").key()))
-                .fetch_one(&pool)
+    /// A message that came while no engine ran is stored before the notice that says so, and a
+    /// later turn of the same message does not store it again.
+    #[tokio::test]
+    async fn a_message_first_refused_without_an_engine_is_stored_once_before_its_answer() {
+        let pool = owner_pool().await;
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        let (absent, _) = connector(&pool, Engine::Installed);
+        let (answering, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        let message = OwnerText {
+            chat: OWNER_ID.to_string(),
+            message_id: 5,
+            text: "anything new?".into(),
+            owner_authored: true,
+            bot: String::new(),
+        };
+        with_test_api(base, TOKEN.into(), async {
+            assert_eq!(converse(&absent, &message).await, Handled::Unavailable);
+            // The hub runs it again once an engine is there, as a resumed request.
+            sqlx::query("UPDATE owner_answer_obligations SET attempts = 1")
+                .execute(&pool)
                 .await
                 .unwrap();
             assert_eq!(stored, 1);
@@ -2700,66 +2947,61 @@ pub mod stub_tests {
             assert_eq!(delivered, 1);
         }
 
-        #[tokio::test]
-        async fn a_silence_token_posts_nothing_and_no_engine_says_so() {
-            let pool = owner_pool().await;
-            let (base, calls) = serve_stub(Vec::new()).await;
-            let (quiet, _) = connector(&pool, Engine::Fixed(scripted(&pool, "NO_REPLY")));
-            let (absent, _) = connector(&pool, Engine::Installed);
-            with_test_api(base, TOKEN.into(), async {
-                let message = parse_update(&private(1, OWNER_ID, 5, "anything new?")).unwrap();
-                assert_eq!(quiet.handle_update(message).await.unwrap(), Handled::Silent);
-                assert!(calls_of(&calls, "sendMessage").is_empty());
-                let message = parse_update(&private(2, OWNER_ID, 6, "anything new?")).unwrap();
-                // No mhc engine is installed in this test process.
-                assert_eq!(
-                    absent.handle_update(message).await.unwrap(),
-                    Handled::Unavailable
-                );
+    /// Another bot numbers the same chat from the start again: its message is a new one, with a
+    /// request of its own.
+    #[tokio::test]
+    async fn a_new_bot_reusing_a_message_number_still_has_its_message_stored_and_answered() {
+        let pool = owner_pool().await;
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        for (token, text) in [
+            (TOKEN, "to the old bot"),
+            ("654321:stub-token", "to the new bot"),
+        ] {
+            with_test_api(base.clone(), token.into(), async {
+                let update = parse_update(&private(1, OWNER_ID, 5, text)).unwrap();
+                telegram.handle_update(update).await.unwrap();
             })
             .await;
-            let sent = calls_of(&calls, "sendMessage");
-            assert_eq!(sent.len(), 1);
-            let text = sent[0]["text"].as_str().unwrap();
-            assert!(text.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{text}");
         }
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM messages WHERE role = 'user' ORDER BY sequence",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, ["to the old bot", "to the new bot"]);
+        let requests: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT source_message_id, request_text, answered_at IS NOT NULL
+               FROM owner_answer_obligations ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            requests,
+            [
+                (
+                    "telegram:4242:123456:5".to_owned(),
+                    "to the old bot".to_owned(),
+                    true
+                ),
+                (
+                    "telegram:4242:654321:5".to_owned(),
+                    "to the new bot".to_owned(),
+                    true
+                ),
+            ]
+        );
+    }
 
-        /// A message that came while no engine ran is stored before the notice that says so, and a
-        /// later turn of the same message does not store it again.
-        #[tokio::test]
-        async fn a_message_first_refused_without_an_engine_is_stored_once_before_its_answer() {
-            let pool = owner_pool().await;
-            let (base, _calls) = serve_stub(Vec::new()).await;
-            let (absent, _) = connector(&pool, Engine::Installed);
-            let (answering, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
-            let message = OwnerText {
-                chat: OWNER_ID.to_string(),
-                message_id: 5,
-                text: "anything new?".into(),
-                owner_authored: true,
-                files: Vec::new(),
-                reply_to: None,
-            };
-            with_test_api(base, TOKEN.into(), async {
-                assert_eq!(converse(&absent, &message).await, Handled::Unavailable);
-                // The hub runs it again once an engine is there, as a resumed request.
-                sqlx::query("UPDATE owner_answer_obligations SET attempts = 1")
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-                for _ in 0..2 {
-                    let handled = converse(&answering, &message).await;
-                    assert!(matches!(handled, Handled::Conversed { .. }), "{handled:?}");
-                }
-            })
-            .await;
-            let roles: Vec<String> =
-                sqlx::query_scalar("SELECT role FROM messages ORDER BY sequence")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(roles, ["user", "assistant", "assistant", "assistant"]);
-        }
+    /// A request stored before the bot was recorded runs again as the same request.
+    #[test]
+    fn a_stored_message_without_a_bot_keeps_its_source_id() {
+        let stored = json!({"chat": "4242", "message_id": 5, "text": "hi", "owner_authored": true});
+        let message: OwnerText = serde_json::from_value(stored).unwrap();
+        assert_eq!(message.turn_id(), "5");
+    }
 
         /// Another bot numbers the same chat from the start again: its message is a new one.
         #[tokio::test]
@@ -3628,7 +3870,47 @@ pub mod stub_tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let (base, calls) = serve_stub(vec![(
+        })
+        .await;
+        // The forwarded turn said nothing, so the lead continued once with a notice quoting it.
+        let seen = conversation.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen.iter()
+                .all(|(_, message, _)| message.contains(&dismiss)),
+            "{seen:?}"
+        );
+        assert_eq!(open().await.unwrap().len(), 1);
+
+        with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(2, OWNER_ID, 71, &dismiss)).unwrap())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(open().await.unwrap().is_empty());
+        let seen = conversation.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen[2].1,
+            format!("Owner closed R{id} (declined).\n\n{dismiss}"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_offset_past_the_freshness_window_is_not_sent_and_the_new_numbering_is_taken() {
+        let pool = owner_pool().await;
+        store_offset(&pool, "123456", 900, false).await.unwrap();
+        let old =
+            (chrono::Utc::now() - chrono::Duration::hours(OFFSET_FRESH_HOURS + 1)).to_rfc3339();
+        sqlx::query("UPDATE hub_meta SET value = ? WHERE key = ?")
+            .bind(old)
+            .bind(OFFSET_AT_KEY)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (base, calls) = serve_stub(vec![(
             "getUpdates",
             vec![
                 (
