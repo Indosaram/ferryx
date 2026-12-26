@@ -6,10 +6,6 @@
 //! deterministically copied into Rust owned data structures.
 
 // The headless half lives in `ferryx-native-vt`; these keep its module paths resolving here.
-#[cfg(feature = "native-terminal")]
-use ferryx_native_vt::{bell, engine, error, snapshot, terminal};
-#[cfg(all(test, feature = "native-terminal"))]
-use ferryx_native_vt::{color, cursor};
 pub use ferryx_native_vt::{compression, paste, snapshot_codec, thread_ownership};
 
 #[cfg(feature = "native-terminal")]
@@ -21,25 +17,24 @@ pub use ferryx_native_terminal::focus_gesture;
 #[cfg(feature = "native-terminal")]
 use ferryx_native_terminal::input;
 #[cfg(feature = "native-terminal")]
-pub mod platform;
-#[cfg(feature = "native-terminal")]
 pub use ferryx_native_terminal::renderer;
 #[cfg(feature = "native-terminal")]
 use ferryx_native_terminal::scroll;
 #[cfg(feature = "native-terminal")]
 pub use ferryx_native_terminal::snapshot_slot;
 #[cfg(feature = "native-terminal")]
-mod surface_adapter;
-#[cfg(feature = "native-terminal")]
 pub(crate) use ferryx_native_terminal::surface_error;
 #[cfg(feature = "native-terminal")]
-pub mod surface_host;
-#[cfg(feature = "native-terminal")]
-pub mod surface_shell;
-#[cfg(feature = "native-terminal")]
-use ferryx_native_terminal::surface_snapshot;
-#[cfg(feature = "native-terminal")]
 pub use ferryx_native_terminal::wheel;
+
+// The Tauri surface host, platform compositors, and surface adapter live in
+// `ferryx-native-terminal-host` behind `native-terminal`.
+#[cfg(feature = "native-terminal")]
+pub use ferryx_native_terminal_host::{platform, surface_adapter, surface_host, surface_shell};
+#[cfg(all(feature = "desktop", feature = "native-terminal"))]
+pub(crate) mod window_router;
+#[cfg(all(test, feature = "desktop", feature = "native-terminal"))]
+mod surface_host_ipc_tests;
 
 #[cfg(feature = "native-terminal")]
 pub use composition::{

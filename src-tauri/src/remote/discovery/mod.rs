@@ -1,1 +1,1 @@
-pub mod tailscale;
+pub use ferryx_remote_direct::discovery::tailscale;

@@ -3,7 +3,8 @@
  * scripts/check-notification-boundaries.mjs
  *
  * CI architectural boundary gate for the Ferryx Notification & Attention subsystem:
- *   1. No Rust file outside `src-tauri/src/notification/` calls `UNUserNotificationCenter`,
+ *   1. No Rust file outside `src-tauri/src/notification/`, `crates/ferryx-desktop-notify/src/`,
+ *      or `crates/ferryx-notify/src/permission.rs` calls `UNUserNotificationCenter`,
  *      `notify_rust::Notification`, `apply_dock_badge_label`, or `NotificationAudioPlayer::play`.
  *   2. `tauri-plugin-notification` does not appear in `src-tauri/Cargo.toml`, `src-tauri/src/`,
  *      or `src-tauri/capabilities/`.
@@ -379,7 +380,9 @@ export function checkNotificationBoundaries(repoRoot = REPO_ROOT) {
   const wireVectorsPath = join(repoRoot, "contracts", "notification-wire-vectors.json");
 
   // Rule 1 & Rule 2 (Rust src & crates): OS adapters stay inside `src-tauri/src/notification/`
-  // and `tauri-plugin-notification` must not appear anywhere in production Rust code.
+  // or `crates/ferryx-desktop-notify/src/` (plus macOS permission queries in
+  // `crates/ferryx-notify/src/permission.rs`), and `tauri-plugin-notification` must not appear
+  // anywhere in production Rust code.
   const rustRule1Patterns = [
     { name: "UNUserNotificationCenter", re: /\bUNUserNotificationCenter\b/ },
     { name: "notify_rust", re: /\bnotify_rust\b/ },
@@ -402,7 +405,7 @@ export function checkNotificationBoundaries(repoRoot = REPO_ROOT) {
         for (const { name, re } of rustRule1Patterns) {
           if (re.test(trimmed)) {
             violations.push(
-              `[Rule 1] ${displayPrefix}:${lineNumber}: forbidden OS notification call \`${name}\` outside src-tauri/src/notification/: ${trimmed}`,
+              `[Rule 1] ${displayPrefix}:${lineNumber}: forbidden OS notification call \`${name}\` outside src-tauri/src/notification/ or crates/ferryx-desktop-notify/src/: ${trimmed}`,
             );
           }
         }
@@ -420,7 +423,9 @@ export function checkNotificationBoundaries(repoRoot = REPO_ROOT) {
   for (const file of walkFiles(cratesDir, (n) => n.endsWith(".rs"))) {
     const rel = relative(cratesDir, file).split("\\").join("/");
     if (isRustTestPath(rel)) continue;
-    scanRustFile(file, `crates/${rel}`, false);
+    const allowOsNotification =
+      rel.startsWith("ferryx-desktop-notify/src/") || rel === "ferryx-notify/src/permission.rs";
+    scanRustFile(file, `crates/${rel}`, allowOsNotification);
   }
 
   // Rule 2 (Cargo.toml & capabilities): no tauri-plugin-notification or notification:* capabilities.

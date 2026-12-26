@@ -1,19 +1,12 @@
-//! Herdr reference-chat port. Ported from `devswha/herdr-web-ui` @
-//! `54e5a1f67090cb09552d182e7e30dd0ecc314918` (MIT, `docs/chat/HERDR_LICENSE`).
-//! Frozen contract: `docs/chat/herdr-port-contract.md`.
+//! Herdr reference-chat port. Core modules live in `ferryx-reference-chat` and `ferryx-remote-chat`;
+//! this module re-exports them at their canonical `crate::remote::reference_chat::*` paths and
+//! keeps the `RemoteGatewayState` prompt restart adapter and gateway HTTP `route_tests`.
 
-pub mod control;
-pub mod files;
-pub mod history;
-pub mod history_delta;
-pub mod input;
-pub mod paired_forward;
-pub mod payload;
+pub use ferryx_reference_chat::reference_chat::{
+    control, files, history, history_delta, input, paired_forward, payload, screen, screen_cache,
+    turn_fault, watch, wire,
+};
 pub mod prompts;
-pub mod screen;
-pub mod screen_cache;
-pub mod turn_fault;
-pub mod watch;
 
 pub use ferryx_remote_chat::{
     history_antigravity, history_claude, history_cline, history_copilot, history_crush,

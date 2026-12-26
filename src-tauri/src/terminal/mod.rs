@@ -37,18 +37,6 @@ pub use suspension::{
     SuspensionError, SuspensionSource, SuspensionTarget,
 };
 
-impl output_hub::GridFrameSink for crate::remote::mirror::GridSubscriber {
-    type Frame = crate::remote::protocol::RemoteGridFrame;
-
-    fn scrollback(&self) -> usize {
-        self.scrollback()
-    }
-
-    fn frame(&mut self, frame: screen_mirror::MirrorFrame) -> Self::Frame {
-        self.frame(frame)
-    }
-}
-
 impl pty::AgentIntegrationSetting for crate::daemon::agent_extension::AgentIntegration {
     fn enabled(&self) -> bool {
         self.enabled()

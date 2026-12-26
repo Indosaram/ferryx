@@ -1,0 +1,92 @@
+[package]
+name = "ferryx-native-terminal-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Tauri native terminal surface host, platform child compositors, and surface adapter for Ferryx"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Forwarded from `src-tauri`'s `local-split-qa` feature.
+local-split-qa = [
+    "ferryx-foundation/local-split-qa",
+    "ferryx-daemon-client/local-split-qa",
+    "ferryx-native-terminal/local-split-qa",
+    "ferryx-terminal-runtime/local-split-qa",
+]
+# Test-only seams (RenderDispatch, InjectedFrameTarget, DirectRenderHarness, liveness helpers)
+# used by `src-tauri` tests. Dev-dependencies only.
+test-support = [
+    "ferryx-foundation/test-support",
+    "ferryx-daemon-client/test-support",
+    "ferryx-native-vt/test-support",
+    "ferryx-native-terminal/test-support",
+    "ferryx-terminal/test-support",
+    "ferryx-terminal-runtime/test-support",
+    "ferryx-terminal-types/test-support",
+]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-agent-detect = { path = "../ferryx-agent-detect" }
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-native-terminal = { path = "../ferryx-native-terminal" }
+ferryx-native-vt = { path = "../ferryx-native-vt" }
+ferryx-terminal = { path = "../ferryx-terminal" }
+ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime" }
+ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+bytes = "1.12"
+dpi = "0.1"
+parking_lot = "0.12"
+raw-window-handle = "0.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools"] }
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+wgpu = "30"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSColor",
+    "NSGraphics",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std",
+    "CALayer",
+    "CAMetalLayer",
+] }
+
+[dev-dependencies]
+ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
+ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+ferryx-native-terminal = { path = "../ferryx-native-terminal", features = ["test-support"] }
+ferryx-native-vt = { path = "../ferryx-native-vt", features = ["test-support"] }
+ferryx-terminal = { path = "../ferryx-terminal", features = ["test-support"] }
+ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime", features = ["test-support"] }
+ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-support"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

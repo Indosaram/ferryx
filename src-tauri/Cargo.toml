@@ -81,6 +81,8 @@ desktop = [
     "native-terminal",
     "ferryx-browser/desktop",
     "ferryx-browser-host/desktop",
+    "dep:ferryx-browser-desktop",
+    "dep:ferryx-desktop-notify",
     "dep:tauri",
     # The cross-platform tray (src/tray) and its summon hotkey are GUI-only.
     "tauri/tray-icon",
@@ -115,6 +117,7 @@ local-split-qa = [
     "ferryx-ssh/local-split-qa",
     "ferryx-terminal-runtime/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
+    "ferryx-native-terminal-host?/local-split-qa",
 ]
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
 # against a normal build, so the update-pending path is exercised against a real process.
@@ -130,6 +133,7 @@ apple-web-browser-entitlement = []
 native-terminal = [
     "ferryx-terminal/native-terminal",
     "dep:ferryx-native-terminal",
+    "dep:ferryx-native-terminal-host",
     "dep:dpi",
     "dep:wgpu",
     "dep:raw-window-handle",
@@ -158,6 +162,7 @@ remote-desktop = [
     "ferryx-rd-host/cli",
     "dep:ferryx-rd-decode",
     "dep:ferryx-rd-app",
+    "dep:ferryx-remote-rd-gateway",
 ]
 # QA-only presence script for the in-process broker. Never enabled in a default or release build.
 # The plan calls this `--features qa-scripted-presence`; that name is an alias of this feature so
@@ -176,6 +181,15 @@ ferryx-paired-host = { path = "../crates/ferryx-paired-host" }
 ferryx-paired-host-runtime = { path = "../crates/ferryx-paired-host-runtime" }
 ferryx-terminal-runtime = { path = "../crates/ferryx-terminal-runtime" }
 ferryx-browser-host = { path = "../crates/ferryx-browser-host" }
+ferryx-browser-desktop = { path = "../crates/ferryx-browser-desktop", optional = true }
+ferryx-native-terminal-host = { path = "../crates/ferryx-native-terminal-host", optional = true }
+ferryx-desktop-notify = { path = "../crates/ferryx-desktop-notify", optional = true }
+ferryx-reference-chat = { path = "../crates/ferryx-reference-chat" }
+ferryx-remote-push = { path = "../crates/ferryx-remote-push" }
+ferryx-remote-rd-gateway = { path = "../crates/ferryx-remote-rd-gateway", optional = true }
+ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client" }
+ferryx-remote-direct = { path = "../crates/ferryx-remote-direct" }
+ferryx-remote-ssh-server = { path = "../crates/ferryx-remote-ssh-server" }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-notify = { path = "../crates/ferryx-notify" }
@@ -496,6 +510,15 @@ ferryx-worktree = { path = "../crates/ferryx-worktree", features = ["test-suppor
 ferryx-scope = { path = "../crates/ferryx-scope", features = ["test-support"] }
 ferryx-ssh = { path = "../crates/ferryx-ssh", features = ["test-support"] }
 ferryx-agent-control = { path = "../crates/ferryx-agent-control", features = ["test-support"] }
+ferryx-notify = { path = "../crates/ferryx-notify", features = ["test-support"] }
+ferryx-browser-desktop = { path = "../crates/ferryx-browser-desktop", features = ["test-support"] }
+ferryx-native-terminal-host = { path = "../crates/ferryx-native-terminal-host", features = ["test-support"] }
+ferryx-desktop-notify = { path = "../crates/ferryx-desktop-notify", features = ["test-support"] }
+ferryx-reference-chat = { path = "../crates/ferryx-reference-chat", features = ["test-support"] }
+ferryx-remote-push = { path = "../crates/ferryx-remote-push", features = ["test-support"] }
+ferryx-remote-rd-gateway = { path = "../crates/ferryx-remote-rd-gateway", features = ["test-support"] }
+ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client", features = ["test-support"] }
+ferryx-remote-direct = { path = "../crates/ferryx-remote-direct", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"
@@ -665,4 +688,34 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-browser-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-browser-desktop]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-notify]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-native-terminal-host]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-desktop-notify]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-reference-chat]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-push]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-rd-gateway]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-relay-client]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-direct]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-remote-ssh-server]
 debug = "line-tables-only"

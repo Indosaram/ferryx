@@ -1,13 +1,10 @@
 //! Unified browser automation authority (plan contracts C1 and C2).
 //!
-//! Every browser operation, whatever its ingress (local CLI socket, the
-//! `browser pipe` NDJSON and `browser mcp` stdio adapters, framed remote control,
-//! desktop chrome), is classified into one canonical [`ToolId`] and decided
-//! against a host-constructed [`Principal`]. `policy` holds the pure decision
-//! functions; `authority` is the controller registry, origin grants and tab
-//! leases that enforce the returned [`Obligation`]s; `service` admits each CLI
-//! request on that path. `pipe`, `repl` and `mcp` are CLI-side clients of the same
-//! socket: they translate their frames into CLI requests and hold no policy.
+//! Pure policy/catalog/redact live in `ferryx_browser::browser::agent`; headless authority,
+//! CDP backend, pipe/REPL/runtime live in `ferryx_browser_host::browser::agent`; desktop Tauri
+//! attach/page/service/trusted_input/platform live in `ferryx_browser_desktop::browser::agent`.
+//! `mcp` and `mcp_registration` stay here so headless `--no-default-features` `ferryx-cli` builds
+//! continue to expose `ferryx browser mcp` without linking Tauri.
 
 #[cfg(feature = "desktop")]
 pub mod attach;
@@ -42,9 +39,37 @@ pub mod mcp_registration;
 #[cfg(feature = "desktop")]
 pub use ferryx_browser::browser::agent::observe;
 #[cfg(feature = "desktop")]
-pub mod page;
+pub mod page {
+    pub use ferryx_browser_desktop::browser::agent::page::{
+        act_element, agent_world_isolated, browser_read_content, browser_text_snapshot, capture,
+        cleanup_upload_staging, complete_frames, dispatch_trusted, drag, eval_agent, is_engine_tab,
+        native_input, network_body, network_list, read_page, trusted_act, upload_file,
+        viewport_reset, viewport_set, DragEnd, ViewportOverride, MAX_UPLOAD_BYTES,
+    };
+    #[cfg(test)]
+    pub use ferryx_browser_desktop::browser::agent::page::{
+        register_staged_for_test, staged_count_for_test,
+    };
+
+    pub async fn eval<R: tauri::Runtime>(
+        app: &tauri::AppHandle<R>,
+        manager: &crate::browser::BrowserManager,
+        browser_id: &str,
+        script: String,
+    ) -> Result<String, crate::browser::BrowserError> {
+        crate::browser::desktop_hooks::ensure_installed();
+        ferryx_browser_desktop::browser::agent::page::eval(app, manager, browser_id, script).await
+    }
+}
+#[cfg(all(
+    test,
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+mod page_ipc_tests;
 pub use ferryx_browser_host::browser::agent::pipe;
-pub(crate) mod platform;
+#[cfg(feature = "desktop")]
+pub use ferryx_browser_desktop::browser::agent::platform;
 pub use ferryx_browser_host::browser::agent::policy;
 use ferryx_browser::browser::agent::protocol;
 pub use ferryx_browser::browser::agent::redact;
@@ -53,7 +78,7 @@ pub use ferryx_browser_host::browser::agent::runtime;
 #[cfg(feature = "desktop")]
 pub mod service;
 #[cfg(feature = "desktop")]
-pub mod trusted_input;
+pub use ferryx_browser_desktop::browser::agent::trusted_input;
 pub mod wire;
 
 pub use catalog::{GrantScope, Platform, PlatformSupport, Scope, ToolId, ToolSpec, Unsupported};

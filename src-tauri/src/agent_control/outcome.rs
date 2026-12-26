@@ -1,23 +1,8 @@
-//! Gateway projection impl connecting [`crate::remote::reference_chat::input::ReferenceInputOutcome`]
-//! to [`ferryx_agent_control::outcome::CanonicalDeliveryState`].
+//! Re-export of [`ferryx_agent_control::outcome`] plus projection tests for
+//! [`crate::remote::reference_chat::input::ReferenceInputOutcome`] (whose
+//! [`AsReferenceInputOutcome`] impl lives in `ferryx-reference-chat`).
 
 pub use ferryx_agent_control::outcome::*;
-
-impl AsReferenceInputOutcome for crate::remote::reference_chat::input::ReferenceInputOutcome {
-    fn as_reference_input_outcome(&self) -> ReferenceInputOutcomeRef<'_> {
-        match self {
-            Self::Accepted { receipt } => ReferenceInputOutcomeRef::Accepted { receipt },
-            Self::NotTyped { .. } => ReferenceInputOutcomeRef::NotTyped {
-                code: self.wire_code().unwrap_or_default(),
-                message: self.wire_message().unwrap_or_default(),
-            },
-            Self::OutcomeUnknown { code, message } => ReferenceInputOutcomeRef::OutcomeUnknown {
-                code: code.as_str(),
-                message: message.as_str(),
-            },
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -1,13 +1,17 @@
 pub mod agent_session;
 pub mod attach_identity;
 pub mod blocking;
+pub mod boot_trace;
 pub mod cloud_secrets;
 pub mod constants;
+pub mod debug;
 pub mod fd_limit;
 pub mod ipc_error;
 pub mod logging;
 pub mod perf_counters;
 pub mod private_file;
+#[cfg(feature = "local-split-qa")]
+pub mod qa_barrier;
 pub mod remote_file_cache;
 pub mod remote_paths;
 pub mod runtime_paths;

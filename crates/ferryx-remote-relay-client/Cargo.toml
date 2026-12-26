@@ -1,0 +1,43 @@
+[package]
+name = "ferryx-remote-relay-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Desktop daemon reverse tunnel client: directory and home relay control channels, opaque E2E data channels, and ws-bridge forwarding"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only control-channel admission and home-state subscription hooks for `ferryx`'s tests.
+test-support = ["ferryx-remote-core/test-support"]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-paired-host = { path = "../ferryx-paired-host" }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+anyhow = "1.0"
+futures-util = "0.3"
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+
+[dev-dependencies]
+base64 = "0.23"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+tracing-subscriber = "0.3"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+[workspace]

@@ -1,0 +1,98 @@
+[package]
+name = "ferryx-desktop-notify"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Desktop notification actor, OS banner/dock/audio adapters, and cross-platform tray/hotkey for Ferryx"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only hooks forwarded to underlying crates for `src-tauri` tests.
+test-support = [
+    "ferryx-daemon-client/test-support",
+    "ferryx-foundation/test-support",
+    "ferryx-notify/test-support",
+    "ferryx-terminal-runtime/test-support",
+]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-notify = { path = "../ferryx-notify" }
+ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime" }
+parking_lot = "0.12"
+rodio = { version = "0.22", default-features = false, features = [
+    "playback",
+    "wav",
+    "mp3",
+    "flac",
+    "vorbis",
+    "mp4",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools", "tray-icon"] }
+tokio = { version = "1.53", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+tauri-plugin-global-shortcut = "~2.3"
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+notify-rust = "4.18.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSDockTile",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSBundle",
+    "NSDictionary",
+    "NSError",
+    "NSObject",
+    "NSString",
+] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "UNUserNotificationCenter",
+    "UNNotificationSettings",
+    "UNNotificationContent",
+    "UNNotificationSound",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotification",
+    "UNNotificationTrigger",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", default-features = false, features = [
+    "Win32_Foundation",
+    "UI_Notifications",
+    "Foundation",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
+ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
+tempfile = "3.17"
+
+[workspace]

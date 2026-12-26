@@ -242,8 +242,8 @@ test("Rule 1: single-line #[cfg(test)] items do not swallow next prod function a
   );
   const violations = checkNotificationBoundaries(sandbox);
   expect(violations.filter((v) => v.startsWith("[Rule 1]"))).toEqual([
-    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:10: forbidden OS notification call `NotificationAudioPlayer::play` outside src-tauri/src/notification/: let _ = NotificationAudioPlayer::play();",
-    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:3: forbidden OS notification call `UNUserNotificationCenter` outside src-tauri/src/notification/: let _ = UNUserNotificationCenter::currentNotificationCenter();",
+    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:10: forbidden OS notification call `NotificationAudioPlayer::play` outside src-tauri/src/notification/ or crates/ferryx-desktop-notify/src/: let _ = NotificationAudioPlayer::play();",
+    "[Rule 1] src-tauri/src/ipc/single_line_cfg.rs:3: forbidden OS notification call `UNUserNotificationCenter` outside src-tauri/src/notification/ or crates/ferryx-desktop-notify/src/: let _ = UNUserNotificationCenter::currentNotificationCenter();",
   ]);
 });
 

@@ -9,6 +9,7 @@ pub mod manual_ssh;
 pub mod paired_daemon;
 pub mod paired_runtime;
 pub mod remote;
+pub mod remote_backend;
 pub mod resume_cwd;
 pub mod service;
 

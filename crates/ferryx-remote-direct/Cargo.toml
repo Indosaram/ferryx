@@ -1,0 +1,45 @@
+[package]
+name = "ferryx-remote-direct"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Direct peer-to-peer host negotiation (QUIC offer/answer, WebRTC DataChannel carrier, and Tailscale peer discovery)"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only WebRTC driver and Tailscale cache hooks for `ferryx`'s gateway tests.
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-paired-host = { path = "../ferryx-paired-host" }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = "0.3"
+parking_lot = "0.12"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+tokio = { version = "1.53", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+[dev-dependencies]
+ferryx-account = { path = "../ferryx-account", features = ["test-support"] }
+ferryx-paired-host = { path = "../ferryx-paired-host", features = ["test-support"] }
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
+quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

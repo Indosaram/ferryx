@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn a_blocking_dialog_keeps_its_code_and_details_on_the_daemon_socket() {
         let response = browser_error_response(
-            super::browser_backend::RemoteBrowserError::DialogBlocking {
+            crate::remote::browser_backend::RemoteBrowserError::DialogBlocking {
                 kind: "prompt".into(),
                 message: "Name?".into(),
             },

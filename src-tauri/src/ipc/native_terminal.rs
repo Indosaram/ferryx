@@ -27,14 +27,18 @@ pub const NATIVE_TERMINAL_PRESENTATION_WAIT: std::time::Duration =
 /// until the previous one's receipt arrived. Emitting it lets the command return as soon as the
 /// PTY write lands, while the anchor still updates a moment later.
 pub const NATIVE_TERMINAL_INPUT_RECEIPT_EVENT: &str = "native_terminal_input_receipt";
-pub const NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT: &str = "pane_presentation_receipt";
+pub use crate::native_terminal::surface_host::{
+    NativeTerminalMemoryReceipt, NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
+};
 use crate::native_terminal::composition::{CellMetrics, LogicalBounds, SurfaceCompositionLayout};
 use crate::native_terminal::snapshot_slot::{PresentedFrame, SnapshotSlot};
 use crate::native_terminal::surface_host::{
     NativeTerminalBoundsRequest, NativeTerminalSurfaceHostState, NativeTerminalSurfaceReceipt,
 };
+#[cfg(test)]
+use crate::native_terminal::MemoryUsage;
 use crate::native_terminal::{
-    KeyModifiers, MemoryUsage, MouseAction, MouseButton, MouseEvent, MousePosition,
+    KeyModifiers, MouseAction, MouseButton, MouseEvent, MousePosition,
     MouseRendererSize, NativeTerminalError, NativeTerminalInput, ScrollViewport, TerminalEngine,
     TerminalWheelOutcome,
 };
@@ -159,37 +163,6 @@ pub struct NativeTerminalCursorReceipt {
     /// Monotonic count of rows pruned from the top of the screen; stored screen rows
     /// shift up by the difference between two readings.
     pub scrollback_pruned_rows: u64,
-}
-
-/// Memory one native terminal holds, primary and alternate screens summed.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeTerminalMemoryReceipt {
-    /// Whether idle scrollback compression can free memory on this platform.
-    pub compression_supported: bool,
-    /// Physical bytes the screen pages use now; a compressed page counts its compressed size.
-    pub resident_bytes: u64,
-    /// Bytes held by compressed pages.
-    pub compressed_bytes: u64,
-    /// Bytes held by Kitty images (not part of `resident_bytes`).
-    pub image_bytes: u64,
-}
-
-impl From<MemoryUsage> for NativeTerminalMemoryReceipt {
-    fn from(usage: MemoryUsage) -> Self {
-        Self {
-            compression_supported: usage.compression_supported,
-            resident_bytes: usage
-                .primary_resident_bytes
-                .saturating_add(usage.alternate_resident_bytes),
-            compressed_bytes: usage
-                .primary_compressed_bytes
-                .saturating_add(usage.alternate_compressed_bytes),
-            image_bytes: usage
-                .primary_image_bytes
-                .saturating_add(usage.alternate_image_bytes),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1424,12 +1397,20 @@ async fn native_terminal_attach<R: Runtime>(
                 );
             }
         }
+        #[cfg(feature = "desktop")]
+        crate::native_terminal::window_router::ensure_installed();
+        crate::daemon::client::ensure_server_lifecycle_registered();
+        let registered_daemon_client = Arc::new(
+            daemon_client
+                .inner()
+                .with_lifecycle::<ferryx_daemon_client::daemon::client::RegisteredLifecycle>(),
+        );
         if let Err(err) = state.attach_daemon_attachment_with_bounds_client_and_token(
             &session_id,
             attachment,
             Some(app),
             logical_bounds,
-            Some(daemon_client.inner().clone()),
+            Some(registered_daemon_client),
             token,
         ) {
             return Err(IpcError::internal(err.to_string()));

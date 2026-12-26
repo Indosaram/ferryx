@@ -36,9 +36,19 @@ struct RegistryInner {
     focused: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WindowRegistry {
     inner: Mutex<RegistryInner>,
+}
+
+impl Default for WindowRegistry {
+    fn default() -> Self {
+        #[cfg(feature = "native-terminal")]
+        crate::native_terminal::window_router::ensure_installed();
+        Self {
+            inner: Mutex::new(RegistryInner::default()),
+        }
+    }
 }
 
 impl WindowRegistry {
