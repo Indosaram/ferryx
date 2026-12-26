@@ -1,6 +1,6 @@
 ---
 name: ferryx
-description: Use when running inside a Ferryx terminal pane, or when asked to watch, read, message, answer or stop other coding agents running in Ferryx panes, to run a command in a disposable cloud sandbox without giving it real credentials, or to discover what the ferryx-cli command line can do.
+description: Use when running inside a Ferryx terminal pane, or when asked to watch, read, message, answer or stop other coding agents running in Ferryx panes, drive local or paired-host browsers, use secrets through the Ferryx vault without seeing them, run a command in a disposable cloud sandbox without giving it real credentials, or discover what the ferryx-cli command line can do.
 ferryx-managed: true
 ---
 
@@ -150,17 +150,40 @@ ferryx-cli cloud run --sync . --patch-out ./changes.patch --secret openai --secr
 
 ## Drive a browser: `ferryx-cli browser`
 
-Three ways in, all admitted by the same policy in the running app:
+Four ways in, all admitted by the same authority in the running desktop app or headless daemon:
 
 - The CLI: one command per call, one JSON or text answer on stdout.
-- `ferryx-cli browser mcp`: an MCP server on stdio. Its tools are named `browser_list`,
-  `browser_snapshot`, `browser_act`, `browser_screenshot` (returns the image) and so on;
-  `tools/list` shows the ones this platform supports.
-- `ferryx-cli browser pipe`: newline-delimited JSON on stdio, one
-  `{"id":1,"op":"observe","tab_id":"<id>"}` per line, answered in order.
+- `ferryx-cli browser mcp [--host <id>] [--controller <uuid>]`: a stdio MCP server (`ferryx-browser`).
+  Its tools are named `browser_list`, `browser_snapshot`, `browser_act`, `browser_screenshot`,
+  `browser_read`, and so on; `tools/list` shows every tool this platform supports. Every tool
+  accepts an optional `host` argument (host id, display label, or machine id), and `browser_list`
+  also accepts `host: "all"` to list non-private tabs across this machine and every online paired
+  host.
+- `ferryx-cli browser pipe [--host <id>] [--controller <uuid>]`: newline-delimited JSON on stdio,
+  one `{"id":1,"op":"observe","tab_id":"<id>"}` per line (optional `"host"` field per frame,
+  including `"host":"all"` with `"op":"list"`), answered strictly in order.
+- `ferryx-cli browser repl [--host <id>] [--controller <uuid>]`: an interactive debugging REPL
+  (claim a tab with `lease <id>` before acting).
 
-`mcp` and `pipe` take no arguments besides `--controller <uuid>`. `ferryx browser ...` (the
-app binary) works the same as `ferryx-cli browser ...` on this machine.
+`ferryx browser ...` (the app binary) works the same as `ferryx-cli browser ...` on this machine.
+
+### Register the browser and vault MCP servers
+
+Registering is explicit and opt-in; starting Ferryx or running `ferryx-cli up` never edits an
+agent config on its own. One command registers BOTH `ferryx-browser` and `ferryx-vault` together
+for supported coding agents (`claude`, `codex`, `opencode`, `mhc`):
+
+```
+ferryx-cli mcp status [--json]
+ferryx-cli mcp register <claude|codex|opencode|mhc|--all> [--json]
+ferryx-cli mcp unregister <claude|codex|opencode|mhc|--all> [--json]
+```
+
+Single-server commands remain available when you only want one server:
+`ferryx-cli browser mcp status|register|unregister <agent|--all>` and
+`ferryx-cli vault mcp list|install <agent>|uninstall <agent|--all>`. Registering grants no
+permissions on its own: browser use still needs a paired controller, and vault use still goes
+through policy and owner presence.
 
 ### Pair and get grants
 
@@ -179,8 +202,10 @@ ferryx-cli browser controllers revoke
 - `pair` and `grant` wait until the user answers the card. The new controller becomes the
   default; `--controller <uuid>` (or `FERRYX_BROWSER_CONTROLLER`) picks another on any
   browser command.
-- A grant is for one exact origin (scheme, host and port). `read` covers snapshot and console,
-  `interact` covers act commands, and `eval` covers `eval`, cookies and storage.
+- A grant is for one exact origin (scheme, host and port), a domain wildcard (`*.example.com`),
+  or `*` (all sites). `read` covers snapshot, read and console, `interact` covers act commands,
+  and `eval` covers `eval`, cookies and storage (cookies, storage, state and vault tools always
+  require an exact origin).
 - `grant --tool` asks for a one-time file or native capability, for example
   `browser.screenshot --path <file>`, `browser.upload` or `browser.focus`.
 - For `browser.focus` and `browser.tab_activate` the card also offers "Allow for this
@@ -190,6 +215,7 @@ ferryx-cli browser controllers revoke
 
 ```
 ferryx-cli browser list
+ferryx-cli browser open --url <url>
 ferryx-cli browser snapshot --browser-id <id>
 ferryx-cli browser snapshot --browser-id <id> --mode text [--max-chars <n>]
 ferryx-cli browser click --browser-id <id> --generation <g> --ref <ref>
@@ -215,47 +241,92 @@ ferryx-cli browser screenshot --browser-id <id> [--out <file>]
   Browser mode is on screen and has the tab, otherwise in the worktree layout that holds it,
   leaving Browser mode when only a split shows the tab.
 
-### Paired hosts
+### Paired hosts and multi-machine browsers
+
+Every browser verb can target a paired machine (by host id, display label, or machine id),
+either with the host prefix or with `--host <id>`:
+
+```
+ferryx-cli all browser list
+ferryx-cli <host> browser list
+ferryx-cli <host> browser snapshot --browser-id <id>
+ferryx-cli <host> browser click --browser-id <id> --generation <g> --ref <ref>
+ferryx-cli browser pipe --host <id>
+ferryx-cli browser repl --host <id>
+ferryx-cli browser mcp --host <id>
+```
+
+- `ferryx-cli all browser list` (or `ferryx-cli browser --host all list`, or MCP `browser_list`
+  with `{"host":"all"}`) lists every non-private tab across this machine and every online paired
+  host, carrying `machineId`, `hostId`, `hostLabel`, `tabId`, `browserId`, `owner` (`desktop`,
+  `headless`, or `none`), and `state` (`live` or `asleep`). Private tabs never appear.
+- On a paired Machine + Control host that advertises `browserAgentV1` (check with
+  `ferryx-cli <host> capabilities`), all standard browser verbs (`list`, `open`, `close`,
+  `snapshot`, `act`, `read`, `eval`, `screenshot`, `console`, `network`, `dialogs`, `downloads`,
+  `viewport`) travel over `/api/v1/browser/agent` without needing a second approval card on the
+  target. High-risk operations (cookies, storage, state export/import, uploads, file drops, and
+  vault actions) always require interactive user approval on the target's desktop app or via a
+  remote approval card on another online desktop machine; if no desktop app can approve, they
+  are refused with `APPROVAL_NEEDS_APP`.
+- On an older paired host that lacks `browserAgentV1` (legacy `browserRemoteV1` fallback), only
+  `navigate`, `back`, `forward`, `reload`, `click`, `fill`, `keypress`, `wait`, `snapshot`, and
+  `getState` (`url`/`title`) are forwarded (`BROWSER_UNSUPPORTED_ON_HOST` for others; `eval` is
+  `BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL`), and mutations require an explicit per-tab driver
+  lease:
 
 ```
 ferryx-cli <host> browser driver claim --browser-id <id>
-ferryx-cli <host> browser snapshot --browser-id <id>
-ferryx-cli <host> browser click --browser-id <id> --generation <g> --ref <ref>
 ferryx-cli <host> browser driver heartbeat --browser-id <id>
 ferryx-cli <host> browser driver release --browser-id <id>
 ```
 
-Only the set the host accepts is forwarded: `navigate`, `back`, `forward`, `reload`, `click`,
-`fill`, `keypress`, `wait`, `snapshot` (elements or text) and `getState` (behind `url` and
-`title`). Anything else is refused before it travels, with `BROWSER_UNSUPPORTED_ON_HOST`.
-`browser driver` exists only in this host form.
+- Driver leases are per tab: up to **8 concurrent drivers per machine** (1 driver per tab, 15 s
+  idle TTL), **4 concurrently captured browsers per machine**, and **4 viewers per browser**.
+  Release leases when done.
+- A lost answer on any host command is `OPERATION_OUTCOME_UNKNOWN` and is **never** retried
+  automatically, because the target may already have applied the action.
 
-- A command that changes the page needs the driver lease. `driver claim` takes it and stores
-  it in this user's runtime dir; later commands carry it. Each page-changing command first
-  renews the lease, then sends the command's `--generation`, or the host's current generation
-  when the command has none. The lease lasts 15 s without use.
-- Without a lease, a page-changing command is refused with `BROWSER_FORBIDDEN`, and a refused
-  lease is forgotten, so claim again. A browser another client drives is
-  `BROWSER_DRIVER_BUSY`, and too many claims are `RATE_LIMITED`. `heartbeat` or `release`
-  without a stored lease is `BROWSER_DRIVER_NO_LEASE`. Release the lease when you are done.
-- A refusal of one command keeps the lease: `BROWSER_STALE_GENERATION` (the page navigated;
-  read `state` and retry), `BROWSER_STALE_REF` (the page changed after your snapshot; take a
-  new one) and `BROWSER_URL_SCHEME_DENIED`. `BROWSER_STALE_IDENTITY` means the tab was
-  recreated, and the lease is gone.
-- `eval` is refused on a host with `BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL`: a forwarded command
-  never carries an approval. Use `snapshot` and then `click`/`fill`.
-- A lost answer is `OPERATION_OUTCOME_UNKNOWN` and is never retried, because the command may
-  have applied.
+### Browser sync: `ferryx-cli browser sync`
 
-### Limits
+Daemon-owned browser sync keeps shared profiles, Spaces, pinned folders, shared tabs,
+bookmarks, history, and settings end-to-end encrypted across machines:
+
+```
+ferryx-cli browser sync status [--json]
+ferryx-cli browser sync enable [--device-name <name>] [--show-secret] [--replace-account] [--json]
+ferryx-cli browser sync recover <secret> [--json]
+ferryx-cli browser sync now [--json]
+ferryx-cli browser sync disable [--delete-server-data] [--json]
+```
+
+- `enable` never prints the recovery secret unless `--show-secret` is explicitly passed. Never
+  ask the user for their recovery secret in chat.
+
+### Headless behaviour
+
+When no Ferryx desktop app is running on a machine, the daemon still serves browser tabs over
+the Chromium engine's private in-process CDP pipe (no remote debug port):
+
+- **Shared named profiles**: the desktop app and the headless daemon share the same Chromium
+  profile directories under `<profile dir>/ferryx-owner.lock`. At most one owner (`desktop` or
+  `daemon`) may open a profile directory at a time; contention returns `BROWSER_PROFILE_IN_USE`.
+- **`loginState`**: opening a real Chromium profile returns `loginState: "shared"`. Opening a
+  tab whose origin was a system webview, or falling back to the legacy `remote-headless` profile
+  while an older desktop app without lock support is attached, returns `loginState: "separate"`
+  (its cookies are separate from the desktop profile).
+- **Window-only operations**: `focus`, `native_input`, `tab switch`, `open-file`, `extensions`,
+  and `browser vault` have no desktop window when running headlessly and answer typed
+  `UNSUPPORTED` with `details.reason = "headless"`.
+
+### Engine limits
 
 - Trusted keypress works on macOS and Windows; a Linux system-webview tab refuses it with a
   typed `UNSUPPORTED`.
 - On a Chromium engine tab, console output is recorded only from your first `console` call,
   and dialogs only from your first command on that tab.
 - On every tab the user answers page dialogs until you set a policy
-  (`dialog policy auto-accept|auto-dismiss`); `dialog list` shows them with
-  `handled: false`, `action: native` and the user's answer. After you set a policy, it
+  (`ferryx-cli browser dialog policy auto-dismiss --browser-id <id>`); `dialog list` shows them
+  with `handled: false`, `action: native` and the user's answer. After you set a policy, it
   answers them instead, on that page and on every page the tab loads later, until the tab
   closes.
 - A command that waits on a page while a dialog nobody answered is open fails with
@@ -263,15 +334,108 @@ Only the set the host accepts is forwarded: `navigate`, `back`, `forward`, `relo
   `prompt`, `beforeunload`) and `message`. The page runs nothing until the dialog closes: set
   a policy for the next ones and ask the user to answer this one.
 - Chromium engine tabs ask the user through the same certificate and login bar (HTTP and proxy
-  logins) with engine `156.2.0-ferryx.2`. With `156.2.0-ferryx.1` installed, a login-protected
-  or untrusted page fails instead of asking. The agent cannot answer these prompts; ask the user.
+  logins) with engine `156.2.0-ferryx.2` or newer. With `156.2.0-ferryx.1` installed, a
+  login-protected or untrusted page fails instead of asking. The agent cannot answer these
+  prompts; ask the user.
 - Plain `http://` pages (a local dev server, for example) load on every OS, macOS included;
   the address bar marks them "Not secure".
 - macOS refuses page geolocation; Ferryx shows the user a `GEOLOCATION_UNAVAILABLE` notice.
 - On a system-webview tab, `click` is a DOM click the page cannot tell from script. A
   `target=_blank` link or a `window.open` it triggers opens no tab, because a new tab needs a
-  real user gesture. Read the link's `href` and `open --url` it instead, or ask the user to
-  click it.
+  real user gesture. Read the link's `href` and `ferryx-cli browser open --url <url>` instead,
+  or ask the user to click it.
+
+## Use secrets without seeing them: `ferryx-cli vault`
+
+**RULE: Never ask the user for a secret, password, API key, token, or recovery secret in chat.**
+Do not ask the user to paste credentials into the conversation or a file. Use the Ferryx vault
+(`ferryx-cli vault` or the `ferryx-vault` MCP server) instead: the daemon's vault broker checks
+policy, asks the owner for OS presence confirmation, and injects the secret inside its own
+process so you receive a scoped lease or redacted output, never the plaintext secret.
+
+Each Ferryx terminal pane receives its own broker session (`KEYFERRYX_SOCKET` and
+`KEYFERRYX_SESSION_TOKEN`); closing the pane revokes its capability and leases automatically.
+
+```
+ferryx-cli vault status [--json]
+ferryx-cli vault whoami
+ferryx-cli vault list [--json]
+ferryx-cli vault request --item <id> --purpose <purpose> [--reason <text>] [--json]
+ferryx-cli vault exec --item <id> --env <VAR> --lease <token> --program <path> [--json]
+ferryx-cli vault http --item <id> --lease <token> --method <METHOD> --url <url> [--header <k:v>] [--body <text>] [--json]
+ferryx-cli vault leases
+ferryx-cli vault devices
+```
+
+- `list` returns item metadata (ids, titles, kinds, origins, tags) and never returns secret
+  values.
+- `request` asks for a scoped lease (`ferryx-cli vault request --help` lists `--purpose` shapes,
+  for example `browser:https://example.com`). Always pass a clear `--reason` explaining what you
+  need to do.
+- `exec` runs one lease-pinned binary with the secret injected into `--env <VAR>`. The broker
+  verifies the binary path and SHA-256 before spawning (`PROGRAM_MISMATCH` / `PROGRAM_CHANGED`)
+  and refuses unapproved shells/interpreters (`INTERPRETER_REFUSED`).
+- `http` sends a broker-mediated HTTP request that injects the secret header only on allowed
+  hosts, drops it on cross-origin redirects, redacts any echoed secret in the response, and
+  refuses attempts to override the leased header (`FORBIDDEN_HEADER_OVERRIDE`).
+- Over MCP (`ferryx-cli vault mcp`, server name `ferryx-vault`), use `list_items`,
+  `request_access`, `exec_with_secret`, `http_request`, `browser_fill_login`, `lease_status`,
+  and `revoke_my_leases`.
+
+### Browser password fill
+
+Direct DOM reads or fills on `input[type="password"]` are blocked (`BROWSER_CREDENTIAL_BLOCKED`).
+Use either the `ferryx-vault` MCP tool `browser_fill_login` or the browser vault commands on a
+desktop tab:
+
+```
+ferryx-cli browser vault list-for-page --browser-id <id>
+ferryx-cli browser vault request-use --browser-id <id> --handle <handle>
+ferryx-cli browser vault fill --browser-id <id> --handle <handle> --grant <grant>
+ferryx-cli browser vault totp --browser-id <id> --handle <handle> --grant <grant>
+```
+
+### Approvals on another machine
+
+When you run `ferryx-cli vault request` (or MCP `request_access`) on a headless machine with no
+desktop app open, the target broker offers the pending approval (`remoteApprovalV1`, 120 s TTL,
+bound to a single-use 32-byte nonce and request digest) to online paired machines on the same
+account that have the Ferryx desktop app open. The owner confirms OS presence on that desktop
+card (or denies without presence) and the approving machine sends a signed Ed25519 attestation
+back so the lease completes without moving the secret off the target machine.
+
+Local-only sensitive actions (`reveal`, export, device approval, policy changes, and removing a
+device) never accept remote attestation and are refused with `APPROVAL_ACTION_LOCAL_ONLY`.
+
+## Typed refusals and next step
+
+Match on the JSON `code`, never on human message text:
+
+| Code | Meaning | Next step |
+| --- | --- | --- |
+| `BROWSER_CONTROLLER_PAIRING_REQUIRED` | Client has no paired browser controller | Run `ferryx-cli browser controllers pair --name <label>` and ask the user to approve the card |
+| `BROWSER_CONTROLLER_REVOKED` / `BROWSER_CONTROLLER_SESSION_STALE` | Controller was revoked or session reset | Re-pair with `ferryx-cli browser controllers pair --name <label>` |
+| `BROWSER_ENGINE_NOT_IN_BUILD` | Target daemon was built without the Chromium engine | Use a build with the Chromium engine or target another paired host (`ferryx-cli <host> capabilities`) |
+| `BROWSER_ENGINE_NOT_INSTALLED` | Chromium engine is not downloaded on that host | Ask the user to install it in Settings > Browser > Chromium Engine |
+| `UNSUPPORTED` (`details.reason = "headless"`) | Window-only op called on a headless daemon tab | Use headless-supported ops (`snapshot`, `act`, `read`, `screenshot`, `eval`, `network`) or open the desktop app |
+| `OPERATION_OUTCOME_UNKNOWN` | Transport dropped after send; target may have applied the action | **Never retry blindly.** Re-read state (`snapshot`, `url`, or `agents read`) before deciding |
+| `APPROVAL_NEEDS_APP` | High-risk browser op needs interactive approval and no approving desktop app is reachable | Ask the user to open Ferryx on the target or another paired machine signed into the same account, then try again |
+| `BROWSER_DRIVER_BUSY` | Another controller holds this tab's driver/agent lease (max 8 tabs leased per machine) | Wait for the 15 s idle lease to expire or use a different tab |
+| `BROWSER_PROFILE_IN_USE` | Desktop and headless daemon contended on `<profile dir>/ferryx-owner.lock` | Close that profile's tabs in the other runtime or pick another profile |
+| `TAB_CLOSED` | Shared tab was closed; its `tabId` is final | Open a new tab (`ferryx-cli browser open --url <url>`) |
+| `HOST_UNAVAILABLE` / `PAIRED_HOST_UNAVAILABLE` | Paired host is offline or unreachable over direct/relay | Check `ferryx-cli remote hosts` or `ferryx-cli all browser list` and wait until the host is online |
+| `NOT_FOUND` / `AMBIGUOUS_HOST` | Unknown host name, or multiple hosts share that display label (`details.candidates`) | Run `ferryx-cli remote hosts` and address the host by its exact `hostId` |
+| `BROWSER_DIALOG_BLOCKING` | Unanswered JS `alert`/`confirm`/`prompt`/`beforeunload` blocks the page | Set a policy (`ferryx-cli browser dialog policy auto-dismiss --browser-id <id>`) and ask the user to dismiss the open dialog |
+| `BROWSER_STALE_GENERATION` / `BROWSER_STALE_REF` / `BROWSER_AUTOMATION_SNAPSHOT_STALE` | Page navigated or DOM node changed since your snapshot | Take a fresh `snapshot` and retry with the new generation and ref |
+| `BROWSER_CREDENTIAL_BLOCKED` | Direct DOM read/fill of a password input is blocked | Use `ferryx-cli browser vault` or `ferryx-vault` MCP `browser_fill_login` |
+| `PRESENCE_DENIED` / `REJECTED` | Owner declined OS presence or rejected the approval card | Stop and inform the user; never retry in a loop or ask for the secret in chat |
+| `APPROVAL_EXPIRED` | 120 s remote approval window elapsed without an answer | Confirm the owner is at an open desktop app before requesting again |
+| `APPROVAL_ACTION_LOCAL_ONLY` | `reveal`, export, device approval, policy edit, or device removal cannot be remotely attested | Ask the owner to perform that action directly on the target machine |
+| `APPROVAL_SIGNER_REVOKED` / `APPROVAL_SELF_SIGNED` / `APPROVAL_NONCE_REPLAYED` / `APPROVAL_DIGEST_MISMATCH` | Remote approval attestation failed verification | Check enrolled devices (`ferryx-cli vault devices`) and submit a fresh request if needed |
+| `POLICY_UNTRUSTED_SIGNER` / `POLICY_BAD_SIGNATURE` | Synced vault policy signed by a removed/unknown device or bad signature was refused | Ask the owner to check Settings > Vault > Policy and Devices |
+| `PROGRAM_MISMATCH` / `PROGRAM_CHANGED` / `INTERPRETER_REFUSED` | `vault exec` pinned binary check failed or interpreter was not approved | Request a lease pinned to the real target binary, not a shell wrapper |
+| `FORBIDDEN_HEADER_OVERRIDE` | `vault http` caller tried to set the broker-injected secret header | Remove that `--header` flag and let the broker inject it |
+| `BROKER_UNAVAILABLE` / `BROKER_BUSY` / `KEYCHAIN_UNAVAILABLE` | Daemon vault broker is degraded or keystore locked | Run `ferryx-cli vault status --json` and ask the owner to check the daemon/keystore |
 
 ## Read and send the owner's mail: `ferryx-cli mail`
 

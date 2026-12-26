@@ -6,7 +6,7 @@ use ferryx_lib::cli::{
     SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|restart|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|notify diag [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|supervisor bots <list|create <name>|rename <id> <name>|host <id>|unhost|move <id> --to <machine>|delete <id>|sync-group <id>|none>|mcp [--bot <id>]|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|ssh [<user>@]<host> [-- <ssh args...>]|ssh-proxy --host <id>|ssh-config [--install] [--json]|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|restart|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|notify diag [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|supervisor bots <list|create <name>|rename <id> <name>|host <id>|unhost|move <id> --to <machine>|delete <id>|sync-group <id>|none>|mcp [--bot <id>|status|register <agent|--all>|unregister <agent|--all>]|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|ssh [<user>@]<host> [-- <ssh args...>]|ssh-proxy --host <id>|ssh-config [--install] [--json]|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
 
 fn main() -> std::process::ExitCode {
     if let Some(code) = dispatch::run_internal_mode(dispatch::Program::Cli) {
@@ -132,9 +132,14 @@ fn main() -> std::process::ExitCode {
     if group == Some("secretary") {
         std::process::exit(ferryx_lib::cli::calendar::run_secretary_cli(&args));
     }
-    // Not in the shared dispatcher: here `mcp` is the supervisor's MCP server, while `ferryx mcp`
-    // is the app's own.
+    // `mcp status|register|unregister` registers BOTH `ferryx-browser` and `ferryx-vault`
+    // through the shared registrar (works in headless builds without the `hub` feature).
+    // Bare `ferryx-cli mcp [--bot <id>]` stays the supervisor's stdio MCP server, while
+    // `ferryx mcp` is the app's own.
     if group == Some("mcp") {
+        if let Some(code) = ferryx_lib::cli::run_unified_mcp_admin_cli(&args) {
+            std::process::exit(code);
+        }
         std::process::exit(ferryx_lib::hub_runtime::run_mcp(&args));
     }
     if group == Some("up") {

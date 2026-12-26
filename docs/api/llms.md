@@ -196,3 +196,7 @@ Machine routes answer the error envelope with `Cache-Control: no-store`:
 | Terminal frame | 1 MiB, metadata 16 KiB |
 | Terminal output ring buffer | 512 KiB per session |
 | Attach frame | 65519 bytes |
+| Remote browser drivers | 8 per machine (per-tab driver lease, 1 driver per tab, 15 s idle TTL) |
+| Concurrently captured browsers | 4 per machine |
+| Remote browser viewers | 4 per browser |
+| Browser agent WebSocket frame (`/api/v1/browser/agent`) | 4 MiB |

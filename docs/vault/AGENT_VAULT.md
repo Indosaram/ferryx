@@ -5,27 +5,24 @@ without ever receiving them. The agent asks for a lease; the broker checks polic
 an OS presence confirmation, and uses the value inside its own process. The agent gets a lease
 token, never the secret.
 
-This page describes the working tree on `feat/agent-vault-v2-20261128`. Some of what follows is
-committed (broker host, owner IPC, MCP registration) and some is not yet committed (`vault/cli.rs`,
-the unified browser store, the per-session export in `pty.rs`, cloud secret migration, device sync,
-and remote leases). Code paths are cited so a reader can check each statement against the tree; a
-fresh checkout of the branch alone will not contain the uncommitted files.
-
 ## What runs where
 
 | Piece | Location |
 | --- | --- |
 | Broker host | `src-tauri/src/vault/broker_host.rs` (`VaultBrokerHost`, `VaultBrokerSlot`) |
 | Owner IPC dispatch | `src-tauri/src/vault/owner_ipc.rs` |
-| MCP registration | `src-tauri/src/vault/mcp_register.rs` |
+| MCP registration (shared vault + browser registrar) | `crates/ferryx-vault/src/mcp_register.rs`, `src-tauri/src/browser/agent/mcp_registration.rs` |
 | `ferryx-cli vault` family and `vault mcp` server | `src-tauri/src/vault/cli.rs`, `src-tauri/src/vault/cli/` |
-| Cloud provider secret migration | `src-tauri/src/vault/cloud_secrets.rs`, `src-tauri/src/cloud_host/secrets.rs` |
-| Multi-device enrollment and sync | `src-tauri/src/vault/device_sync/`, `src-tauri/src/remote/vault_sync_api.rs` |
-| Remote sealed leases | `src-tauri/src/vault/remote_lease.rs`, `src-tauri/src/vault/remote_service.rs` |
+| Cloud provider secret migration | `crates/ferryx-vault/src/cloud_secrets.rs`, `src-tauri/src/cloud_host/secrets.rs` |
+| Multi-device enrollment & causal MVR sync (`vaultSyncV1` + `vaultCausalV1`) | `crates/ferryx-vault/src/device_sync.rs`, `src-tauri/src/vault/auto_sync.rs`, `src-tauri/src/remote/vault_sync_api.rs` |
+| Encrypted account mailbox & unified machine removal | `src-tauri/src/vault/account_mailbox.rs` |
+| Synced agent policy (stricter-wins merge) | `src-tauri/src/vault/policy_sync.rs` |
+| Remote-attested approvals (`remoteApprovalV1`) | `src-tauri/src/vault/remote_approval.rs`, `src-tauri/src/ipc/remote_approval.rs` |
+| Remote sealed leases (`vaultRemoteLeaseV1`) | `src-tauri/src/vault/remote_lease.rs`, `src-tauri/src/vault/remote_service.rs` |
 | Session rendezvous export | `src-tauri/src/terminal/pty.rs` (`VaultSessionEnv`, `apply_vault_env`) |
 | Desktop commands | `src-tauri/src/ipc/vault_owner.rs`, `src-tauri/src/ipc/vault_mcp.rs` |
-| Approval card | `ui/src/components/VaultApprovalCard.tsx` |
-| Settings sections | `ui/src/components/settings/vault/` |
+| Approval card (local + remote) | `ui/src/components/VaultApprovalCard.tsx`, `ui/src/lib/remoteApprovals.ts` |
+| Settings & conflict resolution UI | `ui/src/components/settings/vault/`, `ui/src/components/settings/vault/VaultItemConflictPanel.tsx` |
 | Wire bridge | `ui/src/lib/vault.ts` |
 
 The broker is a single writer. `VaultBrokerHost::start` acquires `<home>/broker.lock` and holds
@@ -77,66 +74,116 @@ principal's grants.
 Presence is Touch ID or the login password on macOS (LocalAuthentication), Windows Hello on
 Windows, and polkit on Linux. There is no terminal yes/no fallback.
 
+## `ferryx-cli vault` commands
+
+`ferryx-cli` dispatches `vault` to `crate::vault::cli::run_vault_cli` (before paired-host prefix
+parsing). Running `ferryx-cli vault daemon` is refused with exit 2 because Ferryx hosts the
+broker inside `ferryx-cli --daemon`.
+
+### Agent commands (agent socket)
+
+```
+ferryx-cli vault status [--json]
+ferryx-cli vault whoami
+ferryx-cli vault list [--json]
+ferryx-cli vault request --item <id> --purpose <purpose> [--reason <text>] [--json]
+ferryx-cli vault exec --item <id> --env <VAR> --lease <token> --program <path> [--json]
+ferryx-cli vault http --item <id> --lease <token> --method <METHOD> --url <url> [--header <k:v>] [--body <text>] [--json]
+ferryx-cli vault leases [lease_id]
+```
+
+- `status` queries the agent socket first, enriches with `sync.status` when available
+  (`accountSyncEnabled`, `rotationPending`, `accountLastSync`, `accountPendingCount`, and
+  per-device `route`, `lastSync`, `pendingCount`), and falls back to daemon `VaultStatusV1` when
+  the broker is degraded.
+- `list` prints item metadata summaries only; it never returns secrets.
+- `exec` pins the executable path and SHA-256 (`PROGRAM_MISMATCH`, `PROGRAM_CHANGED`) and refuses
+  unapproved interpreters (`INTERPRETER_REFUSED`).
+- `http` injects the leased header only on allowed hosts, drops it on cross-origin redirects,
+  redacts echoed secrets from the response body, and refuses attempts to override the leased
+  header (`FORBIDDEN_HEADER_OVERRIDE`).
+
+### Owner commands (presence-gated via daemon `VaultOwnerV1`)
+
+```
+ferryx-cli vault init
+ferryx-cli vault add <kind> ...
+ferryx-cli vault edit <id> ...
+ferryx-cli vault rm <id>
+ferryx-cli vault reveal <id>
+ferryx-cli vault approvals [--watch]
+ferryx-cli vault approve <id>
+ferryx-cli vault reject <id>
+ferryx-cli vault revoke ...
+ferryx-cli vault policy <show|apply|check>
+ferryx-cli vault audit <tail|verify|stats>
+ferryx-cli vault import <kdbx|bitwarden>
+ferryx-cli vault import-env [<file>] [--cleanup] [--json]
+ferryx-cli vault devices
+ferryx-cli vault join begin --host <base-url> --token-stdin [--name <name>]
+ferryx-cli vault join confirm --code <XXX-XXX> --token-stdin
+ferryx-cli vault join status
+ferryx-cli vault join cancel
+```
+
+- `vault join` never accepts a bearer in argv (`--token` is refused with exit 2); supply it on
+  stdin (`--token-stdin`) or in `FERRYX_VAULT_JOIN_TOKEN`.
+- `vault import-env` migrates cloud provider keys from the plaintext env file into the vault
+  (never deleting the env file).
+
+### MCP server & registration commands
+
+```
+ferryx-cli mcp status [--json]
+ferryx-cli mcp register <claude|codex|opencode|mhc|--all> [--json]
+ferryx-cli mcp unregister <claude|codex|opencode|mhc|--all> [--json]
+
+ferryx-cli vault mcp
+ferryx-cli vault mcp list [--json]
+ferryx-cli vault mcp install <agent> [--json]
+ferryx-cli vault mcp uninstall <agent|--all> [--json]
+```
+
 ## Owner operations
 
 Dispatched through `VaultOwnerV1`:
 
 `approvals.list`, `approvals.decide`, `item.add`, `item.update`, `item.delete`, `reveal`,
-`import`, `policy.apply`, `policy.show`, `revoke`, `audit.tail`, `audit.verify`,
-`audit.stats`.
+`import`, `policy.apply`, `policy.show`, `revoke`, `audit.tail`, `audit.verify`, `audit.stats`.
 
-Three more are answered by the daemon itself, without a presence prompt, because they only edit
-agent configuration files and never touch a secret:
+Additional daemon-side owner methods in `src-tauri/src/vault/owner_ipc.rs`:
 
-- `mcp.list` returns per-agent registration state.
-- `mcp.set` takes `{ agent, enabled }` and registers or removes the `ferryx-vault` MCP server.
-  A missing boolean `enabled` is `INVALID_ARGUMENT`; an unknown agent name is
-  `AGENT_UNSUPPORTED`.
-- `mcp.install_detected` registers `ferryx-vault` for every detected agent at once and returns the
-  agents it `installed`, those `alreadyEnabled`, and those that `failed`.
-
-Three cloud verbs are Ferryx-only and dispatched in `owner_ipc` rather than forwarded to the pinned
-core (`dispatch_cloud_secrets`):
-
-- `cloud.migrate_secrets` reads the named env file (or the daemon default) and writes one
-  `api_key` item per provider, tagged `cloud-host`. It installs the internal policy rule beside the
-  existing policy instead of replacing it, and the env file is never deleted.
-- `cloud.provider_status` reports per-provider presence and requires presence, because it reads
-  values.
-- `cloud.set_secret` sets or clears one provider key.
-
-`status` is also answered by the daemon (`owner_ipc::dispatch`), reading readiness, device id,
-writer epoch and pending approvals straight from the broker, so `ferryx-cli vault status` and
-`ferryx-cli vault init` do not depend on an owner `status` handler in the pinned core.
+- **MCP registration (no presence prompt):** `mcp.list`, `mcp.set`, `mcp.install_detected`.
+- **Sync, policy sync, and conflict resolution:** `status`, `sync.status`, `sync.now`,
+  `items.restorable`, `policy.sync_status`, `remote_approvals.list`, `remote_approvals.decide`.
+- **Device enrollment & sync:** `device.list` / `devices` / `devices.list`,
+  `devices.pending_joins`, `device.join`, `device.approve` / `devices.approve_join`,
+  `device.reject`, `device.remove` / `devices.remove`, `device.sync_snapshot`, `device.sync_apply`,
+  `device.introduction`, `device.introduce`, `browser_sync.seal_key`, `browser_sync.unseal_key`.
+- **Paired/legacy joiner:** `join.status`, `join.cancel`, `join.begin_paired`,
+  `join.confirm_paired`, `join.pending_hosts`, `join.confirm`.
+- **Cloud provider secrets (`dispatch_cloud_secrets`):** `cloud.migrate_secrets`,
+  `cloud.provider_status`, `cloud.set_secret`, `cloud.provider_secret`, `cloud.run_secret`.
+- **Remote exec pins:** `remote.pins.list`, `remote.pins.upsert`, `remote.pins.remove`,
+  `remote.pins.digest`.
 
 ## MCP registration
 
-Registration is started by the user, per agent, and reversible. Starting the daemon or the vault
-broker never writes an agent config. The user registers one agent (its toggle in settings, or
-`ferryx-cli vault mcp install <agent>`) or all detected agents at once (the install button in
-settings, owner `mcp.install_detected`). The latter runs `mcp_register::auto_register`, which
-registers `ferryx-vault` for every supported agent that:
+Registration is always explicit, user-started, and reversible. Starting the daemon, starting the
+vault broker, or running `ferryx-cli up` never writes an agent config automatically (`ferryx-cli
+up` only prints `ferryx-cli mcp register <claude|codex|opencode|mhc|--all>` as an optional next
+step).
 
-- is installed: its MCP config file exists, its config directory exists (`~/.claude` for
-  `claude`, the config file's directory for the others), or its CLI (`claude`, `codex`,
-  `opencode`, `mhc`) is on `PATH`;
-- is not opted out;
-- has no `ferryx-vault` entry yet. An existing Ferryx-owned entry is left as is, and an entry the
-  user edited is never touched.
+- **Unified registration (`ferryx-cli mcp register|unregister|status`):** registers or removes
+  BOTH `ferryx-browser` (`ferryx-cli browser mcp`) and `ferryx-vault` (`ferryx-cli vault mcp`)
+  together through the single `crates/ferryx-vault/src/mcp_register` registrar.
+- **Vault-only registration:** Settings > Vault toggles (`cmd_vault_mcp_set`, `mcp.set`),
+  `mcp.install_detected` (`mcp_register::auto_register`), or `ferryx-cli vault mcp install|uninstall`.
 
-Running it again is idempotent.
-
-Turning an agent off in settings (`cmd_vault_mcp_set` / owner `mcp.set` with `enabled: false`) or
-running `ferryx-cli vault mcp uninstall <agent|--all>` removes the entry and adds the agent to the
-opt-out set in `<vault home>/mcp-auto.json` (`{"optedOut":["codex"]}`, written atomically).
-Turning it back on, or `ferryx-cli vault mcp install <agent>`, removes it from the set. A missing
-or corrupt opt-out file reads as an empty set, with a warning for the corrupt case. `mcp.list`
-reports the set per row as `autoOptedOut`.
-
-Earlier builds registered `mhc` in `~/.maho/agent/mcp.json`. While `mhc` is not registered in its
-current file, `mcp.list` names an old file that still holds a Ferryx-owned entry as
-`legacyConfigPath`, and settings offers to remove it. Uninstalling always cleans that file too; a
-failure there is only logged.
+Turning an agent off in settings or uninstalling `ferryx-vault` adds the agent to the opt-out set
+in `<vault home>/mcp-auto.json` (`{"optedOut":["codex"]}`); installing/registering clears it.
+Earlier builds registered `mhc` in `~/.maho/agent/mcp.json`; `mcp.list` surfaces any remaining
+Ferryx-owned entry as `legacyConfigPath`, and uninstalling cleans it too.
 
 | Agent | Config file | Format |
 | --- | --- | --- |
@@ -145,39 +192,162 @@ failure there is only logged.
 | `opencode` | `$XDG_CONFIG_HOME/opencode/opencode.json` | `mcp` JSON with `type: "local"` |
 | `mhc` | resolved by `resolve_mhc_config_path` | `mcpServers` JSON |
 
-The entry is named `ferryx-vault` and runs `ferryx-cli` with the arguments `vault mcp`. On this
-branch `ferryx-cli` dispatches `vault` to `crate::vault::cli::run_vault_cli`, so a registered
-entry starts the stdio MCP server from the same binary the pane already runs.
+Safety rules enforced on every write:
 
-Safety rules the implementation enforces:
+- Existing files are copied verbatim to `<file>.ferryx-backup-<ts>` before any edit.
+- Sibling servers and unrelated settings are preserved byte-for-byte.
+- A user-edited `ferryx-vault` or `ferryx-browser` entry is never overwritten (`NAME_TAKEN`) and
+  never removed on uninstall.
+- `claude` and `codex` use the vendor CLI (`claude mcp add`, `codex mcp add`) only when creating
+  a new config file; existing files are spliced in place so comments and layout stay intact.
 
-- The existing file is copied verbatim to `<file>.ferryx-backup-<ts>` before any write.
-- Sibling servers such as `mahord` and unrelated settings are preserved.
-- An existing `ferryx-vault` entry that the user edited is neither overwritten (`NAME_TAKEN`)
-  nor removed on uninstall.
-- An entry counts as Ferryx-owned only when it matches the exact Ferryx shape, with any
-  `ferryx-cli` executable path, so staged-generation upgrades stay recognized.
-- `claude` and `codex` registration uses the vendor CLI (`claude mcp add`, `codex mcp add`)
-  when it is available, and falls back to a merged config write otherwise.
+## Multi-device enrollment, causal MVR sync, and conflict resolution
 
-## Handover and shutdown
+Pairing a machine is the only step for paired hosts (`src-tauri/src/vault/auto_sync.rs`): for
+each online paired host with a machine `Control` grant, the daemon auto-enrolls via
+`POST /api/v1/vault/join/auto` (audited with approver `machine_pairing`), exchanges signed device
+registries (`GET /api/v1/vault/devices/introduction`, `POST /api/v1/vault/devices/introduce`),
+and syncs every 20 s and after every owner write (with per-host exponential backoff up to 10 min).
+The SAS code-confirmed path (`ferryx-cli vault join`, `SAS_MISMATCH`, `SAS_NOT_CONFIRMED`,
+`JOIN_PENDING`) remains for hosts reached by URL and bearer.
+
+### Causal MVR sync (`vaultCausalV1`)
+
+Devices advertise both `vaultSyncV1` and `vaultCausalV1` (`crates/ferryx-vault/src/device_sync.rs`):
+
+- **No silent drops on concurrent edits.** `keyferryx_core::store` tracks causal ancestors per
+  item and keeps concurrent conflicting writes as a multi-value register (MVR, `MergeApplyOutcome`)
+  instead of silently discarding one edit by wall clock.
+- **Sealed tombstones and restorable deletes.** Deletes carry causal tombstones so a concurrent
+  edit vs delete stays visible, and deleted items with restorable heads appear via
+  `items.restorable`.
+- **Parked undecryptable records.** If a device receives a record sealed before it was enrolled
+  (so it cannot decrypt yet), it parks the signed ciphertext intact (up to `MAX_DEVICES` per item)
+  and relays it untouched until an enrolled device that can decrypt re-seals it to all active
+  devices.
+- **Backward compatibility.** When talking to a peer that lacks `vaultCausalV1`,
+  `build_sync_batches_for_peer(..., false)` omits causal tombstone fields so older builds verify
+  the legacy signature cleanly.
+- **Explicit conflict resolution.** Settings > Vault (`VaultItemConflictPanel.tsx`) surfaces
+  concurrent versions and restorable deletes so the owner picks or merges the winning version
+  after OS presence confirmation.
+
+## Encrypted account mailbox sync
+
+`src-tauri/src/vault/account_mailbox.rs` complements direct 20 s paired-host sync so machines do
+not need to be online at the same time. It rides the `ferryx-account` sync store's `vault`
+collection (independent 32 MiB default quota, `FERRYX_VAULT_SYNC_QUOTA_BYTES`; see
+[SYNC.md](../browser/SYNC.md)):
+
+- **Explicit preference (`vault.accountSync`).** Persisted in `<vault home>/account-sync.json`.
+  Non-secret sync health (`accountSyncEnabled`, `accountLastSync`, `accountPendingCount`,
+  `rotationPending`, per-device `route`, `lastSync`, `pendingCount`) is persisted in
+  `<vault home>/account-sync-telemetry.json` and reported by `sync.status` and
+  `ferryx-cli vault status [--json]`.
+- **Double sealing & blind record IDs.** Every signed, age-sealed `SyncItemRecord`,
+  `VaultDeviceIntroV1`, or `SealedVaultPolicyRecord` is wrapped in a `VaultMailboxEnvelope` and
+  encrypted a second time with the account's `SyncKey` (`XChaCha20-Poly1305` bound to AAD
+  `("vault", record_id, server_version)`). Record IDs are domain-separated `HMAC-SHA256(sync_key,
+  ...)` tags (`ferryx-vault-item-id-v1\0`, `ferryx-vault-device-id-v1\0device\0`,
+  `ferryx-vault-chunk-id-v1\0chunk\0`, `ferryx-vault-policy-id-v1\0policy\0`), hiding item IDs,
+  device IDs, versions, titles, and secrets from the account server. Plaintext items, titles,
+  private keys, and audit logs are never uploaded.
+- **Chunking (> 56 KiB).** Envelopes exceeding `VAULT_INLINE_ENVELOPE_MAX_BYTES` (56 KiB) split
+  into immutable content-addressed 36 KiB plaintext chunks (`VAULT_CHUNK_PLAINTEXT_BYTES`, up to
+  512 chunks) written ahead of a manifest record and verified by SHA-256 on reassembly.
+- **Recipient self-healing.** Envelopes record `recipientDeviceIds` inside the outer ciphertext.
+  Any device that can decrypt an item re-seals it whenever an active enrolled device is missing or
+  a revoked device is still listed; devices that cannot decrypt park the record safely.
+
+### Unified machine removal and key rotation
+
+Removing a synced machine runs a crash-safe, persisted 5-step state machine
+(`<vault home>/removal-rotation.json`) covering both vault and browser sync:
+
+1. `PullAndMerge` — pull latest state before revoking.
+2. `RevokeLocally` — revoke the device and its leases in the local vault store.
+3. `VaultRekey` — re-seal every live vault item only to remaining active devices.
+4. `RotateSyncKey` — apply all known revocations, rotate the account sync key
+   (`PUT /api/account/v1/sync/key`, changing the recovery secret), and seal the new key only to
+   active unrevoked vault devices.
+5. `ReuploadAll` -> `Done` — re-upload active browser and vault records under the new key.
+
+If the account server is unreachable, steps 2 and 3 still finish immediately locally while
+`rotationPending` is surfaced in `vault status` and the Vault UI and retried automatically once
+the server returns.
+
+## Remote-attested approvals from another machine (`remoteApprovalV1`)
+
+`src-tauri/src/vault/remote_approval.rs` allows pending vault approvals (and high-risk headless
+browser approvals via `RemoteBrowserApprovalHook`) on a headless machine to be answered from
+another online same-account machine running the Ferryx desktop app:
+
+- **Offer and resolution.** The target emits `remoteApprovalOffered` (and
+  `remoteApprovalResolved` once decided or expired so cards on other machines close) over the
+  authenticated Machine + Control paired channel. Offers carry a target-issued single-use 32-byte
+  nonce, a request digest, and a 120 s lifetime (`REMOTE_APPROVAL_TTL_SECS`).
+- **Signed attestation.** Approving runs OS presence on the approving desktop machine and signs an
+  Ed25519 envelope over `ferryx-remote-approval-decision-v1\0` (plus a `keyferryx-core`
+  `RemoteAttestation` for vault approvals) binding target device id, approval id, request digest,
+  nonce, decision (`approve`/`deny`, `interpreterApproved`, `ttl`), expiry, and signer device id,
+  posted to `POST /api/v1/vault/approvals/{approval_id}/decide`. Denying requires no local OS
+  presence.
+- **Strict local-only boundary.** `reveal`, export, device approval, policy changes, and removing
+  a device NEVER accept remote attestation and are refused with `APPROVAL_ACTION_LOCAL_ONLY`.
+- **Audited typed refusals.** Every verification failure is audited and returned with a stable
+  code: `APPROVAL_NONCE_REPLAYED`, `APPROVAL_WRONG_TARGET`, `APPROVAL_DIGEST_MISMATCH`,
+  `APPROVAL_SIGNER_REVOKED`, `APPROVAL_EXPIRED`, `APPROVAL_SELF_SIGNED`,
+  `APPROVAL_ALREADY_DECIDED`, `APPROVAL_ACTION_LOCAL_ONLY`, `APPROVAL_FORBIDDEN_TRANSPORT`,
+  `APPROVAL_SIGNATURE_INVALID`, `APPROVAL_NOT_FOUND`, `APPROVAL_INVALID_REQUEST`,
+  `APPROVAL_INTERPRETER_REFUSED`, `APPROVAL_INVALID_TTL`, `APPROVAL_PRESENCE_DENIED`.
+
+## Synced agent policy (stricter-wins merge)
+
+`src-tauri/src/vault/policy_sync.rs` syncs portable owner policy across active vault devices as
+one signed, age-sealed `SealedVaultPolicyRecord` carried in `VaultMailboxEnvelope::Policy` and
+over direct paired-host HTTP (`GET`/`POST /api/v1/vault/policy`):
+
+- **Active-device signer check.** A remote policy applies only when its Ed25519 signature over
+  `ferryx-vault-policy-sync-v1\0` verifies against an enrolled, unrevoked vault device in
+  `store.devices`. Updates from removed, revoked, or unknown devices or with invalid signatures
+  are refused (`POLICY_UNTRUSTED_SIGNER`, `POLICY_BAD_SIGNATURE`) and surfaced via
+  `policy.sync_status`.
+- **Local-only exclusions.** Rules bound to one machine's sessions or local paths, and the
+  internal cloud rule (`ferryx:internal:cloud_host`), are stripped on export, ignored on import,
+  and re-attached locally on apply. Leases, session tokens, principals, and audit logs never leave
+  the machine.
+- **Stricter-wins concurrent merge.** Concurrent edits to matching `(principal, machine, item,
+  purpose)` rules merge via a commutative, associative, idempotent join-semilattice:
+  `deny > ask > allow`, shorter TTL wins, smaller `max_uses` wins, and `deny`/`ask` rules are
+  ordered ahead of `allow` rules so an `allow` never loosens a concurrent `deny` or `ask`.
+  Tightened rules are surfaced as `PolicySyncMergeNotice` entries in Settings > Vault > Policy.
+- **Broker boundary.** Remote policy applies exclusively through `Broker::apply_synced_policy`
+  (locally re-signed, live policy updated, signed audit entry written) and is never exposed through
+  `dispatch_owner` or the agent socket.
+
+## Remote sealed leases (`vaultRemoteLeaseV1`)
+
+`src-tauri/src/vault/remote_lease.rs` keeps the vault off a remote machine entirely. The
+vault-owning master evaluates policy and obtains broker-side presence, then seals one time-bounded
+lease plus its value to the remote machine's X25519 attach public key over `sealed_offer`; the
+remote holds unsealed grants only in `Zeroizing` memory and honours `VaultRevokeV1` immediately.
+`Purpose::Http` is refused for remote delivery (`HTTP_EXECUTED_ON_MASTER_ONLY`), so header
+injection never leaves the master.
+
+## Handover, shutdown, and operator controls
 
 `drain_for_handover` clears readiness first, so `vaultBrokerV1` stops advertising before the
 socket closes, then stops accepting new agent connections, drains in-flight requests bounded at
 `DRAIN_TIMEOUT` (5 s), flushes leases and the audit chain, and drops the writer guard. It is
-idempotent. `stop` delegates to it.
-
-`restart_after_abort` re-acquires `broker.lock` after an aborted handover, clears the degraded
-status, and restores readiness and `vaultBrokerV1`. It is a no-op while the broker is ready.
-
-## Operator controls
+idempotent. `stop` delegates to it. `restart_after_abort` re-acquires `broker.lock` after an
+aborted handover and restores `vaultBrokerV1`.
 
 - `FERRYX_DISABLE_VAULT_BROKER` (any value other than `0`) stops this process from starting the
   broker.
 - In test builds the broker starts only when `FERRYX_VAULT_HOME` is set, so a test cannot take
   a developer's real vault.
 - `KEYFERRYX_ALLOW_FILE_IDENTITY=1` permits the keyferryx file identity fallback on Linux hosts
-  without a Secret Service. It is a test and CI affordance, not a recommended default.
+  without a Secret Service (test/CI affordance, not recommended for production).
 
 ## Security boundary
 
@@ -185,13 +355,14 @@ The device identity and the vault plaintext exist only inside the broker process
 runs under the same OS user and can read the user's files, so the boundary is not "the agent
 cannot read files". It is: no secret value is ever placed in an agent-controlled channel
 except inside a pinned exec child, and no owner operation completes without a fresh OS presence
-decision that the broker itself obtains.
+decision that the broker itself obtains (or a verified `remoteApprovalV1` attestation for
+non-local-only approvals).
 
 For browser fills, the daemon verifies the GUI before forwarding authorization metadata, and
 the GUI verifies the daemon against its live owner record. Windows keeps the loopback TCP
 transport and attributes each established peer through GetExtendedTcpTable, checks the token
 user SID, and verifies the GUI executable against this build or its published pid/start/image.
-Missing or unreadable peer facts fail closed. The GUI publishes browser.port.gui in the
+Missing or unreadable peer facts fail closed. The GUI publishes `browser.port.gui` in the
 per-user runtime directory and does not broaden its inherited ACL.
 
 Known residuals:
@@ -203,57 +374,9 @@ Known residuals:
 - An agent that can drive the GUI still cannot pass the OS presence prompt, but it can read
   whatever the owner chooses to show on screen.
 
-## Multi-device enrollment and sync
-
-Pairing a machine is the only step. `src-tauri/src/vault/auto_sync.rs` runs in every daemon that
-owns a broker: for each paired host with a machine `Control` grant that is online, it enrolls this
-vault there and keeps the two in sync. Status per host is `sync.status` (the Devices panel);
-`sync.now` runs a round immediately.
-
-- **Enrollment** is `POST /api/v1/vault/join/auto`. The host enrolls the caller's device with no
-  code and no presence prompt (a headless host could not show one): the machine `Control` grant the
-  owner approved at pairing time is the trust anchor, and it already lets the caller run commands
-  on that host. The caller then binds the host's device through the same `joiner::complete_join`
-  the code path uses (pull the host snapshot, push its own). An empty vault answers with one signed,
-  empty batch, so it can be joined. The enrollment is audited with approver `machine_pairing`.
-  `auto_enroll_paired_device` is not an owner-socket method, so a same-user process cannot reach it
-  through `VaultOwnerV1`.
-- **Device introductions** (`GET /api/v1/vault/devices/introduction`,
-  `POST /api/v1/vault/devices/introduce`) exchange each side's signed device registry. The receiver
-  accepts one only from an active device whose key verifies the signature. New active devices are
-  enrolled and every live item is re-sealed, revocations are applied with the same lease revocation
-  and rekey as an owner removal, and a device revoked locally stays revoked. This is what lets an
-  item written on one machine be sealed to, relayed to and accepted by every other machine.
-- **Sync** pulls the host snapshot and merges it, then pushes this vault's snapshot when its item
-  set changed. A round runs every 20 s and after every owner write; a failing host backs off up to
-  10 minutes on its own. A record whose writer is not an active device here is skipped (counted in
-  `MergeResult.skipped`) instead of failing the batch.
-- Removing a host's device in the Devices panel is final for that pairing: the host is not enrolled
-  again until it is paired anew. A host that answers with a different vault (reinstalled) is
-  enrolled again on the next round.
-- The code-confirmed path (`device.join` / `device.approve`, `ferryx-cli vault join`) remains for a
-  host reached by URL and bearer rather than through pairing. There the host derives the six-digit
-  code from the stored pending join and compares it with what the user confirmed (`SAS_MISMATCH`,
-  `SAS_NOT_CONFIRMED`), and a second device cannot replace a pending join (`JOIN_PENDING`).
-- The host cannot remove its own device row.
-
-## Remote sealed leases
-
-`vaultRemoteLeaseV1` (`src-tauri/src/vault/remote_lease.rs`) keeps the vault off a remote machine
-entirely. The vault-owning master evaluates policy and obtains broker-side presence, then seals one
-time-bounded lease plus its value to the remote machine's X25519 attach public key over
-`sealed_offer`; the remote holds unsealed grants only in `Zeroizing` memory and honours
-`VaultRevokeV1` immediately. `Purpose::Http` is refused for remote delivery
-(`HTTP_EXECUTED_ON_MASTER_ONLY`), so header injection never leaves the master.
-
-## What this page does not cover
-
-The pinned `keyferryx` core still has no socket-reachable `status` or `policy.check` handler.
-Ferryx answers `status` in `owner_ipc::dispatch`, and answers the bare `devices` method the pinned
-CLI sends for `ferryx-cli vault devices` with the active device list (the same rows as
-`devices.list`).
-
 ## Related
 
+- [SYNC.md](../browser/SYNC.md) for the encrypted account store and browser sync.
 - [PASSWORD_VAULT.md](../browser/PASSWORD_VAULT.md) for the browser login store.
+- [REMOTE_LEASE_THREAT_MODEL.md](./REMOTE_LEASE_THREAT_MODEL.md) for `vaultRemoteLeaseV1`.
 - `keyferryx` `THREAT_MODEL.md` for the full threat model of the core library.

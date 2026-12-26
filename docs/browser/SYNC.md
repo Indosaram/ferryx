@@ -1,45 +1,58 @@
 # Browser sync
 
-Bookmarks (with folders), history, open Spaces and tabs, and browser settings sync between a user's
-devices end-to-end encrypted. The account service stores ciphertext it cannot read. Saved passwords
-sync through the vault's own device sync, not through this system. Cookies and extensions do not sync.
+Shared profiles, Spaces, pinned folders, shared tabs, bookmarks (with folders), history, and
+browser settings sync between a user's devices end-to-end encrypted. The account service stores
+per-object ciphertext it cannot read. Saved passwords and agent secrets sync through the vault's
+paired-host sync and encrypted account mailbox (`vault` collection, see
+[AGENT_VAULT.md](../vault/AGENT_VAULT.md#encrypted-account-mailbox-sync)). Private profiles,
+private tabs, cookies, site data, and extensions never sync.
 
 | Part | Where |
 | --- | --- |
-| Record encryption, recovery secret | `src-tauri/src/browser/sync/crypto.rs` |
-| Record shapes, merge rules | `src-tauri/src/browser/sync/model.rs`, `merge.rs` |
+| Record encryption, recovery secret | `crates/ferryx-browser/src/browser/sync/crypto.rs` |
+| Hybrid logical clock, fractional index | `crates/ferryx-browser/src/browser/sync/hlc.rs`, `rank.rs` |
+| Record shapes, merge rules, shared CRDT merge | `crates/ferryx-browser/src/browser/sync/model.rs`, `merge.rs`, `shared_merge.rs` |
 | One sync cycle | `src-tauri/src/browser/sync/engine.rs` |
 | Turning sync on, key sharing, recovery, reset | `src-tauri/src/browser/sync/keys.rs` |
-| Per-device state (cursor, mirror, settings, tabs) | `src-tauri/src/browser/sync/state.rs` |
+| Per-device state (cursor, mirror, settings, clocks) | `crates/ferryx-browser/src/browser/sync/state.rs` |
+| Daemon-owned shared browser registry (`registry.sqlite`) | `src-tauri/src/daemon/browser_registry.rs` (`browserRegistryV1`) |
+| Daemon-owned sync loop and `BrowserLibrary` (`browserSyncV1`) | `src-tauri/src/daemon/browser_sync.rs` |
+| CLI for daemon-owned sync | `src-tauri/src/cli/browser_sync.rs` (`ferryx-cli browser sync`) |
 | Account service client, vault broker, key slot | `src-tauri/src/browser/sync/transport.rs` |
-| Sealed key copies between vault devices | `src-tauri/src/vault/browser_sync_keys.rs` (owner methods `browser_sync.seal_key` / `browser_sync.unseal_key`) |
-| Server routes and storage | `src-tauri/src/account/browser_sync.rs`, schema v5 in `account/store_sqlite/schema.rs` |
-| Tauri commands, background loop | `src-tauri/src/ipc/browser_sync.rs` |
-| UI bridge, Settings > Browser > Sync | `ui/src/lib/browserSync.ts`, `ui/src/components/settings/BrowserSyncGroup.tsx` |
+| Sealed key copies between vault devices | `crates/ferryx-vault/src/browser_sync_keys.rs` (owner methods `browser_sync.seal_key` / `browser_sync.unseal_key`) |
+| Server routes, long-poll, and storage | `src-tauri/src/account/browser_sync.rs`, schema v5 in `account/store_sqlite/schema.rs` |
+| Desktop Tauri bridge | `src-tauri/src/ipc/browser_registry.rs`, `src-tauri/src/ipc/browser_sync.rs` |
+| UI registry model, sync bridge, Settings > Browser > Sync | `ui/src/lib/browserRegistryModel.ts`, `ui/src/lib/browserRegistry.ts`, `ui/src/lib/browserSync.ts`, `ui/src/components/settings/BrowserSyncGroup.tsx` |
 
 ## What syncs
 
-| Data | Local store | Synced as | Merge |
+| Data | Local store | Synced collection | Merge |
 | --- | --- | --- | --- |
-| Bookmarks and folders | `<app data>/browser/bookmarks.json` (store version 2) | One record per bookmark or folder, keyed by its GUID | Last writer wins per record by `(updatedAt, deviceId)`. A move is an edit of `parentId`/`position`. Deletes are tombstones. Then the tree is repaired (below) |
-| History | `<app data>/browser/history.sqlite` (schema version 1) | One record per URL (GUID derived from the URL, so every device names a URL alike) and one per cleared time range | Visits are unioned and capped at the newest 50 per URL. A URL tombstone deletes visits at or before it; a cleared range deletes the visits inside it. The title follows the newer record |
-| Open Spaces and tabs | Maho sidebar state (`ui/src/state/browserStore.ts`), published to `state.sqlite` | One record per device: its Spaces and their web tabs | Not merged. Each device writes only its own record; Settings > Browser > Sync lists other devices' tabs and opens one in a new tab |
-| Browser settings | `localStorage` `ferryx.settings.browser`, clocks in `state.sqlite` | One record per setting key | Last writer wins per key |
-| Saved passwords | The vault (`vault::device_sync`) | Vault items, sealed to each approved vault device | The vault's own merge. See [AGENT_VAULT.md](../vault/AGENT_VAULT.md#multi-device-enrollment-and-sync) |
+| Shared profiles | `<data>/browser/registry.sqlite` (`profiles` + device-local `profile_dirs`) | `profiles` (one record per profile id) | HLC LWW per profile + base-62 fractional `rank`. Built-in `"default"` is protected; private profiles are never stored or synced |
+| Shared Spaces | `<data>/browser/registry.sqlite` (`spaces`) | `spaces` (one record per Space id) | HLC LWW per Space + base-62 fractional `rank`. Built-in `"space-default"` is protected |
+| Shared pinned folders | `<data>/browser/registry.sqlite` (`folders`) | `folders` (one record per folder id) | HLC LWW per folder + base-62 fractional `rank`; missing parents and parent cycles project to top-level at read time |
+| Shared tabs | `<data>/browser/registry.sqlite` (`shared_tabs` + device-local `instances`) | `sharedTabs` (one record per `tabId`) | Independent HLC LWW registers for placement (`placementStamp`) and content (`contentStamp`); closing sets a final `closedStamp` tombstone |
+| Bookmarks and folders | `<data>/browser/bookmarks.json` (store version 2) | `bookmarks` (one record per GUID) | Last writer wins per record by `(updatedAt, deviceId)`. Deletes are tombstones (90-day TTL), followed by deterministic tree repair |
+| History | `<data>/browser/history.sqlite` (schema version 1) | `history` (one record per URL GUID + cleared ranges) | Visits are unioned and capped at the newest 50 per URL. Tombstones and cleared ranges delete visits at or inside them; 90-day / 5,000-URL upload window |
+| Legacy per-device open tabs | `state.sqlite` | `tabs` (one record per device) | Kept for backward compatibility with older clients; each device writes only its own record |
+| Browser settings | `localStorage` `ferryx.settings.browser`, clocks in `state.sqlite` | `settings` (one record per setting key) | Last writer wins per key (clock 0 for unchanged defaults) |
+| Saved passwords & agent secrets | The vault (`<vault home>/vault.db`) | Paired-host sync + `vault` collection (double-sealed, blind IDs) | Causal multi-value register (MVR) with explicit conflict resolution. See [AGENT_VAULT.md](../vault/AGENT_VAULT.md#encrypted-account-mailbox-sync) |
 
 Not synced, and why:
 
 - **Cookies and site data.** They are opaque engine stores (the system webview's data store, or the
-  Chromium profile under `<app data>/browser-cef/<profile>`) with no stable ids or clocks, they are
-  bound to the engine and OS that wrote them, and a synced session cookie is a credential that would
-  outlive the device it was issued to. Each device signs in on its own.
+  Chromium profile under `<data>/browser-cef/<profile>`) bound to the engine and OS that wrote
+  them, and a synced session cookie is a credential that would outlive the device it was issued to.
+  Each device signs in on its own (while a single machine's desktop app and headless daemon share
+  named Chromium profiles through `<profile dir>/ferryx-owner.lock`).
 - **Extensions.** Install state belongs to Chromium's profile (`Default/Extensions`, `Preferences`)
-  and differs per engine and OS. Syncing extension ids to suggest installs is possible later.
-- **Profiles, the default profile, scroll positions, downloads.** A profile's data directory exists
-  only on the device that made it; scroll positions and the downloads registry are device-local.
-- **Private tabs** are never recorded in history and never published as tabs.
-- Only `http`/`https` tabs are published; bookmarks may also hold `file://` URLs. A remote record
-  with any other scheme (for example `javascript:`) is ignored.
+  and differs per engine and OS.
+- **Private profiles and private tabs** are never stored in `registry.sqlite`, never recorded in
+  history, and never uploaded.
+- **Local profile directories, downloads, and live runtime instances** stay device-local in
+  `profile_dirs` and `instances` inside `registry.sqlite`.
+- Only `http://` and `https://` URLs sync in `sharedTabs` (and `tabs`); bookmarks may also hold
+  `file://` URLs. Any other scheme (such as `javascript:`) is rejected at validation time.
 
 Synced settings: `homePage`, `searchEngine`, `defaultZoom`, `restoreTabsOnLaunch`,
 `rememberBrowsingHistory`, `openLinksInBuiltInBrowser`, `linkClickTarget`, `modifierClickTarget`,
@@ -49,60 +62,144 @@ Synced settings: `homePage`, `searchEngine`, `defaultZoom`, `restoreTabsOnLaunch
 from its default has clock 0, so a fresh device never overrides the account's settings with its
 defaults.
 
-## Data model and migrations
+## Shared browser CRDT model (HLC + fractional index)
 
-Every record carries a stable id, `updatedAt` (ms), the writing `deviceId`, and a delete is a
-tombstone. On disk an empty `deviceId` means "this device", so local edits never need the sync device
-id; sync fills it in on upload and clears it again on apply.
+Shared `profiles`, `spaces`, `folders`, and `sharedTabs` records converge to bit-for-bit identical
+state regardless of delivery order (`crates/ferryx-browser/src/browser/sync/shared_merge.rs`):
 
-- **Bookmarks, store version 1 -> 2.** Folders and bookmarks gain `updatedAt` and `deviceId`;
-  `tombstones` is added. A version-1 file loads unchanged and gets `updatedAt = createdAt`; nothing
-  is dropped, and the next save writes version 2. Every edit, move (only the records whose parent or
-  position actually changed) and delete stamps `updatedAt`; deleting a folder tombstones it and
-  everything inside it. Tombstones older than 90 days are dropped on save. Sibling order breaks a
-  position tie by id, so every device shows the same order.
-- **History, schema version 0 -> 1.** `urls` gains `guid`, `updated_at`, `device_id` (backfilled from
-  each row in one transaction, so a failure leaves version 0), plus `tombstones` and
-  `cleared_ranges` tables. `delete_url` leaves a tombstone, `clear_range` and `clear_all` leave a
-  cleared range. Markers older than the 90-day upload window are pruned after each cycle.
-- **Account store, schema version 4 -> 5.** Adds `sync_accounts`, `sync_records`, `sync_devices`,
-  all cascading from `users`, so deleting an account deletes its sync data. A read-only standby does
-  not migrate; the sync routes answer `503 SYNC_UNAVAILABLE` there until it is promoted.
+- **Hybrid logical clock (`hlc.rs`).** Each device persists an `HlcClock` in `registry.sqlite`
+  (`meta["hlc"]`). Every mutation stamps `(wallMs, counter, deviceId)` strictly above both the
+  local clock and the register it modifies, so a peer with a fast clock cannot freeze an object.
+  Incoming remote stamps advance the local clock at most `MAX_CLOCK_DRIFT_MS` (24 hours) past
+  `now_ms`, bounding clock contagion.
+- **Base-62 fractional indexing (`rank.rs`).** Ordering uses canonical ASCII strings over
+  `0-9`, `A-Z`, `a-z` (never ending with `'0'`, max 1,024 bytes, initial midpoint `'V'`), so a
+  move or insert between siblings never renumbers other records. Concurrent equal ranks break ties
+  deterministically by record id.
+- **Split registers on `SharedTabRecord`.** Placement (`spaceId`, `profileId`, `section`,
+  `folderId`, `rank`) is governed by `placementStamp`, while page content (`url`, `title`,
+  `faviconUrl`, `engineHint`, `pageState`, `extra`) is governed by `contentStamp`. Moving a tab on
+  one machine while navigating it on another preserves both changes.
+- **Unstamped read-time repairs (`project_shared_browser`).** Repairs are pure deterministic
+  projections at read time and are never written back as edits:
+  - Favorites past `MAX_FAVORITES` (12) overflow into `pinned`.
+  - Tabs and folders pointing at a deleted Space project to the first remaining Space.
+  - Tabs pointing at a deleted folder clear `folderId`.
+  - Folders with missing parents or parent cycles read as top-level folders.
+  - Spaces pointing at a deleted profile read as profile `"default"`.
+- **180-day tombstones and stale offline pull.** Tombstones for shared profiles, Spaces, folders,
+  and tabs are kept for 180 days (`SHARED_TOMBSTONE_TTL_MS`). A device offline longer than 180 days
+  (`OFFLINE_FULL_PULL_THRESHOLD_MS`) runs `reconcile_after_stale_offline_pull`: it pulls the full
+  remote state and uploads only local edits made after `last_sync_at`, so expired tombstones are
+  never resurrected.
 
-## Encryption
+### Sleep/wake, localhost, and protected-close rules
+
+- **Sleep and wake (`instances`).** Synced tabs live in `registry.sqlite` on every machine, while
+  live webview/Chromium runtimes are tracked in the device-only `instances(tab_id, browser_id,
+  owner, state, ...)` table (`owner`: `"desktop"` or `"headless"`, `state`: `"asleep"` or
+  `"live"`). Tabs arriving from another machine start `"asleep"` on this machine (no webview or
+  engine memory allocated) and wake to `"live"` when clicked or claimed by an agent. Unloading /
+  sleeping a tab drops only its local runtime instance and leaves the shared tab open everywhere.
+- **Localhost (`originMachineId`).** Every `SharedTabRecord` carries `originMachineId` (and
+  optional `originWorkspaceKey`), preserving which machine opened a `localhost` / loopback tab and
+  preventing first-sync deduplication from collapsing two machines' `http://localhost:...` tabs
+  together.
+- **Protected records and final tab close.** Built-in `"default"` profile and `"space-default"`
+  Space cannot be deleted (`PROTECTED_RECORD`). Closing a shared tab sets a final `closedStamp`
+  tombstone that beats any placement or content stamp across every device; reopening a closed tab
+  always allocates a fresh `tabId`, so stale edits cannot revive a closed tab (`TAB_CLOSED`).
+
+### One-time migration and first-sync name merge
+
+- **One-time desktop import (`prepareLocalRegistryImport`).** On first launch against a
+  `browserRegistryV1` daemon, the desktop exports pre-sync `localStorage`
+  (`ferryx.browser.store:v1` + `ferryx.settings.browser`) into one deterministic, idempotent
+  `ImportSnapshot` recorded under `meta["import_done:<seed>"]`. Private tabs and archive entries
+  are stripped before saving the sanitized backup (`ferryx.browser.store:pre-sync-v1`), and
+  existing Chromium profile folder names are preserved in `profile_dirs(profile_id, dir_id)`
+  without moving or deleting any directory.
+- **First-sync reconciliation (`reconcile_first_sync`).** When a device merges with an existing
+  account for the first time:
+  1. Duplicate local profiles that each own a local directory on this machine are disambiguated by
+     numbering (`disambiguate_local_duplicate_profiles`) so no local cookie jar is silently merged.
+  2. Remaining profiles, Spaces, and folders with matching trimmed case-insensitive names merge
+     deterministically (lowest id wins, remapping child references and `profile_dirs`).
+  3. Duplicate tabs with the same `(url, spaceId, section)` and identical non-empty
+     `originMachineId` collapse to the lowest `tabId`; tabs with different `originMachineId` stay
+     distinct.
+
+## Daemon-owned registry and sync (`browserRegistryV1` + `browserSyncV1`)
+
+The Ferryx daemon owns both `<data>/browser/registry.sqlite` and the single sync loop, so browser
+state stays current even when no desktop window is open:
+
+- **Single-daemon ownership (`registry.lock`, `sync.lock`).** Exclusive advisory file locks guard
+  `registry.sqlite` and the sync loop. During a rolling daemon handover, the predecessor
+  pauses sync, checkpoints SQLite WAL, closes the database, and releases both locks before
+  committing handover; the successor opens the exact same revision cleanly.
+- **Change notifications.** Every committed `registry.sqlite` transaction increments `revision` and
+  emits `browserRegistryChanged { revision }`; sync cycles emit `browserSyncChanged` (and
+  `browserLibraryChanged` when bookmarks or history changed).
+- **Long-poll loop (`src-tauri/src/daemon/browser_sync.rs`).** The daemon long-polls
+  `GET /api/account/v1/sync/changes?since=<cursor>&limit=500&waitMs=25000` (25 s server wait, below
+  30 s proxy idle timeouts), debounces local edits by 300 ms before pushing, falls back to 30 s
+  polling when a server omits `"longPoll"` from `SyncMeta.features`, and backs off exponentially
+  from 30 s to 30 min on transient errors.
+- **Old-app pause.** While an older desktop app without `browserSyncV1` is attached
+  (`appSeen == Old`), the daemon pauses its sync loop, closes `BrowserLibrary`, and releases
+  `sync.lock`. When that app disconnects, the daemon reloads `BrowserLibrary` from disk and pulls
+  the daemon-only cursor before pushing.
+- **Silent auto-join.** A signed-in daemon silently joins browser sync only when all four
+  conditions hold: (1) the account already has a sync key, (2) this machine's vault device is
+  approved and can unseal the key (or already holds it), (3) `sync_opt_out == false`, and (4) the
+  signed-in account matches the account these tabs belong to (otherwise `accountMismatch`).
+- **CLI control.** Manage daemon-owned sync from any terminal or headless host:
+
+  ```
+  ferryx-cli browser sync status [--json]
+  ferryx-cli browser sync enable [--device-name <name>] [--show-secret] [--replace-account] [--json]
+  ferryx-cli browser sync recover <secret> [--json]
+  ferryx-cli browser sync now [--json]
+  ferryx-cli browser sync disable [--delete-server-data] [--json]
+  ```
+
+  `enable` hides the recovery secret by default; pass `--show-secret` only when recording it safely.
+
+## Encryption and vault mailbox cross-reference
 
 - One 32-byte root key per account, the **sync key**, generated by the first device that turns sync
   on. It lives in the OS keystore (Keychain, DPAPI, Secret Service) as `browser-sync-<accountId>`,
   never on the server.
-- Records are sealed with XChaCha20-Poly1305 under a key derived from the root with HMAC-SHA256, with a
-  fresh 24-byte random nonce per record. The associated data is
+- Every record is encrypted per-object with XChaCha20-Poly1305 under a key derived from the root
+  with HMAC-SHA256 and a fresh 24-byte random nonce. The associated data is
   `"ferryx-browser-sync-record-v1\0" || collection || 0 || recordId || 0 || version(be64)`, so the
-  server cannot serve a blob as another record, or an old blob under a newer version. The plaintext
-  also names its own id, checked after decryption.
+  server cannot move a blob to another record or replay an old blob under a newer version.
 - The server knows only a public **key id** (a domain-separated SHA-256 prefix of the key). Every
-  write names it in `X-Ferryx-Sync-Key-Id`, so a device holding a replaced key cannot write blobs no
-  other device can read.
+  write names it in `X-Ferryx-Sync-Key-Id`, so a device holding a replaced key cannot write blobs
+  other devices cannot read.
+- **Vault encrypted account mailbox (`vault` collection).** The agent/password vault shares this
+  encrypted sync store under an independent per-account storage quota (`FERRYX_VAULT_SYNC_QUOTA_BYTES`,
+  default 32 MiB), double-sealing age-encrypted signed vault items, device introductions, and
+  synced policies under the account sync key with HMAC-blinded record IDs. See
+  [AGENT_VAULT.md](../vault/AGENT_VAULT.md#encrypted-account-mailbox-sync).
 
 ### Getting the key onto another device
 
-1. **From another device, through the vault.** The vault's devices (approved with a six-digit SAS,
-   `vault::device_sync`) are the only devices the key is shared with. After each cycle, a device that
-   has the key seals a copy to every approved, unrevoked vault device: age-encrypted to the
-   recipient's vault X25519 key and signed with the sender's vault Ed25519 key, over a domain
-   separator, the account id and the key id. The copy is stored in the `keys` collection under the
-   recipient's vault device id. The recipient accepts it only when it is addressed to it and signed by
-   a device its own vault approved. A server that wants to slip a device a key of its choosing has no
-   approved signing key; the domain prefix keeps the vault's unseal from returning a vault item.
-2. **The recovery secret.** Shown once when sync is turned on (and on request after a confirm):
-   `FXS1-` followed by the key in Crockford base32 plus a 16-bit checksum, grouped by five. Typing is
-   forgiving about case, dashes, spaces and `O`/`I`/`L` look-alikes; a typo fails the checksum.
+1. **From another device, through the vault.** Approved, unrevoked vault devices
+   (`ferryx-vault::device_sync`) receive a sealed copy of the sync key in the `keys` collection
+   under each recipient's vault device id: age-encrypted to the recipient's X25519 key and signed
+   with the sender's Ed25519 key over a domain separator, the account id, and the key id.
+2. **The recovery secret.** Shown once when sync is turned on (and on request after confirmation,
+   or with `ferryx-cli browser sync enable --show-secret`): `FXS1-` followed by the key in
+   Crockford base32 plus a 16-bit checksum, grouped by five.
 
-A device that has sync on but no key stays in "needs key" and keeps looking for a sealed copy each
-cycle until one arrives or the user enters the recovery secret.
-
-**Reset** makes a new key and replaces the account's key id with a compare-and-set; the server deletes
-every record (they were sealed to the old key) and the resetting device uploads again. Other devices
-see `SYNC_KEY_CHANGED`, adopt the new key id, and wait for a sealed copy or the new recovery secret.
+**Reset and unified machine removal.** Rotating the sync key (`PUT /api/account/v1/sync/key` with
+compare-and-set) deletes old ciphertext on the server, generates a new key and recovery secret,
+seals the new key only to currently active unrevoked vault devices, and re-uploads active browser
+and vault records. Removing a synced machine runs this unified 5-step revocation + rotation
+workflow across both vault and browser sync (see
+[AGENT_VAULT.md](../vault/AGENT_VAULT.md#unified-machine-removal-and-key-rotation)).
 
 ## Server
 
@@ -111,72 +208,47 @@ bearer token. Errors are structured `{ code, message, details }`.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/account/v1/sync/meta` | Account id, key id, feed cursor, usage and quotas, devices |
+| `GET /api/account/v1/sync/meta` | Account id, key id, feed cursor, usage and quotas, devices, and `features` (`["longPoll", "sharedTabs", "vault"]`) |
 | `PUT /api/account/v1/sync/key` | Compare-and-set of the key id `{ expectedKeyId, keyId }`; `409 SYNC_KEY_CONFLICT` when another device won. Replacing a key deletes every record |
-| `DELETE /api/account/v1/sync` | Turn sync off for the whole account: key id, records and devices |
+| `DELETE /api/account/v1/sync` | Turn sync off for the whole account: key id, records, and devices |
 | `PUT/DELETE /api/account/v1/sync/devices/{deviceId}` | Register or refresh a device (name, last seen); remove one and its sealed key |
-| `GET /api/account/v1/sync/changes?since=&limit=` | The change feed after a cursor, oldest first, each record once at its latest version, at most 500 per page |
-| `GET /api/account/v1/sync/records/{collection}/{id}` | One record (a new device reads its sealed key this way) |
-| `POST /api/account/v1/sync/records` | Write a batch of up to 200 records, each naming `expectedVersion` (0 for new). Any stale version refuses the whole batch with `409 SYNC_CONFLICT` and `details.conflicts[].currentVersion` |
+| `GET /api/account/v1/sync/changes?since=&limit=&waitMs=` | Change feed after a cursor, oldest first, at most 500 per page. Optional `waitMs` (up to `25000`) parks until a write arrives (40 parked waiters max per account, `429` beyond; read-only standbys recheck every 5 s) |
+| `GET /api/account/v1/sync/records/{collection}/{id}` | Read one record (used to fetch sealed keys and chunked vault blobs) |
+| `POST /api/account/v1/sync/records` | Write a batch of up to 200 records naming `expectedVersion` (0 for new). Any stale version refuses the whole batch with `409 SYNC_CONFLICT` and `details.conflicts[].currentVersion` |
 
-Storage is one row per `(account, collection, record id)` with a server version and a per-account
-sequence number that orders the feed. Limits: 64 KiB per record, 4 MiB per request body (route-level,
-above the service's small default), 20 devices per account, and per-account quotas of 64 MiB and
-100,000 records (`FERRYX_SYNC_QUOTA_BYTES`, `FERRYX_SYNC_QUOTA_RECORDS`), refused with
-`413 SYNC_QUOTA_EXCEEDED` only when a write would grow usage past them.
-
-## Client
-
-- **Cycle** (`engine::sync_once`): check the account still uses this device's key; pull the feed
-  after the stored cursor, decrypt and verify each record, record its version and a plaintext hash in
-  the mirror; merge into the stores inside each store's own lock (so an edit or a visit recorded
-  meanwhile is never lost); upload every local record whose plaintext hash differs from the mirror,
-  naming the mirrored version. On a conflict the server's versions go into the mirror and the cycle
-  pulls, merges and retries (up to 4 times). Then the key is sealed to vault devices that lack a copy.
-  A record missing locally is never read as a delete: only tombstones delete.
-- **Bookmark tree repair** after the per-record merge: a record whose parent folder no longer exists
-  (one device deleted a folder another just added to) moves to "Other bookmarks"; a cycle made by two
-  concurrent folder moves is broken by moving the folder with the oldest move to "Other bookmarks".
-  Both repairs are new edits, so they reach the other devices, and every device computes the same
-  result from the same records.
-- **History upload window**: URLs visited in the last 90 days, at most 5,000 per device, and
-  tombstones and cleared ranges from the same window.
-- **Background loop** (`ipc::browser_sync::start_sync_loop`): every 5 minutes, 5 s after a local
-  bookmark, history, tabs or settings change, and with exponential backoff from 30 s to 30 min while
-  the network or server fails. All store, keystore and HTTP work runs through `run_blocking`; one
-  lock serializes cycles with enable, disable, recover and reset. After a cycle it emits
-  `browser_sync_changed` and, when bookmarks or history changed, `browser_library_changed`.
-- **UI bridge** (`startBrowserSyncBridge`, primary window only): publishes the Spaces and tabs (2 s
-  debounce) and the synced settings, and applies settings that arrived from other devices.
-- **Settings > Browser > Sync**: turn on (with a device name), the recovery secret, "needs key" with a
-  secret field, last sync and last error in plain words, sync now, devices with their open tabs and
-  storage use, remove a device, show the secret, reset the key, turn off (optionally deleting the
-  server data for every device). Turning off never deletes local data.
+Allowed collections: `bookmarks`, `history`, `tabs`, `settings`, `keys`, `profiles`, `spaces`,
+`folders`, `sharedTabs`, `vault`. Storage is one row per `(account, collection, record id)` with a
+server version and a per-account sequence number. Limits: 64 KiB per record, 4 MiB per request body
+(route-level), 20 devices per account, 64 MiB browser quota (`FERRYX_SYNC_QUOTA_BYTES`), 32 MiB
+independent vault quota (`FERRYX_VAULT_SYNC_QUOTA_BYTES`), and 100,000 records
+(`FERRYX_SYNC_QUOTA_RECORDS`), refused with `413 SYNC_QUOTA_EXCEEDED` only when a write would grow
+usage past them.
 
 ## Known limits
 
-- Tombstones are kept for 90 days. A device offline longer than that can bring a deleted bookmark
-  back on its next sync.
-- Last writer wins uses device wall clocks. A device with a badly wrong clock can win or lose edits it
-  should not; the device id only breaks exact ties.
-- A device that had changed a setting before turning sync on publishes that value as a new edit, so it
+- Bookmark and history tombstones are kept for 90 days; shared profile/Space/folder/tab tombstones
+  are kept for 180 days (past 180 days offline, a stale full pull avoids resurrecting deleted
+  shared records).
+- Bookmark/settings LWW still uses device wall clocks; shared `profiles`, `spaces`, `folders`, and
+  `sharedTabs` use the bounded-drift HLC (24 h cap).
+- A device that changed a setting before turning sync on publishes that value as a new edit, so it
   wins over the account's value.
-- Removing a device from the sync list does not revoke it from the vault; revoke it in Passwords >
-  Devices so it stops receiving key copies.
+- Removing a device only from the browser sync device list does not revoke its vault key; use
+  unified machine removal in Settings > Vault > Devices to revoke both and rotate the sync key.
 
 ## Deploying the server
 
 The routes ship in `ferryx-account`; nothing else needs a new process. To roll it out:
 
-1. Build the headless binary as usual (`cargo build --release --no-default-features --bin
+1. Build the headless binary as usual (`cargo build --release --no-default-features --features server --bin
    ferryx-account`) and back up the account store directory (`FERRYX_ACCOUNT_DATA_DIR`).
 2. Restart the primary `ferryx-account`. On open it migrates the store to schema version 5 (additive
-   tables only). A warm standby keeps answering `SYNC_UNAVAILABLE` for sync routes until it is
-   promoted and opened writable.
-3. Optional: set `FERRYX_SYNC_QUOTA_BYTES` / `FERRYX_SYNC_QUOTA_RECORDS` in the service environment
-   (systemd drop-in) to change the per-account quotas.
+   tables only). A warm standby answers `503 SYNC_UNAVAILABLE` for sync writes until promoted and
+   opened writable, and rechecks every 5 s for parked long-poll reads.
+3. Optional: set `FERRYX_SYNC_QUOTA_BYTES`, `FERRYX_VAULT_SYNC_QUOTA_BYTES`, or
+   `FERRYX_SYNC_QUOTA_RECORDS` in the service environment to change per-account quotas.
 4. If a reverse proxy sits in front of the service, allow request bodies of at least 4 MiB on
-   `POST /api/account/v1/sync/records` (for example `client_max_body_size 4m;` in nginx). Caddy has
-   no default limit.
-5. Check with a signed-in session: `GET /api/account/v1/sync/meta` answers `200` with `keyId: null`
-   for an account that never synced.
+   `POST /api/account/v1/sync/records` and read timeouts above 30 s for `waitMs=25000` long-poll
+   requests (for example `client_max_body_size 4m;` and `proxy_read_timeout 60s;` in nginx).
+5. Check with a signed-in session: `GET /api/account/v1/sync/meta` answers `200` with
+   `features: ["longPoll", "sharedTabs", "vault"]`.

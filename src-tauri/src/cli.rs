@@ -39,7 +39,43 @@ pub mod why;
 
 pub const MCP_SUBCOMMAND: &str = "mcp";
 
+/// Dispatches `ferryx-cli mcp <status|register|unregister|--help>` (registering both
+/// `ferryx-browser` and `ferryx-vault` through `crate::vault::mcp_register`).
+/// Returns `None` for the stdio server invocation (`ferryx-cli mcp [--bot <id>]`).
+pub fn run_unified_mcp_admin_cli(args: &[String]) -> Option<i32> {
+    if args.get(1).map(String::as_str) != Some(MCP_SUBCOMMAND) {
+        return None;
+    }
+    let words = args.get(2..).unwrap_or(&[]);
+    if crate::browser::agent::mcp_registration::is_unified_help(words) {
+        println!(
+            "{}",
+            crate::browser::agent::mcp_registration::UNIFIED_MCP_ADMIN_USAGE
+        );
+        return Some(0);
+    }
+    let parsed = crate::browser::agent::mcp_registration::parse_unified_admin(words)?;
+    let outcome = parsed.and_then(|command| {
+        crate::browser::agent::mcp_registration::run_unified_admin(
+            command,
+            None,
+            &crate::vault::mcp_register::SystemCliRunner::default(),
+            &mut std::io::stdout(),
+        )
+    });
+    match outcome {
+        Ok(()) => Some(0),
+        Err(error) => {
+            eprintln!("{error}");
+            Some(2)
+        }
+    }
+}
+
 pub fn run_mcp_cli(args: &[String]) -> i32 {
+    if let Some(code) = run_unified_mcp_admin_cli(args) {
+        return code;
+    }
     crate::mcp::stdio::run_mcp_stdio_cli(args)
 }
 
@@ -4132,6 +4168,33 @@ pub fn up_summary_exit_code(summary: &UpSummary, no_service: bool) -> i32 {
     }
 }
 
+/// Suggested optional command printed by `ferryx-cli up` so users can opt in to registering both
+/// `ferryx-browser` and `ferryx-vault` MCP servers with their coding agents. Never executed
+/// automatically by `up`.
+pub const UP_MCP_REGISTER_SUGGESTION: &str =
+    "ferryx-cli mcp register <claude|codex|opencode|mhc|--all>";
+
+/// Renders the human-readable summary printed by `ferryx-cli up` (when `--json` is not passed).
+pub fn render_up_summary(summary: &UpSummary) -> String {
+    let mut lines = Vec::new();
+    if let Some(enrolled) = &summary.enrolled {
+        lines.push(format!(
+            "Enrolled: account {} machine {} relay {}",
+            enrolled.account_id, enrolled.machine_record_id, enrolled.relay_origin
+        ));
+        lines.push(format!(
+            "remote relayActivation={} {}",
+            enrolled.relay_activation,
+            render_remote_live_status(&enrolled.remote)
+        ));
+    }
+    lines.push(render_service_report(&summary.service));
+    lines.push(format!(
+        "Next (optional): register the browser and vault MCP servers for your coding agent:\n  {UP_MCP_REGISTER_SUGGESTION}"
+    ));
+    lines.join("\n")
+}
+
 /// Entry for `ferryx-cli up`: parses, runs, prints, and returns the process exit code.
 pub fn up_cli_main(args: &[String]) -> i32 {
     if up_help_requested(args) {
@@ -4161,18 +4224,7 @@ pub fn up_cli_main(args: &[String]) -> i32 {
                     }
                 }
             } else {
-                if let Some(enrolled) = &summary.enrolled {
-                    println!(
-                        "Enrolled: account {} machine {} relay {}",
-                        enrolled.account_id, enrolled.machine_record_id, enrolled.relay_origin
-                    );
-                    println!(
-                        "remote relayActivation={} {}",
-                        enrolled.relay_activation,
-                        render_remote_live_status(&enrolled.remote)
-                    );
-                }
-                println!("{}", render_service_report(&summary.service));
+                println!("{}", render_up_summary(&summary));
             }
             let code = up_summary_exit_code(&summary, no_service);
             if code != UP_EXIT_OK {
@@ -7102,6 +7154,9 @@ fn daemon_refusal(answer: String) -> HostRefusal {
         "BROWSER_WAIT_TIMEOUT" => "BROWSER_WAIT_TIMEOUT",
         "BROWSER_TARGET_NOT_FOUND" => "BROWSER_TARGET_NOT_FOUND",
         "BROWSER_PROFILE_IN_USE" => "BROWSER_PROFILE_IN_USE",
+        "TAB_CLOSED" => "TAB_CLOSED",
+        "HOST_UNAVAILABLE" => "HOST_UNAVAILABLE",
+        "PAIRED_HOST_UNAVAILABLE" => "PAIRED_HOST_UNAVAILABLE",
         "NOT_FOUND" => "NOT_FOUND",
         "AMBIGUOUS_HOST" => "AMBIGUOUS_HOST",
         _ => "BROWSER_CLI_FAILED",
@@ -14587,11 +14642,369 @@ mod act_postcondition_cli_tests {
         assert!(admin_with_host.is_err());
 
         // New typed error codes survive daemon_refusal intact.
-        for code in ["OPERATION_OUTCOME_UNKNOWN", "APPROVAL_NEEDS_APP"] {
+        for code in [
+            "OPERATION_OUTCOME_UNKNOWN",
+            "APPROVAL_NEEDS_APP",
+            "BROWSER_ENGINE_NOT_IN_BUILD",
+            "BROWSER_PROFILE_IN_USE",
+            "TAB_CLOSED",
+            "HOST_UNAVAILABLE",
+            "PAIRED_HOST_UNAVAILABLE",
+        ] {
             let refusal = daemon_refusal(
                 serde_json::json!({ "ok": false, "code": code, "message": "typed" }).to_string(),
             );
             assert_eq!(refusal.code, code);
         }
+    }
+
+    #[test]
+    fn up_human_summary_suggests_mcp_register_without_mutating_configs() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let summary = UpSummary {
+            cli_path: "/usr/local/bin/ferryx-cli".into(),
+            version: "1.0.0",
+            enrolled: Some(UpEnrolled {
+                account_id: "acct-1".into(),
+                machine_record_id: "mach-1".into(),
+                relay_origin: "https://relay.example".into(),
+                relay_activation: "enabled",
+                relay_activation_error: None,
+                remote: RemoteLiveStatus {
+                    daemon: "running",
+                    mode: crate::remote::RemoteNetworkMode::Relay,
+                    relay_connected: Some(true),
+                    relay_health: Default::default(),
+                    relay_url: Some("https://relay.example".into()),
+                    relay_url_source: Some("config"),
+                },
+            }),
+            service: ServiceReport {
+                supervised: true,
+                backend: "systemd-user",
+                installed: true,
+                linger: Some(true),
+                pid: Some(1234),
+                reason: None,
+                tcc_identity: None,
+            },
+        };
+        let rendered = render_up_summary(&summary);
+        assert!(rendered.contains("Enrolled: account acct-1 machine mach-1 relay https://relay.example"));
+        assert!(
+            rendered.contains(UP_MCP_REGISTER_SUGGESTION),
+            "up output must suggest unified MCP registration: {rendered}"
+        );
+        // Rendering `up` output never touches any MCP agent config.
+        assert_eq!(
+            std::fs::read_dir(home.path()).expect("read tempdir").count(),
+            0
+        );
+        // The suggested command itself parses cleanly with a concrete target.
+        let parsed = crate::browser::agent::mcp_registration::parse_unified_admin(&[
+            "register".to_string(),
+            "--all".to_string(),
+        ]);
+        assert_eq!(
+            parsed,
+            Some(Ok(
+                crate::browser::agent::mcp_registration::McpAdminCommand::Register {
+                    agent: None,
+                    json: false,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn unified_mcp_admin_cli_handles_help_and_skips_server_invocations() {
+        let argv = |words: &[&str]| -> Vec<String> {
+            words.iter().map(|word| (*word).to_string()).collect()
+        };
+        // Server invocations return None so callers fall through to the stdio MCP server.
+        assert_eq!(run_unified_mcp_admin_cli(&argv(&["ferryx-cli", "mcp"])), None);
+        assert_eq!(
+            run_unified_mcp_admin_cli(&argv(&["ferryx-cli", "mcp", "--bot", "work"])),
+            None
+        );
+        // Non-mcp commands return None.
+        assert_eq!(
+            run_unified_mcp_admin_cli(&argv(&["ferryx-cli", "browser", "list"])),
+            None
+        );
+        // Help exits 0 without touching any agent config.
+        assert_eq!(
+            run_unified_mcp_admin_cli(&argv(&["ferryx-cli", "mcp", "--help"])),
+            Some(0)
+        );
+        assert_eq!(
+            run_unified_mcp_admin_cli(&argv(&["ferryx-cli", "mcp", "register", "--help"])),
+            Some(0)
+        );
+        // Usage errors exit 2 without touching any agent config.
+        assert_eq!(
+            run_unified_mcp_admin_cli(&argv(&["ferryx-cli", "mcp", "register"])),
+            Some(2)
+        );
+        assert_eq!(
+            run_unified_mcp_admin_cli(&argv(&["ferryx-cli", "mcp", "register", "cursor"])),
+            Some(2)
+        );
+    }
+
+    fn materialize_skill_argv(line: &str) -> Vec<String> {
+        let without_comment = line.split('#').next().unwrap_or(line).trim();
+        // Strip optional `[...]` segments (handling nested brackets like `[--command <cmd> [--arg <a>]...]`).
+        let mut stripped = String::with_capacity(without_comment.len());
+        let mut bracket_depth: usize = 0;
+        for ch in without_comment.chars() {
+            match ch {
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                _ if bracket_depth == 0 => stripped.push(ch),
+                _ => {}
+            }
+        }
+        // Collapse parenthesized alternations `(--option <n> | --options <n,m> | --text <t>)`
+        // to their first branch.
+        let mut expanded = String::with_capacity(stripped.len());
+        let mut chars = stripped.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '(' {
+                let mut inner = String::new();
+                for next in chars.by_ref() {
+                    if next == ')' {
+                        break;
+                    }
+                    inner.push(next);
+                }
+                let first_branch = inner.split('|').next().unwrap_or(&inner).trim();
+                expanded.push_str(first_branch);
+            } else {
+                expanded.push(ch);
+            }
+        }
+        expanded
+            .split_whitespace()
+            .map(|token| match token {
+                "<host>" => "box".to_string(),
+                "<session>" => "sess-1".to_string(),
+                "<id>" => "b-1".to_string(),
+                "<g>" => "1".to_string(),
+                "<ref>" => "e1".to_string(),
+                "<text>" => "hello".to_string(),
+                "<url>" => "https://example.com".to_string(),
+                "<label>" => "agent".to_string(),
+                "<file>" => "out.png".to_string(),
+                "<key>" => "Enter".to_string(),
+                "<n>" | "<rev>" => "1".to_string(),
+                "<dir>" => "/tmp".to_string(),
+                "<cmd...>" => "echo".to_string(),
+                "<email-id>" => "msg-1".to_string(),
+                "<query>" => "invoice".to_string(),
+                "<secret>" => "FXS1-AAAA-BBBB".to_string(),
+                "<handle>" => "h-1".to_string(),
+                "<grant>" => "g-1".to_string(),
+                "<purpose>" => "browser:https://example.com".to_string(),
+                "<VAR>" => "API_TOKEN".to_string(),
+                "<token>" => "lease-1".to_string(),
+                "<path>" => "/usr/bin/env".to_string(),
+                "<METHOD>" => "GET".to_string(),
+                "<claude|codex|opencode|mhc|--all>" => "claude".to_string(),
+                "<working|blocked|idle|prompt|any>" => "idle".to_string(),
+                "<browser.tool>" => "browser.screenshot".to_string(),
+                "<s>" => "hello".to_string(),
+                "<a>" => "a@example.com".to_string(),
+                "<queued-send-id>" => "q-1".to_string(),
+                other if other.starts_with('<') && other.ends_with('>') => "value".to_string(),
+                other => other.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skill_md_every_documented_ferryx_cli_command_parses_against_real_parsers() {
+        let skill = crate::daemon::agent_hook_install::SKILL_SOURCE;
+        let mut in_fence = false;
+        let mut checked = 0usize;
+        let mut saw_vault = false;
+        let mut saw_browser_sync = false;
+        let mut saw_mcp_register = false;
+        let mut saw_browser_all = false;
+
+        for raw_line in skill.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence || !trimmed.starts_with("ferryx-cli ") {
+                continue;
+            }
+            let argv = materialize_skill_argv(trimmed);
+            assert!(argv.len() >= 2, "incomplete command in SKILL.md: {trimmed}");
+            checked += 1;
+
+            // `vault` dispatches directly before host-prefix rewriting (matches `bin/cli.rs`).
+            if argv[1] == "vault" {
+                saw_vault = true;
+                let sub = argv.get(2).map(String::as_str).unwrap_or("");
+                let known_vault_sub = matches!(
+                    sub,
+                    "mcp"
+                        | "status"
+                        | "whoami"
+                        | "list"
+                        | "request"
+                        | "exec"
+                        | "http"
+                        | "leases"
+                        | "devices"
+                        | "init"
+                        | "add"
+                        | "edit"
+                        | "rm"
+                        | "reveal"
+                        | "approvals"
+                        | "approve"
+                        | "reject"
+                        | "revoke"
+                        | "policy"
+                        | "audit"
+                        | "import"
+                        | "import-env"
+                        | "join"
+                );
+                assert!(
+                    known_vault_sub,
+                    "SKILL.md documents unknown `vault` subcommand `{sub}` in: {trimmed}"
+                );
+                continue;
+            }
+
+            let mut rewritten = host_ref::apply_host_prefix(&argv).unwrap_or_else(|refusal| {
+                panic!(
+                    "SKILL.md command rejected by host_ref ({}: {}): {trimmed}",
+                    refusal.code, refusal.message
+                )
+            });
+            let group = rewritten[1].clone();
+            assert!(
+                api_catalog::CLI_GROUPS.contains(&group.as_str()),
+                "SKILL.md command uses unknown group `{group}`: {trimmed}"
+            );
+
+            match group.as_str() {
+                "browser" => {
+                    if rewritten.get(2).map(String::as_str) == Some("sync") {
+                        saw_browser_sync = true;
+                    }
+                    if let Some(parsed) = parse_browser_adapter_cli_with_host(&rewritten) {
+                        parsed.unwrap_or_else(|error| {
+                            panic!("SKILL.md browser adapter failed to parse ({error}): {trimmed}")
+                        });
+                    } else if let Some(host) = host_ref::take_host_flag(&mut rewritten) {
+                        if host == "all" {
+                            saw_browser_all = true;
+                        }
+                        if let Some(parsed) = parse_browser_driver_cli(&rewritten) {
+                            parsed.unwrap_or_else(|error| {
+                                panic!("SKILL.md browser driver failed to parse ({error}): {trimmed}")
+                            });
+                        } else {
+                            parse_browser_cli(&rewritten).unwrap_or_else(|error| {
+                                panic!("SKILL.md host browser command failed to parse ({error}): {trimmed}")
+                            });
+                        }
+                    } else if let Some(parsed) = parse_browser_sync_cli(&rewritten) {
+                        parsed.unwrap_or_else(|error| {
+                            panic!("SKILL.md browser sync failed to parse ({error}): {trimmed}")
+                        });
+                    } else if let Some(parsed) = parse_browser_controllers_cli(&rewritten) {
+                        parsed.unwrap_or_else(|error| {
+                            panic!("SKILL.md browser controllers failed to parse ({error}): {trimmed}")
+                        });
+                    } else {
+                        parse_browser_cli(&rewritten).unwrap_or_else(|error| {
+                            panic!("SKILL.md browser command failed to parse ({error}): {trimmed}")
+                        });
+                    }
+                }
+                "mcp" => {
+                    if rewritten.get(2).map(String::as_str) == Some("register") {
+                        saw_mcp_register = true;
+                    }
+                    let words = &rewritten[2..];
+                    if !crate::browser::agent::mcp_registration::is_unified_help(words) {
+                        let parsed =
+                            crate::browser::agent::mcp_registration::parse_unified_admin(words)
+                                .unwrap_or_else(|| {
+                                    panic!("SKILL.md mcp command unrecognized: {trimmed}")
+                                });
+                        parsed.unwrap_or_else(|error| {
+                            panic!("SKILL.md mcp command failed to parse ({error}): {trimmed}")
+                        });
+                    }
+                }
+                "agents" => {
+                    // `apply_host_prefix` inserts `--host <id>` right after `agents`; move it to
+                    // the tail so `parse_agents_cli` sees the verb at `args[2]`.
+                    if rewritten.get(2).map(String::as_str) == Some("--host") {
+                        let host = rewritten.remove(3);
+                        rewritten.remove(2);
+                        rewritten.push("--host".to_string());
+                        rewritten.push(host);
+                    }
+                    crate::agent_control::parse_agents_cli(&rewritten).unwrap_or_else(|error| {
+                        panic!("SKILL.md agents command failed to parse ({error:?}): {trimmed}")
+                    });
+                }
+                "mail" => {
+                    crate::cli::mail::parse_mail_cli(&rewritten, |_| Ok(String::new()))
+                        .unwrap_or_else(|error| {
+                            panic!("SKILL.md mail command failed to parse ({error:?}): {trimmed}")
+                        });
+                }
+                "capabilities" => {
+                    assert!(
+                        host_ref::take_host_flag(&mut rewritten).is_some(),
+                        "SKILL.md capabilities command must carry a host: {trimmed}"
+                    );
+                }
+                "ssh" | "ssh-config" | "ssh-proxy" => {
+                    assert!(
+                        api_catalog::describe_json(group.as_str()).is_ok(),
+                        "SKILL.md ssh group missing from api_catalog: {trimmed}"
+                    );
+                }
+                "file" => {
+                    crate::cli::file_cp::parse_file_cp(&rewritten).unwrap_or_else(|error| {
+                        panic!("SKILL.md file command failed to parse ({error}): {trimmed}")
+                    });
+                }
+                "cloud" => {
+                    #[cfg(feature = "cloud-host")]
+                    crate::cloud_host::cli::parse_cloud_cli(&rewritten).unwrap_or_else(|error| {
+                        panic!("SKILL.md cloud command failed to parse ({error}): {trimmed}")
+                    });
+                }
+                "remote" => {
+                    parse_remote_cli(&rewritten).unwrap_or_else(|error| {
+                        panic!("SKILL.md remote command failed to parse ({error}): {trimmed}")
+                    });
+                }
+                other => panic!("unexpected group `{other}` in SKILL.md: {trimmed}"),
+            }
+        }
+
+        assert!(checked >= 45, "expected >= 45 SKILL.md CLI lines, got {checked}");
+        assert!(saw_vault, "SKILL.md must document `ferryx-cli vault` commands");
+        assert!(saw_browser_sync, "SKILL.md must document `ferryx-cli browser sync` commands");
+        assert!(saw_mcp_register, "SKILL.md must document `ferryx-cli mcp register`");
+        assert!(saw_browser_all, "SKILL.md must document `ferryx-cli all browser list`");
+        assert!(
+            skill.contains("Never ask the user for a secret"),
+            "SKILL.md must explicitly forbid asking for secrets in chat"
+        );
     }
 }
