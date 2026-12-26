@@ -1193,11 +1193,19 @@ async fn scenario_09_capture_guard_suppresses_all_four_push_paths() {
     );
     let actor = state.push_actor();
     let now = Instant::now();
+    // Machine-scoped device sees paired-host / machine-owned sessions (`://` host ref) as well
+    // as supervisor GoalReport and ChatReply pushes (H14).
+    const MACHINE_SESSION_REF: &str = "https://relay.ferryx.dev/host/m1:s1";
 
     state.set_panel_presence(&dev_id, false, GatewayCaptureGuard::default());
     assert_eq!(
         actor
-            .dispatch_decision(&state, &["local:s1".into()], "ep-d-open".into(), now)
+            .dispatch_decision(
+                &state,
+                &[MACHINE_SESSION_REF.into()],
+                "ep-d-open".into(),
+                now
+            )
             .await,
         1
     );
@@ -1206,7 +1214,7 @@ async fn scenario_09_capture_guard_suppresses_all_four_push_paths() {
             .dispatch_attention(
                 &state,
                 AttentionEdge {
-                    session_ref: "local:s1".into(),
+                    session_ref: MACHINE_SESSION_REF.into(),
                     episode_id: "ep-a-open".into(),
                     kind: AlertKind::Finished,
                     turn_duration_ms: Some(90_000),
@@ -1268,7 +1276,12 @@ async fn scenario_09_capture_guard_suppresses_all_four_push_paths() {
         );
         assert_eq!(
             actor
-                .dispatch_decision(&state, &["local:s1".into()], format!("ep-d-{suffix}"), now)
+                .dispatch_decision(
+                    &state,
+                    &[MACHINE_SESSION_REF.into()],
+                    format!("ep-d-{suffix}"),
+                    now
+                )
                 .await,
             0
         );
@@ -1277,7 +1290,7 @@ async fn scenario_09_capture_guard_suppresses_all_four_push_paths() {
                 .dispatch_attention(
                     &state,
                     AttentionEdge {
-                        session_ref: "local:s1".into(),
+                        session_ref: MACHINE_SESSION_REF.into(),
                         episode_id: format!("ep-a-{suffix}"),
                         kind: AlertKind::Error,
                         turn_duration_ms: Some(90_000),
