@@ -4,7 +4,7 @@ import { VaultApprovalCard } from "../../components/VaultApprovalCard";
 import { Button } from "../../components/ui/button";
 import { describeVaultError } from "../../lib/vault";
 import type { HostRequest } from "../headlessBrowserApi";
-import { phoneVaultApprovals, readPhoneApprover, requestPhoneApprover } from "./phoneVaultApprovals";
+import { phoneVaultApprovals, readPhoneApprover, requestPhoneApprover } from "./phoneApproverApi";
 
 /** Asks the connected computer to let this phone approve, and shows the code to compare there. */
 export function PhoneApproverSetup({ request, hostLabel }: { request: HostRequest; hostLabel: string }) {

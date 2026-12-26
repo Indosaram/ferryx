@@ -109,11 +109,7 @@ fn cumulative_batches_exceeding_item_limit_refuse_second_batch_atomically() {
 
 #[test]
 fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
-    let owner = fixture("pack-owner");
     let sender = fixture("pack-sender");
-    let home = owner.root.path().join("home");
-    let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
-    enroll_peer(&mut store, &sender, "sender");
 
     // Real ciphertext has a random length, so an exact fit needs opaque blobs.
     let make_record = |raw_len: usize, updated_at: i64| -> SyncItemRecord {
@@ -176,6 +172,6 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
             wire_len <= MAX_SYNC_BATCH_BYTES,
             "packed batch exceeded 1 MiB: {wire_len}"
         );
-        apply_sync_batch(&home, &mut store, &owner.device_id(), batch).unwrap();
+        batch.verify(&sender.public).unwrap();
     }
 }

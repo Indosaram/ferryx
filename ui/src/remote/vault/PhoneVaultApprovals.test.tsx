@@ -69,7 +69,7 @@ describe("PhoneVaultApprovals", () => {
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
 
-    expect(await screen.findByText("claude-code")).toBeInTheDocument();
+    expect(await screen.findByText(/^claude-code requests/)).toBeInTheDocument();
     expect(screen.getByText(/run release notes/)).toBeInTheDocument();
   });
 
@@ -88,10 +88,10 @@ describe("PhoneVaultApprovals", () => {
     });
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
-    const deny = await screen.findByRole("button", { name: "Deny" });
+    const deny = await screen.findByRole("button", { name: "Reject now" });
     fireEvent.click(deny);
 
-    await waitFor(() => expect(screen.queryByText("claude-code")).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/^claude-code requests/)).toBeNull());
     expect(native.callNative).not.toHaveBeenCalled();
     const answerCall = request.mock.calls.find(([path]) => path === "/api/v1/vault/approvals/answer");
     expect(JSON.parse(String(answerCall?.[1]?.body))).toEqual({ approvalId: "ap-1" });
@@ -115,10 +115,10 @@ describe("PhoneVaultApprovals", () => {
     });
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
-    const approve = await screen.findByRole("button", { name: "Approve once" });
+    const approve = await screen.findByRole("button", { name: "Approve" });
     fireEvent.click(approve);
 
-    await waitFor(() => expect(screen.queryByText("claude-code")).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/^claude-code requests/)).toBeNull());
     expect(native.callNative).toHaveBeenCalledWith("vault_approver_sign", {
       decision: expect.objectContaining({
         approval: leaseWire,
@@ -146,7 +146,7 @@ describe("PhoneVaultApprovals", () => {
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
     expect(await screen.findByTestId("phone-approver-setup")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Approve once" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
 
     fireEvent.click(screen.getByTestId("phone-approver-ask"));
     expect(await screen.findByTestId("phone-approver-code")).toHaveTextContent("482-910");
@@ -160,12 +160,12 @@ describe("PhoneVaultApprovals", () => {
     );
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
-    const approve = await screen.findByRole("button", { name: "Approve once" });
+    const approve = await screen.findByRole("button", { name: "Approve" });
     fireEvent.click(approve);
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Approval cancelled.");
-    expect(screen.getByText("claude-code")).toBeInTheDocument();
+    expect(screen.getByText(/^claude-code requests/)).toBeInTheDocument();
   });
 
   it("sends the typed item for a need request and clears it from the screen afterwards", async () => {
@@ -186,9 +186,9 @@ describe("PhoneVaultApprovals", () => {
     });
 
     render(<PhoneVaultApprovals request={request} hostLabel="Studio Mac" />);
-    const secretInput = await screen.findByLabelText("Value");
+    const secretInput = await screen.findByTestId("vault-secret-value");
     fireEvent.change(secretInput, { target: { value: "sk_live_test_123" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save and approve" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save to vault" }));
 
     await waitFor(() => expect(screen.queryByText(/create a refund/)).toBeNull());
     const answerCall = request.mock.calls.find(([path]) => path === "/api/v1/vault/approvals/answer");
@@ -199,7 +199,7 @@ describe("PhoneVaultApprovals", () => {
       item: {
         title: "Stripe",
         kind: "api_key",
-        value: "sk_live_test_123",
+        secret: "sk_live_test_123",
       },
     });
   });
