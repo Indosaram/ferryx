@@ -317,15 +317,7 @@ async fn the_project_named_in_answer_to_the_question_is_admitted() {
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );
 
-    let asked = AppTurnGuard::begin(
-        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
-        "req-c2",
-        "고쳐줘",
-    );
-    let outcome = tools
-        .handle(app(Some(asked.token()), submit()))
-        .await
-        .unwrap();
+    let outcome = t21_submit(&tools, "req-c2", "고쳐줘").await;
     assert_eq!(outcome["missing"], "project");
     assert_eq!(goals(&pool).await, 0);
 
@@ -356,15 +348,7 @@ async fn an_answer_to_the_question_ignores_the_proposal_title() {
         pool.clone(),
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );
-    let asked = AppTurnGuard::begin(
-        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
-        "req-c4",
-        "고쳐줘",
-    );
-    tools
-        .handle(app(Some(asked.token()), submit()))
-        .await
-        .unwrap();
+    t21_submit(&tools, "req-c4", "고쳐줘").await;
 
     let answer = AppTurnGuard::begin(
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
@@ -419,10 +403,10 @@ async fn without_a_question_the_same_title_still_names_two_projects() {
     assert_eq!(goals(&pool).await, 0);
 }
 
-/// The newest open question takes the owner's number, whatever it asks for; once it is answered
-/// the one before it does. Its option's name answers it as well.
+/// The question posted last takes the owner's number, whatever it asks for. The one before it takes
+/// neither a number nor its option's name afterwards, only an answer that names it.
 #[tokio::test]
-async fn the_newest_open_question_takes_the_number_whatever_it_asks() {
+async fn only_the_question_posted_last_takes_an_unnamed_answer() {
     use crate::supervisor::system_work::tests::{goal_targets, two_host_pool};
     let pool = two_host_pool().await;
     let tools = t21_tools(&pool);
@@ -435,7 +419,15 @@ async fn the_newest_open_question_takes_the_number_whatever_it_asks() {
     assert_eq!(answered["outcome"], "admitted", "{answered}");
     let other = ("other".to_owned(), "host-a".to_owned());
     assert_eq!(goal_targets(&pool).await, [other.clone()]);
-    t21_submit(&tools, "req-c10", "host-b").await;
+    for (request_id, text) in [("req-c10", "2"), ("req-c11", "host-b")] {
+        let outcomes = say(&tools, &APP_TURNS, request_id, text, false).await;
+        assert!(outcomes.is_empty(), "{text}: {outcomes:?}");
+    }
+    let (question_id, _) = newest_question(&pool, "host").await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let named =
+        AppTurnGuard::begin_for_question(runtime.turns(), "req-c12", "host-b", &question_id);
+    tools.finish_turn(&app_scope(), named.token()).await;
     let ferryx = ("ferryx".to_owned(), "host-b".to_owned());
     assert_eq!(goal_targets(&pool).await, [other, ferryx]);
 }
@@ -544,40 +536,28 @@ async fn words_for_an_open_question_are_a_hint_and_never_refused() {
 /// Why a bare number is no answer to the question before it.
 #[derive(Clone, Copy, Debug)]
 enum Passed {
-    /// The question is older than 30 minutes.
-    Expired,
     /// The supervisor offered other choices since.
     OtherChoices,
     /// A newer question was asked and answered since.
     NewerAnswered,
 }
 
-/// A bare number answers only what was asked last, for 30 minutes and until the supervisor says
-/// something else, also at the end of a turn that called no tool. A reply still answers it.
+/// A bare number answers only what was asked last, until the supervisor says something else, also at
+/// the end of a turn that called no tool. A reply still answers it.
 #[tokio::test]
-async fn a_bare_number_answers_only_the_last_recent_question() {
+async fn a_bare_number_answers_only_what_was_posted_last() {
     use crate::supervisor::transcript::{append, Role};
 
-    use Passed::{Expired, NewerAnswered, OtherChoices};
+    use Passed::{NewerAnswered, OtherChoices};
 
-    for passed in [Expired, OtherChoices, NewerAnswered] {
+    for passed in [OtherChoices, NewerAnswered] {
         for submits in [true, false] {
             let pool = many_project_pool().await;
             let tools = t21_tools(&pool);
-            let done = TurnEnded::Completed;
             t21_submit(&tools, "req-late1", "고쳐줘").await;
-            settle(&pool, &APP_TURNS, "req-late1", done).await;
             let (question_id, _) = newest_question(&pool, "project").await;
             let mut started = 0;
             match passed {
-                Expired => {
-                    let asked = chrono::Utc::now() - chrono::Duration::minutes(31);
-                    sqlx::query("UPDATE supervisor_questions SET created_at = ?")
-                        .bind(asked.to_rfc3339())
-                        .execute(&pool)
-                        .await
-                        .unwrap();
-                }
                 OtherChoices => {
                     let text = "Should I 1) merge or 2) wait?";
                     append(&pool, Role::Supervisor, text, &[], "reply:req-late2", 1)
@@ -602,6 +582,172 @@ async fn a_bare_number_answers_only_the_last_recent_question() {
     }
 }
 
+/// However old a question is, a number answers it while the supervisor has posted nothing since.
+#[tokio::test]
+async fn an_old_question_takes_a_number_while_it_is_the_newest_post() {
+    let pool = many_project_pool().await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-old1", "고쳐줘").await;
+    sqlx::query("UPDATE supervisor_questions SET created_at = '2000-01-01T00:00:00+00:00'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE supervisor_app_transcript SET created_at = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    say(&tools, &APP_TURNS, "req-old2", "2", false).await;
+    assert_eq!(goals(&pool).await, 1);
+}
+
+/// A goal's report posted after the question takes the next number and option name away from it:
+/// they answer nothing. The question still takes an answer that names it.
+#[tokio::test]
+async fn a_report_posted_after_a_question_takes_the_unnamed_answer() {
+    let pool = many_project_pool().await;
+    let tools = t21_tools(&pool);
+    let running = t21_submit(&tools, "req-report1", "fix the pane README").await;
+    let goal_id = running["receipt"]["goal_id"].as_str().unwrap().to_owned();
+    t21_submit(&tools, "req-report2", "고쳐줘").await;
+    let (question_id, _) = newest_question(&pool, "project").await;
+    let report = "1. merged 2. released";
+    let posted =
+        crate::supervisor::goal_report::report_line(&pool, &goal_id, "report:q1", report).await;
+    assert!(posted.unwrap());
+    for (request_id, text) in [("req-report3", "2"), ("req-report4", "other")] {
+        let outcomes = say(&tools, &APP_TURNS, request_id, text, false).await;
+        assert!(outcomes.is_empty(), "{text}: {outcomes:?}");
+    }
+    assert_eq!(goals(&pool).await, 1);
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let named = AppTurnGuard::begin_for_question(runtime.turns(), "req-report5", "2", &question_id);
+    tools.finish_turn(&app_scope(), named.token()).await;
+    assert_eq!(goals(&pool).await, 2);
+}
+
+/// A number is read against what the owner saw when he sent it: a report posted between its
+/// receipt and its turn does not take the question away, whichever app client sent it.
+#[tokio::test]
+async fn a_number_is_read_as_of_its_receipt() {
+    use crate::supervisor::obligations::{open_owner_request, OwnerRequest};
+    use crate::supervisor::transcript::{append, now_ms, Role};
+    for adapter in ["desktop", "phone"] {
+        let pool = many_project_pool().await;
+        let tools = t21_tools(&pool);
+        t21_submit(&tools, "req-queued1", "고쳐줘").await;
+        sqlx::query("UPDATE supervisor_app_transcript SET created_at = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        open_owner_request(
+            &pool,
+            &OwnerRequest {
+                adapter,
+                conversation_id: APP_CHANNEL,
+                source_message_id: "req-queued2",
+                channel_id: None,
+                thread_id: None,
+                text: "2",
+                resume: None,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE owner_answer_obligations SET admitted_at = '2020-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let report = "Goal is done.";
+        append(&pool, Role::Supervisor, report, &[], "report:q2", now_ms())
+            .await
+            .unwrap();
+        say(&tools, &APP_TURNS, "req-queued2", "2", false).await;
+        assert_eq!(goals(&pool).await, 1, "{adapter}");
+    }
+}
+
+/// An app turn that fails after its core started work answers with that work, not with a failure
+/// that asks the owner to send the message again.
+#[tokio::test]
+async fn a_failed_app_turn_names_the_work_it_started() {
+    use crate::supervisor::fake_core_host;
+    use crate::supervisor::transcript::{converse, Converse, ConverseInput, CoreAppTurn, Flights};
+    let pool = owner_pool().await;
+    let (core, host, _data) = fake_core_host::core(&pool).await;
+    host.hold("README");
+    let input = ConverseInput {
+        text: "fix the README".into(),
+        mentions: Vec::new(),
+        request_id: "req-broken1".into(),
+        question_id: None,
+    };
+    let engine = CoreAppTurn {
+        core,
+        pool: pool.clone(),
+        input: input.clone(),
+    };
+    let flights = Flights::default();
+    let ctx = Converse {
+        pool: &pool,
+        engine: &engine,
+        adapter: ChannelProvider::PHONE,
+        rules: None,
+        flights: &flights,
+        now: &|| 7_i64,
+        changed: &|| {},
+        learning: None,
+    };
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let tools = t21_tools(&pool);
+    let breaks = async {
+        host.asked().await;
+        let turn = runtime.turns().only_live();
+        let submitted = tools.handle(app(Some(turn), submit())).await.unwrap();
+        host.fail_held();
+        submitted["receipt"]["goal_id"].as_str().unwrap().to_owned()
+    };
+    let (done, goal_id) = tokio::join!(converse(&ctx, &input), breaks);
+    let done = done.unwrap();
+    assert!(done["reply"].to_string().contains(&goal_id), "{done}");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM owner_answer_obligations WHERE answered_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0, "it does not run again");
+}
+
+/// A turn that asked the owner something and is run again asks anew: the core does not return the
+/// reply that showed the question its first run took back.
+#[tokio::test]
+async fn a_turn_that_asked_runs_again_in_full() {
+    use crate::supervisor::core_agent::{SupervisorCore, TurnRequest};
+    let pool = many_project_pool().await;
+    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+    host.hold("고쳐줘");
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let tools = t21_tools(&pool);
+    let request = || TurnRequest {
+        request_id: Some("req-twice1".into()),
+        ..TurnRequest::new("고쳐줘")
+    };
+    let scope = app_scope();
+    let first = AppTurnGuard::begin(runtime.turns(), "req-twice1", "고쳐줘");
+    let asks = async {
+        host.asked().await;
+        let asked = tools.handle(app(Some(first.token()), submit())).await;
+        assert_eq!(asked.unwrap()["missing"], "project");
+        host.finish_held("Which project?");
+    };
+    let (reply, ()) = tokio::join!(core.turn(&scope, first.token(), request()), asks);
+    assert!(reply.unwrap().text.contains("Which project?"));
+    drop(first);
+    let again = AppTurnGuard::begin(runtime.turns(), "req-twice1", "고쳐줘");
+    core.turn(&scope, again.token(), request()).await.unwrap();
+    assert_eq!(host.messages().len(), 2);
+}
+
 /// A later reply that shows the question again keeps it the one a number answers.
 #[tokio::test]
 async fn a_question_shown_again_still_takes_a_number() {
@@ -609,7 +755,6 @@ async fn a_question_shown_again_still_takes_a_number() {
     let pool = many_project_pool().await;
     let tools = t21_tools(&pool);
     t21_submit(&tools, "req-shown1", "고쳐줘").await;
-    settle(&pool, &APP_TURNS, "req-shown1", TurnEnded::Completed).await;
     for (request, text) in [
         ("reply:req-shown2", "All quiet."),
         (
@@ -658,13 +803,16 @@ fn t21_tools(pool: &SqlitePool) -> AppWorkTools {
     AppWorkTools::new(pool.clone(), runtime)
 }
 
-/// The model's submit in the turn of `request_id` answering `text`.
+/// The model's submit in the turn of `request_id` answering `text`, whose reply the owner got.
 async fn t21_submit(tools: &AppWorkTools, request_id: &str, text: &str) -> Value {
     let turn = t21_turn(request_id, text);
-    tools
+    let outcome = tools
         .handle(app(Some(turn.token()), submit()))
         .await
-        .unwrap()
+        .unwrap();
+    drop(turn);
+    settle(&tools.pool, &APP_TURNS, request_id, TurnEnded::Completed).await;
+    outcome
 }
 
 /// Todo 21: a reply to the project question with a typo of exactly one project's name
@@ -1241,12 +1389,7 @@ async fn a_stop_between_a_question_answer_and_its_admission_starts_no_goal() {
         let pool = many_project_pool().await;
         let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
         let tools = AppWorkTools::new(pool.clone(), runtime.clone());
-        let asked = AppTurnGuard::begin(runtime.turns(), "req-stop1", "고쳐줘");
-        tools
-            .handle(app(Some(asked.token()), submit()))
-            .await
-            .unwrap();
-        drop(asked);
+        t21_submit(&tools, "req-stop1", "고쳐줘").await;
         let question_id: String = sqlx::query_scalar(
             "SELECT question_id FROM supervisor_questions
               WHERE owner_principal = ? AND status = 'open'",
@@ -1316,8 +1459,39 @@ async fn newest_question(pool: &SqlitePool, missing: &str) -> (String, String) {
     .unwrap()
 }
 
-/// Settles the app message `request_id` as its ended turn does.
+/// Stores the reply of the turn of `request_id` in `channel`: the questions it asked, else a word.
+async fn store_reply(pool: &SqlitePool, channel: &OwnerChannel, request_id: &str) {
+    use crate::supervisor::transcript::{append, now_ms, Role};
+    let asked: Vec<String> = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions
+          WHERE status = 'open' AND json_extract(draft_json, '$.asked_by') LIKE '%:' || ?",
+    )
+    .bind(request_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let text = match asked.is_empty() {
+        true => "Done.".to_owned(),
+        false => format!("Question {}", asked.join(", ")),
+    };
+    match channel.channel_key.strip_prefix("chat:") {
+        Some(thread) => {
+            crate::supervisor::system_work::tests::store_chat_reply(pool, thread, &text).await;
+        }
+        None => {
+            let id = format!("reply:{request_id}");
+            append(pool, Role::Supervisor, &text, &[], &id, now_ms())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Ends the turn of the message `request_id` as the channel does, with its reply when it completed.
 async fn settle(pool: &SqlitePool, channel: &OwnerChannel, request_id: &str, ended: TurnEnded) {
+    if ended == TurnEnded::Completed {
+        store_reply(pool, channel, request_id).await;
+    }
     let mut conn = pool.acquire().await.unwrap();
     match channel.channel_key.strip_prefix("chat:") {
         Some(thread) => {
@@ -1454,12 +1628,7 @@ async fn a_stop_before_a_question_answer_is_recorded_starts_no_goal() {
         let pool = many_project_pool().await;
         let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
         let tools = AppWorkTools::new(pool.clone(), runtime.clone());
-        let asked = AppTurnGuard::begin(runtime.turns(), "req-early1", "고쳐줘");
-        tools
-            .handle(app(Some(asked.token()), submit()))
-            .await
-            .unwrap();
-        drop(asked);
+        t21_submit(&tools, "req-early1", "고쳐줘").await;
         let (question_id, _) = newest_question(&pool, "project").await;
 
         let turn = if by_id {

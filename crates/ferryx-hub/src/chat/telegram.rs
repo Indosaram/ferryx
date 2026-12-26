@@ -3672,8 +3672,9 @@ pub(crate) mod stub_tests {
             app_scope, AppTurnGuard, AppWorkTools, SupervisorChatWorkTools,
         };
         use crate::supervisor::system_work::tests::{
-            goal_targets, open_questions, two_host_pool, Submitting,
+            goal_targets, open_questions, store_chat_reply, two_host_pool, Submitting,
         };
+        use crate::supervisor::transcript::{append, Role};
         let pool = two_host_pool().await;
         let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
         let submit = |scope: ConversationScope, turn: &AppTurnGuard| WorkToolRequest {
@@ -3700,11 +3701,16 @@ pub(crate) mod stub_tests {
             owner_authored: true,
         };
         let asked = AppTurnGuard::begin(runtime.turns(), "req-both-1", "고쳐줘");
-        app.handle(submit(app_scope(), &asked)).await.unwrap();
+        let question = app.handle(submit(app_scope(), &asked)).await.unwrap();
         drop(asked);
+        let shown = question["detail"].as_str().unwrap();
+        append(&pool, Role::Supervisor, shown, &[], "reply:req-both-1", 1)
+            .await
+            .unwrap();
         let asked = AppTurnGuard::begin_on(runtime.turns(), thread.clone(), "req-both-2", "go");
-        chat.handle(submit(thread.scope(), &asked)).await.unwrap();
+        let question = chat.handle(submit(thread.scope(), &asked)).await.unwrap();
         drop(asked);
+        store_chat_reply(&pool, "thr-tg", question["detail"].as_str().unwrap()).await;
 
         let engine = Submitting::new(&pool);
         let (telegram, _) = connector(&pool, Engine::Fixed(engine.clone()));
@@ -3770,12 +3776,14 @@ pub(crate) mod stub_tests {
     }
 
     /// A Telegram reply in words answers the question it replies to; after the supervisor offered
-    /// other choices a bare number starts nothing, while a reply to the question still does.
+    /// other choices a bare number starts nothing, while a reply to the question still does. A reply
+    /// to another message answers nothing, though the question is the newest post.
     #[tokio::test]
     async fn a_telegram_question_is_answered_in_words_or_by_reply_after_other_choices() {
         use crate::supervisor::system_work::tests::{goal_targets, two_host_pool, Submitting};
         let pool = two_host_pool().await;
-        let (working, _) = connector(&pool, Engine::Fixed(Submitting::new(&pool)));
+        let submitting = Submitting::new(&pool);
+        let (working, _) = connector(&pool, Engine::Fixed(submitting.clone()));
         let talking = scripted(&pool, "Should I 1) merge or 2) wait?");
         let (talking, _) = connector(&pool, Engine::Fixed(talking));
         let (base, _calls) = serve_stub(Vec::new()).await;
@@ -3813,6 +3821,15 @@ pub(crate) mod stub_tests {
             reply["message"]["reply_to_message"] = json!({"message_id": second});
             working.handle_update(parsed(&reply)).await.unwrap();
             assert_eq!(goal_targets(&pool).await, [other.clone(), other.clone()]);
+
+            asked(7, 96).await;
+            submitting
+                .quiet
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut elsewhere = private(8, OWNER_ID, 97, "2");
+            elsewhere["message"]["reply_to_message"] = json!({"message_id": 90});
+            working.handle_update(parsed(&elsewhere)).await.unwrap();
+            assert_eq!(goal_targets(&pool).await.len(), 2);
         })
         .await;
     }

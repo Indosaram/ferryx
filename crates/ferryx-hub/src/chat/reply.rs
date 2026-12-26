@@ -80,6 +80,19 @@ pub(crate) async fn enqueue(
     .last_insert_rowid())
 }
 
+/// Stores `text` as a message that reached `session`.
+#[cfg(test)]
+pub(crate) async fn store_posted(pool: &SqlitePool, session: &SessionKey, text: &str) {
+    let mut conn = pool.acquire().await.unwrap();
+    let id = enqueue(&mut conn, session, text, true).await.unwrap();
+    sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE id = ?")
+        .bind(now_rfc3339())
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+}
+
 /// Posts a row just queued for `session`. `None` when it waits for the outbox retry.
 pub(crate) async fn post_queued(
     pool: &SqlitePool,

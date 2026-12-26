@@ -463,8 +463,9 @@ async fn slack_top_level_number_answers_the_dms_question() {
     assert_eq!(projects, [ferryx]);
 }
 
-/// A number in the thread of a question that picks none of its options is refused by nobody, and an
-/// answer to a question that is done receives a one-line refusal.
+/// A number in the thread of a question that picks none of its options is refused by nobody. Once
+/// the question is done, a number below the supervisor's later words there is ordinary text, and
+/// only an answer that names the question receives a one-line refusal.
 #[tokio::test]
 async fn slack_refuses_only_an_answer_to_a_done_question() {
     let (pool, _, _, _) = multi_project_pool().await;
@@ -492,10 +493,9 @@ async fn slack_refuses_only_an_answer_to_a_done_question() {
     })
     .await;
 
-    let q_ts: String = sqlx::query_scalar(
-        "SELECT question_message_ts FROM supervisor_questions WHERE owner_principal = ? AND status = 'open'",
+    let (question_id, q_ts): (String, String) = sqlx::query_as(
+        "SELECT question_id, question_message_ts FROM supervisor_questions WHERE status = 'open'",
     )
-    .bind(OWNER)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -520,12 +520,13 @@ async fn slack_refuses_only_an_answer_to_a_done_question() {
     assert!(!reply.contains("SUPERVISOR_QUESTION_INVALID"), "{reply}");
     assert_eq!(goals(&pool).await, 0);
 
-    // 2. An option's name answers it
-    let valid_reply = thread_message("UOWNER", "D7", "7901.000003", &q_ts, "ferryx");
+    // 2. An option's name answers it once it names the question
+    let answer = format!("{question_id} ferryx");
+    let answer = answer.as_str();
+    let valid_reply = thread_message("UOWNER", "D7", "7901.000003", &q_ts, answer);
     let admitted_valid = admit(&config, &valid_reply, "UBOT", true).unwrap();
     let fake3 = FakeConversation::new(&pool, true, "OK");
     with_test_api(base.clone(), "xoxb-test".into(), async {
-        let answer = "ferryx";
         try_handle(
             &config,
             &pool,
@@ -539,20 +540,21 @@ async fn slack_refuses_only_an_answer_to_a_done_question() {
     .await;
     assert_eq!(goals(&pool).await, 1);
 
-    // 3. Stale reply to now-answered question
-    let stale_reply = thread_message("UOWNER", "D7", "7901.000004", &q_ts, "1");
-    let admitted_stale = admit(&config, &stale_reply, "UBOT", true).unwrap();
-    let fake4 = FakeConversation::new(&pool, true, "Again");
-    let reply_stale = with_test_api(base, "xoxb-test".into(), async {
-        try_handle(&config, &pool, &admitted_stale, "1", None, fake4.as_ref()).await
+    // 3. A number below the question answers nothing: the receipt was posted there since
+    let quiet = FakeConversation::new(&pool, false, "One of what?");
+    let submits = FakeConversation::new(&pool, true, "Again");
+    let (number, stale) = with_test_api(base, "xoxb-test".into(), async {
+        let number = dm_in_thread("D7", &q_ts, "7901.000004", "1");
+        let number = t21_turn(&pool, &quiet, &number).await;
+        // 4. An answer that names the done question is stale
+        let stale = format!("{question_id} 1");
+        let stale = dm_in_thread("D7", &q_ts, "7901.000005", &stale);
+        (number, t21_turn(&pool, &submits, &stale).await)
     })
-    .await
-    .unwrap();
-    assert!(
-        reply_stale.contains("SUPERVISOR_QUESTION_INVALID"),
-        "{reply_stale}"
-    );
-    assert_eq!(goals(&pool).await, 1, "stale reply adds no second goal");
+    .await;
+    assert!(!number.contains("SUPERVISOR_QUESTION_INVALID"), "{number}");
+    assert!(stale.contains("SUPERVISOR_QUESTION_INVALID"), "{stale}");
+    assert_eq!(goals(&pool).await, 1, "neither adds a second goal");
 }
 
 /// With two open questions in one DM a number answers the newer one, and a reply below the older
@@ -596,8 +598,8 @@ async fn slack_two_open_questions_are_answered_newest_first_or_by_reply() {
 }
 
 /// In the thread below a question a newer question was asked. A number there answers the newer one,
-/// also when the model calls no work tool, and then nothing more; the older one still takes an
-/// option's name.
+/// also when the model calls no work tool, and then neither a number nor an option's name answers
+/// anything more; the older one still takes an answer that names it.
 #[tokio::test]
 async fn a_slack_thread_reply_answers_the_newest_question_of_the_thread() {
     use crate::supervisor::system_work::tests::open_questions;
@@ -620,18 +622,21 @@ async fn a_slack_thread_reply_answers_the_newest_question_of_the_thread() {
 
         let number = dm_in_thread("D27", root, "7985.000011", "2");
         t21_turn(&pool, &quiet, &number).await;
-        let older: Vec<String> = sqlx::query_scalar(
-            "SELECT question_message_ts FROM supervisor_questions WHERE status = 'open'",
+        let (older, message): (String, String) = sqlx::query_as(
+            "SELECT question_id, question_message_ts FROM supervisor_questions
+              WHERE status = 'open'",
         )
-        .fetch_all(&pool)
+        .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(older, [root]);
-        let again = dm_in_thread("D27", root, "7985.000012", "2");
-        t21_turn(&pool, &quiet, &again).await;
-        assert_eq!(goals(&pool).await, 1);
-        let name = dm_in_thread("D27", root, "7985.000013", "ferryx");
-        t21_turn(&pool, &quiet, &name).await;
+        assert_eq!(message, root);
+        for (ts, text) in [("7985.000012", "2"), ("7985.000013", "ferryx")] {
+            let again = dm_in_thread("D27", root, ts, text);
+            t21_turn(&pool, &quiet, &again).await;
+            assert_eq!(goals(&pool).await, 1, "{text}");
+        }
+        let named = dm_in_thread("D27", root, "7985.000014", &format!("{older} ferryx"));
+        t21_turn(&pool, &quiet, &named).await;
     })
     .await;
     let projects: Vec<String> =
@@ -1184,6 +1189,7 @@ async fn ask_for_project(
     project_id: String,
     scope: &ConversationScope,
 ) -> String {
+    use crate::chat::session::SessionKey;
     use crate::supervisor::questions::{ask, QuestionDraft, QuestionOption};
     let requirements = ["done.txt contains DONE | check: command [\"cargo\",\"test\"]".to_owned()];
     let draft = QuestionDraft {
@@ -1211,7 +1217,10 @@ async fn ask_for_project(
         name: "ferryx".into(),
         path: None,
     }];
-    let (question_id, _) = ask(pool, &draft, &options).await.unwrap();
+    let (question_id, shown) = ask(pool, &draft, &options).await.unwrap();
+    let thread = Some(QUESTION_THREAD);
+    let session = SessionKey::new("slack", Some("T1"), "D17", thread, "UOWNER");
+    crate::chat::reply::store_posted(pool, &session, &shown).await;
     sqlx::query("UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = ?")
         .bind(QUESTION_TS)
         .bind(&question_id)
@@ -1333,7 +1342,7 @@ async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
         );
         let scope = ConversationScope {
             project_id: None,
-            channel_key: "slack:T1:UBOT:D17:stop".into(),
+            channel_key: format!("slack:T1:UBOT:D17:{QUESTION_THREAD}"),
         };
         let question_id = ask_for_project(&pool, supervisor_id, project_id, &scope).await;
         // The stop's write follows the mark at once.
@@ -1506,7 +1515,7 @@ async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
         );
         let scope = ConversationScope {
             project_id: None,
-            channel_key: "slack:T1:UBOT:D17:early".into(),
+            channel_key: format!("slack:T1:UBOT:D17:{QUESTION_THREAD}"),
         };
         let question_id = ask_for_project(&pool, supervisor_id, project_id, &scope).await;
         let reference = reference.map(str::to_owned);
@@ -1820,10 +1829,10 @@ async fn t21_turn(pool: &SqlitePool, fake: &FakeConversation, event: &Value) -> 
 }
 
 /// Todo 21 (verify attempt 2): a Slack project question arms the owner's next message as its
-/// answer only in the question's own conversation (thread) and only while it is recent, and a
-/// typo answer is named in the reply.
+/// answer only in the question's own conversation (thread), however old it is, and a typo answer
+/// is named in the reply.
 #[tokio::test]
-async fn slack_answers_only_a_recent_question_of_the_same_thread() {
+async fn slack_answers_only_the_newest_question_of_the_same_thread() {
     let (pool, _, ferryx, _) = multi_project_pool().await;
     let fake = FakeConversation::new(&pool, true, "Which project?");
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
@@ -1848,26 +1857,107 @@ async fn slack_answers_only_a_recent_question_of_the_same_thread() {
             .unwrap();
         assert_eq!(project, ferryx);
 
-        // A question older than the pending window arms nothing.
+        // The age of a question that is still the newest post does not matter.
         let again = dm("UOWNER", "D21", "7901.000004", "오타 고쳐줘");
         t21_turn(&pool, &fake, &again).await;
         sqlx::query("UPDATE supervisor_questions SET created_at = '2000-01-01T00:00:00+00:00'")
             .execute(&pool)
             .await
             .unwrap();
-        let stale = dm("UOWNER", "D21", "7901.000005", "ferryxx");
-        let reply = t21_turn(&pool, &fake, &stale).await;
-        assert_eq!(goals(&pool).await, 1, "{reply}");
-        // Neither does a number.
-        sqlx::query("UPDATE supervisor_questions SET created_at = '2000-01-01T00:00:00+00:00'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let number = dm("UOWNER", "D21", "7901.000006", "2");
+        let number = dm("UOWNER", "D21", "7901.000005", "2");
         let reply = t21_turn(&pool, &fake, &number).await;
-        assert_eq!(goals(&pool).await, 1, "{reply}");
+        assert_eq!(goals(&pool).await, 2, "{reply}");
     })
     .await;
+}
+
+/// Whatever the hub posted in the direct message after the question (a report, a cron line, a
+/// notice), a number and an option's name are no longer for the question; one that names it is.
+#[tokio::test]
+async fn a_slack_post_of_any_writer_takes_the_unnamed_answer() {
+    use crate::chat::session::SessionKey;
+    let (pool, _, _, _) = multi_project_pool().await;
+    let asking = FakeConversation::new(&pool, true, "Which project?");
+    let quiet = FakeConversation::new(&pool, false, "Noted.");
+    let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        for (ts, text, asked_ts) in [
+            ("7962.000002", "2", "7962.000001"),
+            ("7962.000004", "other", "7962.000003"),
+        ] {
+            let ask = dm("UOWNER", "D61", asked_ts, "오타 고쳐줘");
+            t21_turn(&pool, &asking, &ask).await;
+            let session = SessionKey::new("slack", Some("T1"), "D61", None::<String>, "UOWNER");
+            let report = "1. merged 2. released";
+            crate::chat::reply::store_posted(&pool, &session, report).await;
+            let unnamed = dm("UOWNER", "D61", ts, text);
+            t21_turn(&pool, &quiet, &unnamed).await;
+            assert_eq!(goals(&pool).await, 0, "{text}");
+        }
+        let question_id: String = sqlx::query_scalar(
+            "SELECT question_id FROM supervisor_questions ORDER BY rowid DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let named = dm("UOWNER", "D61", "7962.000005", &format!("{question_id} 2"));
+        t21_turn(&pool, &quiet, &named).await;
+        assert_eq!(goals(&pool).await, 1);
+    })
+    .await;
+}
+
+/// A question whose first post failed is linked to the message the outbox posts later, so an
+/// answer below that message is its answer.
+#[tokio::test]
+async fn a_slack_question_posted_late_is_answered_below_its_message() {
+    let (pool, _, _, _) = multi_project_pool().await;
+    let asking = FakeConversation::new(&pool, true, "Which project?");
+    let quiet = FakeConversation::new(&pool, false, "Noted.");
+    let busy = json!({"ok": false, "error": "ratelimited"});
+    let taken = json!({"ok": true, "channel": "D62", "ts": "7963.000009"});
+    let script = vec![("chat.postMessage", vec![busy, taken])];
+    let (base, _calls) = serve_scripted("UBOT", script).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        let ask = dm("UOWNER", "D62", "7963.000001", "오타 고쳐줘");
+        t21_turn(&pool, &asking, &ask).await;
+        assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 1);
+        let message: Option<String> =
+            sqlx::query_scalar("SELECT question_message_ts FROM supervisor_questions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(message.as_deref(), Some("7963.000009"));
+        let below = dm_in_thread("D62", "7963.000009", "7963.000010", "2");
+        t21_turn(&pool, &quiet, &below).await;
+        assert_eq!(goals(&pool).await, 1);
+    })
+    .await;
+}
+
+/// A Slack turn that fails after it started work answers with that work and does not run again.
+#[tokio::test]
+async fn a_failed_slack_turn_names_the_work_it_started() {
+    let (pool, _, _) = owner_pool().await;
+    let failing = FakeConversation {
+        fail_after: true,
+        ..Arc::into_inner(FakeConversation::new(&pool, true, "")).unwrap()
+    };
+    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        let message = dm("UOWNER", "D63", "7964.000001", WORK);
+        t21_turn(&pool, &failing, &message).await;
+    })
+    .await;
+    let goal_id: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let posts = posted(&calls);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let text = posts[0]["text"].as_str().unwrap();
+    assert!(text.contains(&goal_id), "{text}");
+    assert_eq!(unanswered(&pool).await, 0);
 }
 
 /// Once the supervisor said something else in a direct message, or in a channel thread, a bare

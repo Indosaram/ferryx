@@ -501,6 +501,43 @@ async fn a_request_past_its_window_is_given_up_aloud() {
     assert!(texts[0].contains("다시 보내 주세요"), "{texts:?}");
 }
 
+/// A failure is told with the work its message had already registered, at the first failure and when
+/// the hub gives up, and never asks for the message again.
+#[cfg(feature = "hub-slack")]
+#[tokio::test]
+async fn a_failed_request_names_the_work_it_registered() {
+    use crate::chat::slack::with_test_api;
+    use crate::chat::slack_web::mock::serve_scripted;
+
+    let pool = memory_pool_long_timeout().await;
+    let goal_id = admit_goal(&pool, "app:registered", "running").await;
+    sqlx::query(
+        "UPDATE supervisor_requests SET source_adapter = 'slack', source_message_id = 'registered'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+    let fail = TurnEnd::Failed {
+        error: "ENGINE_CLOSED",
+        notice: "failed",
+    };
+    with_test_api(base, "xoxb-test".into(), async {
+        let request = resumable(&pool, "registered").await;
+        request.settle(Some(&thread()), fail).await;
+        drop(request);
+        let late = Utc::now() + chrono::Duration::hours(25);
+        assert!(take_due(&pool, late).await.unwrap().is_empty());
+    })
+    .await;
+    let texts = texts(&calls);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    for text in &texts {
+        assert!(text.contains(&goal_id), "{texts:?}");
+        assert!(!text.contains("다시 보내 주세요"), "{texts:?}");
+    }
+}
+
 /// A question the owner answered in a message that never became work is open again once that
 /// message runs no further turn, and not before; an answer that admitted its goal stays given.
 #[tokio::test]

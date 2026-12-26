@@ -145,6 +145,15 @@ impl TurnRegistry {
         })
     }
 
+    /// The token of the one live turn, for a test whose turn is started by the code under test.
+    #[cfg(test)]
+    pub(crate) fn only_live(&self) -> u64 {
+        let turns = self.lock();
+        let tokens: Vec<u64> = turns.live.keys().copied().collect();
+        assert_eq!(tokens.len(), 1, "live turns");
+        tokens[0]
+    }
+
     /// Records one submit's outcome on the live turn `turn`.
     pub(super) fn push_outcome(&self, turn: Option<u64>, outcome: &SubmitOutcome) {
         self.update(turn, |record| record.outcomes.push(outcome.clone()));

@@ -547,6 +547,21 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// Stores `text` as the newest reply of the panel chat `thread`.
+    pub(crate) async fn store_chat_reply(pool: &SqlitePool, thread: &str, text: &str) {
+        sqlx::query(
+            "INSERT INTO supervisor_chat_turns(turn_id, thread_id, role, content, created_at)
+             VALUES(?, ?, 'assistant', ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(thread)
+        .bind(text)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     /// How many questions about `missing` are open.
     pub(crate) async fn open_questions(pool: &SqlitePool, missing: &str) -> i64 {
         sqlx::query_scalar(

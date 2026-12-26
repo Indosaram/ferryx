@@ -1360,8 +1360,12 @@ mod tests {
             thread_id: None,
             reply_thread: None,
         };
-        for _ in 0..2 {
-            record_question(&pool, &place, reply.clone()).await.unwrap();
+        use crate::supervisor::transcript::{append, Role};
+        for id in ["reply:m0", "reply:m00"] {
+            let shown = record_question(&pool, &place, reply.clone()).await.unwrap();
+            append(&pool, Role::Supervisor, &shown, &[], id, 1)
+                .await
+                .unwrap();
         }
         let conversation = place.conversation(&pool).await.unwrap();
         let channel = OwnerChannel {

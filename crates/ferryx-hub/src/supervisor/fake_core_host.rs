@@ -78,6 +78,30 @@ impl FakeCoreHost {
     pub(crate) fn fail_runs(&self) {
         self.failing.store(true, Ordering::SeqCst);
     }
+
+    /// The runs held so far break off without a result, and every later one fails to start.
+    pub(crate) fn fail_held(&self) {
+        self.fail_runs();
+        self.held.lock().expect("lock").clear();
+    }
+
+    /// The runs held so far end with the answer `text`, and no later one is held.
+    pub(crate) fn finish_held(&self, text: &str) {
+        *self.hold.lock().expect("lock") = None;
+        for events in self.held.lock().expect("lock").drain(..) {
+            let started = RunEvent::Started {
+                thread: "held".to_owned(),
+            };
+            let ended = RunEvent::Ended(RunEnd::Succeeded {
+                response: text.to_owned(),
+            });
+            for event in [started, ended] {
+                events
+                    .try_send(event)
+                    .expect("the channel holds the whole run");
+            }
+        }
+    }
 }
 
 #[async_trait]
