@@ -11,7 +11,9 @@ impl DaemonServer {
     /// loaded here: their roots are probed (stat, `git rev-parse`) on a blocking worker after
     /// the listener binds, so readiness never waits on a scan of every workspace.
     pub fn new_for_daemon_boot() -> Self {
-        Self::off_executor(|| Self::construct(None, None, None, WorkspaceBootScan::AfterBind))
+        Self::off_executor(|| {
+            Self::construct(None, None, None, WorkspaceBootScan::AfterBind, false)
+        })
     }
 
     /// Headless CLI constructs synchronously inside its multi-thread runtime.
@@ -39,6 +41,7 @@ impl DaemonServer {
             auth_path,
             terminal_service,
             WorkspaceBootScan::AtConstruction,
+            cfg!(any(test, feature = "test-support")),
         )
     }
 
@@ -47,12 +50,13 @@ impl DaemonServer {
         auth_path: Option<PathBuf>,
         terminal_service: Option<Arc<TerminalService>>,
         workspace_scan: WorkspaceBootScan,
+        isolate_for_unit_test: bool,
     ) -> Self {
         // No-path unit constructors must never share or inspect owner state.
-        // Explicit paths keep their persistent restart semantics.
+        // Real daemon boots (`new_for_daemon_boot`) and explicit paths keep their persistent
+        // semantics even when `feature = "test-support"` is unified into a test binary.
         #[cfg(any(test, feature = "test-support"))]
-        let catalog_fixture = config_path
-            .is_none()
+        let catalog_fixture = (isolate_for_unit_test && config_path.is_none())
             .then(|| tempfile::tempdir().expect("private test catalog"));
         let isolated_dir = config_path
             .as_ref()
@@ -263,32 +267,24 @@ impl DaemonServer {
                 }
             }));
         crate::remote::ensure_gateway_bridges_installed();
-        #[cfg(any(test, feature = "test-support"))]
-        let remote_state = Arc::new(RemoteGatewayState::new_with_paths_and_service(
-            Arc::clone(&session_router) as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
-            Arc::clone(&terminal_service),
-            workspace_registry.clone(),
-            config_path,
-            auth_path,
-        ));
-        #[cfg(not(any(test, feature = "test-support")))]
-        let remote_state = if config_path.is_some() || auth_path.is_some() {
-            Arc::new(RemoteGatewayState::new_with_paths_and_service(
-                Arc::clone(&session_router)
-                    as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
-                Arc::clone(&terminal_service),
-                workspace_registry.clone(),
-                config_path,
-                auth_path,
-            ))
-        } else {
-            Arc::new(RemoteGatewayState::new_persistent_with_service(
-                Arc::clone(&session_router)
-                    as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
-                Arc::clone(&terminal_service),
-                workspace_registry.clone(),
-            ))
-        };
+        let remote_state =
+            if isolate_for_unit_test || config_path.is_some() || auth_path.is_some() {
+                Arc::new(RemoteGatewayState::new_with_paths_and_service(
+                    Arc::clone(&session_router)
+                        as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
+                    Arc::clone(&terminal_service),
+                    workspace_registry.clone(),
+                    config_path,
+                    auth_path,
+                ))
+            } else {
+                Arc::new(RemoteGatewayState::new_persistent_with_service(
+                    Arc::clone(&session_router)
+                        as Arc<dyn crate::remote::backend::RemoteSessionBackend>,
+                    Arc::clone(&terminal_service),
+                    workspace_registry.clone(),
+                ))
+            };
 
         let remote_state = Arc::try_unwrap(remote_state)
             .unwrap_or_else(|_| unreachable!("gateway not published yet"))
