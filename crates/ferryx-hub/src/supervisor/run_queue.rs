@@ -1297,9 +1297,10 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
             let why = if failed.iter().any(|(id, _)| *id == harness.id) {
                 crate::locale::text("이 작업에서 이미 실패함", "already failed this task")
             } else {
-                harness.unavailable_reason.clone().unwrap_or_else(|| {
-                    crate::locale::text("이유 없음", "no reason given")
-                })
+                harness
+                    .unavailable_reason
+                    .clone()
+                    .unwrap_or_else(|| crate::locale::text("이유 없음", "no reason given"))
             };
             let why: String = why.chars().take(REASON_CHARS).collect();
             format!("{}: {why}", harness.id)

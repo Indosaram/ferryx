@@ -458,9 +458,10 @@ pub async fn related_goal(
     let Some((title, run_state, detail, goal_id)) = row else {
         return Ok(None);
     };
-    let failed = <crate::supervisor::RunState as std::str::FromStr>::from_str(&run_state).is_ok_and(|state| {
-        crate::supervisor::run_queue::run_failed_for_good(state, detail.as_deref())
-    });
+    let failed = <crate::supervisor::RunState as std::str::FromStr>::from_str(&run_state)
+        .is_ok_and(|state| {
+            crate::supervisor::run_queue::run_failed_for_good(state, detail.as_deref())
+        });
     let hold = match detail.filter(|_| run_state == "degraded") {
         Some(detail) => crate::supervisor::current_launch_hold(pool, &goal_id, &detail)
             .await
@@ -470,7 +471,11 @@ pub async fn related_goal(
     Ok(Some(GoalProgress {
         title: title.unwrap_or_default(),
         // A run that failed for good asked nothing: it reads as a problem, not a confirmation.
-        run_state: if failed { "degraded".to_owned() } else { run_state },
+        run_state: if failed {
+            "degraded".to_owned()
+        } else {
+            run_state
+        },
         hold,
     }))
 }

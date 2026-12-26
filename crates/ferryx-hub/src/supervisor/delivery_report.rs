@@ -480,7 +480,9 @@ pub(crate) fn status_line(row: &DeliveryRecord) -> String {
                 .as_deref()
                 .is_some_and(|code| code.starts_with("push_"));
             let held = match row.merged_commit.as_ref() {
-                Some(merged) if row.mode == Mode::LocalPush && row.head.as_ref() != Some(merged) => {
+                Some(merged)
+                    if row.mode == Mode::LocalPush && row.head.as_ref() != Some(merged) =>
+                {
                     Some(text(
                         &format!("로컬 {target}에는 이전 버전이 이미 있고 푸시되지 않았습니다."),
                         &format!(

@@ -514,8 +514,12 @@ async fn resend_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
         .map_err(|error| failed(error.to_string()))?;
     let Some(goal) = goal.filter(|goal| goal.run_state == RunState::DeliveryUncertain) else {
         return Ok(crate::locale::text(
-            &format!("작업 {goal_id}은(는) 시작 확인을 기다리는 상태가 아니어서 다시 보내지 않았습니다."),
-            &format!("Goal {goal_id} is not waiting on an unconfirmed start, so nothing was sent again."),
+            &format!(
+                "작업 {goal_id}은(는) 시작 확인을 기다리는 상태가 아니어서 다시 보내지 않았습니다."
+            ),
+            &format!(
+                "Goal {goal_id} is not waiting on an unconfirmed start, so nothing was sent again."
+            ),
         ));
     };
     let owner = super::admission::installation_owner(pool)

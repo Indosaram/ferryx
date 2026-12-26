@@ -13,8 +13,8 @@ use crate::supervisor::run_queue::failed_for_good;
 use crate::supervisor::system_work::{SYSTEM_CHANNEL, SYSTEM_TURNS};
 use crate::supervisor::transcript::{self, Role};
 use crate::supervisor::{
-    delivery_report, goal_delivery, goal_of, owner_commands, request,
-    SupervisorError, SupervisorRuntime,
+    delivery_report, goal_delivery, goal_of, owner_commands, request, SupervisorError,
+    SupervisorRuntime,
 };
 
 /// Settles finished `started` backlog items from their goals and deliveries, recovers any
@@ -503,8 +503,8 @@ mod tests {
             dispatch.goal_revision,
             dispatch.generation,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
             .await
             .unwrap();
@@ -619,12 +619,11 @@ mod tests {
             .await
             .unwrap();
         tick(&pool, &rt).await.unwrap();
-        let held: String = sqlx::query_scalar(
-            "SELECT goal_id FROM supervisor_goals WHERE run_state = 'ready'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let held: String =
+            sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE run_state = 'ready'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let goal = goal_of(&pool, &held).await.unwrap().unwrap();
         crate::supervisor::transition_goal(
             &pool,
@@ -662,10 +661,12 @@ mod tests {
             }
         };
         let told = || async {
-            sqlx::query_scalar::<_, String>("SELECT text FROM supervisor_app_transcript ORDER BY id")
-                .fetch_all(&pool)
-                .await
-                .unwrap()
+            sqlx::query_scalar::<_, String>(
+                "SELECT text FROM supervisor_app_transcript ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
         };
         for n in 0..12 {
             start(n).await;
