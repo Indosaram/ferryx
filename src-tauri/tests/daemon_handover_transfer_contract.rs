@@ -293,6 +293,29 @@ impl TestAttachStream {
         }
     }
 
+    /// Reads the stream until it carries an agent state that names a conversation, and returns
+    /// that conversation's id.
+    async fn await_conversation(
+        &mut self,
+        max_duration: Duration,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        timeout(max_duration, async {
+            loop {
+                let mut line = String::new();
+                if self.reader.read_line(&mut line).await? == 0 {
+                    return Err("stream closed before a conversation arrived".into());
+                }
+                let message: serde_json::Value = serde_json::from_str(line.trim())?;
+                if message["type"] == "agentState" {
+                    if let Some(id) = message["providerSession"]["id"].as_str() {
+                        return Ok(id.to_owned());
+                    }
+                }
+            }
+        })
+        .await?
+    }
+
     async fn await_pattern_in_history_or_stream(
         &mut self,
         pattern: &str,
@@ -932,6 +955,79 @@ async fn a_session_exported_to_a_slow_successor_survives_and_returns_on_abort() 
         process_is_alive(child_pid),
         "child process must remain alive"
     );
+}
+
+/// An idle agent reports nothing until its next turn, so a new daemon that starts over the sessions
+/// of another one must already show the conversation the agent reported to the first.
+#[tokio::test]
+async fn a_successor_shows_the_conversation_an_idle_agent_reported_to_its_predecessor() {
+    const CONVERSATION: &str = "5f0f8f0e-2f38-4d36-8a51-9c6f1f0f7a11";
+    let budget = Duration::from_secs(10);
+
+    let mut daemons = PrivateDaemons::with_v5_flag(None);
+    let socket_path = daemons.socket();
+    let d1 = daemons.launch(None).await;
+    let pid_d1 = daemons.pid(d1);
+    let repo = daemons.repo();
+    let mut client = TestDaemonClient::connect(&socket_path, pid_d1)
+        .await
+        .expect("connect to D1");
+    client
+        .register_workspace("ws-conversation", &repo)
+        .await
+        .expect("register ws on D1");
+    let session_id = client
+        .spawn_with_shell(
+            "req-conversation",
+            "ws-conversation",
+            80,
+            24,
+            Some("/bin/sh"),
+            Some(&repo),
+        )
+        .await
+        .expect("spawn shell on D1");
+
+    let mut agent = UnixStream::connect(socket_path.with_file_name("agent-state.sock"))
+        .await
+        .expect("connect to the agent-state socket");
+    let report = serde_json::json!({
+        "type": "agentState",
+        "sessionId": session_id,
+        "state": "idle",
+        "agent": "codex",
+        "providerSession": { "key": "session_id", "id": CONVERSATION },
+    });
+    agent
+        .write_all(format!("{report}\n").as_bytes())
+        .await
+        .expect("report the conversation");
+    let shown = TestAttachStream::attach(&socket_path, pid_d1, &session_id, None)
+        .await
+        .expect("attach on D1")
+        .await_conversation(budget)
+        .await
+        .expect("D1 shows the conversation");
+    assert_eq!(shown, CONVERSATION);
+
+    let prepared = client
+        .send_request(&DaemonRequest::PrepareHandover)
+        .await
+        .expect("PrepareHandover on D1");
+    let DaemonResponse::PrepareHandoverOk {
+        legacy_socket_path, ..
+    } = prepared
+    else {
+        panic!("Expected PrepareHandoverOk, got {prepared:?}");
+    };
+    let d2 = daemons.launch(Some(Path::new(&legacy_socket_path))).await;
+    let shown = TestAttachStream::attach(&socket_path, daemons.pid(d2), &session_id, None)
+        .await
+        .expect("attach on D2")
+        .await_conversation(budget)
+        .await
+        .expect("D2 shows the conversation");
+    assert_eq!(shown, CONVERSATION);
 }
 
 /// True when a fresh open file description cannot take an exclusive flock on path, exactly as

@@ -26,7 +26,7 @@ impl DaemonSessionService {
             .map_err(machine_service_join_failed)
     }
 
-    async fn legacy_peer_machine_detail(
+    pub(crate) async fn legacy_peer_machine_detail(
         peer: &crate::daemon::proxy::LegacyPeer,
         id: &str,
     ) -> Result<SessionDetail, String> {

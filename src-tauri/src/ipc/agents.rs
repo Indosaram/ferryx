@@ -429,6 +429,38 @@ fn is_crush_session_hash(id: &str) -> bool {
 /// and only the innermost process opens the session file. A child is followed only when its command
 /// line is identical, so an agent's own subagents (same program, other arguments) are never taken
 /// for the pane's conversation.
+/// For each `(root_pid, agent, id)`, whether the agent in the pane under `root_pid` was started
+/// without `id` in its arguments, so whoever knows `id` learned it from the agent. False when the
+/// arguments name it, when the agent has left the pane, and when no process can be read. Blocking.
+pub(crate) fn ids_learned_after_launch(panes: &[(u32, String, String)]) -> Vec<bool> {
+    let entries = process_table_entries();
+    panes
+        .iter()
+        .map(|(root_pid, agent, id)| {
+            entries
+                .as_deref()
+                .is_some_and(|entries| learned_after_launch(entries, *root_pid, agent, id))
+        })
+        .collect()
+}
+
+fn learned_after_launch(
+    entries: &[(u32, u32, String)],
+    root_pid: u32,
+    agent_type: &str,
+    id: &str,
+) -> bool {
+    let args_of = |pid: u32| {
+        let (_, _, args) = entries.iter().find(|(entry_pid, _, _)| *entry_pid == pid)?;
+        Some(args.as_str())
+    };
+    // A pane can run the agent as its root process, without a shell above it.
+    descendant_agent_pid(entries, root_pid, agent_type)
+        .and_then(args_of)
+        .or_else(|| args_of(root_pid).filter(|args| args_match_agent(agent_type, args)))
+        .is_some_and(|args| !args.contains(id))
+}
+
 fn descendant_agent_pid(
     entries: &[(u32, u32, String)],
     root_pid: u32,
@@ -2110,6 +2142,26 @@ mod tests {
             ),
             Some(101)
         );
+    }
+
+    #[test]
+    fn only_an_id_missing_from_a_running_agents_arguments_was_learned_after_launch() {
+        let started = "0b8b3c1e-7a55-4c0e-9d2f-3f1c2a4b5d6e";
+        let switched = "5f0f8f0e-2f38-4d36-8a51-9c6f1f0f7a11";
+        let entries = vec![
+            (100, 1, "/bin/zsh -l".to_string()),
+            (101, 100, format!("claude --resume {started}")),
+            (200, 1, "/bin/zsh -l".to_string()),
+            (300, 1, format!("claude --resume {started}")),
+        ];
+        let learned = |root, id| learned_after_launch(&entries, root, "claude", id);
+        assert!(learned(100, switched));
+        // Its arguments may be all it is known by.
+        assert!(!learned(100, started));
+        assert!(!learned(200, switched), "the agent left the pane");
+        // The agent is the pane's root process.
+        assert!(learned(300, switched));
+        assert!(!learned(300, started));
     }
 
     #[test]

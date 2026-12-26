@@ -69,7 +69,89 @@ pub(super) fn adopt_transferred_ownership(
     Ok(())
 }
 
+/// How long a handover may spend on [`described_conversations`].
+#[cfg(unix)]
+const DESCRIBE_CONVERSATIONS_WAIT: Duration = Duration::from_secs(3);
+
+/// The conversation the predecessor shows for each of `sessions`, asked before the transfer: a
+/// daemon from before the commit record carried them answers this, but not whether it only read
+/// an id from the agent's launch arguments ([`DaemonServer::adopt_described_conversations`]
+/// decides that). A session it does not answer for in time is left out.
+#[cfg(unix)]
+pub(super) async fn described_conversations(
+    predecessor: &crate::daemon::proxy::LegacyPeer,
+    sessions: &[String],
+) -> Vec<crate::daemon::agent_state::LearnedConversation> {
+    use crate::remote::machine_protocol::SessionDetail;
+
+    let deadline = tokio::time::Instant::now() + DESCRIBE_CONVERSATIONS_WAIT;
+    let mut described = Vec::new();
+    for session_id in sessions {
+        let detail = DaemonSessionService::legacy_peer_machine_detail(predecessor, session_id);
+        let Ok(detail) = tokio::time::timeout_at(deadline, detail).await else {
+            tracing::warn!("The predecessor did not name every conversation in time");
+            break;
+        };
+        let Ok(SessionDetail::Running { session }) = detail else {
+            continue;
+        };
+        if let Some(provider_session) = session.provider_session {
+            described.push(crate::daemon::agent_state::LearnedConversation {
+                session_id: session_id.clone(),
+                agent: session.agent_type,
+                provider_session,
+                released: false,
+            });
+        }
+    }
+    described
+}
+
 impl DaemonServer {
+    /// Takes over the conversations an older predecessor showed ([`described_conversations`]) for
+    /// the sessions this daemon now owns, after those its commit record named. Taken only while
+    /// the agent runs without that id in its launch arguments: then the predecessor learned it
+    /// from the agent, where an id the arguments do name may be one the agent has left.
+    pub(super) async fn adopt_described_conversations(
+        &self,
+        described: Vec<crate::daemon::agent_state::LearnedConversation>,
+    ) {
+        let states = self.session_service.agent_state_hub();
+        let pty = self.terminal_service.pty_manager();
+        let candidates: Vec<_> = described
+            .into_iter()
+            .filter(|one| {
+                states
+                    .retained_state(&one.session_id)
+                    .is_none_or(|state| state.provider_session.is_none())
+            })
+            .filter_map(|one| {
+                let pid = pty.get_session(&one.session_id)?.pid()?;
+                let pane = (pid, one.agent.clone()?, one.provider_session.id.clone());
+                Some((pane, one))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let learned = crate::ipc::run_blocking(move || {
+            let (panes, conversations): (Vec<_>, Vec<_>) = candidates.into_iter().unzip();
+            let learned = crate::ipc::agents::ids_learned_after_launch(&panes);
+            Ok(conversations
+                .into_iter()
+                .zip(learned)
+                .filter_map(|(conversation, learned)| learned.then_some(conversation))
+                .collect::<Vec<_>>())
+        })
+        .await;
+        match learned {
+            Ok(conversations) => self.adopt_learned_conversations(conversations),
+            Err(error) => {
+                tracing::warn!(%error, "Could not check the conversations the predecessor showed");
+            }
+        }
+    }
+
     /// Takes over the conversations the committed predecessor learned from the agents of the
     /// sessions this daemon now owns. The predecessor still reports those it retained.
     pub(super) fn adopt_learned_conversations(
