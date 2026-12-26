@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { chunk, lastStarted, merge, parseList, parseRun, runNames, shardOf } from "./shard.mjs";
+import { chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -21,6 +21,13 @@ test("shards cover every test once and chunks keep the order", () => {
 
 test("the list drops benchmarks and the GPU suite", () => {
   expect(parseList("b::two: test\r\na::one: test\nx: bench\nnative_terminal::renderer::g: test\n")).toEqual(["a::one", "b::two"]);
+});
+
+test("relay integration targets request the split ferryx-relay binary", () => {
+  for (const name of ["relay_two_node", "relay_node_processes", "relay_mixed_versions", "relay_resume_matrix"]) {
+    expect(RELAY_BIN_TARGETS.has(name)).toBe(true);
+  }
+  expect(RELAY_BIN_TARGETS.has("backend_hardening")).toBe(false);
 });
 
 test("a run is complete only when the summary accounts for every test", () => {
@@ -345,6 +352,12 @@ test("a roster floor cannot lower the RAM a fleet host job needs", () => {
   expect(refused.err).toContain("freeRAM=12G/min=16G");
   expect(pick({ a: ["3 4", 0, 16] }, hostEnv({})).host).toBe("a");
   expect(pick({ a: ["3 24", 0, 20] }, hostEnv({})).code).toBe(3);
+});
+
+test("an explicit FERRYX_BUILD_RAM_FLOOR_GB overrides the fleet host default", () => {
+  const small = { a: ["3 4", 0, 5] };
+  expect(pick(small, hostEnv({})).code).toBe(3);
+  expect(pick(small, hostEnv({ FERRYX_BUILD_RAM_FLOOR_GB: "4" })).host).toBe("a");
 });
 
 test("a fleet host job never lands on a metered line", () => {

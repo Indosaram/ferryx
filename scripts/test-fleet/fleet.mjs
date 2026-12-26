@@ -44,9 +44,9 @@ const LIMITS = { linux: { deadline: 3600, hedge: 1800 }, windows: { deadline: 54
 // The gate, as codemagic.yaml and build-test.yml run it.
 const GATE = {
   clippy: "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features",
-  check: "cargo check --locked --manifest-path src-tauri/Cargo.toml --features server",
-  // The unit tests inside the binaries; ferryx-relay needs the server feature.
-  bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --features server --bins --no-fail-fast",
+  check: "cargo check --locked --manifest-path src-tauri/Cargo.toml",
+  // The unit tests inside the src-tauri binaries (`ferryx`, `ferryx-cli`).
+  bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --bins --no-fail-fast",
   fmt: 'bad=0; for m in src-tauri/Cargo.toml crates/*/Cargo.toml; do cargo fmt --manifest-path "$m" --all -- --check || bad=1; done; [ $bad = 0 ]',
   ui: "bun run --cwd ui build && { bad=0; bun run --cwd ui typecheck:test || bad=1; bun run --cwd ui test || bad=1; [ $bad = 0 ]; }",
   policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs && python3 scripts/ci_native_tests_test.py",
@@ -127,7 +127,7 @@ export function select(jobs, only) {
 
 // Slowest successful seconds per command job on a hosted Ubuntu runner (2026-12-25). Jobs are packed
 // into one run up to PACK_SECONDS; a job that has no figure yet counts as 300 s.
-export const SECONDS = {"ferryx-foundation":21,"ferryx-remote-chat":29,"ferryx-cloud-host":44,"ferryx-vault":171,"ferryx-hub":1120,"ferryx-rd":424,"ferryx-core":18,"fmt":46,"policy":5,"browser-engine-protocol":9,"ferryx-agent-control-proto":134,"ferryx-agent-detect":32,"ferryx-attach-core":18,"ferryx-browser":114,"ferryx-browser-import":55,"ferryx-calendar":39,"ferryx-daemon-client":531,"ferryx-daemon-protocol":114,"ferryx-host":231,"ferryx-mail":224,"ferryx-native-vt":291,"ferryx-paired-host":135,"ferryx-ptykeeper":129,"ferryx-remote-core":43,"ferryx-terminal":333,"ferryx-terminal-types":21,"ferryx-vt":307,"fxsh":19,"session-core":73,"bins":641,"ferryx-mail-core":172,"ferryx-native-terminal":321,"check":644,"clippy":897,"ui":1041,"ferryx-browser-engine":177};
+export const SECONDS = {"ferryx-foundation":21,"ferryx-remote-chat":29,"ferryx-cloud-host":44,"ferryx-vault":171,"ferryx-hub":1120,"ferryx-rd":424,"ferryx-core":18,"fmt":46,"policy":5,"browser-engine-protocol":9,"ferryx-agent-control-proto":134,"ferryx-agent-detect":32,"ferryx-attach-core":18,"ferryx-browser":114,"ferryx-browser-import":55,"ferryx-calendar":39,"ferryx-daemon-client":531,"ferryx-daemon-protocol":114,"ferryx-host":231,"ferryx-mail":224,"ferryx-native-vt":291,"ferryx-paired-host":135,"ferryx-ptykeeper":129,"ferryx-remote-core":43,"ferryx-terminal":333,"ferryx-terminal-types":21,"ferryx-vt":307,"fxsh":19,"session-core":73,"bins":641,"ferryx-mail-core":172,"ferryx-native-terminal":321,"check":644,"clippy":897,"ui":1041,"ferryx-browser-engine":177,"ferryx-account":120,"ferryx-relay":180};
 const PACK_SECONDS = 900;
 
 // The command jobs one runner takes at once. A job being run again, and an integration slice, goes alone.
@@ -141,7 +141,7 @@ function pack(queue, seconds) {
 }
 
 // Deadlines a job may take: an integration slice compiles up to twice more than other commands, the
-// server targets and the base programs.
+// split helper binaries and the integration test targets.
 const weight = j => (j.group === "integration" ? 2 : 1);
 
 // What a free machine takes. live: every lane that can still run something.
@@ -385,7 +385,12 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
   return { problems: [...problems, ...(leftovers ?? [])], lib, itests, moves, unstable, knownFailures };
 }
 
-export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_NO_METERED: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
+export const hostEnv = env => ({
+  ...env,
+  FERRYX_BUILD_NO_CLOUD: "1",
+  FERRYX_BUILD_NO_METERED: "1",
+  FERRYX_BUILD_RAM_FLOOR_GB: env.FERRYX_BUILD_RAM_FLOOR_GB || HOST_RAM_FLOOR_GB,
+});
 
 // The environment as the caller gave it: machines and tools we start never get the provider keys.
 let childEnv = process.env;

@@ -22,11 +22,12 @@ Ferryx is source-available under the license in [`LICENSE`](LICENSE). It is not 
 
 On Linux, install the GTK 3, WebKitGTK 4.1, and other system libraries required by
 [Tauri](https://v2.tauri.app/start/prerequisites/) before compiling the desktop binary, plus the
-remote desktop headers listed in the README's Linux prerequisites. The headless binaries
-(`ferryx-cli`, `ferryx-relay`, `ferryx-account`) build with `--no-default-features` and need
-neither; they do need the three hub features enabled until `hub_runtime::seed` gates its
-`omo_client` call, so use
-`--no-default-features --features hub-slack,hub-discord,hub-voice`.
+remote desktop headers listed in the README's Linux prerequisites. The headless `ferryx-cli` binary
+builds from `src-tauri/Cargo.toml` with `--no-default-features` and needs neither (it currently
+needs the three hub features enabled until `hub_runtime::seed` gates its `omo_client` call, so use
+`--no-default-features --features hub-slack,hub-discord,hub-voice`). The standalone server binaries
+(`ferryx-relay`, `ferryx-account`) live in their own crates (`crates/ferryx-relay/Cargo.toml` and
+`crates/ferryx-account/Cargo.toml`) and need neither desktop nor remote desktop libraries.
 
 Building on a throwaway Linux sandbox (Manus task VM over Tailscale, crates.io unreachable) is
 covered in [docs/MANUS_SANDBOX_BUILD.md](docs/MANUS_SANDBOX_BUILD.md): machine spec, the Zig and

@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, watch};
 
 pub type DesktopEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub const REMOTE_ACTIVE_SELECTION_CHANGED_EVENT: &str = "remote_active_selection_changed";
-pub const DEFAULT_RELAY_URL: &str = "https://relay.ferryx.dev";
+pub use ferryx_remote_core::relay_url::DEFAULT_RELAY_URL;
 
 /// Resolves the network interface address a `RemoteNetworkMode` should bind
 /// to, beyond the always-on loopback listener.

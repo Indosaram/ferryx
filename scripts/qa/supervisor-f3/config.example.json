@@ -16,7 +16,7 @@
     "remoteAgent": "/home/indo/code/ferryx-wt/supv-f3-final/scripts/qa/fixtures/native-remote-agent.mjs",
     "binary": "/home/indo/code/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-cli",
     "cli": "/home/indo/code/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-cli",
-    "relay": "/home/indo/code/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-relay",
+    "relay": "/home/indo/code/ferryx-wt/supv-f3-final/crates/ferryx-relay/target/debug/ferryx-relay",
     "uiDist": "/home/indo/code/ferryx-wt/supv-f3-final/ui/dist",
     "buildManifest": "/home/indo/code/ferryx-wt/supv-f3-final/scripts/qa/fixtures/candidate-manifest.json",
     "mhcBin": "/home/indo/.local/bin/mhc",

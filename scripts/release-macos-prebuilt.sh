@@ -118,7 +118,8 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features
 # arm64 Only"). It keeps cli-full while leaving out remote-desktop, which would need an x86_64
 # FFmpeg build that the same rule forbids.
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features cli-full --target x86_64-apple-darwin --bin ferryx-cli
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --target "$triple" --bin ferryx-account --bin ferryx-relay
+cargo build --manifest-path crates/ferryx-account/Cargo.toml --release --target "$triple" --bin ferryx-account
+cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --target "$triple" --bin ferryx-relay
 # crates/ferryx-rd resolves openssl-src to a different build-script hash than src-tauri, so keep
 # its target directory separate from CARGO_TARGET_DIR (matching Windows and Linux).
 rd_target_dir="$CARGO_TARGET_DIR/ferryx-rd"

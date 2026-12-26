@@ -94,8 +94,17 @@ pub fn run_shared_command(args: &[String]) -> Option<i32> {
         super::why::WHY_SUBCOMMAND => super::why::run_why_cli(args),
         super::run_window::RUN_SUBCOMMAND => super::run_window::run_window_cli(args),
         "hub" => crate::hub_runtime::run_hub_cli(args),
+        #[cfg(feature = "hub")]
         ferryx_hub::supervisor::core_tools::SUBCOMMAND => {
             super::core_tools::run_core_tools_cli(args)
+        }
+        #[cfg(not(feature = "hub"))]
+        "core-tools" => {
+            eprintln!(
+                "{}: core-tools requires the hub feature",
+                crate::hub_runtime::HUB_FEATURE_NOT_COMPILED
+            );
+            2
         }
         "open" => run_open(args),
         "browser" => run_browser(args),

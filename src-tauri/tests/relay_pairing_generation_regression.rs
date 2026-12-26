@@ -16,9 +16,9 @@ use ferryx_lib::remote::{
     attach_client::load_or_generate_client_attach_identity,
     auth::{sign_control_challenge, MachineIdentity},
     protocol::{ControlAuth, ControlAuthResponse, ControlChallenge},
-    relay_server::{relay_router, RelayState},
     session_transport::{establish_session, proxy_secure_to_gateway, SessionTransport},
 };
+use ferryx_relay::relay_server::{relay_router, RelayState};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use std::future::IntoFuture;
 use std::{net::SocketAddr, time::Duration};

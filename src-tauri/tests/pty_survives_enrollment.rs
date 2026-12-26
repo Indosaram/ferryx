@@ -3,8 +3,8 @@ mod hermetic_home;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferryx_lib::account::mailer::FileMailer;
-use ferryx_lib::account::service::AccountState;
+use ferryx_account::mailer::FileMailer;
+use ferryx_account::service::AccountState;
 use ferryx_lib::terminal::{PtyManager, TerminalOutputHub, TerminalService};
 use ferryx_lib::worktree::WorkspaceRegistry;
 
@@ -23,7 +23,7 @@ async fn serve_accounts(
         Arc::new(FileMailer::with_dir(mail_dir)),
     );
     let handle = tokio::spawn(async move {
-        let _ = ferryx_lib::account::service::serve(listener, Arc::new(state)).await;
+        let _ = ferryx_account::service::serve(listener, Arc::new(state)).await;
     });
     (origin, handle)
 }

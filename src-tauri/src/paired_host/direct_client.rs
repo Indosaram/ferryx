@@ -74,7 +74,7 @@ use super::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
 use super::direct_trust::{trusted_key, DirectTrustStore};
 use super::inventory::{CredentialLease, HostAttach, HostView};
 use super::secure_http::{shared_request, SecureTarget, CLIENT_BUILD};
-use crate::remote::relay_server::SessionKind;
+use ferryx_remote_core::relay_protocol::SessionKind;
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 
@@ -445,10 +445,11 @@ async fn load_attempt_with_pinned(
 mod tests {
     use super::*;
     use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
-    use crate::account::peer_record::{sign_peer_record, test_support::*};
+    use crate::account::peer_record::sign_peer_record;
     use crate::paired_host::inventory::{AuthStatus, GrantScope};
     use crate::scoped_contracts::Epoch;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ferryx_account::peer_record::test_support::*;
     use std::time::Duration;
 
     const LIMIT: Duration = Duration::from_secs(15);

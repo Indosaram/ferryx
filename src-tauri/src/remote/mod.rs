@@ -1,6 +1,5 @@
-pub mod account_gateway;
-pub mod account_grants;
-pub mod account_protocol;
+pub use ferryx_remote_core::account_grants;
+pub use ferryx_remote_core::account_protocol;
 pub mod activity_lease;
 pub mod api_catalog;
 pub mod apns;
@@ -9,7 +8,7 @@ pub mod attach_client;
 pub mod attach_crypto;
 pub use ferryx_foundation::attach_identity;
 pub mod attach_router;
-pub mod auth;
+pub use ferryx_remote_core::auth;
 pub mod backend;
 pub mod browser_admission;
 pub mod browser_backend;
@@ -45,9 +44,6 @@ pub mod push_seal;
 pub mod reference_chat;
 pub mod relay_client;
 pub use ferryx_remote_core::relay_mux;
-pub mod relay_node;
-pub mod relay_server;
-pub mod relay_tls;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop;
 pub(crate) mod repo_discovery;
@@ -103,6 +99,8 @@ pub use ferryx_remote_core::design_mode;
 
 #[cfg(test)]
 mod filesystem_tests;
+#[cfg(test)]
+mod relay_e2e_unit_tests;
 #[cfg(test)]
 mod relay_mux_gateway_tests;
 

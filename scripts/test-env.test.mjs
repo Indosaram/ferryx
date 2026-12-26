@@ -8,7 +8,7 @@ import { testEnv } from "./lib/test-env.mjs";
 const ROOT = resolve(import.meta.dir, "..");
 // What a build host that runs Ferryx itself exports.
 const HOST = { FERRYX_HANDOVER_V5: "0", FERRYX_ACCOUNT_ORIGIN: "https://relay.example.invalid" };
-const KEPT = { FERRYX_BASE_BIN_DIR: "/base", FERRYX_PROBE_TEXT: "x" };
+const KEPT = { FERRYX_BASE_BIN_DIR: "/base", FERRYX_RELAY_BIN: "/relay", FERRYX_PROBE_TEXT: "x" };
 
 const names = (text) => text.split("\n").map((line) => line.split("=")[0]).filter((name) => name.startsWith("FERRYX_"));
 

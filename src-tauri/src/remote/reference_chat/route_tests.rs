@@ -791,8 +791,8 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
         test_e2e_relay::pair_running_host,
     };
     use crate::remote::relay_client::RelayClient;
-    use crate::remote::relay_server::{relay_router, RelayState};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ferryx_relay::relay_server::{relay_router, RelayState};
 
     // Given an isolated gateway, real PTY, and production E2E-only relay/client with synthetic keys.
     let fixture = fixture().await;
@@ -2542,11 +2542,11 @@ async fn deleting_a_staged_file_this_target_no_longer_holds_succeeds_and_touches
 /// Plaintext relay requests for every reference-chat route are refused with 426 E2E_REQUIRED.
 #[tokio::test]
 async fn the_relay_refuses_plaintext_reference_chat_routes() {
-    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let state = ferryx_relay::relay_server::RelayState::new(vec![]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+        let _ = axum::serve(listener, ferryx_relay::relay_server::relay_router(state)).await;
     });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let session = "11111111-1111-1111-1111-111111111111";

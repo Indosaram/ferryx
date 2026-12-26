@@ -168,7 +168,7 @@ function startLoopbackRelay({ binaries, layout, token, timeoutMs = 60_000 }) {
   const relayBin = path.join(path.dirname(binaries.ferryx), 'ferryx-relay');
   if (!existsSync(relayBin)) {
     throw new Error(`ferryx-relay is missing at ${relayBin}; F3-11 pairs through a loopback relay, `
-      + 'so the run needs ferryx-relay (built with `--features server`) copied beside ferryx and ferryx-cli');
+      + 'so the run needs ferryx-relay (built from `crates/ferryx-relay`) copied beside ferryx and ferryx-cli');
   }
   const port = layout.port;
   const accountDataDir = path.join(layout.data, 'relay-account');
