@@ -73,6 +73,7 @@ import {
   forgetOpenConversation,
   holdsUnsent,
   keepOpenConversation,
+  listedBot,
   moveStagedImages,
   onStagedImages,
   openConversation,
@@ -351,8 +352,15 @@ export function SupervisorChatSurface({
   const imageActions = useMemo(() => imageActionHandlers(), []);
   const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
   const view = chatView(variant, compact);
-  const [keptThread] = useState(() => (threadId === undefined ? openConversation(supervisorKey, view, serving) : null));
-  const initialSelected = threadId ?? (keptThread || null);
+  const [initialKept] = useState(() => (threadId === undefined ? openConversation(supervisorKey, view, serving) : null));
+  const initialSelected = threadId ?? (initialKept || null);
+  /** The conversation this view opened instead of the latest. */
+  const keptThread = useRef(initialKept);
+  /**
+   * False while the thread was only opened automatically and nothing told what serves the bot: which
+   * thread to open is decided at the first answer, unless the owner picks or writes before it.
+   */
+  const decided = useRef(serving !== null || threadId !== undefined || initialKept !== null);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const selectedRef = useRef<string | null>(initialSelected);
   const lastThreadIdProp = useRef<string | null | undefined>(threadId);
@@ -484,9 +492,20 @@ export function SupervisorChatSurface({
 
   const shownIn = useRef({ view, serving });
   shownIn.current = { view, serving };
-  const remember = useCallback((threadId: string) => {
-    keepOpenConversation({ ...draftTargetRef.current, threadId }, shownIn.current.view, shownIn.current.serving);
+  // Whose conversation this is: once the view is gone, a stand-in id may have become a bot's.
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+    };
   }, []);
+  const ownerId = useCallback((supervisorId: string) => (gone.current ? listedBot(supervisorId) : supervisorId), []);
+  const remember = useCallback((threadId: string) => {
+    decided.current = true;
+    const target = draftTargetRef.current;
+    keepOpenConversation({ ...target, supervisorId: ownerId(target.supervisorId), threadId }, shownIn.current.view, shownIn.current.serving);
+  }, [ownerId]);
   const applySelection = useCallback((id: string | null, automatic = false) => {
     selectedRef.current = id;
     setSelectedId(id);
@@ -497,14 +516,32 @@ export function SupervisorChatSurface({
 
   // What this view opened on, a link's thread included, is what it shows from here on.
   useEffect(() => {
+    if (!decided.current) {
+      // An automatic choice is not remembered: it would replace the thread that may have to come back.
+      if (serving === null && selectedRef.current) return;
+      if (serving !== null) {
+        decided.current = true;
+        const kept = openConversation(supervisorKey, view, serving);
+        if (kept !== null) {
+          keptThread.current = kept;
+          autoOpened.current = true;
+          const next = kept || null;
+          if (next !== selectedRef.current) {
+            applySelection(next);
+            onThreadChangeRef.current?.(next);
+          }
+        }
+      }
+    }
     const shown = selectedRef.current ?? NEW_THREAD_KEY;
     if (shown || holdsUnsent({ ...draftTargetRef.current, threadId: shown })) remember(shown);
     else if (serving !== null) forgetOpenConversation(supervisorKey, view);
-  }, [remember, serving, supervisorKey, view]);
+  }, [applySelection, remember, serving, supervisorKey, view]);
 
   const selectThread = useCallback(
     (id: string | null) => {
       autoOpened.current = true;
+      decided.current = true;
       applySelection(id);
       setThreadPickerOpen(false);
       setDeferredQueued((row) => (row && row.threadId === id ? row : null));
@@ -530,10 +567,10 @@ export function SupervisorChatSurface({
   onThreadChangeRef.current = onThreadChange;
   // The first list lands in the latest conversation once; after that, going back stays back. A new
   // chat that was being written before the view was drawn anew stays open too.
-  const autoOpened = useRef(keptThread === NEW_THREAD_KEY);
+  const autoOpened = useRef(initialKept === NEW_THREAD_KEY);
   useEffect(() => {
-    if (keptThread) onThreadChangeRef.current?.(keptThread);
-  }, [keptThread]);
+    if (initialKept) onThreadChangeRef.current?.(initialKept);
+  }, [initialKept]);
 
   const reloadThreads = useCallback(async () => {
     const ticket = ++threadsTicket.current;
@@ -590,7 +627,7 @@ export function SupervisorChatSurface({
           setRunningTurn((turn) => (turn?.threadId === id ? null : turn));
         }
       } else if (
-        id === keptThread &&
+        id === keptThread.current &&
         result.error.code === "NOT_FOUND" &&
         !draftRef.current &&
         !holdsUnsent({ ...draftTargetRef.current, threadId: id })
@@ -604,7 +641,7 @@ export function SupervisorChatSurface({
         setDetailError(result.error.message);
       }
     },
-    [applySelection, bringUnconfirmed, client, keptThread, reloadThreads],
+    [applySelection, bringUnconfirmed, client, reloadThreads],
   );
 
   const clearOutboxFull = useCallback(() => {
@@ -771,7 +808,7 @@ export function SupervisorChatSurface({
   // while the reply runs is a new message, and the surface may be gone (another bot chosen) before the
   // answer arrives, when a stored copy would offer the same message again.
   // The holder is read when the target is used: the supervisor may move while a send is open.
-  const storedTarget = (threadId: string): DraftTarget => ({ hostId: draftTargetRef.current.hostId, supervisorId: supervisorKey, threadId });
+  const storedTarget = (threadId: string): DraftTarget => ({ hostId: draftTargetRef.current.hostId, supervisorId: ownerId(supervisorKey), threadId });
   const clearStoredDraft = (threadId: string) => {
     if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
   };
@@ -976,8 +1013,9 @@ export function SupervisorChatSurface({
     // The sent images leave the composer; the text left it when it was sent.
     const releaseComposer = () => {
       if (send.imageIds.length === 0) return;
-      const staged = stagedImages(supervisorKey, send.threadId);
-      setStagedImages(storedTarget(send.threadId), staged.filter((image) => !send.imageIds.includes(image.id)));
+      const target = storedTarget(send.threadId);
+      const staged = stagedImages(target.supervisorId, send.threadId);
+      setStagedImages(target, staged.filter((image) => !send.imageIds.includes(image.id)));
     };
     if (!result.ok) {
       if (!retry && REFUSED_BEFORE_THE_TURN.has(result.error.code)) {

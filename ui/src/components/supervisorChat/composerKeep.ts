@@ -1,17 +1,20 @@
 // What a conversation's composer holds that storage cannot: the staged images, and the sends this
 // window made with the images they carried. It outlives the chat view, which is drawn anew when
 // another computer takes over the bot or another bot is chosen, and is found by bot and thread.
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 
-import { loadDraft, loadUnconfirmed, onDraftsRevoked, otherHostTargets, type SupervisorDraftTarget, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
+import { loadDraft, loadUnconfirmed, moveBotDrafts, onDraftsRevoked, otherHostTargets, type SupervisorDraftTarget, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import type { TurnAttachment } from "../../lib/supervisorChatTypes";
 import type { StagedImage } from "./SupervisorModelPicker";
 
 const NO_IMAGES: readonly StagedImage[] = [];
 const staged = new Map<string, { readonly hostId: string; readonly images: readonly StagedImage[] }>();
 const listeners = new Set<() => void>();
-/** `serving` is null for a thread shown while nothing told what serves the bot, or once that changed without a chat. */
-const openConversations = new Map<string, SupervisorDraftTarget & { readonly serving: string | null }>();
+/**
+ * `serving` is null for a thread shown while nothing told what serves the bot, or once that changed
+ * without a chat. `reopen`: the next chat view of the bot opens it, whatever serves the bot.
+ */
+const openConversations = new Map<string, SupervisorDraftTarget & { readonly serving: string | null; readonly reopen?: boolean }>();
 
 /** The sends whose outcome is not known, by request id. */
 export const ownSends = new Map<
@@ -98,23 +101,40 @@ export function useServing(supervisorId: string, view: string, serving: string |
 }
 
 /**
- * The panel drawn while the bots are not listed is replaced by the named bot's once they are. The
- * conversation such a panel showed (`unlisted`) is the one to open again, as after a change of
- * computer; without a chat in it, the replacement is an ordinary opening.
+ * Stands in for the bot's id in `view` while the bot list cannot be read: the panel then shows the
+ * bot this computer hosts without knowing which one that is.
  */
-export function useUnlistedConversation(supervisorId: string, view: string, unlisted: boolean): void {
-  const before = useRef<{ readonly key: string; readonly open: unknown } | null>(null);
-  useEffect(() => {
-    const key = openKey(supervisorId, view);
-    const open = openConversations.get(key);
-    if (unlisted) {
-      if (before.current?.key !== key) before.current = { key, open };
-      return;
-    }
-    const was = before.current;
-    before.current = null;
-    if (open && was?.key === key && was.open !== open) openConversations.set(key, { ...open, serving: null });
-  }, [supervisorId, view, unlisted]);
+export const unlistedBot = (view: string): string => `${UNLISTED}${view}`;
+export const isUnlistedBot = (supervisorId: string): boolean => supervisorId.startsWith(UNLISTED);
+const UNLISTED = "unlisted:";
+
+/** The bots that stand-in ids turned out to be. */
+const listedAs = new Map<string, string>();
+
+/** The bot a stand-in id turned out to be; any other id as it is. */
+export const listedBot = (supervisorId: string): string => listedAs.get(supervisorId) ?? supervisorId;
+
+/**
+ * The list told that the panel `view` showed under a stand-in id was `botId`'s: what was written,
+ * staged, sent and picked there becomes that bot's, and its conversation is the one to open.
+ */
+export function adoptUnlisted(view: string, botId: string): void {
+  const from = unlistedBot(view);
+  listedAs.set(from, botId);
+  moveBotDrafts(window.localStorage, from, botId);
+  for (const [key, { hostId, images }] of [...staged]) {
+    const [supervisorId, threadId] = JSON.parse(key) as [string, string];
+    if (supervisorId !== from) continue;
+    staged.delete(key);
+    staged.set(stagedKey(botId, threadId), { hostId, images: [...stagedImages(botId, threadId), ...images] });
+  }
+  for (const [requestId, own] of ownSends) {
+    if (own.target.supervisorId === from) ownSends.set(requestId, { ...own, target: { ...own.target, supervisorId: botId } });
+  }
+  const open = openConversations.get(openKey(from, view));
+  if (!open) return;
+  openConversations.delete(openKey(from, view));
+  openConversations.set(openKey(botId, view), { ...open, supervisorId: botId, serving: null, reopen: true });
 }
 
 /** Whether a conversation has text, images or a send that nothing confirmed. */
@@ -136,7 +156,7 @@ export function holdsUnsent(target: SupervisorDraftTarget): boolean {
  */
 export function openConversation(supervisorId: string, view: string, serving: string | null): string | null {
   const own = openConversations.get(openKey(supervisorId, view));
-  if (own && ((serving !== null && own.serving !== serving) || holdsUnsent(own))) return own.threadId;
+  if (own && (own.reopen || (serving !== null && own.serving !== serving) || holdsUnsent(own))) return own.threadId;
   for (const open of openConversations.values()) {
     if (open.supervisorId === supervisorId && holdsUnsent(open)) return open.threadId;
   }

@@ -2,9 +2,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, expect, it, vi } from "vitest";
 
 import { createSupervisorStore, EMPTY_SNAPSHOT, setSupervisorSnapshotForTest, type SupervisorSnapshot } from "../../lib/supervisor";
-import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { createSupervisorChatClient, type SupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
-import { resetSelectedBotForTest, selectBot, type BotDirectory } from "../../lib/supervisorBots";
+import { resetSelectedBotForTest, selectBot, type BotDirectory, type BotsView } from "../../lib/supervisorBots";
 import type { DesktopBotSources } from "../../lib/supervisorDesktopBot";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
@@ -254,59 +254,162 @@ it("opens the latest thread when the owner returns to a bot this computer stands
   await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
 });
 
-// Until the list answers, an owner who never chose a bot sees the hosted one's panel without its name.
-it("keeps to one thread when the bot list lands after the panel is drawn", async () => {
-  const chat = await twoThreads();
+/** The host of an owner who never chose a bot; `hub` is what this computer's hub says in both panels. */
+async function hostOf(sendTurn?: SupervisorChatClient["sendTurn"]) {
+  const made = await twoThreads();
+  const chat = sendTurn ? { ...made, sendTurn } : made;
   const { sourcesFor } = sources(() => Promise.resolve(quiet));
+  let store = createSupervisorStore("default");
   let hub = hubOf(null);
   const named = (botId: string) => {
-    const store = createSupervisorStore(botId);
+    store = createSupervisorStore(botId);
     store.publish(hub);
     return { ...sourcesFor(botId), store, chatClient: { ...chat, botId } } as DesktopBotSources;
   };
   const { load, subscribe, actionsFor } = sourcesFor("default");
   const panel = { onFocusSession: vi.fn(), load, subscribe, actionsFor, chatClient: chat, sourcesFor: named };
-  const slowList = (directory: BotDirectory) => {
+  const view = render(<div />);
+  const visit = (directory: BotDirectory, says: SupervisorSnapshot = hubOf(null)) => {
+    hub = says;
+    view.rerender(<div />);
+    setSupervisorSnapshotForTest(says);
+    view.rerender(<SupervisorBotHost {...panel} directory={directory} />);
+  };
+  return { visit, publish: (says: SupervisorSnapshot) => act(() => store.publish(says)) };
+}
+
+/** `directory` whose first list fails; `readAgain` reads it as a change of the bots does. */
+function failingFirst(directory: BotDirectory) {
+  let onChange: () => void = () => undefined;
+  const list = vi.fn(directory.list).mockRejectedValueOnce(new Error("offline"));
+  const subscribe = (listener: () => void) => {
+    onChange = listener;
+    return () => undefined;
+  };
+  return { directory: { ...directory, list, subscribe }, readAgain: () => act(async () => onChange()) };
+}
+
+const loadingBot = () => screen.queryByTestId("supervisor-bot-loading");
+const NO_HUB: SupervisorSnapshot = { ...EMPTY_SNAPSHOT, hub: { available: false, running: false, error: "no answer" } };
+
+// A panel under a guessed name would keep the conversation under another bot than the one it is.
+it.each(["default", "work"])("shows no panel until the list names the hosted bot (%s)", async (botId) => {
+  const { visit } = await hostOf();
+  const visitSlowly = async (holder: string, says: SupervisorSnapshot) => {
+    const directory = hostedHere(botId, holder);
     let answer!: () => void;
     const answered = new Promise<void>((resolve) => {
       answer = resolve;
     });
-    return { directory: { ...directory, list: () => answered.then(directory.list) }, answer };
-  };
-  const view = render(<div />);
-  const visit = (directory: BotDirectory) => {
-    view.rerender(<div />);
-    setSupervisorSnapshotForTest(hub);
-    view.rerender(<SupervisorBotHost {...panel} directory={directory} />);
-  };
-  const listLands = async (answer: () => void) => {
-    const unnamed = picker();
+    visit({ ...directory, list: () => answered.then(directory.list) }, says);
+    expect(loadingBot()).not.toBeNull();
+    expect(screen.queryByTestId("supervisor-panel")).toBeNull();
     await act(async () => answer());
-    await waitFor(() => expect(picker()).not.toBe(unnamed));
+    expect(loadingBot()).toBeNull();
   };
-  visit(hostedHere("default", "mac"));
+  await visitSlowly("mac", hubOf(null));
   await openOlder();
-
   // Nothing changed computers.
-  const returned = slowList(hostedHere("default", "mac"));
-  visit(returned.directory);
-  await shows("thr-latest");
-  await listLands(returned.answer);
-  await shows("thr-latest");
-
-  // A thread picked before the list landed.
-  const picked = slowList(hostedHere("default", "mac"));
-  visit(picked.directory);
+  await visitSlowly("mac", hubOf(null));
   await openOlder();
-  await listLands(picked.answer);
+  // Another computer took the bot over.
+  await visitSlowly("nas", hubOf("nas"));
+  await shows("thr-older");
+});
+
+it("draws a usable panel when the first list takes too long", async () => {
+  const { visit } = await hostOf();
+  vi.useFakeTimers();
+  try {
+    visit({ ...hostedHere("work", "mac"), list: () => new Promise(() => undefined) });
+    expect(loadingBot()).not.toBeNull();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
+    expect(loadingBot()).toBeNull();
+    expect(screen.getByTestId("supervisor-panel")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("gives what was written while the list could not be read to the bot it turns out to be", async () => {
+  const { visit } = await hostOf();
+  const { directory, readAgain } = failingFirst(hostedHere("work", "mac"));
+  visit(directory);
+  await openOlder();
+  const unnamed = picker();
+  fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "half a message" } });
+  fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+  await screen.findByTestId("chat-composer-attachment");
+
+  await readAgain();
+  await waitFor(() => expect(picker()).not.toBe(unnamed));
+  await shows("thr-older");
+  expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
+  expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+});
+
+it("gives a message refused after the list landed back to the bot it was written for", async () => {
+  let refuse!: () => void;
+  const sendTurn = vi.fn<SupervisorChatClient["sendTurn"]>(
+    () => new Promise((resolve) => {
+      refuse = () => resolve({ ok: false, error: { code: "THREAD_BUSY", message: "busy", status: null, holderMachineId: null, holderLabel: null } });
+    }),
+  );
+  const { visit } = await hostOf(sendTurn);
+  const hosted = hostedHere("work", "mac");
+  const { directory, readAgain } = failingFirst(hosted);
+  visit(directory);
+  await openOlder();
+  const unnamed = picker();
+  fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "try this" } });
+  fireEvent.click(screen.getByTestId("chat-send"));
+  await waitFor(() => expect(sendTurn).toHaveBeenCalled());
+
+  await readAgain();
+  await waitFor(() => expect(picker()).not.toBe(unnamed));
+  await act(async () => refuse());
+  visit(hosted);
+  await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toHaveValue("try this"));
+  await shows("thr-older");
+});
+
+// The bot list names the previous holder: only the hub tells that this computer took the bot over.
+it("decides which thread to open at the first good answer of the hub", async () => {
+  const { visit, publish } = await hostOf();
+  const directory = hostedHere("work", "nas");
+  visit(directory, hubOf("nas"));
+  await openOlder();
+
+  visit(directory, NO_HUB);
+  await shows("thr-latest");
+  publish(hubOf(null));
   await shows("thr-older");
 
-  // Another computer took the bot over.
-  hub = hubOf("nas");
-  const moved = slowList(hostedHere("default", "nas"));
-  visit(moved.directory);
+  // What the owner picked before the answer stays.
+  visit(directory, hubOf("nas"));
   await shows("thr-older");
-  await listLands(moved.answer);
+  visit(directory, NO_HUB);
+  await shows("thr-latest");
+  fireEvent.click(picker());
+  fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === "thr-latest")!);
+  publish(hubOf(null));
+  expect(picker()).toHaveTextContent("thr-latest");
+});
+
+// A holder remembered from an earlier list may have been replaced since.
+it("brings the older thread back when the list tells that another computer took the bot", async () => {
+  const { visit } = await hostOf();
+  const heldBy = (machineId: string, over: Partial<BotsView> = {}) => {
+    const { bots, ...view } = twoBots();
+    return fakeDirectory({ ...view, bots: [bots[0]!, botFixture({ id: "work", holder: { machineId, label: machineId }, hostedBy: [machineId] })], ...over });
+  };
+  selectBot("work");
+  visit(heldBy("box").directory);
+  await openOlder();
+  const { directory, readAgain } = failingFirst(heldBy("nas").directory);
+  visit(directory);
+  await shows("thr-latest");
+  await readAgain();
   await shows("thr-older");
 });
 

@@ -19,14 +19,14 @@ import { sessionTriageChips } from '../../lib/supervisorPanel/triageChips';
 import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
 import { desktopSupervisorStore, useSupervisor, type SupervisorStore } from '../../lib/supervisor';
 import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
-import { isStandbyRole, type SupervisorLeaseRole } from '../../lib/supervisorModel';
+import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
-import { chatView, useServing } from '../supervisorChat/composerKeep';
+import { chatView, isUnlistedBot, useServing } from '../supervisorChat/composerKeep';
 import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/SupervisorChatSurface';
 import { Button } from '../ui/button';
 import { LogLine } from './ActionLog';
@@ -91,7 +91,7 @@ export type SupervisorPanelHostProps = {
   visible?: boolean;
   /** The hub state of the bot shown; the default follows the bot this daemon hosts. */
   store?: SupervisorStore;
-  /** The bot shown, when it is named: `heldBy` is the other machine whose panel is read, `holderId` the machine the bot list says holds it, `hereId` this computer. */
+  /** The bot shown, when it is named: `heldBy` is the other machine whose panel is read, `holderId` the machine the bot list says holds it (absent while the list cannot be read in full), `hereId` this computer. */
   bot?: { readonly name: string; readonly heldBy: string | null; readonly holderId?: string; readonly hereId?: string | null };
   /** The bot switcher, drawn beside the title. */
   switcher?: ReactNode;
@@ -105,14 +105,10 @@ const READ_ERROR = "Couldn't read the supervisor.";
 const SIDEBAR_CHAT_HOLDER_AWAY =
   "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
 
-/**
- * What the bot list says serves a bot this computer hosts. A list that could not be read does not say
- * which machine this is, and it is out of date when it names this computer while the hub stands by.
- */
-function listedServing(bot: SupervisorPanelHostProps['bot'], role: SupervisorLeaseRole | null | undefined): string | null {
+/** What the bot list says serves a bot this computer hosts; null when it does not say. */
+function listedServing(bot: SupervisorPanelHostProps['bot']): string | null {
   if (!bot?.holderId || !bot.hereId) return null;
-  if (bot.holderId !== bot.hereId) return bot.holderId;
-  return isStandbyRole(role) ? null : 'here';
+  return bot.holderId === bot.hereId ? 'here' : bot.holderId;
 }
 
 /** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
@@ -575,14 +571,16 @@ export function SupervisorPanelHost({
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
   // What serves the bot, null while that is not known. This computer is always 'here', in the panel
-  // drawn before the bot list and in a named bot's. The hub's word comes before the list's, which may
-  // still name the previous holder, and stays while the hub cannot be read.
+  // of a backend without bots and in a named bot's. For a bot hosted here only its hub tells: the bot
+  // list may still name the previous holder, so it counts only for a hub that has answered and does
+  // not know leases. The last word stays while the hub cannot be read. A panel without a listed bot
+  // tells nothing: whose conversation it shows is not known.
   const heldHere = Boolean(hub.hub.role) && !isStandbyRole(hub.hub.role);
   const hubServing = heldHere || (holderMachineId && holderMachineId === bot?.hereId) ? 'here' : holderMachineId;
   const lastHubServing = useRef<string | null>(null);
-  if (hub.hub.role || holderMachineId || store.supported()) lastHubServing.current = hubServing;
-  const servingHosted = hubPending ? null : (lastHubServing.current ?? listedServing(bot, hub.hub.role));
-  const serving = bot?.heldBy ? (bot.holderId ?? bot.heldBy) : servingHosted;
+  const hubAnswered = !hubPending && Boolean(hub.hub.role || holderMachineId || (store.supported() && !hub.hub.error));
+  if (hubAnswered) lastHubServing.current = hubServing ?? (hub.hub.role ? null : listedServing(bot)) ?? lastHubServing.current;
+  const serving = isUnlistedBot(sidebarMoodId) ? null : bot?.heldBy ? (bot.holderId ?? null) : lastHubServing.current;
   useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
 
   if (layout === 'workspace') {
