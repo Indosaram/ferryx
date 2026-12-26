@@ -673,7 +673,9 @@ pub async fn status_report_with(
         .as_ref()
         .and_then(|lease| lease.jobs_stopped.as_ref())
     {
-        warnings.push(format!("this computer's scheduled jobs stay stopped: {why}"));
+        warnings.push(format!(
+            "this computer's scheduled jobs stay stopped: {why}"
+        ));
     }
     problems.extend(
         crate::chat_gate::gate()

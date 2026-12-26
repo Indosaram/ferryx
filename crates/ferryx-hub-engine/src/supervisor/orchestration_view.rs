@@ -669,7 +669,8 @@ pub async fn view(
         sqlx::query_scalar("SELECT stopped_at FROM supervisor_stop WHERE id = 1")
             .fetch_optional(pool)
             .await?;
-    let elsewhere = super::owner_commands::jobs_elsewhere(pool, &crate::cron_pin::current()).await?;
+    let elsewhere =
+        super::owner_commands::jobs_elsewhere(pool, &crate::cron_pin::current()).await?;
     Ok(json!({
         "deliveryModes": modes.iter().map(|rule| json!({
             "projectId": rule.project_id, "mode": rule.mode,

@@ -39,7 +39,9 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         Ok::<_, std::io::Error>(lock)
     })
     .await
-    .map_err(|error| crate::error::HubError::message(format!("hub database open lock: {error}")))??;
+    .map_err(|error| {
+        crate::error::HubError::message(format!("hub database open lock: {error}"))
+    })??;
     let uri = format!("sqlite://{}", path.display());
     let options = SqliteConnectOptions::from_str(&uri)
         .map_err(|error| crate::error::HubError::config(format!("hub database url: {error}")))?
