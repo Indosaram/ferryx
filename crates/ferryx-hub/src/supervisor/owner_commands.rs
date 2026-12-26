@@ -231,6 +231,26 @@ pub async fn resume(pool: &SqlitePool) -> Result<bool> {
     Ok(stopped || fenced)
 }
 
+/// Makes the stop of this standby (`main`) the one in the holder's database attached as `other`:
+/// the owner says "stop" and "resume" to the holder only. Returns whether it changed.
+pub(crate) async fn follow_stop(conn: &mut sqlx::SqliteConnection) -> Result<bool> {
+    let lifted = sqlx::query(
+        "DELETE FROM main.supervisor_stop
+          WHERE NOT EXISTS(SELECT 1 FROM other.supervisor_stop)",
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let stopped = sqlx::query(
+        "INSERT OR IGNORE INTO main.supervisor_stop(id, stopped_at)
+         SELECT id, stopped_at FROM other.supervisor_stop",
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(lifted + stopped > 0)
+}
+
 async fn status(pool: &SqlitePool) -> Result<String> {
     let stopped = is_stopped(pool).await?;
     let core_up = crate::chat::owner_turn::engine().is_some();

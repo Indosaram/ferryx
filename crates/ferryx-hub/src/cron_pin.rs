@@ -438,7 +438,8 @@ pub enum Authority {
 /// (`enabled_at`); a newer definition that changed the schedule or pin, or set `enabled`,
 /// takes the defining side's next run. A row `other` leaves
 /// unpinned gets `other_unpinned`. The holder's copy also carries the owner's last resume, which
-/// lifts this machine's older harness fences. Returns the jobs added, changed or deleted.
+/// lifts this machine's older harness fences, and the owner's stop, which holds or frees this
+/// machine's jobs too. Returns the jobs added, changed or deleted, one more when the stop changed.
 ///
 /// The merge holds a pooled connection (never a detached one) and the write lock from before it
 /// reads, so a scheduler claim cannot interleave and closing the pool for a staged swap waits
@@ -627,12 +628,19 @@ async fn merge_attached(
     authority: Authority,
     other_unpinned: Option<&str>,
 ) -> Result<u64> {
+    let mut changed = 0;
     if authority == Authority::Definitions {
         crate::spend_guard::release_resumed(conn).await?;
+        // An older holder's database has no stop to follow.
+        if table_exists(conn, "other", "supervisor_stop").await?
+            && crate::supervisor::owner_commands::follow_stop(conn).await?
+        {
+            changed += 1;
+        }
     }
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
-        return Ok(0);
+        return Ok(changed);
     }
     let machine = pinning.machine.as_deref();
     let others = load_jobs(conn, "other").await?;
@@ -656,7 +664,6 @@ async fn merge_attached(
     let ids: BTreeSet<&String> = others.keys().chain(mains.keys()).collect();
     let definitions = authority == Authority::Definitions;
     let mut runs_from_other = Vec::new();
-    let mut changed = 0;
     let tx = &mut *conn;
     for id in ids {
         let (other, main) = (others.get(id), mains.get(id));
@@ -1097,6 +1104,42 @@ mod tests {
         let held = |harness| crate::spend_guard::hold(&local, harness, None);
         assert_eq!(held("omo").await.unwrap(), None);
         assert!(held("later").await.unwrap().is_some());
+        crate::storage::close_fully(&local).await;
+    }
+
+    /// The owner tells only the holder to stop or resume: a standby's jobs follow, and a stop left
+    /// from its own time as the holder does not hold them for good.
+    #[tokio::test]
+    async fn a_standby_follows_the_owners_stop_and_resume_on_the_holder() {
+        use crate::supervisor::owner_commands::is_stopped;
+        let dir = ScratchDir::new();
+        let (local, _) = file_db(&dir.0, "local.sqlite").await;
+        let standby = Pinning::of(Some("m-s"));
+        for (name, stopped) in [("stop.sqlite", true), ("resume.sqlite", false)] {
+            let (holder, holder_path) = file_db(&dir.0, name).await;
+            if stopped {
+                sqlx::query("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
+                    .bind(T0)
+                    .execute(&holder)
+                    .await
+                    .unwrap();
+            }
+            crate::storage::close_fully(&holder).await;
+            // The same state again is no change, so the scheduler is not woken for it.
+            for changed in [1, 0] {
+                let merged = merge_database(
+                    &local,
+                    &holder_path,
+                    &standby,
+                    Authority::Definitions,
+                    Some("m-h"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(merged, changed);
+                assert_eq!(is_stopped(&local).await.unwrap(), stopped);
+            }
+        }
         crate::storage::close_fully(&local).await;
     }
 
