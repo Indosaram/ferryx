@@ -404,6 +404,16 @@ pub(super) async fn uncommitted_files(
     Ok(dirty.lines().map(|line| line.trim().to_owned()).collect())
 }
 
+/// At most twenty of `files` by name, and how many more there are.
+pub(super) fn named_files(files: &[String]) -> String {
+    const NAMED: usize = 20;
+    let names = files[..files.len().min(NAMED)].join(", ");
+    match files.len().saturating_sub(NAMED) {
+        0 => names,
+        more => format!("{names} and {more} more"),
+    }
+}
+
 fn review_prefix(goal: &SupervisorGoal, head: &str, round: i64) -> String {
     let round = if round > 1 {
         format!(".{round}")
@@ -888,6 +898,14 @@ impl Finisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_file_list_names_twenty_and_counts_the_rest() {
+        let files: Vec<String> = (1..=23).map(|n| format!("f{n}")).collect();
+        let named = named_files(&files);
+        assert!(named.ends_with("f20 and 3 more"), "{named}");
+        assert_eq!(named_files(&files[..2]), "f1, f2");
+    }
 
     #[test]
     fn a_verdict_is_the_last_line_and_must_agree_with_itself() {

@@ -104,15 +104,13 @@ pub async fn decline(
     rt: &SupervisorRuntime,
     goal_id: &str,
 ) -> Result<bool, SupervisorError> {
-    let changed = goal_delivery::compare_and_set_state(
-        pool,
-        goal_id,
-        State::Asking,
-        State::Declined,
-        Some(("owner_declined", "declined by owner")),
-    )
-    .await
-    .map_err(storage)?;
+    let asking = state_for_display(pool, goal_id)
+        .await?
+        .filter(|row| row.state == State::Asking);
+    let changed = match asking {
+        Some(row) => close_refused(pool, &row, "owner_declined", "declined by owner").await?,
+        None => false,
+    };
     if changed {
         rt.changes().announce(goal_id);
     }
@@ -143,6 +141,56 @@ pub async fn retry(
         rt.changes().announce(goal_id);
     }
     Ok(changed)
+}
+
+/// Ends a delivery that may not go on. A change that already landed locally and was only not
+/// pushed is delivered, never declined: the target holds it.
+async fn close_refused(
+    pool: &SqlitePool,
+    row: &DeliveryRecord,
+    code: &str,
+    reason: &str,
+) -> Result<bool, SupervisorError> {
+    let mut landed = None;
+    if let (Mode::LocalPush, Some(head), Some(target)) =
+        (row.mode, row.head.as_deref(), row.target.as_deref())
+    {
+        if let Some(goal) = super::goal_of(pool, &row.goal_id).await? {
+            if let Some((tree, _)) = parts_finish::parent_tree(pool, &goal.lane_key).await? {
+                if contained(&tree, head, &format!("refs/heads/{target}")).await? {
+                    landed = Some((head, target));
+                }
+            }
+        }
+    }
+    let (next, code, reason) = match landed {
+        Some((head, target)) => {
+            sqlx::query(
+                "UPDATE supervisor_deliveries SET merged_commit = ?
+                  WHERE goal_id = ? AND state = ?",
+            )
+            .bind(head)
+            .bind(&row.goal_id)
+            .bind(row.state.as_str())
+            .execute(pool)
+            .await?;
+            (
+                State::Delivered,
+                "landed_not_pushed",
+                format!("local {target} has the change; it was not pushed"),
+            )
+        }
+        None => (State::Declined, code, reason.to_owned()),
+    };
+    goal_delivery::compare_and_set_state(
+        pool,
+        &row.goal_id,
+        row.state,
+        next,
+        Some((code, reason.as_str())),
+    )
+    .await
+    .map_err(storage)
 }
 
 /// The delivery row of a goal, for the report and panel.
@@ -597,8 +645,9 @@ impl Driver {
                     Some(url) => format!("merging is denied by the owner's rules; PR {url}"),
                     None => "merging is denied by the owner's rules".to_owned(),
                 };
-                self.move_to(row, State::Declined, Some(("permission_denied", &reason)))
-                    .await?;
+                if close_refused(&self.pool, row, "permission_denied", &reason).await? {
+                    self.runtime.changes().announce(&row.goal_id);
+                }
                 Ok(false)
             }
             Decision::Ask if row.approval != Some(Approval::Merge) => {
@@ -768,8 +817,8 @@ impl Driver {
         let dirty = parts_finish::uncommitted_files(&self.pool, &goal.lane_key).await?;
         if !dirty.is_empty() {
             let body = format!(
-                "Commit, delete or ignore these files in this worktree:\n{}",
-                dirty.join("\n")
+                "Commit, delete or ignore these files in this worktree: {}",
+                parts_finish::named_files(&dirty)
             );
             return self.repair(row, "uncommitted_changes", &body).await;
         }
@@ -1432,7 +1481,8 @@ impl Driver {
                JOIN lane_owned_worktrees o ON o.lane_key = g.lane_key
               WHERE d.state = 'delivered' AND o.host_id IS NULL AND o.branch IS NOT NULL
                 AND o.state <> 'removed'
-                AND COALESCE(d.reason_code, '') <> 'worktree_kept'",
+                AND COALESCE(d.reason_code, '')
+                    NOT IN ('worktree_kept', 'landed_not_pushed_kept')",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1496,8 +1546,15 @@ impl Driver {
             };
             sqlx::query(
                 "UPDATE supervisor_deliveries
-                    SET reason_code = ?, reason = ?, next_retry_at = ?, updated_at = ?
-                  WHERE goal_id = ?",
+                    SET reason_code = CASE
+                            WHEN reason_code IS NOT 'landed_not_pushed' THEN ?1
+                            WHEN ?1 = 'worktree_kept' THEN 'landed_not_pushed_kept'
+                            ELSE reason_code END,
+                        reason = CASE
+                            WHEN reason_code IS NOT 'landed_not_pushed' OR ?1 = 'worktree_kept'
+                            THEN ?2 ELSE reason END,
+                        next_retry_at = ?3, updated_at = ?4
+                  WHERE goal_id = ?5",
             )
             .bind(code)
             .bind(reason)

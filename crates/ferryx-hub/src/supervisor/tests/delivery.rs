@@ -11,6 +11,7 @@ use super::completion::{close_claims, git, ASSESS_COMPLETE};
 use super::finish::{commit, verify_after_review, PassingReviewer, Split};
 use crate::supervisor::autonomy_rules::{set_rule, Action, Decision};
 use crate::supervisor::completion::Verification;
+use crate::supervisor::delivery_report::status_line;
 use crate::supervisor::delivery_driver::{approve, decline, retry, state_for_display, Driver};
 use crate::supervisor::goal_delivery::{self, DeliveryRecord, Mode, State};
 use crate::supervisor::goal_of;
@@ -505,7 +506,7 @@ async fn a_hub_that_loses_the_lease_during_checks_does_not_land() {
 }
 
 #[tokio::test]
-async fn a_later_deny_stops_the_push_of_a_landed_change() {
+async fn a_later_deny_stops_the_push_and_says_the_landed_change_was_not_pushed() {
     let (split, _, head) = ready(Mode::LocalPush).await;
     let origin = add_origin(&split);
     let base = main_of(&origin);
@@ -519,8 +520,15 @@ async fn a_later_deny_stops_the_push_of_a_landed_change() {
         .await
         .unwrap();
 
-    assert_eq!(row(&split, &split.parent).await.state, State::Declined);
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::Delivered);
+    assert_eq!(stored.reason_code.as_deref(), Some("landed_not_pushed"));
     assert_eq!(main_of(&origin), base);
+    let line = status_line(&stored);
+    assert!(
+        line.contains("not pushed") || line.contains("push하지 않았습니다"),
+        "{line}"
+    );
 }
 
 #[tokio::test]

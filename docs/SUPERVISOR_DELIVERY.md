@@ -101,8 +101,16 @@ waits for your answer.
   Ferryx does not deliver them.
 - **The merge refusal is a guard, not a sandbox.** It does not catch a program called by its full
   path, a shell that reorders `PATH`, an agent that takes no environment from Ferryx (a relay or
-  terminal agent; `hub status` reports it), or another command with the same effect
-  (`gh api`, a git alias, `git update-ref`, checkout plus reset).
+  terminal agent; `hub status` reports it), or another command with the same effect (a git alias,
+  `git update-ref`, checkout plus reset).
+- **`gh api`:** treated as a merge are the pull request merge (`PUT .../pulls/N/merge`), the branch
+  merge (`POST .../merges`), `PATCH`, `POST` and `DELETE` on `.../git/refs/heads/...`, and the
+  GraphQL mutations that merge, enqueue, `updateRef` or `createCommitOnBranch`. Reads are not
+  held. It does not catch a GraphQL query read from a file, a write to a branch through another
+  endpoint (such as the contents API), or an HTTP client other than `gh`.
+- **Files left in a work tree:** a delivered tree that holds uncommitted, untracked or ignored files
+  is kept, and the files are named. A folder that is ignored as a whole counts as build output and
+  is **deleted with the tree**: do not keep your own files in one.
 - **Windows has no guard.**
 - Ferryx never stashes, resets, force pushes, merges with admin rights, deploys or releases, and it
   does not import GitHub issues into the backlog.

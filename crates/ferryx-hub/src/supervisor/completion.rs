@@ -820,7 +820,7 @@ impl CompletionDriver {
         }
         let dirty = super::parts_finish::uncommitted_files(&self.pool, &goal.lane_key).await?;
         if !dirty.is_empty() {
-            let dirty = dirty.join(", ");
+            let dirty = super::parts_finish::named_files(&dirty);
             let sent: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
                   WHERE goal_id = ? AND instr(instruction, ?) > 0)",

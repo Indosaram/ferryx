@@ -82,6 +82,10 @@ fn words_of(code: &str, reason: &str, target: Option<&str>, pr: Option<&str>) ->
             "병합해도 되는지 답을 기다립니다",
             "waiting for your yes to merge",
         ),
+        "landed_not_pushed" | "landed_not_pushed_kept" => say(
+            &format!("로컬 {target}에는 이미 변경이 있지만 push하지 않았습니다"),
+            &format!("local {target} already has the change; it was not pushed"),
+        ),
         "owner_declined" => say("전달을 거절하셨습니다", "you declined the delivery"),
         "permission_denied" => with(
             say(
@@ -162,9 +166,12 @@ fn words_of(code: &str, reason: &str, target: Option<&str>, pr: Option<&str>) ->
             ),
             after(reason, ": "),
         ),
-        "uncommitted_changes" => say(
-            "워크트리에 커밋하지 않은 수정이 있습니다",
-            "the worktree has uncommitted changes",
+        "uncommitted_changes" => with(
+            say(
+                "워크트리에 커밋하지 않은 수정이 있습니다",
+                "the worktree has uncommitted changes",
+            ),
+            after(reason, "this worktree: "),
         ),
         "unverifiable_check" => with(
             say(
@@ -390,6 +397,28 @@ pub(crate) fn status_line(row: &DeliveryRecord) -> String {
                 .as_deref()
                 .or(row.head.as_deref())
                 .map_or("?", short);
+            match row.reason_code.as_deref() {
+                Some("landed_not_pushed") => {
+                    return text(
+                        &format!("로컬 {target}에는 이미 변경이 있지만 push하지 않았습니다."),
+                        &format!("local {target} already has the change; it was not pushed."),
+                    );
+                }
+                Some("landed_not_pushed_kept") => {
+                    let files = after(row.reason.as_deref().unwrap_or_default(), "files: ");
+                    return text(
+                        &format!(
+                            "로컬 {target}에는 이미 변경이 있지만 push하지 않았습니다. \
+                             커밋되지 않은 파일이 있어 워크트리를 남겼습니다: {files}"
+                        ),
+                        &format!(
+                            "local {target} already has the change; it was not pushed. The \
+                             worktree was kept for these files: {files}"
+                        ),
+                    );
+                }
+                _ => {}
+            }
             let merged = match (row.mode, row.pr_url.as_deref()) {
                 (Mode::Local, _) => text(
                     &format!("{target}에 커밋 {commit}로 합쳤습니다. push하지 않았습니다."),
@@ -627,6 +656,9 @@ mod tests {
 
     #[test]
     fn a_reason_names_what_stopped_it_in_the_owner_language() {
+        let repair = "Commit, delete or ignore these files in this worktree: new.rs";
+        let named = words_of("uncommitted_changes", repair, None, None).unwrap();
+        assert!(named.ends_with(": new.rs"), "{named}");
         let reason = "uncommitted files in the main checkout overlap: a.txt, b.txt";
         let korean = words_of("overlap", reason, Some("main"), None).unwrap();
         assert!(

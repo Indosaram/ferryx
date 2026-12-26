@@ -566,13 +566,16 @@ pub async fn report_settled(
                     }
                 }
             } else if change.is_some()
-                || goal.operation_grant.iter().any(|operation| {
-                    matches!(
-                        operation,
-                        super::admission::OperationClass::Edit
-                            | super::admission::OperationClass::Commit
-                    )
-                })
+                || super::admission::goal_grant(pool, goal_id)
+                    .await?
+                    .iter()
+                    .any(|operation| {
+                        matches!(
+                            operation,
+                            super::admission::OperationClass::Edit
+                                | super::admission::OperationClass::Commit
+                        )
+                    })
             {
                 // A goal without write access changed nothing; any other may have.
                 not_run.push(crate::locale::text(

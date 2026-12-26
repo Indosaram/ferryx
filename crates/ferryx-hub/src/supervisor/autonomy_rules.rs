@@ -360,11 +360,13 @@ fn gh_words<'a>(rest: &[&'a str]) -> Vec<&'a str> {
 /// Whether a `gh api` call merges: the REST pull-request merge (`PUT`) and branch merge
 /// endpoints, or a GraphQL merge mutation written on the command line.
 fn gh_api_merges(rest: &[&str]) -> bool {
-    const MUTATIONS: [&str; 4] = [
+    const MUTATIONS: [&str; 6] = [
         "mergePullRequest",
         "mergeBranch",
         "enablePullRequestAutoMerge",
         "enqueuePullRequest",
+        "updateRef",
+        "createCommitOnBranch",
     ];
     if rest.iter().any(|arg| arg.trim_start_matches('/') == "graphql") {
         return rest
@@ -396,7 +398,11 @@ fn gh_api_merges(rest: &[&str]) -> bool {
         let path = arg.split('?').next().unwrap_or_default().trim_end_matches('/');
         let pull = path.contains("/pulls/") && path.ends_with("/merge");
         let branch = path.contains("repos/") && path.ends_with("/merges");
-        (pull && method == "PUT") || (branch && method == "POST")
+        // Moving, creating or deleting a branch ref changes a branch as a merge does.
+        let head = path.contains("/git/refs/heads/");
+        (pull && method == "PUT")
+            || (branch && method == "POST")
+            || (head && matches!(method.as_str(), "PATCH" | "POST" | "DELETE"))
     })
 }
 
@@ -539,6 +545,22 @@ mod tests {
         assert_eq!(actions("gh -R o/r pr create --fill"), [Action::OpenPr]);
         assert!(actions("gh api repos/o/r/pulls/5/merge").is_empty());
         assert!(actions("gh pr -R o/r view 5").is_empty());
+    }
+
+    #[test]
+    fn gh_api_writes_to_a_branch_ref_are_merges_and_reads_are_free() {
+        let writes = [
+            "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+            "gh api --method=POST repos/o/r/git/refs/heads/main",
+            "gh api -XDELETE repos/o/r/git/refs/heads/main",
+            "gh api graphql -f query='mutation{updateRef(input:{})}'",
+            "gh api graphql -f query='mutation{createCommitOnBranch(input:{})}'",
+        ];
+        for command in writes {
+            assert!(actions(command).contains(&Action::Merge), "{command}");
+        }
+        assert!(actions("gh api repos/o/r/git/refs/heads/main").is_empty());
+        assert!(actions("gh api -X GET repos/o/r/git/refs/heads/main -f a=b").is_empty());
     }
 
     #[tokio::test]
