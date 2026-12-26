@@ -85,7 +85,7 @@ export function MobileStage({ locale }: { readonly locale: LandingLocale }) {
               ) : (
                 <Bell className="h-3 w-3 text-amber-400" />
               )}
-              {s.inboxBadge}
+              {liveActive ? s.syncedBadge : s.inboxBadge}
             </span>
           </div>
 
@@ -116,7 +116,7 @@ export function MobileStage({ locale }: { readonly locale: LandingLocale }) {
                     <span className="font-mono">2m</span>
                   </div>
                   <p className="mt-1 truncate text-[13px] text-ink-soft">
-                    Apply migration 014_sessions.sql?
+                    {s.secondaryItem}
                   </p>
                 </div>
               </div>
@@ -125,7 +125,7 @@ export function MobileStage({ locale }: { readonly locale: LandingLocale }) {
             {step === Step.Approval && (
               <div key="approval" className="scene-in flex flex-1 flex-col gap-2.5">
                 <p className="ml-auto max-w-[88%] rounded-2xl bg-bay-row px-3.5 py-2 text-[12.5px] leading-snug text-ink">
-                  Add yearly pricing toggle and run tests.
+                  {s.userPrompt}
                 </p>
                 <div className="rounded-xl border border-line-strong bg-surface p-3.5">
                   <p className="flex items-center gap-1.5 text-[11px] font-medium text-amber-300">

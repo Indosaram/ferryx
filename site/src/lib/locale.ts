@@ -24,6 +24,9 @@ export interface LandingLocale {
       points: ReadonlyArray<{ name: string; text: string }>;
       stage: {
         inboxBadge: string;
+        syncedBadge: string;
+        secondaryItem: string;
+        userPrompt: string;
         approvalQuestion: string;
         approve: string;
         decline: string;
@@ -96,6 +99,9 @@ const messages = {
         ],
         stage: {
           inboxBadge: '2 waiting',
+          syncedBadge: 'Synced',
+          secondaryItem: 'Apply migration 014_sessions.sql?',
+          userPrompt: 'Add yearly pricing toggle and run tests.',
           approvalQuestion: 'Run bun test before pushing?',
           approve: 'Approve',
           decline: 'Decline',
@@ -171,6 +177,9 @@ const messages = {
         ],
         stage: {
           inboxBadge: '2 项待确认',
+          syncedBadge: '已同步',
+          secondaryItem: '应用迁移 014_sessions.sql 吗？',
+          userPrompt: '加上按年付费切换并运行测试。',
           approvalQuestion: '推送前先运行 bun test 吗？',
           approve: '批准',
           decline: '拒绝',
