@@ -119,6 +119,63 @@ fn kill_session_child(pid: Option<u32>) {
     }
 }
 
+/// Of the conversations a predecessor hands over, a daemon takes those of the sessions it owns.
+/// One an older predecessor only showed is not taken for a pane whose agent is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_adopts_conversations_only_for_sessions_it_owns() {
+    use crate::daemon::agent_state::LearnedConversation;
+
+    let root = tempfile::tempdir().unwrap();
+    let (server, _legacy, session_id, _output) = predecessor_with_session(root.path());
+    let conversation = |session_id: &str, id: &str| LearnedConversation {
+        session_id: session_id.into(),
+        agent: Some("claude".into()),
+        provider_session: AgentProviderSession {
+            launcher: None,
+            key: AgentProviderSessionKey::SessionId,
+            id: id.into(),
+            transcript_path: None,
+        },
+        released: false,
+    };
+    let states = server.session_service.agent_state_hub();
+
+    server
+        .adopt_described_conversations(vec![conversation(&session_id, "shown")])
+        .await;
+    assert!(states.current(&session_id).is_none());
+
+    server.adopt_learned_conversations(vec![
+        conversation(&session_id, "learned"),
+        conversation("elsewhere", "foreign"),
+    ]);
+    let held = states.current(&session_id).unwrap().provider_session;
+    assert_eq!(held.unwrap().id, "learned");
+    assert!(states.current("elsewhere").is_none());
+
+    let _ = server.terminal_service.close_session(&session_id).await;
+}
+
+/// The cron jobs a committed daemon started end with it: at once, or with its last session.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draining_daemon_exits_after_its_commit_only_without_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, _legacy, session_id, _output) = predecessor_with_session(root.path());
+    assert!(server.exits_after_commit(), "not draining");
+
+    server.handover_manager.force_draining_for_test();
+    assert!(!server.exits_after_commit());
+
+    server
+        .terminal_service
+        .close_session(&session_id)
+        .await
+        .unwrap();
+    assert!(server.exits_after_commit());
+}
+
 /// (a) The successor exported the session and then died: no commit, no decision. The predecessor
 /// takes the session back through the real abort gate, still serves it through the real attach and
 /// write gates, and a retried handover commits.
