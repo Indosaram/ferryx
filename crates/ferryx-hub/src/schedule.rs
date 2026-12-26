@@ -1735,12 +1735,12 @@ pub async fn settle_ended_runs(pool: &SqlitePool) -> Result<()> {
 
 /// Fails the runs of a dropped batch and reschedules their jobs. Each row is settled only
 /// while it is still running under this process's pid, so a row another owner already
-/// recovered is left alone.
+/// recovered is left alone. A claim whose job never started is due again.
 ///
-/// The occurrence is not replayed even when the interrupt was clean: the job gets its next
-/// future occurrence, exactly as a lease that ran out does. The script's process tree was
-/// killed with the batch, but it may already have done part of its work; running it again now
-/// could double that side effect.
+/// The occurrence of a started job is not replayed even when the interrupt was clean: the job
+/// gets its next future occurrence, exactly as a lease that ran out does. The script's process
+/// tree was killed with the batch, but it may already have done part of its work; running it
+/// again now could double that side effect.
 async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let now = Utc::now();
@@ -1759,11 +1759,30 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
             continue;
         }
         if fail_run_and_reschedule(&mut tx, run_id, &job_id, None, INTERRUPTED_ERROR, now).await? {
-            tracing::warn!(%job_id, %run_id, "cron batch was abandoned mid-run; marked failed and rescheduled");
+            tracing::warn!(%job_id, %run_id, "cron run was abandoned; settled and rescheduled");
         }
     }
     tx.commit().await?;
+    // The scheduler may be asleep until these rows' leases end.
+    poke_scheduler();
     Ok(())
+}
+
+/// Gives back every claim of this process that has not started, for a scheduler that begins: a
+/// pass cut off between a claim and its run task, or a claim no rollback could record. A task
+/// that still waits with such a claim does not start it ([`start_claim`]).
+pub async fn restore_unstarted_claims(pool: &SqlitePool) -> Result<()> {
+    let run_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM cron_runs
+         WHERE status = 'running' AND owner_pid = ? AND unstarted_occurrence IS NOT NULL",
+    )
+    .bind(i64::from(std::process::id()))
+    .fetch_all(pool)
+    .await?;
+    if run_ids.is_empty() {
+        return Ok(());
+    }
+    settle_abandoned_runs(pool, &run_ids).await
 }
 
 /// Whether a process with this pid currently exists. A direct, non-blocking OS query (no
@@ -1866,8 +1885,10 @@ fn warn_unparseable_next_run_at_once(job_id: &str, next_run_at: &str) {
 /// that died or handed over mid-batch left those rows behind with the job's `next_run_at`
 /// cleared, so the job never ran again.
 /// The job gets its next FUTURE occurrence: the missed one is never replayed, because a
-/// script may already have had external effects. A disabled job stays disabled and a job
-/// someone rescheduled keeps its newer `next_run_at`. Returns the number of recovered runs.
+/// script may already have had external effects. A claim whose job never started had none: its
+/// occurrence is due again as soon as the lease ends, whoever owns it. A disabled job stays
+/// disabled and a job someone rescheduled keeps its newer `next_run_at`. Returns the number of
+/// recovered runs.
 pub async fn recover_stale_runs<F>(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -1876,19 +1897,23 @@ pub async fn recover_stale_runs<F>(
 where
     F: Fn(u32) -> bool,
 {
-    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
-        "SELECT id, job_id, owner_pid, lease_until FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL",
+    let rows: Vec<(String, String, Option<i64>, String, bool)> = sqlx::query_as(
+        "SELECT id, job_id, owner_pid, lease_until, unstarted_occurrence IS NOT NULL
+         FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL",
     )
     .fetch_all(pool)
     .await?;
     let stale: Vec<_> = rows
         .into_iter()
-        .filter(|(run_id, _, owner_pid, lease_until)| {
+        .filter(|(run_id, _, owner_pid, lease_until, unstarted)| {
             let Some(lease) = parse_instant(lease_until) else {
                 return false;
             };
             if lease > now {
                 return false;
+            }
+            if *unstarted {
+                return true;
             }
             let owner = owner_pid.and_then(|pid| u32::try_from(pid).ok());
             // Our own pid but not in flight: this process dropped the batch (handover, setup
@@ -1899,6 +1924,7 @@ where
             }
             should_reclaim(owner, true, now - lease, &is_alive)
         })
+        .map(|(run_id, job_id, owner_pid, lease_until, _)| (run_id, job_id, owner_pid, lease_until))
         .collect();
     fail_leased_runs(pool, stale, LEASE_EXPIRED_ERROR, now).await
 }
@@ -1951,7 +1977,7 @@ async fn fail_leased_runs(
         let lease = Some(lease_until.as_str());
         if fail_run_and_reschedule(&mut tx, &run_id, &job_id, lease, error, now).await? {
             failed += 1;
-            tracing::warn!(%job_id, %run_id, error, "cron run lost its owner; marked failed and rescheduled");
+            tracing::warn!(%job_id, %run_id, error, "cron run lost its owner; settled and rescheduled");
         }
     }
     tx.commit().await?;
@@ -1960,7 +1986,8 @@ async fn fail_leased_runs(
 
 /// Fails one running row and gives its job its next occurrence. `lease_until` pins the exact
 /// lease that was judged, so a renewal or a finish that landed in between wins. A job another
-/// scheduler claimed meanwhile is left to that run. Returns false when the row had already moved.
+/// scheduler claimed meanwhile is left to that run. A claim whose job never started is rolled
+/// back instead, and its own occurrence is due again. Returns false when the row had already moved.
 async fn fail_run_and_reschedule(
     tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
     run_id: &str,
@@ -1970,6 +1997,20 @@ async fn fail_run_and_reschedule(
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let now_text = now.to_rfc3339();
+    let unstarted: Option<String> = sqlx::query_scalar(
+        "SELECT unstarted_occurrence FROM cron_runs
+         WHERE id = ?1 AND status = 'running' AND (?2 IS NULL OR lease_until = ?2)
+           AND unstarted_occurrence IS NOT NULL",
+    )
+    .bind(run_id)
+    .bind(lease_until)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(occurrence) = unstarted {
+        if roll_back_claim(tx, job_id, run_id, &occurrence, &now_text).await? {
+            return Ok(true);
+        }
+    }
     let changed = match lease_until {
         Some(lease) => sqlx::query(
             "UPDATE cron_runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status = 'running' AND lease_until = ?",
@@ -2076,8 +2117,6 @@ pub async fn claim_due_as(
     recover_dead_owner_runs(pool, now, pinning, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
     clear_resumed_retirements(pool, now).await?;
-    let now_text = now.to_rfc3339();
-    let lease = (now + LEASE).to_rfc3339();
     // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
     // offsets (e.g. `+09:00`) or `Z` suffixes agree with `next_wait` and never cause a 0ms spin.
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
@@ -2087,7 +2126,7 @@ pub async fn claim_due_as(
     .bind(&pinning.machine)
     .fetch_all(pool)
     .await?;
-    let mut due_rows: Vec<(DateTime<Utc>, String, String, String, String)> = rows
+    let mut due_rows: Vec<DueRow> = rows
         .into_iter()
         .filter_map(
             |(id, observed, expression, payload)| match parse_instant(&observed) {
@@ -2101,43 +2140,84 @@ pub async fn claim_due_as(
         .collect();
     due_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut claimed = Vec::new();
-    for (at, id, observed, expression, payload_json) in due_rows {
-        let occurrence = Some(observed.clone());
-        let mut tx = pool.begin_write().await?;
-        let won = sqlx::query(
-            "UPDATE scheduled_jobs SET next_run_at = NULL, updated_at = ? WHERE id = ? AND enabled = 1 AND next_run_at = ?",
-        )
-        .bind(&now_text)
-        .bind(&id)
-        .bind(&observed)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        if !won {
-            tx.rollback().await?;
-            tracing::debug!(job_id = %id, "cron occurrence was claimed by another scheduler");
-            continue;
+    for due in due_rows {
+        match claim_occurrence(pool, &due, now, owner_pid, pinning).await {
+            Ok(Some(job)) => claimed.push(job),
+            Ok(None) => {}
+            // The jobs claimed so far still run; this one stays due.
+            Err(error) if !claimed.is_empty() => {
+                tracing::warn!(%error, job_id = %due.1, "cron occurrence was not claimed");
+                break;
+            }
+            Err(error) => return Err(error),
         }
-        let run_id = uuid::Uuid::new_v4().to_string();
-        record_missed(&mut tx, &id, pinning, at, &expression, &payload_json, now).await?;
-        sqlx::query("INSERT INTO cron_runs(id, job_id, status, owner_pid, lease_until, started_at, started_by) VALUES(?,?, 'running', ?, ?, ?, ?)")
-            .bind(&run_id)
-            .bind(&id)
-            .bind(owner_pid)
-            .bind(&lease)
-            .bind(&now_text)
-            .bind(STARTED_BY_SCHEDULED)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        claimed.push(ClaimedJob {
-            id,
-            occurrence,
-            run_id,
-        });
     }
     Ok(claimed)
+}
+
+/// A due job: its instant, id, `next_run_at` as read, expression and payload.
+type DueRow = (DateTime<Utc>, String, String, String, String);
+
+/// Claims one due occurrence for `owner_pid`. Its row keeps the occurrence until the job starts
+/// ([`start_claim`]). `None` when another scheduler claimed it.
+async fn claim_occurrence(
+    pool: &SqlitePool,
+    due: &DueRow,
+    now: DateTime<Utc>,
+    owner_pid: u32,
+    pinning: &crate::cron_pin::Pinning,
+) -> Result<Option<ClaimedJob>> {
+    let (at, id, observed, expression, payload_json) = due;
+    let now_text = now.to_rfc3339();
+    let lease = (now + LEASE).to_rfc3339();
+    let mut tx = pool.begin_write().await?;
+    let won = sqlx::query(
+        "UPDATE scheduled_jobs SET next_run_at = NULL, updated_at = ? WHERE id = ? AND enabled = 1 AND next_run_at = ?",
+    )
+    .bind(&now_text)
+    .bind(id)
+    .bind(observed)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !won {
+        tx.rollback().await?;
+        tracing::debug!(job_id = %id, "cron occurrence was claimed by another scheduler");
+        return Ok(None);
+    }
+    let run_id = uuid::Uuid::new_v4().to_string();
+    record_missed(&mut tx, id, pinning, *at, expression, payload_json, now).await?;
+    sqlx::query("INSERT INTO cron_runs(id, job_id, status, owner_pid, lease_until, started_at, started_by, unstarted_occurrence) VALUES(?,?, 'running', ?, ?, ?, ?, ?)")
+        .bind(&run_id)
+        .bind(id)
+        .bind(owner_pid)
+        .bind(&lease)
+        .bind(&now_text)
+        .bind(STARTED_BY_SCHEDULED)
+        .bind(observed)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(ClaimedJob {
+        id: id.clone(),
+        occurrence: Some(observed.clone()),
+        run_id,
+    }))
+}
+
+/// Records that the job of a claim starts now, before its first effect. False when the claim was
+/// given back meanwhile: the job must not run then. On an error the claim still counts as not
+/// started.
+pub async fn start_claim(pool: &SqlitePool, run_id: &str) -> Result<bool> {
+    let started = sqlx::query(
+        "UPDATE cron_runs SET unstarted_occurrence = NULL WHERE id = ? AND status = 'running'",
+    )
+    .bind(run_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(started == 1)
 }
 
 /// Maximum window (in seconds) a claimed cron job waits/retries for a busy lane before
@@ -2308,21 +2388,37 @@ pub async fn rollback_unstarted_claim(
     original_occurrence: DateTime<Utc>,
 ) -> Result<bool> {
     let now_text = Utc::now().to_rfc3339();
-    let occ_text = original_occurrence.to_rfc3339();
+    let occurrence = original_occurrence.to_rfc3339();
     let mut tx = pool.begin_write().await?;
+    let rolled_back = roll_back_claim(&mut tx, job_id, run_id, &occurrence, &now_text).await?;
+    tx.commit().await?;
+    if rolled_back {
+        leave_in_flight(run_id);
+        poke_scheduler();
+    }
+    Ok(rolled_back)
+}
+
+/// [`rollback_unstarted_claim`] inside `tx`.
+async fn roll_back_claim(
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    job_id: &str,
+    run_id: &str,
+    occurrence: &str,
+    now_text: &str,
+) -> Result<bool> {
     let changed = sqlx::query(
         "UPDATE cron_runs \
             SET status = 'rolled_back', finished_at = ?, error = 'rolled back before execution started' \
           WHERE id = ? AND job_id = ? AND status = 'running' AND delivered_at IS NULL",
     )
-    .bind(&now_text)
+    .bind(now_text)
     .bind(run_id)
     .bind(job_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if changed == 0 {
-        tx.commit().await?;
         return Ok(false);
     }
     sqlx::query(
@@ -2330,14 +2426,11 @@ pub async fn rollback_unstarted_claim(
             SET next_run_at = ?, updated_at = ? \
           WHERE id = ? AND enabled = 1 AND next_run_at IS NULL",
     )
-    .bind(&occ_text)
-    .bind(&now_text)
+    .bind(occurrence)
+    .bind(now_text)
     .bind(job_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
-    leave_in_flight(run_id);
-    poke_scheduler();
     Ok(true)
 }
 
@@ -2911,10 +3004,12 @@ pub async fn next_wait_as(
     // that (a live owner still renewing). The scheduler wakes for that instant so a database
     // whose only jobs are stuck behind orphan runs is repaired in minutes.
     // An expired lease this process already abandoned is reclaimable this instant: sleeping
-    // on it would re-create the two-hour delay the settle path exists to remove.
-    let running_leases: Vec<(String, Option<i64>, String, i64)> = sqlx::query_as(&format!(
+    // on it would re-create the two-hour delay the settle path exists to remove. The same holds
+    // for a claim whose job never started.
+    let running_leases: Vec<(String, Option<i64>, String, i64, bool)> = sqlx::query_as(&format!(
         "SELECT id, owner_pid, lease_until,
-                EXISTS(SELECT 1 FROM scheduled_jobs WHERE id = cron_runs.job_id AND {OWNED_JOB})
+                EXISTS(SELECT 1 FROM scheduled_jobs WHERE id = cron_runs.job_id AND {OWNED_JOB}),
+                unstarted_occurrence IS NOT NULL
          FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL"
     ))
     .bind(&pinning.machine)
@@ -2922,12 +3017,13 @@ pub async fn next_wait_as(
     .await?;
     let self_pid = std::process::id();
     let mut recovery: Option<DateTime<Utc>> = None;
-    for (run_id, owner_pid, lease_until, owned_job) in &running_leases {
+    for (run_id, owner_pid, lease_until, owned_job, unstarted) in &running_leases {
         let Some(lease) = parse_instant(lease_until) else {
             continue;
         };
         let owner = owner_pid.and_then(|pid| u32::try_from(pid).ok());
-        if owner == Some(self_pid) && !in_flight(run_id) && lease <= now {
+        let abandoned = owner == Some(self_pid) && !in_flight(run_id);
+        if (*unstarted || abandoned) && lease <= now {
             return Ok(Duration::ZERO);
         }
         let mut candidate = if lease > now {
@@ -3145,8 +3241,9 @@ pub async fn is_long_running_job(pool: &SqlitePool, job_id: &str) -> bool {
             .is_some_and(|text| !text.trim().is_empty())
 }
 
-/// Executes a single previously claimed job with its own in-flight tracker and lease
-/// renewal loop, then wakes the scheduler so the newly computed `next_run_at` is armed.
+/// Executes a single previously claimed job, already started by [`start_claim`], with its own
+/// in-flight tracker and lease renewal loop, then wakes the scheduler so the newly computed
+/// `next_run_at` is armed.
 pub async fn execute_claimed_now(
     pool: &SqlitePool,
     claimed: ClaimedJob,
@@ -3184,6 +3281,9 @@ async fn run_claimed(
 ) -> Result<Vec<DueDelivery>> {
     let mut deliveries = Vec::new();
     for job in claimed {
+        if !start_claim(pool, &job.run_id).await? {
+            continue;
+        }
         if let Some(delivery) = run_one_claimed(pool, job, model, skills_root).await? {
             deliveries.push(delivery);
         }
@@ -5520,6 +5620,92 @@ mod tests {
             assert_eq!(job_row(&pool, id).await, (1, None), "{id}");
         }
         assert_eq!(recover().await.unwrap(), 0);
+    }
+
+    /// Claims every due job as `owner_pid` and returns the runs, oldest occurrence first.
+    async fn claim_as(pool: &SqlitePool, now: DateTime<Utc>, owner_pid: u32) -> Vec<ClaimedJob> {
+        claim_due_as(pool, now, owner_pid, &crate::cron_pin::Pinning::of(None))
+            .await
+            .unwrap()
+    }
+
+    /// The daemon dies with one claim started and one still waiting for its lane, both of
+    /// `once:` jobs whose instant is long past.
+    #[tokio::test]
+    async fn a_dead_owners_unstarted_claim_is_due_again_and_a_started_one_is_not() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = at("2026-10-26T01:00:00Z");
+        let started_at = now - TimeDelta::hours(2);
+        let waiting_at = now - TimeDelta::hours(1);
+        for (id, due) in [("started", started_at), ("waiting", waiting_at)] {
+            insert_job(&pool, id, 1, Some(due)).await;
+            sqlx::query("UPDATE scheduled_jobs SET expression = ? WHERE id = ?")
+                .bind(format!("once:{}", due.to_rfc3339()))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let claimed = claim_as(&pool, now, 69535).await;
+        assert_eq!(claimed.len(), 2);
+        assert!(start_claim(&pool, &claimed[0].run_id).await.unwrap());
+
+        let here = crate::cron_pin::Pinning::of(None);
+        let recovered = recover_dead_owner_runs(&pool, now, &here, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(recovered, 2);
+        assert_eq!(run_row(&pool, &claimed[0].run_id).await.0, "failed");
+        assert_eq!(job_row(&pool, "started").await, (1, None));
+        assert_eq!(run_row(&pool, &claimed[1].run_id).await.0, "rolled_back");
+        assert_eq!(
+            job_row(&pool, "waiting").await,
+            (1, Some(waiting_at.to_rfc3339()))
+        );
+        let again = claim_as(&pool, now, 1).await;
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, "waiting");
+    }
+
+    /// A claim nobody gave back, of a process that lives on, is due again when its lease ends, and
+    /// the task that still held it does not start the job.
+    #[tokio::test]
+    async fn an_unstarted_claim_of_a_live_owner_is_due_again_when_its_lease_ends() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = at("2026-10-26T01:00:00Z");
+        insert_job(&pool, "job", 1, Some(now)).await;
+        let run_id = claim_as(&pool, now, 1).await.remove(0).run_id;
+        assert_eq!(recover_stale_runs(&pool, now, |_| true).await.unwrap(), 0);
+
+        let later = now + LEASE;
+        assert_eq!(next_wait(&pool, later).await.unwrap(), Duration::ZERO);
+        assert_eq!(recover_stale_runs(&pool, later, |_| true).await.unwrap(), 1);
+        assert_eq!(run_row(&pool, &run_id).await.0, "rolled_back");
+        assert_eq!(job_row(&pool, "job").await, (1, Some(now.to_rfc3339())));
+        assert!(!start_claim(&pool, &run_id).await.unwrap());
+    }
+
+    /// Both the end of a hub and the start of its next scheduler give back what never started.
+    #[tokio::test]
+    async fn this_process_gives_back_its_unstarted_claims_when_it_ends_or_starts_again() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        insert_job(&pool, "job", 1, Some(now)).await;
+        insert_job(&pool, "running", 1, None).await;
+        let own = std::process::id();
+        insert_running(&pool, "live", "running", i64::from(own), now + LEASE).await;
+
+        let first = claim_as(&pool, now, own).await.remove(0).run_id;
+        restore_unstarted_claims(&pool).await.unwrap();
+        assert_eq!(run_row(&pool, &first).await.0, "rolled_back");
+        assert_eq!(run_row(&pool, "live").await.0, "running");
+        assert_eq!(job_row(&pool, "job").await, (1, Some(now.to_rfc3339())));
+
+        let second = claim_as(&pool, now, own).await.remove(0).run_id;
+        settle_ended_runs(&pool).await.unwrap();
+        assert_eq!(run_row(&pool, &second).await.0, "rolled_back");
+        assert_eq!(run_row(&pool, "live").await.0, "failed");
+        assert_eq!(job_row(&pool, "job").await, (1, Some(now.to_rfc3339())));
     }
 
     /// A job that another scheduler claimed again is not made due beside that run.

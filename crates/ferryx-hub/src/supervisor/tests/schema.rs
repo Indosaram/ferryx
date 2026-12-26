@@ -3866,7 +3866,7 @@ async fn only_an_answer_cut_off_before_its_goal_is_open_again_after_0946() {
     );
 }
 
-/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0946+`) and
+/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0947+`) and
 /// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
 /// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.
 #[tokio::test]
@@ -3917,10 +3917,12 @@ async fn all_migrations_preserve_critical_invariants() {
             .unwrap()
             .into_iter()
             .collect();
-    assert!(
-        cron_runs_cols.contains("delivered_at"),
-        "column `cron_runs.delivered_at` missing after full migration replay"
-    );
+    for col in ["delivered_at", "unstarted_occurrence"] {
+        assert!(
+            cron_runs_cols.contains(col),
+            "column `cron_runs.{col}` missing after full migration replay"
+        );
+    }
 
     let chat_turns_cols: HashSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT name FROM pragma_table_info('supervisor_chat_turns')",
