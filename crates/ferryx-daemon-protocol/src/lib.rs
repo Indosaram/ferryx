@@ -6,6 +6,7 @@ pub mod control;
 pub mod manifest;
 pub mod protocol;
 pub mod tunnel;
+pub use protocol::*;
 
 use serde::{Deserialize, Serialize};
 
