@@ -1970,12 +1970,14 @@ pub struct ConnectOnlyLifecycle;
 
 impl DaemonLifecycle for ConnectOnlyLifecycle {
     async fn connect_or_spawn(client: &DaemonClient<Self>) -> Result<DaemonStream, IpcError> {
-        DaemonClient::<Self>::connect_socket(&client.socket_path)
-            .await
-            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
+        match DaemonClient::<Self>::connect_socket(&client.socket_path).await {
+            Ok(stream) => Ok(stream),
+            Err(_) if client.existing_only.is_some() => Err(client.existing_only_absence().await),
+            Err(error) => Err(IpcError::new(IpcErrorCode::IoError, error.to_string())),
+        }
     }
     async fn classify_silent_handshake(_socket_path: &Path) -> IpcError {
-        IpcError::new(IpcErrorCode::DaemonBusy, "Handshake timed out")
+        IpcError::new(IpcErrorCode::IoError, "Handshake timed out")
     }
     async fn report_daemon_busy(_error: &IpcError) {}
     async fn enter_update_pending(

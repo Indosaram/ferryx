@@ -654,8 +654,8 @@ where
 
 pub use ferryx_remote_core::account_protocol::requester_proof;
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
     use crate::scoped_contracts::Epoch;
 

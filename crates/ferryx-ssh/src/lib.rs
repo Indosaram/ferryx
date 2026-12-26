@@ -17,6 +17,7 @@ pub mod operations;
 pub mod password;
 pub mod project_remote;
 pub mod projects;
+pub mod remote_drop;
 pub mod remote_file;
 pub mod remote_hooks;
 pub mod resources;

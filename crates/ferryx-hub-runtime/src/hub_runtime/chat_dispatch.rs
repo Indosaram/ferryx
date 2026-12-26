@@ -127,7 +127,7 @@ fn device_harness_write(op: &ChatOp, caller: &ChatCaller) -> bool {
 
 /// The holder could not take the op now: unreachable, not paired, not the holder any more, or
 /// its inventory could not be read. Any other refusal is the holder's answer.
-fn unreachable(failure: &RequestFailure) -> bool {
+pub fn unreachable(failure: &RequestFailure) -> bool {
     matches!(
         failure.code.as_str(),
         "SUPERVISOR_UNAVAILABLE" | "INVENTORY_INCOMPLETE" | ops::SUPERVISOR_STANDBY

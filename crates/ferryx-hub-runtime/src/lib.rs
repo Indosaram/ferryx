@@ -18,6 +18,8 @@ pub mod gh_pr_source;
 #[cfg(feature = "mail")]
 pub mod hub_mail_source;
 pub mod hub_runtime;
+pub mod ipc_summary;
+pub mod ipc_supervisor;
 pub mod mhc_install;
 pub mod remote;
 pub mod supervisor_checkpoint;

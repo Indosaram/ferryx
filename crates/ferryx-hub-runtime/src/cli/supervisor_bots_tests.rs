@@ -11,7 +11,7 @@ fn argv(line: &str) -> Vec<String> {
 
 /// A daemon on its own socket and thread: it answers the handshake and capabilities, and each
 /// request after them with the next reply. This machine hosts `home`.
-pub(crate) struct FakeDaemon {
+pub struct FakeDaemon {
     requests: mpsc::Receiver<Value>,
     _home: tempfile::TempDir,
 }

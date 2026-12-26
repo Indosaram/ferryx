@@ -3,6 +3,8 @@ use crate::remote::exec_api::*;
 use crate::remote::server::machine_input_fixture::{Fixture, DEADLINE};
 use axum::http::StatusCode;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::BTreeMap;
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError, Message};
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 

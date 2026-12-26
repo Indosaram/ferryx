@@ -301,6 +301,9 @@ type VerificationGate = Arc<
     >,
 >;
 
+/// Daemon/desktop event name emitted whenever paired-host inventory changes.
+pub const PAIRED_HOST_INVENTORY_CHANGED_EVENT: &str = "paired_host_inventory_changed";
+
 /// Told to the owner of a machine whose stored pairing has no end-to-end key.
 pub const ADD_AGAIN_MESSAGE: &str =
     "This machine was added with a method Ferryx no longer supports. Add it again with your account.";

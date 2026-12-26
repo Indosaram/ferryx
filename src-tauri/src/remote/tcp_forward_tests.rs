@@ -1,3 +1,4 @@
+use crate::remote::auth::{DeviceAccessScope, DevicePermission};
 use crate::remote::server::machine_input_fixture::{Fixture, DEADLINE};
 use crate::remote::tcp_forward::*;
 use axum::http::StatusCode;

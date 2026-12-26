@@ -42,6 +42,21 @@ pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
 pub use remote_lease::VAULT_REMOTE_LEASE_CAPABILITY;
 pub use vault_home::vault_home;
 
+/// Whether this process should start the broker at daemon startup.
+///
+/// The broker's writer lock is per vault home, not per runtime directory, so a test that starts a
+/// daemon without isolating `FERRYX_VAULT_HOME` would take the developer's real vault. Tests
+/// therefore opt in explicitly; production always starts it.
+#[must_use]
+pub fn broker_starts_in_this_process() -> bool {
+    let disabled =
+        std::env::var_os("FERRYX_DISABLE_VAULT_BROKER").is_some_and(|value| value != "0");
+    // Tests start the broker only with an isolated vault home; production always may.
+    let allowed_here =
+        !(cfg!(test) || cfg!(feature = "test-support")) || std::env::var_os("FERRYX_VAULT_HOME").is_some();
+    !disabled && allowed_here
+}
+
 /// The presence boundary a broker generation must use.
 ///
 /// Production builds get the OS boundary and cannot ask for anything else: the scripted branch is

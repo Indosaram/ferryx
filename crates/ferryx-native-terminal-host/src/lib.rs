@@ -22,6 +22,7 @@ pub mod platform;
 pub mod surface_adapter;
 pub mod surface_host;
 pub mod surface_shell;
+pub mod terminal_grid;
 pub mod window_router;
 
 pub use window_router::{

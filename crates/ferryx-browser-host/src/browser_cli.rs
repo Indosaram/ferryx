@@ -1868,3 +1868,258 @@ pub async fn send_browser_cli_request_at_path_as(
     send_over_stream_as(stream, request, token, auth).await
 }
 
+/// Daemon → GUI transport for broker fills. The peer is verified as the GUI *before* the request
+/// line is written, so a listener that is not the GUI gets nothing at all.
+///
+/// Unix: [`daemon_side_verified_peer`] reads the kernel's peer credentials for the accepted
+/// connection and resolves that live pid's executable image. Windows attributes the established
+/// loopback connection through the TCP owner table and checks the process token's user SID.
+#[cfg(unix)]
+pub async fn send_verified_browser_cli_request_at_path(
+    request: BrowserCliRequest,
+    socket_path: &Path,
+) -> Result<BrowserCliResponse, BrowserError> {
+    use tokio::net::UnixStream;
+
+    let path_buf = token_path_for(socket_path);
+    let token = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_token_file(&path_buf))
+    })
+    .await
+    .map_err(|e| BrowserError::Internal(e.to_string()))??;
+    let stream = UnixStream::connect(socket_path).await.map_err(|error| {
+        BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
+    })?;
+    if !daemon_side_verified_peer(&stream, socket_path).await {
+        return Err(BrowserError::CliUnavailable(
+            ferryx_vault::browser_fill_proxy::peer::UNVERIFIED.to_owned(),
+        ));
+    }
+    send_over_stream_as(stream, request, token, None).await
+}
+
+#[cfg(windows)]
+pub async fn send_verified_browser_cli_request_at_path(
+    request: BrowserCliRequest,
+    port_path: &Path,
+) -> Result<BrowserCliResponse, BrowserError> {
+    use ferryx_vault::browser_fill_proxy::peer::{self, Expectation, Identity};
+
+    let path = port_path.to_path_buf();
+    let (port, token) = ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, IpcError>(read_port_from_file(&path).and_then(|port| {
+            read_token_file(&token_path_for(&path)).map(|token| (port, token))
+        }))
+    })
+    .await
+    .map_err(|error| BrowserError::Internal(error.to_string()))??;
+    let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|error| {
+            BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
+        })?;
+    let local_port = stream
+        .local_addr()
+        .map_err(|error| BrowserError::CliUnavailable(error.to_string()))?
+        .port();
+    let path = port_path.to_path_buf();
+    let verified = ferryx_foundation::blocking::run_blocking(move || {
+        let verified = (|| {
+            let pid = peer::tcp_peer_pid(port, local_port)?;
+            // Require a readable live start time even when the same-image expectation wins.
+            peer::process_start(pid)?;
+            let identity = Identity {
+                same_user: peer::same_user(pid),
+                pid: Some(pid),
+                exe: peer::process_image(pid),
+            };
+            let mut expectations = vec![Expectation::Image(peer::own_image())];
+            if let Some(record) = peer::read_endpoint_record(&path) {
+                expectations.push(Expectation::Published {
+                    pid: record.pid,
+                    start: record.start,
+                    exe: PathBuf::from(record.exe),
+                });
+            }
+            Some(peer::judge(&identity, &expectations).is_ok())
+        })()
+        .unwrap_or(false);
+        Ok::<_, IpcError>(verified)
+    })
+    .await
+    .unwrap_or(false);
+    if !verified {
+        return Err(BrowserError::CliUnavailable(peer::UNVERIFIED.to_owned()));
+    }
+    send_over_stream_as(stream, request, token, None).await
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn send_verified_browser_cli_request_at_path(
+    _request: BrowserCliRequest,
+    _port_path: &Path,
+) -> Result<BrowserCliResponse, BrowserError> {
+    // No kernel endpoint attribution is implemented on this platform.
+    Err(BrowserError::CliUnavailable(
+        ferryx_vault::browser_fill_proxy::peer::UNVERIFIED.to_owned(),
+    ))
+}
+
+/// Whether the process on the other end of `stream` is the GUI that bound this endpoint.
+///
+/// The kernel supplies the peer uid and pid (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS);
+/// the pid's live image is then compared with this process's image and with the identity the GUI
+/// published beside its endpoint. Anything unreadable refuses.
+#[cfg(unix)]
+async fn daemon_side_verified_peer(stream: &tokio::net::UnixStream, socket_path: &Path) -> bool {
+    use ferryx_vault::browser_fill_proxy::peer::{self, Expectation, Identity};
+
+    let Ok(cred) = stream.peer_cred() else {
+        return false;
+    };
+    let uid = cred.uid();
+    let Some(raw_pid) = cred.pid() else {
+        return false;
+    };
+    let Ok(pid) = u32::try_from(raw_pid) else {
+        return false;
+    };
+    // SAFETY: `getuid` takes no arguments, dereferences no pointers, and has no side effects.
+    let own_uid = unsafe { libc::getuid() };
+    // The image lookup and the endpoint record are filesystem work: decide off this thread.
+    let socket_path = socket_path.to_path_buf();
+    ferryx_foundation::blocking::run_blocking(move || {
+        let identity = Identity {
+            uid: Some(uid),
+            pid: Some(pid),
+            exe: peer::process_image(pid),
+        };
+        let published =
+            peer::read_endpoint_record(&socket_path).map(|record| Expectation::Published {
+                pid: record.pid,
+                start: record.start,
+                exe: std::path::PathBuf::from(record.exe),
+            });
+        let mut expectations = vec![Expectation::Image(peer::own_image())];
+        if let Some(published) = published {
+            expectations.push(published);
+        }
+        Ok::<_, IpcError>(peer::judge(&identity, own_uid, &expectations).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[derive(Clone, Debug)]
+struct BrowserCliFillTransport {
+    socket_path: PathBuf,
+}
+
+impl BrowserCliFillTransport {
+    async fn send(
+        &self,
+        request: BrowserCliRequest,
+    ) -> Result<BrowserCliResponse, ferryx_vault::browser_fill_proxy::BrowserFillBridgeError> {
+        match send_verified_browser_cli_request_at_path(request, &self.socket_path).await {
+            Ok(response) => Ok(response),
+            // GUI missing/unreachable/unauthorized: fail closed, no panic, no secret leak.
+            Err(_) => Err(ferryx_vault::browser_fill_proxy::BrowserFillBridgeError::Denied),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ferryx_vault::browser_fill_proxy::BrowserFillTransport for BrowserCliFillTransport {
+    async fn resolve_tab_origin(
+        &self,
+        browser_id: String,
+    ) -> Result<String, ferryx_vault::browser_fill_proxy::BrowserFillBridgeError> {
+        let response = self
+            .send(BrowserCliRequest::VaultTabOrigin { browser_id })
+            .await?;
+        match response {
+            BrowserCliResponse::TabOrigin { origin } => Ok(origin),
+            BrowserCliResponse::Error { .. } => {
+                Err(ferryx_vault::browser_fill_proxy::BrowserFillBridgeError::Denied)
+            }
+            _ => Err(
+                ferryx_vault::browser_fill_proxy::BrowserFillBridgeError::Transport(
+                    "unexpected browser fill bridge reply".to_owned(),
+                ),
+            ),
+        }
+    }
+
+    async fn execute_fill(
+        &self,
+        request: ferryx_vault::browser_fill_proxy::BrowserFillBridgeRequest,
+    ) -> Result<bool, ferryx_vault::browser_fill_proxy::BrowserFillBridgeError> {
+        let response = self
+            .send(BrowserCliRequest::VaultBrokerFill {
+                browser_id: request.browser_id,
+                origin: request.origin,
+                item_id: request.item_id,
+                username: request.username,
+                lease_id: request.lease_id,
+            })
+            .await?;
+        match response {
+            BrowserCliResponse::VaultBrokerFilled { filled } => Ok(filled),
+            BrowserCliResponse::Error { .. } => {
+                Err(ferryx_vault::browser_fill_proxy::BrowserFillBridgeError::Denied)
+            }
+            _ => Err(
+                ferryx_vault::browser_fill_proxy::BrowserFillBridgeError::Transport(
+                    "unexpected browser fill bridge reply".to_owned(),
+                ),
+            ),
+        }
+    }
+}
+
+/// Forwards `browser_fill` to the desktop GUI process over the authenticated browser CLI socket.
+#[derive(Clone, Debug)]
+pub struct GuiBrowserFillProxy {
+    inner: ferryx_vault::browser_fill_proxy::BrowserFillProxy<BrowserCliFillTransport>,
+}
+
+impl GuiBrowserFillProxy {
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            inner: ferryx_vault::browser_fill_proxy::BrowserFillProxy::new(
+                BrowserCliFillTransport { socket_path },
+            ),
+        }
+    }
+
+    /// Default proxy targeting the daemon runtime's browser CLI endpoint.
+    #[must_use]
+    pub fn for_runtime() -> Self {
+        Self::new(browser_cli_socket_path())
+    }
+}
+
+impl keyferryx_core::service::broker::BrowserFillHandler for GuiBrowserFillProxy {
+    fn redeems_browser_fill_lease(&self) -> bool {
+        self.inner.redeems_browser_fill_lease()
+    }
+
+    fn resolve_tab_origin<'a>(
+        &'a self,
+        tab: &'a str,
+    ) -> keyferryx_core::service::broker::BrowserFillFuture<'a, String> {
+        self.inner.resolve_tab_origin(tab)
+    }
+
+    fn execute_fill<'a>(
+        &'a self,
+        request: keyferryx_core::service::broker::BrowserFillRequest,
+    ) -> keyferryx_core::service::broker::BrowserFillFuture<
+        'a,
+        keyferryx_core::service::broker::BrowserFillOutcome,
+    > {
+        self.inner.execute_fill(request)
+    }
+}
+

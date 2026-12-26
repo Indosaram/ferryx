@@ -56,7 +56,7 @@ struct WriterState {
 }
 
 pub struct SidebarSnapshotStore {
-    path: PathBuf,
+    pub path: PathBuf,
     /// Serializes revision assignment and the disk write; readers never wait on disk I/O.
     writer: Mutex<WriterState>,
     current: RwLock<Option<Arc<Value>>>,

@@ -548,7 +548,7 @@ pub struct SupervisorLeaseState {
 }
 
 impl SupervisorLeaseState {
-    fn new(
+    pub fn new(
         account: Option<String>,
         machine_id: String,
         supervisor: SupervisorId,
@@ -1041,7 +1041,7 @@ impl SupervisorLeaseState {
 
     /// Feeds one event at the current time and publishes the role. The lock is never held
     /// across an await.
-    fn handle(&self, event: Event) -> Vec<Action> {
+    pub fn handle(&self, event: Event) -> Vec<Action> {
         let now = (self.inner.clock)();
         let granted = match &event {
             Event::AcquireAck {

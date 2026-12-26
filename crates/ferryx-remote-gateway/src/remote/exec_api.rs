@@ -204,7 +204,7 @@ const EXEC_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 /// output already read is always delivered. A background descendant that holds the pipes open
 /// without writing for this long is tied to this request and dies with it, so it can never
 /// hold back the `exit` frame.
-const EXEC_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub const EXEC_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Stdin chunks queued for the child before the socket reader waits on the stdin writer.
 const EXEC_STDIN_QUEUE: usize = 16;
 
@@ -374,7 +374,7 @@ async fn reject(
 /// as it likes; after that each read may wait at most `EXEC_OUTPUT_DRAIN_TIMEOUT`. Returns true
 /// when the pipe reached EOF (or the job went away) and false when it stayed silent past that
 /// window, meaning a descendant still holds it open.
-fn spawn_output_reader<P>(
+pub fn spawn_output_reader<P>(
     mut pipe: P,
     tag: u8,
     tx: &mpsc::Sender<Message>,

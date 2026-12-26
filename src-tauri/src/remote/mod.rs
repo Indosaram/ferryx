@@ -67,21 +67,9 @@ pub mod workspace_api;
 pub use ferryx_remote_gateway::remote::workspace_catalog;
 pub use ferryx_remote_gateway::remote::worktree_file_read;
 
-/// Registers `src-tauri`'s mail and supervisor gateway bridges into `ferryx_remote_gateway`
+/// Registers the daemon's mail and supervisor gateway bridges into `ferryx_remote_gateway`
 /// once per process so gateway routers, middleware, and tests always see the live host services.
-pub fn ensure_gateway_bridges_installed() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        #[cfg(feature = "mail")]
-        ferryx_remote_gateway::mail_service::register_mail_gateway_service(std::sync::Arc::new(
-            crate::daemon::mail_service::DaemonMailGatewayService,
-        ));
-        #[cfg(feature = "hub")]
-        ferryx_remote_gateway::supervisor_bridge::register_supervisor_gateway_bridge(
-            std::sync::Arc::new(crate::hub_runtime::HubSupervisorGatewayBridge),
-        );
-    });
-}
+pub use ferryx_daemon::remote::ensure_gateway_bridges_installed;
 
 pub use auth::*;
 pub use backend::*;

@@ -54,7 +54,7 @@ pub(crate) use ferryx_browser_desktop::ipc_browser::{
 };
 
 pub fn install_browser_state_emitter<R: tauri::Runtime>(
-    app: AppHandle<R>,
+    app: &AppHandle<R>,
     manager: &BrowserManager,
 ) {
     crate::browser::desktop_hooks::ensure_installed();
@@ -103,7 +103,7 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
 
 pub async fn close_browser_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    manager: &BrowserManager,
+    manager: &Arc<BrowserManager>,
     browser_id: &str,
     expected_session_sequence: Option<u64>,
 ) -> Result<(), IpcError> {
