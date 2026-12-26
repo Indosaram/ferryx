@@ -25,9 +25,6 @@ use ferryx_hub::supervisor::SupervisorError;
 use ferryx_hub::supervisor_home::SupervisorId;
 use serde_json::json;
 
-/// Largest file read.
-const MAX_FILE_BYTES: u64 = 64 * 1024;
-
 /// Leading body bytes a reference doc's keywords are drawn from.
 const INDEX_BODY_BYTES: usize = 2 * 1024;
 
@@ -37,9 +34,11 @@ const SKIPPED_DIRS: [&str; 3] = [".git", "transient-runs", "runtime"];
 /// Time between passes.
 const PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Paragraphs mirrored of one core file, and characters kept of one paragraph.
-const MAX_PARAGRAPHS_PER_FILE: usize = 60;
-const MAX_PARAGRAPH_CHARS: usize = 2000;
+/// Most characters of one stored memory; longer text is stored as several.
+const MAX_PARAGRAPH_CHARS: usize = owner_memory::MAX_TEXT_CHARS;
+
+/// What a line of the seeded memory templates holds where a date belongs.
+const TEMPLATE_DATE: &str = "[YYYY-MM-DD]";
 
 /// What one scan of the memory tree found.
 #[derive(Debug, Default)]
@@ -104,11 +103,8 @@ fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn read_capped(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES).read_to_end(&mut bytes).ok()?;
+fn read_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -160,21 +156,53 @@ fn head(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// The paragraphs of a core file's body worth mirroring: owner-memory text
-/// ([`memory_import::owner_turn_text`]: no wrappers, no credential-shaped text), not a bare
-/// heading, at most [`MAX_PARAGRAPHS_PER_FILE`].
+/// The memories a file's body holds: one per top-level list item, one per other paragraph
+/// ([`memory_import::owner_turn_text`]: no wrappers, no credential-shaped text). A bare heading
+/// and a line of an unfilled template are not memories. Nothing is cut: a memory longer than one
+/// row holds becomes several.
 fn core_paragraphs(body: &str) -> Vec<String> {
-    super::seed::paragraphs(body, usize::MAX)
-        .into_iter()
-        .filter(|turn| {
-            !turn
-                .text
-                .lines()
-                .all(|line| line.trim_start().starts_with('#'))
+    let mut items: Vec<String> = Vec::new();
+    for paragraph in super::seed::paragraphs(body, usize::MAX) {
+        let mut open = false;
+        for line in paragraph.text.lines() {
+            let starts_item = line.starts_with("- ") || line.starts_with("* ");
+            match items.last_mut().filter(|_| open && !starts_item) {
+                Some(item) => {
+                    item.push('\n');
+                    item.push_str(line);
+                }
+                None => items.push(line.to_owned()),
+            }
+            open = true;
+        }
+    }
+    items
+        .iter()
+        .filter(|item| {
+            !item.contains(TEMPLATE_DATE)
+                && !item.lines().all(|line| line.trim_start().starts_with('#'))
         })
-        .filter_map(|turn| memory_import::owner_turn_text(&turn.text, MAX_PARAGRAPH_CHARS))
-        .take(MAX_PARAGRAPHS_PER_FILE)
+        .filter_map(|item| memory_import::owner_turn_text(item, usize::MAX))
+        .flat_map(|item| rows_of(&item))
         .collect()
+}
+
+/// `text` in pieces of at most [`MAX_PARAGRAPH_CHARS`], broken between words where there are any.
+fn rows_of(text: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut rest = text;
+    while let Some((limit, _)) = rest.char_indices().nth(MAX_PARAGRAPH_CHARS) {
+        let end = rest[..limit]
+            .rfind(char::is_whitespace)
+            .filter(|end| *end > 0)
+            .unwrap_or(limit);
+        rows.push(rest[..end].to_owned());
+        rest = rest[end..].trim_start();
+    }
+    if !rest.is_empty() {
+        rows.push(rest.to_owned());
+    }
+    rows
 }
 
 /// Which agent memory directories one scan reads (plan `per-supervisor-lease` D17/D23).
@@ -276,7 +304,7 @@ fn scan_for(home: &Path, scope: &OmoMemoryScope) -> Scan {
             let Some(class) = class_of(relative) else {
                 continue;
             };
-            let Some(text) = read_capped(&path) else {
+            let Some(text) = read_text(&path) else {
                 continue;
             };
             let text = text.replace("\r\n", "\n");
@@ -791,7 +819,16 @@ mod tests {
             &ferryx_hub::supervisor::memory_name_for(&bot),
         )
         .join("repo");
-        let human = "---\ndescription: Owner\n---\n# Owner\n\nKim reviews the mobile builds.\n";
+        // A year of facts is one long list; every item of it is kept.
+        let facts: Vec<String> = (0..2000)
+            .map(|n| format!("- [2026-11-01] fact number {n} about the build hosts"))
+            .collect();
+        let long = format!("- {}", "word ".repeat(1000));
+        let human = &format!(
+            "---\ndescription: Owner\n---\n# Owner\n\nKim reviews the mobile builds.\n\n\
+             - [YYYY-MM-DD] <what you observed>\n{}\n{long}\n",
+            facts.join("\n")
+        );
         write(&repo.join("system/human.md"), human);
         write(
             &repo.join("notes/build-host.md"),
@@ -808,11 +845,19 @@ mod tests {
         // A later mirror pass with no files never removes what was imported.
         owner_memory::mirror_agent_memory(&pool, &[]).await.unwrap();
 
-        assert_eq!((first, again), (Some(2), None));
-        assert_eq!(rows(&pool).await.len(), 2);
+        let stored: Vec<String> = rows(&pool)
+            .await
+            .into_iter()
+            .map(|(_, text, _)| text)
+            .collect();
+        assert!(facts.iter().all(|fact| stored.contains(fact)));
+        let words: usize = stored.iter().map(|text| text.matches("word").count()).sum();
+        assert_eq!(words, 1000);
+        assert!(!stored.iter().any(|text| text.contains("YYYY")));
+        assert_eq!((first, again), (Some(stored.len()), None));
         assert_eq!(
             std::fs::read_to_string(repo.join("system/human.md")).unwrap(),
-            human
+            *human
         );
     }
 
