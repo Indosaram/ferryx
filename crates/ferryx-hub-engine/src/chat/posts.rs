@@ -23,13 +23,14 @@ pub fn install_pool(pool: SqlitePool) {
 }
 
 /// Runs `post`, whose messages show the questions `asks` (a JSON list), or with `None` those
-/// each message's own text asks.
-pub async fn carrying<F: std::future::Future>(
+/// each message's own text asks. `post` is a whole delivery, so it is kept on the heap: the
+/// callers that hold this future and each scope around it would copy it on their stack.
+pub fn carrying<F: std::future::Future>(
     pool: &SqlitePool,
     asks: Option<String>,
     post: F,
-) -> F::Output {
-    CARRIED.scope((pool.clone(), asks), post).await
+) -> impl std::future::Future<Output = F::Output> {
+    CARRIED.scope((pool.clone(), asks), Box::pin(post))
 }
 
 /// One message a messenger took.
@@ -42,7 +43,9 @@ pub struct Post<'a> {
     pub text: &'a str,
 }
 
-/// Records `post`.
+/// Records `post`, on a task of its own: a sender awaits this at the bottom of its whole delivery,
+/// where the write would overflow the 2 MiB stack of a default thread, and a message the messenger
+/// took is recorded even when its sender is dropped. Without a store the post is only not recorded.
 pub async fn record(post: Post<'_>) {
     let (pool, asks) = match CARRIED.try_with(Clone::clone) {
         Ok(carried) => carried,
@@ -51,14 +54,32 @@ pub async fn record(post: Post<'_>) {
             None => return,
         },
     };
-    if let Err(error) = store(&pool, asks, &post).await {
-        tracing::error!(
-            %error,
-            platform = post.platform,
-            channel = post.channel,
-            "a supervisor post was not recorded"
-        );
-    }
+    let platform = post.platform.to_owned();
+    let channel = post.channel.to_owned();
+    let thread = post.thread.map(str::to_owned);
+    let message = post.message.map(str::to_owned);
+    let text = post.text.to_owned();
+    let recorded = crate::running_bot::spawn(async move {
+        let post = Post {
+            platform: &platform,
+            channel: &channel,
+            thread: thread.as_deref(),
+            message: message.as_deref(),
+            text: &text,
+        };
+        store(&pool, asks, &post).await
+    });
+    let error = match recorded.await {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => error.to_string(),
+    };
+    tracing::error!(
+        %error,
+        platform = post.platform,
+        channel = post.channel,
+        "a supervisor post was not recorded"
+    );
 }
 
 async fn store(pool: &SqlitePool, asks: Option<String>, post: &Post<'_>) -> crate::Result<()> {
@@ -87,7 +108,8 @@ async fn store(pool: &SqlitePool, asks: Option<String>, post: &Post<'_>) -> crat
     Ok(())
 }
 
-/// Forgets a message the supervisor deleted: nobody reads it any more.
+/// Forgets a message the supervisor deleted: nobody reads it any more. On a task of its own, as
+/// [`record`].
 pub async fn forget(platform: &str, channel: &str, message: &str) {
     let Some(pool) = CARRIED
         .try_with(|(pool, _)| pool.clone())
@@ -96,17 +118,24 @@ pub async fn forget(platform: &str, channel: &str, message: &str) {
     else {
         return;
     };
-    let deleted = sqlx::query(
-        "DELETE FROM chat_posts WHERE platform = ? AND channel_id = ? AND message_id = ?",
-    )
-    .bind(platform)
-    .bind(channel)
-    .bind(message)
-    .execute(&pool)
-    .await;
-    if let Err(error) = deleted {
-        tracing::warn!(%error, platform, channel, "a deleted post was not forgotten");
-    }
+    let forgotten = (platform.to_owned(), channel.to_owned(), message.to_owned());
+    let deleted = crate::running_bot::spawn(async move {
+        let (platform, channel, message) = forgotten;
+        sqlx::query(
+            "DELETE FROM chat_posts WHERE platform = ? AND channel_id = ? AND message_id = ?",
+        )
+        .bind(platform)
+        .bind(channel)
+        .bind(message)
+        .execute(&pool)
+        .await
+    });
+    let error = match deleted.await {
+        Ok(Ok(_)) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(%error, platform, channel, "a deleted post was not forgotten");
 }
 
 /// Stores a message `message` of `channel` that shows `questions`, for a stand-in messenger that
