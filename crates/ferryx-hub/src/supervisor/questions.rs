@@ -166,7 +166,7 @@ fn render_asked(
 }
 
 /// The stored question `question_id` as the owner reads it, to show it once more.
-async fn render_stored(conn: &mut SqliteConnection, question_id: &str) -> sqlx::Result<String> {
+pub(super) async fn render_stored(conn: &mut SqliteConnection, question_id: &str) -> sqlx::Result<String> {
     type Row = (String, String, Option<i64>, Option<String>, Option<String>);
     let (missing, options, index, reason, title): Row = sqlx::query_as(
         "SELECT missing, options_json, recommended_index, recommendation_reason,
@@ -1014,10 +1014,14 @@ async fn newest_post_by(
     } else if conversation.channel_id == super::app_work::APP_CHANNEL {
         super::transcript::newest_said(pool, received.timestamp_millis()).await?
     } else {
+        // What a stopped turn had written so far asks nothing, unless it shows a question.
         sqlx::query_scalar(
-            "SELECT content FROM supervisor_chat_turns
+            "SELECT content FROM supervisor_chat_turns turn
               WHERE thread_id = ? AND role = 'assistant' AND content <> ''
                 AND julianday(created_at) <= julianday(?)
+                AND (status <> 'cancelled' OR EXISTS (
+                    SELECT 1 FROM supervisor_questions q
+                     WHERE instr(turn.content, q.question_id) > 0))
               ORDER BY julianday(created_at) DESC, rowid DESC LIMIT 1",
         )
         .bind(&conversation.channel_id)
@@ -1246,7 +1250,8 @@ pub async fn bind(
 /// The text of every open question that a post answering `actor`'s message without a turn would
 /// hide, so that post shows them again: the one the message was sent under (the one it answers by
 /// [`bind`], else the one [`last_asked`]), those the newest post shows by now, and those whose
-/// answer the stop in force cut off. The newest is last: a bare number answers it.
+/// answer the stop in force cut off, or the one just lifted when the message is that "resume". The
+/// newest is last: a bare number answers it.
 pub(crate) async fn shown_to(
     pool: &SqlitePool,
     actor: &ActorContext,
@@ -1271,9 +1276,13 @@ pub(crate) async fn shown_to(
         None => None,
     }
     .unwrap_or_default();
-    let stopped: Option<String> = sqlx::query_scalar("SELECT stopped_at FROM supervisor_stop")
-        .fetch_optional(pool)
-        .await?;
+    let stopped: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT stopped_at FROM supervisor_stop),
+                         (SELECT value FROM hub_meta WHERE key = ?))",
+    )
+    .bind(super::owner_commands::STOP_LIFTED_KEY)
+    .fetch_one(pool)
+    .await?;
     let stopped = stopped.as_deref().map(utc).transpose()?;
     let mut shown = Vec::new();
     for question in open.into_iter().rev() {

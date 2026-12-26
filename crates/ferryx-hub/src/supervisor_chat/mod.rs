@@ -2979,10 +2979,11 @@ mod tests {
         }
 
         /// A chat turn stopped after its partial reply showed the host question leaves that
-        /// question to the owner; one stopped before opens the project question again.
+        /// question to the owner; one stopped before, here or by a stop said elsewhere, opens the
+        /// project question again, and its words do not hide that question from the next number.
         #[tokio::test]
         async fn a_stopped_turn_keeps_the_question_its_partial_reply_shows() {
-            for shown in [true, false] {
+            for (shown, elsewhere) in [(true, false), (false, false), (false, true)] {
                 let pool = test_pool().await;
                 let memory = test_memory().await;
                 let thread_id = thread_running(&pool, Vec::new()).await;
@@ -3025,16 +3026,43 @@ mod tests {
                 latch.wait_entered().await;
                 let project = answered_question(&pool, &thread_id, &request_id).await;
                 let host = follow_up_question(&pool, &project).await;
+                for (question, options) in [
+                    (
+                        &project,
+                        r#"[{"id":"p","name":"ferryx"},{"id":"q","name":"other"}]"#,
+                    ),
+                    (
+                        &host,
+                        r#"[{"id":"a","name":"host-a"},{"id":"b","name":"host-b"}]"#,
+                    ),
+                ] {
+                    sqlx::query(
+                        "UPDATE supervisor_questions SET options_json = ? WHERE question_id = ?",
+                    )
+                    .bind(options)
+                    .bind(question)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
                 sqlx::query(
-                    "UPDATE supervisor_questions SET options_json = ? WHERE question_id = ?",
+                    "INSERT INTO supervisor_chat_turns
+                        (turn_id, thread_id, role, content, created_at)
+                     VALUES ('turn-asked', ?, 'assistant', ?, '2026-12-16T00:00:30Z')",
                 )
-                .bind(r#"[{"id":"a","name":"host-a"},{"id":"b","name":"host-b"}]"#)
-                .bind(&host)
+                .bind(&thread_id)
+                .bind(format!("Which project? {project}"))
                 .execute(&pool)
                 .await
                 .unwrap();
 
-                assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
+                if elsewhere {
+                    let stop = owner_commands::handle(&pool, "stop everything").await;
+                    assert!(stop.is_some());
+                    assert!(owner_commands::handle(&pool, "resume").await.is_some());
+                } else {
+                    assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
+                }
                 let stopped = tokio::time::timeout(BUS_WAIT, send).await.unwrap();
                 latch.remove();
                 assert_eq!(stopped.unwrap().unwrap().status, TurnStatus::Cancelled);
@@ -3042,7 +3070,8 @@ mod tests {
                 let expected = if shown { "answered" } else { "open" };
                 assert_eq!(question_status(&pool, &project).await, expected);
 
-                // The number the owner sends next picks the host, though the model wrote no id.
+                // The number the owner sends next answers the question he read last: the host's,
+                // though the model wrote no id, else the project's.
                 let channel = OwnerChannel {
                     channel_key: format!("chat:{thread_id}").into(),
                     adapter: ChannelProvider::DESKTOP,
@@ -3054,7 +3083,8 @@ mod tests {
                     .await
                     .unwrap();
                 let picked = next.map(|bound| (bound.question_id, bound.exact));
-                assert_eq!(picked, shown.then_some((host, true)));
+                let asked = if shown { host } else { project };
+                assert_eq!(picked, Some((asked, true)), "elsewhere: {elsewhere}");
             }
         }
     }

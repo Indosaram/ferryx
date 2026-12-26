@@ -31,6 +31,10 @@ const STOP_CHANGED_KEY: &str = "owner_stop_changed_ms";
 /// standby last took from that holder over its link.
 const STOP_FOLLOWED_KEY: &str = "owner_stop_followed:";
 
+/// `hub_meta`: when the stop that the last "resume" lifted was said, for the questions the reply to
+/// that "resume" shows ([`questions::shown_to`]).
+pub(super) const STOP_LIFTED_KEY: &str = "owner_stop_lifted";
+
 /// Raised after each change of the stop, of whichever hub in this process.
 static STOP_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
 
@@ -307,12 +311,19 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
     let fenced = crate::spend_guard::release_harness_fences(pool).await?;
     let mut tx = pool.begin_write().await?;
-    let stopped = sqlx::query("DELETE FROM supervisor_stop")
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
+    let stopped = sqlx::query(
+        "INSERT INTO hub_meta(key, value) SELECT ?, stopped_at FROM supervisor_stop WHERE true
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(STOP_LIFTED_KEY)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
         > 0;
     if stopped {
+        sqlx::query("DELETE FROM supervisor_stop")
+            .execute(&mut *tx)
+            .await?;
         note_stop_change(&mut tx).await?;
     }
     tx.commit().await?;
