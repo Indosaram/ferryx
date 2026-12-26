@@ -144,7 +144,19 @@ impl AppConversation for CoreAppTurn {
             Some(question_id) => owner_turn::core_answer(&self.pool, question_id, text).await,
             None => None,
         };
-        owner_turn::close_core_questions(&self.pool, self.adapter, APP_CHANNEL).await;
+        let owner = owner_turn::owner_principal(&self.pool).await;
+        let place = owner.as_deref().map(|owner| owner_turn::Place {
+            owner,
+            adapter: self.adapter,
+            conversation_id: APP_CHANNEL,
+            channel_id: APP_CHANNEL,
+            thread_id: "",
+            reply_thread: None,
+        });
+        if let Some(place) = &place {
+            let question = input.question_id.as_deref();
+            owner_turn::close_core_questions(&self.pool, place, question).await;
+        }
         let guard = match (&input.question_id, &answered) {
             (Some(question_id), None) => AppTurnGuard::begin_for_question(
                 runtime.turns(),
@@ -168,19 +180,17 @@ impl AppConversation for CoreAppTurn {
             .converse_request(scope, guard.token(), request)
             .await
             .map_err(failed)?;
-        let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
+        let Some(place) = place else {
             return Ok(reply.shown());
         };
-        owner_turn::record_question(
-            &self.pool,
-            &owner,
-            self.adapter,
-            APP_CHANNEL,
-            APP_CHANNEL,
-            reply,
-        )
-        .await
-        .map_err(failed)
+        let record = guard.record();
+        let reply = owner_turn::conclude(&self.pool, &place, reply, record, |text| text)
+            .await
+            .map_err(failed)?;
+        Ok(match reply.silent && reply.text.is_empty() {
+            true => "NO_REPLY".to_owned(),
+            false => reply.text,
+        })
     }
 }
 

@@ -69,8 +69,6 @@ export const RD_AUDIO_VOLUME_STORAGE_KEY = "ferryx.rd.audioVolume";
 export const RD_MIC_DEVICE_STORAGE_KEY = "ferryx.rd.micDevice";
 /** Dragged session-controls position as JSON `{ "x", "y" }` fractions of the pane; absent = top centre. */
 export const RD_TOOLBAR_POSITION_STORAGE_KEY = "ferryx.rd.toolbarPosition";
-/** Settings > Agents > "Supervisor": the harness id new supervisor threads run on; absent = first available. */
-export const SUPERVISOR_HARNESS_STORAGE_KEY = "ferryx.supervisor.harness";
 /** Starred models in the supervisor composer's model picker: a JSON list of `<harnessId>/<modelId>`. */
 export const SUPERVISOR_MODEL_FAVORITES_STORAGE_KEY = "ferryx.supervisor.modelFavorites";
 /** The supervisor bot the panel and the chat show; absent = the one this machine hosts. */

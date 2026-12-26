@@ -187,22 +187,11 @@ impl AppTurnGuard {
         request_id: &str,
         text: &str,
     ) -> Self {
-        Self::begin_bound(turns, channel, request_id, text, None)
+        Self::begin_bound_for_question(turns, channel, request_id, text, None, None)
     }
 
-    /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`: the turn's
-    /// actor carries `binding_id`.
-    pub(crate) fn begin_bound(
-        turns: &Arc<TurnRegistry>,
-        channel: OwnerChannel,
-        request_id: &str,
-        text: &str,
-        binding_id: Option<String>,
-    ) -> Self {
-        Self::begin_bound_for_question(turns, channel, request_id, text, binding_id, None)
-    }
-
-    /// [`Self::begin_bound`] for a message that answers the open question `question` the
+    /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`, whose turn's
+    /// actor carries `binding_id`, and for a message that answers the open question `question` the
     /// channel asked earlier: the turn's submit answers it instead of proposing new work.
     pub(crate) fn begin_bound_for_question(
         turns: &Arc<TurnRegistry>,

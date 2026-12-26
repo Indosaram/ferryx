@@ -309,8 +309,9 @@ pub async fn handle(
     // A message addressed to a lane pane does not run again.
     let resumable = !matches!(route, Route::Lane { .. });
     let request = open(&turn, inbound, message.facts, &message.files, resumable).await;
-    if let Some(ended) = turn.command(&request, engine).await {
-        return match ended {
+    let running = engine.resolve();
+    if let Some(outcome) = turn.command(&request, running.as_deref()).await {
+        return match outcome.ended {
             Ended::Answered { posted } => Handled::Conversed { posted },
             _ => Handled::Refused,
         };
@@ -467,18 +468,21 @@ async fn converse(
     engine: &dyn Conversation,
     binding: Option<String>,
 ) -> Handled {
-    let ended = turn.answer(request, engine, binding).await;
+    let ended = turn.answer(request, engine, binding).await.ended;
     let done = match ended {
         Ended::NoOwner => return Handled::Refused,
-        Ended::Failed { .. } => "\u{274C}",
-        Ended::Answered { .. } | Ended::Silent | Ended::Nothing => "\u{2705}",
+        Ended::Failed { .. } => Some("\u{274C}"),
+        Ended::Answered { .. } | Ended::Silent | Ended::Nothing => Some("\u{2705}"),
+        Ended::Stopped => None,
     };
     let channel = &turn.session.channel_id;
     super::discord::react(channel, turn.message_id, READ_RECEIPT_EMOJI, false).await;
-    super::discord::react(channel, turn.message_id, done, true).await;
+    if let Some(done) = done {
+        super::discord::react(channel, turn.message_id, done, true).await;
+    }
     match ended {
         Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
-        Ended::Silent | Ended::Nothing | Ended::NoOwner => Handled::Silent,
+        Ended::Silent | Ended::Nothing | Ended::NoOwner | Ended::Stopped => Handled::Silent,
     }
 }
 

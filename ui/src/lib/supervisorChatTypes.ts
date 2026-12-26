@@ -190,6 +190,8 @@ export type HarnessView = {
   readonly label?: string;
   /** The permission modes the harness takes; empty or absent when the hub does not say. */
   readonly permissionModes?: readonly PermissionMode[];
+  /** The supervisor itself, which the app's chats run on; absent from an older hub. */
+  readonly core?: boolean;
   readonly kind: HarnessKind;
   readonly command: string;
   readonly args: readonly string[];

@@ -423,15 +423,7 @@ pub async fn create_thread(
             if let Some(p) = parent.as_ref() {
                 p.harness_id.clone()
             } else {
-                let all = harness::list_harnesses(pool).await?;
-                all.into_iter()
-                    .find(|h| h.enabled)
-                    .map(|h| h.id)
-                    .ok_or_else(|| {
-                        HubError::message(
-                            "no enabled harness registered; register one via POST /api/supervisor/harnesses",
-                        )
-                    })?
+                harness::core_harness(pool).await?.id
             }
         }
     };

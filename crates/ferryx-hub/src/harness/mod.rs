@@ -84,6 +84,8 @@ pub struct HarnessView {
     pub permission_mode: PermissionMode,
     /// The permission modes the harness takes; empty when the host does not say.
     pub permission_modes: Vec<PermissionMode>,
+    /// The supervisor itself, on whatever harness its core runs: what an app chat talks to.
+    pub core: bool,
     pub enabled: bool,
     pub available: bool,
     pub created_at: String,
@@ -171,6 +173,7 @@ impl HarnessProfile {
             byok: self.byok(),
             permission_mode: self.permission_mode,
             permission_modes,
+            core: self.kind.is_core(),
             label,
             enabled: self.enabled,
             available,
@@ -682,6 +685,11 @@ pub async fn upsert_harness(pool: &SqlitePool, input: HarnessUpsert) -> Result<H
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("harness-{}", uuid::Uuid::new_v4()));
+    if !(input.enabled && input.kind.is_core()) && core_harness(pool).await?.id == id {
+        return Err(HubError::config(
+            "the supervisor's own profile stays enabled and keeps its kind",
+        ));
+    }
     let args_json = serde_json::to_string(&input.args)
         .map_err(|e| HubError::message(format!("serialize args: {e}")))?;
     let default_model = input
@@ -754,6 +762,15 @@ pub async fn list_harnesses(pool: &SqlitePool) -> Result<Vec<HarnessProfile>> {
     rows.into_iter().map(row_to_profile).collect()
 }
 
+/// The supervisor's own profile, which a chat runs on unless its creator names another.
+pub async fn core_harness(pool: &SqlitePool) -> Result<HarnessProfile> {
+    list_harnesses(pool)
+        .await?
+        .into_iter()
+        .find(|profile| profile.kind.is_core())
+        .ok_or_else(|| HubError::message("the supervisor has no profile on this hub"))
+}
+
 static HARNESS_LOCKS: crate::running_bot::BotSlot<HashMap<String, Arc<tokio::sync::RwLock<()>>>> =
     crate::running_bot::BotSlot::new();
 
@@ -767,6 +784,11 @@ fn harness_lock(harness_id: &str) -> Arc<tokio::sync::RwLock<()>> {
 }
 
 pub async fn delete_harness(pool: &SqlitePool, id: &str) -> Result<bool> {
+    if core_harness(pool).await?.id == id {
+        return Err(HubError::config(
+            "the supervisor's own profile cannot be removed",
+        ));
+    }
     let lock = harness_lock(id);
     let _write_guard = lock
         .try_write()
@@ -1501,10 +1523,27 @@ mod tests {
         // Without a running core nothing can say the harness is there.
         assert!(!view.available);
 
-        let all = list_harnesses(&pool).await.unwrap();
-        assert_eq!(all.len(), 1);
+        // The supervisor's own profile is always there, and neither removed nor turned off.
+        let core = core_harness(&pool).await.unwrap();
+        assert_eq!(list_harnesses(&pool).await.unwrap().len(), 2);
         assert!(delete_harness(&pool, "codex-local").await.unwrap());
-        assert!(list_harnesses(&pool).await.unwrap().is_empty());
+        assert!(delete_harness(&pool, &core.id).await.is_err());
+        let disabled = HarnessUpsert {
+            id: Some(core.id.clone()),
+            name: core.name.clone(),
+            kind: core.kind.clone(),
+            command: core.command.clone(),
+            args: vec![],
+            default_model: None,
+            byok_provider: None,
+            byok_env_var: None,
+            permission_mode: PermissionMode::Supervised,
+            enabled: false,
+        };
+        assert!(upsert_harness(&pool, disabled).await.is_err());
+        let left = list_harnesses(&pool).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].enabled && left[0].id == core.id);
     }
 
     #[cfg(unix)]

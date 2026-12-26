@@ -21,7 +21,9 @@ use sqlx::SqlitePool;
 use super::adapter::{adapter_for, Attachment, ChannelAdapter};
 use super::owner_reply::finish_reply;
 use super::session::SessionKey;
-use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
+use crate::supervisor::app_work::{
+    AppTurnGuard, OwnerChannel, QuestionAnswer, TurnOrigin, TurnRecord,
+};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
 use crate::supervisor::questions::{self, QuestionDraft, QuestionOption};
@@ -79,6 +81,9 @@ pub trait Conversation: Send + Sync {
     fn engine_generation(&self) -> u64 {
         0
     }
+
+    /// Stops the turn under way in `scope`, if the engine runs one there.
+    async fn stop(&self, _scope: &ConversationScope) {}
 }
 
 #[async_trait]
@@ -108,27 +113,107 @@ impl Conversation for AgentCore {
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
         AgentCore::runtime(self)
     }
+
+    async fn stop(&self, scope: &ConversationScope) {
+        if let Err(error) = SupervisorCore::stop(self, scope).await {
+            tracing::debug!(%error, "a stopped owner turn had no running core thread");
+        }
+    }
 }
 
 /// The `missing` of a question record the core itself asked.
 const CORE_QUESTION: &str = "core";
 
+/// Whose turn it is and where in his chats: its questions are asked and answered here.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'a> {
+    pub(crate) owner: &'a str,
+    pub(crate) adapter: ChannelProvider,
+    pub(crate) conversation_id: &'a str,
+    pub(crate) channel_id: &'a str,
+    /// The thread its questions belong to, in a chat that has them; else empty.
+    pub(crate) thread_id: &'a str,
+    /// The thread its answers are posted in.
+    pub(crate) reply_thread: Option<&'a str>,
+}
+
+/// The owner's words `text` as an answer: the open question they answer, and what the core reads
+/// when it asked that question itself (then the hub has nothing left to match). The core's
+/// questions in `place` are closed: its next turn there answers them, whatever it says.
+pub(crate) async fn take_answer(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    session: &SessionKey,
+    text: &str,
+    reply_to: Option<&str>,
+    thread: Option<&str>,
+) -> (Option<QuestionAnswer>, Option<String>) {
+    let channel = OwnerChannel {
+        channel_key: format!("{}:{}", place.adapter, place.channel_id).into(),
+        adapter: place.adapter,
+        owner_authored: true,
+    };
+    let question =
+        answered_question(pool, place.owner, &channel, session, text, reply_to, thread).await;
+    let named = question.as_ref().map(QuestionAnswer::id);
+    let answer = match named {
+        Some(id) => core_answer(pool, id, text).await,
+        None => None,
+    };
+    close_core_questions(pool, place, named).await;
+    match answer {
+        Some(answer) => (None, Some(answer)),
+        None => (question, None),
+    }
+}
+
+/// What the owner reads of a finished turn: the question it ended on is recorded, and its answer
+/// is checked against what the hub did in it (`record`).
+pub(crate) async fn conclude(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    reply: TurnReply,
+    record: TurnRecord,
+    outgoing: impl FnOnce(String) -> String,
+) -> std::result::Result<Reply, String> {
+    let said = record_question(pool, place, reply).await?;
+    let explicit = super::reply::is_explicit_silence(&said);
+    let model = outgoing(said);
+    // An explicit silence drops only the model's own words: what admission did (a receipt, a
+    // question to answer) is still the owner's to read.
+    let silent = explicit || super::reply::is_explicit_silence(&model);
+    let model = if silent { "" } else { model.as_str() };
+    let text = finish_reply(
+        pool,
+        place.owner,
+        model,
+        record,
+        place.adapter,
+        place.thread(),
+    )
+    .await;
+    Ok(Reply { text, silent })
+}
+
+impl Place<'_> {
+    fn thread(&self) -> Option<(&str, &str)> {
+        self.reply_thread.map(|thread| (self.channel_id, thread))
+    }
+}
+
 /// Turns the question a turn ended on into a hub question record of the owner in this chat, and
 /// returns what he reads: its id, the question and its numbered options. A reply without a
 /// question is returned as it is.
-pub(crate) async fn record_question(
+async fn record_question(
     pool: &SqlitePool,
-    owner: &str,
-    adapter: ChannelProvider,
-    conversation_id: &str,
-    channel_id: &str,
+    place: &Place<'_>,
     reply: TurnReply,
 ) -> std::result::Result<String, String> {
     let Some(prompt) = &reply.question else {
         return Ok(reply.shown());
     };
     let stored = |error: &dyn std::fmt::Display| format!("SUPERVISOR_STORE: {error}");
-    let identity = crate::supervisor::identity_of(pool, owner)
+    let identity = crate::supervisor::identity_of(pool, place.owner)
         .await
         .map_err(|error| stored(&error))?
         .ok_or_else(|| stored(&"the owner has no supervisor"))?;
@@ -165,11 +250,11 @@ pub(crate) async fn record_question(
         &QuestionDraft {
             work,
             supervisor_id: identity.supervisor_id,
-            owner_principal: owner.to_owned(),
-            adapter,
-            conversation_id: conversation_id.to_owned(),
-            channel_id: channel_id.to_owned(),
-            thread_id: String::new(),
+            owner_principal: place.owner.to_owned(),
+            adapter: place.adapter,
+            conversation_id: place.conversation_id.to_owned(),
+            channel_id: place.channel_id.to_owned(),
+            thread_id: place.thread_id.to_owned(),
             missing: CORE_QUESTION.to_owned(),
         },
         &options,
@@ -224,21 +309,24 @@ pub(crate) async fn core_answer(
     ))
 }
 
-/// Closes the core's open questions of a chat: the owner's next message there reaches the same
-/// thread, whatever it says.
+/// Closes the core's open questions in `place` and the `answered` one: the owner's next message
+/// there reaches the same thread, whatever it says.
 pub(crate) async fn close_core_questions(
     pool: &SqlitePool,
-    adapter: ChannelProvider,
-    channel_id: &str,
+    place: &Place<'_>,
+    answered: Option<&str>,
 ) {
     if let Err(error) = sqlx::query(
         "UPDATE supervisor_questions SET status = 'answered', answered_at = ?
-         WHERE adapter = ? AND channel_id = ? AND missing = ? AND status = 'open'",
+         WHERE missing = ? AND status = 'open'
+           AND ((adapter = ? AND channel_id = ? AND thread_id = ?) OR question_id = ?)",
     )
     .bind(chrono::Utc::now().to_rfc3339())
-    .bind(adapter.as_str())
-    .bind(channel_id)
     .bind(CORE_QUESTION)
+    .bind(place.adapter.as_str())
+    .bind(place.channel_id)
+    .bind(place.thread_id)
+    .bind(answered)
     .execute(pool)
     .await
     {
@@ -337,11 +425,6 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    fn of(error: String) -> Self {
-        let notice = failure_text(&error);
-        Self { error, notice }
-    }
-
     /// No ready engine can take the message.
     pub(crate) fn unavailable() -> Self {
         Self {
@@ -364,6 +447,30 @@ pub(crate) enum Ended {
     Nothing,
     /// The hub has no supervisor owner to act for; the owner was told.
     NoOwner,
+    /// The owner stopped the turn: nobody continues it or reminds him of it.
+    Stopped,
+}
+
+/// How a message ended, and what the owner read about it.
+pub(crate) struct Outcome {
+    pub(crate) ended: Ended,
+    pub(crate) text: String,
+}
+
+/// The error of a turn the owner stopped.
+pub(crate) const STOPPED: &str = "supervisor turn stopped by the owner";
+
+/// What a channel adds around a message's turn; one without it adds nothing.
+#[async_trait]
+pub(crate) trait TurnContext: Send + Sync {
+    /// The turn is about to run.
+    fn started(&self);
+    /// What the engine reads instead of the message's own prompt.
+    async fn prompt(&self, engine: &dyn Conversation) -> String;
+    /// The engine's words as the channel posts them.
+    fn outgoing(&self, text: String) -> String;
+    /// The turn ended, before its answer is posted; a stop is the error [`STOPPED`].
+    async fn finished(&self, turn: std::result::Result<(), &str>);
 }
 
 impl Exchange<'_> {
@@ -442,7 +549,7 @@ impl Exchange<'_> {
     where
         F: std::future::Future<Output = std::result::Result<Reply, Failure>>,
     {
-        let Some(session) = &self.reply else {
+        let (Some(session), Some(_)) = (&self.reply, self.channel_id) else {
             return;
         };
         let continuation = match obligations::take_continuation(
@@ -631,8 +738,7 @@ pub(crate) async fn already_owned(
     })
 }
 
-/// An owner message of a channel whose turns register in the shared turn registry
-/// ([`AppTurnGuard`]): Telegram and Discord.
+/// One owner message as every owner channel runs it.
 pub(crate) struct OwnerMessage<'a> {
     pub(crate) exchange: Exchange<'a>,
     pub(crate) channel: OwnerChannel,
@@ -644,6 +750,10 @@ pub(crate) struct OwnerMessage<'a> {
     reply_to: Option<&'a str>,
     /// The files that came with it.
     files: &'a [Attachment],
+    /// The message as the transcript stores it.
+    heard: &'a str,
+    origin: TurnOrigin,
+    context: Option<&'a dyn TurnContext>,
 }
 
 impl<'a> OwnerMessage<'a> {
@@ -675,6 +785,59 @@ impl<'a> OwnerMessage<'a> {
             prompt: text,
             reply_to: None,
             files: &[],
+            heard: text,
+            origin: TurnOrigin::default(),
+            context: None,
+        }
+    }
+
+    /// The message is recorded and answered as `exchange` says.
+    pub(crate) fn in_exchange(self, exchange: Exchange<'a>) -> Self {
+        Self { exchange, ..self }
+    }
+
+    /// What its channel authenticated about the message, what it adds to its turn, and the text
+    /// its transcript stores.
+    pub(crate) fn placed(
+        self,
+        origin: TurnOrigin,
+        context: &'a dyn TurnContext,
+        heard: &'a str,
+    ) -> Self {
+        Self {
+            origin,
+            context: Some(context),
+            heard,
+            ..self
+        }
+    }
+
+    async fn principal(&self) -> Option<String> {
+        match &self.origin.principal {
+            Some(principal) => Some(principal.clone()),
+            None => owner_principal(self.exchange.pool).await,
+        }
+    }
+
+    fn place<'p>(&'p self, owner: &'p str) -> Place<'p> {
+        Place {
+            owner,
+            adapter: self.channel.adapter,
+            conversation_id: self
+                .origin
+                .conversation_id
+                .as_deref()
+                .unwrap_or(&self.exchange.conversation_id),
+            channel_id: self
+                .exchange
+                .channel_id
+                .unwrap_or_else(|| self.channel.question_channel_id()),
+            thread_id: self
+                .origin
+                .thread
+                .as_ref()
+                .map_or("", |(_, thread)| thread.as_str()),
+            reply_thread: self.exchange.thread_id,
         }
     }
 
@@ -693,16 +856,22 @@ impl<'a> OwnerMessage<'a> {
 
     /// Runs the message when it is one of the owner's direct commands ([`hub_command`]). No
     /// engine takes part and it waits for no turn. A reply names the thread it is in.
-    pub(crate) async fn command(&self, request: &OpenRequest, engine: &Engine) -> Option<Ended> {
+    pub(crate) async fn command(
+        &self,
+        request: &OpenRequest,
+        engine: Option<&dyn Conversation>,
+    ) -> Option<Outcome> {
         if !self.channel.owner_authored {
             return None;
         }
         let text = self.exchange.text;
-        let runtime = engine.resolve().map(|engine| engine.runtime());
+        let runtime = engine.map(|engine| engine.runtime());
         let thread = self
-            .reply_to
+            .exchange
+            .thread_id
+            .or(self.reply_to)
             .and_then(|at| Some((self.exchange.channel_id?, at)));
-        let principal = owner_principal(self.exchange.pool).await;
+        let principal = self.principal().await;
         let reply = hub_command(
             self.exchange.pool,
             runtime.as_deref(),
@@ -713,18 +882,30 @@ impl<'a> OwnerMessage<'a> {
         .await?;
         request.started().await;
         self.exchange.record_owner(text).await;
-        let reply = Ok(Reply {
+        let reply = Reply {
             text: reply,
             silent: false,
-        });
-        Some(self.exchange.settle(request, &reply).await)
+        };
+        Some(self.settle(request, Ok(reply)).await)
+    }
+
+    async fn settle(
+        &self,
+        request: &OpenRequest,
+        turn: std::result::Result<Reply, Failure>,
+    ) -> Outcome {
+        let ended = self.exchange.settle(request, &turn).await;
+        let text = match turn {
+            Ok(reply) => reply.text,
+            Err(failure) => failure.notice,
+        };
+        Outcome { ended, text }
     }
 
     /// Tells the owner that no ready engine can take the message.
-    pub(crate) async fn unavailable(&self, request: &OpenRequest) {
+    pub(crate) async fn unavailable(&self, request: &OpenRequest) -> Outcome {
         self.exchange.record_owner(self.exchange.text).await;
-        let turn = Err(Failure::unavailable());
-        self.exchange.settle(request, &turn).await;
+        self.settle(request, Err(Failure::unavailable())).await
     }
 
     /// Runs the message's supervisor turn and settles `request` with how it ended.
@@ -733,70 +914,75 @@ impl<'a> OwnerMessage<'a> {
         request: &OpenRequest,
         engine: &dyn Conversation,
         binding: Option<String>,
-    ) -> Ended {
+    ) -> Outcome {
         let (pool, text) = (self.exchange.pool, self.exchange.text);
-        let Some(owner) = owner_principal(pool).await else {
+        let Some(owner) = self.principal().await else {
             let end = TurnEnd::Refused(NO_OWNER_NOTICE);
-            request.settle(Some(&self.session), end).await;
-            return Ended::NoOwner;
-        };
-        let _turn = self.exchange.begin(request, text).await;
-        // Only the owner's own words answer a question or close record items he names; quoted
-        // text does neither.
-        let (question, prompt) = if self.channel.owner_authored {
-            let question = answered_question(
-                pool,
-                &owner,
-                &self.channel,
-                &self.session,
-                text,
-                self.reply_to,
-                None,
-            );
-            let prompt = crate::supervisor::project_record::owner_turn_message(
-                pool,
-                text,
-                self.prompt,
-                chrono::Utc::now(),
-            );
-            let (question, prompt) = (question.await, prompt.await);
-            let answered = match &question {
-                Some(question) => core_answer(pool, question.id(), text).await,
-                None => None,
+            self.exchange.record("assistant", NO_OWNER_NOTICE).await;
+            request.settle(self.exchange.reply.as_ref(), end).await;
+            return Outcome {
+                ended: Ended::NoOwner,
+                text: NO_OWNER_NOTICE.to_owned(),
             };
-            close_core_questions(
-                pool,
-                self.channel.adapter,
-                self.channel.question_channel_id(),
-            )
-            .await;
-            match answered {
-                Some(answer) => (None, answer),
-                None => (question, prompt),
-            }
+        };
+        let place = self.place(&owner);
+        let _turn = self.exchange.begin(request, self.heard).await;
+        // Only the owner's own words teach, answer a question or close record items he names;
+        // quoted text does none of it.
+        let (question, answer) = if self.channel.owner_authored {
+            self.learn(&owner).await;
+            let thread = self.exchange.thread_id.and(self.reply_to);
+            take_answer(pool, &place, &self.session, text, self.reply_to, thread).await
         } else {
-            (None, self.prompt.to_owned())
+            (None, None)
+        };
+        let prompt = match (answer, self.context) {
+            (Some(answer), _) => answer,
+            (None, Some(context)) => context.prompt(engine).await,
+            (None, None) => self.prompt.to_owned(),
+        };
+        let prompt = if self.channel.owner_authored {
+            let now = chrono::Utc::now();
+            crate::supervisor::project_record::owner_turn_message(pool, text, &prompt, now).await
+        } else {
+            prompt
         };
         let messenger = adapter_for(self.channel.adapter.as_str());
         let prompt = match messenger {
             Some(messenger) => name_files(messenger, prompt, self.files, self.message_id).await,
             None => prompt,
         };
-        let guard = AppTurnGuard::begin_bound_for_question(
+        let guard = AppTurnGuard::begin_from(
             engine.runtime().turns(),
             self.channel.clone(),
             self.message_id,
             text,
             binding,
             question,
+            self.origin.clone(),
         );
-        let converse = self.converse(engine, guard, &owner, &prompt, "owner_message");
+        if let Some(context) = self.context {
+            context.started();
+        }
+        let converse = self.stoppable(engine, guard, &place, &prompt);
         let turn = match (messenger, self.exchange.channel_id) {
             (Some(messenger), Some(chat)) => while_typing(messenger, chat, converse).await,
             _ => converse.await,
         };
-        let ended = self.exchange.settle(request, &turn).await;
-        let owner = owner.as_str();
+        if let Some(context) = self.context {
+            let ended = turn.as_ref().map(|_| ());
+            let ended = ended.map_err(|failure| failure.error.as_str());
+            context.finished(ended).await;
+        }
+        if matches!(&turn, Err(failure) if failure.error == STOPPED) {
+            tracing::info!(session = %self.exchange.transcript, "the owner stopped his turn");
+            request.settle(None, TurnEnd::Stopped).await;
+            return Outcome {
+                ended: Ended::Stopped,
+                text: String::new(),
+            };
+        }
+        let outcome = self.settle(request, turn).await;
         self.exchange
             .continue_open_requests(|notice| async move {
                 let quoted = OwnerChannel {
@@ -805,12 +991,80 @@ impl<'a> OwnerMessage<'a> {
                 };
                 let turn_id = format!("{}:continue", self.message_id);
                 let runtime = engine.runtime();
-                let guard = AppTurnGuard::begin_on(runtime.turns(), quoted, &turn_id, &notice);
-                self.converse(engine, guard, &owner, &notice, "owner_continuation")
+                let origin = TurnOrigin {
+                    source_message_id: None,
+                    original_body: None,
+                    ..self.origin.clone()
+                };
+                let guard = AppTurnGuard::begin_from(
+                    runtime.turns(),
+                    quoted,
+                    &turn_id,
+                    &notice,
+                    None,
+                    None,
+                    origin,
+                );
+                self.converse(engine, guard, &place, &notice, "owner_continuation")
                     .await
             })
             .await;
-        ended
+        outcome
+    }
+
+    /// Appends the owner's own words to the owner-message log the periodic digest learns from,
+    /// where his channel may teach. A message already queued or learned is not queued again.
+    async fn learn(&self, owner: &str) {
+        let adapter = self.channel.adapter;
+        if self.exchange.text.is_empty() || !crate::supervisor::memory::learns_from(adapter) {
+            return;
+        }
+        crate::supervisor::memory::queue_owner_text(
+            self.exchange.pool,
+            owner,
+            adapter,
+            &self.exchange.source_message_id,
+            self.origin.project_id.as_deref(),
+            self.exchange.text,
+        )
+        .await;
+    }
+
+    fn scope(&self) -> ConversationScope {
+        ConversationScope {
+            project_id: self.origin.project_id.clone(),
+            ..self.channel.scope()
+        }
+    }
+
+    /// The message's turn, registered so the owner can stop or steer it.
+    async fn stoppable(
+        &self,
+        engine: &dyn Conversation,
+        guard: AppTurnGuard,
+        place: &Place<'_>,
+        prompt: &str,
+    ) -> std::result::Result<Reply, Failure> {
+        let key = &self.exchange.transcript;
+        let _registration = super::turns::begin(key, place.channel_id);
+        let cancel = super::turns::cancelled(key);
+        let turn = super::turns::scope(
+            key.clone(),
+            self.converse(engine, guard, place, prompt, "owner_message"),
+        );
+        let Some(mut cancel) = cancel else {
+            return turn.await;
+        };
+        tokio::pin!(turn);
+        tokio::select! {
+            reply = &mut turn => return reply,
+            Ok(_) = cancel.wait_for(|stop| *stop) => {}
+        }
+        engine.stop(&self.scope()).await;
+        Err(Failure {
+            error: STOPPED.to_owned(),
+            notice: String::new(),
+        })
     }
 
     /// One engine turn registered as `guard`, with its reply rendered from what it did.
@@ -818,16 +1072,17 @@ impl<'a> OwnerMessage<'a> {
         &self,
         engine: &dyn Conversation,
         guard: AppTurnGuard,
-        owner: &str,
+        place: &Place<'_>,
         prompt: &str,
         kind: &str,
     ) -> std::result::Result<Reply, Failure> {
+        let pool = self.exchange.pool;
         let adapter = self.channel.adapter.as_str();
-        let chat = self.channel.question_channel_id();
-        let cause = crate::usage::CallCause::new(format!("{kind}:{adapter}"))
-            .events([format!("{adapter}:{chat}/{}", self.message_id)]);
-        let scope = self.channel.scope();
-        let token = guard.token();
+        let cause = crate::usage::CallCause::new(format!("{kind}:{adapter}")).events([format!(
+            "{adapter}:{}/{}",
+            place.channel_id, self.message_id
+        )]);
+        let scope = self.scope();
         let request = TurnRequest {
             request_id: Some(match kind {
                 "owner_message" => self.exchange.source_message_id.clone(),
@@ -835,37 +1090,35 @@ impl<'a> OwnerMessage<'a> {
             }),
             ..TurnRequest::new(prompt)
         };
-        let turn = async {
-            let reply = engine.converse_request(&scope, token, request).await?;
-            record_question(
-                self.exchange.pool,
-                owner,
-                self.channel.adapter,
-                &self.exchange.conversation_id,
-                chat,
-                reply,
-            )
-            .await
+        let turn = engine.converse_request(&scope, guard.token(), request);
+        let turn = crate::usage::with_cause(cause, turn).await;
+        let concluded = match turn {
+            Ok(reply) => {
+                let outgoing = |text: String| match self.context {
+                    Some(context) => context.outgoing(text),
+                    None => text,
+                };
+                conclude(pool, place, reply, guard.record(), outgoing).await
+            }
+            Err(error) => Err(error),
         };
-        let model = crate::usage::with_cause(cause, turn)
-            .await
-            .map_err(|error| {
+        match concluded {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
                 tracing::warn!(%error, adapter, "supervisor turn failed");
-                Failure::of(error)
-            })?;
-        // An explicit silence drops only the model's own words: what admission did (a receipt, a
-        // question to answer) is still the owner's to read.
-        let silent = super::reply::is_explicit_silence(&model);
-        let text = finish_reply(
-            self.exchange.pool,
-            owner,
-            if silent { "" } else { &model },
-            guard.record(),
-            self.channel.adapter,
-            None,
-        )
-        .await;
-        Ok(Reply { text, silent })
+                // What the turn did before it failed is still the owner's to read.
+                let notice = finish_reply(
+                    pool,
+                    place.owner,
+                    &super::turn_outcome::owner_failure_text(&error),
+                    guard.record(),
+                    place.adapter,
+                    place.thread(),
+                )
+                .await;
+                Err(Failure { error, notice })
+            }
+        }
     }
 }
 
@@ -1136,23 +1389,6 @@ pub(crate) async fn hub_command(
     crate::supervisor::owner_commands::handle(pool, text).await
 }
 
-/// The owner-facing line of a failed turn: its code, never the raw engine error.
-pub(crate) fn failure_text(error: &str) -> String {
-    let (head, detail) = error.split_once(':').unwrap_or((error, ""));
-    let code = Some(head.trim())
-        .filter(|code| !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
-        .unwrap_or("SUPERVISOR_TURN_FAILED");
-    let mut notice = format!(
-        "The supervisor could not answer this message ({code}). Nothing new was registered by it."
-    );
-    // A core's refusal is written for the owner: what is missing and where to set it.
-    if code.starts_with("CORE_") && !detail.trim().is_empty() {
-        notice.push('\n');
-        notice.push_str(detail.trim());
-    }
-    notice
-}
-
 /// The engine's message for a forwarded `text`: marked as quoted, every line prefixed.
 pub fn quote_forwarded(origin: &str, text: &str) -> String {
     let quoted: Vec<String> = text.lines().map(|line| format!("> {line}")).collect();
@@ -1194,9 +1430,15 @@ mod tests {
             question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
         };
         let app = ChannelProvider::DESKTOP;
-        record_question(&pool, owner, app, "app", "app", reply)
-            .await
-            .unwrap();
+        let place = Place {
+            owner,
+            adapter: app,
+            conversation_id: "app",
+            channel_id: "app",
+            thread_id: "",
+            reply_thread: None,
+        };
+        record_question(&pool, &place, reply).await.unwrap();
         let id: String = sqlx::query_scalar(
             "SELECT question_id FROM supervisor_questions WHERE status = 'open'",
         )
@@ -1205,13 +1447,22 @@ mod tests {
         .unwrap();
         let answer = core_answer(&pool, &id, "2").await.expect("a core question");
         assert!(answer.ends_with(": b"), "{answer}");
-        close_core_questions(&pool, app, "app").await;
-        let open: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(open, 0);
+        let elsewhere = Place {
+            thread_id: "other",
+            ..place
+        };
+        let open = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        close_core_questions(&pool, &elsewhere, None).await;
+        assert_eq!(open().await, 1, "another thread answers nothing here");
+        close_core_questions(&pool, &place, None).await;
+        assert_eq!(open().await, 0);
     }
 
     #[test]
