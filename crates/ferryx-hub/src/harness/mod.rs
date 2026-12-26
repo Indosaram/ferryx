@@ -20,7 +20,6 @@ use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::error::{HubError, Result};
-#[cfg(feature = "hub-slack")]
 use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::core_agent::{self, SupervisorCore};
 use crate::supervisor::fap_host::ListedModel;

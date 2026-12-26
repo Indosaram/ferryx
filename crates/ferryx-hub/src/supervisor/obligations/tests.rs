@@ -572,6 +572,7 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
                     message_id: 1,
                     text: "other".into(),
                     owner_authored: true,
+                    files: Vec::new(),
                     reply_to: None,
                     bot: String::new(),
                 })),

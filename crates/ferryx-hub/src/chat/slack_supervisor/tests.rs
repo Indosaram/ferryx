@@ -10,9 +10,7 @@ use super::owner_turn::Conversation;
 use crate::chat::owner_reply::{claims_acceptance, render_reply, stalled_goal, NO_GOAL_NOTICE};
 use crate::chat::work_tools::ChatWorkTools;
 use crate::supervisor::admission::{ActorContext, OwnerChoices, SubmitOutcome};
-use crate::supervisor::app_work::{
-    AppTurnGuard, OwnerChannel, RetryStatus, TurnOrigin, TurnRecord,
-};
+use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, RetryStatus, TurnOrigin, TurnRecord};
 use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest};
 use crate::supervisor::{goal_of, RunState};
 

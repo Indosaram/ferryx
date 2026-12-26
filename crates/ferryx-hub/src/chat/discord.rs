@@ -953,11 +953,6 @@ async fn answer_sessions(
     }
 }
 
-/// Posts `text` when the bot has a Discord token it may use. No token reports that nothing was
-/// sent.
-/// Posts `text` into the session's channel in as many messages as Discord's limit needs, the
-/// first as a reply to `reply_to` when given. Returns the first message.
-#[cfg(feature = "hub-discord")]
 /// The typed error of a Discord call answered with `status` and `body`.
 #[cfg(any(test, feature = "hub-discord"))]
 fn refusal(what: &'static str, status: u16, body: &str) -> HubError {
@@ -973,6 +968,10 @@ fn refusal(what: &'static str, status: u16, body: &str) -> HubError {
     }
 }
 
+/// Posts `text` into the session's channel in as many messages as Discord's limit needs, the
+/// first as a reply to `reply_to` when given. Returns the first message.
+/// Without a token nothing is sent.
+#[cfg(feature = "hub-discord")]
 async fn post_message(
     session: &super::session::SessionKey,
     text: &str,
