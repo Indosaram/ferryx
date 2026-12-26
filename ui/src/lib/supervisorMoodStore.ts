@@ -2,7 +2,7 @@
 // Consumers subscribe via `useSyncExternalStore`.
 import { useSyncExternalStore } from "react";
 
-import type { ActivityState, ChatEvent } from "./supervisorChatTypes";
+import { isStandalonePost, type ActivityState, type ChatEvent } from "./supervisorChatTypes";
 
 export type SupervisorMood = "blocked" | "working" | "thinking" | "done" | "idle";
 
@@ -88,7 +88,7 @@ function recomputeAndEmit(supervisorId: string): void {
 
 /** Update live mood state for `supervisorId` from an incoming `ChatEvent`. */
 export function observeSupervisorChatEvent(supervisorId: string, event: ChatEvent): void {
-  if (!supervisorId) return;
+  if (!supervisorId || isStandalonePost(event)) return;
   const rec = getOrCreate(supervisorId);
 
   // A frame of a turn that is over must not show the supervisor busy again.

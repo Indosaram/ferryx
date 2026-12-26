@@ -588,6 +588,14 @@ export function parseChatEvent(value: unknown): ChatEvent | null {
   return typeof kind === "string" && CHAT_EVENT_KINDS.has(kind) ? (value as ChatEvent) : null;
 }
 
+/**
+ * Whether the event is a post of its own, such as a question shown again, that ends no turn. The
+ * host gives only such a post its own id as its request id.
+ */
+export function isStandalonePost(event: ChatEvent): boolean {
+  return event.kind === "turnAssistant" && event.requestId === event.turnId;
+}
+
 /** Whether an event may change what `threadId` shows: its own turn, a child folded under it, or
  * the outbox (queued sends render in the thread). Memory changes never do. */
 export function chatEventTouchesThread(event: ChatEvent, threadId: string): boolean {

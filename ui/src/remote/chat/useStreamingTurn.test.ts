@@ -819,6 +819,26 @@ describe("useStreamingTurn", () => {
     },
   );
 
+  it("keeps a turn that only started thinking when a question is shown again", () => {
+    const { client, emit } = makeMockClient();
+    const onReconcile = vi.fn();
+    const { result } = renderHook(() =>
+      useStreamingTurn({ client, supervisorId: "sup-1", threadId: "thr-1", onReconcile }),
+    );
+    act(() => {
+      emit({ kind: "activityChanged", threadId: "thr-1", turnId: "turn-2", state: "thinking" });
+      emit({
+        kind: "turnAssistant", threadId: "thr-1", turnId: "post-1", requestId: "post-1",
+        content: "Which project?", createdAt: "2026-12-25T00:00:00Z",
+      });
+    });
+    expect(result.current.activityState).toBe("thinking");
+    expect(result.current.isStreaming).toBe(true);
+    expect(onReconcile).toHaveBeenCalledTimes(1);
+    act(() => emit(delta("turn-2", 1, "one")));
+    expect(result.current.streamingText).toBe("one");
+  });
+
   it("does not take a turn that only started thinking for the one that failed", () => {
     const { client, emit } = makeMockClient();
     const { result } = renderHook(() => useStreamingTurn({ client, supervisorId: "sup-1", threadId: "thr-1" }));

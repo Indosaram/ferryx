@@ -105,4 +105,13 @@ describe("supervisorMoodStore", () => {
     observeSupervisorChatEvent("bot-a", frame("a2", "r2"));
     expect(getSupervisorMood("bot-a")).toBe("thinking");
   });
+
+  it("stays busy when a question is shown again beside a running turn", () => {
+    observeSupervisorChatEvent("bot-a", { kind: "activityChanged", threadId: "t1", turnId: "a1", state: "thinking" });
+    observeSupervisorChatEvent("bot-a", {
+      kind: "turnAssistant", threadId: "t1", turnId: "p1", requestId: "p1", content: "Which project?",
+      createdAt: "2026-12-25T00:00:00Z",
+    });
+    expect(getSupervisorMood("bot-a")).toBe("thinking");
+  });
 });
