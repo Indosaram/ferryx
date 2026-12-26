@@ -3,6 +3,7 @@
 //! the durable session id and hub-local turn id arrive after mhc opens the session.
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -28,11 +29,20 @@ tokio::task_local! {
     static CURRENT: String;
 }
 
-/// Removes the registration when the turn ends, unless a newer turn of the session replaced it.
+/// Removes the registration when the turn ends, unless a newer turn of the session replaced it. A
+/// turn that answers the owner holds it until his request is settled: [`settled`] waits for that.
 #[derive(Debug)]
 pub struct TurnGuard {
     key: String,
     generation: u64,
+    stop: watch::Receiver<bool>,
+}
+
+impl TurnGuard {
+    /// Turns true once the owner asks this turn to stop.
+    pub fn stop(&self) -> watch::Receiver<bool> {
+        self.stop.clone()
+    }
 }
 
 impl Drop for TurnGuard {
@@ -49,7 +59,7 @@ impl Drop for TurnGuard {
 }
 
 pub fn begin(key: &str, channel: &str) -> TurnGuard {
-    let (cancel, _) = watch::channel(false);
+    let (cancel, stop) = watch::channel(false);
     let mut guard = turns().lock().expect("turn registry");
     guard.0 += 1;
     let generation = guard.0;
@@ -68,6 +78,7 @@ pub fn begin(key: &str, channel: &str) -> TurnGuard {
     TurnGuard {
         key: key.to_owned(),
         generation,
+        stop,
     }
 }
 
@@ -117,8 +128,9 @@ pub fn stop(key: &str) -> bool {
     }
 }
 
-/// Asks every running turn except `keep`, the one carrying the request, to stop.
-pub fn stop_all(keep: Option<&str>) -> usize {
+/// Asks every running turn except `keep`, the one carrying the request, to stop. Returns them for
+/// [`settled`].
+pub fn stop_all(keep: Option<&str>) -> Vec<watch::Receiver<bool>> {
     let registry = turns().lock().expect("turn registry");
     let others = registry
         .1
@@ -129,8 +141,23 @@ pub fn stop_all(keep: Option<&str>) -> usize {
     others
         .map(|(_, entry)| {
             entry.cancel.send_replace(true);
+            entry.cancel.subscribe()
         })
-        .count()
+        .collect()
+}
+
+/// Waits at most `within` until each of `turns` left the registry; how many did not.
+pub async fn settled(turns: Vec<watch::Receiver<bool>>, within: Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut running = 0;
+    for mut turn in turns {
+        // The sender goes with the registration.
+        let left = async { while turn.changed().await.is_ok() {} };
+        if tokio::time::timeout_at(deadline, left).await.is_err() {
+            running += 1;
+        }
+    }
+    running
 }
 
 pub fn is_active(key: &str) -> bool {
@@ -181,6 +208,19 @@ mod tests {
         let seen = scope("k-test-2".into(), async { current_key() }).await;
         assert_eq!(seen.as_deref(), Some("k-test-2"));
         assert_eq!(current_key(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_for_the_turns_it_ended_and_names_the_ones_that_go_on() {
+        let ending = begin("k-test-4", "C");
+        let _going_on = begin("k-test-5", "C");
+        let kept = begin("k-test-6", "C");
+        let stopped = stop_all(Some("k-test-6"));
+        assert_eq!(stopped.len(), 2);
+        assert!(!*kept.stop().borrow());
+        assert!(*ending.stop().borrow());
+        drop(ending);
+        assert_eq!(settled(stopped, Duration::ZERO).await, 1);
     }
 
     #[test]

@@ -564,11 +564,13 @@ pub mod tests {
 
     /// An owner chat's engine: every turn submits work that names no project, as the model does
     /// whatever the owner wrote, or calls no work tool at all while `quiet` is set. The next
-    /// turn fails after its tool calls when `cut` is set.
+    /// turn fails after its tool calls when `cut` is set, and tells `hold` and never ends when that
+    /// is set.
     pub(crate) struct Submitting {
         tools: ChatWorkTools,
         pub(crate) cut: std::sync::atomic::AtomicBool,
         pub(crate) quiet: std::sync::atomic::AtomicBool,
+        pub(crate) hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl Submitting {
@@ -578,6 +580,7 @@ pub mod tests {
                 tools: ChatWorkTools::new(pool.clone(), runtime),
                 cut: Default::default(),
                 quiet: Default::default(),
+                hold: Default::default(),
             })
         }
     }
@@ -611,6 +614,11 @@ pub mod tests {
                     })
                     .await
                     .map_err(|rejection| rejection.message)?;
+            }
+            let hold = self.hold.lock().unwrap().take();
+            if let Some(held) = hold {
+                held.notify_one();
+                std::future::pending::<()>().await;
             }
             if self.cut.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Err("MHC_ENGINE_EXITED: gone".into());
