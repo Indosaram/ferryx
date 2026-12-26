@@ -20,7 +20,7 @@ export const DAEMON_READY = 'FERRYX_DAEMON_READY';
 export const DAEMON_SOCKET_FILE = 'daemon.sock';
 
 /**
- * The broker's agent rendezvous, composed the way `src-tauri/src/vault/broker_host.rs` names it.
+ * The broker's agent rendezvous, composed the way `crates/ferryx-vault/src/broker_host.rs` names it.
  *
  * The broker binds it at `get_runtime_dir()/vault-agent.sock` with mode 0600, which is the whole
  * rendezvous: the pane's `KEYFERRYX_SOCKET` points here and the file permission is what keeps a
@@ -37,7 +37,7 @@ export const VAULT_AGENT_SOCKET_FILE = 'vault-agent.sock';
 export const VAULT_BROKER_CAPABILITY = 'vaultBrokerV1';
 
 /**
- * The daemon's control socket, composed the way `src-tauri/src/daemon/server.rs` composes it.
+ * The daemon's control socket, composed the way `crates/ferryx-foundation/src/runtime_paths.rs` composes it.
  *
  * `get_runtime_dir()` returns `FERRYX_RUNTIME_DIR` verbatim when it is set, so the debug-only
  * `-dev` suffix (`is_dev_runtime()` is `cfg!(debug_assertions)`) only ever applies to the default

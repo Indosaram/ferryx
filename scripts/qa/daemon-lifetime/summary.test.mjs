@@ -112,11 +112,11 @@ test('--self-test-reload runs Q04 against the reload patch and passes only when 
   // the fast-path connect never reaches, and restores a reload that restarts the job holding the
   // live daemon (launchctl kickstart -k / systemctl restart).
   const patch = readFileSync(new URL(`./${SELF_TEST_PATCH}`, import.meta.url), 'utf8');
-  assert.match(patch, /\+\+\+ b\/src-tauri\/src\/daemon\/client\.rs/);
+  assert.match(patch, /\+\+\+ b\/crates\/ferryx-daemon\/src\/daemon\/client\.rs/);
   assert.match(patch, /^\+\s+crate::daemon::supervisor::reload\(\)/m);
   assert.match(patch, /^\+.*"kickstart", "-k"/m);
   assert.match(patch, /^\+.*"--user", "restart"/m);
-  const clientHunk = patch.split(/^diff --git /m).find((d) => d.startsWith('a/src-tauri/src/daemon/client.rs'));
+  const clientHunk = patch.split(/^diff --git /m).find((d) => d.startsWith('a/crates/ferryx-daemon/src/daemon/client.rs'));
   assert.match(clientHunk, /^@@ [^\n]*@@ async fn classify_silent_handshake\(/m);
   assert.match(clientHunk, /^-\s+"handshakeSilent",$/m);
   assert.match(clientHunk, /^ \s+Ok\(owner_admission::OwnerState::Absent\) => \{$/m);
@@ -193,7 +193,7 @@ test('a self-test setup failure after worktree add still hands teardown the work
   const agent = { call: async (method, p) => {
     calls.push(p.args.join(' '));
     if (p.args.includes('rev-parse')) return { status: 0, stdout: 'e4bc115f\n', stderr: '' };
-    if (p.args.includes('apply')) return { status: 1, stdout: '', stderr: 'error: patch failed: src-tauri/src/daemon/client.rs:188' };
+    if (p.args.includes('apply')) return { status: 1, stdout: '', stderr: 'error: patch failed: crates/ferryx-daemon/src/daemon/client.rs:88' };
     return { status: 0, stdout: '', stderr: '' };
   } };
   const live = { selfTest: null, mahord: null };

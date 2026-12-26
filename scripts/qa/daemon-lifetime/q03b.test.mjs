@@ -19,7 +19,7 @@ test('Q03b is a mac+linux scenario next to Q03 with a runner', () => {
 });
 
 test('the transfer log line is handover_authority.rs transfer_sessions_reply and parses in any field order', () => {
-  const server = readFileSync(`${REPO}src-tauri/src/daemon/server/handover_authority.rs`, 'utf8');
+  const server = readFileSync(`${REPO}crates/ferryx-daemon/src/daemon/server/handover_authority.rs`, 'utf8');
   assert.ok(server.includes(`"${TRANSFERRED_LINE}"`), 'handover_authority.rs logs the exact message Q03b waits for');
   const line = `2026-10-24T12:00:01.000Z  INFO ferryx_lib::daemon::server: ${TRANSFERRED_LINE} requested=3 transferred=2`;
   assert.deepEqual(parseTransferredLine(line), { requested: 3, transferred: 2 });
@@ -106,10 +106,10 @@ test('--fault kill-adopted runs only with --only Q03b', () => {
 test('the kill-adopted product hook gates Q03b and exists in this checkout', () => {
   assert.ok(HOOKS.some((h) => h.id === 'killAdoptedFault' && h.scenarios.includes('Q03b')));
   for (const platform of ['mac', 'linux']) assert.deepEqual(missingHooksFor('Q03b', probeHooks(REPO, platform)), [], platform);
-  const producers = readFileSync(`${REPO}src-tauri/src/daemon/qa_producers.rs`, 'utf8');
+  const producers = readFileSync(`${REPO}crates/ferryx-daemon/src/daemon/qa_producers.rs`, 'utf8');
   assert.match(producers, /pub const QA_FAULT_ENV: &str = "FERRYX_QA_FAULT"/);
   // The fault reaches the job daemons only through the QA-named job's forwarded env.
   for (const file of ['launchd.rs', 'supervisor_linux.rs']) {
-    assert.match(readFileSync(`${REPO}src-tauri/src/daemon/${file}`, 'utf8'), /"FERRYX_QA_FAULT",\n\s*\];/, file);
+    assert.match(readFileSync(`${REPO}crates/ferryx-daemon/src/daemon/${file}`, 'utf8'), /"FERRYX_QA_FAULT",\n\s*\];/, file);
   }
 });
