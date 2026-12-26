@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ArrowRight, Check, Copy, Folder, Laptop, Server } from "lucide-react";
+import { MobileStage } from "@/components/landing/MobileStage";
 import { PersistenceStage } from "@/components/landing/PersistenceStage";
 import { SlackStage } from "@/components/landing/SlackStage";
 import { WorkbenchStage } from "@/components/landing/WorkbenchStage";
@@ -13,9 +14,13 @@ const MACHINES = [
 const wrap = "mx-auto max-w-7xl px-4 sm:px-8";
 const body = "text-[17px] leading-relaxed text-ink-soft";
 
-function MoreLink({ href, children }: { href: string; children: React.ReactNode }) {
+function MoreLink({ href, external, children }: { href: string; external?: boolean; children: React.ReactNode }) {
   return (
-    <a href={href} className="group inline-flex min-h-11 items-center gap-2 text-[15px] font-medium text-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-focus">
+    <a
+      href={href}
+      {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+      className="group inline-flex min-h-11 items-center gap-2 text-[15px] font-medium text-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-focus"
+    >
       {children}
       <ArrowRight aria-hidden="true" className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-0.5 motion-reduce:transition-none" />
     </a>
@@ -114,6 +119,36 @@ function Supervisor({ locale, basePath }: { locale: LandingLocale; basePath: str
   );
 }
 
+function Mobile({ locale }: { locale: LandingLocale }) {
+  const t = locale.features.mobile;
+  return (
+    <section id="mobile" aria-labelledby="mobile-title" className="bg-page py-24 text-ink sm:py-36">
+      <div className={wrap}>
+        <div className="grid items-center gap-x-16 gap-y-12 lg:grid-cols-12">
+          <div className="lg:col-span-5">
+            <h2 id="mobile-title" className="section-title whitespace-pre-line text-ink">{t.title}</h2>
+            <p className={`mt-5 ${body}`}>{t.description}</p>
+            <div className="mt-4">
+              <MoreLink href={t.linkHref} external>{t.link}</MoreLink>
+            </div>
+          </div>
+          <div className="lg:col-span-7">
+            <MobileStage locale={locale} />
+          </div>
+        </div>
+        <dl className="mt-14 grid gap-x-12 gap-y-8 sm:grid-cols-2 lg:grid-cols-4">
+          {t.points.map((point) => (
+            <div key={point.name}>
+              <dt className="text-[17px] font-semibold tracking-[-0.015em] text-ink">{point.name}</dt>
+              <dd className={`mt-2 ${body}`}>{point.text}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </section>
+  );
+}
+
 export function Features({ locale, basePath }: { locale: LandingLocale; basePath: string }) {
   const { persistence } = locale.features;
   return (
@@ -133,6 +168,7 @@ export function Features({ locale, basePath }: { locale: LandingLocale; basePath
       </section>
       <Remote locale={locale} />
       <Supervisor locale={locale} basePath={basePath} />
+      <Mobile locale={locale} />
     </div>
   );
 }
