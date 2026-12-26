@@ -729,6 +729,15 @@ impl WorkToolHandler for AssistantWorkTools {
             _ => self.tools.handle(request).await,
         }
     }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        match &self.fallback {
+            Some(fallback) if *scope != assistant_scope() => {
+                fallback.finish_turn(scope, turn).await;
+            }
+            _ => self.tools.finish_turn(scope, turn).await,
+        }
+    }
 }
 
 /// The PR lane the digest reads checks and reviews from, when the hub has one.

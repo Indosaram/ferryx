@@ -240,6 +240,112 @@ impl AppWorkTools {
             .await
         }
     }
+
+    /// Answers `question` with `actor`'s message and admits the work it held. `None` when a bare
+    /// number picks none of the options: it answers nothing, and the model's own submit stands.
+    async fn answer(
+        &self,
+        actor: &ActorContext,
+        question: &QuestionAnswer,
+        engine_corrects: bool,
+    ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
+        let question_id = question.id();
+        // A chat answer may repeat the question id the question told it to name.
+        let answer = actor.source_body.replace(question_id, " ");
+        let answer = answer.trim().trim_start_matches([':', '-', ',']).trim();
+        let answered = questions::answer_question(&self.pool, actor, question_id, answer)
+            .await
+            .map_err(|error| refused(&error))?;
+        let questions::Answered {
+            draft,
+            selected,
+            by_typo,
+        } = match (answered, question) {
+            (Some(answered), _) => answered,
+            (None, QuestionAnswer::Bare(_)) => return Ok(None),
+            (None, QuestionAnswer::Named(_)) => {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_QUESTION_INVALID",
+                    "That clarification is stale or the answer is invalid.",
+                ));
+            }
+        };
+        let mut work = draft.work;
+        let typo_project = if by_typo && draft.missing == "project" {
+            Some(selected.clone())
+        } else {
+            None
+        };
+        match draft.missing.as_str() {
+            "project" => {
+                work.project_id = Some(selected.clone());
+                if work.host_id.is_none() {
+                    if let Ok(Some(host_id)) = single_host(&self.pool, &selected).await {
+                        work.host_id = Some(host_id);
+                    }
+                }
+            }
+            "host" => work.host_id = Some(selected),
+            _ => {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_QUESTION_INVALID",
+                    "Unsupported clarification.",
+                ))
+            }
+        }
+        let mut outcome = self
+            .admit(actor, &work, engine_corrects)
+            .await
+            .map_err(|error| refused(&error))?;
+        // A typo the hub read as a project name is named in the reply.
+        if let Some(project_id) = &typo_project {
+            let named = announce_inferred(&self.pool, project_id, &mut outcome);
+            if let Err(error) = named.await {
+                tracing::warn!(%error, "the typo-matched project was not named in the reply");
+            }
+        }
+        Ok(Some(outcome))
+    }
+
+    /// Finishes the answer the live turn `turn`'s message recorded for a question, when none of
+    /// the turn's tool calls did: the owner answered, whatever the model called.
+    async fn finish_answer(&self, turn: u64) -> Result<(), WorkToolRejection> {
+        let turns = self.runtime.turns();
+        let unfinished = turns
+            .lock()
+            .live
+            .get(&turn)
+            .is_some_and(|live| live.channel == self.channel && live.outcomes.is_empty());
+        if !unfinished {
+            return Ok(());
+        }
+        let owner = admission::installation_owner(&self.pool)
+            .await
+            .map_err(|error| refused(&error))?;
+        let Some(actor) = turn_actor(turns, &self.channel, &owner, Some(turn)) else {
+            return Ok(());
+        };
+        let Some(question_id) = questions::answered_by(&self.pool, &actor)
+            .await
+            .map_err(|error| refused(&error))?
+        else {
+            return Ok(());
+        };
+        let admitted = admission::admitted_before(&self.pool, &actor)
+            .await
+            .map_err(|error| refused(&error))?;
+        let outcome = match admitted {
+            Some(outcome) => Some(outcome),
+            None => {
+                self.answer(&actor, &QuestionAnswer::Named(question_id), false)
+                    .await?
+            }
+        };
+        if let Some(outcome) = &outcome {
+            turns.push_outcome(Some(turn), outcome);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -314,81 +420,16 @@ impl WorkToolHandler for AppWorkTools {
                     Some(id) => first_submit.then_some(QuestionAnswer::Named(id)),
                     None => asked,
                 };
-                let answered = match &question {
-                    Some(question) => {
-                        let question_id = question.id();
-                        // A chat answer may repeat the question id the question told it to name.
-                        let answer = actor.source_body.replace(question_id, " ");
-                        let answer = answer.trim().trim_start_matches([':', '-', ',']).trim();
-                        let answered = super::questions::answer_question(
-                            &self.pool,
-                            &actor,
-                            question_id,
-                            answer,
-                        )
-                        .await
-                        .map_err(|error| {
-                            WorkToolRejection::new(error.code(), &error.to_string())
-                        })?;
-                        match (answered, question) {
-                            (None, QuestionAnswer::Named(_)) => {
-                                return Err(WorkToolRejection::new(
-                                    "SUPERVISOR_QUESTION_INVALID",
-                                    "That clarification is stale or the answer is invalid.",
-                                ));
-                            }
-                            // A bare number that picks none of the options answers nothing: the
-                            // model's own submit stands.
-                            (answered, _) => answered,
-                        }
+                if let Some(question) = &question {
+                    let answered = self
+                        .answer(&actor, question, request.engine_corrects)
+                        .await?;
+                    if let Some(outcome) = answered {
+                        turns.push_outcome(turn, &outcome);
+                        return serde_json::to_value(outcome).map_err(|error| {
+                            WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                        });
                     }
-                    None => None,
-                };
-                if let Some(super::questions::Answered {
-                    draft,
-                    selected,
-                    by_typo,
-                }) = answered
-                {
-                    work = draft.work;
-                    let typo_project = if by_typo && draft.missing == "project" {
-                        Some(selected.clone())
-                    } else {
-                        None
-                    };
-                    match draft.missing.as_str() {
-                        "project" => {
-                            work.project_id = Some(selected.clone());
-                            if work.host_id.is_none() {
-                                if let Ok(Some(host_id)) = single_host(&self.pool, &selected).await
-                                {
-                                    work.host_id = Some(host_id);
-                                }
-                            }
-                        }
-                        "host" => work.host_id = Some(selected),
-                        _ => {
-                            return Err(WorkToolRejection::new(
-                                "SUPERVISOR_QUESTION_INVALID",
-                                "Unsupported clarification.",
-                            ))
-                        }
-                    }
-                    let mut outcome = self
-                        .admit(&actor, &work, request.engine_corrects)
-                        .await
-                        .map_err(|error| refused(&error))?;
-                    // A typo the hub read as a project name is named in the reply.
-                    if let Some(project_id) = &typo_project {
-                        let named = announce_inferred(&self.pool, project_id, &mut outcome);
-                        if let Err(error) = named.await {
-                            tracing::warn!(%error, "the typo-matched project was not named in the reply");
-                        }
-                    }
-                    turns.push_outcome(turn, &outcome);
-                    return serde_json::to_value(outcome).map_err(|error| {
-                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                    });
                 }
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
@@ -664,6 +705,15 @@ impl WorkToolHandler for AppWorkTools {
                     )),
                 }
             }
+        }
+    }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        if *scope != self.channel.scope() || !self.channel.owner_authored {
+            return;
+        }
+        if let Err(rejection) = self.finish_answer(turn).await {
+            tracing::warn!(code = %rejection.code, message = %rejection.message, "an answered question was not finished");
         }
     }
 }

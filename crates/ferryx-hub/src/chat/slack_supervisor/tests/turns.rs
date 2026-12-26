@@ -801,11 +801,13 @@ async fn a_thread_reply_with_the_question_id_answers_the_threads_question() {
 /// message's answer to it stays refused.
 #[tokio::test]
 async fn a_slack_answer_cut_off_before_admission_is_finished_once() {
-    for (channel, to_question, submits) in [
-        ("D12", true, true),
-        ("D13", false, true),
-        ("D14", true, false),
-        ("D15", false, false),
+    for (channel, to_question, submits, reads) in [
+        ("D12", true, true, false),
+        ("D13", false, true, false),
+        ("D14", true, false, true),
+        ("D15", false, false, true),
+        // The model calls no work tool at all.
+        ("D16", true, false, false),
     ] {
         let (pool, _, _, _) = multi_project_pool().await;
         let config = slack_config(false);
@@ -815,7 +817,7 @@ async fn a_slack_answer_cut_off_before_admission_is_finished_once() {
             let event = thread_message("UOWNER", channel, ts, &thread, text);
             let admitted = admit(&config, &event, "UBOT", true).unwrap();
             let fake = FakeConversation {
-                status: !submit,
+                status: !submit && reads,
                 ..Arc::into_inner(FakeConversation::new(&pool, submit, "Starting.")).unwrap()
             };
             let (base, pool, config) = (base.clone(), &pool, &config);

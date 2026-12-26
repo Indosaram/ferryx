@@ -1,6 +1,6 @@
 //! Durable owner clarification questions for supervisor work submissions.
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use super::admission::{ActorContext, AdmissionError, SubmitWork};
 use super::{ChannelProvider, SupervisorError};
@@ -367,6 +367,97 @@ pub async fn answered_by(
     .fetch_optional(pool)
     .await?;
     Ok(question_id)
+}
+
+/// Opens a question again whose answer never became work, once the message that answered it runs
+/// no further turn: its owner may answer it again instead of being refused as stale. An answer
+/// that led to a further question (asked for that message, or in the same thread) went into it and
+/// stays given. `adapter` and `source_message_id` name the message's owner request.
+pub async fn reopen_unfinished(
+    conn: &mut SqliteConnection,
+    adapter: &str,
+    source_message_id: &str,
+) -> sqlx::Result<()> {
+    // An app request is stored under its bare request id, whatever client sent it; the turn it
+    // runs acts on the app's channel ([`super::app_work::OwnerChannel::actor`]).
+    let answered_by = match adapter {
+        "desktop" | "phone" => format!(
+            "desktop:{}:{source_message_id}",
+            super::app_work::APP_CHANNEL
+        ),
+        _ => format!("{adapter}:{source_message_id}"),
+    };
+    sqlx::query(
+        "UPDATE supervisor_questions
+            SET status = 'open', answered_at = NULL, answered_by = NULL, answered_body = NULL,
+                answered_option = NULL
+          WHERE status = 'answered' AND answered_by = ?
+            AND NOT EXISTS (
+                SELECT 1 FROM supervisor_requests r
+                 WHERE r.owner_principal = supervisor_questions.owner_principal
+                   AND r.source_adapter || ':' || r.source_message_id
+                       = supervisor_questions.answered_by)
+            AND NOT EXISTS (
+                SELECT 1 FROM supervisor_questions later
+                 WHERE later.owner_principal = supervisor_questions.owner_principal
+                   AND later.adapter = supervisor_questions.adapter
+                   AND (later.conversation_id = supervisor_questions.conversation_id
+                        OR later.adapter || ':' || later.conversation_id
+                           = supervisor_questions.answered_by)
+                   AND julianday(later.created_at) >= julianday(supervisor_questions.answered_at))",
+    )
+    .bind(answered_by)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The message that answered `question_id` went to work that already runs instead, so the
+/// question asks nothing any more.
+pub async fn supersede(pool: &SqlitePool, question_id: &str) -> Result<(), AdmissionError> {
+    sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE question_id = ?")
+        .bind(question_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Opens every question again that an older build marked answered in a turn cut off before its
+/// goal. That build recorded no source, so the turn, run again, would be refused as stale. Such a
+/// question is one a message of its chat, admitted before the answer, may have answered: the
+/// message still has a turn to run and no goal, and no message of that platform admitted a goal
+/// since the answer. An answer this build recorded is never touched. Idempotent; only the hub
+/// that runs owner requests may call it, so no turn of an older hub is between the two steps.
+pub async fn reopen_unsourced(pool: &SqlitePool) -> sqlx::Result<u64> {
+    let opened = sqlx::query(
+        "UPDATE supervisor_questions
+            SET status = 'open', answered_at = NULL
+          WHERE status = 'answered' AND answered_by IS NULL
+            AND EXISTS (
+                SELECT 1 FROM owner_answer_obligations o
+                 WHERE (o.adapter = supervisor_questions.adapter
+                        OR (o.adapter IN ('desktop', 'phone')
+                            AND supervisor_questions.adapter IN ('desktop', 'phone')))
+                   AND (o.channel_id IS NULL OR o.channel_id = supervisor_questions.channel_id)
+                   AND o.answered_at IS NULL AND o.resume_json IS NOT NULL
+                   AND o.retry_at IS NOT NULL
+                   AND o.turn_status IN ('failed', 'queued', 'running')
+                   AND julianday(o.admitted_at) <= julianday(supervisor_questions.answered_at)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM supervisor_requests r
+                        WHERE r.source_adapter = o.adapter
+                          AND r.source_message_id IN (
+                              o.source_message_id,
+                              o.conversation_id || ':' || o.source_message_id)))
+            AND NOT EXISTS (
+                SELECT 1 FROM supervisor_requests r
+                 WHERE r.owner_principal = supervisor_questions.owner_principal
+                   AND r.source_adapter = supervisor_questions.adapter
+                   AND julianday(r.created_at) >= julianday(supervisor_questions.answered_at))",
+    )
+    .execute(pool)
+    .await?;
+    Ok(opened.rows_affected())
 }
 
 /// Answers the owner's open question `question_id` with `answer_text`: an option number, an

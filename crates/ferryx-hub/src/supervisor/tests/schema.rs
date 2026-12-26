@@ -3788,36 +3788,34 @@ async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing(
     );
 }
 
-/// Migration 0946 opens again a question an older build marked answered in a turn that was cut off
-/// before its goal: that turn runs again and answers it. An answer whose message is settled, or
-/// that a goal followed, stays given.
+/// The hub opens again a question an older build marked answered in a turn that was cut off before
+/// its goal: that turn runs again and answers it. An answer whose message is settled, that a goal
+/// of its platform followed or whose source is known stays given. The older hub may answer after
+/// the schema was upgraded under it, and the pass may run any number of times.
 #[tokio::test]
-async fn only_an_answer_cut_off_before_its_goal_is_open_again_after_0946() {
-    let pool = bare_memory_pool().await;
-    Migrator::new(SchemaUpTo(945))
-        .await
-        .unwrap()
-        .run(&pool)
-        .await
-        .unwrap();
-    let fixture = fixture_on(pool).await;
+async fn only_an_older_builds_answer_cut_off_before_its_goal_is_open_again() {
+    let fixture = fixture().await;
     let pool = &fixture.pool;
-    // The goal of the first answer; the other two came after it.
-    admit(&fixture, "goal-of-c1").await;
+    // The goal of the first answer; the others came after it.
+    let mut goal = request(&fixture, "goal-of-c1", BODY);
+    goal.source_adapter = ChannelProvider::Telegram;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    admit_request(pool, &runtime, &goal).await.unwrap();
     let now = Utc::now();
     let before = now - chrono::Duration::hours(1);
     let after = now + chrono::Duration::minutes(1);
     let rows = [
-        ("C1", before, "running", None),
-        ("C2", after, "answered", Some(after.to_rfc3339())),
-        ("C3", after, "running", None),
+        ("C1", before, "running", None, None),
+        ("C2", after, "answered", Some(after.to_rfc3339()), None),
+        ("C3", after, "running", None, None),
+        ("C4", after, "running", None, Some("telegram:C4:5")),
     ];
-    for (channel, answered_at, turn_status, settled_at) in rows {
+    for (channel, answered_at, turn_status, settled_at, answered_by) in rows {
         sqlx::query(
             "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal,
                     adapter, conversation_id, channel_id, missing, options_json, draft_json,
-                    status, created_at, answered_at)
-             VALUES(?, ?, ?, 'telegram', ?, ?, 'project', '[]', '{}', 'answered', ?, ?)",
+                    status, created_at, answered_at, answered_by)
+             VALUES(?, ?, ?, 'telegram', ?, ?, 'project', '[]', '{}', 'answered', ?, ?, ?)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&fixture.identity.supervisor_id)
@@ -3826,6 +3824,7 @@ async fn only_an_answer_cut_off_before_its_goal_is_open_again_after_0946() {
         .bind(channel)
         .bind((before - chrono::Duration::minutes(2)).to_rfc3339())
         .bind(answered_at.to_rfc3339())
+        .bind(answered_by)
         .execute(pool)
         .await
         .unwrap();
@@ -3847,7 +3846,16 @@ async fn only_an_answer_cut_off_before_its_goal_is_open_again_after_0946() {
         .unwrap();
     }
 
-    crate::storage::migrate(pool).await.unwrap();
+    // Work the owner started on another platform since says nothing about these answers.
+    admit(&fixture, "later-on-slack").await;
+    sqlx::query("UPDATE supervisor_requests SET created_at = ? WHERE source_adapter = 'slack'")
+        .bind((after + chrono::Duration::minutes(1)).to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+
+    assert_eq!(questions::reopen_unsourced(pool).await.unwrap(), 1);
+    assert_eq!(questions::reopen_unsourced(pool).await.unwrap(), 0);
 
     let questions: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT channel_id, status, answered_at IS NULL FROM supervisor_questions
@@ -3862,6 +3870,7 @@ async fn only_an_answer_cut_off_before_its_goal_is_open_again_after_0946() {
             ("C1".to_owned(), "answered".to_owned(), false),
             ("C2".to_owned(), "answered".to_owned(), false),
             ("C3".to_owned(), "open".to_owned(), true),
+            ("C4".to_owned(), "answered".to_owned(), false),
         ]
     );
 }

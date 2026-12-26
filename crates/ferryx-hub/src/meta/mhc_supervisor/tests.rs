@@ -1419,6 +1419,7 @@ async fn an_early_exit_keeps_slack_turns_off_the_engine_until_the_backoff_relaun
 #[derive(Default)]
 struct RecordingWork {
     calls: Mutex<Vec<WorkToolRequest>>,
+    finished: Mutex<Vec<(ConversationScope, u64)>>,
 }
 
 #[async_trait]
@@ -1426,6 +1427,10 @@ impl WorkToolHandler for RecordingWork {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
         self.calls.lock().unwrap().push(request);
         Ok(json!({"goalId": "g-1", "receipt": "admitted"}))
+    }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        self.finished.lock().unwrap().push((scope.clone(), turn));
     }
 }
 
@@ -1510,6 +1515,11 @@ async fn a_work_request_carries_its_turn_and_one_from_an_ended_turn_is_refused()
         .converse_in_turn(&scope, Some(8), "plain")
         .await
         .unwrap();
+    // Every tracked turn is finished once, also one whose model called no work tool.
+    assert_eq!(
+        *handler.finished.lock().unwrap(),
+        [(scope.clone(), 7), (scope.clone(), 8)]
+    );
     let handle = harness.peer.of_type("prompt")[1]["sessionId"]
         .as_str()
         .unwrap()

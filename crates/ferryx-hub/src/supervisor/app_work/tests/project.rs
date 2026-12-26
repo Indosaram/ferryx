@@ -1054,6 +1054,50 @@ async fn a_question_answer_cut_off_before_admission_is_finished_once() {
     assert_eq!(goal_target(&pool).await.0, answered.selected);
 }
 
+/// The next run of a cut-off answer is finished also when its model calls no work tool, once, and
+/// the turn's reply can name the goal. A turn that answered nothing finishes nothing.
+#[tokio::test]
+async fn a_question_answer_cut_off_before_admission_is_finished_without_a_submit() {
+    let pool = many_project_pool().await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+
+    let asked = AppTurnGuard::begin(runtime.turns(), "req-quiet1", "고쳐줘");
+    tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    let question_id: String = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions WHERE owner_principal = ? AND status = 'open'",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let actor = APP_TURNS.actor(OWNER, "req-quiet2", "1");
+    let answered = crate::supervisor::questions::answer_question(&pool, &actor, &question_id, "1")
+        .await
+        .unwrap()
+        .expect("option 1 answers the question");
+
+    let other = AppTurnGuard::begin(runtime.turns(), "req-quiet3", "hello");
+    tools.finish_turn(&app_scope(), other.token()).await;
+    assert!(other.outcomes().is_empty());
+    assert_eq!(goals(&pool).await, 0);
+
+    for _ in 0..2 {
+        let again = AppTurnGuard::begin(runtime.turns(), "req-quiet2", "1");
+        tools.finish_turn(&app_scope(), again.token()).await;
+        let outcomes = again.outcomes();
+        assert!(
+            matches!(outcomes.as_slice(), [SubmitOutcome::Admitted(_)]),
+            "{outcomes:?}"
+        );
+        assert_eq!(goals(&pool).await, 1);
+    }
+    assert_eq!(goal_target(&pool).await.0, answered.selected);
+}
+
 /// Silence (a turn without question_id) leaves the open question unchanged.
 #[tokio::test]
 async fn silence_leaves_question_open() {

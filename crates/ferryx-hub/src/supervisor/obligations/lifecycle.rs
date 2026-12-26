@@ -17,6 +17,7 @@ use crate::chat::reply::{self, PostedMessage};
 use crate::chat::session::SessionKey;
 use crate::error::Result;
 use crate::storage::WriteTx as _;
+use crate::supervisor::questions;
 
 /// Status of a request whose answer is queued: its delivery settles it.
 const ANSWERING: &str = "answering";
@@ -292,10 +293,19 @@ async fn try_settle(
                 .bind(source)
                 .execute(&mut *tx)
                 .await?;
+                if wait.is_none() {
+                    questions::reopen_unfinished(&mut tx, adapter, source).await?;
+                }
             }
             if let (Some(told), Some(session)) = (told, session) {
                 queued = Some(reply::enqueue(&mut tx, session, &told, true).await?);
             }
+        }
+    }
+    // No turn of these messages runs again, so none finishes an answer they left without work.
+    if !matches!(end, TurnEnd::Failed { .. }) {
+        for (adapter, source) in requests {
+            questions::reopen_unfinished(&mut tx, adapter, source).await?;
         }
     }
     tx.commit().await?;
@@ -359,6 +369,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
             .bind(request.id)
             .execute(&mut *tx)
             .await?;
+            questions::reopen_unfinished(&mut tx, &id.0, &id.1).await?;
             let queued = match &session {
                 Some(session) => Some(
                     reply::enqueue(&mut tx, session, gave_up_line(&request.language), true).await?,
@@ -437,9 +448,19 @@ pub async fn resume_forever(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        if !crate::holder::is_holder_now()
-            || crate::chat::telegram::Engine::Installed.resolve().is_none()
-        {
+        if !crate::holder::is_holder_now() {
+            continue;
+        }
+        // Before any request is claimed: the turn that answered the question finds it open.
+        match questions::reopen_unsourced(&pool).await {
+            Ok(0) => {}
+            Ok(opened) => tracing::info!(opened, "questions an older hub left unfinished are open"),
+            Err(error) => {
+                tracing::warn!(%error, "unfinished answers of an older hub were not opened again");
+                continue;
+            }
+        }
+        if crate::chat::telegram::Engine::Installed.resolve().is_none() {
             continue;
         }
         let due = match take_due(&pool, Utc::now()).await {

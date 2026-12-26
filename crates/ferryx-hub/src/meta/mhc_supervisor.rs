@@ -1034,7 +1034,7 @@ impl MhcSupervisor {
         let message = self.with_owner_memory(scope, message, false).await;
         let cause = crate::usage::current_cause()
             .unwrap_or_else(|| crate::usage::CallCause::new("conversation"));
-        crate::usage::with_cause(
+        let result = crate::usage::with_cause(
             cause,
             self.inner.clone().run(
                 SessionRole::Conversation(scope.clone()),
@@ -1045,7 +1045,11 @@ impl MhcSupervisor {
                 None,
             ),
         )
-        .await
+        .await;
+        if let Some(turn) = turn {
+            self.inner.work_handler().finish_turn(scope, turn).await;
+        }
+        result
     }
 
     /// Streaming variant of [`Self::converse_in_turn`]: emits incremental deltas and tool
