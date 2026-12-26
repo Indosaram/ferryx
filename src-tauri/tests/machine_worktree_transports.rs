@@ -12,13 +12,9 @@ use ferryx_lib::{
         protocol::{DaemonRequest, DaemonResponse},
         server::DaemonServer,
     },
-    remote::{
-        auth::MachineIdentity,
-        relay_client::RelayClient,
-        relay_server::{relay_router, RelayState},
-        server::create_remote_router,
-    },
+    remote::{auth::MachineIdentity, relay_client::RelayClient, server::create_remote_router},
 };
+use ferryx_relay::relay_server::{relay_router, RelayState};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::{

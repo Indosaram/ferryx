@@ -14,7 +14,21 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::time::{timeout, MissedTickBehavior};
 
-pub const RELAY: &str = env!("CARGO_BIN_EXE_ferryx-relay");
+pub fn relay_bin() -> PathBuf {
+    let value = std::env::var_os("FERRYX_RELAY_BIN").unwrap_or_else(|| {
+        panic!(
+            "FERRYX_RELAY_BIN must be set to the path of a built ferryx-relay binary \
+             (build with `cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay`)"
+        )
+    });
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "FERRYX_RELAY_BIN does not point to an existing file: {}",
+        path.display()
+    );
+    path
+}
 /// Bounds one step that should take a moment.
 pub const WAIT: Duration = Duration::from_secs(20);
 /// Bounds the start of a process. A daemon asks the login shell for its PATH first.
