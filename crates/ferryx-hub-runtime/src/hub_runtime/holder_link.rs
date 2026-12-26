@@ -660,7 +660,7 @@ pub mod tests {
     use crate::scoped_contracts::Epoch;
 
     /// The holder's agent-control access refusal as the paired-host client reports it.
-    pub(crate) fn forbidden_error() -> ClientError {
+    pub fn forbidden_error() -> ClientError {
         let mut details = serde_json::Map::new();
         details.insert(
             ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
@@ -670,7 +670,7 @@ pub mod tests {
     }
 
     /// A 403 FORBIDDEN with `details`; without the marker it is the supervisor's own answer.
-    pub(crate) fn service_forbidden(details: serde_json::Map<String, Value>) -> ClientError {
+    pub fn service_forbidden(details: serde_json::Map<String, Value>) -> ClientError {
         ClientError {
             code: "FORBIDDEN".into(),
             machine_error: Some(Box::new(crate::remote::machine_protocol::MachineError {
@@ -685,7 +685,7 @@ pub mod tests {
         }
     }
 
-    pub(crate) fn host(machine_id: &str, status: AuthStatus) -> HostView {
+    pub fn host(machine_id: &str, status: AuthStatus) -> HostView {
         HostView {
             host_id: format!("host-{machine_id}"),
             relay_origin: "https://relay.test".into(),
@@ -702,7 +702,7 @@ pub mod tests {
         }
     }
 
-    pub(crate) fn holder() -> Holder {
+    pub fn holder() -> Holder {
         Holder {
             machine_id: Some("mach-b".into()),
             label: Some("Laptop B".into()),
@@ -713,7 +713,7 @@ pub mod tests {
     /// generation as the inventory does. Sends are recorded.
     /// With `refuse_redeem` every redeem is recorded and then refused.
     #[derive(Default)]
-    pub(crate) struct FakeHosts {
+    pub struct FakeHosts {
         pub hosts: parking_lot::Mutex<Vec<HostView>>,
         pub redeemed: parking_lot::Mutex<Vec<String>>,
         pub sent: parking_lot::Mutex<Vec<(String, Value)>>,
@@ -792,7 +792,7 @@ pub mod tests {
     }
 
     /// The account service stand-in: grants on any holder, or has no session.
-    pub(crate) struct FakeAccount {
+    pub struct FakeAccount {
         pub session: bool,
         pub grants: parking_lot::Mutex<Vec<String>>,
     }

@@ -1977,7 +1977,7 @@ impl DaemonLifecycle for ConnectOnlyLifecycle {
         }
     }
     async fn classify_silent_handshake(_socket_path: &Path) -> IpcError {
-        IpcError::new(IpcErrorCode::IoError, "Handshake timed out")
+        IpcError::new(IpcErrorCode::Timeout, "Handshake timed out")
     }
     async fn report_daemon_busy(_error: &IpcError) {}
     async fn enter_update_pending(

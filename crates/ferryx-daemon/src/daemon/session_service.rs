@@ -3795,7 +3795,7 @@ impl DaemonSessionService {
             .transpose()
     }
 
-    pub(crate) fn router(&self) -> &super::proxy::SessionRouter {
+    pub fn router(&self) -> &super::proxy::SessionRouter {
         &self.session_router
     }
 

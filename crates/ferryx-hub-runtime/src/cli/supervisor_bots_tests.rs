@@ -17,7 +17,7 @@ pub struct FakeDaemon {
 }
 
 impl FakeDaemon {
-    pub(crate) fn start(replies: Vec<DaemonResponse>) -> Self {
+    pub fn start(replies: Vec<DaemonResponse>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let settings = ferryx_hub::supervisor_home::MachineSupervisors::single(
             Some(SupervisorId::parse("home").unwrap()),
@@ -75,7 +75,7 @@ impl FakeDaemon {
     }
 
     /// The requests received so far; a CLI call returns only after its last one was answered.
-    pub(crate) fn received(&self) -> Vec<Value> {
+    pub fn received(&self) -> Vec<Value> {
         self.requests.try_iter().collect()
     }
 }

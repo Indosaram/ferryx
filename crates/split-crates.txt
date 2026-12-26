@@ -45,3 +45,4 @@ crates/ferryx-hub-runtime/Cargo.toml
 crates/ferryx-daemon/Cargo.toml
 crates/ferryx-file-preview/Cargo.toml
 crates/ferryx-rd-viewer/Cargo.toml
+crates/ferryx-cli/Cargo.toml

@@ -21,6 +21,7 @@ pub mod mic;
 pub mod commands {
     use std::sync::Arc;
     use tauri::ipc::{Channel, Response};
+    use tauri::Manager;
 
     use super::wire::{
         RdDisplayMode, RdInputEvent, RdSessionMeta, RdSpecialKeyAction, RdStreamOptions,

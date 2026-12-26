@@ -61,15 +61,15 @@ default = ["desktop", "hub", "mail", "calendar", "cloud-host", "hub-slack", "hub
 # Full desktop/workstation CLIs (`ferryx-cli-linux-amd64`, `ferryx-cli-darwin-*`,
 # `ferryx-cli-windows-amd64.exe`) enable `cli-full`; thin headless server CLIs
 # (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`) build with `--no-default-features`.
-cli-full = ["hub", "mail", "calendar", "cloud-host"]
+cli-full = ["hub", "mail", "calendar", "cloud-host", "ferryx-cli/cli-full"]
 # Supervisor hub daemon, MCP server, chat, memory sync, and checkpoint move.
-hub = ["dep:ferryx-hub", "dep:ferryx-hub-runtime", "calendar", "ferryx-agent-accounts/hub", "ferryx-daemon/hub"]
+hub = ["dep:ferryx-hub", "dep:ferryx-hub-runtime", "calendar", "ferryx-agent-accounts/hub", "ferryx-daemon/hub", "ferryx-cli/hub"]
 # Local encrypted mail store, IMAP/SMTP sync, and mail CLI/API.
-mail = ["dep:ferryx-mail", "ferryx-hub-runtime?/mail", "ferryx-daemon/mail"]
+mail = ["dep:ferryx-mail", "ferryx-hub-runtime?/mail", "ferryx-daemon/mail", "ferryx-cli/mail"]
 # Calendar registry and CLI.
-calendar = ["dep:ferryx-calendar", "ferryx-hub-runtime?/calendar", "ferryx-daemon/calendar"]
+calendar = ["dep:ferryx-calendar", "ferryx-hub-runtime?/calendar", "ferryx-daemon/calendar", "ferryx-cli/calendar"]
 # Cloud sandbox orchestrator (`ferryx-cli cloud`).
-cloud-host = ["dep:ferryx-cloud-host"]
+cloud-host = ["dep:ferryx-cloud-host", "ferryx-cli/cloud-host"]
 # The Tauri GUI stack: tauri and its plugins, rodio playback, and on Linux GTK, WebKitGTK and
 # JavaScriptCore. `ferryx-cli` builds without it (`--no-default-features`), so the Linux CLI links
 # none of the desktop libraries.
@@ -82,6 +82,7 @@ desktop = [
     "ferryx-browser/desktop",
     "ferryx-browser-host/desktop",
     "ferryx-daemon/desktop-host",
+    "ferryx-cli/desktop-host",
     "dep:ferryx-browser-desktop",
     "dep:ferryx-desktop-notify",
     "dep:ferryx-rd-viewer",
@@ -122,18 +123,19 @@ local-split-qa = [
     "ferryx-remote-gateway/local-split-qa",
     "ferryx-hub-runtime?/local-split-qa",
     "ferryx-daemon/local-split-qa",
+    "ferryx-cli/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
     "ferryx-native-terminal-host?/local-split-qa",
 ]
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
 # against a normal build, so the update-pending path is exercised against a real process.
-qa-protocol-bump = ["local-split-qa", "ferryx-daemon-client/qa-protocol-bump", "ferryx-daemon/qa-protocol-bump"]
+qa-protocol-bump = ["local-split-qa", "ferryx-daemon-client/qa-protocol-bump", "ferryx-daemon/qa-protocol-bump", "ferryx-cli/qa-protocol-bump"]
 # Phase 3 QA only: the same build with the *next* daemon protocol revision (DAEMON_PROTOCOL_VERSION
 # 7), used as the newer generation in the Phase 3 mixed-generation replacement case. It implies no
 # feature on purpose: `qa-protocol-bump` also turns on `local-split-qa`, which changes QA-barrier,
 # launchd-job, gateway-port and owner-probe behaviour, so a pair of those builds would differ in much
 # more than the protocol revision the case measures. Never enabled in a default or release build.
-qa-protocol-next = ["ferryx-daemon-client/qa-protocol-next", "ferryx-daemon/qa-protocol-next"]
+qa-protocol-next = ["ferryx-daemon-client/qa-protocol-next", "ferryx-daemon/qa-protocol-next", "ferryx-cli/qa-protocol-next"]
 # Native GPU presentation is optional; real libghostty-vt parsing is always built.
 apple-web-browser-entitlement = []
 native-terminal = [
@@ -149,13 +151,13 @@ native-terminal = [
 ]
 # Hub connectors. Cargo cannot scope default features to macOS, so every OS build
 # includes them. They stay idle until a token or speech key is present.
-hub-slack = ["hub", "ferryx-hub/hub-slack", "ferryx-hub-runtime?/hub-slack", "ferryx-daemon/hub-slack"]
-hub-discord = ["hub", "ferryx-hub/hub-discord", "ferryx-hub-runtime?/hub-discord", "ferryx-daemon/hub-discord"]
-hub-voice = ["hub", "ferryx-hub/hub-voice", "ferryx-hub-runtime?/hub-voice", "ferryx-daemon/hub-voice"]
+hub-slack = ["hub", "ferryx-hub/hub-slack", "ferryx-hub-runtime?/hub-slack", "ferryx-daemon/hub-slack", "ferryx-cli/hub-slack"]
+hub-discord = ["hub", "ferryx-hub/hub-discord", "ferryx-hub-runtime?/hub-discord", "ferryx-daemon/hub-discord", "ferryx-cli/hub-discord"]
+hub-voice = ["hub", "ferryx-hub/hub-voice", "ferryx-hub-runtime?/hub-voice", "ferryx-daemon/hub-voice", "ferryx-cli/hub-voice"]
 # Telegram long polling: idle until a bot token and the owner's numeric user id are set.
-hub-telegram = ["hub", "ferryx-hub/hub-telegram", "ferryx-hub-runtime?/hub-telegram", "ferryx-daemon/hub-telegram"]
+hub-telegram = ["hub", "ferryx-hub/hub-telegram", "ferryx-hub-runtime?/hub-telegram", "ferryx-daemon/hub-telegram", "ferryx-cli/hub-telegram"]
 # External MCP HTTP client (SSRF-pinned discovery and tool execution).
-hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client", "ferryx-hub-runtime?/hub-mcp-client", "ferryx-daemon/hub-mcp-client"]
+hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client", "ferryx-hub-runtime?/hub-mcp-client", "ferryx-daemon/hub-mcp-client", "ferryx-cli/hub-mcp-client"]
 # Remote desktop (ferryx-rd engine): the daemon-owned host, the gateway RD routes and the GUI
 # client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Thin
 # headless CLI builds (`--no-default-features`) leave it out. Viewer audio (`ferryx-rd-render`,
@@ -171,12 +173,13 @@ remote-desktop = [
     "dep:ferryx-remote-rd-gateway",
     "ferryx-remote-gateway/remote-desktop",
     "ferryx-daemon/remote-desktop",
+    "ferryx-cli/remote-desktop",
     "ferryx-rd-viewer?/remote-desktop",
 ]
 # QA-only presence script for the in-process broker. Never enabled in a default or release build.
 # The plan calls this `--features qa-scripted-presence`; that name is an alias of this feature so
 # both spellings build the same gate and neither can drift from the other.
-vault-scripted-presence = ["keyferryx-core/scripted-presence", "ferryx-vault/vault-scripted-presence"]
+vault-scripted-presence = ["keyferryx-core/scripted-presence", "ferryx-vault/vault-scripted-presence", "ferryx-cli/vault-scripted-presence"]
 qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
@@ -202,6 +205,7 @@ ferryx-remote-ssh-server = { path = "../crates/ferryx-remote-ssh-server" }
 ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway" }
 ferryx-hub-runtime = { path = "../crates/ferryx-hub-runtime", optional = true }
 ferryx-daemon = { path = "../crates/ferryx-daemon" }
+ferryx-cli = { path = "../crates/ferryx-cli" }
 ferryx-file-preview = { path = "../crates/ferryx-file-preview" }
 ferryx-rd-viewer = { path = "../crates/ferryx-rd-viewer", optional = true }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
@@ -536,6 +540,7 @@ ferryx-remote-direct = { path = "../crates/ferryx-remote-direct", features = ["t
 ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway", features = ["test-support"] }
 ferryx-hub-runtime = { path = "../crates/ferryx-hub-runtime", features = ["test-support"] }
 ferryx-daemon = { path = "../crates/ferryx-daemon", features = ["test-support"] }
+ferryx-cli = { path = "../crates/ferryx-cli", features = ["test-support"] }
 ferryx-file-preview = { path = "../crates/ferryx-file-preview", features = ["test-support"] }
 ferryx-rd-viewer = { path = "../crates/ferryx-rd-viewer", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
@@ -752,4 +757,7 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-rd-viewer]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-cli]
 debug = "line-tables-only"

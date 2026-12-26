@@ -2,6 +2,7 @@ pub mod agent_extension;
 pub mod agent_hook_install;
 pub use ferryx_remote_gateway::daemon::agent_observer;
 pub use ferryx_daemon_client::daemon::agent_state;
+pub mod browser_cli_endpoint;
 pub mod browser_command;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
@@ -50,6 +51,8 @@ pub mod rescue;
 // Pane-liveness QA barrier producers (handover transfer/rollback, held remote RPC).
 #[cfg(feature = "local-split-qa")]
 pub mod qa_producers;
+#[cfg(feature = "local-split-qa")]
+pub mod qa_split_producers;
 // QA-only compile-time salt that makes builds B and C hash to distinct generation keys (todo 12).
 #[cfg(feature = "local-split-qa")]
 pub mod qa_build_salt;

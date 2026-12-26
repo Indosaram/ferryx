@@ -125,9 +125,9 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError
     /// Covers the whole drain window plus a loaded CI host; per-frame waits use it too.
     const EXEC_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
-    fn frame_body(message: Option<Message>) -> Vec<u8> {
+    fn frame_body(message: Option<axum::extract::ws::Message>) -> Vec<u8> {
         match message {
-            Some(Message::Binary(bytes)) => bytes[1..].to_vec(),
+            Some(axum::extract::ws::Message::Binary(bytes)) => bytes[1..].to_vec(),
             other => panic!("expected an output frame, got {other:?}"),
         }
     }
@@ -143,9 +143,11 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError
         let (tx, mut rx) = mpsc::channel(1);
         let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
         // The client is not reading: the queue is already full.
-        tx.send(Message::Binary(vec![EXEC_FRAME_STDOUT, b'a'].into()))
-            .await
-            .unwrap();
+        tx.send(axum::extract::ws::Message::Binary(
+            vec![EXEC_FRAME_STDOUT, b'a'].into(),
+        ))
+        .await
+        .unwrap();
         let reader = spawn_output_reader(pipe, EXEC_FRAME_STDOUT, &tx, &exited_rx);
 
         // Before the exit a silent pipe is fine.

@@ -153,6 +153,7 @@ mod qa_write_ack_hold_close_tests;
 mod endpoint_artifact_tests;
 
 pub use super::session_service::normalize_process_cwd;
+pub use ferryx_foundation::runtime_paths::daemon_ssh_store_path;
 
 pub struct DaemonServer {
     pub paired_hosts: crate::paired_host::service::PairedHostService,
