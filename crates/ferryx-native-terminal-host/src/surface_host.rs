@@ -8509,7 +8509,7 @@ pub struct DirectRenderHarness {
     pub _output: tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>>,
     pub request: NativeTerminalBoundsRequest,
     pub dispatched: tokio::sync::mpsc::UnboundedReceiver<RenderTask>,
-    events: Arc<Mutex<Vec<FrameEvent>>>,
+    pub events: Arc<Mutex<Vec<FrameEvent>>>,
 }
 
 impl DirectRenderHarness {

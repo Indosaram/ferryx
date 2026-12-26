@@ -100,7 +100,7 @@ pub(crate) fn start_account_lease_gate(
     manager: Arc<DirectHostManager>,
     wiring: HostLeaseWiring,
 ) {
-    let ctx: Arc<dyn DirectGatewayContext> = Arc::clone(state);
+    let ctx: Arc<dyn DirectGatewayContext> = Arc::clone(state) as Arc<dyn DirectGatewayContext>;
     ferryx_remote_direct::direct_api::start_account_lease_gate_with_context(&ctx, manager, wiring);
 }
 

@@ -140,8 +140,8 @@ const MAX_AUTO_TRUST_MISSES: usize = 1024;
 /// Owns every host direct task. Dropping it aborts the JoinSet, which drops each
 /// task's UDP socket, QUIC endpoint and bridge.
 pub struct DirectHostManager {
-    config: DirectHostConfig,
-    permits: Arc<Semaphore>,
+    pub config: DirectHostConfig,
+    pub permits: Arc<Semaphore>,
     tasks: parking_lot::Mutex<JoinSet<()>>,
     udp_binds: AtomicUsize,
     cancellation_tx: tokio::sync::broadcast::Sender<()>,

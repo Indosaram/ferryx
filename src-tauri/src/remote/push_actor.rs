@@ -93,7 +93,7 @@ impl PushActor {
         episode_id: String,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0
             .enqueue_decision(&view, session_refs, episode_id, now)
             .await
@@ -106,7 +106,7 @@ impl PushActor {
         episode_id: String,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0
             .dispatch_decision(&view, session_refs, episode_id, now)
             .await
@@ -118,7 +118,7 @@ impl PushActor {
         edge: AttentionEdge,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0.enqueue_attention(&view, edge, now).await
     }
 
@@ -128,7 +128,7 @@ impl PushActor {
         edge: AttentionEdge,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0.dispatch_attention(&view, edge, now).await
     }
 
@@ -138,7 +138,7 @@ impl PushActor {
         key: &str,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0.enqueue_flush_alert_batch(&view, key, now).await
     }
 
@@ -148,7 +148,7 @@ impl PushActor {
         key: &str,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0.flush_alert_batch(&view, key, now).await
     }
 
@@ -160,7 +160,7 @@ impl PushActor {
         report: &ReportPush,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         let state_label = format!("{:?}", notice.state);
         self.0
             .enqueue_goal_report(&view, &notice.goal_id, &state_label, report, now)
@@ -175,7 +175,7 @@ impl PushActor {
         report: &ReportPush,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         let state_label = format!("{:?}", notice.state);
         self.0
             .dispatch_goal_report(&view, &notice.goal_id, &state_label, report, now)
@@ -188,7 +188,7 @@ impl PushActor {
         push: &ChatReplyPush,
         now: Instant,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0.dispatch_chat_reply(&view, push, now).await
     }
 
@@ -198,7 +198,7 @@ impl PushActor {
         session_ref_or_id: &str,
         clear_all_kinds: bool,
     ) -> usize {
-        let view: Arc<dyn PushGatewayView> = Arc::clone(state);
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
         self.0
             .acknowledge_session(&view, session_ref_or_id, clear_all_kinds)
             .await
