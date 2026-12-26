@@ -394,7 +394,8 @@ pub(crate) async fn resume(
     let turn = owner_message(pool, inbound, facts, message_id, &prompt, files);
     let request = open(&turn, inbound, facts, files, true).await;
     let Some(conversation) = Engine::Installed.resolve() else {
-        return turn.unavailable(&request).await;
+        turn.unavailable(&request).await;
+        return;
     };
     converse(&turn, &request, conversation.as_ref(), binding).await;
 }
