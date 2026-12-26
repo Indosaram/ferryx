@@ -510,7 +510,7 @@ pub async fn settle(platform: &'static str) -> Option<String> {
 }
 
 /// The refusals one fresh claim round leaves, for a command that has to report them.
-async pub fn reasons_after_round(gate: &ChatGate, read: Lookup, bound: Duration) -> Vec<String> {
+pub async fn reasons_after_round(gate: &ChatGate, read: Lookup, bound: Duration) -> Vec<String> {
     let mut rounds = gate.subscribe_rounds();
     rounds.borrow_and_update();
     gate.wake();
