@@ -178,11 +178,7 @@ pub(super) async fn vault_answer(
             .map_err(|_| refuse(axum::http::StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
     let id = answer.approval_id;
     let result = match (answer.attestation, answer.item) {
-        (None, None) => match broker.owner_decide(id, false, None, false).await {
-            // The broker reports the refusal it just applied as an error.
-            Err(keyferryx_core::service::BrokerError::Rejected { .. }) => Ok(()),
-            other => other,
-        },
+        (None, None) => broker.owner_decide(id, false, None, false).await,
         (Some(attestation), None) => {
             broker
                 .owner_decide_attested(id, attestation.request_digest, &attestation)
