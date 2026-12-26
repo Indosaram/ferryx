@@ -75,6 +75,10 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         .execute(&pool)
         .await
         .unwrap();
+        // A job with a model step is held before its script while no core is up.
+        ferryx_hub::supervisor::core_agent::start_for_jobs(&pool, &home.join("core"))
+            .await
+            .unwrap();
         let runs: &'static Runs = Box::leak(Box::default());
         let socket = home.join("run.sock");
         let (_stop, stopped) = tokio::sync::watch::channel(false);
