@@ -423,12 +423,6 @@ fn is_crush_session_hash(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The agent process beneath `root_pid` that holds the conversation.
-///
-/// The outermost match can be a launcher: `mhc` runs itself again with the same command line, twice,
-/// and only the innermost process opens the session file. A child is followed only when its command
-/// line is identical, so an agent's own subagents (same program, other arguments) are never taken
-/// for the pane's conversation.
 /// For each `(root_pid, agent, id)`, whether the agent in the pane under `root_pid` was started
 /// without `id` in its arguments, so whoever knows `id` learned it from the agent. False when the
 /// arguments name it, when the agent has left the pane, and when no process can be read. Blocking.
@@ -461,6 +455,12 @@ fn learned_after_launch(
         .is_some_and(|args| !args.contains(id))
 }
 
+/// The agent process beneath `root_pid` that holds the conversation.
+///
+/// The outermost match can be a launcher: `mhc` runs itself again with the same command line, twice,
+/// and only the innermost process opens the session file. A child is followed only when its command
+/// line is identical, so an agent's own subagents (same program, other arguments) are never taken
+/// for the pane's conversation.
 fn descendant_agent_pid(
     entries: &[(u32, u32, String)],
     root_pid: u32,
