@@ -21,10 +21,9 @@ pub struct TurnContext<'a> {
     /// The sessions the owner addressed with `@`, first one first.
     pub mentions: &'a [SessionRef],
     pub sessions: Option<&'a SessionTools>,
-    /// The conversation's open project question ([`questions::pending_project`]), which this turn
-    /// may answer by naming a project in other words than its options.
-    pub question_id: Option<&'a str>,
-    /// The owner message that answers it.
+    /// The open project question whose words the message may be ([`questions::pending_project`]).
+    pub question: Option<&'a questions::PendingProject>,
+    /// The owner message that may answer it.
     pub actor: Option<&'a ActorContext>,
     /// The Slack channel and thread the turn came from.
     pub thread: Option<(&'a str, &'a str)>,
@@ -34,14 +33,14 @@ pub struct TurnContext<'a> {
 ///
 /// 1. the project whose checkout contains the cwd of the first session the owner addressed with
 ///    `@`;
-/// 2. else, when the owner owes a project question ([`TurnContext::question_id`]), the answer in
-///    the owner's message alone ([`project_of_answer`]; an option's number or name answered it
+/// 2. else, when the owner owes a project question ([`TurnContext::question`]), the hint in the
+///    owner's message alone ([`project_of_answer`]; an option's number or name answered it
 ///    before, [`questions::bind`]): the single project it names as a word, or, inferred, the single
 ///    project it names with a typo ([`questions::names_closely`]) or whose name of
 ///    [`questions::CLOSE_MATCH_MIN_CHARS`] or more it contains (or that contains it); an
 ///    inferred answer yields to the thread's project (rule 5). The proposal title gets no say
 ///    in it, so a title the model derived from an earlier turn cannot turn a one-name answer
-///    into a refusal;
+///    into a refusal. The message closes the question only when it is its answer ([`answers`]);
 /// 3. else the single project whose name or repository identity basename the owner message and
 ///    the proposal title name as a whole word, case-insensitively;
 /// 4. else the single repository on this host's disk ([`discovery::local_candidates`]) they
@@ -62,12 +61,11 @@ pub async fn resolve_project(
 ) -> Result<Option<ProjectResolution>, AdmissionError> {
     // A mentioned session decides first, so the open question is answered only without one.
     let mentioned = project_of_mentions(pool, supervisor_id, turn.mentions, turn.sessions).await;
-    let question_id = turn.question_id.filter(|_| mentioned.is_none());
-    let answering = match question_id {
+    let question = turn.question.filter(|_| mentioned.is_none());
+    let answering = match question {
         Some(_) => project_of_answer(pool, supervisor_id, owner_text).await?,
         None => None,
     };
-    let answered = question_id.zip(turn.actor).filter(|_| answering.is_some());
     let found = match (mentioned, answering) {
         (Some(project_id), _) => Some((project_id, false)),
         // A guessed answer (a typo or part of a name) yields to the thread's own project.
@@ -81,9 +79,9 @@ pub async fn resolve_project(
     let Some((project_id, inferred)) = found else {
         return Ok(None);
     };
-    let answers = match answered {
-        Some((question_id, actor)) => {
-            questions::answer_in_words(pool, actor, question_id, &project_id).await?
+    let answers = match question.zip(turn.actor) {
+        Some((question, actor)) => {
+            answers(pool, supervisor_id, actor, question, &project_id).await?
         }
         None => None,
     };
@@ -126,8 +124,7 @@ pub(super) async fn project_of_answer(
     owner_text: &str,
 ) -> Result<Option<(String, bool)>, AdmissionError> {
     let reply = owner_text.trim();
-    let number = reply.trim_end_matches('.').parse::<usize>().is_ok();
-    if number || questions::is_affirmative(reply) {
+    if questions::is_number(reply) || questions::is_affirmative(reply) {
         return Ok(None);
     }
     if let Some(project_id) = project_of_names(pool, supervisor_id, reply, "").await? {
@@ -158,20 +155,46 @@ pub(super) async fn project_of_answer(
     Ok(part.map(|project_id| (project_id, true)))
 }
 
-/// The open project question `question_id` when `actor`'s message names `project_id`, the project
-/// the model's submit already hints at, in answer to it: that submit is its work now.
+/// The id of `question`, closed, when `actor`'s message is its answer and work starts on
+/// `project_id`: the owner named the question, or all he wrote is that project's name. Any other
+/// message is new work, and the question stays open whatever project it mentions.
+async fn answers(
+    pool: &SqlitePool,
+    supervisor_id: &str,
+    actor: &ActorContext,
+    question: &questions::PendingProject,
+    project_id: &str,
+) -> Result<Option<String>, AdmissionError> {
+    let reply = &actor.source_body;
+    let answered = question.named
+        || project_names(pool, supervisor_id)
+            .await?
+            .iter()
+            .any(|(id, names)| {
+                id == project_id
+                    && names.iter().any(|name| {
+                        questions::names_wholly(reply, name)
+                            || questions::names_closely(reply, name)
+                    })
+            });
+    if !answered {
+        return Ok(None);
+    }
+    questions::answer_in_words(pool, actor, &question.question_id, project_id).await
+}
+
+/// [`answers`] for a submit in which the model already named `project_id`. A message that names
+/// another project does not answer `question` with this one.
 pub(crate) async fn answer_with_hint(
     pool: &SqlitePool,
     supervisor_id: &str,
     actor: &ActorContext,
-    question_id: &str,
+    question: &questions::PendingProject,
     project_id: &str,
 ) -> Result<Option<String>, AdmissionError> {
     match project_of_answer(pool, supervisor_id, &actor.source_body).await? {
-        Some((named, _)) if named == project_id => {
-            questions::answer_in_words(pool, actor, question_id, project_id).await
-        }
-        _ => Ok(None),
+        Some((named, _)) if named != project_id => Ok(None),
+        _ => answers(pool, supervisor_id, actor, question, project_id).await,
     }
 }
 

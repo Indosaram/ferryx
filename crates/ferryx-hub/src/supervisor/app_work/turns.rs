@@ -108,6 +108,11 @@ impl TurnRegistry {
         self.turns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The question the message of the live turn `turn` points at besides its words.
+    pub(super) fn reference(&self, turn: Option<u64>) -> Option<questions::Reference> {
+        self.lock().live.get(&turn?)?.reference.clone()
+    }
+
     /// The sessions the live turn `turn` addressed with @; none without such a turn.
     pub(super) fn mentions(&self, turn: Option<u64>) -> Vec<SessionRef> {
         turn.and_then(|token| {
@@ -197,7 +202,7 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
-                unseen: 0,
+                unseen: TurnRecord::default(),
             },
         )
     }
@@ -231,7 +236,7 @@ impl AppTurnGuard {
                 mentions,
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
-                unseen: 0,
+                unseen: TurnRecord::default(),
             },
         )
     }
@@ -262,24 +267,20 @@ impl AppTurnGuard {
     }
 
     /// `reply` with what the hub did after the model wrote it ([`WorkToolHandler::finish_turn`]):
-    /// the goal it started or the question it asks. For a surface that shows the model's text
-    /// alone.
+    /// the goal it started, the question it asks or why it was refused. For a surface that shows
+    /// the model's text alone.
     pub(crate) fn with_unseen(&self, reply: String) -> String {
-        let mut outcomes = self.outcomes();
         let unseen = self
             .turns
             .lock()
             .live
             .get(&self.token)
-            .map_or(0, |turn| turn.unseen);
-        if unseen == 0 {
+            .map(|turn| turn.unseen.clone())
+            .unwrap_or_default();
+        if !unseen.submit_attempted() {
             return reply;
         }
-        let record = TurnRecord {
-            outcomes: outcomes.split_off(outcomes.len().saturating_sub(unseen)),
-            ..TurnRecord::default()
-        };
-        crate::chat::owner_reply::render_reply(&reply, &record)
+        crate::chat::owner_reply::render_reply(&reply, &unseen)
     }
 
     /// [`Self::begin_bound`] for a conversation with a [`TurnOrigin`].
@@ -303,7 +304,7 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin,
-                unseen: 0,
+                unseen: TurnRecord::default(),
             },
         )
     }

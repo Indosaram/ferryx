@@ -556,6 +556,10 @@ pub async fn report_settled(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    if inserted == 1 {
+        let adapter = provider.as_str();
+        super::questions::move_on(&mut tx, adapter, &channel_id, &thread_id, &body).await?;
+    }
     tx.commit().await?;
     let Some(outbox_id) = queued.1.filter(|_| inserted == 1) else {
         return Ok(false);

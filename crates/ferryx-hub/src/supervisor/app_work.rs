@@ -187,9 +187,9 @@ struct AppTurn {
     /// What the turn's work tools did so far.
     record: TurnRecord,
     origin: TurnOrigin,
-    /// How many of the last outcomes came after the model's reply
-    /// ([`WorkToolHandler::finish_turn`]).
-    unseen: usize,
+    /// What the hub did after the model's reply ([`WorkToolHandler::finish_turn`]), so that reply
+    /// cannot tell it.
+    unseen: TurnRecord,
 }
 
 #[derive(Default)]
@@ -412,8 +412,8 @@ impl AppWorkTools {
             .await
     }
 
-    /// Answers `question` with `answer` and admits the work it held. `None` when a message that
-    /// names no question picks none of its options: it answers nothing, and the model's own
+    /// Answers `question` with `answer` and admits the work it held. `None` when the message picks
+    /// none of the options of a question that is open: it answers nothing, and the model's own
     /// submit stands.
     async fn answer(
         &self,
@@ -589,7 +589,7 @@ impl AppWorkTools {
         if let Some(outcome) = &outcome {
             turns.push_outcome(Some(turn), outcome);
             if let Some(live) = turns.lock().live.get_mut(&turn) {
-                live.unseen += 1;
+                live.unseen.outcomes.push(outcome.clone());
             }
         }
         Ok(())
@@ -758,11 +758,12 @@ impl WorkToolHandler for AppWorkTools {
         }
         if let Err(rejection) = self.finish_answer(turn).await {
             tracing::warn!(code = %rejection.code, message = %rejection.message, "an answered question was not finished");
-            turns.update(Some(turn), |record| {
-                if !record.rejected.contains(&rejection.code) {
-                    record.rejected.push(rejection.code);
+            if let Some(live) = turns.lock().live.get_mut(&turn) {
+                live.unseen.rejected.push(rejection.code.clone());
+                if !live.record.rejected.contains(&rejection.code) {
+                    live.record.rejected.push(rejection.code);
                 }
-            });
+            }
         }
     }
 }

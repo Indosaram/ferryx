@@ -278,8 +278,12 @@ pub async fn append(
     .bind(now_ms)
     .execute(&mut *tx)
     .await?;
+    let adapter = ChannelProvider::DESKTOP.as_str();
+    let said = role == Role::Supervisor && !request_id.starts_with(FAILED_PREFIX);
+    if said && done.rows_affected() == 1 {
+        questions::move_on(&mut tx, adapter, APP_CHANNEL, "", text).await?;
+    }
     if let Some(answered) = request_id.strip_prefix(REPLY_PREFIX) {
-        let adapter = ChannelProvider::DESKTOP.as_str();
         questions::settle_turn(&mut tx, adapter, answered, TurnEnded::Completed).await?;
     }
     tx.commit().await?;

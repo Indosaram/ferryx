@@ -2,11 +2,18 @@
 //!
 //! One rule says which question an owner message answers, for every channel ([`bind`]):
 //!
-//! - A message that names a question (its id, or a reply to its message) answers that question,
-//!   or, once it was answered, the question its answer led to ([`QuestionDraft::follows`]).
-//! - Otherwise an option number, id or name answers the newest question open in the message's
-//!   own [`Conversation`], whether it asks for a project or a host. A question of another
-//!   conversation is never read or changed.
+//! - A message that names a question (its id, or a reply to its message) is about that question,
+//!   or, once it was answered, the question its answer led to ([`QuestionDraft::follows`]),
+//!   whatever its age. Words that pick no option are read as words for it: they hint at a project
+//!   ([`pending_project`]) or the model decides. Only a question that is done refuses an answer.
+//! - Otherwise a message is an answer only when all of it is one: an option's number, id or name,
+//!   also as `2번`, `the X one` or `X로` ([`exact_option`]). It answers the newest question open in
+//!   the message's own [`Conversation`], whether it asks for a project or a host. A sentence that
+//!   mentions a project is new work and closes nothing. A question of another conversation is never
+//!   read or changed.
+//! - A bare number says nothing about what it answers, so it answers only the newest question of
+//!   the conversation, for [`PENDING_QUESTION_MINUTES`] and until the supervisor says something
+//!   else there ([`move_on`]).
 //! - An answer that needs a further choice moves its work to the next question ([`ask`]). Both
 //!   are one unit until the reply showing the next question is delivered: a turn cut off before
 //!   that takes the next question back and opens the answered one again ([`settle_turn`]).
@@ -483,6 +490,31 @@ pub async fn settle_chat_turn(
     settle_source(conn, &source, ended).await
 }
 
+/// [`settle_chat_turn`] for a turn the owner stopped after it wrote `partial`, which the thread
+/// keeps: a question the turn asked and `partial` shows is his to answer, and nothing else is.
+pub async fn settle_stopped_chat_turn(
+    conn: &mut SqliteConnection,
+    thread_id: &str,
+    request_id: &str,
+    partial: &str,
+) -> sqlx::Result<()> {
+    let asked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT question_id, options_json FROM supervisor_questions
+          WHERE status = 'open' AND json_extract(draft_json, '$.asked_by') = ?",
+    )
+    .bind(format!("desktop:chat:{thread_id}:{request_id}"))
+    .fetch_all(&mut *conn)
+    .await?;
+    let read = asked
+        .iter()
+        .any(|(question_id, options)| shows(partial, question_id, options));
+    let ended = match read {
+        true => TurnEnded::Completed,
+        false => TurnEnded::Cut,
+    };
+    settle_chat_turn(conn, thread_id, request_id, ended).await
+}
+
 async fn settle_source(
     conn: &mut SqliteConnection,
     source: &str,
@@ -615,6 +647,8 @@ pub struct Conversation {
     thread_id: String,
     /// The key a Slack question asked in exactly this place is stored under, else empty.
     key: String,
+    /// The Slack thread the message itself is in, empty at the top level.
+    place: String,
 }
 
 impl Conversation {
@@ -626,6 +660,7 @@ impl Conversation {
             channel_id: channel_id.to_owned(),
             thread_id: String::new(),
             key: String::new(),
+            place: String::new(),
         }
     }
 
@@ -659,6 +694,7 @@ impl Conversation {
             channel_id: channel_id.to_owned(),
             thread_id: asked_in.unwrap_or_else(|| thread_id.to_owned()),
             key,
+            place: thread_id.to_owned(),
         })
     }
 
@@ -681,17 +717,17 @@ pub enum Reference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
     pub question_id: String,
-    /// The owner named the question, so an answer it does not take is refused. Otherwise such a
-    /// message is an ordinary one.
+    /// The owner named the question and picked an option of it, or the question is done: an answer
+    /// it does not take is refused. Any other message it does not take is an ordinary one.
     pub named: bool,
-    /// The question is open and the message is just an option's number, id or name: an answer
-    /// whatever the model makes of it.
+    /// The question is open and the message is just an option of it: an answer whatever the model
+    /// makes of it.
     pub exact: bool,
 }
 
-/// How long a confirmation (`yes`) or a typo still answers an unnamed question outside a thread,
-/// and a project question still explains a project named in other words. An option's number, id or
-/// name answers an open question whatever its age.
+/// How long a bare number still answers a question it does not name, and, outside a thread, a
+/// confirmation (`yes`) or a typo, and how long a project question still explains a project named
+/// in other words. An option's id or name answers an open question whatever its age.
 pub(crate) const PENDING_QUESTION_MINUTES: i64 = 30;
 
 /// An open or closed question as [`bind`] reads it.
@@ -704,6 +740,8 @@ struct Asked {
     recommended_index: Option<i64>,
     thread_id: String,
     created_at: String,
+    /// The places the supervisor said something else in since ([`move_on`]).
+    passed: Option<String>,
 }
 
 impl Asked {
@@ -712,37 +750,58 @@ impl Asked {
             .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))
     }
 
+    fn open(&self) -> bool {
+        self.status == "open"
+    }
+
+    fn recent(&self) -> bool {
+        let age = chrono::Duration::minutes(PENDING_QUESTION_MINUTES);
+        chrono::DateTime::parse_from_rfc3339(&self.created_at)
+            .is_ok_and(|asked| asked >= chrono::Utc::now() - age)
+    }
+
     /// Whether loose words may still be meant for it ([`PENDING_QUESTION_MINUTES`]).
     fn pending(&self) -> bool {
-        let age = chrono::Duration::minutes(PENDING_QUESTION_MINUTES);
-        !self.thread_id.is_empty()
-            || chrono::DateTime::parse_from_rfc3339(&self.created_at)
-                .is_ok_and(|asked| asked >= chrono::Utc::now() - age)
+        !self.thread_id.is_empty() || self.recent()
+    }
+
+    /// Whether the supervisor said something else at `place` after it ([`move_on`]).
+    fn passed(&self, place: &str) -> bool {
+        places(self.passed.as_deref())
+            .iter()
+            .any(|passed| passed == place)
     }
 
     /// The question as one the owner named.
     fn named(self, text: &str) -> Result<Bound, AdmissionError> {
         let options = self.options()?;
         let answer = answer_text(&self.question_id, &options, text);
-        let exact = exact_option(&options, &answer).is_some();
+        let picks = pick_option(&options, self.recommended_index, &answer).is_some();
+        let open = self.open();
         Ok(Bound {
-            exact: exact && self.status == "open",
             question_id: self.question_id,
-            named: true,
+            named: picks || !open,
+            exact: picks && open,
         })
     }
 
-    /// The question as the one the owner's bare words answer; `None` when they pick nothing.
-    fn unnamed(self, text: &str) -> Result<Option<Bound>, AdmissionError> {
+    /// The question as the one the owner's bare words at `place` answer; `None` when they pick
+    /// nothing.
+    fn unnamed(self, text: &str, place: &str) -> Result<Option<Bound>, AdmissionError> {
         let options = self.options()?;
         // An id that names no question here is about something else, not an answer.
         if question_ids(text).any(|id| !options.iter().any(|option| option.id == id)) {
             return Ok(None);
         }
+        if is_number(text) && (!self.recent() || self.passed(place)) {
+            return Ok(None);
+        }
         let answer = answer_text(&self.question_id, &options, text);
         let exact = exact_option(&options, &answer).is_some();
         let loose = || {
-            let confirmed = self.recommended_index.is_some() && is_affirmative(&answer);
+            let confirmed = self.recommended_index.is_some()
+                && is_affirmative(&answer)
+                && !self.passed(place);
             self.pending() && (confirmed || typo_option(&options, &answer).is_some())
         };
         Ok((exact || loose()).then_some(Bound {
@@ -754,25 +813,28 @@ impl Asked {
 }
 
 const ASKED: &str = "SELECT question_id, missing, status, options_json, recommended_index, \
-     thread_id, created_at FROM supervisor_questions";
+     thread_id, created_at, json_extract(draft_json, '$.passed') AS passed \
+     FROM supervisor_questions";
 
-/// The newest question open in `conversation` that `actor`'s own message did not ask; with `here`
-/// only one asked in exactly this Slack thread.
-async fn newest_open(
+/// The newest question of `conversation` that `actor`'s own message did not ask, or with `open` the
+/// newest open one; with `here` only one asked in exactly this Slack thread.
+async fn newest(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &Conversation,
     here: bool,
+    open: bool,
 ) -> Result<Option<Asked>, AdmissionError> {
     Ok(sqlx::query_as(&format!(
         "{ASKED}
-          WHERE owner_principal = ? AND adapter = ? AND status = 'open'
+          WHERE owner_principal = ? AND adapter = ? AND (status = 'open' OR NOT ?)
             AND (conversation_id = ? OR (NOT ? AND channel_id = ? AND thread_id = ?))
             AND json_extract(draft_json, '$.asked_by') IS NOT ?
           ORDER BY rowid DESC LIMIT 1"
     ))
     .bind(&actor.principal)
     .bind(conversation.adapter.as_str())
+    .bind(open)
     .bind(&conversation.key)
     .bind(here)
     .bind(&conversation.channel_id)
@@ -808,7 +870,8 @@ async fn current(
 /// The question `actor`'s message answers in `conversation`, by the rule of this module: the one
 /// `reference` or an id in its text names, else, with `unnamed`, the newest open one whose option
 /// its words pick. In a Slack thread below a question, a newer question asked in that thread is
-/// the one its owner read last, so it goes before the question on top.
+/// the one its owner read last, so it goes before the question on top, and a bare number answers
+/// neither once the supervisor said something else in the thread.
 pub async fn bind(
     pool: &SqlitePool,
     actor: &ActorContext,
@@ -859,16 +922,24 @@ pub async fn bind(
         .fetch_optional(pool)
         .await?;
         if let Some(question_id) = replied {
-            if !conversation.key.is_empty() {
-                if let Some(asked) = newest_open(pool, actor, conversation, true).await? {
-                    return asked.unnamed(text);
-                }
-            }
             let Some(asked) = current(pool, &actor.principal, &question_id).await? else {
                 return Ok(None);
             };
+            let open = asked.open();
+            if !conversation.key.is_empty() {
+                let below = newest(pool, actor, conversation, true, false).await?;
+                match below.filter(|below| below.question_id != asked.question_id) {
+                    Some(below) if below.open() => {
+                        return below.unnamed(text, &conversation.place);
+                    }
+                    Some(_) if is_number(text) => return Ok(None),
+                    _ => {}
+                }
+                if open && is_number(text) && asked.passed(&conversation.place) {
+                    return Ok(None);
+                }
+            }
             // Below a question that is done, only an answer to it is one; the rest is new.
-            let open = asked.status == "open";
             let options = asked.options()?;
             let answer = answer_text(&question_id, &options, text);
             if !open && exact_option(&options, &answer).is_none() {
@@ -880,23 +951,119 @@ pub async fn bind(
     if !unnamed {
         return Ok(None);
     }
-    match newest_open(pool, actor, conversation, false).await? {
-        Some(asked) => asked.unnamed(text),
-        None => Ok(None),
+    let Some(asked) = newest(pool, actor, conversation, false, true).await? else {
+        return Ok(None);
+    };
+    // A number or a confirmation is for what was asked last, also when that is done by now.
+    if is_number(text) || is_affirmative(text) {
+        let last = newest(pool, actor, conversation, false, false).await?;
+        if last.is_some_and(|last| last.question_id != asked.question_id) {
+            return Ok(None);
+        }
     }
+    asked.unnamed(text, &conversation.place)
 }
 
-/// The project question `actor`'s message may answer by naming a project in other words: the
-/// newest open question of `conversation`, when it asks for the project and is recent.
+/// The project question an owner message may be about ([`pending_project`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProject {
+    pub question_id: String,
+    /// The owner named the question, so the work his message starts is its answer.
+    pub named: bool,
+}
+
+/// The project question whose words `actor`'s message may be: the open one it names, by
+/// `reference` or by its id, else the newest open question of `conversation`, when it asks for the
+/// project and is recent.
 pub(crate) async fn pending_project(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &Conversation,
-) -> Result<Option<String>, AdmissionError> {
-    let asked = newest_open(pool, actor, conversation, false).await?;
+    reference: Option<&Reference>,
+) -> Result<Option<PendingProject>, AdmissionError> {
+    if let Some(bound) = bind(pool, actor, conversation, reference, false).await? {
+        let asked = current(pool, &actor.principal, &bound.question_id).await?;
+        return Ok(asked
+            .filter(|asked| asked.missing == "project" && asked.open())
+            .map(|asked| PendingProject {
+                question_id: asked.question_id,
+                named: true,
+            }));
+    }
+    let asked = newest(pool, actor, conversation, false, true).await?;
     Ok(asked
         .filter(|asked| asked.missing == "project" && asked.pending())
-        .map(|asked| asked.question_id))
+        .map(|asked| PendingProject {
+            question_id: asked.question_id,
+            named: false,
+        }))
+}
+
+/// Records that the supervisor wrote `message` in `thread` (empty at the top level) of
+/// `channel_id`: a bare number there answers no question the owner read before it, unless
+/// `message` shows that question again. Call it before the turn of `message` is settled
+/// ([`settle_turn`]): the questions that turn asked are not read yet, whatever words its reply asks
+/// them in.
+pub(crate) async fn move_on(
+    conn: &mut SqliteConnection,
+    adapter: &str,
+    channel_id: &str,
+    thread: &str,
+    message: &str,
+) -> sqlx::Result<()> {
+    let read: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT question_id, options_json, json_extract(draft_json, '$.passed')
+           FROM supervisor_questions
+          WHERE adapter = ? AND channel_id = ? AND status = 'open'
+            AND json_extract(draft_json, '$.delivered') IS NOT NULL",
+    )
+    .bind(adapter)
+    .bind(channel_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (question_id, options, passed) in read {
+        let mut passed = places(passed.as_deref());
+        passed.retain(|place| place != thread);
+        if !shows(message, &question_id, &options) {
+            passed.push(thread.to_owned());
+        }
+        sqlx::query(
+            "UPDATE supervisor_questions
+                SET draft_json = json_set(draft_json, '$.passed', json(?))
+              WHERE question_id = ?",
+        )
+        .bind(serde_json::json!(passed).to_string())
+        .bind(question_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The places [`move_on`] recorded.
+fn places(passed: Option<&str>) -> Vec<String> {
+    passed
+        .and_then(|passed| serde_json::from_str(passed).ok())
+        .unwrap_or_default()
+}
+
+/// Whether `message` shows the question `question_id`: its id, or every one of its options (stored
+/// as `options_json`) after its number, however the model wrote the list.
+fn shows(message: &str, question_id: &str, options_json: &str) -> bool {
+    if message.contains(question_id) {
+        return true;
+    }
+    let options: Vec<QuestionOption> = serde_json::from_str(options_json).unwrap_or_default();
+    !options.is_empty()
+        && options.iter().enumerate().all(|(index, option)| {
+            message.match_indices(&option.name).any(|(at, _)| {
+                message[..at]
+                    .trim_end_matches([' ', '.', ')', ':', '*', '`', '-'])
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .is_some_and(|number| number == (index + 1).to_string())
+            })
+        })
 }
 
 /// Remembers `message` as the one that carried each open question of `channel_id` the posted
@@ -975,10 +1142,10 @@ async fn mark_answered(
     Ok(changed.rows_affected() == 1)
 }
 
-/// Marks the project question `question_id` answered when `actor`'s message named `project_id` in
-/// other words than the options (`the ferryx one`), also a project the question did not offer: the
-/// submit of that message is its work now, so no later number starts it again. Returns the
-/// question unless it is no longer open.
+/// Marks the project question `question_id` answered with `project_id` by `actor`'s message, which
+/// names the question, or whose whole text is a project the question did not offer: the submit of
+/// that message is its work now, so no later number starts it again. Returns the question unless it
+/// is no longer open.
 pub(crate) async fn answer_in_words(
     pool: &SqlitePool,
     actor: &ActorContext,
@@ -1107,9 +1274,9 @@ pub(crate) async fn answer_core(
     Ok(Some((draft.work.title, picked)))
 }
 
-/// Answers the owner's open question `question_id` with `answer_text`: an option number, an
-/// option name, a confirmation (`yes`, `네`) of the recommended option, or a typo of exactly
-/// one option's name ([`names_closely`]). `None` when the question is not open or the answer
+/// Answers the owner's open question `question_id` with `answer_text`: an option's number, id or
+/// name ([`exact_option`]), a confirmation (`yes`, `네`) of the recommended option, or a typo of
+/// exactly one option's name ([`names_closely`]). `None` when the question is not open or the answer
 /// picks nothing; the question is marked answered otherwise.
 ///
 /// The question is marked before its goal is admitted, so a turn may be cut off in between. The
@@ -1215,19 +1382,90 @@ fn answer_text(question_id: &str, options: &[QuestionOption], text: &str) -> Str
         .to_owned()
 }
 
-/// The option `answer` is just the number, id or name of.
+/// What a Korean answer may end in after the option it chose (`ferryx로 해줘`).
+const CHOSEN_ENDINGS: &[&str] = &[
+    "해줘",
+    "해 줘",
+    "해주세요",
+    "해 주세요",
+    "할게",
+    "할게요",
+    "하자",
+    "진행",
+    "진행해줘",
+    "진행해 주세요",
+    "부탁해",
+    "부탁해요",
+];
+
+/// `answer` without the words that say it is a choice: `the X one`, `X please`, `X로`, `X로 해줘`.
+fn choice(answer: &str) -> String {
+    let answer = answer.trim().trim_end_matches(['.', '!', '~']);
+    let lower = answer.to_ascii_lowercase();
+    let mut choice = lower.as_str();
+    choice = choice.strip_suffix(" please").unwrap_or(choice).trim_end();
+    choice = choice.strip_suffix(" one").unwrap_or(choice).trim_end();
+    choice = choice.strip_prefix("the ").unwrap_or(choice).trim_start();
+    let chosen = |text: &str| {
+        let text = text.trim_end();
+        let name = text
+            .strip_suffix("으로")
+            .or_else(|| text.strip_suffix('로'))?;
+        (!name.trim().is_empty()).then(|| name.trim_end().to_owned())
+    };
+    CHOSEN_ENDINGS
+        .iter()
+        .filter_map(|ending| choice.strip_suffix(*ending))
+        .chain([choice])
+        .find_map(chosen)
+        .unwrap_or_else(|| choice.to_owned())
+}
+
+/// Whether all of `answer` names `name`, in any of the forms of [`choice`].
+pub(super) fn names_wholly(answer: &str, name: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case(name) || choice(answer).eq_ignore_ascii_case(name)
+}
+
+/// The number `answer` is: `2`, `2.`, `2번` or `#2`, also as a [`choice`] (`2번으로 해줘`).
+fn number(answer: &str) -> Option<usize> {
+    let choice = choice(answer);
+    let digits = choice.strip_prefix('#').unwrap_or(&choice);
+    let digits = digits.strip_suffix('번').unwrap_or(digits);
+    let digits = digits.trim_end_matches('.');
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Whether `answer` is a bare number, so nothing in it says what it answers.
+pub(super) fn is_number(answer: &str) -> bool {
+    number(answer).is_some()
+}
+
+/// The option all of `answer` is: its number, its id, its name or its line of the list
+/// ([`render`]). A sentence that only mentions one picks none.
 fn exact_option<'a>(options: &'a [QuestionOption], answer: &str) -> Option<&'a QuestionOption> {
-    answer
-        .trim_end_matches('.')
-        .parse::<usize>()
-        .ok()
-        .and_then(|number| number.checked_sub(1))
-        .and_then(|index| options.get(index))
-        .or_else(|| options.iter().find(|option| option.id == answer))
+    if let Some(number) = number(answer) {
+        let index = number.checked_sub(1);
+        if let Some(option) = index.and_then(|index| options.get(index)) {
+            return Some(option);
+        }
+    }
+    let lines = options.iter().enumerate();
+    options
+        .iter()
+        .find(|option| option.id == answer.trim())
         .or_else(|| {
             options
                 .iter()
-                .find(|option| option.name.eq_ignore_ascii_case(answer))
+                .find(|option| names_wholly(answer, &option.name))
+        })
+        .or_else(|| {
+            lines
+                .map(|(index, option)| (format!("{}. {}", index + 1, option.name), option))
+                .find(|(line, _)| line.eq_ignore_ascii_case(answer.trim()))
+                .map(|(_, option)| option)
         })
 }
 
@@ -1248,24 +1486,15 @@ fn pick_option<'a>(
     recommended: Option<i64>,
     answer: &str,
 ) -> Option<(&'a QuestionOption, bool)> {
-    let selected = exact_option(options, answer)
-        .or_else(|| {
-            answer
-                .split_whitespace()
-                .next()
-                .and_then(|token| token.trim_end_matches('.').parse::<usize>().ok())
-                .and_then(|number| number.checked_sub(1))
-                .and_then(|index| options.get(index))
-        })
-        .or_else(|| {
-            // A confirmation takes the recommended option (1-based), when there is one.
-            let index = usize::try_from(recommended?).ok()?.checked_sub(1)?;
-            if is_affirmative(answer) {
-                options.get(index)
-            } else {
-                None
-            }
-        });
+    let selected = exact_option(options, answer).or_else(|| {
+        // A confirmation takes the recommended option (1-based), when there is one.
+        let index = usize::try_from(recommended?).ok()?.checked_sub(1)?;
+        if is_affirmative(answer) {
+            options.get(index)
+        } else {
+            None
+        }
+    });
     if let Some(selected) = selected {
         return Some((selected, false));
     }

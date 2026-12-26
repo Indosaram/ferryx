@@ -99,8 +99,9 @@ pub(super) async fn resolve_for_turn(
     // A project the request or the owner already named keeps its own host: a name match could
     // otherwise attribute it to a different project.
     let mentions = turns.mentions(turn);
-    let question_id = if channel.owner_authored {
-        questions::pending_project(pool, actor, conversation).await?
+    let question = if channel.owner_authored {
+        let reference = turns.reference(turn);
+        questions::pending_project(pool, actor, conversation, reference.as_ref()).await?
     } else {
         None
     };
@@ -108,16 +109,10 @@ pub(super) async fn resolve_for_turn(
         Some(project_id) => ProjectResolution {
             host_id: single_host(pool, &project_id).await?,
             inferred: false,
-            answers: match &question_id {
-                Some(question_id) => {
-                    answer_with_hint(
-                        pool,
-                        &identity.supervisor_id,
-                        actor,
-                        question_id,
-                        &project_id,
-                    )
-                    .await?
+            answers: match &question {
+                Some(question) => {
+                    answer_with_hint(pool, &identity.supervisor_id, actor, question, &project_id)
+                        .await?
                 }
                 None => None,
             },
@@ -127,7 +122,7 @@ pub(super) async fn resolve_for_turn(
             let context = TurnContext {
                 mentions: &mentions,
                 sessions,
-                question_id: question_id.as_deref(),
+                question: question.as_ref(),
                 actor: Some(actor),
                 thread: origin
                     .thread

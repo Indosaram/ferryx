@@ -1630,6 +1630,9 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
+                questions::move_on(&mut tx, "desktop", thread_id, "", &output.reply)
+                    .await
+                    .map_err(storage_failure)?;
                 questions::settle_chat_turn(&mut tx, thread_id, request_id, TurnEnded::Completed)
                     .await
                     .map_err(storage_failure)?;
@@ -1755,7 +1758,13 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
-                questions::settle_chat_turn(&mut tx, thread_id, request_id, TurnEnded::Cut)
+                let partial = non_empty_partial.as_deref().unwrap_or("");
+                if !partial.is_empty() {
+                    questions::move_on(&mut tx, "desktop", thread_id, "", partial)
+                        .await
+                        .map_err(storage_failure)?;
+                }
+                questions::settle_stopped_chat_turn(&mut tx, thread_id, request_id, partial)
                     .await
                     .map_err(storage_failure)?;
                 if has_assistant {
