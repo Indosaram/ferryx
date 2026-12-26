@@ -215,8 +215,8 @@ ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", optional =
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
 ferryx-terminal = { path = "../crates/ferryx-terminal" }
 ferryx-calendar = { path = "../crates/ferryx-calendar", optional = true }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "b045dfe5a8559751e323fa054610489a29488a10" }
-keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "b045dfe5a8559751e323fa054610489a29488a10" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "417c161302195aa2f11b68d33421114ed1f8a469" }
+keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "417c161302195aa2f11b68d33421114ed1f8a469" }
 postcard = { version = "1", features = ["alloc"] }
 ferryx-rd-proto = { path = "../crates/ferryx-rd/ferryx-rd-proto", optional = true }
 ferryx-rd-net = { path = "../crates/ferryx-rd/ferryx-rd-net", optional = true, default-features = false }
@@ -498,7 +498,7 @@ ferryx-paired-host = { path = "../crates/ferryx-paired-host", features = ["test-
 ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-support"] }
 ferryx-daemon-client = { path = "../crates/ferryx-daemon-client", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "b045dfe5a8559751e323fa054610489a29488a10", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "417c161302195aa2f11b68d33421114ed1f8a469", features = ["scripted-presence"] }
 proptest = "1"
 tempfile = "3.17"
 tokio-test = "0.4"

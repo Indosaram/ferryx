@@ -246,7 +246,8 @@ export class PageStateThrottle {
     slot.pending = clean;
     if (this.autoSchedule && slot.timer === null) {
       const targetSlot = slot;
-      const remaining = Math.max(1, this.intervalMs - (currentTime - targetSlot.lastEmitAt));
+      const lastEmitAt = slot.lastEmitAt;
+      const remaining = Math.max(1, this.intervalMs - (currentTime - lastEmitAt));
       targetSlot.timer = setTimeout(() => {
         targetSlot.timer = null;
         this.flushDue(tabId);

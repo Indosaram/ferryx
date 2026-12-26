@@ -45,7 +45,7 @@ export type BrowserEnginePaths = {
   profilesDir: string;
 };
 
-export type OpenSettingsDetail = { section: "browser" | "remote"; anchor?: string };
+export type OpenSettingsDetail = { section: "account" | "browser" | "remote"; anchor?: string };
 export type OpenBrowserUrlDetail = { url: string; profileId?: string };
 
 export async function listBrowserExtensions(profile?: string): Promise<BrowserExtensionListing> {

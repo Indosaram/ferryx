@@ -689,7 +689,7 @@ export function BrowserModeCanvas({
                       <SyncedTabBannerStack
                         remotelyClosed={pane.tab.remotelyClosed}
                         pendingRemoteNavigation={pane.tab.pendingRemoteNavigation}
-                        liveViewOffer={strategy.liveViewOffer}
+                        liveViewOffer={strategy.mode === "open-local" ? strategy.liveViewOffer : null}
                         onGoToRemoteNavigation={handleGo}
                         onDismissRemoteNavigation={handleDismissNav}
                         onKeepRemotelyClosed={handleKeepClosed}
