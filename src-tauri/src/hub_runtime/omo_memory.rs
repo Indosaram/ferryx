@@ -566,7 +566,7 @@ mod tests {
 
     /// The owner-memory rows: `(kind, text, source_ref)`, by text.
     async fn rows(pool: &ferryx_hub::goals::SqlitePool) -> Vec<(String, String, String)> {
-        owner_memory::list(pool, 1000).await.unwrap()
+        owner_memory::list(pool, 10_000).await.unwrap()
     }
 
     fn write(path: &Path, text: &str) {
