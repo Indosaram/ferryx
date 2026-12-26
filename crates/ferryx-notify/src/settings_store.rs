@@ -153,7 +153,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_notify::FinishedMode;
+    use crate::FinishedMode;
     use tempfile::TempDir;
 
     #[test]
