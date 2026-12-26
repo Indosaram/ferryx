@@ -1,0 +1,130 @@
+[package]
+name = "ferryx-hub-runtime"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Always-on supervisor hub runtime, lease client/role, checkpoint/move, mhc installer, supervisor HTTP/CLI surfaces, and voice/calendar/mail/PR hub adapters"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+hub-slack = ["ferryx-hub/hub-slack"]
+hub-discord = ["ferryx-hub/hub-discord"]
+hub-voice = ["ferryx-hub/hub-voice"]
+hub-telegram = ["ferryx-hub/hub-telegram"]
+hub-mcp-client = ["ferryx-hub/hub-mcp-client"]
+mail = ["dep:ferryx-mail", "dep:ferryx-mail-proto"]
+calendar = ["dep:ferryx-calendar"]
+local-split-qa = [
+    "ferryx-foundation/local-split-qa",
+    "ferryx-daemon-client/local-split-qa",
+    "ferryx-paired-host-runtime/local-split-qa",
+    "ferryx-terminal-runtime/local-split-qa",
+    "ferryx-remote-gateway/local-split-qa",
+]
+test-support = [
+    "ferryx-foundation/test-support",
+    "ferryx-remote-core/test-support",
+    "ferryx-daemon-client/test-support",
+    "ferryx-remote-gateway/test-support",
+    "ferryx-remote-push/test-support",
+    "ferryx-remote-relay-client/test-support",
+    "ferryx-reference-chat/test-support",
+    "ferryx-agent-control/test-support",
+    "ferryx-paired-host/test-support",
+    "ferryx-paired-host-runtime/test-support",
+    "ferryx-power/test-support",
+    "ferryx-terminal/test-support",
+    "ferryx-terminal-runtime/test-support",
+    "ferryx-worktree/test-support",
+    "ferryx-notify/test-support",
+    "ferryx-scope/test-support",
+    "ferryx-browser/test-support",
+    "ferryx-browser-host/test-support",
+]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-agent-accounts = { path = "../ferryx-agent-accounts", features = ["hub"] }
+ferryx-agent-control = { path = "../ferryx-agent-control" }
+ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
+ferryx-agent-detect = { path = "../ferryx-agent-detect" }
+ferryx-browser = { path = "../ferryx-browser" }
+ferryx-browser-host = { path = "../ferryx-browser-host" }
+ferryx-calendar = { path = "../ferryx-calendar", optional = true }
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub = { path = "../ferryx-hub" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+ferryx-mail = { path = "../ferryx-mail", optional = true }
+ferryx-mail-proto = { path = "../ferryx-mail-proto", optional = true }
+ferryx-notify = { path = "../ferryx-notify" }
+ferryx-paired-host = { path = "../ferryx-paired-host" }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-power = { path = "../ferryx-power" }
+ferryx-reference-chat = { path = "../ferryx-reference-chat" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+ferryx-remote-gateway = { path = "../ferryx-remote-gateway" }
+ferryx-remote-push = { path = "../ferryx-remote-push" }
+ferryx-remote-relay-client = { path = "../ferryx-remote-relay-client" }
+ferryx-scope = { path = "../ferryx-scope" }
+ferryx-terminal = { path = "../ferryx-terminal" }
+ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime" }
+ferryx-worktree = { path = "../ferryx-worktree" }
+
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+flate2 = "1"
+futures-util = "0.3"
+minisign-verify = "0.2"
+notify = "8"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3.17"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1.53", features = ["full"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+toml = "0.9"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
+ferryx-browser = { path = "../ferryx-browser", features = ["test-support"] }
+ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-support"] }
+ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
+ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+ferryx-hub = { path = "../ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
+ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
+ferryx-paired-host = { path = "../ferryx-paired-host", features = ["test-support"] }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime", features = ["test-support"] }
+ferryx-power = { path = "../ferryx-power", features = ["test-support"] }
+ferryx-reference-chat = { path = "../ferryx-reference-chat", features = ["test-support"] }
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
+ferryx-remote-gateway = { path = "../ferryx-remote-gateway", features = ["test-support"] }
+ferryx-remote-push = { path = "../ferryx-remote-push", features = ["test-support"] }
+ferryx-remote-relay-client = { path = "../ferryx-remote-relay-client", features = ["test-support"] }
+ferryx-scope = { path = "../ferryx-scope", features = ["test-support"] }
+ferryx-terminal = { path = "../ferryx-terminal", features = ["test-support"] }
+ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime", features = ["test-support"] }
+ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
+blake2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

@@ -4731,7 +4731,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
         // 1. Drop inside the pane (bounds left: 10, top: 32, size 800x588) pastes the
         // shell-quoted path. Raw payload read verbatim (macOS contract).
         const insidePayload = { x: 50, y: 100 };
-        const insideLogical = dragDropPositionToLogical(insidePayload, 2, true);
+        const insideLogical = dragDropPositionToLogical(insidePayload, 2, false);
         expect(insideLogical).toEqual(insidePayload);
         act(() => {
           listener?.({
@@ -4773,7 +4773,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
         // 2. Point outside the pane (left of left edge 10 / above top 32); macOS reads
         // the raw payload with no DPR halving. Must not paste.
         const outsidePayload = { x: 5, y: 20 };
-        const outsideLogical = dragDropPositionToLogical(outsidePayload, 2, true);
+        const outsideLogical = dragDropPositionToLogical(outsidePayload, 2, false);
         expect(outsideLogical).toEqual(outsidePayload);
 
         // 2. Event inside pane bounds -> raw payload (100, 100) read as logical (100, 100) on
@@ -4806,6 +4806,45 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
         });
       }
     }));
+
+  it.each([
+    { platform: "linux", expected: "/tmp/logical.txt " },
+    { platform: "win32", expected: "/tmp/physical.txt " },
+  ])("reads a dropped file's position in the units $platform reports at 2x scale", async ({ platform, expected }) => {
+    const originalPlatform = process.platform;
+    const originalDpr = window.devicePixelRatio;
+    Object.defineProperty(process, "platform", { configurable: true, value: platform });
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 2 });
+    try {
+      const session = createSession("term-session-drop-units");
+      await renderNative(<NativeTerminalPane sessionId="term-session-drop-units" session={session} />);
+      await waitFor(() => {
+        expect(tauriWindowMocks.onDragDropEvent).toHaveBeenCalled();
+      });
+      tauriCoreMocks.invoke.mockClear();
+
+      // Each point is inside the pane (left 10, width 800) in one unit only.
+      const drops = [
+        { path: "/tmp/logical.txt", position: { x: 19, y: 100 } },
+        { path: "/tmp/physical.txt", position: { x: 1000, y: 200 } },
+      ];
+      act(() => {
+        for (const { path, position } of drops) {
+          tauriWindowMocks.getDragDropListener()?.({ payload: { type: "drop", paths: [path], position } });
+        }
+      });
+
+      await waitFor(() => {
+        const pasted = tauriCoreMocks.invoke.mock.calls
+          .filter(([command]) => command === "cmd_native_terminal_paste")
+          .map(([, args]) => args);
+        expect(pasted).toEqual([{ sessionId: "term-session-drop-units", text: expected }]);
+      });
+    } finally {
+      Object.defineProperty(process, "platform", { configurable: true, value: originalPlatform });
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: originalDpr });
+    }
+  });
 
   it("handles Cmd+click to resolve line text and open URLs", () =>
     withMacHost(async () => {

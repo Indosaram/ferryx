@@ -51,9 +51,20 @@ cargo test "${mode_flags[@]}" --manifest-path src-tauri/Cargo.toml \
 . "$(cd "$(dirname "$0")" && pwd)/lib/split-crates.sh"
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 split_list=$(fx_split_crates_list "$repo_root")
-while IFS= read -r split_manifest; do
+split_runs=""
+if [ -n "$split_list" ]; then
+  if grep -q -- '--batch' "$repo_root/scripts/lib/crate-features.mjs" 2>/dev/null; then
+    split_runs=$(cd "$repo_root" && bun scripts/lib/crate-features.mjs --batch <<< "$split_list")
+  else
+    while IFS= read -r split_manifest; do
+      [ -n "$split_manifest" ] || continue
+      features=$(cd "$repo_root" && bun scripts/lib/crate-features.mjs "$split_manifest")
+      split_runs="${split_runs}${split_runs:+$'\n'}${split_manifest}${features:+ $features}"
+    done <<< "$split_list"
+  fi
+fi
+while read -r split_manifest features; do
   [ -n "$split_manifest" ] || continue
-  features=$(cd "$repo_root" && bun scripts/lib/crate-features.mjs "$split_manifest")
   if [ "$TEST_SUITE" = "full" ]; then
     cargo test "${mode_flags[@]}" --manifest-path "$split_manifest" $features \
       --target aarch64-apple-darwin \
@@ -64,4 +75,4 @@ while IFS= read -r split_manifest; do
       --no-fail-fast \
       --test '*'
   fi
-done <<< "$split_list"
+done <<< "$split_runs"

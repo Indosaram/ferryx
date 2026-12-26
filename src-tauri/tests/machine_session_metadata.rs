@@ -180,7 +180,9 @@ async fn publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd() {
         let projected: Value = serde_json::from_str(frame.to_text().expect("mirror text")).expect("mirror JSON");
         assert_eq!(projected, json!({"event":"fixtureBarrier","payload":{}}));
         let target: ferryx_lib::remote::machine_protocol::RemoteTerminalTarget = serde_json::from_value(session["target"].clone()).expect("typed owner target");
-        let authority = &state.machine_services.as_ref().expect("authority").sessions;
+        let authority = ferryx_lib::daemon::session_service::daemon_sessions_arc(
+            state.machine_services.as_ref().expect("authority").sessions.as_ref(),
+        );
         let hint = ferryx_lib::daemon::protocol::AgentStateReport { session_id: id.into(), state: "idle".into(), agent: Some("omo".into()), detail: None, provider_session: Some(ferryx_lib::daemon::protocol::AgentProviderSession { launcher: None, key: ferryx_lib::daemon::protocol::AgentProviderSessionKey::SessionId, id: "forged-provider".into(), transcript_path: None }), files: None, last_action: None, degraded_policy_reason: None, model: None };
         let mut stale = target.clone(); stale.daemon_epoch.0 += 1;
         assert!(authority.validate_machine_agent_report(stale, hint.clone(), false).await.is_err());

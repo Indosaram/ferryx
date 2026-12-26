@@ -75,7 +75,10 @@ impl Leased {
         assert_eq!(hosted_state(), HostedBot::Bot(bot("work")));
         let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, &bot("work"));
         let config = HubConfig::load_for(&bot_home, &bot("work")).unwrap();
-        let open = bots::open(Arc::clone(&self.machine.server), config);
+        let open = bots::open(
+            Arc::clone(&self.machine.server) as Arc<dyn ferryx_hub_runtime::HubDaemonHost>,
+            config,
+        );
         within("the hub opens after a restart", open).await.unwrap();
         let mut followed = lifecycle::lease_followed().subscribe();
         let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| *followed))

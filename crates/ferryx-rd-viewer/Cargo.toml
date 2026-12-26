@@ -1,0 +1,165 @@
+[package]
+name = "ferryx-rd-viewer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Desktop remote-desktop viewer, media/mic/WGPU surface host, display refresh, and transport orchestration for Ferryx"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+desktop = [
+    "dep:tauri",
+    "dep:ferryx-rd-render",
+    "ferryx-rd-render/voice-processing",
+    "dep:ferryx-rd-voice",
+    "dep:ferryx-desktop-notify",
+    "dep:ferryx-native-terminal",
+    "dep:ferryx-native-terminal-host",
+    "dep:ferryx-notify",
+    "dep:ferryx-foundation",
+    "dep:ferryx-daemon-protocol",
+    "dep:ferryx-daemon-client",
+    "dep:ferryx-paired-host",
+    "dep:ferryx-paired-host-runtime",
+    "dep:ferryx-remote-core",
+    "dep:ferryx-ssh",
+    "dep:base64",
+    "dep:bytemuck",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:image",
+    "dep:parking_lot",
+    "dep:png",
+    "dep:quinn",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tempfile",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:uuid",
+    "dep:wgpu",
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "dep:windows-sys",
+    "dep:gdk",
+    "dep:gtk",
+    "dep:libc",
+]
+remote-desktop = [
+    "dep:ferryx-rd-proto",
+    "dep:ferryx-rd-net",
+    "dep:ferryx-rd-host",
+    "dep:ferryx-rd-decode",
+    "dep:ferryx-rd-app",
+    "dep:ferryx-remote-rd-gateway",
+]
+test-support = [
+    "ferryx-daemon-client?/test-support",
+    "ferryx-desktop-notify?/test-support",
+    "ferryx-foundation?/test-support",
+    "ferryx-native-terminal?/test-support",
+    "ferryx-native-terminal-host?/test-support",
+    "ferryx-notify?/test-support",
+    "ferryx-paired-host?/test-support",
+    "ferryx-paired-host-runtime?/test-support",
+    "ferryx-remote-core?/test-support",
+    "ferryx-remote-rd-gateway?/test-support",
+    "ferryx-ssh?/test-support",
+]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-daemon-client = { path = "../ferryx-daemon-client", optional = true }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol", optional = true }
+ferryx-desktop-notify = { path = "../ferryx-desktop-notify", optional = true }
+ferryx-foundation = { path = "../ferryx-foundation", optional = true }
+ferryx-native-terminal = { path = "../ferryx-native-terminal", optional = true }
+ferryx-native-terminal-host = { path = "../ferryx-native-terminal-host", optional = true }
+ferryx-notify = { path = "../ferryx-notify", optional = true }
+ferryx-paired-host = { path = "../ferryx-paired-host", optional = true }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime", optional = true }
+ferryx-remote-core = { path = "../ferryx-remote-core", optional = true }
+ferryx-remote-rd-gateway = { path = "../ferryx-remote-rd-gateway", optional = true }
+ferryx-ssh = { path = "../ferryx-ssh", optional = true }
+ferryx-rd-proto = { path = "../ferryx-rd/ferryx-rd-proto", optional = true }
+ferryx-rd-net = { path = "../ferryx-rd/ferryx-rd-net", optional = true, default-features = false }
+ferryx-rd-host = { path = "../ferryx-rd/ferryx-rd-host", optional = true, default-features = false }
+ferryx-rd-decode = { path = "../ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg"] }
+ferryx-rd-render = { path = "../ferryx-rd/ferryx-rd-render", optional = true }
+ferryx-rd-voice = { path = "../ferryx-rd/ferryx-rd-voice", optional = true }
+ferryx-rd-app = { path = "../ferryx-rd/ferryx-rd-app", optional = true, features = ["ffmpeg"] }
+
+base64 = { version = "0.23", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+bytes = { version = "1.12", optional = true }
+futures-util = { version = "0.3", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+parking_lot = { version = "0.12", optional = true }
+quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", features = ["preserve_order"], optional = true }
+tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools", "tray-icon"], optional = true }
+tempfile = { version = "3.17", optional = true }
+thiserror = { version = "2.0", optional = true }
+tokio = { version = "1.53", features = ["full"], optional = true }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", optional = true }
+uuid = { version = "1.26", features = ["v4", "serde"], optional = true }
+wgpu = { version = "30", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ferryx-rd-decode = { path = "../ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "videotoolbox"] }
+dispatch2 = { version = "0.3", optional = true }
+objc2 = { version = "0.6", features = ["exception"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, optional = true, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSBitmapImageRep",
+    "NSImageRep",
+    "NSPasteboard",
+    "NSScreen",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, optional = true, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ferryx-rd-decode = { path = "../ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "d3d11va"] }
+png = { version = "0.18", optional = true }
+windows-sys = { version = "0.59", default-features = false, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ferryx-rd-decode = { path = "../ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "vaapi"] }
+gdk = { version = "0.18", optional = true }
+gtk = { version = "0.18", default-features = false, optional = true }
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

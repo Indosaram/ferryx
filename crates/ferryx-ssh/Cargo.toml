@@ -1,0 +1,49 @@
+[package]
+name = "ferryx-ssh"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "SSH host transport, control masters, helper bridge, tunnels, remote operations, hooks, projects, resources, and worktrees"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only seams for the crates that depend on this one.
+test-support = []
+# QA barrier / known_hosts / helper spawn paths; never enabled in release builds.
+local-split-qa = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+ferryx-scope = { path = "../ferryx-scope" }
+ferryx-terminal = { path = "../ferryx-terminal" }
+ferryx-worktree = { path = "../ferryx-worktree" }
+base64 = "0.23"
+dirs = "6"
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3.17"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+] }
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

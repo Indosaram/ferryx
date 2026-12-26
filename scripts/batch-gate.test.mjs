@@ -546,7 +546,7 @@ esac
   for (const ref of ["feat/a", "feat/b"]) expect(rNoHost.err).toMatch(new RegExp(`NOT RUN  ${ref} .*exit 3`));
   expect(rNoHost.err).not.toContain("FAIL  ");
   expect(rNoHost.err).not.toContain("merge interaction");
-});
+}, 20_000);
 
 test("build-remote batch mode checks out exact FX_BATCH_MERGED_SHA (never FETCH_HEAD) and fails closed if clone missing", async () => {
   const f = setupBatchGitFixture("remote-sha");

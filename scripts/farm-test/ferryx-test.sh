@@ -49,7 +49,7 @@ ensure_tauri_linux_deps
 ensure_ferryx_linux_deps
 # Only commands that build voice-processing (src-tauri's default features do) get the voice tools,
 # so every other farm run keeps its environment as it was.
-case "$BF_CMD" in *voice-processing* | *src-tauri* | *test-fleet/shard.mjs*) ensure_voice_build_tools ;; esac
+case "$BF_CMD" in *voice-processing* | *ferryx-rd-viewer* | *src-tauri* | *test-fleet/shard.mjs*) ensure_voice_build_tools ;; esac
 # The vendored OpenSSL build runs perl ./Configure, and Git Bash's perl lacks Locale::Maketext::Simple;
 # the runner's Strawberry Perl has it (build-test.yml keeps its cargo steps on pwsh for the same reason).
 if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
@@ -63,9 +63,29 @@ if [ "$(os)" = linux ] || [ "$(os)" = windows ]; then
   [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml
 fi
 # tauri::generate_context! needs ui/dist (frontendDist) to exist at compile time.
-bun install --frozen-lockfile || bun install
-bun install --cwd ui --frozen-lockfile || bun install --cwd ui
-bun run --cwd ui build
+# Pure crate jobs under crates/, rustfmt, and policy scripts do not embed ui/dist.
+needs_ui=1
+case "$BF_CMD" in
+  *test-fleet/shard.mjs*|*"--cwd ui"*|*gridFrameSeam*|*"src-tauri/Cargo.toml"*)
+    case "$BF_CMD" in
+      *"cargo fmt"*)
+        case "$BF_CMD" in
+          *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*) needs_ui=1 ;;
+          *) needs_ui=0 ;;
+        esac ;;
+    esac ;;
+  *"--manifest-path crates/"*|*crate-policy.mjs*|*release-workflow-policy.mjs*)
+    needs_ui=0 ;;
+esac
+if [ "$needs_ui" = 1 ]; then
+  bun install --frozen-lockfile || bun install
+  bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+  bun run --cwd ui build
+else
+  case "$BF_CMD" in
+    *policy*|*ast-grep*) bun install --frozen-lockfile || bun install ;;
+  esac
+fi
 if [ "$(os)" != linux ]; then
   bun scripts/fetch-ffmpeg.mjs
   ensure_windows_toolchain_env

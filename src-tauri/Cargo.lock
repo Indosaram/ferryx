@@ -3363,25 +3363,39 @@ dependencies = [
  "dpi",
  "ed25519-dalek 2.2.0",
  "ferryx-account",
+ "ferryx-agent-accounts",
+ "ferryx-agent-control",
  "ferryx-agent-control-proto",
  "ferryx-agent-detect",
  "ferryx-attach-core",
  "ferryx-browser",
+ "ferryx-browser-desktop",
  "ferryx-browser-engine-protocol",
+ "ferryx-browser-host",
  "ferryx-calendar",
+ "ferryx-cli",
  "ferryx-cloud-host",
  "ferryx-core",
+ "ferryx-daemon",
  "ferryx-daemon-client",
  "ferryx-daemon-protocol",
+ "ferryx-dag",
+ "ferryx-desktop-notify",
+ "ferryx-file-preview",
  "ferryx-foundation",
  "ferryx-hub",
  "ferryx-hub-proto",
+ "ferryx-hub-runtime",
  "ferryx-mail",
  "ferryx-mail-proto",
+ "ferryx-mcp-server",
  "ferryx-native-terminal",
+ "ferryx-native-terminal-host",
  "ferryx-native-vt",
  "ferryx-notify",
  "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-power",
  "ferryx-ptykeeper",
  "ferryx-rd-app",
  "ferryx-rd-decode",
@@ -3389,13 +3403,27 @@ dependencies = [
  "ferryx-rd-net",
  "ferryx-rd-proto",
  "ferryx-rd-render",
+ "ferryx-rd-viewer",
  "ferryx-rd-voice",
+ "ferryx-reference-chat",
  "ferryx-relay",
  "ferryx-remote-chat",
  "ferryx-remote-core",
+ "ferryx-remote-direct",
+ "ferryx-remote-gateway",
+ "ferryx-remote-push",
+ "ferryx-remote-rd-gateway",
+ "ferryx-remote-relay-client",
+ "ferryx-remote-ssh-server",
+ "ferryx-scope",
+ "ferryx-session",
+ "ferryx-ssh",
  "ferryx-terminal",
+ "ferryx-terminal-runtime",
  "ferryx-terminal-types",
+ "ferryx-theme",
  "ferryx-vault",
+ "ferryx-worktree",
  "flate2",
  "futures-util",
  "gdk",
@@ -3513,6 +3541,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-agent-accounts"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-terminal",
+ "portable-pty",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferryx-agent-control"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "chacha20poly1305 0.10.1",
+ "ferryx-agent-control-proto",
+ "ferryx-agent-detect",
+ "ferryx-core",
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "ferryx-hub-proto",
+ "ferryx-remote-chat",
+ "ferryx-remote-core",
+ "futures-util",
+ "hmac 0.12.1",
+ "libc",
+ "parking_lot",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
 name = "ferryx-agent-control-proto"
 version = "0.1.0"
 dependencies = [
@@ -3592,8 +3668,93 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-browser-desktop"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "block2 0.6.2",
+ "cookie",
+ "dispatch2",
+ "ferryx-browser",
+ "ferryx-browser-engine-protocol",
+ "ferryx-browser-host",
+ "ferryx-foundation",
+ "ferryx-remote-core",
+ "futures-util",
+ "gdk",
+ "gtk",
+ "image",
+ "javascriptcore-rs",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-authentication-services",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+ "parking_lot",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-plugin-dialog",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "webkit2gtk",
+ "webview2-com",
+ "windows 0.61.3",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
 name = "ferryx-browser-engine-protocol"
 version = "0.1.0"
+
+[[package]]
+name = "ferryx-browser-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "cookie",
+ "dirs",
+ "ferryx-browser",
+ "ferryx-browser-engine-protocol",
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "ferryx-notify",
+ "ferryx-paired-host-runtime",
+ "ferryx-power",
+ "ferryx-remote-core",
+ "ferryx-vault",
+ "futures-util",
+ "image",
+ "keyferryx-core",
+ "libc",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "parking_lot",
+ "postcard",
+ "rand 0.8.7",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
 
 [[package]]
 name = "ferryx-browser-import"
@@ -3649,24 +3810,97 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "dirs",
+ "ferryx-agent-control",
+ "ferryx-agent-control-proto",
+ "ferryx-browser",
+ "ferryx-browser-host",
+ "ferryx-calendar",
+ "ferryx-cloud-host",
+ "ferryx-daemon",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-hub-proto",
+ "ferryx-hub-runtime",
+ "ferryx-mail-proto",
+ "ferryx-mcp-server",
+ "ferryx-notify",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-rd-host",
+ "ferryx-remote-core",
+ "ferryx-remote-gateway",
+ "ferryx-remote-relay-client",
+ "ferryx-scope",
+ "ferryx-ssh",
+ "ferryx-terminal",
+ "ferryx-terminal-types",
+ "ferryx-theme",
+ "ferryx-vault",
+ "ferryx-worktree",
+ "futures-util",
+ "image",
+ "libc",
+ "parking_lot",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ferryx-cloud-host"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.23.1",
+ "ferryx-daemon-client",
  "ferryx-foundation",
+ "ferryx-hub-proto",
+ "ferryx-paired-host-runtime",
+ "ferryx-remote-core",
+ "ferryx-ssh",
+ "ferryx-vault",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "parking_lot",
+ "rcgen 0.14.10",
  "reqwest 0.12.28",
+ "rustls 0.23.43",
  "serde",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-tungstenite 0.29.0",
+ "tokio-util",
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3674,6 +3908,76 @@ name = "ferryx-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "ferryx-daemon"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "dirs",
+ "ferryx-agent-accounts",
+ "ferryx-agent-control",
+ "ferryx-agent-control-proto",
+ "ferryx-agent-detect",
+ "ferryx-browser",
+ "ferryx-browser-host",
+ "ferryx-calendar",
+ "ferryx-core",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-dag",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-hub-proto",
+ "ferryx-hub-runtime",
+ "ferryx-mail",
+ "ferryx-mail-proto",
+ "ferryx-notify",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-power",
+ "ferryx-ptykeeper",
+ "ferryx-reference-chat",
+ "ferryx-remote-core",
+ "ferryx-remote-direct",
+ "ferryx-remote-gateway",
+ "ferryx-remote-push",
+ "ferryx-remote-rd-gateway",
+ "ferryx-remote-relay-client",
+ "ferryx-remote-ssh-server",
+ "ferryx-scope",
+ "ferryx-session",
+ "ferryx-ssh",
+ "ferryx-terminal",
+ "ferryx-terminal-runtime",
+ "ferryx-terminal-types",
+ "ferryx-theme",
+ "ferryx-vault",
+ "ferryx-worktree",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "keyferryx-core",
+ "libc",
+ "parking_lot",
+ "portable-pty",
+ "rand 0.8.7",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3701,6 +4005,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -3721,13 +4026,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-dag"
+version = "0.1.0"
+dependencies = [
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "notify",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "ferryx-desktop-notify"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "ferryx-agent-control-proto",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-notify",
+ "ferryx-terminal-runtime",
+ "libc",
+ "notify-rust",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications 0.3.2",
+ "parking_lot",
+ "rodio",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin-global-shortcut",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows 0.61.3",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "ferryx-file-preview"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "ferryx-terminal-types",
+ "futures-util",
+ "libc",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+ "parking_lot",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ferryx-foundation"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
  "ferryx-attach-core",
  "libc",
+ "parking_lot",
  "rand 0.8.7",
  "serde",
  "serde_json",
@@ -3735,6 +4108,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "windows-sys 0.59.0",
 ]
@@ -3791,6 +4165,64 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "ferryx-hub-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "ferryx-agent-accounts",
+ "ferryx-agent-control",
+ "ferryx-agent-control-proto",
+ "ferryx-agent-detect",
+ "ferryx-browser",
+ "ferryx-browser-host",
+ "ferryx-calendar",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-hub-proto",
+ "ferryx-mail",
+ "ferryx-mail-proto",
+ "ferryx-notify",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-power",
+ "ferryx-reference-chat",
+ "ferryx-remote-core",
+ "ferryx-remote-gateway",
+ "ferryx-remote-push",
+ "ferryx-remote-relay-client",
+ "ferryx-scope",
+ "ferryx-terminal",
+ "ferryx-terminal-runtime",
+ "ferryx-worktree",
+ "flate2",
+ "futures-util",
+ "libc",
+ "minisign-verify",
+ "notify",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "url",
+ "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -3867,6 +4299,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-mcp-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ferryx-foundation",
+ "parking_lot",
+ "rand 0.8.7",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ferryx-native-terminal"
 version = "0.1.0"
 dependencies = [
@@ -3885,6 +4334,43 @@ dependencies = [
  "tokio",
  "tracing",
  "wgpu",
+]
+
+[[package]]
+name = "ferryx-native-terminal-host"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dispatch2",
+ "dpi",
+ "ferryx-agent-detect",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-native-terminal",
+ "ferryx-native-vt",
+ "ferryx-terminal",
+ "ferryx-terminal-runtime",
+ "ferryx-terminal-types",
+ "futures-util",
+ "image",
+ "libc",
+ "memchr",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "parking_lot",
+ "png 0.18.1",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wgpu",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3909,10 +4395,22 @@ dependencies = [
 name = "ferryx-notify"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
+ "ferryx-agent-control-proto",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-hub-proto",
+ "libc",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications 0.3.2",
+ "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3942,6 +4440,56 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "ferryx-paired-host-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
+ "ferryx-agent-control-proto",
+ "ferryx-core",
+ "ferryx-daemon-client",
+ "ferryx-dag",
+ "ferryx-foundation",
+ "ferryx-hub-proto",
+ "ferryx-paired-host",
+ "ferryx-remote-core",
+ "ferryx-ssh",
+ "ferryx-terminal-types",
+ "futures-util",
+ "libc",
+ "parking_lot",
+ "rand 0.8.7",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-power"
+version = "0.1.0"
+dependencies = [
+ "ferryx-foundation",
+ "objc2-core-foundation",
+ "parking_lot",
+ "serde",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -4096,11 +4644,96 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-rd-viewer"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytemuck",
+ "bytes",
+ "dispatch2",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-desktop-notify",
+ "ferryx-foundation",
+ "ferryx-native-terminal",
+ "ferryx-native-terminal-host",
+ "ferryx-notify",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-rd-app",
+ "ferryx-rd-decode",
+ "ferryx-rd-host",
+ "ferryx-rd-net",
+ "ferryx-rd-proto",
+ "ferryx-rd-render",
+ "ferryx-rd-voice",
+ "ferryx-remote-core",
+ "ferryx-remote-rd-gateway",
+ "ferryx-ssh",
+ "futures-util",
+ "gdk",
+ "gtk",
+ "image",
+ "libc",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "parking_lot",
+ "png 0.18.1",
+ "quinn",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wgpu",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "ferryx-rd-voice"
 version = "0.1.0"
 dependencies = [
  "audiopus_sys",
  "opus",
+]
+
+[[package]]
+name = "ferryx-reference-chat"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ferryx-agent-accounts",
+ "ferryx-agent-control",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-hub-proto",
+ "ferryx-native-vt",
+ "ferryx-paired-host-runtime",
+ "ferryx-remote-chat",
+ "ferryx-remote-core",
+ "ferryx-scope",
+ "ferryx-terminal",
+ "ferryx-terminal-runtime",
+ "ferryx-worktree",
+ "futures-util",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4155,18 +4788,22 @@ dependencies = [
 name = "ferryx-remote-core"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "axum",
  "base64 0.23.1",
  "blake2 0.10.6",
  "bytes",
  "chacha20poly1305 0.10.1",
+ "dirs",
  "ed25519-dalek 2.2.0",
  "ferryx-attach-core",
  "ferryx-foundation",
+ "futures-util",
  "hmac 0.12.1",
  "libc",
  "parking_lot",
  "rand 0.8.7",
+ "reqwest 0.12.28",
  "rustls 0.23.43",
  "serde",
  "serde_json",
@@ -4179,8 +4816,221 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
  "x25519-dalek 2.0.1",
  "zeroize",
+]
+
+[[package]]
+name = "ferryx-remote-direct"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
+ "ferryx-foundation",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-remote-core",
+ "ferryx-ssh",
+ "futures-util",
+ "parking_lot",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "str0m",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-remote-gateway"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "dirs",
+ "ferryx-agent-accounts",
+ "ferryx-agent-control",
+ "ferryx-agent-control-proto",
+ "ferryx-agent-detect",
+ "ferryx-browser",
+ "ferryx-browser-host",
+ "ferryx-core",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-dag",
+ "ferryx-foundation",
+ "ferryx-hub-proto",
+ "ferryx-mail-proto",
+ "ferryx-notify",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-power",
+ "ferryx-reference-chat",
+ "ferryx-remote-chat",
+ "ferryx-remote-core",
+ "ferryx-remote-direct",
+ "ferryx-remote-push",
+ "ferryx-remote-rd-gateway",
+ "ferryx-remote-relay-client",
+ "ferryx-remote-ssh-server",
+ "ferryx-scope",
+ "ferryx-ssh",
+ "ferryx-terminal",
+ "ferryx-terminal-runtime",
+ "ferryx-theme",
+ "ferryx-vault",
+ "ferryx-worktree",
+ "futures-util",
+ "if-addrs",
+ "libc",
+ "notify",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower-http 0.7.1",
+ "tracing",
+ "url",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ferryx-remote-push"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "ferryx-foundation",
+ "ferryx-hub-proto",
+ "ferryx-notify",
+ "ferryx-remote-core",
+ "jwt-simple",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-remote-rd-gateway"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-rd-host",
+ "ferryx-rd-proto",
+ "ferryx-remote-core",
+ "futures-util",
+ "libc",
+ "parking_lot",
+ "quinn",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ferryx-remote-relay-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-remote-core",
+ "futures-util",
+ "parking_lot",
+ "rand 0.8.7",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tracing",
+]
+
+[[package]]
+name = "ferryx-remote-ssh-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "ferryx-remote-core",
+ "ferryx-terminal",
+ "portable-pty",
+ "rand 0.8.7",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferryx-scope"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ferryx-agent-detect",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-remote-chat",
+ "ferryx-terminal",
+ "md-5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "ferryx-session"
+version = "0.1.0"
+dependencies = [
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "libc",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4192,6 +5042,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-ssh"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "dirs",
+ "ferryx-daemon-client",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-remote-core",
+ "ferryx-scope",
+ "ferryx-terminal",
+ "ferryx-worktree",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "ferryx-terminal"
 version = "0.1.0"
 dependencies = [
@@ -4199,6 +5075,7 @@ dependencies = [
  "bytes",
  "ferryx-agent-detect",
  "ferryx-core",
+ "ferryx-daemon-protocol",
  "ferryx-foundation",
  "ferryx-native-vt",
  "ferryx-ptykeeper",
@@ -4219,6 +5096,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-terminal-runtime"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ferryx-agent-detect",
+ "ferryx-core",
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "ferryx-paired-host",
+ "ferryx-paired-host-runtime",
+ "ferryx-remote-core",
+ "ferryx-scope",
+ "ferryx-ssh",
+ "ferryx-terminal",
+ "ferryx-terminal-types",
+ "ferryx-worktree",
+ "futures-util",
+ "libc",
+ "parking_lot",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ferryx-terminal-types"
 version = "0.1.0"
 dependencies = [
@@ -4229,17 +5137,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-theme"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferryx-vault"
 version = "0.1.0"
 dependencies = [
  "age",
+ "async-trait",
  "base64 0.23.1",
+ "bytes",
  "dirs",
  "ed25519-dalek 2.2.0",
+ "ferryx-browser",
+ "ferryx-daemon-client",
  "ferryx-foundation",
+ "ferryx-paired-host-runtime",
+ "ferryx-remote-core",
+ "futures-util",
+ "hmac 0.12.1",
+ "keyferryx",
  "keyferryx-core",
  "libc",
  "rand 0.8.7",
+ "regex",
  "reqwest 0.12.28",
  "security-framework 3.7.0",
  "serde",
@@ -4252,6 +5178,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "uuid",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 
@@ -4262,6 +5189,31 @@ dependencies = [
  "ferryx-fxsh",
  "ferryx-session-core",
  "xxhash-rust",
+]
+
+[[package]]
+name = "ferryx-worktree"
+version = "0.1.0"
+dependencies = [
+ "ferryx-core",
+ "ferryx-daemon-client",
+ "ferryx-foundation",
+ "ferryx-remote-core",
+ "ferryx-terminal",
+ "libc",
+ "notify",
+ "parking_lot",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

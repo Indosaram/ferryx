@@ -13,6 +13,9 @@ pub mod error;
 mod frame_jpeg;
 pub mod frame_queue;
 mod input;
+pub mod ipc_codec;
+pub mod ipc_stats;
+pub mod ipc_wire;
 pub mod latency;
 #[cfg(feature = "agent")]
 pub mod mcp_server;

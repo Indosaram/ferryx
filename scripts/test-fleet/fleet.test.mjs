@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wa
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { cancelRuns, dispatch, failedTests, jobList, jobResults, KNOWN_FAILURES, onHost, packScript, select, shardResult, verdict } from "./fleet.mjs";
+import { cancelRuns, dispatch, failedTests, hostScript, jobList, jobResults, KNOWN_FAILURES, onHost, packScript, SECONDS, select, shardResult, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -669,4 +669,25 @@ test("the final line of a run with a known failure is never a plain PASS", () =>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("hostScript skips the ui build for pure crate, fmt, and policy batches and keeps it for src-tauri and shards", () => {
+  // Check the script body after the inlined batch-setup.sh helper definitions.
+  const body = script => script.split('git -C "$c" worktree add').at(-1);
+  const crateOnly = hostScript({ sha: SHA, slug: "s", deadline: 60, jobs: [{ id: "ferryx-daemon", group: "crates", cmd: "true" }, { id: "fmt", group: "fmt", cmd: "true" }] });
+  expect(body(crateOnly)).not.toContain("bun run --cwd ui build");
+  const withCheck = hostScript({ sha: SHA, slug: "s", deadline: 60, jobs: [{ id: "check", group: "check", cmd: "true" }] });
+  expect(body(withCheck)).toContain("bun run --cwd ui build");
+  const shards = hostScript({ sha: SHA, slug: "s", deadline: 60, shards: 4, index: [0] });
+  expect(body(shards)).toContain("bun run --cwd ui build");
+});
+
+test("SECONDS covers every split crate in crates/split-crates.txt for tight GHA runner packing", () => {
+  const split = readFileSync(resolve(import.meta.dir, "../../crates/split-crates.txt"), "utf8")
+    .split(/\r?\n/)
+    .map(l => l.split("#")[0].trim())
+    .filter(Boolean)
+    .map(m => m.split("/").at(-2));
+  const missing = split.filter(name => !(name in SECONDS));
+  expect(missing).toEqual([]);
 });

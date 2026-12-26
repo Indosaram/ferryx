@@ -1,0 +1,359 @@
+//! Subscription-owned native watches: one bounded wakeup, no idle Git scans.
+use super::DaemonWorkspaceService;
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
+/// Build output, dependency trees and Git object/log churn never change inventory. Only the
+/// part below the deepest watched root is inspected, so a root whose own path contains such
+/// a name keeps reporting.
+fn is_noise_path(roots: &[PathBuf], path: &std::path::Path) -> bool {
+    let Some(relative) = roots
+        .iter()
+        .filter_map(|root| path.strip_prefix(root).ok())
+        .min_by_key(|relative| relative.components().count())
+    else {
+        return false;
+    };
+    let mut previous: Option<&std::ffi::OsStr> = None;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            previous = None;
+            continue;
+        };
+        if matches!(
+            name.to_str(),
+            Some(
+                "target"
+                    | "node_modules"
+                    | ".next"
+                    | "dist"
+                    | "build"
+                    | ".turbo"
+                    | ".cache"
+                    | ".venv"
+                    | "__pycache__"
+                    | ".ferryx-worktrees"
+                    | ".orca-worktrees"
+            )
+        ) {
+            return true;
+        }
+        if previous == Some(std::ffi::OsStr::new(".git")) && (name == "objects" || name == "logs") {
+            return true;
+        }
+        previous = Some(name);
+    }
+    false
+}
+
+pub struct WorkspaceWatch {
+    watcher: RecommendedWatcher,
+    paths: BTreeMap<PathBuf, bool>,
+    // Recursive roots read by the native callback to classify noise paths.
+    noise_roots: Arc<parking_lot::RwLock<Vec<PathBuf>>>,
+    changed: tokio::sync::mpsc::Receiver<()>,
+    debounce: Option<tokio::time::Instant>,
+    // The worker, not its cancellable caller, owns refresh admission.
+    refresh_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl WorkspaceWatch {
+    pub fn new() -> Result<Self, String> {
+        let (sender, changed) = tokio::sync::mpsc::channel(1);
+        let noise_roots = Arc::new(parking_lot::RwLock::new(Vec::<PathBuf>::new()));
+        let roots = noise_roots.clone();
+        let watcher =
+            notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
+                match event {
+                    Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
+                    Ok(event)
+                        if !event.paths.is_empty() && {
+                            let roots = roots.read();
+                            event.paths.iter().all(|path| is_noise_path(&roots, path))
+                        } =>
+                    {
+                        return
+                    }
+                    Err(error) => tracing::warn!(%error, "Workspace watch failed"),
+                    _ => {}
+                }
+                // Full means an invalidation is already pending; closed means unsubscribe.
+                let _ = sender.try_send(());
+            })
+            .map_err(|error| {
+                tracing::warn!(%error, "Workspace watcher could not start");
+                "MACHINE_SERVICE_UNAVAILABLE"
+            })?;
+        Ok(Self {
+            watcher,
+            paths: BTreeMap::new(),
+            noise_roots,
+            changed,
+            debounce: None,
+            refresh_slot: None,
+        })
+    }
+    pub async fn refresh_bounded(
+        mut self,
+        service: Arc<DaemonWorkspaceService>,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<Self, String> {
+        self.refresh_slot = Some(slot);
+        let mut watcher = self.refresh(service).await?;
+        watcher.refresh_slot = None;
+        Ok(watcher)
+    }
+    pub async fn refresh(mut self, service: Arc<DaemonWorkspaceService>) -> Result<Self, String> {
+        ferryx_foundation::blocking::run_blocking(move || {
+            #[cfg(test)]
+            if let Some(probe) = service.transaction_probe.read().clone() {
+                probe("watchRefreshRequested");
+            }
+            let catalog = service
+                .catalog()
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+            let mut paths = BTreeMap::new();
+            for row in catalog.workspaces.values() {
+                // A registration can outlive its directories (temp or removed worktrees).
+                // The native backend refuses to watch a missing path, and one refusal fails
+                // the whole inventory snapshot, so only existing parents are watched.
+                if let Some(parent) = row.repo_root.parent().filter(|parent| parent.is_dir()) {
+                    paths.entry(parent.to_owned()).or_insert(false);
+                }
+                if row.repo_root.is_dir() {
+                    paths.insert(row.repo_root.clone(), true);
+                }
+            }
+            if paths.len() > 2048 {
+                return Err(ferryx_foundation::ipc_error::IpcError::internal(
+                    "CAPACITY_EXCEEDED",
+                ));
+            }
+            for (path, recursive) in &self.paths {
+                if paths.get(path) != Some(recursive) {
+                    match self.watcher.unwatch(path) {
+                        Ok(()) => {}
+                        // The backend already dropped the watch of a directory that was
+                        // moved or removed, which is what this refresh is reacting to.
+                        Err(error) if matches!(error.kind, notify::ErrorKind::WatchNotFound) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, ?path, "Workspace unwatch failed");
+                            return Err(ferryx_foundation::ipc_error::IpcError::internal(
+                                "MACHINE_SERVICE_UNAVAILABLE",
+                            ));
+                        }
+                    }
+                }
+            }
+            for (path, recursive) in &paths {
+                if self.paths.get(path) != Some(recursive) {
+                    self.watcher
+                        .watch(
+                            path,
+                            if *recursive {
+                                RecursiveMode::Recursive
+                            } else {
+                                RecursiveMode::NonRecursive
+                            },
+                        )
+                        .map_err(|error| {
+                            tracing::warn!(%error, ?path, "Workspace watch failed");
+                            ferryx_foundation::ipc_error::IpcError::internal(
+                                "MACHINE_SERVICE_UNAVAILABLE",
+                            )
+                        })?;
+                }
+            }
+            *self.noise_roots.write() = paths
+                .iter()
+                .filter(|(_, recursive)| **recursive)
+                .map(|(path, _)| path.clone())
+                .collect();
+            self.paths = paths;
+            Ok(self)
+        })
+        .await
+        .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".into())
+    }
+    pub async fn changed(&mut self) {
+        if self.debounce.is_none() {
+            if self.changed.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+            self.debounce = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+        }
+        // Retain the deadline across select cancellation by another event.
+        tokio::time::sleep_until(self.debounce.expect("pending invalidation")).await;
+        while self.changed.try_recv().is_ok() {}
+        self.debounce = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{machine_protocol::Availability, workspace_catalog::CatalogRow};
+
+    #[tokio::test]
+    async fn parent_watch_promoted_to_project_observes_nested_file() {
+        // Given a parent watched nonrecursively for one registered child.
+        let (root, service, parent, file) = ferryx_foundation::blocking::run_blocking(|| {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            std::fs::create_dir_all(parent.join("child")).unwrap();
+            std::fs::create_dir_all(parent.join("other/deep")).unwrap();
+            let parent = std::fs::canonicalize(parent).unwrap();
+            let file = parent.join("other/deep/proof");
+            std::fs::write(&file, b"before").unwrap();
+            let service = Arc::new(DaemonWorkspaceService::new(
+                crate::worktree::WorkspaceRegistry::new(),
+                root.path().join("data/catalog"),
+            ));
+            service.catalog.lock().as_mut().unwrap().workspaces.insert(
+                "child".into(),
+                CatalogRow {
+                    repo_root: parent.join("child"),
+                    mirror_exposed: false,
+                    availability: Availability::Ready,
+                },
+            );
+            Ok((root, service, parent, file))
+        })
+        .await
+        .unwrap();
+        let (observed, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut watcher = WorkspaceWatch::new().unwrap();
+        watcher.watcher = notify::recommended_watcher(move |event| {
+            let _ = observed.send(event);
+        })
+        .unwrap();
+        let watcher = watcher.refresh(service.clone()).await.unwrap();
+        service.catalog.lock().as_mut().unwrap().workspaces.insert(
+            "parent".into(),
+            CatalogRow {
+                repo_root: parent,
+                mirror_exposed: false,
+                availability: Availability::Ready,
+            },
+        );
+        // When that existing parent becomes a project, then a nested file changes.
+        let watcher = watcher.refresh(service.clone()).await.unwrap();
+        let changed_file = file.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            std::fs::write(changed_file, b"after").unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Ok(event)) = events.recv().await {
+                    if event.paths.contains(&file) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        // Then real native notification reaches the observer; clean up before asserting.
+        drop(watcher);
+        drop(service);
+        ferryx_foundation::blocking::run_blocking(move || {
+            root.close().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        eprintln!(
+            "A12_WATCH_PROMOTION root_removed=true watcher_dropped=true observed={}",
+            result.is_ok()
+        );
+        assert!(
+            result.is_ok(),
+            "promoted project watch missed nested file change"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_survives_registered_projects_whose_paths_are_gone() {
+        // Given one live project plus registrations whose root, or root and parent, vanished.
+        let (root, service, live, vanished_parent) =
+            ferryx_foundation::blocking::run_blocking(|| {
+                let root = tempfile::tempdir().unwrap();
+                let base = std::fs::canonicalize(root.path()).unwrap();
+                let live = base.join("live");
+                std::fs::create_dir_all(&live).unwrap();
+                let vanished_parent = base.join("vanished/parent");
+                let service = Arc::new(DaemonWorkspaceService::new(
+                    crate::worktree::WorkspaceRegistry::new(),
+                    root.path().join("data/catalog"),
+                ));
+                let row = |repo_root: PathBuf| CatalogRow {
+                    repo_root,
+                    mirror_exposed: false,
+                    availability: Availability::Ready,
+                };
+                let mut catalog = service.catalog.lock();
+                let workspaces = &mut catalog.as_mut().unwrap().workspaces;
+                workspaces.insert("live".into(), row(live.clone()));
+                workspaces.insert("root-gone".into(), row(base.join("root-gone")));
+                workspaces.insert("parent-gone".into(), row(vanished_parent.join("gone")));
+                drop(catalog);
+                Ok((root, service, live, vanished_parent))
+            })
+            .await
+            .unwrap();
+        // When the native watch set is refreshed.
+        let refreshed = WorkspaceWatch::new()
+            .unwrap()
+            .refresh(service.clone())
+            .await;
+        let (watched_live, watched_vanished) = match &refreshed {
+            Ok(watch) => (
+                watch.paths.get(&live).copied(),
+                watch.paths.contains_key(&vanished_parent),
+            ),
+            Err(_) => (None, false),
+        };
+        drop(refreshed);
+        drop(service);
+        ferryx_foundation::blocking::run_blocking(move || {
+            root.close().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Then missing paths are skipped and the live project is still watched recursively.
+        assert_eq!(watched_live, Some(true), "live project must stay watched");
+        assert!(!watched_vanished, "a vanished parent must never be watched");
+    }
+
+    #[test]
+    fn is_noise_path_filters_build_cache_and_worktree_trees_below_watched_root() {
+        let root = PathBuf::from("/tmp/build/workspace");
+        let roots = vec![root.clone()];
+        for dir in [
+            "target",
+            "node_modules",
+            ".next",
+            "dist",
+            "build",
+            ".turbo",
+            ".cache",
+            ".venv",
+            "__pycache__",
+            ".ferryx-worktrees",
+            ".orca-worktrees",
+        ] {
+            assert!(
+                is_noise_path(&roots, &root.join(dir).join("artifact")),
+                "expected {dir} to be classified as noise"
+            );
+        }
+        assert!(is_noise_path(&roots, &root.join(".git/objects/ab/1234")));
+        assert!(is_noise_path(&roots, &root.join(".git/logs/HEAD")));
+        // A normal file under a root whose own ancestor contains `build` must still report.
+        assert!(!is_noise_path(&roots, &root.join("src/main.rs")));
+        assert!(!is_noise_path(&roots, &root.join(".git/HEAD")));
+    }
+}

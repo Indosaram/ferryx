@@ -9,15 +9,19 @@ publish = false
 # Same versions and features src-tauri already resolves.
 ferryx-attach-core = { path = "../ferryx-attach-core" }
 ferryx-foundation = { path = "../ferryx-foundation" }
+aes-gcm = "0.10.3"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 blake2 = "0.10"
 bytes = "1.12"
 chacha20poly1305 = "0.10"
+dirs = "6"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = "0.3"
 hmac = "=0.12.1"
 parking_lot = "0.12"
 rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -36,12 +40,17 @@ zeroize = { version = "1.9", features = ["zeroize_derive"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
+
 [features]
 # Loopback attach sessions for tests of this crate and of the crates that depend on it.
 test-support = []
 
 [dev-dependencies]
-futures-util = "0.3"
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "test-util"] }
 

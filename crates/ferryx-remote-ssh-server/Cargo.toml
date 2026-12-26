@@ -1,0 +1,36 @@
+[package]
+name = "ferryx-remote-ssh-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Built-in SSHv2 server (ssh_v1) over the authenticated remote gateway WebSocket with PTY/exec, SFTP, and TCP forwarding"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+# The one vendored portable-pty in the graph.
+portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
+rand = "0.8"
+russh = "0.66"
+russh-sftp = "4"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+ferryx-terminal = { path = "../ferryx-terminal" }
+
+[dev-dependencies]
+ferryx-relay = { path = "../ferryx-relay", features = ["test-support"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

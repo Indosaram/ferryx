@@ -20,8 +20,9 @@ use crate::remote::{dag_api::DagFrame, machine_protocol as m};
 use futures_util::StreamExt;
 use std::{path::Path, sync::Arc, time::Duration};
 
-const CHECKPOINT: &str =
-    include_str!("../dag/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json");
+const CHECKPOINT: &str = include_str!(
+    "../../../crates/ferryx-dag/src/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json"
+);
 const RUN_ID: &str = "dag_081e597f-0aa8-4a20-a826-4e3d045aacef";
 
 /// One absolute bound per wait. Timing out frame-by-frame would let an unrelated but busy

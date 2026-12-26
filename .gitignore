@@ -20,6 +20,36 @@ Cargo.lock
 !/crates/ferryx-remote-core/Cargo.lock
 !/crates/ferryx-native-terminal/Cargo.lock
 !/crates/ferryx-notify/Cargo.lock
+!/crates/ferryx-hub-proto/Cargo.lock
+!/crates/ferryx-mail-proto/Cargo.lock
+!/crates/ferryx-dag/Cargo.lock
+!/crates/ferryx-power/Cargo.lock
+!/crates/ferryx-session/Cargo.lock
+!/crates/ferryx-mcp-server/Cargo.lock
+!/crates/ferryx-theme/Cargo.lock
+!/crates/ferryx-worktree/Cargo.lock
+!/crates/ferryx-agent-accounts/Cargo.lock
+!/crates/ferryx-scope/Cargo.lock
+!/crates/ferryx-ssh/Cargo.lock
+!/crates/ferryx-agent-control/Cargo.lock
+!/crates/ferryx-paired-host-runtime/Cargo.lock
+!/crates/ferryx-terminal-runtime/Cargo.lock
+!/crates/ferryx-browser-host/Cargo.lock
+!/crates/ferryx-browser-desktop/Cargo.lock
+!/crates/ferryx-native-terminal-host/Cargo.lock
+!/crates/ferryx-desktop-notify/Cargo.lock
+!/crates/ferryx-reference-chat/Cargo.lock
+!/crates/ferryx-remote-push/Cargo.lock
+!/crates/ferryx-remote-rd-gateway/Cargo.lock
+!/crates/ferryx-remote-relay-client/Cargo.lock
+!/crates/ferryx-remote-direct/Cargo.lock
+!/crates/ferryx-remote-ssh-server/Cargo.lock
+!/crates/ferryx-remote-gateway/Cargo.lock
+!/crates/ferryx-hub-runtime/Cargo.lock
+!/crates/ferryx-daemon/Cargo.lock
+!/crates/ferryx-file-preview/Cargo.lock
+!/crates/ferryx-rd-viewer/Cargo.lock
+!/crates/ferryx-cli/Cargo.lock
 
 # Keeper release state: the ledger is tracked deliberately, but the in-flight publish intent and
 # the atomic-write temp files are per-machine and must never be committed (see

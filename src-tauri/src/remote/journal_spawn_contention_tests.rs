@@ -52,7 +52,9 @@ async fn spawn_contention(expire: bool) {
     let service = state.machine_services.as_ref().unwrap().workspaces.clone();
     let slots = service.project_mutations.clone();
     let capacity = slots.available_permits();
-    let (spawn_lock, terminals) = sessions.journal_spawn_probe_handles();
+    let (spawn_lock, terminals) =
+        crate::daemon::session_service::daemon_sessions(sessions.as_ref())
+            .journal_spawn_probe_handles();
     let mut gate = Some(spawn_lock.clone().lock_owned().await);
     let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
     let queued_tx = Mutex::new(Some(queued_tx));
@@ -280,12 +282,10 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
     .unwrap();
     let state = server.remote_state().clone();
     let service = state.machine_services.as_ref().unwrap().workspaces.clone();
-    let (_spawn_lock, terminals) = state
-        .machine_services
-        .as_ref()
-        .unwrap()
-        .sessions
-        .journal_spawn_probe_handles();
+    let (_spawn_lock, terminals) = crate::daemon::session_service::daemon_sessions(
+        state.machine_services.as_ref().unwrap().sessions.as_ref(),
+    )
+    .journal_spawn_probe_handles();
     // Inject at persist after refresh: write_private_json repairs directory modes, so
     // chmod is not a reliable write failure. A directory at the destination rejects
     // the real atomic rename without bypassing the journal implementation.

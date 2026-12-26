@@ -288,7 +288,10 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
             backend.close_session(&id).await.unwrap();
         }
         if let Some(services) = state.machine_services.as_ref() {
-            services.sessions.wait_machine_lifecycle(&id).await.unwrap();
+            ferryx_lib::daemon::session_service::daemon_sessions(services.sessions.as_ref())
+                .wait_machine_lifecycle(&id)
+                .await
+                .unwrap();
         }
         if let Some(pty) = pty {
             assert!(pty.is_reaped());

@@ -1,0 +1,741 @@
+//! Confirmed send: a supervisor instruction counts as delivered only when the observer sees the
+//! pane start a turn after the bytes were accepted.
+//!
+//! `AgentControlOp::Send` ends at `DeliveryStage::Accepted`: the writer took the bytes. That is
+//! not the agent having started. [`send_confirmed`] takes the observer cursor BEFORE the send,
+//! runs the existing Send handler once, then waits on the observer log for a reading of the same
+//! session, newer than the cursor, that is Working, Blocked, or carries a prompt. Nothing here
+//! ever sends twice: an unconfirmed send is `Uncertain`, and the caller must not resend it.
+//!
+//! A pane that was already Working or Blocked before the send needs more: its next Working
+//! reading proves nothing about this send, so the reading must also carry a screen revision
+//! different from the pre-send one (see [`PreSend`]).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use ferryx_agent_control_proto::delivery::{
+    observe_deadline, parse_turn_start_ms, turn_start_deadline, PANE_READY_WAIT,
+    TURN_START_DEFAULT_MS, TURN_START_ENV, TURN_START_MAX_MS, TURN_START_MIN_MS,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use super::events::{self, AgentEventBus, AgentObservation, AgentReplay, WaitHit};
+use super::{AgentControlOp, AgentControlState};
+use ferryx_foundation::scoped_contracts::{ScopeError, ScopeErrorCode};
+
+/// The daemon-side delivery backend used by [`send_confirmed`] and [`deliver`].
+#[async_trait::async_trait]
+pub trait AgentDeliveryBackend: Send + Sync {
+    /// This daemon's observer event bus.
+    fn agent_events(&self) -> Arc<AgentEventBus>;
+
+    /// Execute one agent-control operation (used by [`send_confirmed`] for `AgentControlOp::Send`).
+    async fn handle(&self, op: AgentControlOp) -> Result<(), ScopeError>;
+
+    /// Type `text` once into `session_id` through the per-pane ordered input queue.
+    async fn send_text(
+        &self,
+        session_id: String,
+        text: String,
+        request_id: Option<String>,
+        authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+        ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<(), ScopeError>;
+}
+
+/// Code for an accepted send whose turn start was never observed.
+pub const TURN_NOT_OBSERVED: &str = "TURN_NOT_OBSERVED";
+
+/// What a confirmed send learned. Variant names mirror the hub-side `SendOutcome`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The pane went Working or Blocked, or showed a prompt, after the send.
+    Started,
+    /// The bytes may have reached the pane but no turn start was seen. Never resend.
+    Uncertain { code: String },
+    /// The send was refused; the handler typed nothing.
+    Refused { code: String },
+}
+
+/// The wire string of a scope code (SCREAMING_SNAKE_CASE, with the explicit
+/// `OPERATION_OUTCOME_UNKNOWN` rename).
+fn wire_code(code: ScopeErrorCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{code:?}"))
+}
+
+fn refusal_outcome(error: &ScopeError) -> SendOutcome {
+    let code = wire_code(error.code);
+    if error.code == ScopeErrorCode::OperationOutcomeUnknown
+        || ferryx_remote_chat::types::reference_is_outcome_unknown(&code)
+    {
+        SendOutcome::Uncertain { code }
+    } else {
+        SendOutcome::Refused { code }
+    }
+}
+
+/// The pane's state as recorded just before the send.
+///
+/// When the latest pre-send reading was already Working or Blocked, `busy_revision` holds its
+/// screen revision and a turn start additionally needs a reading whose screen revision differs
+/// from it (on top of `sequence > cursor`). An idle or unknown pane needs only the newer
+/// Working/Blocked/prompt reading.
+#[derive(Debug, Clone, Default)]
+struct PreSend {
+    busy_revision: Option<Option<String>>,
+}
+
+impl PreSend {
+    fn of(bus: &AgentEventBus, session_id: &str) -> Self {
+        let busy_revision = bus
+            .latest(session_id)
+            .filter(|observation| {
+                matches!(
+                    observation.state,
+                    AgentControlState::Working | AgentControlState::Blocked
+                )
+            })
+            .map(|observation| observation.screen_revision);
+        Self { busy_revision }
+    }
+
+    fn screen_moved(&self, observation: &AgentObservation) -> bool {
+        match &self.busy_revision {
+            Some(before) => observation.screen_revision != *before,
+            None => true,
+        }
+    }
+}
+
+fn starts_turn(
+    observation: &AgentObservation,
+    session_id: &str,
+    cursor: u64,
+    pre: &PreSend,
+) -> bool {
+    observation.session_id == session_id
+        && observation.sequence > cursor
+        && (matches!(
+            observation.state,
+            AgentControlState::Working | AgentControlState::Blocked
+        ) || observation.prompt_id.is_some())
+        && pre.screen_moved(observation)
+}
+
+/// Newest sequence issued or logged ([`AgentEventBus::head`]). Not the log revision alone: a
+/// reading can hold its sequence before it is logged, and must not count as newer than a cursor
+/// taken before the send.
+fn cursor_now(bus: &AgentEventBus) -> u64 {
+    bus.head()
+}
+
+/// Whether any reading still in the log after `cursor` starts a turn for `session_id`.
+///
+/// `wait_for` hands back only the newest matching reading, so a Working that an Idle followed
+/// before the wait looked would otherwise be skipped.
+fn started_in_log(bus: &AgentEventBus, session_id: &str, cursor: u64, pre: &PreSend) -> bool {
+    match bus.replay(cursor) {
+        AgentReplay::Events { events, .. } => events
+            .iter()
+            .any(|observation| starts_turn(observation, session_id, cursor, pre)),
+        AgentReplay::Gap { snapshot, .. } => snapshot
+            .iter()
+            .any(|observation| starts_turn(observation, session_id, cursor, pre)),
+    }
+}
+
+/// Send `text` once through the existing Send handler, then wait up to `deadline` for the pane
+/// to start a turn. Never retries the send.
+pub async fn send_confirmed<B: AgentDeliveryBackend + ?Sized>(
+    backend: &B,
+    session_id: &str,
+    text: String,
+    request_id: String,
+    deadline: Duration,
+) -> SendOutcome {
+    let bus = backend.agent_events();
+    // Before the send, so a reading the send causes is always newer than the cursor.
+    let mut cursor = cursor_now(&bus);
+    let pre = PreSend::of(&bus, session_id);
+    let op = AgentControlOp::Send {
+        session_id: session_id.to_string(),
+        text,
+        request_id: Some(request_id),
+    };
+    if let Err(error) = backend.handle(op).await {
+        return refusal_outcome(&error);
+    }
+
+    let until = tokio::time::Instant::now() + deadline;
+    loop {
+        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match events::wait_for(&bus, session_id, "any", cursor, None, remaining).await {
+            None => break,
+            Some(WaitHit::Observation(observation)) => {
+                if starts_turn(&observation, session_id, cursor, &pre)
+                    || started_in_log(&bus, session_id, cursor, &pre)
+                {
+                    return SendOutcome::Started;
+                }
+                cursor = cursor.max(observation.sequence);
+            }
+            Some(WaitHit::Gap {
+                snapshot,
+                after_sequence,
+            }) => {
+                // The cursor fell out of the log. The latest reading per session still counts
+                // when it is newer than the cursor; otherwise keep waiting from the log head.
+                if snapshot
+                    .iter()
+                    .any(|observation| starts_turn(observation, session_id, cursor, &pre))
+                {
+                    return SendOutcome::Started;
+                }
+                cursor = cursor.max(after_sequence);
+            }
+        }
+    }
+    SendOutcome::Uncertain {
+        code: TURN_NOT_OBSERVED.to_string(),
+    }
+}
+
+/// Code for a turn start that cannot be attributed to the delivered request: other input
+/// reached the pane after the send's cursor (another request, a phone chat message, a person
+/// typing), so the start may be theirs.
+pub const FOREIGN_INPUT: &str = "FOREIGN_INPUT";
+
+/// What a delivery learned once its bytes were typed. A refusal (nothing typed) and an
+/// unknown outcome are errors of the send itself, exactly as for a plain send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "stage",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum DeliveryReport {
+    /// The pane started a turn that only this request can have caused. `run_id` names the
+    /// observer reading that started it ([`ferryx_hub_proto::agent_control::pty_run_id`]).
+    Started {
+        request_id: String,
+        session_id: String,
+        run_id: String,
+    },
+    /// The bytes were typed but no start attributable to this request was seen. Never resend.
+    Accepted {
+        request_id: String,
+        session_id: String,
+        code: String,
+    },
+    /// Nothing was typed: the pane was not observed ready (idle, with no prompt) before the
+    /// send, so its next turn start could not be attributed to this request.
+    NotReady {
+        request_id: String,
+        session_id: String,
+        code: String,
+        /// What the pane was doing instead, in words (its latest reading). Absent from older
+        /// daemons' replies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+/// How long an input stays able to start a turn the observer has not published yet: the
+/// observer's trailing debounce plus its quiet timer (`daemon::agent_observer::ObserverTiming`).
+pub fn input_settle_horizon() -> Duration {
+    let timing = crate::observer_timing::ObserverTiming::default();
+    timing.debounce + timing.quiet
+}
+
+/// Whether the latest reading of `session_id` is idle with no prompt AND covers the newest
+/// input that reached the pane: no turn is running, so the pane's next turn start can be
+/// attributed to what is typed now. A pane without readings (a fresh pane still booting) is
+/// not ready.
+///
+/// Readings trail the pane by the observer's debounce and quiet timer, so an idle reading
+/// alone can be stale: input of another request (a phone chat message, an agent-control Send,
+/// raw keys) written just before may have started a turn the observer has not published. The
+/// pane counts as ready only when its idle reading was allocated after that input's mark and
+/// the input is older than the observer's settle horizon
+/// ([`AgentEventBus::input_observed`]). The send queue drains a pane on the edge into this state.
+pub fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
+    bus.latest(session_id).is_some_and(|observation| {
+        observation.state == AgentControlState::Idle
+            && observation.prompt_id.is_none()
+            && bus.input_observed(session_id, observation.sequence, input_settle_horizon())
+    })
+}
+
+/// Waits up to `deadline` for `session_id` to be observed ready. It subscribes before it reads
+/// the latest reading, so a reading published in between is never missed, and it also wakes
+/// when the newest input of the pane passes the observer's settle horizon.
+pub async fn wait_until_ready(bus: &AgentEventBus, session_id: &str, deadline: Duration) -> bool {
+    let mut receiver = bus.subscribe();
+    let until = tokio::time::Instant::now() + deadline;
+    loop {
+        if pane_ready(bus, session_id) {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        let wake = bus
+            .input_settles_at(session_id, input_settle_horizon())
+            .filter(|at| *at > now)
+            .map_or(until, |at| at.min(until));
+        if let Ok(Err(broadcast::error::RecvError::Closed)) =
+            tokio::time::timeout_at(wake, receiver.recv()).await
+        {
+            return pane_ready(bus, session_id);
+        }
+    }
+}
+
+fn not_ready(bus: &AgentEventBus, request_id: String, session_id: &str) -> DeliveryReport {
+    DeliveryReport::NotReady {
+        request_id,
+        session_id: session_id.to_string(),
+        code: ferryx_hub_proto::agent_control::PANE_NOT_READY.to_string(),
+        message: Some(not_ready_message(bus.latest(session_id).as_ref())),
+    }
+}
+
+/// Why a pane was not ready, from its latest reading: the words a refusal carries to the hub.
+fn not_ready_message(latest: Option<&AgentObservation>) -> String {
+    let Some(observation) = latest else {
+        return "the pane has no observer reading yet (still starting)".to_string();
+    };
+    let state = serde_json::to_value(observation.state)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", observation.state));
+    match (&observation.prompt_id, &observation.kind) {
+        (Some(prompt), Some(kind)) => {
+            format!("the pane is {state} on an open {kind} prompt ({prompt})")
+        }
+        (Some(prompt), None) => format!("the pane is {state} on an open prompt ({prompt})"),
+        (None, _) if observation.state == AgentControlState::Idle => {
+            "the pane reads idle but newer input to it is not settled yet".to_string()
+        }
+        (None, _) => format!("the pane is {state}, not idle"),
+    }
+}
+
+/// The earliest reading after `after` that starts a turn for `session_id`.
+fn first_start(
+    readings: impl IntoIterator<Item = AgentObservation>,
+    session_id: &str,
+    after: u64,
+    pre: &PreSend,
+) -> Option<AgentObservation> {
+    readings
+        .into_iter()
+        .filter(|observation| starts_turn(observation, session_id, after, pre))
+        .min_by_key(|observation| observation.sequence)
+}
+
+fn logged_start(
+    bus: &AgentEventBus,
+    session_id: &str,
+    after: u64,
+    pre: &PreSend,
+) -> Option<AgentObservation> {
+    match bus.replay(after) {
+        AgentReplay::Events { events, .. } => first_start(events, session_id, after, pre),
+        AgentReplay::Gap { snapshot, .. } => first_start(snapshot, session_id, after, pre),
+    }
+}
+
+/// Type `text` once into `session_id`, then attribute the pane's next turn start to
+/// `request_id` only when the cause cannot be anything else.
+///
+/// Nothing is typed unless the pane is observed ready: its latest reading idle with no prompt,
+/// newer than the pane's newest input and taken once that input is older than the observer's
+/// settle horizon, waited for up to [`PANE_READY_WAIT`] (subscribe first) and checked again
+/// under the pane's input step after the blocked-prompt probe, right before the first byte.
+/// Otherwise the report is [`DeliveryReport::NotReady`]. A busy pane's next reading belongs to
+/// its running turn, a fresh pane's to its boot, and a pane whose newest input is not yet
+/// covered by an idle reading may be starting that input's turn, so none can carry this
+/// request's start.
+///
+/// The observer cursor and the input cursor are both taken BEFORE the send (subscribe before
+/// trigger). A start is a reading of this session newer than that cursor that is Working,
+/// Blocked or carries a prompt. It is attributed only when no other input reached this pane
+/// since the cursor ([`AgentEventBus::foreign_input_since`]): every writer marks the ledger
+/// right before its bytes go out, the input queue's writer with its request id (another
+/// request, a phone chat message) and each raw write path without one (a person typing or
+/// pasting). Activity of another session, or of this pane caused by someone else, never starts
+/// this request's run. Its run id names the start reading and this daemon's observer epoch.
+/// Never retries the send.
+///
+/// Known limit: activity the agent starts on its own between the cursor and the Enter (a hook,
+/// a background notification) carries no input mark and is still attributed to this request;
+/// so is the turn of an earlier input whose agent showed an idle screen after that input and
+/// then stayed silent for the whole settle horizon before it started.
+pub async fn deliver<B: AgentDeliveryBackend + ?Sized>(
+    backend: &B,
+    session_id: &str,
+    text: String,
+    request_id: String,
+    deadline: Duration,
+    authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
+) -> Result<DeliveryReport, ScopeError> {
+    let bus = backend.agent_events();
+    if !wait_until_ready(&bus, session_id, PANE_READY_WAIT).await {
+        return Ok(not_ready(&bus, request_id, session_id));
+    }
+    let origin = cursor_now(&bus);
+    let inputs = bus.input_cursor();
+    let pre = PreSend::of(&bus, session_id);
+    // Asked again under the pane's input step: input queued ahead of this one may have started
+    // a turn while it waited.
+    let unready = Arc::new(AtomicBool::new(false));
+    let ready: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let bus = Arc::clone(&bus);
+        let session_id = session_id.to_string();
+        let unready = Arc::clone(&unready);
+        Arc::new(move || {
+            let ready = pane_ready(&bus, &session_id);
+            unready.store(!ready, Ordering::SeqCst);
+            ready
+        })
+    };
+    match backend
+        .send_text(
+            session_id.to_string(),
+            text,
+            Some(request_id.clone()),
+            authorize,
+            Some(ready),
+        )
+        .await
+    {
+        Ok(_) => {}
+        // Refused under the step because the pane was no longer ready: nothing was typed.
+        Err(error)
+            if error.code == ScopeErrorCode::ControlConflict && unready.load(Ordering::SeqCst) =>
+        {
+            return Ok(not_ready(&bus, request_id, session_id));
+        }
+        Err(error) => return Err(error),
+    }
+
+    let attribute = |observation: &AgentObservation| {
+        if bus.foreign_input_since(session_id, inputs, &request_id) {
+            DeliveryReport::Accepted {
+                request_id: request_id.clone(),
+                session_id: session_id.to_string(),
+                code: FOREIGN_INPUT.to_string(),
+            }
+        } else {
+            DeliveryReport::Started {
+                request_id: request_id.clone(),
+                session_id: session_id.to_string(),
+                run_id: ferryx_hub_proto::agent_control::pty_run_id(
+                    session_id,
+                    bus.instance(),
+                    observation.sequence,
+                ),
+            }
+        }
+    };
+    let mut cursor = origin;
+    let until = tokio::time::Instant::now() + deadline;
+    loop {
+        // Every reading since the send, including one published while the bytes were typed.
+        if let Some(start) = logged_start(&bus, session_id, origin, &pre) {
+            return Ok(attribute(&start));
+        }
+        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match events::wait_for(&bus, session_id, "any", cursor, None, remaining).await {
+            None => break,
+            Some(WaitHit::Observation(observation)) => {
+                if starts_turn(&observation, session_id, origin, &pre) {
+                    return Ok(attribute(&observation));
+                }
+                cursor = cursor.max(observation.sequence);
+            }
+            Some(WaitHit::Gap {
+                snapshot,
+                after_sequence,
+            }) => {
+                if let Some(start) = first_start(snapshot, session_id, origin, &pre) {
+                    return Ok(attribute(&start));
+                }
+                cursor = cursor.max(after_sequence);
+            }
+        }
+    }
+    Ok(DeliveryReport::Accepted {
+        request_id,
+        session_id: session_id.to_string(),
+        code: TURN_NOT_OBSERVED.to_string(),
+    })
+}
+
+/// Code for a delivery the target answered as typed but without a readable start receipt.
+pub const START_RECEIPT_MISSING: &str = "START_RECEIPT_MISSING";
+
+/// The hub's view of one delivery on this machine: a start receipt, a typed send without one,
+/// a pane that was not ready (nothing typed), or the send's own failure. A failure is a
+/// refusal only for a code that proves nothing was typed
+/// ([`ferryx_hub_proto::agent_control::Delivery::from_error_code`]); any other is uncertain.
+pub fn hub_delivery(
+    result: Result<DeliveryReport, ScopeError>,
+) -> ferryx_hub_proto::agent_control::Delivery {
+    use ferryx_hub_proto::agent_control::{Delivery, StartReceipt};
+    match result {
+        Ok(DeliveryReport::Started {
+            request_id,
+            session_id,
+            run_id,
+        }) => Delivery::Started(StartReceipt {
+            request_id,
+            session_id,
+            run_id,
+        }),
+        Ok(DeliveryReport::Accepted { code, .. }) => Delivery::Uncertain {
+            accepted: true,
+            code,
+        },
+        Ok(DeliveryReport::NotReady { code, message, .. }) => {
+            Delivery::from_error(Some(code.as_str()), message.as_deref())
+        }
+        Err(error) => Delivery::from_error(
+            Some(wire_code(error.code).as_str()),
+            Some(error.message.as_str()),
+        ),
+    }
+}
+
+/// The hub's view of a successful `Deliver` reply (`{delivery}`) from a paired host. The send
+/// was typed, so a reply without a readable report is accepted without a start, never a start.
+pub fn hub_delivery_from_reply(
+    result: &serde_json::Value,
+) -> ferryx_hub_proto::agent_control::Delivery {
+    match result
+        .get("delivery")
+        .cloned()
+        .map(serde_json::from_value::<DeliveryReport>)
+    {
+        Some(Ok(report)) => hub_delivery(Ok(report)),
+        _ => ferryx_hub_proto::agent_control::Delivery::Uncertain {
+            accepted: true,
+            code: START_RECEIPT_MISSING.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AgentStateSource, AgentTier};
+
+    fn not_ready_report(
+        session_id: &str,
+        request_id: &str,
+        message: Option<&str>,
+    ) -> DeliveryReport {
+        DeliveryReport::NotReady {
+            request_id: request_id.into(),
+            session_id: session_id.into(),
+            code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into(),
+            message: message.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn scope_codes_map_to_their_wire_strings() {
+        assert_eq!(
+            wire_code(ScopeErrorCode::ControlConflict),
+            "CONTROL_CONFLICT"
+        );
+        assert_eq!(
+            wire_code(ScopeErrorCode::OperationOutcomeUnknown),
+            "OPERATION_OUTCOME_UNKNOWN"
+        );
+    }
+
+    fn scope(code: ScopeErrorCode) -> ScopeError {
+        ScopeError {
+            code,
+            message: "x".into(),
+            retryable: false,
+            details: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn delivery_reports_map_to_hub_stages() {
+        use ferryx_hub_proto::agent_control::{Delivery, StartReceipt};
+        let started = DeliveryReport::Started {
+            request_id: "sv-1".into(),
+            session_id: "pane".into(),
+            run_id: "pty:pane:e1:4".into(),
+        };
+        let wire = serde_json::to_value(&started).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"stage": "started", "requestId": "sv-1", "sessionId": "pane", "runId": "pty:pane:e1:4"})
+        );
+        assert_eq!(
+            hub_delivery_from_reply(&serde_json::json!({ "delivery": wire })),
+            Delivery::Started(StartReceipt {
+                request_id: "sv-1".into(),
+                session_id: "pane".into(),
+                run_id: "pty:pane:e1:4".into(),
+            })
+        );
+        // A typed send without a readable receipt is never a start.
+        for reply in [
+            serde_json::json!({}),
+            serde_json::json!({"delivery": {"stage": "started"}}),
+        ] {
+            assert_eq!(
+                hub_delivery_from_reply(&reply),
+                Delivery::Uncertain {
+                    accepted: true,
+                    code: START_RECEIPT_MISSING.into()
+                }
+            );
+        }
+        assert_eq!(
+            hub_delivery(Ok(DeliveryReport::Accepted {
+                request_id: "sv-1".into(),
+                session_id: "pane".into(),
+                code: FOREIGN_INPUT.into(),
+            })),
+            Delivery::Uncertain {
+                accepted: true,
+                code: FOREIGN_INPUT.into()
+            }
+        );
+        assert_eq!(
+            hub_delivery(Err(scope(ScopeErrorCode::ControlConflict))),
+            Delivery::Refused {
+                code: "CONTROL_CONFLICT".into()
+            }
+        );
+        assert_eq!(
+            hub_delivery(Err(scope(ScopeErrorCode::OperationOutcomeUnknown))),
+            Delivery::Uncertain {
+                accepted: false,
+                code: "OPERATION_OUTCOME_UNKNOWN".into()
+            }
+        );
+        // A pane that was not ready typed nothing: released and held.
+        let not_ready = serde_json::to_value(not_ready_report("pane", "sv-1", None)).unwrap();
+        assert_eq!(
+            not_ready,
+            serde_json::json!({"stage": "notReady", "requestId": "sv-1", "sessionId": "pane", "code": "PANE_NOT_READY"})
+        );
+        assert_eq!(
+            hub_delivery_from_reply(&serde_json::json!({ "delivery": not_ready })),
+            Delivery::Refused {
+                code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into()
+            }
+        );
+        // A failure that can follow a write is never a refusal.
+        assert_eq!(
+            hub_delivery(Err(scope(ScopeErrorCode::Timeout))),
+            Delivery::Uncertain {
+                accepted: false,
+                code: "TIMEOUT".into()
+            }
+        );
+    }
+
+    // A refusal keeps the daemon's own words: the hub can log and show why the pane refused
+    // (a trust menu, a busy pane), where it used to store only CONTROL_CONFLICT.
+    #[test]
+    fn a_refusal_keeps_its_message_across_the_reply() {
+        use ferryx_hub_proto::agent_control::Delivery;
+        let mut refusal = scope(ScopeErrorCode::ControlConflict);
+        refusal.message = "the pane holds a blocked prompt: Accessing workspace".into();
+        let refused = hub_delivery(Err(refusal));
+        assert_eq!(
+            refused.refusal_message(),
+            Some("the pane holds a blocked prompt: Accessing workspace")
+        );
+        let report = DeliveryReport::NotReady {
+            request_id: "sv-1".into(),
+            session_id: "pane".into(),
+            code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into(),
+            message: Some("the pane is blocked on an open menu prompt (p-1)".into()),
+        };
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire["message"],
+            "the pane is blocked on an open menu prompt (p-1)"
+        );
+        let delivery = hub_delivery_from_reply(&serde_json::json!({ "delivery": wire }));
+        assert_eq!(
+            delivery,
+            Delivery::Refused {
+                code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into()
+            }
+        );
+        assert_eq!(
+            delivery.refusal_message(),
+            Some("the pane is blocked on an open menu prompt (p-1)")
+        );
+        // An older daemon's reply has no message and still reads.
+        let old = serde_json::json!({"stage": "notReady", "requestId": "sv-1", "sessionId": "pane", "code": "PANE_NOT_READY"});
+        assert_eq!(
+            hub_delivery_from_reply(&serde_json::json!({ "delivery": old })).refusal_message(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_not_ready_pane_says_what_it_was_doing() {
+        assert_eq!(
+            not_ready_message(None),
+            "the pane has no observer reading yet (still starting)"
+        );
+        let mut reading = AgentObservation {
+            sequence: 3,
+            session_id: "pane".into(),
+            state: AgentControlState::Blocked,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: Some("p-1".into()),
+            kind: Some("menu".into()),
+            screen_revision: None,
+            state_since_ms: None,
+            screen_changed_at_ms: None,
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        };
+        assert_eq!(
+            not_ready_message(Some(&reading)),
+            "the pane is blocked on an open menu prompt (p-1)"
+        );
+        reading.prompt_id = None;
+        assert_eq!(
+            not_ready_message(Some(&reading)),
+            "the pane is blocked, not idle"
+        );
+        reading.state = AgentControlState::Idle;
+        assert_eq!(
+            not_ready_message(Some(&reading)),
+            "the pane reads idle but newer input to it is not settled yet"
+        );
+    }
+}

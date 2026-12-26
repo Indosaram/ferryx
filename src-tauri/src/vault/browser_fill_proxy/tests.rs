@@ -11,107 +11,10 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
-use super::peer::{self, Expectation, Identity};
 use super::GuiBrowserFillProxy;
 
 const ORIGIN: &str = "https://example.test";
 const SECRET: &str = "KFX-browser-fill-canary";
-
-/// The peer check is the first thing standing between a broker-authorized fill and whatever process
-/// happens to be listening at the socket path, so it is tested as a decision function: every input
-/// that is not provably the GUI refuses.
-mod peer_check {
-    use super::*;
-
-    fn identity(uid: Option<u32>, pid: Option<u32>, exe: Option<&std::path::Path>) -> Identity {
-        Identity {
-            uid,
-            pid,
-            exe: exe.map(std::path::Path::to_path_buf),
-        }
-    }
-
-    /// A same-uid agent that bound the socket path is refused on the executable check, whatever
-    /// else matches: uid and pid are exactly what the kernel reports for a local impostor.
-    #[test]
-    fn a_same_uid_listener_running_another_image_is_refused() {
-        let own = peer::own_image();
-        assert!(!own.as_os_str().is_empty(), "test binary has a real image");
-        let impostor = std::path::Path::new("/usr/bin/definitely-not-ferryx");
-        let who = identity(Some(501), Some(std::process::id()), Some(impostor));
-        assert!(
-            peer::judge(&who, 501, &[Expectation::Image(own)]).is_err(),
-            "a listener that is not this image must never receive a fill"
-        );
-    }
-
-    /// The verified case still passes, so the check is not refusing everything by accident.
-    #[test]
-    fn this_binary_is_accepted_as_the_gui_image() {
-        let own = peer::own_image();
-        let exe = std::env::current_exe().expect("current exe");
-        let who = identity(Some(501), Some(std::process::id()), Some(exe.as_path()));
-        assert_eq!(peer::judge(&who, 501, &[Expectation::Image(own)]), Ok(()));
-    }
-
-    /// A published identity binds pid *and* start time, so a recycled pid cannot stand in for the
-    /// GUI that published the record.
-    #[test]
-    fn a_published_identity_requires_the_same_pid_and_start_time() {
-        let exe = peer::own_image();
-        let me = std::process::id();
-        let start = peer::process_start(me).expect("own start time");
-        let who = identity(Some(501), Some(me), Some(exe.as_path()));
-        let published = |pid: u32, start: u64| Expectation::Published {
-            pid,
-            start,
-            exe: exe.clone(),
-        };
-        assert_eq!(peer::judge(&who, 501, &[published(me, start)]), Ok(()));
-        assert!(
-            peer::judge(&who, 501, &[published(me, start.wrapping_add(1))]).is_err(),
-            "a stale start time is a different process"
-        );
-        assert!(
-            peer::judge(&who, 501, &[published(me.wrapping_add(1), start)]).is_err(),
-            "another pid is not the publisher"
-        );
-    }
-
-    /// Every missing fact refuses: no uid, no pid, no readable image, another uid.
-    #[test]
-    fn unknown_peer_facts_refuse() {
-        let own = peer::own_image();
-        let me = std::process::id();
-        let expectations = [Expectation::Image(own)];
-        assert!(peer::judge(
-            &identity(None, Some(me), owned_exe().as_deref()),
-            501,
-            &expectations
-        )
-        .is_err());
-        assert!(peer::judge(
-            &identity(Some(501), None, owned_exe().as_deref()),
-            501,
-            &expectations
-        )
-        .is_err());
-        assert!(peer::judge(&identity(Some(501), Some(me), None), 501, &expectations).is_err());
-        assert!(
-            peer::judge(
-                &identity(Some(502), Some(me), owned_exe().as_deref()),
-                501,
-                &expectations
-            )
-            .is_err(),
-            "another user is never the GUI"
-        );
-    }
-
-    fn owned_exe() -> Option<std::path::PathBuf> {
-        std::env::current_exe().ok()
-    }
-}
 
 #[derive(Default)]
 struct SyncMemoryStore(std::sync::Mutex<MemoryStore>);

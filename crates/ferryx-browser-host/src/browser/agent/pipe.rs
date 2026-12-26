@@ -1,0 +1,1651 @@
+//! `ferryx browser pipe`: a persistent NDJSON automation channel on stdin/stdout.
+//!
+//! One request per line, snake_case keys: `{"id":1,"op":"observe","tab_id":"<id>"}`. Each
+//! request is answered with one line `{"id":..,"ok":true,"result":..}` or
+//! `{"id":..,"ok":false,"error":{"code","message","details"?}}`, strictly in request order.
+//! Frames are bounded ([`MAX_FRAME_BYTES`]); a malformed or oversized frame is answered with a
+//! typed error and the next frame is still served. Stdout carries frames only; diagnostics go
+//! to stderr. EOF on stdin ends the pipe cleanly.
+//!
+//! The pipe holds no policy of its own: every op becomes the same `BrowserCliRequest` (or
+//! controller sub-protocol request) a `ferryx browser <cmd>` call sends, carrying the paired
+//! controller credential, and the running app admits it on the one CLI authority path.
+//! The MCP adapter (`ferryx::browser::agent::mcp`) shares the framing, translation and transport here.
+
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+use super::catalog::GrantScope;
+use super::protocol::BROWSER_CLI_REQUEST_INVALID;
+use super::wire::{AgentRequest, AgentResponse};
+use crate::browser::model::{
+    BrowserAutomationAction, BrowserAutomationRequest, BrowserWaitCondition,
+};
+use crate::browser_cli::{BrowserCliRequest, BrowserCliResponse, ControllerAuth};
+
+/// Largest accepted frame, matching the app's per-request limit.
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Ops the pipe understands, named in its protocol errors.
+pub const PIPE_OPS: &str =
+    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, read, lease, lease_release, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, network, network_body, viewport_set, viewport_reset, grant, request_capability, await, identify, tab_new, cookies_write, storage_write, dialog_policy, download_start, download_cancel, highlight, wait_function, state_export, state_import, extensions";
+
+/// A frame that could not be read as a request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FrameError {
+    #[error("frame exceeds the maximum of {max} bytes")]
+    TooLarge { max: usize },
+    #[error("frame is not valid JSON: {0}")]
+    Malformed(String),
+}
+
+impl FrameError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::TooLarge { .. } => "PIPE_FRAME_TOO_LARGE",
+            Self::Malformed(_) => "PIPE_FRAME_MALFORMED",
+        }
+    }
+}
+
+/// Reads one newline-terminated frame of at most `max` bytes. An oversized line is drained to
+/// its end (never buffered) so the next frame starts cleanly. `Ok(None)` is EOF.
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<Option<Result<Vec<u8>, FrameError>>> {
+    let mut frame = Vec::new();
+    let mut oversized = false;
+    let mut seen = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !seen {
+                return Ok(None);
+            }
+            break;
+        }
+        seen = true;
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let line_end = newline.unwrap_or(available.len());
+        if !oversized {
+            if frame.len() + line_end > max {
+                oversized = true;
+                frame = Vec::new();
+            } else {
+                frame.extend_from_slice(&available[..line_end]);
+            }
+        }
+        reader.consume(newline.map_or(line_end, |index| index + 1));
+        if newline.is_some() {
+            break;
+        }
+    }
+    if oversized {
+        return Ok(Some(Err(FrameError::TooLarge { max })));
+    }
+    if frame.last() == Some(&b'\r') {
+        frame.pop();
+    }
+    Ok(Some(Ok(frame)))
+}
+
+/// The parsed frames of `reader` until EOF; blank lines are skipped. The reader lives in the
+/// stream's state, so dropping a pending `next()` (a `select!` branch that lost) loses nothing.
+pub fn frames<R>(
+    reader: R,
+    max: usize,
+) -> impl futures_util::Stream<Item = std::io::Result<Result<Value, FrameError>>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    futures_util::stream::unfold(reader, move |mut reader| async move {
+        loop {
+            let parsed = match read_frame(&mut reader, max).await {
+                Ok(None) => return None,
+                Err(error) => return Some((Err(error), reader)),
+                Ok(Some(Ok(bytes))) if bytes.iter().all(u8::is_ascii_whitespace) => continue,
+                Ok(Some(Ok(bytes))) => serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|error| FrameError::Malformed(error.to_string())),
+                Ok(Some(Err(error))) => Err(error),
+            };
+            return Some((Ok(parsed), reader));
+        }
+    })
+}
+
+/// Writes one response line and flushes it.
+pub async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &Value,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(response).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    writer.write_all(&line).await?;
+    writer.flush().await
+}
+
+/// Serves frames from `reader` until EOF. Each frame is answered (when `handle` returns a
+/// response) before the next is read, so responses keep request order. Blank lines are skipped.
+pub async fn serve<R, W, F, Fut>(
+    reader: R,
+    mut writer: W,
+    max: usize,
+    mut handle: F,
+) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnMut(Result<Value, FrameError>) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    use futures_util::StreamExt as _;
+    let mut frames = std::pin::pin!(frames(reader, max));
+    while let Some(frame) = frames.next().await {
+        if let Some(response) = handle(frame?).await {
+            write_response(&mut writer, &response).await?;
+        }
+    }
+    Ok(())
+}
+
+/// How the adapters reach the running app. Production uses [`SocketTransport`].
+pub trait Transport {
+    async fn browser(&self, request: BrowserCliRequest) -> Result<BrowserCliResponse, String>;
+    async fn agent(&self, request: AgentRequest) -> Result<AgentResponse, String>;
+    /// A fresh `<data>/agent-screenshots/<controller>/<uuid>.png` for a screenshot that names
+    /// no path; the app admits that directory without an approval.
+    fn screenshot_path(&self) -> Result<String, String>;
+}
+
+/// Sends requests over the browser CLI socket as the selected paired controller
+/// (`--controller`/`FERRYX_BROWSER_CONTROLLER`, else the default selection).
+///
+/// While it is in use it holds the controller's presence with the app (one connection for the
+/// adapter's lifetime), so the app knows when this process ends.
+pub struct SocketTransport {
+    controller: Option<String>,
+    presence: std::sync::Mutex<Option<(String, tokio::task::JoinHandle<()>)>>,
+}
+
+impl SocketTransport {
+    pub fn new(controller: Option<String>) -> Self {
+        Self {
+            controller,
+            presence: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Read per request, so a pairing or revocation made while the adapter runs takes effect.
+    fn auth(&self) -> Result<Option<ControllerAuth>, String> {
+        let auth = match super::client::store_dir() {
+            Some(dir) => super::client::load_auth(&dir, self.controller.as_deref()),
+            None => Ok(None),
+        }?;
+        if let Some(auth) = &auth {
+            self.attend(auth);
+        }
+        Ok(auth)
+    }
+
+    /// Holds presence for `auth`'s controller, replacing one held for another controller. The
+    /// holder retries registration until the process ends, so a transport whose holder is gone
+    /// is only possible before its first request or after an abort; either way the next
+    /// request re-arms it, and one transient failure at startup cannot leave the adapter
+    /// unannounced for its whole lifetime (F3 r3b, todo 76).
+    fn attend(&self, auth: &ControllerAuth) {
+        let mut presence = self
+            .presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if presence
+            .as_ref()
+            .is_some_and(|(id, held)| *id == auth.id && !held.is_finished())
+        {
+            return;
+        }
+        if let Some((_, previous)) = presence.take() {
+            previous.abort();
+        }
+        let task =
+            ferryx_foundation::task::spawn(crate::browser_cli::hold_agent_presence(auth.clone()));
+        *presence = Some((auth.id.clone(), task));
+    }
+}
+
+impl Drop for SocketTransport {
+    fn drop(&mut self) {
+        let presence = self
+            .presence
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, held)) = presence.take() {
+            held.abort();
+        }
+    }
+}
+
+impl Transport for SocketTransport {
+    async fn browser(&self, request: BrowserCliRequest) -> Result<BrowserCliResponse, String> {
+        let auth = self.auth()?;
+        crate::browser_cli::send_browser_cli_request_as(request, auth)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn agent(&self, request: AgentRequest) -> Result<AgentResponse, String> {
+        let auth = self.auth()?;
+        crate::browser_cli::send_agent_request(auth, request).await
+    }
+
+    fn screenshot_path(&self) -> Result<String, String> {
+        let auth = self.auth()?;
+        super::authority::new_agent_screenshot_path(auth.as_ref().map(|auth| auth.id.as_str()))
+    }
+}
+
+/// One adapter call, already in the app's request vocabulary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    Browser(BrowserCliRequest),
+    Agent(AgentRequest),
+    /// One tab's state, read from the listing the controller may see (a missing or hidden
+    /// tab is `BROWSER_NOT_FOUND`).
+    TabState(String),
+    /// A screenshot; without `out_path` it goes to the controller's agent screenshot directory.
+    Screenshot {
+        browser_id: String,
+        out_path: Option<String>,
+    },
+}
+
+/// A refused or failed call: the app's `{code,message,details}` or a local translation error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallError {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl CallError {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            details: None,
+        }
+    }
+}
+
+fn invalid(message: impl Into<String>) -> CallError {
+    CallError::new(BROWSER_CLI_REQUEST_INVALID, message)
+}
+
+fn optional_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, CallError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(invalid(format!("`{key}` must be a string"))),
+    }
+}
+
+fn required_string(args: &Map<String, Value>, key: &str) -> Result<String, CallError> {
+    optional_string(args, key)?.ok_or_else(|| invalid(format!("missing `{key}`")))
+}
+
+fn optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, CallError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn optional_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>, CallError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`{key}` must be an unsigned integer"))),
+    }
+}
+
+/// Exactly one of `tab_id` or `index` (the tab's position in `list` order).
+fn tab_or_index(args: &Map<String, Value>) -> Result<(Option<String>, Option<usize>), CallError> {
+    let index = match args.get("index") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| invalid("`index` must be an unsigned integer"))?,
+        ),
+    };
+    match (optional_string(args, "tab_id")?, index) {
+        (Some(_), Some(_)) | (None, None) => {
+            Err(invalid("pass exactly one of `tab_id` or `index`"))
+        }
+        (tab_id, None) => Ok((tab_id, None)),
+        (None, index) => Ok((None, index)),
+    }
+}
+
+fn tab_id(args: &Map<String, Value>) -> Result<String, CallError> {
+    match optional_string(args, "tab_id")? {
+        Some(id) => Ok(id),
+        None => optional_string(args, "browser_id")?.ok_or_else(|| invalid("missing `tab_id`")),
+    }
+}
+
+fn wait_condition(value: &Value, key: &str) -> Result<BrowserWaitCondition, CallError> {
+    serde_json::from_value(value.clone())
+        .map_err(|error| invalid(format!("invalid `{key}`: {error}")))
+}
+
+/// `action:{kind, ref?, ...}` in the pipe's snake_case shape to the typed act action.
+fn act_action(action: &Map<String, Value>) -> Result<BrowserAutomationAction, CallError> {
+    let kind = action
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("`action.kind` must be a string"))?;
+    let kind = match kind {
+        "scroll_into_view" | "scroll-into-view" => "scrollIntoView",
+        other => other,
+    };
+    let mut shaped: Map<String, Value> = action
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "kind" | "ref"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    shaped.insert("type".into(), Value::from(kind));
+    if let Some(reference) = action.get("ref") {
+        shaped.insert("reference".into(), reference.clone());
+    }
+    serde_json::from_value(Value::Object(shaped))
+        .map_err(|error| invalid(format!("invalid `action`: {error}")))
+}
+
+/// Maps one op and its arguments to the request the CLI would send. Nothing is sent here, so
+/// an op this build does not advertise is refused before any dispatch.
+pub fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, CallError> {
+    use BrowserCliRequest as R;
+    let request = match op {
+        "list" => R::List,
+        "open" => R::Open {
+            url: required_string(args, "url")?,
+            workspace_id: optional_string(args, "workspace_id")?,
+            worktree_path: optional_string(args, "worktree_path")?,
+        },
+        "observe" => match optional_string(args, "mode")?.as_deref() {
+            None | Some("elements") => R::Snapshot {
+                browser_id: tab_id(args)?,
+            },
+            Some("text") => R::SnapshotText {
+                browser_id: tab_id(args)?,
+                max_chars: match args.get("max_chars") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_u64()
+                            .and_then(|chars| u32::try_from(chars).ok())
+                            .ok_or_else(|| invalid("`max_chars` must be an unsigned integer"))?,
+                    ),
+                },
+            },
+            Some(_) => return Err(invalid("`mode` must be `elements` or `text`")),
+        },
+        "act" => {
+            let generation = args
+                .get("generation")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid("`generation` must be an unsigned integer"))?;
+            let action = args
+                .get("action")
+                .and_then(Value::as_object)
+                .ok_or_else(|| invalid("`action` must be an object"))?;
+            let postcondition = match args.get("postcondition") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(wait_condition(value, "postcondition")?),
+            };
+            R::Act {
+                request: BrowserAutomationRequest {
+                    browser_id: tab_id(args)?,
+                    generation,
+                    action: act_action(action)?,
+                    postcondition,
+                },
+            }
+        }
+        "navigate" => R::Navigate {
+            browser_id: tab_id(args)?,
+            url: required_string(args, "url")?,
+        },
+        "back" => R::Back {
+            browser_id: tab_id(args)?,
+        },
+        "forward" => R::Forward {
+            browser_id: tab_id(args)?,
+        },
+        "reload" => R::Reload {
+            browser_id: tab_id(args)?,
+        },
+        // A tab index (position in browser_list order) selects the tab the way `browser tab close` does.
+        "close" => match tab_or_index(args)? {
+            (Some(browser_id), None) => R::Close { browser_id },
+            (browser_id, index) => R::TabClose { browser_id, index },
+        },
+        "wait" => {
+            let condition = args
+                .get("condition")
+                .ok_or_else(|| invalid("missing `condition`"))?;
+            R::Wait {
+                browser_id: tab_id(args)?,
+                condition: wait_condition(condition, "condition")?,
+            }
+        }
+        "eval" => R::Eval {
+            browser_id: tab_id(args)?,
+            script: required_string(args, "script")?,
+        },
+        "read" => {
+            let format = match optional_string(args, "format")?.as_deref() {
+                None | Some("text") => crate::browser_cli::BrowserReadFormat::Text,
+                Some("markdown") => crate::browser_cli::BrowserReadFormat::Markdown,
+                Some("dom") => crate::browser_cli::BrowserReadFormat::Dom,
+                Some(_) => return Err(invalid("`format` must be `text`, `markdown` or `dom`")),
+            };
+            R::Read {
+                browser_id: tab_id(args)?,
+                format: Some(format),
+                max_chars: match args.get("max_chars") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_u64()
+                            .and_then(|chars| u32::try_from(chars).ok())
+                            .ok_or_else(|| invalid("`max_chars` must be an unsigned integer"))?,
+                    ),
+                },
+            }
+        }
+        "lease" => R::TabLease {
+            browser_id: tab_id(args)?,
+            action: "acquire".into(),
+            lease_epoch: None,
+        },
+        "lease_release" => R::TabLease {
+            browser_id: tab_id(args)?,
+            action: "release".into(),
+            lease_epoch: match args.get("lease_epoch") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or_else(|| invalid("`lease_epoch` must be an unsigned integer"))?,
+                ),
+            },
+        },
+        "grant" => {
+            let scopes = match args.get("scopes") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(value) => serde_json::from_value::<Vec<GrantScope>>(value.clone())
+                    .map_err(|error| invalid(format!("invalid `scopes`: {error}")))?,
+            };
+            return Ok(Call::Agent(AgentRequest::Grant {
+                origin: optional_string(args, "origin")?,
+                scopes,
+                tool: optional_string(args, "tool")?,
+                path: optional_string(args, "path")?,
+            }));
+        }
+        "await" => {
+            return Ok(Call::Agent(AgentRequest::Await {
+                approval_id: required_string(args, "approval_id")?,
+            }))
+        }
+        "upload" => {
+            let reference = match optional_string(args, "ref")? {
+                Some(r) => r,
+                None => {
+                    optional_string(args, "reference")?.ok_or_else(|| invalid("missing `ref`"))?
+                }
+            };
+            let generation = match args.get("generation") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or_else(|| invalid("`generation` must be an unsigned integer"))?,
+                ),
+            };
+            R::Upload {
+                browser_id: tab_id(args)?,
+                path: required_string(args, "path")?,
+                reference,
+                generation,
+            }
+        }
+        "native" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_object)
+                .ok_or_else(|| invalid("`action` must be an object"))?;
+            let native_action: crate::browser_cli::BrowserNativeInputAction =
+                serde_json::from_value(Value::Object(action.clone()))
+                    .map_err(|error| invalid(format!("invalid `action`: {error}")))?;
+            R::NativeInput {
+                browser_id: tab_id(args)?,
+                action: native_action,
+            }
+        }
+        "request_help" => R::RequestHelp {
+            browser_id: tab_id(args)?,
+            reason: optional_string(args, "reason")?,
+        },
+        "get_state" => return Ok(Call::TabState(tab_id(args)?)),
+        "console" => R::Console {
+            browser_id: tab_id(args)?,
+            errors_only: optional_bool(args, "errors_only")?,
+            clear: optional_bool(args, "clear")?,
+        },
+        "cookies" => R::Cookies {
+            browser_id: tab_id(args)?,
+            action: "list".into(),
+            name: None,
+            value: None,
+            domain: None,
+            path: None,
+        },
+        "storage" => {
+            let kind = optional_string(args, "kind")?.unwrap_or_else(|| "local".into());
+            if kind != "local" && kind != "session" {
+                return Err(invalid("`kind` must be `local` or `session`"));
+            }
+            R::Storage {
+                browser_id: tab_id(args)?,
+                kind,
+                action: "get".into(),
+                key: optional_string(args, "key")?,
+                value: None,
+                clear_all: None,
+                url: None,
+                domain: None,
+            }
+        }
+        "dialog_list" => R::Dialog {
+            browser_id: tab_id(args)?,
+            action: "list".into(),
+            prompt_text: None,
+            policy: None,
+        },
+        "dialog_respond" => {
+            let action = required_string(args, "action")?;
+            if action != "accept" && action != "dismiss" {
+                return Err(invalid("`action` must be `accept` or `dismiss`"));
+            }
+            R::Dialog {
+                browser_id: tab_id(args)?,
+                action,
+                prompt_text: optional_string(args, "prompt_text")?,
+                policy: None,
+            }
+        }
+        "download_list" => R::Download {
+            browser_id: None,
+            url: None,
+            path: None,
+            id: None,
+            action: "list".into(),
+        },
+        "focus" => R::Focus {
+            browser_id: tab_id(args)?,
+        },
+        "tab_activate" => {
+            let (browser_id, index) = tab_or_index(args)?;
+            R::TabSwitch { browser_id, index }
+        }
+        "screenshot" => {
+            return Ok(Call::Screenshot {
+                browser_id: tab_id(args)?,
+                out_path: optional_string(args, "path")?,
+            })
+        }
+        "network" => R::NetworkList {
+            browser_id: tab_id(args)?,
+            limit: optional_u32(args, "limit")?,
+            clear: optional_bool(args, "clear")?,
+        },
+        "network_body" => R::NetworkBody {
+            browser_id: tab_id(args)?,
+            request_id: required_string(args, "request_id")?,
+            max_bytes: optional_u32(args, "max_bytes")?,
+        },
+        "viewport_set" => R::ViewportSet {
+            browser_id: tab_id(args)?,
+            width: optional_u32(args, "width")?.ok_or_else(|| invalid("missing `width`"))?,
+            height: optional_u32(args, "height")?.ok_or_else(|| invalid("missing `height`"))?,
+            device_scale_factor: match args.get("device_scale_factor") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(scale)) => Some(scale.clone()),
+                Some(_) => return Err(invalid("`device_scale_factor` must be a number")),
+            },
+            mobile: optional_bool(args, "mobile")?,
+            touch: optional_bool(args, "touch")?,
+            user_agent: optional_string(args, "user_agent")?,
+        },
+        "viewport_reset" => R::ViewportReset {
+            browser_id: tab_id(args)?,
+        },
+        "request_capability" => {
+            let tool = required_string(args, "tool")?;
+            // The catalog name (`browser.screenshot`) or its MCP spelling (`browser_screenshot`).
+            let tool = super::catalog::ToolId::ALL
+                .iter()
+                .map(|tool| tool.as_str())
+                .find(|name| *name == tool || name.replace('.', "_") == tool)
+                .map_or(tool.clone(), str::to_string);
+            return Ok(Call::Agent(AgentRequest::Grant {
+                origin: None,
+                scopes: Vec::new(),
+                tool: Some(tool),
+                path: optional_string(args, "path")?,
+            }));
+        }
+        "identify" => R::Identify,
+        "tab_new" => R::TabNew {
+            url: optional_string(args, "url")?,
+            workspace_id: optional_string(args, "workspace_id")?,
+            worktree_path: optional_string(args, "worktree_path")?,
+        },
+        "cookies_write" => {
+            let browser_id = tab_id(args)?;
+            let name = required_string(args, "name")?;
+            match required_string(args, "action")?.as_str() {
+                "set" => R::Cookies {
+                    browser_id,
+                    action: "set".into(),
+                    name: Some(name),
+                    value: Some(required_string(args, "value")?),
+                    domain: optional_string(args, "domain")?,
+                    path: optional_string(args, "path")?,
+                },
+                "clear" | "delete" => R::Cookies {
+                    browser_id,
+                    action: "clear".into(),
+                    name: Some(name),
+                    value: None,
+                    domain: None,
+                    path: None,
+                },
+                _ => return Err(invalid("`action` must be `set` or `clear`")),
+            }
+        }
+        "storage_write" => {
+            let kind = optional_string(args, "kind")?.unwrap_or_else(|| "local".into());
+            if kind != "local" && kind != "session" {
+                return Err(invalid("`kind` must be `local` or `session`"));
+            }
+            let browser_id = tab_id(args)?;
+            match required_string(args, "action")?.as_str() {
+                "set" => R::Storage {
+                    browser_id,
+                    kind,
+                    action: "set".into(),
+                    key: Some(required_string(args, "key")?),
+                    value: Some(required_string(args, "value")?),
+                    clear_all: None,
+                    url: None,
+                    domain: None,
+                },
+                "clear" => {
+                    let key = optional_string(args, "key")?;
+                    let all = optional_bool(args, "all")?.unwrap_or(false);
+                    if all == key.is_some() {
+                        return Err(invalid("storage clear takes either `key` or `all: true`"));
+                    }
+                    R::Storage {
+                        browser_id,
+                        kind,
+                        action: "clear".into(),
+                        key,
+                        value: None,
+                        clear_all: all.then_some(true),
+                        url: optional_string(args, "url")?,
+                        domain: optional_string(args, "domain")?,
+                    }
+                }
+                _ => return Err(invalid("`action` must be `set` or `clear`")),
+            }
+        }
+        "dialog_policy" => {
+            let policy = required_string(args, "policy")?;
+            if policy != "auto-accept" && policy != "auto-dismiss" {
+                return Err(invalid("`policy` must be `auto-accept` or `auto-dismiss`"));
+            }
+            R::Dialog {
+                browser_id: tab_id(args)?,
+                action: "policy".into(),
+                prompt_text: None,
+                policy: Some(policy),
+            }
+        }
+        "download_start" => R::Download {
+            browser_id: Some(tab_id(args)?),
+            url: Some(required_string(args, "url")?),
+            path: Some(required_string(args, "path")?),
+            id: None,
+            action: "start".into(),
+        },
+        "download_cancel" => R::Download {
+            browser_id: None,
+            url: None,
+            path: None,
+            id: Some(required_string(args, "id")?),
+            action: "cancel".into(),
+        },
+        "highlight" => R::Highlight {
+            browser_id: tab_id(args)?,
+            selector: required_string(args, "selector")?,
+            duration_ms: match args.get("duration_ms") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or_else(|| invalid("`duration_ms` must be an unsigned integer"))?,
+                ),
+            },
+        },
+        "wait_function" => {
+            let script = BrowserWaitCondition::Function {
+                script: required_string(args, "script")?,
+            };
+            let condition = match args.get("timeout_ms") {
+                None | Some(Value::Null) => script,
+                Some(value) => BrowserWaitCondition::WithTimeout {
+                    inner: Box::new(script),
+                    timeout_ms: value
+                        .as_u64()
+                        .ok_or_else(|| invalid("`timeout_ms` must be an unsigned integer"))?,
+                },
+            };
+            R::Wait {
+                browser_id: tab_id(args)?,
+                condition,
+            }
+        }
+        "state_export" => R::StateSave {
+            browser_id: tab_id(args)?,
+            out_path: required_string(args, "path")?,
+        },
+        "state_import" => R::StateLoad {
+            browser_id: tab_id(args)?,
+            in_path: required_string(args, "path")?,
+        },
+        "extensions" => R::Extensions {
+            action: "list".into(),
+            extension_id: None,
+            profile: optional_string(args, "profile")?,
+        },
+        other => {
+            return Err(CallError::new(
+                "PIPE_UNKNOWN_OP",
+                format!("unknown op `{other}`; valid ops: {PIPE_OPS}"),
+            ))
+        }
+    };
+    Ok(Call::Browser(request))
+}
+
+fn serialized<S: Serialize>(value: &S) -> Result<Value, CallError> {
+    serde_json::to_value(value)
+        .map_err(|error| CallError::new("BROWSER_CLI_RESPONSE_INVALID", error.to_string()))
+}
+
+/// Sends a call and maps the app's answer: its error responses become [`CallError`]s.
+pub async fn execute<T: Transport>(transport: &T, call: Call) -> Result<Value, CallError> {
+    let unavailable = |message: String| CallError::new("BROWSER_CLI_UNAVAILABLE", message);
+    match call {
+        Call::Browser(request) => match transport.browser(request).await.map_err(unavailable)? {
+            BrowserCliResponse::Error {
+                code,
+                message,
+                details,
+            } => Err(CallError {
+                code,
+                message,
+                details,
+            }),
+            response => serialized(&response),
+        },
+        Call::Agent(request) => match transport.agent(request).await.map_err(unavailable)? {
+            AgentResponse::Error {
+                code,
+                message,
+                details,
+            } => Err(CallError {
+                code,
+                message,
+                details,
+            }),
+            response => serialized(&response),
+        },
+        Call::TabState(browser_id) => match transport
+            .browser(BrowserCliRequest::List)
+            .await
+            .map_err(unavailable)?
+        {
+            BrowserCliResponse::List { sessions } => sessions
+                .into_iter()
+                .find(|session| session.browser_id == browser_id)
+                .ok_or_else(|| {
+                    CallError::new(
+                        "BROWSER_NOT_FOUND",
+                        format!("no visible tab `{browser_id}`"),
+                    )
+                })
+                .and_then(|session| serialized(&session)),
+            BrowserCliResponse::Error {
+                code,
+                message,
+                details,
+            } => Err(CallError {
+                code,
+                message,
+                details,
+            }),
+            other => Err(CallError::new(
+                "BROWSER_CLI_RESPONSE_INVALID",
+                format!("unexpected response: {other:?}"),
+            )),
+        },
+        Call::Screenshot {
+            browser_id,
+            out_path,
+        } => {
+            let out_path = match out_path {
+                Some(path) => path,
+                None => transport.screenshot_path().map_err(unavailable)?,
+            };
+            let request = BrowserCliRequest::Screenshot {
+                browser_id,
+                out_path,
+            };
+            match transport.browser(request).await.map_err(unavailable)? {
+                BrowserCliResponse::Error {
+                    code,
+                    message,
+                    details,
+                } => Err(CallError {
+                    code,
+                    message,
+                    details,
+                }),
+                response => serialized(&response),
+            }
+        }
+    }
+}
+
+fn success(id: Value, result: Value) -> Value {
+    json!({ "id": id, "ok": true, "result": result })
+}
+
+fn failure(id: Value, error: &CallError) -> Value {
+    json!({ "id": id, "ok": false, "error": error })
+}
+
+/// Answers one pipe frame.
+pub async fn handle<T: Transport>(transport: &T, frame: Result<Value, FrameError>) -> Value {
+    let request = match frame {
+        Ok(request) => request,
+        Err(error) => {
+            return failure(
+                Value::Null,
+                &CallError::new(error.code(), error.to_string()),
+            )
+        }
+    };
+    let Value::Object(request) = request else {
+        return failure(Value::Null, &invalid("request must be a JSON object"));
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let Some(op) = request.get("op").and_then(Value::as_str) else {
+        return failure(id, &invalid(format!("missing `op`; valid ops: {PIPE_OPS}")));
+    };
+    let outcome = match translate(op, &request) {
+        Ok(call) => execute(transport, call).await,
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(result) => success(id, result),
+        Err(error) => failure(id, &error),
+    }
+}
+
+/// Runs the pipe over any reader/writer pair until EOF.
+pub async fn run<T, R, W>(transport: &T, reader: R, writer: W, max: usize) -> std::io::Result<()>
+where
+    T: Transport,
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    serve(reader, writer, max, move |frame| async move {
+        Some(handle(transport, frame).await)
+    })
+    .await
+}
+
+/// `ferryx browser pipe`: serves stdin/stdout as the selected controller.
+pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
+    let transport = SocketTransport::new(controller);
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    run(&transport, stdin, tokio::io::stdout(), MAX_FRAME_BYTES)
+        .await
+        .map_err(|error| format!("browser pipe I/O failed: {error}"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_transport {
+    use super::*;
+
+    /// Answers like the app would without a grant: list is empty, observe is refused, the
+    /// rest succeed. Records what was sent.
+    #[derive(Default)]
+    pub struct FakeTransport {
+        pub seen: std::cell::RefCell<Vec<BrowserCliRequest>>,
+        pub agent_seen: std::cell::RefCell<Vec<AgentRequest>>,
+        /// Where path-free screenshots go; a screenshot request is answered by writing a PNG
+        /// at the requested path when this is set.
+        pub screenshot_dir: std::cell::RefCell<Option<std::path::PathBuf>>,
+    }
+
+    impl Transport for FakeTransport {
+        async fn browser(&self, request: BrowserCliRequest) -> Result<BrowserCliResponse, String> {
+            self.seen.borrow_mut().push(request.clone());
+            Ok(match request {
+                BrowserCliRequest::List => BrowserCliResponse::List {
+                    sessions: Vec::new(),
+                },
+                BrowserCliRequest::Snapshot { .. } => BrowserCliResponse::Error {
+                    code: "BROWSER_FORBIDDEN".into(),
+                    message: "no grant".into(),
+                    details: None,
+                },
+                BrowserCliRequest::Read {
+                    browser_id, format, ..
+                } => BrowserCliResponse::ReadContent {
+                    browser_id,
+                    url: "https://page.test/".into(),
+                    title: "Page".into(),
+                    format: format.unwrap_or(crate::browser_cli::BrowserReadFormat::Text),
+                    content: "# Page\n".into(),
+                    truncated: false,
+                    byline: None,
+                    distilled: true,
+                    note: None,
+                },
+                BrowserCliRequest::Screenshot { out_path, .. }
+                    if self.screenshot_dir.borrow().is_some() =>
+                {
+                    image::RgbaImage::from_pixel(3000, 1000, image::Rgba([10, 20, 30, 255]))
+                        .save(&out_path)
+                        .expect("write fake screenshot");
+                    BrowserCliResponse::ScreenshotSaved { path: out_path }
+                }
+                // A tab another controller leases answers the typed busy refusal, as the app
+                // does when `claim_tab_lease` sees a live foreign lease.
+                BrowserCliRequest::TabLease { .. } => BrowserCliResponse::Error {
+                    code: "BROWSER_DRIVER_BUSY".into(),
+                    message: "the tab lease is held by another controller (epoch 7)".into(),
+                    details: Some(json!({"leaseEpoch": 7})),
+                },
+                _ => BrowserCliResponse::Navigated,
+            })
+        }
+
+        async fn agent(&self, request: AgentRequest) -> Result<AgentResponse, String> {
+            self.agent_seen.borrow_mut().push(request);
+            Ok(AgentResponse::Pending {
+                approval_id: "a1".into(),
+            })
+        }
+
+        fn screenshot_path(&self) -> Result<String, String> {
+            Ok(self.screenshot_dir.borrow().clone().map_or_else(
+                || "/agent-screenshots/local/fresh.png".to_string(),
+                |dir| dir.join("fresh.png").to_string_lossy().into_owned(),
+            ))
+        }
+    }
+}
+
+#[cfg(all(feature = "test-support", not(test)))]
+pub mod tests {
+    pub use super::fake_transport::FakeTransport;
+}
+
+#[cfg(test)]
+pub mod tests {
+    pub use super::fake_transport::FakeTransport;
+    use super::*;
+
+    async fn run_lines(fake: &FakeTransport, input: &[u8], max: usize) -> Vec<Value> {
+        let mut output = Vec::new();
+        run(fake, input, &mut output, max)
+            .await
+            .expect("pipe runs to EOF");
+        String::from_utf8(output)
+            .expect("utf-8 output")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("every output line is one JSON frame"))
+            .collect()
+    }
+
+    fn error_code(response: &Value) -> &str {
+        response["error"]["code"].as_str().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn eof_ends_the_pipe_cleanly_and_a_last_unterminated_frame_is_answered() {
+        let fake = FakeTransport::default();
+        assert!(run_lines(&fake, b"", MAX_FRAME_BYTES).await.is_empty());
+        let responses = run_lines(&fake, br#"{"id":7,"op":"list"}"#, MAX_FRAME_BYTES).await;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["id"], 7);
+        assert_eq!(responses[0]["ok"], true);
+        assert_eq!(responses[0]["result"]["type"], "list");
+    }
+
+    #[tokio::test]
+    async fn malformed_frame_gets_a_typed_error_and_the_next_frame_is_served() {
+        let fake = FakeTransport::default();
+        let input = b"{not json\n[1]\n{\"id\":2,\"op\":\"list\"}\n";
+        let responses = run_lines(&fake, input, MAX_FRAME_BYTES).await;
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["id"], Value::Null);
+        assert_eq!(error_code(&responses[0]), "PIPE_FRAME_MALFORMED");
+        assert_eq!(error_code(&responses[1]), BROWSER_CLI_REQUEST_INVALID);
+        assert_eq!(responses[2]["id"], 2);
+        assert_eq!(responses[2]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_refused_without_breaking_the_stream() {
+        let fake = FakeTransport::default();
+        let mut input = format!(
+            "{{\"id\":1,\"op\":\"list\",\"pad\":\"{}\"}}\n",
+            "x".repeat(200)
+        )
+        .into_bytes();
+        input.extend_from_slice(b"{\"id\":2,\"op\":\"list\"}\n");
+        let responses = run_lines(&fake, &input, 64).await;
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], Value::Null);
+        assert_eq!(error_code(&responses[0]), "PIPE_FRAME_TOO_LARGE");
+        assert_eq!(responses[1]["id"], 2);
+        assert_eq!(
+            fake.seen.borrow().len(),
+            1,
+            "the oversized request is never sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_of_exactly_the_limit_is_accepted() {
+        let fake = FakeTransport::default();
+        let frame = br#"{"id":1,"op":"list"}"#;
+        let mut input = frame.to_vec();
+        input.push(b'\n');
+        let responses = run_lines(&fake, &input, frame.len()).await;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn responses_keep_request_order_and_blank_lines_are_skipped() {
+        let fake = FakeTransport::default();
+        let input = concat!(
+            "{\"id\":1,\"op\":\"list\"}\n",
+            "\n",
+            "{\"id\":2,\"op\":\"observe\",\"tab_id\":\"t1\"}\r\n",
+            "   \n",
+            "{\"id\":3,\"op\":\"navigate\",\"tab_id\":\"t1\",\"url\":\"https://example.test/\"}\n",
+            "{\"id\":4,\"op\":\"back\",\"tab_id\":\"t1\"}\n",
+        );
+        let responses = run_lines(&fake, input.as_bytes(), MAX_FRAME_BYTES).await;
+        let ids: Vec<Value> = responses
+            .iter()
+            .map(|response| response["id"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!(1), json!(2), json!(3), json!(4)]);
+        assert_eq!(error_code(&responses[1]), "BROWSER_FORBIDDEN");
+        assert_eq!(
+            *fake.seen.borrow(),
+            vec![
+                BrowserCliRequest::List,
+                BrowserCliRequest::Snapshot {
+                    browser_id: "t1".into()
+                },
+                BrowserCliRequest::Navigate {
+                    browser_id: "t1".into(),
+                    url: "https://example.test/".into()
+                },
+                BrowserCliRequest::Back {
+                    browser_id: "t1".into()
+                },
+            ]
+        );
+    }
+
+    fn args(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("object arguments")
+    }
+
+    #[test]
+    fn read_translates_to_the_cli_read_request() {
+        // The pipe's `read` op is the first-class content primitive: it rides the same CLI
+        // request admission (`admit_cli`) as every other browser request, never a side door.
+        let call = translate(
+            "read",
+            &args(json!({"tab_id": "t1", "format": "markdown", "max_chars": 2000})),
+        )
+        .expect("read translates");
+        assert_eq!(
+            call,
+            Call::Browser(BrowserCliRequest::Read {
+                browser_id: "t1".into(),
+                format: Some(crate::browser_cli::BrowserReadFormat::Markdown),
+                max_chars: Some(2000),
+            })
+        );
+        // Defaults: text format, no explicit bound.
+        let call = translate("read", &args(json!({"tab_id": "t1"}))).expect("bare read");
+        assert_eq!(
+            call,
+            Call::Browser(BrowserCliRequest::Read {
+                browser_id: "t1".into(),
+                format: Some(crate::browser_cli::BrowserReadFormat::Text),
+                max_chars: None,
+            })
+        );
+        // Malformed input is refused at the boundary: never parsed into a request.
+        for bad in [
+            json!({"tab_id": "t1", "format": "pdf"}),
+            json!({"tab_id": "t1", "max_chars": "big"}),
+            json!({"format": "text"}),
+        ] {
+            assert!(translate("read", &args(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_round_trips_markdown_through_the_pipe() {
+        let fake = FakeTransport::default();
+        let responses = run_lines(
+            &fake,
+            br#"{"id":1,"op":"read","tab_id":"t1","format":"markdown"}
+"#,
+            MAX_FRAME_BYTES,
+        )
+        .await;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[0]["ok"], true);
+        let result = &responses[0]["result"];
+        assert_eq!(result["type"], "readContent");
+        assert_eq!(result["browserId"], "t1");
+        assert_eq!(result["format"], "markdown");
+        assert_eq!(result["content"], "# Page\n");
+        assert_eq!(
+            *fake.seen.borrow(),
+            vec![BrowserCliRequest::Read {
+                browser_id: "t1".into(),
+                format: Some(crate::browser_cli::BrowserReadFormat::Markdown),
+                max_chars: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn lease_ops_translate_and_malformed_input_is_refused() {
+        assert_eq!(
+            translate("lease", &args(json!({"tab_id": "t1"}))).expect("lease"),
+            Call::Browser(BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "acquire".into(),
+                lease_epoch: None,
+            })
+        );
+        assert_eq!(
+            translate("lease_release", &args(json!({"tab_id": "t1"}))).expect("release"),
+            Call::Browser(BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "release".into(),
+                lease_epoch: None,
+            })
+        );
+        assert_eq!(
+            translate(
+                "lease_release",
+                &args(json!({"tab_id": "t1", "lease_epoch": 9}))
+            )
+            .expect("fenced release"),
+            Call::Browser(BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "release".into(),
+                lease_epoch: Some(9),
+            })
+        );
+        // Mandatory tab_id and typed arguments: malformed input never becomes a request.
+        for (op, bad) in [
+            ("lease", json!({})),
+            ("lease", json!({"lease_epoch": 3})),
+            ("lease_release", json!({})),
+            (
+                "lease_release",
+                json!({"tab_id": "t1", "lease_epoch": "old"}),
+            ),
+            ("lease_release", json!({"tab_id": "t1", "lease_epoch": -1})),
+        ] {
+            assert!(translate(op, &args(bad.clone())).is_err(), "{op} {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_error_codes_round_trip_through_the_pipe() {
+        let fake = FakeTransport::default();
+        let responses = run_lines(
+            &fake,
+            br#"{"id":1,"op":"lease","tab_id":"t1"}
+"#,
+            MAX_FRAME_BYTES,
+        )
+        .await;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["ok"], false);
+        assert_eq!(error_code(&responses[0]), "BROWSER_DRIVER_BUSY");
+        assert_eq!(responses[0]["error"]["details"], json!({"leaseEpoch": 7}));
+        assert_eq!(
+            *fake.seen.borrow(),
+            vec![BrowserCliRequest::TabLease {
+                browser_id: "t1".into(),
+                action: "acquire".into(),
+                lease_epoch: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn act_translates_to_the_cli_act_request() {
+        let call = translate(
+            "act",
+            &args(json!({
+                "tab_id": "t1",
+                "generation": 3,
+                "action": {"kind": "click", "ref": "d1.2"},
+                "postcondition": {"text": "Saved"}
+            })),
+        )
+        .expect("act translates");
+        assert_eq!(
+            call,
+            Call::Browser(BrowserCliRequest::Act {
+                request: BrowserAutomationRequest {
+                    browser_id: "t1".into(),
+                    generation: 3,
+                    action: BrowserAutomationAction::Click {
+                        reference: "d1.2".into()
+                    },
+                    postcondition: Some(BrowserWaitCondition::Text {
+                        text: "Saved".into()
+                    }),
+                },
+            })
+        );
+        let fill = translate(
+            "act",
+            &args(json!({
+                "tab_id": "t1",
+                "generation": 1,
+                "action": {"kind": "fill", "ref": "d1.1", "value": "Ferryx"}
+            })),
+        )
+        .expect("fill translates");
+        let Call::Browser(BrowserCliRequest::Act { request }) = fill else {
+            panic!("fill is an act");
+        };
+        assert_eq!(
+            request.action,
+            BrowserAutomationAction::Fill {
+                reference: "d1.1".into(),
+                value: "Ferryx".into()
+            }
+        );
+        let missing = translate(
+            "act",
+            &args(json!({"tab_id": "t1", "action": {"kind": "click", "ref": "d1"}})),
+        );
+        assert_eq!(
+            missing.expect_err("generation is required").code,
+            BROWSER_CLI_REQUEST_INVALID
+        );
+    }
+
+    #[test]
+    fn drag_network_and_viewport_ops_translate_to_their_cli_requests() {
+        use crate::browser::model::BrowserDragEnd;
+        let drag = translate(
+            "act",
+            &args(json!({
+                "tab_id": "t1",
+                "generation": 2,
+                "action": {"kind": "drag", "from": {"ref": "f1:d.3"}, "to": {"x": 40, "y": 60.5}}
+            })),
+        )
+        .expect("drag translates");
+        let Call::Browser(BrowserCliRequest::Act { request }) = drag else {
+            panic!("drag is an act")
+        };
+        assert_eq!(
+            request.action,
+            BrowserAutomationAction::Drag {
+                from: BrowserDragEnd::Element {
+                    reference: "f1:d.3".into()
+                },
+                to: BrowserDragEnd::Point {
+                    x: 40.into(),
+                    y: serde_json::Number::from_f64(60.5).unwrap()
+                },
+            }
+        );
+        assert_eq!(
+            translate("network", &args(json!({"tab_id": "t1", "limit": 10}))).expect("network"),
+            Call::Browser(BrowserCliRequest::NetworkList {
+                browser_id: "t1".into(),
+                limit: Some(10),
+                clear: None
+            })
+        );
+        assert_eq!(
+            translate(
+                "network_body",
+                &args(json!({"tab_id": "t1", "request_id": "9.4", "max_bytes": 512}))
+            )
+            .expect("network body"),
+            Call::Browser(BrowserCliRequest::NetworkBody {
+                browser_id: "t1".into(),
+                request_id: "9.4".into(),
+                max_bytes: Some(512),
+            })
+        );
+        assert_eq!(
+            translate(
+                "viewport_set",
+                &args(json!({"tab_id": "t1", "width": 390, "height": 844, "mobile": true}))
+            )
+            .expect("viewport"),
+            Call::Browser(BrowserCliRequest::ViewportSet {
+                browser_id: "t1".into(),
+                width: 390,
+                height: 844,
+                device_scale_factor: None,
+                mobile: Some(true),
+                touch: None,
+                user_agent: None,
+            })
+        );
+        let missing = translate("viewport_set", &args(json!({"tab_id": "t1", "width": 390})));
+        assert_eq!(
+            missing.expect_err("height is required").code,
+            BROWSER_CLI_REQUEST_INVALID
+        );
+        assert_eq!(
+            translate("viewport_reset", &args(json!({"tab_id": "t1"}))).expect("reset"),
+            Call::Browser(BrowserCliRequest::ViewportReset {
+                browser_id: "t1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn grant_and_await_use_the_controller_sub_protocol() {
+        let grant = translate(
+            "grant",
+            &args(json!({"origin": "http://127.0.0.1:18761", "scopes": ["read", "interact"]})),
+        );
+        assert_eq!(
+            grant.expect("grant translates"),
+            Call::Agent(AgentRequest::Grant {
+                origin: Some("http://127.0.0.1:18761".into()),
+                scopes: vec![GrantScope::Read, GrantScope::Interact],
+                tool: None,
+                path: None,
+            })
+        );
+        let awaited =
+            translate("await", &args(json!({"approval_id": "x"}))).expect("await translates");
+        assert_eq!(
+            awaited,
+            Call::Agent(AgentRequest::Await {
+                approval_id: "x".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_native_and_request_help_translate_and_unknown_ops_are_refused() {
+        let upload = translate(
+            "upload",
+            &args(json!({"tab_id": "b1", "path": "/tmp/a.txt", "ref": "d1.3"})),
+        )
+        .expect("upload translates");
+        assert_eq!(
+            upload,
+            Call::Browser(BrowserCliRequest::Upload {
+                browser_id: "b1".into(),
+                path: "/tmp/a.txt".into(),
+                reference: "d1.3".into(),
+                generation: None,
+            })
+        );
+
+        let native = translate(
+            "native",
+            &args(json!({"tab_id": "b1", "action": {"kind": "key", "key": "Tab"}})),
+        )
+        .expect("native translates");
+        assert_eq!(
+            native,
+            Call::Browser(BrowserCliRequest::NativeInput {
+                browser_id: "b1".into(),
+                action: crate::browser_cli::BrowserNativeInputAction::Key { key: "Tab".into() },
+            })
+        );
+
+        let help = translate(
+            "request_help",
+            &args(json!({"tab_id": "b1", "reason": "human sign-in"})),
+        )
+        .expect("request_help translates");
+        assert_eq!(
+            help,
+            Call::Browser(BrowserCliRequest::RequestHelp {
+                browser_id: "b1".into(),
+                reason: Some("human sign-in".into()),
+            })
+        );
+
+        let fake = FakeTransport::default();
+        let input = concat!(
+            "{\"id\":1,\"op\":\"native\",\"tab_id\":\"b1\",\"action\":\"key\"}\n",
+            "{\"id\":2,\"op\":\"teleport\"}\n",
+            "{\"id\":3}\n",
+        );
+        let responses = run_lines(&fake, input.as_bytes(), MAX_FRAME_BYTES).await;
+        assert_eq!(responses.len(), 3);
+        assert_eq!(error_code(&responses[0]), BROWSER_CLI_REQUEST_INVALID);
+        assert_eq!(error_code(&responses[1]), "PIPE_UNKNOWN_OP");
+        assert_eq!(responses[2]["id"], 3);
+        assert_eq!(error_code(&responses[2]), BROWSER_CLI_REQUEST_INVALID);
+        assert!(fake.seen.borrow().is_empty());
+        assert!(fake.agent_seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn inspection_and_focus_ops_translate_to_their_cli_requests() {
+        let tab = json!({ "tab_id": "t1" });
+        let translated = |op: &str, value: Value| translate(op, &args(value)).expect(op);
+        assert_eq!(
+            translated("get_state", tab.clone()),
+            Call::TabState("t1".into())
+        );
+        assert_eq!(
+            translated(
+                "observe",
+                json!({ "tab_id": "t1", "mode": "text", "max_chars": 500 })
+            ),
+            Call::Browser(BrowserCliRequest::SnapshotText {
+                browser_id: "t1".into(),
+                max_chars: Some(500)
+            })
+        );
+        assert!(translate(
+            "observe",
+            &args(json!({ "tab_id": "t1", "mode": "pixels" }))
+        )
+        .is_err());
+        assert_eq!(
+            translated("console", json!({ "tab_id": "t1", "errors_only": true })),
+            Call::Browser(BrowserCliRequest::Console {
+                browser_id: "t1".into(),
+                errors_only: Some(true),
+                clear: None
+            })
+        );
+        let Call::Browser(BrowserCliRequest::Cookies { action, .. }) =
+            translated("cookies", tab.clone())
+        else {
+            panic!("cookies is a cookie request");
+        };
+        assert_eq!(action, "list");
+        let Call::Browser(BrowserCliRequest::Storage {
+            kind, action, key, ..
+        }) = translated(
+            "storage",
+            json!({ "tab_id": "t1", "kind": "session", "key": "k" }),
+        )
+        else {
+            panic!("storage is a storage request");
+        };
+        assert_eq!(
+            (kind.as_str(), action.as_str(), key.as_deref()),
+            ("session", "get", Some("k"))
+        );
+        assert!(translate("storage", &args(json!({ "tab_id": "t1", "kind": "disk" }))).is_err());
+        let Call::Browser(BrowserCliRequest::Dialog { action, .. }) =
+            translated("dialog_list", tab.clone())
+        else {
+            panic!("dialog_list is a dialog request");
+        };
+        assert_eq!(action, "list");
+        let Call::Browser(BrowserCliRequest::Dialog {
+            action,
+            prompt_text,
+            ..
+        }) = translated(
+            "dialog_respond",
+            json!({ "tab_id": "t1", "action": "accept", "prompt_text": "y" }),
+        )
+        else {
+            panic!("dialog_respond is a dialog request");
+        };
+        assert_eq!(
+            (action.as_str(), prompt_text.as_deref()),
+            ("accept", Some("y"))
+        );
+        assert!(translate(
+            "dialog_respond",
+            &args(json!({ "tab_id": "t1", "action": "policy" }))
+        )
+        .is_err());
+        let Call::Browser(BrowserCliRequest::Download { action, .. }) =
+            translated("download_list", json!({}))
+        else {
+            panic!("download_list is a download request");
+        };
+        assert_eq!(action, "list");
+        assert_eq!(
+            translated("focus", tab.clone()),
+            Call::Browser(BrowserCliRequest::Focus {
+                browser_id: "t1".into()
+            })
+        );
+        assert_eq!(
+            translated("tab_activate", tab.clone()),
+            Call::Browser(BrowserCliRequest::TabSwitch {
+                browser_id: Some("t1".into()),
+                index: None
+            })
+        );
+        assert_eq!(
+            translated("screenshot", tab),
+            Call::Screenshot {
+                browser_id: "t1".into(),
+                out_path: None
+            }
+        );
+        assert_eq!(
+            translated("request_capability", json!({ "tool": "browser_focus" })),
+            Call::Agent(AgentRequest::Grant {
+                origin: None,
+                scopes: Vec::new(),
+                tool: Some("browser.focus".into()),
+                path: None
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_state_reads_only_a_listed_tab_and_screenshot_defaults_its_path() {
+        let fake = FakeTransport::default();
+        let missing = execute(&fake, Call::TabState("t1".into()))
+            .await
+            .expect_err("not listed");
+        assert_eq!(missing.code, "BROWSER_NOT_FOUND");
+        execute(
+            &fake,
+            Call::Screenshot {
+                browser_id: "t1".into(),
+                out_path: None,
+            },
+        )
+        .await
+        .expect("sent");
+        execute(
+            &fake,
+            Call::Screenshot {
+                browser_id: "t1".into(),
+                out_path: Some("/tmp/x.png".into()),
+            },
+        )
+        .await
+        .expect("sent");
+        assert_eq!(
+            fake.seen.borrow()[1..],
+            [
+                BrowserCliRequest::Screenshot {
+                    browser_id: "t1".into(),
+                    out_path: "/agent-screenshots/local/fresh.png".into()
+                },
+                BrowserCliRequest::Screenshot {
+                    browser_id: "t1".into(),
+                    out_path: "/tmp/x.png".into()
+                },
+            ]
+        );
+    }
+}

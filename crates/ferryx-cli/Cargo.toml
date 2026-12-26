@@ -1,0 +1,140 @@
+[package]
+name = "ferryx-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Headless CLI command parsers, runners, standalone RD host entrypoint, and browser MCP bridge for Ferryx"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+desktop-host = ["ferryx-browser-host/desktop", "ferryx-daemon/desktop-host"]
+cli-full = ["hub", "mail", "calendar", "cloud-host"]
+hub = ["dep:ferryx-hub", "dep:ferryx-hub-runtime", "calendar", "ferryx-daemon/hub"]
+hub-slack = ["hub", "ferryx-hub-runtime?/hub-slack", "ferryx-daemon/hub-slack"]
+hub-discord = ["hub", "ferryx-hub-runtime?/hub-discord", "ferryx-daemon/hub-discord"]
+hub-voice = ["hub", "ferryx-hub-runtime?/hub-voice", "ferryx-daemon/hub-voice"]
+hub-telegram = ["hub", "ferryx-hub-runtime?/hub-telegram", "ferryx-daemon/hub-telegram"]
+hub-mcp-client = ["hub", "ferryx-hub-runtime?/hub-mcp-client", "ferryx-daemon/hub-mcp-client"]
+mail = ["ferryx-hub-runtime?/mail", "ferryx-daemon/mail"]
+calendar = ["dep:ferryx-calendar", "ferryx-hub-runtime?/calendar", "ferryx-daemon/calendar"]
+cloud-host = ["dep:ferryx-cloud-host"]
+remote-desktop = [
+    "dep:ferryx-rd-host",
+    "ferryx-rd-host/cli",
+    "ferryx-remote-gateway/remote-desktop",
+    "ferryx-daemon/remote-desktop",
+]
+local-split-qa = [
+    "ferryx-foundation/local-split-qa",
+    "ferryx-daemon-client/local-split-qa",
+    "ferryx-daemon/local-split-qa",
+    "ferryx-paired-host-runtime/local-split-qa",
+    "ferryx-ssh/local-split-qa",
+    "ferryx-remote-gateway/local-split-qa",
+    "ferryx-hub-runtime?/local-split-qa",
+]
+qa-protocol-bump = ["local-split-qa", "ferryx-daemon-client/qa-protocol-bump", "ferryx-daemon/qa-protocol-bump"]
+qa-protocol-next = ["ferryx-daemon-client/qa-protocol-next", "ferryx-daemon/qa-protocol-next"]
+vault-scripted-presence = ["ferryx-vault/vault-scripted-presence"]
+qa-scripted-presence = ["vault-scripted-presence"]
+test-support = [
+    "ferryx-agent-control/test-support",
+    "ferryx-browser/test-support",
+    "ferryx-browser-host/test-support",
+    "ferryx-daemon/test-support",
+    "ferryx-daemon-client/test-support",
+    "ferryx-foundation/test-support",
+    "ferryx-hub-runtime?/test-support",
+    "ferryx-notify/test-support",
+    "ferryx-paired-host/test-support",
+    "ferryx-paired-host-runtime/test-support",
+    "ferryx-remote-core/test-support",
+    "ferryx-remote-gateway/test-support",
+    "ferryx-remote-relay-client/test-support",
+    "ferryx-scope/test-support",
+    "ferryx-ssh/test-support",
+    "ferryx-terminal/test-support",
+    "ferryx-vault/test-support",
+    "ferryx-worktree/test-support",
+]
+
+[dependencies]
+ferryx-agent-control = { path = "../ferryx-agent-control" }
+ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
+ferryx-browser = { path = "../ferryx-browser" }
+ferryx-browser-host = { path = "../ferryx-browser-host" }
+ferryx-calendar = { path = "../ferryx-calendar", optional = true }
+ferryx-cloud-host = { path = "../ferryx-cloud-host", optional = true }
+ferryx-daemon = { path = "../ferryx-daemon" }
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub = { path = "../ferryx-hub", optional = true }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+ferryx-hub-runtime = { path = "../ferryx-hub-runtime", optional = true }
+ferryx-mail-proto = { path = "../ferryx-mail-proto" }
+ferryx-mcp-server = { path = "../ferryx-mcp-server" }
+ferryx-notify = { path = "../ferryx-notify" }
+ferryx-paired-host = { path = "../ferryx-paired-host" }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-rd-host = { path = "../ferryx-rd/ferryx-rd-host", optional = true, default-features = false }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+ferryx-remote-gateway = { path = "../ferryx-remote-gateway" }
+ferryx-remote-relay-client = { path = "../ferryx-remote-relay-client" }
+ferryx-scope = { path = "../ferryx-scope" }
+ferryx-ssh = { path = "../ferryx-ssh" }
+ferryx-terminal = { path = "../ferryx-terminal" }
+ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+ferryx-theme = { path = "../ferryx-theme" }
+ferryx-vault = { path = "../ferryx-vault" }
+ferryx-worktree = { path = "../ferryx-worktree" }
+
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.23"
+bytes = "1.12"
+dirs = "6"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2"
+parking_lot = "0.12"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3.17"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1.53", features = ["full"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
+ferryx-browser = { path = "../ferryx-browser", features = ["test-support"] }
+ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-support"] }
+ferryx-daemon = { path = "../ferryx-daemon", features = ["test-support"] }
+ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
+ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
+ferryx-paired-host = { path = "../ferryx-paired-host", features = ["test-support"] }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime", features = ["test-support"] }
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
+ferryx-remote-gateway = { path = "../ferryx-remote-gateway", features = ["test-support"] }
+ferryx-remote-relay-client = { path = "../ferryx-remote-relay-client", features = ["test-support"] }
+ferryx-scope = { path = "../ferryx-scope", features = ["test-support"] }
+ferryx-ssh = { path = "../ferryx-ssh", features = ["test-support"] }
+ferryx-terminal = { path = "../ferryx-terminal", features = ["test-support"] }
+ferryx-vault = { path = "../ferryx-vault", features = ["test-support"] }
+ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
+axum = { version = "0.8", features = ["ws"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

@@ -1,0 +1,25 @@
+[package]
+name = "ferryx-mcp-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-foundation = { path = "../ferryx-foundation" }
+axum = { version = "0.8", features = ["ws"] }
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = { version = "1.53", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+url = "2"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.17"
+
+[workspace]

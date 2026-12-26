@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 
 // A gate runs this suite with the wrapper's own variables and exported function set.
 for (const key of Object.keys(process.env)) {
-  if (/^(FERRYX_(NO_PREFLIGHT|PREFLIGHT|CHECKOUT|SCCACHE|BATCH|SPLIT)|BASH_FUNC_cargo)/.test(key)) delete process.env[key];
+  if (/^(FERRYX_(NO_PREFLIGHT|PREFLIGHT|CHECKOUT|SCCACHE|BATCH|SPLIT|SHARED_TARGET)|CARGO_(BUILD_)?TARGET_DIR|BASH_FUNC_cargo)/.test(key)) delete process.env[key];
 }
 
 const SCRIPTS = import.meta.dir;
@@ -288,10 +288,13 @@ bash -l -s
   chmodSync(join(bin, "ssh"), 0o755);
 
   const log2 = join(root, "cargo2.calls");
+  const fakeHome = join(root, "home");
+  mkdirSync(fakeHome, { recursive: true });
   const r2 = await runBash(
     `"${join(scriptsDir, "build-remote.sh")}" --no-preflight optout -- cargo test --manifest-path "${join(repo, "src-tauri/Cargo.toml")}" --lib`,
     repo,
     {
+      HOME: fakeHome,
       PATH: `${bin}:${process.env.PATH}`,
       FERRYX_BUILD_LOCKDIR: lockDir,
       FERRYX_BUILD_HOSTS_FILE: roster,
@@ -865,3 +868,68 @@ test.skipIf(noCargo)("real cargo: the record follows --config build.target-dir",
   expect(t.recorded(a, command, env).out).toBe(of("A"));
   expect(existsSync(join(t.root, "flagged/.fx-checkout.src-tauri"))).toBe(true);
 }, 120_000);
+
+test("targeted --test and --bin runs skip split-crate preflight checks", async () => {
+  const { repo, bin, log } = splitFixture("split-named-target");
+  const r = await runBash(
+    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --test my_contract`,
+    repo,
+    { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log },
+  );
+  expect(r.code).toBe(0);
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  expect(calls.some(c => c.startsWith("check ") && c.includes("src-tauri/Cargo.toml") && c.includes("--test my_contract"))).toBe(true);
+  expect(calls.some(c => c.startsWith("check ") && c.includes("crates/split-a/Cargo.toml"))).toBe(false);
+  expect(calls.some(c => c.startsWith("test ") && c.includes("crates/split-a/Cargo.toml"))).toBe(false);
+});
+
+test("repeated cargo test calls in the same unchanged checkout reuse the shim fmt cache and rerun after edits", async () => {
+  const { root, repo, bin, log } = splitFixture("fmt-cache");
+  const r = await runBash(
+    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && ` +
+      `cargo test --manifest-path src-tauri/Cargo.toml --test a && ` +
+      `cargo test --manifest-path src-tauri/Cargo.toml --test b && ` +
+      `cargo test --manifest-path crates/split-a/Cargo.toml && ` +
+      `echo '// edit' >> src-tauri/src/lib.rs && ` +
+      `cargo test --manifest-path src-tauri/Cargo.toml --test c`,
+    repo,
+    { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log, CARGO_TARGET_DIR: join(root, "target") },
+  );
+  expect(r.code).toBe(0);
+  const fmtCalls = readFileSync(log, "utf8").trim().split("\n").filter(c => c.startsWith("fmt "));
+  // First invocation formats src-tauri + split-a (2); next two reuse cache (0); edit invalidates cache (+2).
+  expect(fmtCalls).toHaveLength(4);
+});
+
+test("crate-features.mjs --batch resolves multiple manifests with one cargo metadata invocation", async () => {
+  const { repo, bin, log } = splitFixture("features-batch");
+  copyFileSync(join(SCRIPTS, "lib", "crate-features.mjs"), join(repo, "scripts", "lib", "crate-features.mjs"));
+  mkdirSync(join(repo, "crates", "split-b", "src"), { recursive: true });
+  writeFileSync(join(repo, "crates", "split-b", "Cargo.toml"), '[package]\nname = "split-b"\nversion = "0.1.0"\n');
+  writeFileSync(join(repo, "crates", "split-b", "src", "lib.rs"), "pub fn b() {}\n");
+  writeFileSync(join(repo, "crates", "split-crates.txt"), "crates/split-a/Cargo.toml\ncrates/split-b/Cargo.toml\n");
+  writeFileSync(join(bin, "rustc"), '#!/bin/sh\necho "host: x86_64-unknown-linux-gnu"\n');
+  chmodSync(join(bin, "rustc"), 0o755);
+  const fakeMeta = JSON.stringify({
+    packages: [
+      { id: "split-a", manifest_path: join(repo, "crates", "split-a", "Cargo.toml") },
+      { id: "split-b", manifest_path: join(repo, "crates", "split-b", "Cargo.toml") },
+    ],
+    resolve: {
+      nodes: [
+        { id: "split-a", features: ["default", "feat-a"] },
+        { id: "split-b", features: ["default"] },
+      ],
+    },
+  });
+  const r = await runBash(
+    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --lib`,
+    repo,
+    { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log, FAKE_METADATA: fakeMeta },
+  );
+  expect(r.code).toBe(0);
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  expect(calls.filter(c => c.startsWith("metadata "))).toHaveLength(1);
+  expect(calls.some(c => c.startsWith("check ") && c.includes("split-a/Cargo.toml --features feat-a --tests"))).toBe(true);
+  expect(calls.some(c => c.startsWith("check ") && c.includes("split-b/Cargo.toml --tests"))).toBe(true);
+});

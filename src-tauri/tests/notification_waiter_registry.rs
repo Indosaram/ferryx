@@ -6,7 +6,7 @@
 //! and routes nothing, an action that already won is never closed, and a
 //! replaced waiter cannot delete its successor's slot.
 
-#[path = "../src/notification/waiter_registry.rs"]
+#[path = "../../crates/ferryx-notify/src/waiter_registry.rs"]
 mod waiter_registry;
 
 use std::future::pending;

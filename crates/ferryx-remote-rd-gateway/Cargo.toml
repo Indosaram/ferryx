@@ -1,0 +1,52 @@
+[package]
+name = "ferryx-remote-rd-gateway"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Daemon-owned ferryx-rd remote desktop host controller, stdio/WebSocket/QUIC-datagram stream bridge, and Axum gateway routes"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only endpoint and probe overrides for `ferryx`'s contract tests.
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-paired-host = { path = "../ferryx-paired-host" }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-rd-host = { path = "../ferryx-rd/ferryx-rd-host", default-features = false }
+ferryx-rd-proto = { path = "../ferryx-rd/ferryx-rd-proto" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+bytes = "1.12"
+futures-util = "0.3"
+parking_lot = "0.12"
+quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Networking_WinSock",
+] }
+
+[dev-dependencies]
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+
+[workspace]

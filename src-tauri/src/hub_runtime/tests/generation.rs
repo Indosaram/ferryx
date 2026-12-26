@@ -1147,10 +1147,11 @@ async fn the_daemon_wire_hub_start_starts_the_stopped_hub_for_the_owner_only() {
     let pool = ferryx_hub::storage::memory().await.unwrap();
     ferryx_hub::control::mark_stopped(&pool).await.unwrap();
     let effects = CountingEffects::new();
-    let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &effects);
+    let server = Arc::new(DaemonServer::new());
+    let (mut launch, _) = test_launch(pool.clone(), HubConfig::default(), &effects);
+    launch.server = Arc::clone(&server) as Arc<dyn HubDaemonHost>;
     let running = Arc::new(tokio::sync::Mutex::new(None));
     publish_hub(&launch, &running);
-    let server = Arc::clone(&launch.server);
     let exchange = |origin: Option<PeerOrigin>| {
         let server = Arc::clone(&server);
         async move {

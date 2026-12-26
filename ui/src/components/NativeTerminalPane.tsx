@@ -74,7 +74,7 @@ import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
 import { terminalEventBus } from "../lib/terminalEvents";
-import { useExternalInputOwner, useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
+import { useExternalInputOwner, useNativeTerminalVisibilityState, useTerminalToastInset } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, pasteClipboardImageLocally, pasteClipboardImageToRemote, uploadDroppedFilesToRemote, cancelRemoteDropUpload, quoteRemotePath } from "../lib/remoteProject";
 import { safeRandomUUID } from "../lib/uuid";
@@ -569,11 +569,9 @@ function quoteShellPath(path: string): string {
 }
 
 /**
- * Tauri labels drag-drop positions "physical" on every platform, but the units
- * differ: macOS wry forwards AppKit `draggingLocation()` verbatim (logical
- * points), while Windows/Linux forward real device pixels. Dividing macOS
- * payloads by `devicePixelRatio` halves the coordinate and breaks the pane
- * hit test on Retina, so macOS must divide by 1 and other platforms by DPR.
+ * Tauri labels drag-drop positions "physical" on every platform, but only Windows
+ * forwards device pixels. macOS wry forwards AppKit logical points and WebKitGTK wry
+ * forwards GTK widget coordinates, which are logical too.
  */
 type NativeFileDropPayload = {
   paths: string[];
@@ -583,9 +581,9 @@ type NativeFileDropPayload = {
 export function dragDropPositionToLogical(
   position: { x: number; y: number },
   devicePixelRatio: number,
-  isMacos: boolean,
+  positionIsPhysical: boolean,
 ): { x: number; y: number } {
-  const scale = isMacos ? 1 : devicePixelRatio;
+  const scale = positionIsPhysical ? devicePixelRatio : 1;
   return { x: position.x / scale, y: position.y / scale };
 }
 
@@ -789,6 +787,7 @@ export function NativeTerminalPane({
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset(isMacShortcuts);
   const { visible: surfaceVisible, interactive } = useNativeTerminalVisibilityState();
+  const toastInset = useTerminalToastInset(containerRef);
   const externalInputOwned = useExternalInputOwner();
   const [imeAnchor, setImeAnchor] = useState<ImeAnchor | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -3203,7 +3202,7 @@ export function NativeTerminalPane({
             const logicalPosition = dragDropPositionToLogical(
               payload.position,
               scaleFactor,
-              isMacShortcutPlatform(),
+              isWindowsHost(),
             );
             insertPathsIfInsidePane(payload.paths ?? [], logicalPosition.x, logicalPosition.y);
           }
@@ -4794,6 +4793,7 @@ export function NativeTerminalPane({
         data-testid="native-terminal-viewport"
         data-frontend-session-id={sessionId}
         className="absolute inset-0"
+        style={{ margin: toastInset }}
       >
         <textarea
           ref={inputRef}

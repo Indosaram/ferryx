@@ -44,9 +44,13 @@ fx_batch_setup() {
     fi
     # src-tauri embeds ui/dist; it is built from this revision, never borrowed.
     if [ -f ui/package.json ]; then
-      bun install --frozen-lockfile || exit 1
-      bun install --cwd ui --frozen-lockfile || exit 1
-      bun run --cwd ui build || exit 1
+      if [ "${FERRYX_BATCH_SKIP_UI:-0}" != "1" ]; then
+        bun install --frozen-lockfile || exit 1
+        bun install --cwd ui --frozen-lockfile || exit 1
+        bun run --cwd ui build || exit 1
+      elif [ "${FERRYX_BATCH_ROOT_BUN:-0}" = "1" ]; then
+        bun install --frozen-lockfile || exit 1
+      fi
     fi
   ) >&2 || {
     echo "batch-gate: worktree setup failed (exit 13); the command did not run" >&2

@@ -12,7 +12,7 @@ sync through the vault's own device sync, not through this system. Cookies and e
 | Turning sync on, key sharing, recovery, reset | `src-tauri/src/browser/sync/keys.rs` |
 | Per-device state (cursor, mirror, settings, tabs) | `src-tauri/src/browser/sync/state.rs` |
 | Account service client, vault broker, key slot | `src-tauri/src/browser/sync/transport.rs` |
-| Sealed key copies between vault devices | `src-tauri/src/vault/browser_sync_keys.rs` (owner methods `browser_sync.seal_key` / `browser_sync.unseal_key`) |
+| Sealed key copies between vault devices | `crates/ferryx-vault/src/browser_sync_keys.rs` (owner methods `browser_sync.seal_key` / `browser_sync.unseal_key`) |
 | Server routes and storage | `src-tauri/src/account/browser_sync.rs`, schema v5 in `account/store_sqlite/schema.rs` |
 | Tauri commands, background loop | `src-tauri/src/ipc/browser_sync.rs` |
 | UI bridge, Settings > Browser > Sync | `ui/src/lib/browserSync.ts`, `ui/src/components/settings/BrowserSyncGroup.tsx` |

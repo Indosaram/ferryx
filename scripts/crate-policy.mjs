@@ -17,6 +17,7 @@ export const FORBIDDEN = [
   ["crates/ferryx-ptykeeper", ["ferryx", "tauri"], "the keeper binary never links the app"],
   ["crates/ferryx-account", ["ferryx", "tauri", "ferryx-daemon-client", "ferryx-terminal", "ferryx-native-vt"], "the account server never pulls the app, UI, daemon client, or terminal stack"],
   ["crates/ferryx-relay", ["ferryx", "tauri", "ferryx-daemon-client", "ferryx-terminal", "ferryx-native-vt"], "the relay server never pulls the app, UI, daemon client, or terminal stack"],
+  ["crates/ferryx-cli", [...WINDOW, "ferryx-account", "ferryx-relay", "ferryx-native-terminal", "ferryx-browser-desktop"], "the CLI crate stays headless and free of GUI or server crates"],
   ["src-tauri", ["ferryx-account", "ferryx-relay"], "production src-tauri shares contracts via ferryx-remote-core; server crates are dev-dependencies only"],
 ];
 

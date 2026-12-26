@@ -24,15 +24,15 @@ The operations and their guarantees are specified in keyferryx `docs/use-layer.m
 
 | Piece | Location |
 | --- | --- |
-| Broker host | `src-tauri/src/vault/broker_host.rs` (`VaultBrokerHost`, `VaultBrokerSlot`) |
-| Owner IPC dispatch | `src-tauri/src/vault/owner_ipc.rs` |
-| MCP registration | `src-tauri/src/vault/mcp_register.rs` |
-| `ferryx-cli vault` family and `vault mcp` server | `src-tauri/src/vault/cli.rs`, `src-tauri/src/vault/cli/` |
-| Cloud provider secret migration | `src-tauri/src/vault/cloud_secrets.rs`, `src-tauri/src/cloud_host/secrets.rs` |
-| Multi-device enrollment and sync | `src-tauri/src/vault/device_sync/`, `src-tauri/src/remote/vault_sync_api.rs` |
-| Another machine's vault | `src-tauri/src/vault/holder.rs`, `src-tauri/src/remote/server/vault_routes.rs` |
-| Phone approvals | `src-tauri/src/vault/approvers.rs`, `src-tauri/src/remote/vault_approval_push.rs`, `mobile/src-tauri/src/biometric/approver.rs`, `ui/src/remote/vault/` |
-| Supervisor identity | `src-tauri/src/vault/supervisor_pass.rs`, `crates/ferryx-hub/src/vault_pass.rs` |
+| Broker host | `crates/ferryx-vault/src/broker_host.rs` (`VaultBrokerHost`, `VaultBrokerSlot`) |
+| Owner IPC dispatch | `crates/ferryx-vault/src/owner_ipc.rs` |
+| MCP registration | `crates/ferryx-vault/src/mcp_register.rs` |
+| `ferryx-cli vault` family and `vault mcp` server | `crates/ferryx-vault/src/cli.rs`, `crates/ferryx-vault/src/cli/` |
+| Cloud provider secret migration | `crates/ferryx-vault/src/cloud_secrets.rs`, `src-tauri/src/cloud_host/secrets.rs` |
+| Multi-device enrollment and sync | `crates/ferryx-vault/src/device_sync/`, `crates/ferryx-remote-gateway/src/remote/vault_sync_api.rs` |
+| Another machine's vault | `crates/ferryx-vault/src/holder.rs`, `crates/ferryx-remote-gateway/src/remote/server/vault_routes.rs` |
+| Phone approvals | `crates/ferryx-vault/src/approvers.rs`, `crates/ferryx-remote-gateway/src/remote/vault_approval_push.rs`, `mobile/src-tauri/src/biometric/approver.rs`, `ui/src/remote/vault/` |
+| Supervisor identity | `crates/ferryx-daemon/src/supervisor_pass.rs`, `crates/ferryx-hub/src/vault_pass.rs` |
 | Session rendezvous export | `src-tauri/src/terminal/pty.rs` (`VaultSessionEnv`, `apply_vault_env`) |
 | Desktop commands | `src-tauri/src/ipc/vault_owner.rs`, `src-tauri/src/ipc/vault_mcp.rs` |
 | Approval card | `ui/src/components/VaultApprovalCard.tsx` |
@@ -81,7 +81,7 @@ the broker resolves the token to a principal through its signed capability map.
 
 Closing the session revokes the capability and every lease issued to that principal
 (`revoke_keeper_vault_capability` on close, `revoke_session_capability` in
-`src-tauri/src/vault/broker_host.rs`). Revocation deliberately bypasses the owner presence prompt,
+`crates/ferryx-vault/src/broker_host.rs`). Revocation deliberately bypasses the owner presence prompt,
 because a normal pane exit must not raise a biometric dialog; it removes only the calling
 principal's grants.
 
@@ -219,7 +219,7 @@ Known residuals:
 
 ## Multi-device enrollment and sync
 
-Pairing a machine is the only step. `src-tauri/src/vault/auto_sync.rs` runs in every daemon that
+Pairing a machine is the only step. `crates/ferryx-vault/src/auto_sync.rs` runs in every daemon that
 owns a broker: for each paired host with a machine `Control` grant that is online, it enrolls this
 vault there and keeps the two in sync. Status per host is `sync.status` (the Devices panel);
 `sync.now` runs a round immediately.

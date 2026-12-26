@@ -112,7 +112,19 @@ EOF
 # Prints each manifest listed in $2 followed by the feature flags src-tauri's build enables for it, so
 # a crate compiled on its own keeps the tests behind them. Fails rather than leaving any flag out.
 fx_preflight_split_features() {
-  local repo_root="$1" rel features
+  local repo_root="$1" list="$2" rel features out
+  [ -n "$list" ] || return 0
+  if grep -q -- '--batch' "$repo_root/scripts/lib/crate-features.mjs" 2>/dev/null; then
+    out=$(cd "$repo_root" && PATH="$PATH:$HOME/.bun/bin" bun scripts/lib/crate-features.mjs --batch <<EOF
+$list
+EOF
+    ) || {
+      echo "preflight: scripts/lib/crate-features.mjs could not tell which features src-tauri enables for split crates" >&2
+      return 1
+    }
+    printf '%s\n' "$out"
+    return 0
+  fi
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     features=$(cd "$repo_root" && PATH="$PATH:$HOME/.bun/bin" bun scripts/lib/crate-features.mjs "$rel" </dev/null) || {
@@ -121,7 +133,7 @@ fx_preflight_split_features() {
     }
     printf '%s %s\n' "$rel" "$features"
   done <<EOF
-$2
+$list
 EOF
 }
 
@@ -145,7 +157,7 @@ fx_preflight_check_one_fmt() {
 fx_preflight_run_fmt() {
   local real_cargo="$1" manifest="$2" toolchain="${3:-}" base="${FERRYX_PREFLIGHT_BASE:-origin/main}"
   local m_dir repo_root extra_m split_list="" rel abs seen_list=":$manifest:"
-  fx_preflight_check_one_fmt "$real_cargo" "$manifest" "$toolchain" || return 10
+  local -a manifests=("$manifest")
   m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P) || m_dir="$PWD"
   repo_root=$(fx_preflight_repo_root "$m_dir" || true)
   if [ -n "$repo_root" ]; then
@@ -158,7 +170,7 @@ fx_preflight_run_fmt() {
           *":$abs:"*) continue ;;
         esac
         seen_list="${seen_list}$abs:"
-        fx_preflight_check_one_fmt "$real_cargo" "$abs" "$toolchain" || return 10
+        manifests+=("$abs")
       done <<EOF
 $split_list
 EOF
@@ -169,11 +181,62 @@ EOF
         *":$extra_m:"*) continue ;;
       esac
       seen_list="${seen_list}$extra_m:"
-      fx_preflight_check_one_fmt "$real_cargo" "$extra_m" "$toolchain" || return 10
+      manifests+=("$extra_m")
     done <<EOF
 $(fx_preflight_changed_manifests "$repo_root" "$manifest" "$base")
 EOF
   fi
+  FX_PREFLIGHT_LAST_FMT_MANIFESTS="$seen_list"
+
+  if [ "${#manifests[@]}" -le 1 ]; then
+    fx_preflight_check_one_fmt "$real_cargo" "$manifest" "$toolchain" || return 10
+    return 0
+  fi
+
+  local jobs="${FERRYX_FMT_JOBS:-8}"
+  case "$jobs" in
+    ''|*[!0-9]*) jobs=8 ;;
+  esac
+  [ "$jobs" -ge 1 ] || jobs=1
+  [ "$jobs" -le 16 ] || jobs=16
+
+  local tmp_dir idx=0 total=${#manifests[@]} failed=0
+  tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t fx-fmt) || return 10
+  while [ "$idx" -lt "$total" ]; do
+    local -a pids=()
+    local batch_start="$idx" batch_end=$((idx + jobs))
+    [ "$batch_end" -le "$total" ] || batch_end="$total"
+    local i="$batch_start"
+    while [ "$i" -lt "$batch_end" ]; do
+      (
+        if fx_preflight_check_one_fmt "$real_cargo" "${manifests[$i]}" "$toolchain" 2>"$tmp_dir/$i.err"; then
+          printf '0\n' >"$tmp_dir/$i.rc"
+        else
+          printf '10\n' >"$tmp_dir/$i.rc"
+        fi
+      ) &
+      pids+=("$!")
+      i=$((i + 1))
+    done
+    local p
+    for p in ${pids[@]+"${pids[@]}"}; do
+      wait "$p" || true
+    done
+    i="$batch_start"
+    while [ "$i" -lt "$batch_end" ]; do
+      if [ "$(cat "$tmp_dir/$i.rc" 2>/dev/null || echo 10)" != "0" ]; then
+        [ -s "$tmp_dir/$i.err" ] && cat "$tmp_dir/$i.err" >&2
+        failed=1
+      fi
+      i=$((i + 1))
+    done
+    if [ "$failed" -ne 0 ]; then
+      rm -rf "$tmp_dir"
+      return 10
+    fi
+    idx="$batch_end"
+  done
+  rm -rf "$tmp_dir"
   return 0
 }
 
@@ -199,7 +262,7 @@ fx_checkout_workspace_root() {
 
 # Package names of every manifest inside a workspace root, the root package included.
 fx_checkout_packages() {
-  find "$1" \( -name target -o -name node_modules -o -name .git \) -prune -o -name Cargo.toml -print |
+  find "$1" \( -name target -o -name node_modules -o -name .git -o -name src -o -name tests -o -name benches -o -name examples \) -prune -o -name Cargo.toml -print |
     while IFS= read -r m; do
       sed -n '/^\[package\]/,/^\[[^p]/s/^name *= *"\([^"]*\)".*/\1/p' "$m" | head -n 1
     done
@@ -207,19 +270,35 @@ fx_checkout_packages() {
 
 # Files under target $1 that belong to the fingerprints of the packages in root $2 (debug, release
 # and --target profiles, both build-dir layouts), narrowed by the remaining find arguments.
+# Globs each package's own directories directly so find never walks thousands of third-party crates.
 fx_checkout_fingerprints() {
-  local tdir="$1" root="$2" name d
+  local tdir="$1" root="$2" name d p
   shift 2
-  local -a dirs=() match=()
-  for d in "$tdir"/*/.fingerprint "$tdir"/*/*/.fingerprint "$tdir"/*/build "$tdir"/*/*/build; do
-    [ -d "$d" ] && dirs+=("$d")
+  local -a names=() pkg_dirs=()
+  while IFS= read -r name; do
+    [ -n "$name" ] && names+=("$name")
+  done <<EOF
+$(fx_checkout_packages "$root")
+EOF
+  [ ${#names[@]} -gt 0 ] || return 0
+  for d in "$tdir"/*/.fingerprint "$tdir"/*/*/.fingerprint; do
+    [ -d "$d" ] || continue
+    for name in "${names[@]}"; do
+      for p in "$d/$name"-????????????????; do
+        [ -d "$p" ] && pkg_dirs+=("$p")
+      done
+    done
   done
-  for name in $(fx_checkout_packages "$root"); do
-    [ ${#match[@]} -eq 0 ] || match+=(-o)
-    match+=(-path "*/.fingerprint/$name-????????????????/*" -o -path "*/build/$name/????????????????/*")
+  for d in "$tdir"/*/build "$tdir"/*/*/build; do
+    [ -d "$d" ] || continue
+    for name in "${names[@]}"; do
+      for p in "$d/$name"/????????????????; do
+        [ -d "$p" ] && pkg_dirs+=("$p")
+      done
+    done
   done
-  [ ${#dirs[@]} -gt 0 ] && [ ${#match[@]} -gt 0 ] || return 0
-  find "${dirs[@]}" -type f \( "${match[@]}" \) "$@" 2>/dev/null
+  [ ${#pkg_dirs[@]} -gt 0 ] || return 0
+  find "${pkg_dirs[@]}" -type f "$@" 2>/dev/null
 }
 
 # True when marker $2 (in target $1) names root $3 and nothing has written those packages since:
@@ -611,15 +690,42 @@ fx_preflight_cargo_wrapper() {
 
   export _FERRYX_IN_PREFLIGHT=1
 
-  if [ "${FERRYX_PREFLIGHT_SKIP_FMT:-0}" != "1" ] && { [ "${FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST:-}" != "$manifest" ] \
-    || [ "${FERRYX_PREFLIGHT_SKIP_FMT_SIG:-}" != "$(fx_preflight_tree_sig "$(dirname "$manifest")")" ]; }; then
-    local t0_fmt t1_fmt
-    t0_fmt=$(date +%s)
-    if ! fx_preflight_run_fmt "$real_cargo" "$manifest" "$toolchain"; then
-      exit 10
+  if [ "${FERRYX_PREFLIGHT_SKIP_FMT:-0}" != "1" ]; then
+    local fmt_sig="" fmt_cached=0 fmt_cache_file=""
+    fmt_sig=$(fx_preflight_tree_sig "$(dirname "$manifest")")
+    if [ -n "$fmt_sig" ] && [ "${FERRYX_PREFLIGHT_SKIP_FMT_SIG:-}" = "$fmt_sig" ]; then
+      if [ "${FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST:-}" = "$manifest" ]; then
+        fmt_cached=1
+      else
+        case "${FERRYX_PREFLIGHT_SKIP_FMT_MANIFESTS:-}" in
+          *":$manifest:"*) fmt_cached=1 ;;
+        esac
+      fi
     fi
-    t1_fmt=$(date +%s)
-    echo "preflight: rustfmt ok ($((t1_fmt - t0_fmt))s)" >&2
+    if [ "$fmt_cached" -eq 0 ] && [ -n "${FERRYX_PREFLIGHT_SHIM_DIR:-}" ] && [ -f "$FERRYX_PREFLIGHT_SHIM_DIR/.fx-fmt-ok" ]; then
+      fmt_cache_file="$FERRYX_PREFLIGHT_SHIM_DIR/.fx-fmt-ok"
+      local cached_sig="" cached_manifests=""
+      cached_sig=$(sed -n '1p' "$fmt_cache_file" 2>/dev/null || true)
+      cached_manifests=$(sed -n '2p' "$fmt_cache_file" 2>/dev/null || true)
+      if [ -n "$fmt_sig" ] && [ "$cached_sig" = "$fmt_sig|${FERRYX_PREFLIGHT_BASE:-origin/main}" ]; then
+        case "$cached_manifests" in
+          *":$manifest:"*) fmt_cached=1 ;;
+        esac
+      fi
+    fi
+    if [ "$fmt_cached" -eq 0 ]; then
+      local t0_fmt t1_fmt
+      FX_PREFLIGHT_LAST_FMT_MANIFESTS=":$manifest:"
+      t0_fmt=$(date +%s)
+      if ! fx_preflight_run_fmt "$real_cargo" "$manifest" "$toolchain"; then
+        exit 10
+      fi
+      t1_fmt=$(date +%s)
+      echo "preflight: rustfmt ok ($((t1_fmt - t0_fmt))s)" >&2
+      if [ -n "${FERRYX_PREFLIGHT_SHIM_DIR:-}" ] && [ -n "$fmt_sig" ]; then
+        printf '%s\n%s\n' "$fmt_sig|${FERRYX_PREFLIGHT_BASE:-origin/main}" "$FX_PREFLIGHT_LAST_FMT_MANIFESTS" >"$FERRYX_PREFLIGHT_SHIM_DIR/.fx-fmt-ok" 2>/dev/null || true
+      fi
+    fi
   fi
 
   local repo_root="" split_list="" split_runs="" rel="" abs="" features=""
@@ -668,7 +774,7 @@ fx_preflight_cargo_wrapper() {
     fi
     echo "preflight: cargo check ok ($((t1_chk - t0_chk))s)" >&2
 
-    if [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
+    if [ "$has_named_target" -eq 0 ] && [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
       [ -n "$split_runs" ] || split_runs=$(fx_preflight_split_features "$repo_root" "$split_list") || exit 11
       while read -r rel features; do
         [ -n "$rel" ] || continue
@@ -775,10 +881,12 @@ fx_preflight_early_fmt() {
   manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P)/$(basename "$manifest")"
   local t0 t1
   t0=$(date +%s)
+  FX_PREFLIGHT_LAST_FMT_MANIFESTS=":$manifest:"
   fx_preflight_run_fmt "$real_cargo" "$manifest" || return 10
   t1=$(date +%s)
   echo "preflight: early rustfmt ok ($((t1 - t0))s)" >&2
   export FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST="$manifest"
+  export FERRYX_PREFLIGHT_SKIP_FMT_MANIFESTS="$FX_PREFLIGHT_LAST_FMT_MANIFESTS"
   FERRYX_PREFLIGHT_SKIP_FMT_SIG=$(fx_preflight_tree_sig "$(dirname "$manifest")")
   export FERRYX_PREFLIGHT_SKIP_FMT_SIG
   return 0

@@ -12,4 +12,4 @@
 //!   path disclosure and `X-Content-Type-Options: nosniff`.
 
 /// Socket route a mail-events ticket must be minted against.
-pub const MAIL_EVENTS_SOCKET_TARGET: &str = "/api/v1/mail/events";
+pub use ferryx_remote_core::gateway_targets::MAIL_EVENTS_SOCKET_TARGET;

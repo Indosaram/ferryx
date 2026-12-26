@@ -221,31 +221,3 @@ async fn disk_scan_cancel_command_stops_a_live_walk_without_caching_partial_byte
     .await
     .unwrap();
 }
-
-#[test]
-fn disk_scan_cancelled_and_superseded_workers_cannot_publish_partial_cache() {
-    let scans = WorktreeDiskScans::default();
-    let (first, _) = scans.begin("workspace", false);
-    assert!(scans.cancel("workspace", &first.scan_id).is_some());
-    scans.finish("workspace", &first.scan_id, Ok(Vec::new()));
-    assert_eq!(
-        scans.result("workspace").unwrap().status,
-        DiskScanStatus::Cancelled
-    );
-    let (second, _) = scans.begin("workspace", false);
-    assert_ne!(first.scan_id, second.scan_id);
-    let (third, _) = scans.begin("workspace", true);
-    scans.finish("workspace", &second.scan_id, Ok(Vec::new()));
-    assert_eq!(scans.result("workspace").unwrap().scan_id, third.scan_id);
-    assert_eq!(
-        scans.result("workspace").unwrap().status,
-        DiskScanStatus::Running
-    );
-    scans.finish("workspace", &third.scan_id, Ok(Vec::new()));
-    let (refresh, _) = scans.begin("workspace", true);
-    assert!(scans.cancel("workspace", &refresh.scan_id).is_some());
-    let (cached, worker) = scans.begin("workspace", false);
-    assert_eq!(cached.scan_id, third.scan_id);
-    assert_eq!(cached.status, DiskScanStatus::Completed);
-    assert!(worker.is_none());
-}

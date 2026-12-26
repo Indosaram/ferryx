@@ -1,0 +1,155 @@
+[package]
+name = "ferryx-browser-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Desktop Tauri browser layer: trusted guest bridges, native webview snapshots/downloads/permissions/dialogs, desktop agent authority/page/trusted-input/attach, Wayland OSR, media controls, and codec fallback"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only seams exposed for `ferryx`'s tests. Dev-dependencies only.
+test-support = [
+    "ferryx-browser/test-support",
+    "ferryx-browser-host/test-support",
+    "ferryx-foundation/test-support",
+]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-browser = { path = "../ferryx-browser", features = ["desktop"] }
+ferryx-browser-engine-protocol = { path = "../browser-engine-protocol" }
+ferryx-browser-host = { path = "../ferryx-browser-host", features = ["desktop"] }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+base64 = "0.23"
+cookie = "0.18"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools"] }
+tauri-plugin-dialog = "2"
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSAlert",
+    "NSButton",
+    "NSCell",
+    "NSControl",
+    "NSTextField",
+    "NSEvent",
+    "NSScreen",
+    "NSApplication",
+    "NSDockTile",
+    "NSGraphicsContext",
+    "NSView",
+    "NSWindow",
+    "NSColor",
+    "NSGraphics",
+    "NSResponder",
+    "NSPasteboard",
+    "NSDragging",
+    "NSImageRep",
+    "NSBitmapImageRep",
+    "NSWorkspace",
+    "NSRunningApplication",
+    "NSPrintInfo",
+    "NSPrintOperation",
+    "NSAppearance",
+] }
+objc2-authentication-services = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "ASFoundation",
+    "ASWebAuthenticationSession",
+    "ASWebAuthenticationSessionCallback",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSURL",
+    "NSBundle",
+    "NSDictionary",
+    "NSError",
+    "NSString",
+    "NSGeometry",
+    "NSObject",
+    "NSData",
+    "NSEnumerator",
+    "NSJSONSerialization",
+    "NSProcessInfo",
+    "NSNotification",
+    "NSURLRequest",
+    "NSURLAuthenticationChallenge",
+    "NSURLCredential",
+    "NSURLProtectionSpace",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "block2",
+    "WKWebView",
+    "WKNavigation",
+    "WKContentWorld",
+    "WKUserContentController",
+    "WKUserScript",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
+    "WKFrameInfo",
+    "WKSecurityOrigin",
+    "WKWebViewConfiguration",
+    "objc2-app-kit",
+    "WKUIDelegate",
+    "WKDownload",
+    "WKDownloadDelegate",
+    "WKNavigationDelegate",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.38"
+windows = { version = "0.61", default-features = false, features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Security_Credentials_UI",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "UI_Notifications",
+    "Foundation",
+] }
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gdk = "0.18"
+gtk = { version = "0.18", default-features = false }
+javascriptcore = { package = "javascriptcore-rs", version = "=1.1.2", default-features = false }
+raw-window-handle = "0.6"
+webkit2gtk = { version = "2.0.2", default-features = false }
+
+[dev-dependencies]
+ferryx-browser = { path = "../ferryx-browser", features = ["desktop", "test-support"] }
+ferryx-browser-host = { path = "../ferryx-browser-host", features = ["desktop", "test-support"] }
+ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+tokio = { version = "1.53", features = ["test-util"] }
+
+# browser::webview2_host tests create WebView2 webviews directly with the wry tauri runs on.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+wry = { version = "0.55", default-features = false }
+
+[workspace]

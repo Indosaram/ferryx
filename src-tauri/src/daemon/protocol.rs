@@ -9,15 +9,31 @@ mod tests {
             toml::from_str(include_str!("../../Cargo.toml")).expect("manifest");
         let features = manifest["features"].as_table().expect("features");
         // It only forwards to the crates that hold the QA seams, which must not default to it.
-        assert_eq!(
-            features["local-split-qa"],
-            toml::Value::from(vec![
-                "ferryx-foundation/local-split-qa",
-                "ferryx-terminal/local-split-qa",
-                "ferryx-daemon-client/local-split-qa",
-                "ferryx-native-terminal?/local-split-qa",
-            ])
+        let local_split_qa: Vec<&str> = features["local-split-qa"]
+            .as_array()
+            .expect("local-split-qa feature array")
+            .iter()
+            .map(|v| v.as_str().expect("feature string"))
+            .collect();
+        assert!(
+            !local_split_qa.is_empty()
+                && local_split_qa
+                    .iter()
+                    .all(|entry| entry.ends_with("/local-split-qa")),
+            "local-split-qa must only forward /local-split-qa to split crates: {local_split_qa:?}"
         );
+        for required in [
+            "ferryx-foundation/local-split-qa",
+            "ferryx-terminal/local-split-qa",
+            "ferryx-daemon-client/local-split-qa",
+            "ferryx-daemon/local-split-qa",
+            "ferryx-native-terminal?/local-split-qa",
+        ] {
+            assert!(
+                local_split_qa.contains(&required),
+                "missing required local-split-qa forward {required}: {local_split_qa:?}"
+            );
+        }
         let foundation: toml::Value =
             toml::from_str(include_str!("../../../crates/ferryx-foundation/Cargo.toml"))
                 .expect("foundation manifest");

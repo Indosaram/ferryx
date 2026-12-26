@@ -1,0 +1,70 @@
+[package]
+name = "ferryx-reference-chat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Reference chat engine, agent transcript reader, remote protocol/mirror, and paired-host reference chat forwarding"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Test-only seams for `ferryx`'s unit and integration tests (absent CLI discovery probe,
+# payload ref helpers, and ReferenceScreenCache per-instance counters).
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-agent-accounts = { path = "../ferryx-agent-accounts" }
+ferryx-agent-control = { path = "../ferryx-agent-control" }
+ferryx-daemon-client = { path = "../ferryx-daemon-client" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+ferryx-native-vt = { path = "../ferryx-native-vt" }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-remote-chat = { path = "../ferryx-remote-chat" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
+ferryx-scope = { path = "../ferryx-scope" }
+ferryx-terminal = { path = "../ferryx-terminal" }
+ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime" }
+ferryx-worktree = { path = "../ferryx-worktree" }
+base64 = "0.23"
+futures-util = "0.3"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
+ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
+ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+ferryx-native-vt = { path = "../ferryx-native-vt", features = ["test-support"] }
+ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime", features = ["test-support"] }
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
+ferryx-scope = { path = "../ferryx-scope", features = ["test-support"] }
+ferryx-ssh = { path = "../ferryx-ssh", features = ["test-support"] }
+ferryx-terminal = { path = "../ferryx-terminal", features = ["test-support"] }
+ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime", features = ["test-support"] }
+ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]

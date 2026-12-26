@@ -11,13 +11,16 @@ pub mod output_hub;
 pub mod preferences;
 pub mod program_status;
 pub mod program_status_ingest;
+pub mod protocol_dto;
 pub mod pty;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub mod qa_liveness;
+pub use ferryx_terminal_types::remote_status_key;
 pub mod screen_mirror;
 pub mod scrollback_budget;
 pub mod search_paths;
 pub mod session;
+pub mod session_lifecycle;
 pub mod shell;
 pub mod spawn_env;
 pub mod suspension;
@@ -27,9 +30,11 @@ pub use suspension::windows::install_ownership_verifier;
 pub use error::{PtyError, RemoteFailure, RemoteFailureKind};
 pub use output_hub::*;
 pub use preferences::*;
+pub use protocol_dto::*;
 pub use pty::*;
 pub use scrollback_budget::*;
 pub use session::*;
+pub use session_lifecycle::*;
 pub use shell::*;
 pub use suspension::{
     classify_stop_source, resume_owned, stop_for_owned_suspension, ActuationReceipt, StopGuarantee,
