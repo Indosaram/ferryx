@@ -439,14 +439,67 @@ async fn reopen_answer(conn: &mut SqliteConnection, answered_by: String) -> sqlx
             AND NOT EXISTS (
                 SELECT 1 FROM supervisor_questions later
                  WHERE later.owner_principal = supervisor_questions.owner_principal
-                   AND later.adapter = supervisor_questions.adapter
-                   AND (later.conversation_id = supervisor_questions.conversation_id
+                   AND ((later.adapter = supervisor_questions.adapter
+                         AND later.conversation_id = supervisor_questions.conversation_id)
                         OR later.adapter || ':' || later.conversation_id
                            = supervisor_questions.answered_by)
                    AND julianday(later.created_at) >= julianday(supervisor_questions.answered_at))",
     )
     .bind(answered_by)
     .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Refuses to go on with `actor`'s message, whose turn ended while its tool call ran: the question
+/// it answered opens again, and the question `asked` that the call recorded after the turn ended
+/// goes, because no reply shows it. A turn still in flight after either write needs no call of
+/// this: it leaves the registry before it is settled, so its settle sees the write
+/// ([`reopen_unfinished`]).
+pub async fn withdraw(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    asked: Option<&str>,
+) -> AdmissionError {
+    let undone: sqlx::Result<()> = async {
+        let mut tx = pool.begin().await?;
+        if let Some(question_id) = asked {
+            sqlx::query("DELETE FROM supervisor_questions WHERE question_id = ?")
+                .bind(question_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        reopen_answer(&mut tx, answer_source(actor)).await?;
+        tx.commit().await
+    }
+    .await;
+    match undone {
+        Ok(()) => AdmissionError::Refused {
+            code: "SUPERVISOR_WORK_STALE",
+            message: "the turn of this message ended; nothing was started".into(),
+        },
+        Err(error) => error.into(),
+    }
+}
+
+/// Closes the questions asked in the conversation of `question_id` since it was answered: a run
+/// cut off after it asked one asks it again when it runs again.
+pub async fn supersede_asked_since(
+    pool: &SqlitePool,
+    question_id: &str,
+) -> Result<(), AdmissionError> {
+    sqlx::query(
+        "UPDATE supervisor_questions SET status = 'superseded'
+          WHERE status = 'open' AND EXISTS (
+                SELECT 1 FROM supervisor_questions given
+                 WHERE given.question_id = ? AND given.status = 'answered'
+                   AND given.owner_principal = supervisor_questions.owner_principal
+                   AND given.adapter = supervisor_questions.adapter
+                   AND given.conversation_id = supervisor_questions.conversation_id
+                   AND julianday(supervisor_questions.created_at) >= julianday(given.answered_at))",
+    )
+    .bind(question_id)
+    .execute(pool)
     .await?;
     Ok(())
 }

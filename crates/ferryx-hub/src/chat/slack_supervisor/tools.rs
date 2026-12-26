@@ -1,9 +1,15 @@
 use super::*;
 use crate::supervisor::questions;
 
+fn refused(error: &admission::AdmissionError) -> WorkToolRejection {
+    WorkToolRejection::new(error.code(), &error.to_string())
+}
+
 impl SlackWorkTools {
     pub(super) async fn answer_question(
         &self,
+        scope: &ConversationScope,
+        turn: Option<u64>,
         actor: &ActorContext,
         question_id: &str,
         answer: &str,
@@ -23,6 +29,11 @@ impl SlackWorkTools {
             selected,
             by_typo,
         } = answered;
+        // The turn may have been stopped before the answer was recorded.
+        if actor_for(scope, turn).is_none() {
+            let ended = questions::withdraw(&self.pool, actor, None).await;
+            return Err(refused(&ended));
+        }
         // A typo the hub read as a project name is named in the reply.
         let typo_project = if by_typo && draft.missing == "project" {
             Some(selected.clone())
@@ -69,18 +80,58 @@ impl SlackWorkTools {
                 tracing::warn!(%error, "the typo-matched project was not named in the reply");
             }
         }
+        // The work still needs a choice: the owner's next number answers that question.
+        if let SubmitOutcome::NeedsChoice { missing, detail } = &outcome {
+            let next = crate::supervisor::app_work::next_question(&self.pool, draft, missing)
+                .await
+                .map_err(|error| refused(&error))?;
+            if let Some(next) = next {
+                questions::supersede_asked_since(&self.pool, question_id)
+                    .await
+                    .map_err(|error| refused(&error))?;
+                let missing = next.missing.clone();
+                // His message is an answer, not a request that narrows the list.
+                let asked = self.ask_owner(scope, turn, actor, next, "", None).await?;
+                let detail = format!("{detail}\n{asked}");
+                outcome = SubmitOutcome::NeedsChoice { missing, detail };
+            }
+        }
         Ok(outcome)
+    }
+
+    /// Asks the owner the question `draft` misses an answer to
+    /// ([`crate::supervisor::app_work::ask_choice`]) and returns its text. A turn that ended
+    /// meanwhile asks nothing.
+    async fn ask_owner(
+        &self,
+        scope: &ConversationScope,
+        turn: Option<u64>,
+        actor: &ActorContext,
+        draft: questions::QuestionDraft,
+        owner_text: &str,
+        confirming: Option<&str>,
+    ) -> Result<String, WorkToolRejection> {
+        use crate::supervisor::app_work::ask_choice;
+        let asked = ask_choice(&self.pool, &draft, owner_text, confirming).await;
+        let (question_id, question) = asked.map_err(|error| refused(&error))?;
+        if actor_for(scope, turn).is_none() {
+            let ended = questions::withdraw(&self.pool, actor, Some(&question_id)).await;
+            return Err(refused(&ended));
+        }
+        Ok(format!(
+            "{question}\nReply in this thread with the question id and an option number or name: {question_id}"
+        ))
     }
 
     /// Finishes the answer `actor`'s message recorded for a question, when none of the turn's
     /// tool calls did. `None` when there is nothing to finish.
     async fn finish_answer(
         &self,
+        scope: &ConversationScope,
+        turn: Option<u64>,
         actor: &ActorContext,
     ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
-        let store = |error: admission::AdmissionError| {
-            WorkToolRejection::new(error.code(), &error.to_string())
-        };
+        let store = |error: admission::AdmissionError| refused(&error);
         let answered = questions::answered_by(&self.pool, actor).await;
         let Some(question_id) = answered.map_err(store)? else {
             return Ok(None);
@@ -89,7 +140,8 @@ impl SlackWorkTools {
         if let Some(outcome) = admitted.map_err(store)? {
             return Ok(Some(outcome));
         }
-        self.answer_question(actor, &question_id, &actor.source_body, false)
+        let answer = &actor.source_body;
+        self.answer_question(scope, turn, actor, &question_id, answer, false)
             .await
             .map(Some)
     }
@@ -172,7 +224,14 @@ impl WorkToolHandler for SlackWorkTools {
         match question {
             Ok(Some((question_id, answer, explicitly))) => {
                 match self
-                    .answer_question(&actor, &question_id, &answer, request.engine_corrects)
+                    .answer_question(
+                        &request.scope,
+                        turn,
+                        &actor,
+                        &question_id,
+                        &answer,
+                        request.engine_corrects,
+                    )
                     .await
                 {
                     Ok(outcome) => {
@@ -314,6 +373,11 @@ impl WorkToolHandler for SlackWorkTools {
                     )
                     .await;
                 }
+                // The turn may have been stopped before its number was recorded as the answer.
+                if answers.is_some() && actor_for(&request.scope, turn).is_none() {
+                    let ended = questions::withdraw(&self.pool, &actor, None).await;
+                    return Err(refused(&ended));
+                }
                 // The project the owner confirms first: option 1 of the question it asks.
                 let mut confirming = None;
                 let confirm = if inferred {
@@ -379,34 +443,6 @@ impl WorkToolHandler for SlackWorkTools {
                                     "no supervisor identity for this owner",
                                 )
                             })?;
-                        let options = if missing == "project" {
-                            crate::supervisor::app_work::project_options(
-                                &self.pool,
-                                &identity.supervisor_id,
-                                &actor.source_body,
-                                &crate::supervisor::app_work::proposal_text(&work),
-                            )
-                            .await
-                        } else {
-                            crate::supervisor::app_work::host_options(
-                                &self.pool,
-                                work.project_id.as_deref().unwrap_or_default(),
-                            )
-                            .await
-                        }
-                        .map_err(|error| {
-                            WorkToolRejection::new(error.code(), &error.to_string())
-                        })?;
-                        let options = match &confirming {
-                            Some(project_id) => crate::supervisor::app_work::confirmation_options(
-                                &self.pool, project_id, options,
-                            )
-                            .await
-                            .map_err(|error| {
-                                WorkToolRejection::new(error.code(), &error.to_string())
-                            })?,
-                            None => options,
-                        };
                         let channel_id = request
                             .scope
                             .channel_key
@@ -419,37 +455,23 @@ impl WorkToolHandler for SlackWorkTools {
                             .split(':')
                             .nth(4)
                             .unwrap_or_default();
-                        let (question_id, question) = questions::ask(
-                            &self.pool,
-                            &questions::QuestionDraft {
-                                work: work.clone(),
-                                supervisor_id: identity.supervisor_id,
-                                owner_principal: actor.principal.clone(),
-                                adapter: ChannelProvider::Slack,
-                                conversation_id: request.scope.key(),
-                                channel_id: channel_id.to_owned(),
-                                thread_id: thread_id.to_owned(),
-                                missing: missing.clone(),
-                            },
-                            &options,
-                        )
-                        .await
-                        .map_err(|error| {
-                            WorkToolRejection::new(error.code(), &error.to_string())
-                        })?;
-                        let question = match &confirming {
-                            Some(_) => {
-                                crate::supervisor::app_work::recommend_inferred(
-                                    &self.pool,
-                                    &actor.principal,
-                                    &question_id,
-                                    question,
-                                )
-                                .await
-                            }
-                            None => question,
+                        let draft = questions::QuestionDraft {
+                            work: work.clone(),
+                            supervisor_id: identity.supervisor_id,
+                            owner_principal: actor.principal.clone(),
+                            adapter: ChannelProvider::Slack,
+                            conversation_id: request.scope.key(),
+                            channel_id: channel_id.to_owned(),
+                            thread_id: thread_id.to_owned(),
+                            missing: missing.clone(),
                         };
-                        SubmitOutcome::NeedsChoice { missing, detail: format!("{detail}\n{question}\nReply in this thread with the question id and an option number or name: {question_id}") }
+                        let text = &actor.source_body;
+                        let confirming = confirming.as_deref();
+                        let asked = self
+                            .ask_owner(&request.scope, turn, &actor, draft, text, confirming)
+                            .await?;
+                        let detail = format!("{detail}\n{asked}");
+                        SubmitOutcome::NeedsChoice { missing, detail }
                     }
                     Ok(outcome) => outcome,
                     Err(error) => {
@@ -556,6 +578,8 @@ impl WorkToolHandler for SlackWorkTools {
                     // work registered now; the reply names the pick so he can redirect it.
                     let answered = self
                         .answer_question(
+                            &request.scope,
+                            turn,
                             &actor,
                             &question_id,
                             &option_index.to_string(),
@@ -612,7 +636,7 @@ impl WorkToolHandler for SlackWorkTools {
         if !unfinished {
             return;
         }
-        let finished = self.finish_answer(&actor).await;
+        let finished = self.finish_answer(scope, turn, &actor).await;
         update_record(scope, turn, |live| match finished {
             Ok(outcome) => live.outcomes.extend(outcome),
             Err(rejection) if !live.rejected.contains(&rejection.code) => {

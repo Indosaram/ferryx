@@ -1462,6 +1462,117 @@ async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
     }
 }
 
+/// A project question answered in its thread with a project on two hosts asks for the host there,
+/// and the owner's next number picks one of those hosts.
+#[tokio::test]
+async fn a_slack_project_on_two_hosts_asks_for_the_host_the_next_number_picks() {
+    for (number, host) in [("1", "host-a"), ("2", "host-b")] {
+        let (pool, supervisor_id, project_id) = owner_pool().await;
+        bind_project_host(&pool, &project_id, "host-b", "/srv/ferryx/.git")
+            .await
+            .unwrap();
+        let tools = SlackWorkTools::new(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        );
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "slack:T1:UBOT:D17:hosts".into(),
+        };
+        let question_id = ask_for_project(&pool, supervisor_id, project_id.clone(), &scope).await;
+        let thread = Some(QUESTION_THREAD.to_owned());
+        let chosen = TurnGuard::register(&scope, slack_actor("D17/3.1", "1"), thread.clone());
+        let outcome = tools
+            .handle(work_call(&scope, chosen.generation, submit_result()))
+            .await
+            .unwrap();
+        drop(chosen);
+        let mut conn = pool.acquire().await.unwrap();
+        crate::supervisor::questions::reopen_unfinished(&mut conn, "slack", "D17/3.1")
+            .await
+            .unwrap();
+        drop(conn);
+        let host_question: String = sqlx::query_scalar(
+            "SELECT question_id FROM supervisor_questions
+              WHERE missing = 'host' AND status = 'open' AND thread_id = ?",
+        )
+        .bind(QUESTION_THREAD)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(outcome["missing"], "host", "{outcome}");
+        assert!(outcome.to_string().contains(&host_question), "{outcome}");
+        assert_eq!(question_status(&pool, &question_id).await, "answered");
+        assert_eq!(goals(&pool).await, 0);
+
+        let next = TurnGuard::register(&scope, slack_actor("D17/3.2", number), thread);
+        let admitted = tools
+            .handle(work_call(&scope, next.generation, submit_result()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        let target: (String, String) = sqlx::query_as(
+            "SELECT g.project_id, b.host_id FROM supervisor_goals g
+               JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(target, (project_id, host.to_owned()));
+    }
+}
+
+/// A Slack turn stopped before its answer is recorded, while its tool call runs on, starts no goal
+/// and leaves its question open, for a reply, a message in the thread and a bare number.
+#[tokio::test]
+async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
+    for reference in [Some(QUESTION_TS), Some(QUESTION_THREAD), None] {
+        let (pool, supervisor_id, project_id) = owner_pool().await;
+        let tools = SlackWorkTools::new(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        );
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: "slack:T1:UBOT:D17:early".into(),
+        };
+        let question_id = ask_for_project(&pool, supervisor_id, project_id, &scope).await;
+        let reference = reference.map(str::to_owned);
+        let turn = TurnGuard::register(&scope, slack_actor("D17/4.1", "1"), reference.clone());
+        let generation = turn.generation;
+        // The turn is gone by the time the call's first write to the question returns.
+        let mut stopped = Some(turn);
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            let mut handle = conn.lock_handle().await.unwrap();
+            handle.set_update_hook(move |change| {
+                if change.table == "supervisor_questions" {
+                    drop(stopped.take());
+                }
+            });
+        }
+        let refused = tools
+            .handle(work_call(&scope, generation, submit_result()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_STALE", "{reference:?}");
+        assert_eq!(goals(&pool).await, 0);
+        assert_eq!(question_status(&pool, &question_id).await, "open");
+
+        let next = TurnGuard::register(
+            &scope,
+            slack_actor("D17/4.2", "1"),
+            Some(QUESTION_TS.to_owned()),
+        );
+        let admitted = tools
+            .handle(work_call(&scope, next.generation, submit_result()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        assert_eq!(goals(&pool).await, 1);
+    }
+}
+
 /// The owner's message the supervisor owns but whose thread cannot be bound gets the bind
 /// failure in its own thread; neither the engine nor the legacy persona answers it.
 #[tokio::test]

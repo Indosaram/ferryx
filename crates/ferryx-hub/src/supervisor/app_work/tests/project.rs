@@ -1127,6 +1127,161 @@ async fn a_stop_between_a_question_answer_and_its_admission_starts_no_goal() {
     }
 }
 
+/// The id and status of the newest question the hub asked for `missing`.
+async fn newest_question(pool: &SqlitePool, missing: &str) -> (String, String) {
+    sqlx::query_as(
+        "SELECT question_id, status FROM supervisor_questions WHERE missing = ?
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(missing)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Settles the app message `request_id` as its ended turn does.
+async fn settle_answer(pool: &SqlitePool, request_id: &str) {
+    let mut conn = pool.acquire().await.unwrap();
+    crate::supervisor::questions::reopen_unfinished(&mut conn, "desktop", request_id)
+        .await
+        .unwrap();
+}
+
+/// A project question answered with a project on two hosts asks for the host, and the owner's next
+/// number picks one of those hosts, never another project.
+#[tokio::test]
+async fn a_chosen_project_on_two_hosts_asks_for_the_host_the_next_number_picks() {
+    for (number, host) in [("1", "host-a"), ("2", "host-b")] {
+        let pool = many_project_pool().await;
+        let ferryx = project_id_of(&projects(&pool).await, "ferryx").to_owned();
+        bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
+            .await
+            .unwrap();
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+        let asked = AppTurnGuard::begin(runtime.turns(), "req-two1", "고쳐줘");
+        tools
+            .handle(app(Some(asked.token()), submit()))
+            .await
+            .unwrap();
+        drop(asked);
+        let (project_question, _) = newest_question(&pool, "project").await;
+
+        let chosen =
+            AppTurnGuard::begin_for_question(runtime.turns(), "req-two2", "1", &project_question);
+        let outcome = tools
+            .handle(app(Some(chosen.token()), submit()))
+            .await
+            .unwrap();
+        drop(chosen);
+        settle_answer(&pool, "req-two2").await;
+        let (host_question, status) = newest_question(&pool, "host").await;
+        assert_eq!(outcome["missing"], "host", "{outcome}");
+        assert!(outcome.to_string().contains(&host_question), "{outcome}");
+        assert_eq!(status, "open");
+        assert_eq!(newest_question(&pool, "project").await.1, "answered");
+        assert_eq!(goals(&pool).await, 0);
+
+        let next = AppTurnGuard::begin_bound_for_question(
+            runtime.turns(),
+            APP_TURNS,
+            "req-two3",
+            number,
+            None,
+            Some(QuestionAnswer::Bare(host_question)),
+        );
+        let admitted = tools
+            .handle(app(Some(next.token()), submit()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        assert_eq!(goal_target(&pool).await, (ferryx, host.to_owned()));
+    }
+}
+
+/// A chosen project that is on no host leaves no host to pick: the owner picks another project.
+#[tokio::test]
+async fn a_chosen_project_without_a_host_asks_for_another_project() {
+    let pool = many_project_pool().await;
+    let supervisor_id = ensure_identity(&pool, OWNER).await.unwrap().supervisor_id;
+    create_project(&pool, &supervisor_id, "zeta", "github.com/example/zeta")
+        .await
+        .unwrap();
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+    let asked = AppTurnGuard::begin(runtime.turns(), "req-none1", "고쳐줘");
+    tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    drop(asked);
+    let (first, _) = newest_question(&pool, "project").await;
+
+    let chosen = AppTurnGuard::begin_for_question(runtime.turns(), "req-none2", "zeta", &first);
+    let outcome = tools
+        .handle(app(Some(chosen.token()), submit()))
+        .await
+        .unwrap();
+    drop(chosen);
+    settle_answer(&pool, "req-none2").await;
+    assert_eq!(outcome["missing"], "project", "{outcome}");
+    assert!(outcome.to_string().contains("ferryx"), "{outcome}");
+    let (second, status) = newest_question(&pool, "project").await;
+    assert_ne!(second, first);
+    assert_eq!(status, "open");
+    assert_eq!(asked_project(&pool).await.as_deref(), Some("app:req-none2"));
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// A turn stopped before its answer is recorded, while its tool call runs on, starts no goal and
+/// leaves its question open, whether the message named the question or is a bare number.
+#[tokio::test]
+async fn a_stop_before_a_question_answer_is_recorded_starts_no_goal() {
+    for by_id in [true, false] {
+        let pool = many_project_pool().await;
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+        let asked = AppTurnGuard::begin(runtime.turns(), "req-early1", "고쳐줘");
+        tools
+            .handle(app(Some(asked.token()), submit()))
+            .await
+            .unwrap();
+        drop(asked);
+        let (question_id, _) = newest_question(&pool, "project").await;
+
+        let turn = if by_id {
+            AppTurnGuard::begin_for_question(runtime.turns(), "req-early2", "1", &question_id)
+        } else {
+            AppTurnGuard::begin(runtime.turns(), "req-early2", "1")
+        };
+        let token = turn.token();
+        // The turn is gone by the time the call's first write to the question returns.
+        let mut stopped = Some(turn);
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            let mut handle = conn.lock_handle().await.unwrap();
+            handle.set_update_hook(move |change| {
+                if change.table == "supervisor_questions" {
+                    drop(stopped.take());
+                }
+            });
+        }
+        let refused = tools.handle(app(Some(token), submit())).await.unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_STALE", "by id: {by_id}");
+        assert_eq!(goals(&pool).await, 0);
+        assert_eq!(newest_question(&pool, "project").await.1, "open");
+
+        let next =
+            AppTurnGuard::begin_for_question(runtime.turns(), "req-early3", "1", &question_id);
+        let admitted = tools
+            .handle(app(Some(next.token()), submit()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        assert_eq!(goals(&pool).await, 1);
+    }
+}
+
 /// The next run of a cut-off answer is finished also when its model calls no work tool, once, and
 /// the turn's reply can name the goal. A turn that answered nothing finishes nothing.
 #[tokio::test]

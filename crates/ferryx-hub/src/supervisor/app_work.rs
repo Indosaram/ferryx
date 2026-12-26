@@ -240,6 +240,7 @@ impl AppWorkTools {
     async fn answer(
         &self,
         actor: &ActorContext,
+        turn: Option<u64>,
         question: &QuestionAnswer,
         engine_corrects: bool,
     ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
@@ -251,7 +252,7 @@ impl AppWorkTools {
             .await
             .map_err(|error| refused(&error))?;
         let questions::Answered {
-            draft,
+            mut draft,
             selected,
             by_typo,
         } = match (answered, question) {
@@ -264,7 +265,12 @@ impl AppWorkTools {
                 ));
             }
         };
-        let mut work = draft.work;
+        // The turn may have been stopped before the answer was recorded.
+        if !turn_current(self.runtime.turns(), &self.channel, turn) {
+            let ended = questions::withdraw(&self.pool, actor, None).await;
+            return Err(refused(&ended));
+        }
+        let work = &mut draft.work;
         let typo_project = if by_typo && draft.missing == "project" {
             Some(selected.clone())
         } else {
@@ -288,7 +294,7 @@ impl AppWorkTools {
             }
         }
         let mut outcome = self
-            .admit(actor, &work, engine_corrects, Some(question_id))
+            .admit(actor, &draft.work, engine_corrects, Some(question_id))
             .await
             .map_err(|error| refused(&error))?;
         // A typo the hub read as a project name is named in the reply.
@@ -298,7 +304,71 @@ impl AppWorkTools {
                 tracing::warn!(%error, "the typo-matched project was not named in the reply");
             }
         }
+        // The work still needs a choice: the owner's next number answers that question.
+        if let SubmitOutcome::NeedsChoice { missing, detail } = &outcome {
+            let next = next_question(&self.pool, draft, missing)
+                .await
+                .map_err(|error| refused(&error))?;
+            if let Some(next) = next {
+                let next = questions::QuestionDraft {
+                    adapter: self.channel.adapter,
+                    conversation_id: actor.source_message_id.clone(),
+                    channel_id: self.channel.question_channel_id().to_owned(),
+                    thread_id: String::new(),
+                    ..next
+                };
+                let missing = next.missing.clone();
+                // His message is an answer, not a request that narrows the list.
+                let asked = self.ask_owner(actor, turn, next, "", None).await?;
+                let detail = format!("{detail}\n{asked}");
+                outcome = SubmitOutcome::NeedsChoice { missing, detail };
+            }
+        }
+        self.mark_project_choice(actor, &outcome).await;
         Ok(Some(outcome))
+    }
+
+    /// Asks the owner the question `draft` misses an answer to, in place of one this message asked
+    /// before ([`ask_choice`]), and returns its text. A turn that ended meanwhile asks nothing.
+    async fn ask_owner(
+        &self,
+        actor: &ActorContext,
+        turn: Option<u64>,
+        draft: questions::QuestionDraft,
+        owner_text: &str,
+        confirming: Option<&str>,
+    ) -> Result<String, WorkToolRejection> {
+        sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = ? AND conversation_id = ? AND status = 'open'")
+            .bind(&draft.owner_principal)
+            .bind(draft.adapter.as_str())
+            .bind(&draft.conversation_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
+        let asked = ask_choice(&self.pool, &draft, owner_text, confirming).await;
+        let (question_id, question) = asked.map_err(|error| refused(&error))?;
+        if !turn_current(self.runtime.turns(), &self.channel, turn) {
+            let ended = questions::withdraw(&self.pool, actor, Some(&question_id)).await;
+            return Err(refused(&ended));
+        }
+        Ok(format!(
+            "{question}\nAnswer with question id {question_id} and an option number or name."
+        ))
+    }
+
+    /// Records whether `actor`'s message ended in a project question, which the owner's next
+    /// message may answer ([`record_project_choice`]).
+    async fn mark_project_choice(&self, actor: &ActorContext, outcome: &SubmitOutcome) {
+        let owner = &actor.principal;
+        let asked = match outcome {
+            SubmitOutcome::NeedsChoice { missing, .. } if missing == "project" => {
+                Some(actor.source_message_id.as_str())
+            }
+            _ => None,
+        };
+        if let Err(error) = record_project_choice(&self.pool, owner, asked).await {
+            tracing::warn!(%error, owner = %owner, "the project question was not recorded");
+        }
     }
 
     /// Finishes the answer the live turn `turn`'s message recorded for a question, when none of
@@ -331,8 +401,8 @@ impl AppWorkTools {
         let outcome = match admitted {
             Some(outcome) => Some(outcome),
             None => {
-                self.answer(&actor, &QuestionAnswer::Named(question_id), false)
-                    .await?
+                let question = QuestionAnswer::Named(question_id);
+                self.answer(&actor, Some(turn), &question, false).await?
             }
         };
         if let Some(outcome) = &outcome {
@@ -416,7 +486,7 @@ impl WorkToolHandler for AppWorkTools {
                 };
                 if let Some(question) = &question {
                     let answered = self
-                        .answer(&actor, question, request.engine_corrects)
+                        .answer(&actor, turn, question, request.engine_corrects)
                         .await?;
                     if let Some(outcome) = answered {
                         turns.push_outcome(turn, &outcome);
@@ -454,19 +524,7 @@ impl WorkToolHandler for AppWorkTools {
                     .map_err(|error| refused(&error))?;
                     // A handover that needs a project leaves the project question open for the
                     // next submit; one that needs a session does not.
-                    let asked = match &outcome {
-                        SubmitOutcome::NeedsChoice { missing, .. } if missing == "project" => {
-                            Some(actor.source_message_id.as_str())
-                        }
-                        _ => None,
-                    };
-                    if let Err(error) = record_project_choice(&self.pool, &owner, asked).await {
-                        tracing::warn!(
-                            %error,
-                            owner = %owner,
-                            "the project question was not recorded"
-                        );
-                    }
+                    self.mark_project_choice(&actor, &outcome).await;
                     turns.push_outcome(turn, &outcome);
                     return serde_json::to_value(&outcome).map_err(|error| {
                         WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
@@ -487,6 +545,11 @@ impl WorkToolHandler for AppWorkTools {
                     Ok(resolved) => resolved,
                     Err(error) => return Err(refused(&error)),
                 };
+                // The turn may have been stopped before its number was recorded as the answer.
+                if answers.is_some() && !turn_current(turns, &self.channel, turn) {
+                    let ended = questions::withdraw(&self.pool, &actor, None).await;
+                    return Err(refused(&ended));
+                }
                 let confirm = if inferred {
                     inferred_needs_confirmation(&actor.source_body, &work)
                 } else {
@@ -537,77 +600,29 @@ impl WorkToolHandler for AppWorkTools {
                                     "no supervisor identity for this owner",
                                 )
                             })?;
-                        let options = if missing == "project" {
-                            project_options(
-                                &self.pool,
-                                &identity.supervisor_id,
-                                &actor.source_body,
-                                &proposal_text(&work),
-                            )
-                            .await
-                        } else {
-                            host_options(&self.pool, work.project_id.as_deref().unwrap_or_default())
-                                .await
-                        }
-                        .map_err(|error| refused(&error))?;
-                        let options = match &confirming {
-                            Some(project_id) => {
-                                confirmation_options(&self.pool, project_id, options)
-                                    .await
-                                    .map_err(|error| refused(&error))?
-                            }
-                            None => options,
+                        let draft = questions::QuestionDraft {
+                            work: work.clone(),
+                            supervisor_id: identity.supervisor_id,
+                            owner_principal: owner.clone(),
+                            // Asked where the turn came from, so the owner answers there: a
+                            // Telegram chat's question is that chat's.
+                            adapter: self.channel.adapter,
+                            conversation_id: actor.source_message_id.clone(),
+                            channel_id: self.channel.question_channel_id().to_owned(),
+                            thread_id: String::new(),
+                            missing: missing.clone(),
                         };
-                        sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = ? AND conversation_id = ? AND status = 'open'")
-                            .bind(&owner)
-                            .bind(self.channel.adapter.as_str())
-                            .bind(&actor.source_message_id)
-                            .execute(&self.pool)
-                            .await
-                            .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
-                        let (question_id, question) = super::questions::ask(
-                            &self.pool,
-                            &super::questions::QuestionDraft {
-                                work: work.clone(),
-                                supervisor_id: identity.supervisor_id,
-                                owner_principal: owner.clone(),
-                                // Asked where the turn came from, so the owner answers there:
-                                // a Telegram chat's question is that chat's.
-                                adapter: self.channel.adapter,
-                                conversation_id: actor.source_message_id.clone(),
-                                channel_id: self.channel.question_channel_id().to_owned(),
-                                thread_id: String::new(),
-                                missing: missing.clone(),
-                            },
-                            &options,
-                        )
-                        .await
-                        .map_err(|error| refused(&error))?;
-                        let question = match &confirming {
-                            Some(_) => {
-                                recommend_inferred(&self.pool, &owner, &question_id, question).await
-                            }
-                            None => question,
-                        };
-                        SubmitOutcome::NeedsChoice {
-                            missing,
-                            detail: format!("{detail}\n{question}\nAnswer with question id {question_id} and an option number or name."),
-                        }
+                        let text = &actor.source_body;
+                        let asked = self
+                            .ask_owner(&actor, turn, draft, text, confirming.as_deref())
+                            .await?;
+                        let detail = format!("{detail}\n{asked}");
+                        SubmitOutcome::NeedsChoice { missing, detail }
                     }
                     result => result.map_err(|error| refused(&error))?,
                 };
-                let legacy_answer_marker = match &outcome {
-                    SubmitOutcome::NeedsChoice { missing, .. } if missing == "project" => {
-                        Some(actor.source_message_id.as_str())
-                    }
-                    _ => None,
-                };
                 if self.channel.owner_authored {
-                    if let Err(error) =
-                        record_project_choice(&self.pool, &owner, legacy_answer_marker).await
-                    {
-                        tracing::warn!(%error, owner = %owner, "legacy project answer marker was not recorded");
-                    }
+                    self.mark_project_choice(&actor, &outcome).await;
                 }
                 turns.push_outcome(turn, &outcome);
                 serde_json::to_value(&outcome).map_err(|error| {

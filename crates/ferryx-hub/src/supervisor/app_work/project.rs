@@ -372,6 +372,53 @@ pub(crate) async fn confirmation_options(
     Ok(first)
 }
 
+/// Asks the owner for the project or host `draft` misses, listing what he may pick, and returns the
+/// question's id and text. `owner_text` is his request, whose project names narrow the list, and
+/// `confirming` the inferred project he confirms: option 1, recommended.
+pub(crate) async fn ask_choice(
+    pool: &SqlitePool,
+    draft: &questions::QuestionDraft,
+    owner_text: &str,
+    confirming: Option<&str>,
+) -> Result<(String, String), AdmissionError> {
+    let options = if draft.missing == "project" {
+        let proposal = proposal_text(&draft.work);
+        project_options(pool, &draft.supervisor_id, owner_text, &proposal).await?
+    } else {
+        host_options(pool, draft.work.project_id.as_deref().unwrap_or_default()).await?
+    };
+    let Some(project_id) = confirming else {
+        return questions::ask(pool, draft, &options).await;
+    };
+    let options = confirmation_options(pool, project_id, options).await?;
+    let (question_id, question) = questions::ask(pool, draft, &options).await?;
+    let owner = &draft.owner_principal;
+    let question = recommend_inferred(pool, owner, &question_id, question).await;
+    Ok((question_id, question))
+}
+
+/// The question to ask when admission needs `missing` for the work `draft` holds, whose own
+/// question the owner just answered. A project without a host leaves no host to pick, so he picks
+/// another project. `None` for a choice no question asks for.
+pub(crate) async fn next_question(
+    pool: &SqlitePool,
+    mut draft: questions::QuestionDraft,
+    missing: &str,
+) -> Result<Option<questions::QuestionDraft>, AdmissionError> {
+    let project_id = draft.work.project_id.as_deref().unwrap_or_default();
+    let has_host = !host_options(pool, project_id).await?.is_empty();
+    draft.missing = match missing {
+        "host" if has_host => "host".to_owned(),
+        "host" | "project" => {
+            draft.work.project_id = None;
+            "project".to_owned()
+        }
+        _ => return Ok(None),
+    };
+    draft.work.host_id = None;
+    Ok(Some(draft))
+}
+
 /// Marks option 1 of the confirmation question `question_id` (the inferred project) as the
 /// recommended one, so `yes` or `네` picks it ([`questions::answer_question`]), and returns
 /// the question as it now reads; `question` unchanged when it could not be marked.
