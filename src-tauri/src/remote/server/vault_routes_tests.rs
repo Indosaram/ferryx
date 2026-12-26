@@ -65,7 +65,9 @@ impl VaultRouteHarness {
             let runtime = dir.path().join("vault-runtime");
             std::fs::create_dir_all(&home).unwrap();
             std::fs::create_dir_all(&runtime).unwrap();
-            let presence = Arc::new(ScriptedPresence::new((0..4).map(|_| Ok(PresenceMethod::Scripted))));
+            let presence = Arc::new(ScriptedPresence::new(
+                (0..4).map(|_| Ok(PresenceMethod::Scripted)),
+            ));
             let identity = Arc::new(SyncMemoryStore::default());
             let host = VaultBrokerHost::start_in_with_identity(
                 home,
@@ -293,10 +295,7 @@ async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
     assert_eq!(body["code"], "INVALID_REQUEST");
 
     let oversized_answer = vec![b' '; VAULT_ANSWER_MAX_BYTES + 1];
-    for uri in [
-        "/api/v1/vault/approvals/answer",
-        "/api/v1/vault/approver",
-    ] {
+    for uri in ["/api/v1/vault/approvals/answer", "/api/v1/vault/approver"] {
         let (status, body) = harness
             .send("POST", uri, Some(&token), oversized_answer.clone())
             .await;
@@ -328,7 +327,12 @@ async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
     }))
     .unwrap();
     let (status, body) = harness
-        .send("POST", "/api/v1/vault/approver", Some(&token), unknown_approver)
+        .send(
+            "POST",
+            "/api/v1/vault/approver",
+            Some(&token),
+            unknown_approver,
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "INVALID_REQUEST");
@@ -357,9 +361,8 @@ async fn vault_use_binds_principal_to_device_id_even_when_body_claims_another_ma
 
     let h = Arc::clone(&harness);
     let tok = token.clone();
-    let use_task = tokio::spawn(async move {
-        h.send("POST", "/api/v1/vault/use", Some(&tok), body).await
-    });
+    let use_task =
+        tokio::spawn(async move { h.send("POST", "/api/v1/vault/use", Some(&tok), body).await });
 
     let info = wait_for_pending_approval(&broker, &mut watch).await;
     assert_eq!(info.principal, format!("machine:{device_id}/{claimed}"));
@@ -384,9 +387,7 @@ async fn vault_use_binds_principal_to_device_id_even_when_body_claims_another_ma
 
 #[tokio::test]
 async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
-    let harness = Arc::new(
-        VaultRouteHarness::new(true).await,
-    );
+    let harness = Arc::new(VaultRouteHarness::new(true).await);
     let attach_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
     let attach_public = x25519_dalek::PublicKey::from(&attach_secret);
     let (token, _) = harness.issue_token_with_attach(
@@ -405,7 +406,7 @@ async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
         "params": {
             "item": item_id,
             "program": std::env::current_exe().unwrap(),
-            "program_sha256": [7u8; 32],
+            "program_sha256": vec![7u8; 32],
             "args": ["ok"],
             "env": "TEST_SECRET"
         }
@@ -414,9 +415,8 @@ async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
 
     let h = Arc::clone(&harness);
     let tok = token.clone();
-    let use_task = tokio::spawn(async move {
-        h.send("POST", "/api/v1/vault/use", Some(&tok), body).await
-    });
+    let use_task =
+        tokio::spawn(async move { h.send("POST", "/api/v1/vault/use", Some(&tok), body).await });
 
     let info = wait_for_pending_approval(&broker, &mut watch).await;
     broker
@@ -438,10 +438,9 @@ async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
 }
 
 #[tokio::test]
-async fn vault_answer_refusing_needs_no_signature_and_attestation_checks_enforce_key_digest_and_replay() {
-    let harness = Arc::new(
-        VaultRouteHarness::new(true).await,
-    );
+async fn vault_answer_refusing_needs_no_signature_and_attestation_checks_enforce_key_digest_and_replay(
+) {
+    let harness = Arc::new(VaultRouteHarness::new(true).await);
     let (token, _) = harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
     let item_id = harness.seed_canary_item("attested-secret");
     let broker = harness.broker();
@@ -480,7 +479,8 @@ async fn vault_answer_refusing_needs_no_signature_and_attestation_checks_enforce
     let h = Arc::clone(&harness);
     let tok = token.clone();
     let task_1 = tokio::spawn(async move {
-        h.send("POST", "/api/v1/vault/use", Some(&tok), body_1).await
+        h.send("POST", "/api/v1/vault/use", Some(&tok), body_1)
+            .await
     });
     let info_1 = wait_for_pending_approval(&broker, &mut watch).await;
     let (status, _) = harness
@@ -509,7 +509,8 @@ async fn vault_answer_refusing_needs_no_signature_and_attestation_checks_enforce
     let h = Arc::clone(&harness);
     let tok = token.clone();
     let task_2 = tokio::spawn(async move {
-        h.send("POST", "/api/v1/vault/use", Some(&tok), body_2).await
+        h.send("POST", "/api/v1/vault/use", Some(&tok), body_2)
+            .await
     });
     let info_2 = wait_for_pending_approval(&broker, &mut watch).await;
     let digest_2 = approval_request_digest(&info_2);

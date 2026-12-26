@@ -757,9 +757,7 @@ impl VaultBrokerSlot {
             .await;
     }
 
-    fn browser_fill_handler(
-        &self,
-    ) -> Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> {
+    fn browser_fill_handler(&self) -> Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> {
         self.browser_fill_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

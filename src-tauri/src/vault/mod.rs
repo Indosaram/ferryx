@@ -39,11 +39,11 @@ pub use broker_host::{
 #[cfg(feature = "desktop")]
 pub use browser_fill_handler::FerryxBrowserFillHandler;
 pub use browser_fill_proxy::GuiBrowserFillProxy;
-pub use tab_fill::TabFillHandler;
 pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
 #[cfg(feature = "hub")]
 pub use supervisor_pass::SupervisorPasses;
+pub use tab_fill::TabFillHandler;
 
 /// The presence boundary a broker generation must use.
 ///

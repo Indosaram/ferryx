@@ -4,8 +4,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use keyferryx_core::store::{ItemId, Store};
 
 use super::tests::{
-    encrypted_legacy_record, enroll_peer, fixture, legacy_tombstone_record,
-    new_item_with_id, sealed_record, signed_batch,
+    encrypted_legacy_record, enroll_peer, fixture, legacy_tombstone_record, new_item_with_id,
+    sealed_record, signed_batch,
 };
 use super::*;
 
