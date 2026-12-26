@@ -12,6 +12,7 @@ pub mod ssh;
 pub mod tunnel;
 
 pub mod calendar;
+#[cfg(feature = "hub")]
 pub mod core_tools;
 pub mod host_ref;
 pub mod mail;
