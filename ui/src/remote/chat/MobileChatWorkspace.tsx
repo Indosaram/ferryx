@@ -1254,7 +1254,6 @@ const MobileChatWorkspaceBody: React.FC<
                   senderName={msg.senderName}
                   attachments={msg.attachments}
                   toolCalls={visibleToolCalls(msg.toolCalls)}
-                  approvalAction={msg.approvalAction}
                   // The live turn is the last assistant row: it is the one whose end is announced.
                   // A row that carries its own state keeps it.
                   activityState={
