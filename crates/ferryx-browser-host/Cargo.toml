@@ -40,7 +40,7 @@ cookie = "0.18"
 dirs = "6"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "148d5035e02ad5afe0183657973d51ec444beadb" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
 parking_lot = "0.12"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.8"
@@ -94,7 +94,7 @@ ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime", features 
 ferryx-power = { path = "../ferryx-power", features = ["test-support"] }
 ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
 ferryx-vault = { path = "../ferryx-vault", features = ["test-support"] }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "148d5035e02ad5afe0183657973d51ec444beadb", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1.53", features = ["test-util"] }
 
