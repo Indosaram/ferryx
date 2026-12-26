@@ -13,12 +13,12 @@ import {
 
 // Vitest runs with `ui/` as its root, so the Rust contract sits one level up.
 const rustContract = readFileSync(
-  resolve(process.cwd(), "../src-tauri/src/ipc/file_preview_contract.rs"),
+  resolve(process.cwd(), "../crates/ferryx-file-preview/src/contract.rs"),
   "utf8",
 );
 // The encodings and text bounds live in the headless half of the contract.
 const rustTextContract = readFileSync(
-  resolve(process.cwd(), "../src-tauri/src/ipc/file_preview_text.rs"),
+  resolve(process.cwd(), "../crates/ferryx-foundation/src/file_preview_text.rs"),
   "utf8",
 );
 

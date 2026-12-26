@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
-// Executes the real Chromium-tab media probe (src-tauri/src/browser/codec_media_probe.js) in a
+// Executes the real Chromium-tab media probe (crates/ferryx-browser-desktop/src/browser/codec_media_probe.js) in a
 // jsdom page of its own. jsdom plays no media, so each test sets the media state the engine
 // would report (networkState, error) on the elements and answers canPlayType for the engine.
-const PROBE_PATH = resolve(__dirname, '../../../src-tauri/src/browser/codec_media_probe.js');
+const PROBE_PATH = resolve(__dirname, '../../../crates/ferryx-browser-desktop/src/browser/codec_media_probe.js');
 const NETWORK_NO_SOURCE = 3;
 
 type Probe = { document: Document; reports: string[]; install: () => void; window: JSDOM['window'] };
