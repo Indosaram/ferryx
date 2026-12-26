@@ -296,7 +296,12 @@ impl StatusMessage {
                         self.ts = value
                             .get("ts")
                             .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned)
+                            .map(str::to_owned);
+                        // A status line says nothing the owner answers, so it hides no question.
+                        if let Some(ts) = &self.ts {
+                            let platform = super::slack::PLATFORM;
+                            super::posts::forget(platform, &self.channel, ts).await;
+                        }
                     }
                     Err(error) => tracing::warn!(%error, "turn status message was not posted"),
                 }
@@ -426,6 +431,47 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert!(!in_quiet_hours(at));
+    }
+
+    /// The line a stopped turn leaves is not the newest post, so a number still answers the
+    /// question above it.
+    #[tokio::test]
+    async fn the_line_of_a_stopped_turn_is_no_post() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (base, calls) = super::super::slack_web::mock::serve("UBOT").await;
+        let home = SessionKey::new("slack", Some("T1"), "CHOME", Some("1.1"), "");
+        let start = DateTime::parse_from_rfc3339("2026-10-23T12:00:00+09:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let turn = async {
+            let mut status = StatusMessage::new(
+                &home.storage_key(),
+                "CHOME",
+                Some("1.1"),
+                "find page 18",
+                start,
+                STATUS_INTERVAL,
+            );
+            status.tick(start + chrono::Duration::minutes(3)).await;
+            let stopped = Err("stopped by the owner".to_owned());
+            status
+                .finish(start + chrono::Duration::minutes(4), stopped, false)
+                .await;
+        };
+        let recorded = super::super::posts::carrying(&pool, None, turn);
+        super::super::slack::with_test_api(base, "xoxb-test".into(), recorded).await;
+        let methods: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect();
+        assert_eq!(methods, ["chat.postMessage", "chat.update"]);
+        let posts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_posts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(posts, 0);
     }
 
     #[tokio::test]
