@@ -8,7 +8,7 @@
 | Warm standby | standby VPS (`ferryx-relay.service` + `standby.conf` drop-in) | read-only replica, refreshed every minute | disabled |
 
 The account database is `<FERRYX_ACCOUNT_DATA_DIR>/account-store.sqlite3`
-(`src-tauri/src/account/store_sqlite/mod.rs`, `STORE_SQLITE_FILENAME`). Never use
+(`crates/ferryx-account/src/store_sqlite/mod.rs`, `STORE_SQLITE_FILENAME`). Never use
 `relay.checka.cc`; the tooling rejects it.
 
 ## One writer, always
@@ -38,7 +38,7 @@ row per account in the account database (schema v3): `supervisor_leases` (holder
 `expires_at`, last checkpoint id, released flag, reservation), `supervisor_lease_fences`
 (the highest fence ever issued, never lowered) and `supervisor_relay_epoch` (one row, `0`
 until the first promotion). Lease rows are never deleted, only marked released. The rules live
-in `src-tauri/src/account/supervisor_lease.rs`:
+in `crates/ferryx-account/src/supervisor_lease.rs`:
 
 - `TTL_SECS = 120`: every grant and renew is valid for 120 s of relay time.
 - `RENEW_SECS = 20`: the holder renews every 20 s.
@@ -83,7 +83,7 @@ No other machine can take the lease over and nothing is released. A move or a ta
 the primary or for a promotion. A read-only store never runs the v3 migration.
 
 In detail, a standby relay (`ferryx-relay` with `standby.readonly` in its data directory)
-answers lease requests like this (`answer_standby_lease` in `src-tauri/src/remote/relay_server.rs`):
+answers lease requests like this (`answer_standby_lease` in `crates/ferryx-relay/src/relay_server.rs`):
 
 - `SupervisorLeaseAcquire` and `SupervisorLeaseRelease` get outcome `unavailable` with
   `reasonCode` `ACCOUNT_STORE_READ_ONLY`, without reading the store. This includes a forced

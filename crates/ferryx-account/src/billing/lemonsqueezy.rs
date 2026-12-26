@@ -395,9 +395,8 @@ pub fn variant_to_plan(
 /// Parses the RFC 3339 timestamps Lemon Squeezy documents (`2026-09-02T03:04:05.000000Z`) into
 /// whole unix seconds, or `None` when the value is not a timestamp we accept.
 ///
-/// The instant math comes from `time`'s RFC 3339 parser; `time`'s `parsing` feature is already
-/// enabled transitively (`cookie` requires `time` with `parsing`), so no dependency change is
-/// involved. A short lexical gate in front of it keeps the accept/reject boundary exactly as Lemon
+/// The instant math comes from `time`'s RFC 3339 parser (`time` `parsing` feature). A short
+/// lexical gate in front of it keeps the accept/reject boundary exactly as Lemon
 /// Squeezy documents it, because RFC 3339 parsing is deliberately looser than the documented shape:
 /// it accepts any separator byte (including a space), hour `24`, and leap seconds.
 /// <https://docs.lemonsqueezy.com/api/subscriptions/the-subscription-object>
