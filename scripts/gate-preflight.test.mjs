@@ -884,7 +884,7 @@ test("targeted --test and --bin runs skip split-crate preflight checks", async (
 });
 
 test("repeated cargo test calls in the same unchanged checkout reuse the shim fmt cache and rerun after edits", async () => {
-  const { repo, bin, log } = splitFixture("fmt-cache");
+  const { root, repo, bin, log } = splitFixture("fmt-cache");
   const r = await runBash(
     `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && ` +
       `cargo test --manifest-path src-tauri/Cargo.toml --test a && ` +
@@ -893,7 +893,7 @@ test("repeated cargo test calls in the same unchanged checkout reuse the shim fm
       `echo '// edit' >> src-tauri/src/lib.rs && ` +
       `cargo test --manifest-path src-tauri/Cargo.toml --test c`,
     repo,
-    { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log },
+    { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log, CARGO_TARGET_DIR: join(root, "target") },
   );
   expect(r.code).toBe(0);
   const fmtCalls = readFileSync(log, "utf8").trim().split("\n").filter(c => c.startsWith("fmt "));
