@@ -27,6 +27,13 @@ pub enum ControlOp {
         job: String,
         model: Option<String>,
     },
+    /// `ferryx hub guard`: checks whether a `fap_host` agent command is allowed by autonomy rules.
+    GuardCheck {
+        token: String,
+        program: String,
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -134,6 +141,39 @@ pub fn parse_control(line: &str) -> Result<ControlOp> {
                 return Err(HubError::message("report fields and supplied eligibility evidence must not be empty"));
             }
             Ok(ControlOp::Report(Box::new(request)))
+        }
+        Some("guard_check") => {
+            let token = value
+                .get("token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HubError::message("guard_check needs a token"))?
+                .to_owned();
+            let program = value
+                .get("program")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HubError::message("guard_check needs a program"))?
+                .to_owned();
+            let argv = value
+                .get("argv")
+                .and_then(Value::as_array)
+                .ok_or_else(|| HubError::message("guard_check needs an argv array"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| HubError::message("guard_check argv must be strings"))
+                })
+                .collect::<Result<Vec<String>>>()?;
+            let cwd = value
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Ok(ControlOp::GuardCheck {
+                token,
+                program,
+                argv,
+                cwd,
+            })
         }
         _ => Err(HubError::message(
             "hub control expected stop, start, status, approve_rerun, cron_model, report, report_status, report_mutate, or report_adopt",
@@ -251,6 +291,23 @@ pub fn control_line(op: ControlOp) -> String {
             let mut value = json!(request);
             value["op"] = json!("report");
             format!("{value}\n")
+        }
+        ControlOp::GuardCheck {
+            token,
+            program,
+            argv,
+            cwd,
+        } => {
+            format!(
+                "{}\n",
+                json!({
+                    "op": "guard_check",
+                    "token": token,
+                    "program": program,
+                    "argv": argv,
+                    "cwd": cwd,
+                })
+            )
         }
     }
 }
@@ -616,6 +673,7 @@ pub async fn status_report_with(
 ) -> Value {
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
+    warnings.extend(crate::supervisor::command_guard::gap());
     let stopped_flag = is_stopped(pool).await.unwrap_or(true);
     let standby = live.lease.as_ref().is_some_and(LiveLease::standby);
     if !live.running && !standby {

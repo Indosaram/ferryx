@@ -35,9 +35,13 @@ pub const CRON_MODEL_ENV: &str = "FERRYX_CRON_MODEL";
 /// same incident ([`crate::report_gate::Report::incident`]).
 pub const CRON_RUN_ENV: &str = "FERRYX_CRON_RUN_ID";
 
-/// Environment variable carrying a verified LLM CLI binary (`mhc`, falling back to `omo`)
-/// so cron scripts do not depend on volatile PATH ordering.
+/// Environment variable carrying the program of the agent the supervisor's core runs on, so cron
+/// scripts follow the owner's choice and do not depend on volatile PATH ordering.
 pub const CRON_LLM_BIN_ENV: &str = "FERRYX_CRON_LLM_BIN";
+
+/// Environment variable naming the harness [`CRON_LLM_BIN_ENV`] belongs to: agents take
+/// different arguments, so a script that supports several chooses by it.
+pub const CRON_LLM_HARNESS_ENV: &str = "FERRYX_CRON_LLM_HARNESS";
 
 /// Environment variable carrying the resolved `aside` CLI path when available.
 pub const CRON_ASIDE_BIN_ENV: &str = "FERRYX_CRON_ASIDE_BIN";
@@ -870,9 +874,14 @@ async fn run_script(
         command.env(CRON_RUN_ENV, run);
     }
     if crate::hub_env::var_os(CRON_LLM_BIN_ENV).is_none() {
-        if let Some(bin) = crate::child_env::which("mhc").or_else(|| crate::child_env::which("omo"))
-        {
+        let core = crate::supervisor::core_agent::installed();
+        let program = match core {
+            Some(core) => core.program().await,
+            None => None,
+        };
+        if let Some((harness, bin)) = program {
             command.env(CRON_LLM_BIN_ENV, bin);
+            command.env(CRON_LLM_HARNESS_ENV, harness);
         }
     }
     if crate::hub_env::var_os(CRON_ASIDE_BIN_ENV).is_none() {

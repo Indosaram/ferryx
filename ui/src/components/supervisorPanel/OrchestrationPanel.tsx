@@ -34,6 +34,7 @@ export const ORCHESTRATION_COPY = {
   coreModel: "Core model",
   fallbackModel: "Fallback model",
   modelDefault: "Harness default",
+  programDefault: "Found automatically",
   noCore: "No core harness is configured.",
   limits: "Run limits",
   rules: "Autonomy rules",
@@ -343,6 +344,15 @@ function Harnesses({ view, save, pending, control, button }: SettingsProps & { b
             {harness.available ? null : (
               <p className="break-words text-status-warning">{`Unavailable: ${harness.unavailableReason ?? "no reason reported"}`}</p>
             )}
+            <TextSetting
+              label={`${harness.label} program`}
+              placeholder={ORCHESTRATION_COPY.programDefault}
+              value={view.bins.find((bin) => bin.harnessId === harness.id)?.path ?? null}
+              disabled={pending}
+              control={control}
+              button={button}
+              onSave={(path) => save({ op: "setBin", harnessId: harness.id, path })}
+            />
           </li>
         ))}
       </ul>
@@ -368,8 +378,6 @@ function ModelSetting({
   button: string;
   onSave: (value: string | null) => void;
 }) {
-  const [draft, setDraft] = useState(value ?? "");
-  useEffect(() => setDraft(value ?? ""), [value]);
   if (models.length > 0) {
     return (
       <label className="flex flex-wrap items-center justify-between gap-2 text-foreground">
@@ -385,6 +393,31 @@ function ModelSetting({
       </label>
     );
   }
+  return (
+    <TextSetting label={label} placeholder={ORCHESTRATION_COPY.modelDefault} value={value} disabled={disabled} control={control} button={button} onSave={onSave} />
+  );
+}
+
+/** A typed value, or empty for what the placeholder says. Saved on submit. */
+function TextSetting({
+  label,
+  placeholder,
+  value,
+  disabled,
+  control,
+  button,
+  onSave,
+}: {
+  label: string;
+  placeholder: string;
+  value: string | null;
+  disabled: boolean;
+  control: string;
+  button: string;
+  onSave: (value: string | null) => void;
+}) {
+  const [draft, setDraft] = useState(value ?? "");
+  useEffect(() => setDraft(value ?? ""), [value]);
   const next = draft.trim() || null;
   return (
     <form
@@ -396,7 +429,7 @@ function ModelSetting({
     >
       <label className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
         <span>{label}</span>
-        <input className={cn(control, "min-w-0 max-w-full")} placeholder={ORCHESTRATION_COPY.modelDefault} value={draft} onChange={(event) => setDraft(event.target.value)} />
+        <input className={cn(control, "min-w-0 max-w-full")} placeholder={placeholder} value={draft} onChange={(event) => setDraft(event.target.value)} />
       </label>
       <button type="submit" aria-label={`Save ${label}`} disabled={disabled || next === value} className={button}>
         Save

@@ -152,6 +152,8 @@ pub struct AdmittedRun {
     goal: SupervisorGoal,
     dispatch: Dispatch,
     harness: HarnessInfo,
+    /// What the run is handed to use the account it asked for.
+    account_env: Vec<(String, String)>,
     thread: Option<String>,
     cause: Option<String>,
     changes: broadcast::Receiver<Change>,
@@ -198,6 +200,8 @@ pub struct RunQueue {
     gate: Option<Arc<DecisionGate>>,
     /// Held from counting slots until the run row says `running`.
     admission: Arc<Mutex<()>>,
+    /// Commands of live runs waiting for the owner, by question request id.
+    commands: question::Commands,
     /// Told the goal id after each run's end is recorded.
     #[cfg(test)]
     pub(crate) ended: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -216,6 +220,7 @@ impl RunQueue {
             default_harness: None,
             gate: None,
             admission: Arc::new(Mutex::new(())),
+            commands: question::Commands::default(),
             #[cfg(test)]
             ended: None,
         }
@@ -256,6 +261,9 @@ impl RunQueue {
         request_id: &str,
         answer: Value,
     ) -> Result<(), SupervisorError> {
+        if request_id.starts_with(question::COMMAND_REQUEST) {
+            return self.answer_command(goal_id, request_id, &answer).await;
+        }
         let thread: Option<String> = sqlx::query_scalar(
             "SELECT fap_thread FROM supervisor_goal_runs
               WHERE goal_id = ? AND state = 'running' AND fap_thread IS NOT NULL",
@@ -273,18 +281,7 @@ impl RunQueue {
             .answer(&thread, request_id, answer)
             .await
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-        self.forget_question(goal_id, request_id).await?;
-        sqlx::query(
-            "UPDATE supervisor_goals SET state_detail = NULL, updated_at = ?
-              WHERE goal_id = ? AND run_state = 'running' AND instr(state_detail, ?) = 1",
-        )
-        .bind(now_rfc3339())
-        .bind(goal_id)
-        .bind(RUN_NEEDS_ANSWER)
-        .execute(&self.pool)
-        .await?;
-        self.runtime.changes().announce(goal_id);
-        Ok(())
+        self.answered(goal_id, request_id).await
     }
 
     /// Records why a goal waits, on its `queued` row.
@@ -333,6 +330,17 @@ impl RunQueue {
             let why = format!("harness {harness_id} is unavailable: {why}");
             return self.agent_missing(goal, &harness_id, &why).await;
         }
+        let account_env = if account.is_empty() {
+            Vec::new()
+        } else {
+            match self.host.account_env(&harness_id, &account).await {
+                Ok(env) => env,
+                Err(error) => {
+                    let why = error.to_string();
+                    return self.agent_missing(goal, &harness_id, &why).await;
+                }
+            }
+        };
         let goal_id = Some(goal.goal_id.as_str());
         let held = match crate::spend_guard::hold(&self.pool, &harness_id, goal_id)
             .await
@@ -412,6 +420,7 @@ impl RunQueue {
             goal: goal.clone(),
             dispatch: claimed,
             harness,
+            account_env,
             thread,
             cause: history.cause,
             changes,
@@ -627,6 +636,10 @@ impl RunQueue {
             .await
             .map_err(guard_error)?,
         };
+        // Who the worker is to `lane_report` and `lane_ask`, which also refuse the owner's own
+        // actions to anything that names a session.
+        let mut env = vec![(SESSION_ENV.to_owned(), run.run_id.clone())];
+        env.extend(run.account_env.iter().cloned());
         Ok(RunRequest {
             run_id: run.run_id.clone(),
             harness_id: run.harness.id.clone(),
@@ -635,9 +648,7 @@ impl RunQueue {
             prompt,
             thread: run.thread.clone(),
             image_paths: Vec::new(),
-            // Who the worker is to `lane_report` and `lane_ask`, which also refuse the owner's
-            // own actions to anything that names a session.
-            env: vec![(SESSION_ENV.to_owned(), run.run_id.clone())],
+            env,
             permission: None,
             effort: None,
             vault_access: true,

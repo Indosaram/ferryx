@@ -94,7 +94,8 @@ files, or a question. Unrelated commands in one message are separate submits, no
 `title`, `requirements` and `checks` describe the whole command: its own worker starts after every
 part ended and checks the combined result. Each part has a unique `key`, a `title` and
 `requirements` with a runnable check; `after` names the parts that must finish first; `writeScope`
-lists the repository paths it changes, so overlapping parts never run together. Parts have no
-parts of their own. A refused plan stored nothing: fix what the refusal names and send it again.
+lists the repository paths it changes, so overlapping parts never run together. Name a `harness`
+or one of the owner's `account`s of it only when he asked for that one. Parts have no parts of
+their own. A refused plan stored nothing: fix what the refusal names and send it again.
 
 ";

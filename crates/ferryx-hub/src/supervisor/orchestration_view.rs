@@ -42,6 +42,14 @@ pub enum OwnerChange {
         #[serde(default)]
         max_running: Option<u32>,
     },
+    #[serde(rename = "setBin", rename_all = "camelCase")]
+    Bin {
+        harness_id: String,
+        /// The program that runs the harness on the supervisor's computer; `None` leaves finding
+        /// it to the harness's driver.
+        #[serde(default)]
+        path: Option<String>,
+    },
     #[serde(rename = "setRule", rename_all = "camelCase")]
     Rule {
         /// `''` is every project.
@@ -145,6 +153,27 @@ pub async fn apply(
                 .await?;
             }
         },
+        OwnerChange::Bin { harness_id, path } => {
+            let path = path
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty());
+            if let Some(path) = path.clone() {
+                registered(harnesses, &harness_id)?;
+                let program = path.clone();
+                let found = crate::running_bot::spawn_blocking(move || {
+                    let program = std::path::Path::new(&program);
+                    program.is_absolute() && program.is_file()
+                })
+                .await
+                .map_err(|error| HubError::message(format!("the program check: {error}")))?;
+                if !found {
+                    return Err(HubError::config(format!(
+                        "{path} is not the full path of a file on the supervisor's computer"
+                    )));
+                }
+            }
+            core_agent::set_owner_bin(pool, &harness_id, path).await?;
+        }
         OwnerChange::Rule {
             project_id,
             action,
@@ -415,6 +444,9 @@ pub async fn view(
         "limits": limits.into_iter().map(|(harness, account, max)| json!({
             "harnessId": harness, "accountId": account, "maxRunning": max,
         })).collect::<Vec<_>>(),
+        "bins": core_agent::owner_bins(pool).await?.into_iter().map(|(harness, path)| json!({
+            "harnessId": harness, "path": path,
+        })).collect::<Vec<_>>(),
         "projects": projects.into_iter().map(|(id, name)| json!({
             "projectId": id, "name": name,
         })).collect::<Vec<_>>(),
@@ -563,6 +595,43 @@ mod tests {
         assert_eq!(answer["limits"], json!([]));
         assert_eq!(answer["rules"], json!([]));
         assert_eq!(answer["usage"]["dayLimit"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn the_owner_s_program_is_a_file_here_and_clearing_it_restores_the_shipped_one() {
+        let pool = fixture().await;
+        let shipped = "omo-compatible";
+        let harnesses = [harness("a", false), harness(shipped, true)];
+        let set = |harness: &str, path: Option<&str>| OwnerChange::Bin {
+            harness_id: harness.into(),
+            path: path.map(Into::into),
+        };
+        let program = std::env::current_exe().unwrap();
+        let program = program.to_str().unwrap();
+        for refused in [
+            set("x", Some(program)),
+            set("a", Some("agent")),
+            set("a", Some("/gone/agent")),
+        ] {
+            assert!(apply(&pool, refused, &harnesses).await.is_err());
+        }
+        for id in ["a", shipped] {
+            apply(&pool, set(id, Some(program)), &harnesses)
+                .await
+                .unwrap();
+        }
+        let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
+        assert_eq!(
+            answer["bins"][0],
+            json!({"harnessId": "a", "path": program})
+        );
+        for id in ["a", shipped] {
+            apply(&pool, set(id, None), &harnesses).await.unwrap();
+        }
+        let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
+        assert_eq!(answer["bins"], json!([]));
+        let left = crate::supervisor::fap_host::load_bins(&pool).await.unwrap();
+        assert_eq!(left.keys().collect::<Vec<_>>(), [shipped]);
     }
 
     #[tokio::test]

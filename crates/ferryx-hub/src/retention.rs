@@ -28,10 +28,11 @@ pub struct PruneReport {
 
 /// Ledgers whose rows end by themselves, with the time column their age is read from and the
 /// condition under which a row is over.
-const SETTLED_LEDGERS: [(&str, &str, &str); 5] = [
+const SETTLED_LEDGERS: [(&str, &str, &str); 6] = [
     ("outbound_overflow", "created_at", "flushed_at IS NOT NULL"),
     ("judge_calls", "created_at", "1"),
     ("supervisor_model_calls", "created_at", "1"),
+    ("supervisor_run_usage", "updated_at", "1"),
     ("report_suppressions", "created_at", "1"),
     ("owner_answer_obligations", "admitted_at", "1"),
 ];

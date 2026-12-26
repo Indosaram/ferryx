@@ -20,8 +20,8 @@
 #   FERRYX_BUILD_NO_METERED=1   instabox and codespace lines are skipped, for unattended runs.
 #   FERRYX_BUILD_RAM_FLOOR_GB=<n>   the least free RAM this job needs. A roster floor may raise
 #     it, never lower it; cloud lines are skipped because a box's RAM is not probed.
-#   FERRYX_BUILD_RELAY_PROBE_TIMEOUT=<secs>   socket timeout for a relay resources probe
-#     (default 30; cold relay tunnels over VPN can take >12 s).
+#   FERRYX_BUILD_RELAY_PROBE_TIMEOUT=<secs>   timeout in seconds (1..3600, default 30) for
+#     relay resources, OS, and build-count probes (cold relay tunnels over VPN can take >12 s).
 #   FERRYX_BUILD_ONLY_HOST=<name>   for tests: consider only that roster line. It is still
 #     probed, filtered and claimed like any other.
 set -u
@@ -76,14 +76,22 @@ NO_METERED=${FERRYX_BUILD_NO_METERED:-}
 RAM_FLOOR=${FERRYX_BUILD_RAM_FLOOR_GB:-0}
 case "$RAM_FLOOR" in *[!0-9]*) echo "picker: FERRYX_BUILD_RAM_FLOOR_GB must be a whole number of GB (got '$RAM_FLOOR')" >&2; exit 2 ;; esac
 RELAY_PROBE_TIMEOUT=${FERRYX_BUILD_RELAY_PROBE_TIMEOUT:-30}
-case "$RELAY_PROBE_TIMEOUT" in ''|*[!0-9]*|0) echo "picker: FERRYX_BUILD_RELAY_PROBE_TIMEOUT must be a positive number of seconds (got '$RELAY_PROBE_TIMEOUT')" >&2; exit 2 ;; esac
+case "$RELAY_PROBE_TIMEOUT" in
+  ''|*[!0-9]*|0*|[0-9][0-9][0-9][0-9][0-9]*)
+    echo "picker: FERRYX_BUILD_RELAY_PROBE_TIMEOUT must be a positive integer in 1..3600 (got '$RELAY_PROBE_TIMEOUT')" >&2
+    exit 2 ;;
+esac
+if [ "$RELAY_PROBE_TIMEOUT" -gt 3600 ]; then
+  echo "picker: FERRYX_BUILD_RELAY_PROBE_TIMEOUT must be a positive integer in 1..3600 (got '$RELAY_PROBE_TIMEOUT')" >&2
+  exit 2
+fi
 ONLY_HOST=${FERRYX_BUILD_ONLY_HOST:-}; only_seen=0
 
 # relay_os <cli> <target>: the OS of a relay host, asked through the same `ferryx-cli exec`
 # channel build-remote.sh runs commands on, with the same ferryx-cli and host name it uses.
 # Prints nothing when the host cannot be asked.
 relay_os() {
-  fx_uname_os "$(tmo 30 "$1" exec --host "$2" -n -- /bin/sh -c 'uname -s' </dev/null 2>/dev/null | tr -d '\r' | tail -1)"
+  fx_uname_os "$(tmo "$RELAY_PROBE_TIMEOUT" "$1" exec --host "$2" -n -- /bin/sh -c 'uname -s' </dev/null 2>/dev/null | tr -d '\r' | tail -1)"
 }
 
 # relay_builds <cli> <target> <platform>: how many cargo/rustc/zig processes run on a relay
@@ -92,8 +100,8 @@ relay_os() {
 relay_builds() {
   local n
   case "$3" in
-    windows) n=$(tmo 30 "$1" exec --host "$2" -n -- powershell -NoProfile -NonInteractive -Command '@(Get-Process -Name cargo,rustc,zig -ErrorAction SilentlyContinue).Count' </dev/null 2>/dev/null) ;;
-    *) n=$(tmo 30 "$1" exec --host "$2" -n -- /bin/sh -c 'pgrep -x "cargo|rustc|zig" | wc -l' </dev/null 2>/dev/null) ;;
+    windows) n=$(tmo "$RELAY_PROBE_TIMEOUT" "$1" exec --host "$2" -n -- powershell -NoProfile -NonInteractive -Command '@(Get-Process -Name cargo,rustc,zig -ErrorAction SilentlyContinue).Count' </dev/null 2>/dev/null) ;;
+    *) n=$(tmo "$RELAY_PROBE_TIMEOUT" "$1" exec --host "$2" -n -- /bin/sh -c 'pgrep -x "cargo|rustc|zig" | wc -l' </dev/null 2>/dev/null) ;;
   esac || n=
   n=$(printf '%s' "$n" | tr -d '\r ' | tail -1)
   case "$n" in ''|*[!0-9]*) n='?' ;; esac
@@ -187,7 +195,7 @@ PWSH
       echo "0 0 0 $((q - u)) 1 - headroom"
       ;;
     relay|ferryx-relay)
-      tmo "$((RELAY_PROBE_TIMEOUT + 5))" python3 - "$2" "$3" "$4" "$FX_RUN_DIR" "$FX_RUN_FRESH" "$FX_DAEMON_PROTOCOL_VERSION" "$RELAY_PROBE_TIMEOUT" <<'PY' 2>/dev/null | relay_probe_line "$5" "$2"
+      tmo "$((10#$RELAY_PROBE_TIMEOUT + 5))" python3 - "$2" "$3" "$4" "$FX_RUN_DIR" "$FX_RUN_FRESH" "$FX_DAEMON_PROTOCOL_VERSION" "$RELAY_PROBE_TIMEOUT" <<'PY' 2>/dev/null | relay_probe_line "$5" "$2"
 import base64, json, os, socket, sys, time, uuid
 
 target, claim, slots, run_dir, fresh = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])

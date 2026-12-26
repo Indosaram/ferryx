@@ -37,6 +37,11 @@ pub fn install_run_queue(queue: RunQueue) {
     QUEUE.set(queue);
 }
 
+/// The queue [`install_run_queue`] gave the bot running now.
+pub(crate) fn run_queue() -> Option<RunQueue> {
+    QUEUE.get()
+}
+
 /// `answer <code> <reply>`, with the reply as written.
 fn parse_answer(text: &str) -> Option<(&str, &str)> {
     let (verb, rest) = text.trim().split_once(char::is_whitespace)?;

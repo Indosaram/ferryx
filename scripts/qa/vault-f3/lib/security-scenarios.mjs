@@ -363,8 +363,10 @@ export function scenarioHolderVault(context) {
         title: 'F3-11 holder vault',
         secret: CANARY,
         tags: ['f3'],
-        host_allow: ['127.0.0.1'],
-        header_name: 'Authorization',
+        settings: {
+          'kfx.http.hosts': new URL(httpOrigin).host,
+          'kfx.http.header': 'Authorization',
+        },
       });
       io.capture('seed.json', seeded);
       const itemId = seeded?.result?.id;
@@ -401,14 +403,25 @@ export function scenarioHolderVault(context) {
         return reply;
       };
 
+      // The request waits on A until its owner decides, so both run at once. Each round trip reads the
+      // pending list; the owner's answer is what ends the request.
+      const askB = async (method, params, approve) => {
+        const pending = agentB(method, { ...params, reason: 'F3-11' });
+        const deadline = Date.now() + 30_000;
+        let approval = null;
+        while (!approval && Date.now() < deadline) {
+          const listed = await ownerFor(a)('approvals.list');
+          approval = listed?.result?.find((entry) => entry.item_id === itemId);
+        }
+        if (!approval) throw new Error(`A saw no request from B: ${JSON.stringify(await pending)}\n${tails()}`);
+        const decide = approve ? approved : ownerFor(a);
+        const decided = await decide('approvals.decide', { approval_id: approval.id, approve });
+        if (decided?.type !== 'vaultOwnerV1Ok') throw new Error(`A could not decide: ${JSON.stringify(decided)}`);
+        return pending;
+      };
+
       // ---- a: use.http against loopback HTTP server succeeds after scripted approval on A ----
-      appendPresenceOutcomes({ layout: a.layout, runId: context.plan.runId, outcomes: ['approve'] });
-      const httpRes = await agentB('use.http', {
-        item: itemId,
-        method: 'POST',
-        url: `${httpOrigin}/echo`,
-        body: '{{secret}}',
-      });
+      const httpRes = await askB('use.http', { item: itemId, method: 'GET', url: `${httpOrigin}/echo` }, true);
       io.capture('holder-http.txt', `${JSON.stringify(httpRes, null, 2)}\n`);
       const httpDelivered = !httpRes?.error
         && httpRecords.length === 1
@@ -420,15 +433,13 @@ export function scenarioHolderVault(context) {
       const source = ['/usr/bin/printenv', '/bin/printenv'].find(existsSync);
       if (!source) throw new Error('printenv fixture source is absent');
       const program = realpathSync(source);
-      appendPresenceOutcomes({ layout: a.layout, runId: context.plan.runId, outcomes: ['approve'] });
-      const runRes = await agentB('use.run', {
+      const runRes = await askB('use.run', {
         item: itemId,
         program,
         args: ['KEYFERRYX_SECRET'],
         env: 'KEYFERRYX_SECRET',
         cwd: b.layout.root,
-        reason: 'F3-11 holder run',
-      });
+      }, true);
       io.capture('holder-run.txt', `${JSON.stringify(runRes, null, 2)}\n`);
       const runResult = runRes?.result;
       const runOk = runResult?.exit_code === 0 && countCanary(runResult?.stdout ?? '') === 0;
@@ -447,14 +458,8 @@ export function scenarioHolderVault(context) {
         `scanned ${files} files under ${scans.map((scan) => scan.root).join(', ')}; fileHits=${hits} replyHits=${replyCanaryHits}`);
 
       // ---- d: request refused on A returns REJECTED on B and server sees no request ----
-      appendPresenceOutcomes({ layout: a.layout, runId: context.plan.runId, outcomes: ['deny'] });
       const beforeRefused = httpRecords.length;
-      const refused = await agentB('use.http', {
-        item: itemId,
-        method: 'POST',
-        url: `${httpOrigin}/refused`,
-        body: 'hello',
-      });
+      const refused = await askB('use.http', { item: itemId, method: 'GET', url: `${httpOrigin}/refused` }, false);
       io.capture('refused.json', refused);
       const refusedCode = refused?.error?.code ?? replyCode(refused);
       io.check('d', refusedCode === 'REJECTED' && httpRecords.length === beforeRefused,
