@@ -6,7 +6,7 @@
 //! roots come from this daemon's own workspace catalog.
 
 /// Socket route a DAG ticket may be minted against.
-pub const DAG_SOCKET_TARGET: &str = "/api/v1/workspace/dag";
+pub use ferryx_remote_core::relay_protocol::DAG_SOCKET_TARGET;
 
 /// Capability a host advertises once it can stream DAG frames.
 pub const DAG_STREAM_CAPABILITY: &str = "dagStreamingV1";

@@ -5,6 +5,25 @@ pub fn quote_posix(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Constant-time byte-slice comparison to avoid timing side-channels on Bearer auth.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..max_len {
+        let ab = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= ab ^ bb;
+    }
+    diff == 0
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0)
+}
+
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The child gets no console at all (it does not inherit the launcher's).
 pub const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -945,5 +964,22 @@ mod tests {
             child_session, own_session,
             "the child must not share our session"
         );
+    }
+
+    #[test]
+    fn constant_time_eq_checks_value_and_length() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_length_diff_multiple_of_256() {
+        let short = vec![0u8; 4];
+        let long = vec![0u8; 4 + 256];
+        assert!(!constant_time_eq(&short, &long));
+        assert!(!constant_time_eq(&long, &short));
     }
 }
