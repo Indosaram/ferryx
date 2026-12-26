@@ -160,8 +160,9 @@ mod native_transport_tests {
         };
         let shown = format!(
             "{:?}",
-            ferryx_daemon_client::daemon::protocol::DaemonRequest::PairedHostRedeemGrant {
-                request
+            crate::daemon::protocol::DaemonRequest::PairedHostRedeemGrant {
+                request,
+                saved_session: false,
             }
         );
         assert!(!shown.contains("secret-"), "{shown}");
@@ -258,7 +259,7 @@ use super::reachability::{
 };
 pub use ferryx_daemon_client::paired_host::service::Result;
 pub use ferryx_daemon_client::paired_host::service::{
-    MigrationRequest, RedeemGrantRequest, Secret, ServiceError,
+    MigrationRequest, RedeemGrantRequest, Secret, ServiceError, ACCOUNT_SESSION_ENDED,
 };
 use ferryx_foundation::scoped_contracts::Epoch;
 use serde::{Deserialize, Serialize};
@@ -923,8 +924,7 @@ impl PairedHostService {
     pub async fn redeem_grant(&self, request: RedeemGrantRequest) -> Result<HostView> {
         self.redeem_within_deadline(request, None).await
     }
-    /// [`Self::redeem_grant`] for a pass of the account reconcile: nothing is stored once
-    /// `session` has ended.
+    /// [`Self::redeem_grant`] for an account session: nothing is stored once `session` has ended.
     pub(super) async fn redeem_account_grant(
         &self,
         request: RedeemGrantRequest,
@@ -1175,12 +1175,7 @@ impl PairedHostService {
                 store.pair_attached(&pairing, device_id, attach).map(Some)
             })
             .await?
-            .ok_or_else(|| {
-                ServiceError::new(
-                    "ACCOUNT_SESSION_ENDED",
-                    "the account signed out while this host was being paired",
-                )
-            })?;
+            .ok_or_else(ServiceError::account_session_ended)?;
         self.adopt_advertised_origins(host_id_for_origins, host.generation, advertised_origins)
             .await;
         Ok(host)
