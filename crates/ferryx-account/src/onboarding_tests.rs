@@ -852,3 +852,5 @@ fn onboarding_records_round_trip_through_sqlite() {
         "code"
     );
     assert_eq!(loaded.machine_requests.get("mreq_1"), Some(&request));
+}
+
