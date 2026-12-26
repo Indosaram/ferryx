@@ -27,7 +27,7 @@ pub fn generation_runtime() -> Arc<ferryx_hub::supervisor::SupervisorRuntime> {
 }
 
 /// What every messenger of the adapter table connects with.
-pub(super) fn listen_context(launch: &HubLaunch) -> ferryx_hub::chat::adapter::ListenContext {
+pub fn listen_context(launch: &HubLaunch) -> ferryx_hub::chat::adapter::ListenContext {
     let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
     ferryx_hub::chat::adapter::ListenContext {
         pool: launch.hub.pool.clone(),
