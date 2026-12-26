@@ -329,8 +329,14 @@ impl AppWorkTools {
         if !self.channel.owner_authored {
             return Ok(None);
         }
-        let conversation = self.conversation();
-        questions::bind(&self.pool, actor, &conversation, reference.as_ref(), unnamed).await
+        let conversation = self.conversation(actor, turn).await?;
+        let pool = &self.pool;
+        let bound =
+            questions::bind(pool, actor, &conversation, reference.as_ref(), unnamed).await?;
+        match bound {
+            Some(bound) if questions::is_core(pool, &bound.question_id).await? => Ok(None),
+            bound => Ok(bound),
+        }
     }
 
     /// What the message of the live turn `turn` already settled, before the hub looks at `call`:
@@ -505,9 +511,13 @@ impl AppWorkTools {
             let ended = questions::withdraw(&self.pool, actor, Some(&question_id)).await;
             return Err(refused(&ended));
         }
-        Ok(format!(
-            "{question}\nAnswer with question id {question_id} and an option number or name."
-        ))
+        Ok(if threaded {
+            format!("{question}\nReply in this thread with the question id and an option number or name: {question_id}")
+        } else {
+            format!(
+                "{question}\nAnswer with question id {question_id} and an option number or name."
+            )
+        })
     }
 
     /// Finishes the answer the live turn `turn`'s message gave a question, when none of the turn's
@@ -685,8 +695,8 @@ impl AppWorkTools {
                 }
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
-                if let Some(command) =
-                    OwnershipCommand::of(&actor.source_body).filter(|_| self.channel.owner_authored)
+                let command = OwnershipCommand::of(&actor.source_body);
+                let outcome = if let Some(command) = command.filter(|_| self.channel.owner_authored)
                 {
                     let outcome = ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
                         .await

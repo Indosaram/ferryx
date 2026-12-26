@@ -526,7 +526,15 @@ async fn slack_refuses_only_an_answer_to_a_done_question() {
     let fake3 = FakeConversation::new(&pool, true, "OK");
     with_test_api(base.clone(), "xoxb-test".into(), async {
         let answer = "ferryx";
-        try_handle(&config, &pool, &admitted_valid, answer, None, fake3.as_ref()).await
+        try_handle(
+            &config,
+            &pool,
+            &admitted_valid,
+            answer,
+            None,
+            fake3.as_ref(),
+        )
+        .await
     })
     .await;
     assert_eq!(goals(&pool).await, 1);

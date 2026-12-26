@@ -612,7 +612,10 @@ async fn a_question_shown_again_still_takes_a_number() {
     settle(&pool, &APP_TURNS, "req-shown1", TurnEnded::Completed).await;
     for (request, text) in [
         ("reply:req-shown2", "All quiet."),
-        ("reply:req-shown3", "Still open:\n1. ferryx\n2. other\n3. pane"),
+        (
+            "reply:req-shown3",
+            "Still open:\n1. ferryx\n2. other\n3. pane",
+        ),
     ] {
         append(&pool, Role::Supervisor, text, &[], request, 1)
             .await

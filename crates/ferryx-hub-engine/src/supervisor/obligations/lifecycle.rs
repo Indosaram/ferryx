@@ -214,8 +214,14 @@ async fn try_settle(
             if let Some(session) = session {
                 queued = Some(reply::enqueue(&mut tx, session, text, true).await?);
                 let thread = session.thread_id.as_deref().unwrap_or_default();
-                questions::move_on(&mut tx, &session.platform, &session.channel_id, thread, text)
-                    .await?;
+                questions::move_on(
+                    &mut tx,
+                    &session.platform,
+                    &session.channel_id,
+                    thread,
+                    text,
+                )
+                .await?;
             }
             for (adapter, source) in requests {
                 sqlx::query(
