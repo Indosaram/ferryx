@@ -190,12 +190,12 @@ struct AppTurn {
     /// The question its client or its reply points at ([`questions::bind`]).
     reference: Option<questions::Reference>,
     mentions: Vec<SessionRef>,
-    outcomes: Vec<SubmitOutcome>,
-    /// How many of the last outcomes came after the model's reply
-    /// ([`WorkToolHandler::finish_turn`]).
-    unseen: usize,
-    /// The model did something with the message besides submitting it ([`only_reads`]).
-    acted: bool,
+    /// What the turn's work tools did so far.
+    record: TurnRecord,
+    origin: TurnOrigin,
+    /// What the hub did after the model's reply ([`WorkToolHandler::finish_turn`]), so that reply
+    /// cannot tell it.
+    unseen: TurnRecord,
 }
 
 #[derive(Default)]
@@ -317,9 +317,72 @@ impl AppWorkTools {
         questions::bind(&self.pool, actor, &conversation, reference.as_ref(), unnamed).await
     }
 
-    /// Answers `question` with `actor`'s message and admits the work it held. `None` when a
-    /// message that names no question picks none of its options: it answers nothing, and the
-    /// model's own submit stands.
+    /// What the message of the live turn `turn` already settled, before the hub looks at `call`:
+    /// the goal an earlier run of it admitted, or the question it answers. `None` when `call`
+    /// stands on its own.
+    ///
+    /// A submit reads every answer. In a thread a message that names its question answers it
+    /// whatever the model calls first; a correction sends the owner's words to work that already
+    /// runs instead of finishing an answer an earlier run recorded, unless he replied to that
+    /// question, and once the turn was refused only a submit tries again. An answer no call read is
+    /// left to the end of the turn ([`WorkToolHandler::finish_turn`]).
+    async fn settled_first(
+        &self,
+        actor: &ActorContext,
+        turn: Option<u64>,
+        call: &WorkToolCall,
+        engine_corrects: bool,
+    ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
+        let submits = submits(call);
+        if submits && self.runtime.turns().admitted(turn).is_empty() {
+            // A turn run again gets the goal its first run admitted, whatever else that run
+            // had already settled (an answered question, a confirmation).
+            let admitted = admission::admitted_before(&self.pool, actor).await;
+            if let Some(outcome) = admitted.map_err(|error| refused(&error))? {
+                return Ok(Some(outcome));
+            }
+        }
+        let bound = self
+            .bound_question(actor, turn)
+            .await
+            .map_err(|error| refused(&error))?;
+        let Some(question) = bound else {
+            return Ok(None);
+        };
+        if !submits {
+            let live = turn.and_then(|token| {
+                let turns = self.runtime.turns().lock();
+                let live = turns.live.get(&token)?;
+                Some((live.record.rejected.is_empty(), live.reference.clone()))
+            });
+            let (untried, reference) = live.unwrap_or_default();
+            let recorded = questions::answered_by(&self.pool, actor)
+                .await
+                .map_err(|error| refused(&error))?
+                .is_some();
+            let stands = match (&reference, call) {
+                _ if !recorded => !question.named,
+                _ if !untried => true,
+                (
+                    Some(questions::Reference::Message(message)),
+                    WorkToolCall::Correct { .. } | WorkToolCall::Cancel { .. },
+                ) => !questions::replies_to(&self.pool, &question.question_id, message)
+                    .await
+                    .map_err(|error| refused(&error))?,
+                (_, WorkToolCall::Correct { .. } | WorkToolCall::Cancel { .. }) => true,
+                _ => false,
+            };
+            if stands {
+                return Ok(None);
+            }
+        }
+        self.answer(actor, turn, &question, &actor.source_body, engine_corrects)
+            .await
+    }
+
+    /// Answers `question` with `answer` and admits the work it held. `None` when the message picks
+    /// none of the options of a question that is open: it answers nothing, and the model's own
+    /// submit stands.
     async fn answer(
         &self,
         actor: &ActorContext,
@@ -470,7 +533,7 @@ impl AppWorkTools {
         if let Some(outcome) = &outcome {
             turns.push_outcome(Some(turn), outcome);
             if let Some(live) = turns.lock().live.get_mut(&turn) {
-                live.unseen += 1;
+                live.unseen.outcomes.push(outcome.clone());
             }
         }
         Ok(())
@@ -502,6 +565,25 @@ impl WorkToolHandler for AppWorkTools {
             }
         }
         answer
+    }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        let turns = self.runtime.turns();
+        if scope.channel_key != self.channel.channel_key
+            || scope.project_id != turns.origin(Some(turn)).project_id
+            || !self.channel.owner_authored
+        {
+            return;
+        }
+        if let Err(rejection) = self.finish_answer(turn).await {
+            tracing::warn!(code = %rejection.code, message = %rejection.message, "an answered question was not finished");
+            if let Some(live) = turns.lock().live.get_mut(&turn) {
+                live.unseen.rejected.push(rejection.code.clone());
+                if !live.record.rejected.contains(&rejection.code) {
+                    live.record.rejected.push(rejection.code);
+                }
+            }
+        }
     }
 }
 
