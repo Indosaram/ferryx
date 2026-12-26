@@ -269,6 +269,18 @@ pub fn current() -> Pinning {
         .unwrap_or_default()
 }
 
+/// Whether a stop the owner said to a computer of the bot (and not one left by an older build)
+/// keeps scheduled jobs of this machine from running.
+pub async fn held_by_stop(pool: &SqlitePool, pinning: &Pinning) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_stop_decision WHERE stopped = 1 AND counted = 1)
+            AND EXISTS(SELECT 1 FROM scheduled_jobs WHERE enabled = 1 AND machine_id IS ?)",
+    )
+    .bind(&pinning.machine)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// The machine `job_id` is pinned to: `None` when there is no such job, `Some(None)` for an
 /// unpinned row.
 pub async fn job_machine(pool: &SqlitePool, job_id: &str) -> Result<Option<Option<String>>> {
