@@ -188,8 +188,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          swiftc \
+          swiftc -parse-as-library \
             mobile/ios-templates/extensions/shared/SealedPush.swift \
+            mobile/ios-templates/extensions/notify/NotificationService.swift \
             mobile/ios-templates/extensions/tests/sealed_push_test.swift \
             -o "$RUNNER_TEMP/sealed-push-tests"
           "$RUNNER_TEMP/sealed-push-tests" contracts/notification-wire-vectors.json
