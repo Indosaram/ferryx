@@ -14,6 +14,8 @@
 //!   is handled, so a restart never replays one; an owner message cut short by a crash runs
 //!   again from its stored request ([`obligations::Resume`]). HTTP 409 (another poller or a webhook holds the bot) backs off and
 //!   warns; the hub keeps running.
+//! - **Message ids.** Each bot numbers a chat's messages itself, so a stored message id names
+//!   its bot ([`message_ref`]) and an update keeps the bot it was fetched for.
 //! - **Conversation.** An owner message is one turn of the retained supervisor conversation in
 //!   scope `telegram:<chat id>` ([`scope`]). The chat is bound once in
 //!   `supervisor_channel_bindings` (provider `telegram`, no thread), and the turn's work tools
@@ -618,16 +620,17 @@ pub async fn fresh_offset(
     if offset_bot(pool).await?.as_deref() != Some(bot) {
         return Ok(None);
     }
-    recent_offset(pool, now).await
+    Ok(recent_offset(pool, now).await?.map(|(offset, _)| offset))
 }
 
-/// The offset an older build stored without its bot, within [`OFFSET_FRESH_HOURS`] of `now`. It
-/// is never sent. The updates just below it are the last batch that build handled, which
-/// Telegram returns once more to a poll without an offset.
+/// The offset an older build stored without its bot, within [`OFFSET_FRESH_HOURS`] of `now`, and
+/// when it was stored. It is never sent. The messages just below it that are no newer than that
+/// time are the last batch that build handled, which Telegram returns once more to a poll
+/// without an offset; a later message is another bot's, whose numbering happens to be close.
 pub async fn unowned_offset(
     pool: &SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, chrono::DateTime<chrono::Utc>)>> {
     if offset_bot(pool).await?.is_some() {
         return Ok(None);
     }
@@ -646,7 +649,7 @@ async fn offset_bot(pool: &SqlitePool) -> Result<Option<String>> {
 async fn recent_offset(
     pool: &SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, chrono::DateTime<chrono::Utc>)>> {
     let Some(offset) = stored_offset(pool).await? else {
         return Ok(None);
     };
@@ -654,12 +657,11 @@ async fn recent_offset(
         .bind(OFFSET_AT_KEY)
         .fetch_optional(pool)
         .await?;
-    let fresh = at
+    Ok(at
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
-        .is_some_and(|at| {
-            now.signed_duration_since(at) <= chrono::Duration::hours(OFFSET_FRESH_HOURS)
-        });
-    Ok(fresh.then_some(offset))
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .filter(|at| now.signed_duration_since(*at) <= chrono::Duration::hours(OFFSET_FRESH_HOURS))
+        .map(|at| (offset, at)))
 }
 
 /// Records the next offset of `bot` and when. It only moves forward, unless `reset`: a poll that
@@ -699,6 +701,11 @@ pub async fn store_offset(pool: &SqlitePool, bot: &str, offset: i64, reset: bool
 pub enum Update {
     Message {
         update_id: i64,
+        /// The user id of the bot this message was fetched for. The configured token may be
+        /// another bot's by the time the message is handled.
+        bot: String,
+        /// When it was sent, in Unix seconds.
+        date: Option<i64>,
         chat_id: i64,
         private: bool,
         from_id: Option<i64>,
@@ -780,8 +787,8 @@ fn forward_origin(message: &Value) -> Option<String> {
     Some(format!("\"{name}\""))
 }
 
-/// Parses one update; `None` when it has no `update_id`.
-pub fn parse_update(value: &Value) -> Option<Update> {
+/// Parses one update fetched for `bot` (its user id); `None` when it has no `update_id`.
+pub fn parse_update(value: &Value, bot: &str) -> Option<Update> {
     let update_id = value.get("update_id")?.as_i64()?;
     if let Some(message) = value.get("message") {
         let (Some(chat_id), Some(message_id)) = (
@@ -798,6 +805,8 @@ pub fn parse_update(value: &Value) -> Option<Update> {
             .to_owned();
         return Some(Update::Message {
             update_id,
+            bot: bot.to_owned(),
+            date: message.get("date").and_then(Value::as_i64),
             chat_id,
             private: message.pointer("/chat/type").and_then(Value::as_str) == Some("private"),
             from_id: message.pointer("/from/id").and_then(Value::as_i64),
@@ -922,14 +931,20 @@ pub struct OwnerText {
 }
 
 impl OwnerText {
-    /// The message's id among its chat's messages of every bot: each bot numbers a chat's
-    /// messages itself, so the number alone may name an earlier bot's message.
+    /// The message's id among its chat's messages of every bot.
     fn turn_id(&self) -> String {
-        if self.bot.is_empty() {
-            self.message_id.to_string()
-        } else {
-            format!("{}:{}", self.bot, self.message_id)
-        }
+        message_ref(&self.bot, self.message_id)
+    }
+}
+
+/// How the hub names message `message_id` of a chat with `bot` wherever it stores one: each bot
+/// numbers its chats' messages itself, so the number alone may name another bot's message. A
+/// number stored alone (its bot is unknown) therefore matches no message of a known bot.
+fn message_ref(bot: &str, message_id: i64) -> String {
+    if bot.is_empty() {
+        message_id.to_string()
+    } else {
+        format!("{bot}:{message_id}")
     }
 }
 
@@ -985,6 +1000,7 @@ impl Telegram {
     pub async fn handle_update(&self, update: Update) -> Result<Handled> {
         match update {
             Update::Message {
+                bot,
                 chat_id,
                 private,
                 from_id,
@@ -1016,7 +1032,7 @@ impl Telegram {
                             message_id,
                             text: quote_forwarded(&origin, text),
                             owner_authored: false,
-                            bot: current_bot(),
+                            bot,
                         })
                         .await);
                 }
@@ -1026,7 +1042,7 @@ impl Telegram {
                         &self.pool,
                         PLATFORM,
                         &chat,
-                        &notice.to_string(),
+                        &message_ref(&bot, notice),
                         text,
                     )
                     .await
@@ -1040,7 +1056,7 @@ impl Telegram {
                         message_id,
                         text: text.to_owned(),
                         owner_authored: true,
-                        bot: current_bot(),
+                        bot,
                     })
                     .await)
             }
@@ -1131,11 +1147,7 @@ impl Telegram {
         let turn_id = message.turn_id();
         let source = format!("{conversation}:{turn_id}");
         let session = Self::session(chat);
-        // An earlier bot's message, run again, already got its receipt; this bot's message of the
-        // same number is another one.
-        if message.bot == current_bot() {
-            acknowledge_receipt(chat, message_id).await;
-        }
+        acknowledge_receipt(&message.bot, chat, message_id).await;
         let request = obligations::open_and_arm(
             &self.pool,
             &obligations::OwnerRequest {
@@ -1592,14 +1604,15 @@ async fn acknowledge(callback_id: &str, text: &str) {
 }
 
 /// The read receipt of an owner message: an "eyes" reaction, or, where the chat or the Bot API
-/// does not take reactions, the typing action. Best effort; nothing waits for it.
-async fn acknowledge_receipt(chat: &str, message_id: i64) {
+/// does not take reactions, the typing action. Only `bot`, which got the message, sends it:
+/// another bot's message of the same number is another one. Best effort; nothing waits for it.
+async fn acknowledge_receipt(bot: &str, chat: &str, message_id: i64) {
     #[cfg(feature = "hub-telegram")]
     {
         if !crate::holder::is_holder_now() {
             return;
         }
-        let Some(api) = Api::current() else {
+        let Some(api) = Api::current().filter(|api| api.bot_id() == bot) else {
             return;
         };
         let reaction = json!({
@@ -1620,7 +1633,7 @@ async fn acknowledge_receipt(chat: &str, message_id: i64) {
     }
     #[cfg(not(feature = "hub-telegram"))]
     {
-        let _ = (chat, message_id);
+        let _ = (bot, chat, message_id);
     }
 }
 
@@ -1663,6 +1676,12 @@ impl Api {
     /// The bot's own user id, the part of its token before the colon.
     fn bot_id(&self) -> &str {
         self.token.split(':').next().unwrap_or_default()
+    }
+
+    /// The [`message_ref`] of a message this bot just sent (`sent` is its `sendMessage` result).
+    fn sent_ref(&self, sent: &Value) -> Option<String> {
+        let id = sent.get("message_id").and_then(Value::as_i64)?;
+        Some(message_ref(self.bot_id(), id))
     }
 
     fn client() -> &'static reqwest::Client {
@@ -1774,10 +1793,7 @@ impl Api {
                 Err(error) => return Err(error.into()),
             };
             if index == 0 {
-                first = sent
-                    .get("message_id")
-                    .and_then(Value::as_i64)
-                    .map(|id| id.to_string());
+                first = self.sent_ref(&sent);
             }
         }
         if parts.is_empty() {
@@ -1842,10 +1858,7 @@ pub async fn post_part(
         return match api.call("sendMessage", &body, SEND_TIMEOUT).await {
             Ok(sent) => SlackSend::Posted(PostedMessage {
                 channel: session.channel_id.clone(),
-                ts: sent
-                    .get("message_id")
-                    .and_then(Value::as_i64)
-                    .map(|id| id.to_string()),
+                ts: api.sent_ref(&sent),
             }),
             Err(error @ (ApiError::Refused { .. } | ApiError::Unsent(_))) => {
                 SlackSend::Rejected(error.into())
@@ -1893,7 +1906,8 @@ pub async fn deliver(chat_id: &str, text: &str) -> crate::Result<bool> {
     }
 }
 
-/// Posts `text` into `chat` as a reply to `message_id`.
+/// Posts `text` into `chat` as a reply to the message `message_id` names ([`message_ref`]), or as
+/// a plain message when the configured bot is not the one that has that message.
 pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
     #[cfg(feature = "hub-telegram")]
     {
@@ -1903,10 +1917,11 @@ pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
         let Some(api) = Api::current() else {
             return Ok(false);
         };
-        return Ok(api
-            .send_text(chat, text, Some(message_id), None)
-            .await?
-            .is_some());
+        let own = message_id
+            .split_once(':')
+            .filter(|(bot, _)| *bot == api.bot_id())
+            .map(|(_, number)| number);
+        return Ok(api.send_text(chat, text, own, None).await?.is_some());
     }
     #[cfg(not(feature = "hub-telegram"))]
     {
@@ -1940,15 +1955,32 @@ impl Telegram {
             .map_err(PollError::Api)?;
         let mut updates: Vec<Update> = result
             .as_array()
-            .map(|updates| updates.iter().filter_map(parse_update).collect())
+            .map(|updates| {
+                updates
+                    .iter()
+                    .filter_map(|update| parse_update(update, api.bot_id()))
+                    .collect()
+            })
             .unwrap_or_default();
         updates.sort_by_key(Update::update_id);
         if let Some(next) = updates.iter().map(Update::update_id).max() {
             store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
         }
-        if let Some(offset) = unowned {
-            let handled = offset - UPDATES_BATCH..offset;
-            updates.retain(|update| !handled.contains(&update.update_id()));
+        if let Some((offset, stored_at)) = unowned {
+            let batch = offset - UPDATES_BATCH..offset;
+            // A button click carries no time of its own and is taken again: the card of an
+            // answered prompt is gone, so the owner is only told so.
+            updates.retain(|update| {
+                let Update::Message {
+                    update_id,
+                    date: Some(date),
+                    ..
+                } = update
+                else {
+                    return true;
+                };
+                !(batch.contains(update_id) && *date <= stored_at.timestamp())
+            });
         }
         let mut turns = Vec::new();
         for update in updates {
@@ -2126,12 +2158,14 @@ mod tests {
     #[test]
     fn updates_parse_to_what_the_connector_acts_on() {
         let message = json!({"update_id": 5, "message": {"message_id": 9, "text": "hi",
-            "chat": {"id": 42, "type": "private"}, "from": {"id": 42, "is_bot": false},
+            "date": 1_800_000_000, "chat": {"id": 42, "type": "private"}, "from": {"id": 42, "is_bot": false},
             "reply_to_message": {"message_id": 3}}});
         assert_eq!(
-            parse_update(&message),
+            parse_update(&message, "123456"),
             Some(Update::Message {
                 update_id: 5,
+                bot: "123456".into(),
+                date: Some(1_800_000_000),
                 chat_id: 42,
                 private: true,
                 from_id: Some(42),
@@ -2149,7 +2183,7 @@ mod tests {
             for (key, value) in extra.as_object().unwrap() {
                 message[key] = value.clone();
             }
-            match parse_update(&json!({"update_id": 5, "message": message})) {
+            match parse_update(&json!({"update_id": 5, "message": message}), "123456") {
                 Some(Update::Message { forwarded_from, .. }) => forwarded_from,
                 other => panic!("{other:?}"),
             }
@@ -2196,7 +2230,7 @@ mod tests {
         );
         let click = json!({"update_id": 6, "callback_query": {"id": "cb", "from": {"id": 42}, "data": "ap:p:0"}});
         assert_eq!(
-            parse_update(&click),
+            parse_update(&click, "123456"),
             Some(Update::Callback {
                 update_id: 6,
                 id: "cb".into(),
@@ -2205,10 +2239,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_update(&json!({"update_id": 7, "edited_message": {}})),
+            parse_update(&json!({"update_id": 7, "edited_message": {}}), "123456"),
             Some(Update::Other { update_id: 7 })
         );
-        assert_eq!(parse_update(&json!({"message": {}})), None);
+        assert_eq!(parse_update(&json!({"message": {}}), "123456"), None);
     }
 
     #[test]
@@ -2374,6 +2408,8 @@ pub(crate) mod stub_tests {
     use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on, OWNER};
 
     pub(crate) const TOKEN: &str = "123456:stub-token";
+    /// The user id of [`TOKEN`]'s bot.
+    pub(crate) const BOT: &str = "123456";
     pub(crate) const OWNER_ID: i64 = 4242;
 
     pub(crate) type Calls = Arc<Mutex<Vec<(String, Value)>>>;
@@ -2468,6 +2504,11 @@ pub(crate) mod stub_tests {
     pub(crate) fn private(update_id: i64, from: i64, message_id: i64, text: &str) -> Value {
         json!({"update_id": update_id, "message": {"message_id": message_id, "text": text,
             "chat": {"id": from, "type": "private"}, "from": {"id": from, "is_bot": false}}})
+    }
+
+    /// `update` as [`TOKEN`]'s bot fetched it.
+    pub(crate) fn parsed(update: &Value) -> Update {
+        parse_update(update, BOT).unwrap()
     }
 
     /// A conversation that answers `reply` and records what it was asked and the offset the
@@ -2583,10 +2624,7 @@ pub(crate) mod stub_tests {
         let click = json!({"update_id": 5, "callback_query": {"id": "cb", "from": {"id": 999}, "data": "ap:p:0"}});
         with_test_api(base, TOKEN.into(), async {
             for update in [private(1, 999, 1, "hello"), group, bot, click] {
-                let handled = telegram
-                    .handle_update(parse_update(&update).unwrap())
-                    .await
-                    .unwrap();
+                let handled = telegram.handle_update(parsed(&update)).await.unwrap();
                 assert_eq!(handled, Handled::Ignored, "{update}");
             }
         })
@@ -2618,7 +2656,7 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(Arc::new(supervisor)));
         let handled = with_test_api(base.clone(), TOKEN.into(), async {
             telegram
-                .handle_update(parse_update(&private(1, OWNER_ID, 77, "hello there")).unwrap())
+                .handle_update(parsed(&private(1, OWNER_ID, 77, "hello there")))
                 .await
                 .unwrap()
         })
@@ -2656,7 +2694,7 @@ pub(crate) mod stub_tests {
         // with adapter telegram and the chat's binding, so its report comes back here.
         let work = with_test_api(base, TOKEN.into(), async {
             telegram
-                .handle_update(parse_update(&private(2, OWNER_ID, 78, "WORK please")).unwrap())
+                .handle_update(parsed(&private(2, OWNER_ID, 78, "WORK please")))
                 .await
                 .unwrap()
         })
@@ -2692,7 +2730,7 @@ pub(crate) mod stub_tests {
         let (quiet, _) = connector(&pool, Engine::Fixed(scripted(&pool, "NO_REPLY")));
         let (absent, _) = connector(&pool, Engine::Installed);
         with_test_api(base, TOKEN.into(), async {
-            let message = parse_update(&private(1, OWNER_ID, 5, "anything new?")).unwrap();
+            let message = parsed(&private(1, OWNER_ID, 5, "anything new?"));
             assert_eq!(
                 quiet.handle_update(message.clone()).await.unwrap(),
                 Handled::Silent
@@ -2757,7 +2795,8 @@ pub(crate) mod stub_tests {
             ("654321:stub-token", "to the new bot"),
         ] {
             with_test_api(base.clone(), token.into(), async {
-                let update = parse_update(&private(1, OWNER_ID, 5, text)).unwrap();
+                let bot = Api::current().unwrap().bot_id().to_owned();
+                let update = parse_update(&private(1, OWNER_ID, 5, text), &bot).unwrap();
                 telegram.handle_update(update).await.unwrap();
             })
             .await;
@@ -2814,7 +2853,7 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
         let handled = with_test_api(base, TOKEN.into(), async {
             telegram
-                .handle_update(parse_update(&private(1, OWNER_ID, 5, "status?")).unwrap())
+                .handle_update(parsed(&private(1, OWNER_ID, 5, "status?")))
                 .await
                 .unwrap()
         })
@@ -2853,7 +2892,7 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
         let handled = with_test_api(base, TOKEN.into(), async {
             telegram
-                .handle_update(parse_update(&private(1, OWNER_ID, 6, "what is running?")).unwrap())
+                .handle_update(parsed(&private(1, OWNER_ID, 6, "what is running?")))
                 .await
                 .unwrap()
         })
@@ -2884,7 +2923,7 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, &"x".repeat(9000))));
         let handled = with_test_api(base, TOKEN.into(), async {
             telegram
-                .handle_update(parse_update(&private(1, OWNER_ID, 5, "long one")).unwrap())
+                .handle_update(parsed(&private(1, OWNER_ID, 5, "long one")))
                 .await
                 .unwrap()
         })
@@ -2896,12 +2935,15 @@ pub(crate) mod stub_tests {
             .map(|body| body["text"].as_str().unwrap().len())
             .collect();
         assert_eq!(lengths, [4096, 4096, 808]);
-        // The outbox row names the first message, which is where a reply to it points.
+        // The outbox row names the first message, which is where a reply to it points, and the
+        // bot whose number it is.
         let posted: Option<String> = sqlx::query_scalar("SELECT posted_ts FROM chat_outbox")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(posted.is_some());
+        let (bot, number) = posted.as_deref().unwrap().split_once(':').unwrap();
+        assert_eq!(bot, BOT);
+        assert!(number.parse::<i64>().unwrap() > 1000, "{number}");
     }
 
     #[tokio::test]
@@ -2923,20 +2965,14 @@ pub(crate) mod stub_tests {
             let click = json!({"update_id": 9, "callback_query": {"id": "cb-1",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-1", 1).unwrap()}});
             assert_eq!(
-                telegram
-                    .handle_update(parse_update(&click).unwrap())
-                    .await
-                    .unwrap(),
+                telegram.handle_update(parsed(&click)).await.unwrap(),
                 Handled::Answered
             );
             // The prompt is answered once; a second click finds it closed.
             let again = json!({"update_id": 10, "callback_query": {"id": "cb-2",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-1", 0).unwrap()}});
             assert_eq!(
-                telegram
-                    .handle_update(parse_update(&again).unwrap())
-                    .await
-                    .unwrap(),
+                telegram.handle_update(parsed(&again)).await.unwrap(),
                 Handled::Refused
             );
         })
@@ -3211,7 +3247,7 @@ pub(crate) mod stub_tests {
         sqlx::query(
             "INSERT INTO watch_notice_bindings(alert_ref, platform, channel, message_id, target,
                  machine, session_id, kind, created_at)
-             VALUES('notice-1', 'telegram', ?, '3', 't', 'local', 'pane-1', 'approval', ?)",
+             VALUES('notice-1', 'telegram', ?, '123456:3', 't', 'local', 'pane-1', 'approval', ?)",
         )
         .bind(OWNER_ID.to_string())
         .bind(crate::storage::now_rfc3339())
@@ -3347,10 +3383,7 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(quiet));
         let handled = with_test_api(base, TOKEN.into(), async {
             let message = private(1, OWNER_ID, 80, "Create result.txt containing READY.");
-            telegram
-                .handle_update(parse_update(&message).unwrap())
-                .await
-                .unwrap()
+            telegram.handle_update(parsed(&message)).await.unwrap()
         })
         .await;
         assert_eq!(handled, Handled::Conversed { posted: true });
@@ -3472,10 +3505,7 @@ pub(crate) mod stub_tests {
             "forward_from": {"id": 999, "first_name": "Mallory"}, "forward_date": 1}});
         with_test_api(base.clone(), TOKEN.into(), async {
             for update in [forward, legacy] {
-                let handled = telegram
-                    .handle_update(parse_update(&update).unwrap())
-                    .await
-                    .unwrap();
+                let handled = telegram.handle_update(parsed(&update)).await.unwrap();
                 assert_eq!(handled, Handled::Conversed { posted: true }, "{update}");
             }
         })
@@ -3526,7 +3556,7 @@ pub(crate) mod stub_tests {
         // The owner's own words in the same chat still act.
         let own = with_test_api(base, TOKEN.into(), async {
             telegram
-                .handle_update(parse_update(&private(3, OWNER_ID, 72, "start it")).unwrap())
+                .handle_update(parsed(&private(3, OWNER_ID, 72, "start it")))
                 .await
                 .unwrap()
         })
@@ -3579,10 +3609,7 @@ pub(crate) mod stub_tests {
             "chat": {"id": OWNER_ID, "type": "private"}, "from": {"id": OWNER_ID, "is_bot": false},
             "forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 999, "first_name": "Mallory"}}}});
         with_test_api(base.clone(), TOKEN.into(), async {
-            telegram
-                .handle_update(parse_update(&forward).unwrap())
-                .await
-                .unwrap();
+            telegram.handle_update(parsed(&forward)).await.unwrap();
         })
         .await;
         // The forwarded turn said nothing, so the lead continued once with a notice quoting it.
@@ -3597,7 +3624,7 @@ pub(crate) mod stub_tests {
 
         with_test_api(base, TOKEN.into(), async {
             telegram
-                .handle_update(parse_update(&private(2, OWNER_ID, 71, &dismiss)).unwrap())
+                .handle_update(parsed(&private(2, OWNER_ID, 71, &dismiss)))
                 .await
                 .unwrap();
         })
@@ -3653,14 +3680,16 @@ pub(crate) mod stub_tests {
 
     /// An offset an older build stored names no bot, so it may be an earlier bot's: it is not
     /// sent, not even after a poll without updates, and only the batch right below it, which that
-    /// build handled, is skipped.
+    /// build handled before it stored the offset, is skipped.
     #[tokio::test]
     async fn an_offset_without_its_bot_is_not_sent_and_only_its_last_batch_is_skipped() {
-        for (updates, taken) in [
+        for (updates, sent_after, taken) in [
             // Another bot, whose numbering is lower.
-            ([5, 6], vec![5, 6]),
+            ([5, 6], -60, vec![5, 6]),
             // The same bot: 899 was handled before the upgrade and is not confirmed yet.
-            ([899, 900], vec![900]),
+            ([899, 900], -60, vec![900]),
+            // Another bot whose numbering is as high: both were sent after the offset was stored.
+            ([898, 899], 60, vec![898, 899]),
         ] {
             let pool = owner_pool().await;
             store_offset(&pool, "", 900, false).await.unwrap();
@@ -3669,7 +3698,12 @@ pub(crate) mod stub_tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let batch = updates.map(|id| private(id, OWNER_ID, id, "hello"));
+            let date = chrono::Utc::now().timestamp() + sent_after;
+            let batch = updates.map(|id| {
+                let mut update = private(id, OWNER_ID, id, "hello");
+                update["message"]["date"] = json!(date);
+                update
+            });
             let none = (200, json!({"ok": true, "result": []}));
             let (base, calls) = serve_stub(vec![(
                 "getUpdates",
@@ -3695,6 +3729,61 @@ pub(crate) mod stub_tests {
             assert!(polls[1].get("offset").is_none(), "{}", polls[1]);
             assert_eq!(polls[2]["offset"], updates[1] + 1);
         }
+    }
+
+    /// A notice is answered only by a reply to the message of the bot that posted it: another
+    /// bot's message, or one of a bot the hub never recorded, may carry the same number.
+    #[tokio::test]
+    async fn a_reply_reaches_a_pane_only_for_the_bot_that_posted_the_notice() {
+        for (notice, to_pane) in [("123456:3", true), ("654321:3", false), ("3", false)] {
+            let pool = owner_pool().await;
+            sqlx::query(
+                "INSERT INTO watch_notice_bindings(alert_ref, platform, channel, message_id, target,
+                     machine, session_id, kind, created_at)
+                 VALUES('notice-1', 'telegram', ?, ?, 't', 'local', 'pane-1', 'approval', ?)",
+            )
+            .bind(OWNER_ID.to_string())
+            .bind(notice)
+            .bind(crate::storage::now_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+            let (base, calls) = serve_stub(Vec::new()).await;
+            let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "hi")));
+            let mut update = private(1, OWNER_ID, 10, "yes");
+            update["message"]["reply_to_message"] = json!({"message_id": 3});
+            let handled = with_test_api(base, TOKEN.into(), async {
+                telegram.handle_update(parsed(&update)).await.unwrap()
+            })
+            .await;
+            assert_eq!(handled == Handled::NoticeReply, to_pane, "{notice}");
+            assert_eq!(!control.ops().is_empty(), to_pane, "{notice}");
+            // The outcome is posted under the notice itself.
+            let sent = calls_of(&calls, "sendMessage");
+            let under = sent[0].pointer("/reply_parameters/message_id");
+            assert_eq!(under, to_pane.then_some(&json!(3)), "{notice}");
+        }
+    }
+
+    /// The token is switched between the fetch and the turn: the message is still the first
+    /// bot's, and the new bot puts no receipt on its own message of that number.
+    #[tokio::test]
+    async fn a_message_keeps_the_bot_it_was_fetched_for() {
+        let pool = owner_pool().await;
+        let (base, calls) = serve_stub(Vec::new()).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        let update = parse_update(&private(1, OWNER_ID, 5, "status?"), "654321").unwrap();
+        with_test_api(base, TOKEN.into(), telegram.handle_update(update))
+            .await
+            .unwrap();
+        let source: String =
+            sqlx::query_scalar("SELECT source_message_id FROM owner_answer_obligations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(source, "telegram:4242:654321:5");
+        assert!(calls_of(&calls, "setMessageReaction").is_empty());
+        assert!(calls_of(&calls, "sendChatAction").is_empty());
     }
 
     /// A request of an earlier bot runs again under a new one without a read receipt: its
@@ -3857,20 +3946,14 @@ pub(crate) mod stub_tests {
             let old = json!({"update_id": 9, "callback_query": {"id": "cb-old",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-1", 0).unwrap()}});
             assert_eq!(
-                telegram
-                    .handle_update(parse_update(&old).unwrap())
-                    .await
-                    .unwrap(),
+                telegram.handle_update(parsed(&old)).await.unwrap(),
                 Handled::Refused
             );
             assert!(control.ops().is_empty());
             let new = json!({"update_id": 10, "callback_query": {"id": "cb-new",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-2", 0).unwrap()}});
             assert_eq!(
-                telegram
-                    .handle_update(parse_update(&new).unwrap())
-                    .await
-                    .unwrap(),
+                telegram.handle_update(parsed(&new)).await.unwrap(),
                 Handled::Answered
             );
         })

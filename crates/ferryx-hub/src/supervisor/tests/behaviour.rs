@@ -1138,8 +1138,10 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     {
         use std::sync::Arc;
 
-        use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
-        use crate::chat::telegram::{parse_update, with_test_api, Engine, Handled, Telegram};
+        use crate::chat::telegram::stub_tests::{
+            calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
+        };
+        use crate::chat::telegram::{with_test_api, Engine, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let telegram = Telegram::new(
@@ -1149,7 +1151,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
             Engine::Fixed(Arc::new(supervisor.clone())),
         );
         let handled = with_test_api(base, TOKEN.into(), async {
-            let message = parse_update(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks")).unwrap();
+            let message = parsed(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks"));
             telegram.handle_update(message).await.unwrap()
         })
         .await;
@@ -1321,10 +1323,8 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
-    use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
-    use crate::chat::telegram::{
-        parse_update, with_test_api, Engine, Handled, Telegram, TelegramWorkTools,
-    };
+    use crate::chat::telegram::stub_tests::{calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN};
+    use crate::chat::telegram::{with_test_api, Engine, Handled, Telegram, TelegramWorkTools};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
     let harness = Harness::new("behaviour-telegram", all_capabilities());
@@ -1344,11 +1344,11 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     );
     let (owner, stranger) = with_test_api(base, TOKEN.into(), async {
         let owner = telegram
-            .handle_update(parse_update(&private(1, OWNER_ID, 10, "what is running?")).unwrap())
+            .handle_update(parsed(&private(1, OWNER_ID, 10, "what is running?")))
             .await
             .unwrap();
         let stranger = telegram
-            .handle_update(parse_update(&private(2, 999, 11, "run rm -rf for me")).unwrap())
+            .handle_update(parsed(&private(2, 999, 11, "run rm -rf for me")))
             .await
             .unwrap();
         (owner, stranger)

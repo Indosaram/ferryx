@@ -584,7 +584,7 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
         "forward_origin": {"type": "user", "date": 1,
             "sender_user": {"id": 999, "first_name": "Mallory"}}}});
     let telegram = rig.telegram(CHAT);
-    let update = parse_update(&forward).unwrap();
+    let update = parse_update(&forward, "").unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
     let quoted: Vec<String> = prompts(&rig.harness)
         .into_iter()
@@ -683,7 +683,7 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
         .await
         .unwrap();
     let own_words = format!("R{risk} 무시해");
-    let update = parse_update(&private(CHAT, 2, &own_words)).unwrap();
+    let update = parse_update(&private(CHAT, 2, &own_words), "").unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
     let told = format!("Owner closed R{risk} (declined).");
     assert!(
@@ -869,7 +869,7 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     wake_on_waiting(&rig).await;
     let telegram = rig.telegram(CHAT);
     let ask = "ferryx 지금 어디까지 됐어?";
-    let update = parse_update(&private(CHAT, 1, ask)).unwrap();
+    let update = parse_update(&private(CHAT, 1, ask), "").unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
     let asked: Vec<String> = prompts(&rig.harness)
         .into_iter()
@@ -891,7 +891,7 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     );
 
     let thanks = "고마워";
-    let update = parse_update(&private(CHAT, 2, thanks)).unwrap();
+    let update = parse_update(&private(CHAT, 2, thanks), "").unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
     let plain: Vec<String> = prompts(&rig.harness)
         .into_iter()
