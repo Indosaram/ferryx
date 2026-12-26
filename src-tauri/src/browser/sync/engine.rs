@@ -147,6 +147,30 @@ fn prepare(ctx: &SyncContext, state: &SyncState) -> Result<(SyncConfig, SyncKey)
     Ok((config, key))
 }
 
+/// Pulls, applies, and commits all pending server changes (browser + daemon collections such as
+/// `vault`) without pushing local changes. Used by Step 1 (`PullAndMerge`) of the unified
+/// machine-removal workflow before revoking and rotating keys.
+pub(crate) fn pull_and_apply_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
+    let state = ctx.state()?;
+    let (config, key) = prepare(ctx, &state)?;
+    if let Some(shared) = &ctx.shared {
+        let _ = shared.sync_key_id_or_reset(&config.key_id)?;
+    }
+    let mut report = SyncReport::default();
+    let pulled = pull(ctx, &state, &key, &mut report)?;
+    let applied = apply(ctx, &state, &config, &key, pulled, &mut report)?;
+    commit_pulled(&state, applied.mirrors, applied.cursor)?;
+    if let Some(shared) = &ctx.shared {
+        shared.commit_daemon_pull(
+            &applied.daemon_mirrors,
+            applied.cursor,
+            &applied.unseen_collections,
+            &applied.replayed_collections,
+        )?;
+    }
+    Ok(report)
+}
+
 /// Runs one full cycle.
 ///
 /// # Errors
@@ -166,7 +190,7 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     loop {
         attempt += 1;
         let pulled = pull(ctx, &state, &key, &mut report)?;
-        let applied = apply(ctx, &state, &config, pulled, &mut report)?;
+        let applied = apply(ctx, &state, &config, &key, pulled, &mut report)?;
         commit_pulled(&state, applied.mirrors, applied.cursor)?;
         if let Some(shared) = &ctx.shared {
             shared.commit_daemon_pull(
@@ -222,6 +246,7 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
             tracing::warn!(%error, "could not prune expired shared browser tombstones");
         }
         shared.record_daemon_sync_time(now)?;
+        shared.on_extra_sync_committed(report.uploaded, report.pulled, now)?;
     }
     let mut config = state.config()?;
     config.last_sync_at = Some(now);
@@ -414,13 +439,14 @@ fn take(
                 canonical
             }
             other if extra_known.contains(other) => {
+                let raw = plaintext.to_vec();
                 pulled.extra_records.push((
                     change.collection.clone(),
                     change.id.clone(),
                     change.version,
-                    plaintext.clone(),
+                    raw.clone(),
                 ));
-                plaintext
+                raw
             }
             other => return Err(SyncError::Local(format!("unknown collection {other}"))),
         };
@@ -510,6 +536,7 @@ fn apply(
     ctx: &SyncContext,
     state: &SyncState,
     config: &SyncConfig,
+    key: &SyncKey,
     pulled: Pulled,
     report: &mut SyncReport,
 ) -> Result<Applied, SyncError> {
@@ -611,8 +638,17 @@ fn apply(
             report.shared_changed |= changed;
             report.tabs_changed |= changed;
         }
-        for (collection, id, version, plaintext) in pulled.extra_records {
-            let _ = shared.apply_extra_record(&collection, &id, version, &plaintext)?;
+        if !pulled.extra_records.is_empty() {
+            let changed =
+                shared.apply_extra_batch(&pulled.extra_records, key, ctx.server.as_ref())?;
+            if changed
+                && pulled
+                    .extra_records
+                    .iter()
+                    .any(|(collection, ..)| collection == crate::account::browser_sync::VAULT_COLLECTION)
+            {
+                report.vault_changed = true;
+            }
         }
     }
 
@@ -861,6 +897,25 @@ fn push(
     }
     if let Some(shared) = &ctx.shared {
         for (collection, id, plaintext) in local_shared_records(shared.as_ref(), stale_outbound)? {
+            let digest = hash(&plaintext);
+            let (version, known) = shared
+                .get_mirror(&collection, &id)?
+                .unwrap_or((0, String::new()));
+            if known == digest {
+                continue;
+            }
+            let ciphertext = seal_record(key, &collection, &id, version + 1, &plaintext);
+            pending.push((
+                SyncWrite {
+                    collection,
+                    id,
+                    expected_version: version,
+                    ciphertext: BASE64.encode(ciphertext),
+                },
+                digest,
+            ));
+        }
+        for (collection, id, plaintext) in shared.collect_extra_outbound(key)? {
             let digest = hash(&plaintext);
             let (version, known) = shared
                 .get_mirror(&collection, &id)?

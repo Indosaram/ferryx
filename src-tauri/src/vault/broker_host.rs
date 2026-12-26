@@ -778,6 +778,27 @@ impl VaultBrokerSlot {
             .is_some()
     }
 
+    /// Vault home directory of the live/last broker target, without blocking on an async lock.
+    #[must_use]
+    pub fn home(&self) -> Option<PathBuf> {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|target| target.home.clone())
+    }
+
+    /// Presence boundary owned by the live/last broker target (falls back to `broker_presence()`).
+    #[must_use]
+    pub fn presence(&self) -> Arc<dyn Presence> {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|target| Arc::clone(&target.presence))
+            .unwrap_or_else(super::broker_presence)
+    }
+
     /// Starts the broker in `home` and publishes its state. A failed start is recorded, not
     /// returned: the daemon keeps serving every other surface.
     pub async fn start(&self, home: PathBuf) {

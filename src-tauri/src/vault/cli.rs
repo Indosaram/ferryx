@@ -345,7 +345,28 @@ fn run_status(json_output: bool) -> ExitCode {
 
 async fn query_status(transport: &FerryxVaultTransport) -> Result<Value, CliError> {
     match transport.call(Surface::Agent, "status", json!({})).await {
-        Ok(value) => Ok(value),
+        Ok(mut value) => {
+            // Best-effort enrichment with per-device sync route, lastSync, pendingCount, and
+            // rotationPending from the daemon owner surface; silently skipped when only the agent
+            // socket is running.
+            if let Some(obj) = value.as_object_mut() {
+                if let Ok(sync_status) = transport.call(Surface::Owner, "sync.status", json!({})).await {
+                    for key in [
+                        "accountSyncEnabled",
+                        "rotationPending",
+                        "pendingRotationDeviceId",
+                        "accountLastSync",
+                        "accountPendingCount",
+                        "devices",
+                    ] {
+                        if let Some(field) = sync_status.get(key) {
+                            obj.insert(key.to_owned(), field.clone());
+                        }
+                    }
+                }
+            }
+            Ok(value)
+        }
         Err(CliError::BrokerUnavailable(_)) => transport.query_daemon_status().await,
         Err(error) => Err(error),
     }
@@ -417,6 +438,28 @@ fn write_value(out: &mut dyn io::Write, value: &Value, json_output: bool) -> io:
     match value {
         Value::Object(map) => {
             for (key, field) in map {
+                if key == "devices" {
+                    if let Value::Array(devices) = field {
+                        for device in devices {
+                            let id = device.get("deviceId").and_then(Value::as_str).unwrap_or("-");
+                            let name = device.get("name").and_then(Value::as_str).unwrap_or("");
+                            let route = device.get("route").and_then(Value::as_str).unwrap_or("none");
+                            let pending = device
+                                .get("pendingCount")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let last_sync = device
+                                .get("lastSync")
+                                .and_then(Value::as_u64)
+                                .map_or_else(|| "never".to_owned(), |ts| ts.to_string());
+                            writeln!(
+                                out,
+                                "device {id} ({name}): lastSync={last_sync} route={route} pending={pending}"
+                            )?;
+                        }
+                        continue;
+                    }
+                }
                 match field {
                     Value::String(text) => writeln!(out, "{key}: {text}")?,
                     Value::Null => writeln!(out, "{key}:")?,

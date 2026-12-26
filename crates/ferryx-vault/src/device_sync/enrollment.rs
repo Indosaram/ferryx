@@ -616,6 +616,83 @@ pub fn remove_device_with_lock(
     )
 }
 
+/// Revokes one active device row locally WITHOUT calling `Store::rekey`, for the resumable
+/// multi-step unified machine removal flow (`RevokeLocally` -> `VaultRekey` -> `RotateSyncKey`).
+///
+/// Idempotent: if `device_id` is already marked revoked in `store`, returns an empty
+/// [`RemovalResult`] instead of failing so a resumed removal never aborts after a crash between
+/// `RevokeLocally` and `VaultRekey`.
+///
+/// # Errors
+/// Returns [`DeviceSyncError::InvalidRecord`] for a malformed device id,
+/// [`DeviceSyncError::DeviceNotApproved`] for self or an unknown device, and store/audit errors.
+pub fn revoke_device_only_with_lock(
+    store: &mut Store<'_>,
+    sink: Option<&dyn AuditSink>,
+    home: &Path,
+    identity: &Identity,
+    device_id: &str,
+    approver: &str,
+    _lock: &super::super::store_lock::VaultStoreLockGuard,
+) -> Result<RemovalResult, DeviceSyncError> {
+    let id = parse_device_id(device_id)?;
+    if id == identity.device_id() {
+        return Err(DeviceSyncError::DeviceNotApproved);
+    }
+    let device = store
+        .get_device(id)
+        .map_err(|_| DeviceSyncError::Store)?
+        .ok_or(DeviceSyncError::DeviceNotApproved)?;
+    if device.revoked_at.is_some() {
+        return Ok(RemovalResult {
+            rotated_items: Vec::new(),
+            revoked_principals: Vec::new(),
+        });
+    }
+    let device_id = device.device_id.to_string();
+    let rotated_items = match store.list() {
+        Ok(summaries) => summaries
+            .into_iter()
+            .map(|summary| (summary.id.to_string(), summary.title))
+            .collect(),
+        Err(StoreError::Integrity) => Vec::new(),
+        Err(_) => return Err(DeviceSyncError::Store),
+    };
+    let principals = device_principals(store, &device_id)?;
+    let mut leases = open_anchored(home, identity, store).map_err(|_| DeviceSyncError::Store)?;
+    for principal in &principals {
+        revoke_principal(&mut leases, principal).map_err(|_| DeviceSyncError::Store)?;
+    }
+    let epoch = leases.state_epoch();
+    drop(leases);
+    sync_epoch_anchor(store, epoch).map_err(|_| DeviceSyncError::Store)?;
+    store
+        .update_device(&Device {
+            revoked_at: Some(now_seconds()),
+            ..device
+        })
+        .map_err(|_| DeviceSyncError::Store)?;
+    if let Some(sink) = sink {
+        sink.append(&owner_record(
+            Event::DeviceRevoked,
+            device_id.clone(),
+            Some(approver.to_owned()),
+        ))?;
+    }
+    let mut bindings = load_device_principals(store)?;
+    if bindings.remove(&device_id).is_some() {
+        save_device_principals(store, &bindings)?;
+    }
+    let mut caps = load_device_capabilities(store)?;
+    if caps.remove(&device_id).is_some() {
+        save_device_capabilities(store, &caps)?;
+    }
+    Ok(RemovalResult {
+        rotated_items,
+        revoked_principals: principals,
+    })
+}
+
 /// Revokes one active device row: its principals and their leases, the row itself, a rekey that
 /// drops its recipient, the audit entry and its principal binding. Shared by owner removal and by
 /// a revocation an enrolled peer introduced.
@@ -922,6 +999,36 @@ pub fn apply_device_introduction_with_lock(
         }
     }
     Ok(result)
+}
+
+/// Sorted, deduplicated active (unrevoked) device ids in `store`, always including `identity`.
+///
+/// # Errors
+/// Returns [`DeviceSyncError::Store`] when the device registry cannot be read.
+pub fn active_device_ids(
+    store: &Store<'_>,
+    identity: &Identity,
+) -> Result<Vec<String>, DeviceSyncError> {
+    let mut ids = BTreeSet::new();
+    ids.insert(identity.device_id().to_string());
+    for device in store.list_devices().map_err(|_| DeviceSyncError::Store)? {
+        if device.revoked_at.is_none() {
+            ids.insert(device.device_id.to_string());
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// Active (unrevoked) X25519 recipients in `store`, always including `identity`.
+///
+/// # Errors
+/// Returns [`DeviceSyncError::Store`] when the device registry cannot be read.
+pub fn active_recipients_for_store(
+    store: &Store<'_>,
+    identity: &Identity,
+) -> Result<Vec<age::x25519::Recipient>, DeviceSyncError> {
+    let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
+    Ok(active_recipients(devices, identity.recipient()))
 }
 
 fn active_recipients(

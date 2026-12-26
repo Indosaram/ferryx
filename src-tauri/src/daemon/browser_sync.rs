@@ -54,6 +54,9 @@ use crate::daemon::protocol::{
     DAEMON_EVENT_BROWSER_SYNC_CHANGED,
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::vault::account_mailbox::{
+    UnifiedRemovalOutcome, VaultAccountMailbox, VaultAwareSharedBackend, VaultSyncStatusReport,
+};
 use crate::vault::VaultBrokerSlot;
 
 /// Server long-poll wait duration in milliseconds (`GET /changes?waitMs=25000`).
@@ -191,6 +194,10 @@ pub struct DaemonBrowserSyncStatus {
     pub previous_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unseen_collections: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub vault_account_sync_enabled: bool,
+    #[serde(default)]
+    pub vault_rotation_pending: bool,
 }
 
 /// Wire bookmark view returned by bookmark read/mutate ops (matches desktop `BookmarksView`).
@@ -263,6 +270,7 @@ pub struct DaemonBrowserSyncService {
     registry: Arc<BrowserRegistryService>,
     remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     providers: SyncProviders,
+    vault_mailbox: Option<Arc<VaultAccountMailbox>>,
     history_recorder: HistoryRecorder,
     suggest_http_client: OnceLock<Result<reqwest::Client, String>>,
     available: AtomicBool,
@@ -291,12 +299,18 @@ impl DaemonBrowserSyncService {
         vault: Arc<VaultBrokerSlot>,
         remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     ) -> Self {
-        Self::with_providers(
+        let mailbox = Arc::new(VaultAccountMailbox::for_broker_slot(Arc::clone(&vault)));
+        let service = Self::with_providers(
             data_dir,
             registry,
             remote_event_tx,
             SyncProviders::production(vault),
         )
+        .with_vault_mailbox(mailbox);
+        crate::vault::auto_sync::set_account_mailbox_wake(Some(Arc::clone(
+            &service.local_change_notify,
+        )));
+        service
     }
 
     /// Creates a daemon browser sync service with explicit providers (used by hermetic tests).
@@ -315,6 +329,7 @@ impl DaemonBrowserSyncService {
             registry,
             remote_event_tx,
             providers,
+            vault_mailbox: None,
             history_recorder: HistoryRecorder::default(),
             suggest_http_client: OnceLock::new(),
             available: AtomicBool::new(true),
@@ -348,6 +363,21 @@ impl DaemonBrowserSyncService {
     #[must_use]
     pub fn registry(&self) -> &Arc<BrowserRegistryService> {
         &self.registry
+    }
+
+    /// Attaches a [`VaultAccountMailbox`] so the encrypted `vault` collection shares this
+    /// daemon's long-poll loop, 300 ms debounce, daemon-only cursor/mirror, and unified machine
+    /// removal flow.
+    #[must_use]
+    pub fn with_vault_mailbox(mut self, mailbox: Arc<VaultAccountMailbox>) -> Self {
+        self.vault_mailbox = Some(mailbox);
+        self
+    }
+
+    /// Returns the attached [`VaultAccountMailbox`], if configured.
+    #[must_use]
+    pub fn vault_mailbox(&self) -> Option<&Arc<VaultAccountMailbox>> {
+        self.vault_mailbox.as_ref()
     }
 
     /// Whether this daemon currently advertises `browserSyncV1`.
@@ -393,9 +423,13 @@ impl DaemonBrowserSyncService {
     }
 
     fn shared_backend(&self) -> Arc<dyn SharedSyncBackend> {
-        match &self.providers.shared_override {
+        let base = match &self.providers.shared_override {
             Some(override_backend) => Arc::clone(override_backend),
             None => self.registry.sync_backend(),
+        };
+        match &self.vault_mailbox {
+            Some(mailbox) => Arc::new(VaultAwareSharedBackend::new(base, Arc::clone(mailbox))),
+            None => base,
         }
     }
 
@@ -882,6 +916,7 @@ impl DaemonBrowserSyncService {
         let library = Arc::clone(&self.library);
         let shared = self.shared_backend();
         let providers = self.providers.clone();
+        let vault_mailbox = self.vault_mailbox.clone();
 
         crate::ipc::run_blocking(move || {
             let state = SyncState::open(&SyncState::default_path(&data_dir))
@@ -974,6 +1009,39 @@ impl DaemonBrowserSyncService {
                         lifecycle: BrowserSyncLifecycleState::NeedsKey,
                         previous_account_id: None,
                     }));
+                }
+            }
+
+            // Automatically resume any persisted pending machine-removal key rotation once the
+            // account server is reachable again.
+            if let Some(mailbox) = &vault_mailbox {
+                if mailbox.has_pending_removal() {
+                    match mailbox.resume_pending_removal(&ctx, false) {
+                        Ok(Some(outcome)) if !outcome.rotation_pending => {
+                            let long_poll =
+                                meta.features.iter().any(|feature| feature == "longPoll");
+                            let cursor = match engine::current_feed_cursor(&ctx) {
+                                Ok(cursor) => cursor,
+                                Err(error) => return Ok(Err(error)),
+                            };
+                            let report = SyncReport {
+                                vault_changed: true,
+                                ..SyncReport::default()
+                            };
+                            return Ok(Ok(CycleOutcome::Synced {
+                                report,
+                                server,
+                                cursor,
+                                long_poll,
+                                account_id: meta.account_id,
+                            }));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            record_error(&state, &error);
+                            return Ok(Err(error));
+                        }
+                    }
                 }
             }
 
@@ -1103,8 +1171,16 @@ impl DaemonBrowserSyncService {
         let data_dir = self.data_dir.clone();
         let key_slot_factory = Arc::clone(&self.providers.key_slot_factory);
         let signed_in_probe = Arc::clone(&self.providers.signed_in_probe);
+        let vault_mailbox = self.vault_mailbox.clone();
 
-        let (signed_in, config, has_key, last_error) = crate::ipc::run_blocking(move || {
+        let (
+            signed_in,
+            config,
+            has_key,
+            last_error,
+            vault_account_sync_enabled,
+            vault_rotation_pending,
+        ) = crate::ipc::run_blocking(move || {
             let state = SyncState::open(&SyncState::default_path(&data_dir))
                 .map_err(IpcError::from)?;
             let config = state.config().map_err(IpcError::from)?;
@@ -1117,7 +1193,21 @@ impl DaemonBrowserSyncService {
                     .is_some_and(|key| key.key_id() == config.key_id);
             let last_error = state.last_error().map_err(IpcError::from)?;
             let signed_in = signed_in_probe();
-            Ok((signed_in, config, has_key, last_error))
+            let (vault_account_sync_enabled, vault_rotation_pending) = match &vault_mailbox {
+                Some(mailbox) => (
+                    mailbox.is_enabled_for_browser_sync(config.enabled),
+                    mailbox.has_pending_removal(),
+                ),
+                None => (false, false),
+            };
+            Ok((
+                signed_in,
+                config,
+                has_key,
+                last_error,
+                vault_account_sync_enabled,
+                vault_rotation_pending,
+            ))
         })
         .await?;
 
@@ -1166,7 +1256,98 @@ impl DaemonBrowserSyncService {
             lock_held,
             previous_account_id: rt.previous_account_id,
             unseen_collections: daemon_meta.unseen_collection_seq,
+            vault_account_sync_enabled,
+            vault_rotation_pending,
         })
+    }
+
+    /// Enables or disables `vault.accountSync`. Turning it off deletes the server's `vault`
+    /// collection (`DELETE /api/account/v1/sync/collections/vault`) and clears local `vault`
+    /// mirror entries.
+    pub async fn set_vault_account_sync(&self, enabled: bool) -> Result<u64, IpcError> {
+        let Some(mailbox) = self.vault_mailbox.clone() else {
+            return Err(IpcError::new(
+                IpcErrorCode::Custom("SYNC_VAULT_UNAVAILABLE".into()),
+                "vault account mailbox is not attached to this daemon",
+            ));
+        };
+        let _cycle = self.cycle_mutex.lock().await;
+        let ctx_opt = self.build_context().ok().map(|(ctx, _)| ctx);
+        let shared = self.shared_backend();
+        let deleted = crate::ipc::run_blocking(move || {
+            mailbox
+                .set_account_sync_enabled(ctx_opt.as_ref(), Some(shared.as_ref()), enabled)
+                .map_err(IpcError::from)
+        })
+        .await?;
+        if enabled {
+            self.immediate_wake.notify_one();
+        }
+        Ok(deleted)
+    }
+
+    /// Reads the live per-device vault sync status (`lastSync`, `route`, `pendingCount`,
+    /// `accountSyncEnabled`, `rotationPending`).
+    pub async fn vault_account_sync_status(&self) -> Result<VaultSyncStatusReport, IpcError> {
+        let Some(mailbox) = self.vault_mailbox.clone() else {
+            return Ok(VaultSyncStatusReport::default());
+        };
+        let data_dir = self.data_dir.clone();
+        let key_slot_factory = Arc::clone(&self.providers.key_slot_factory);
+        let shared = self.shared_backend();
+        crate::ipc::run_blocking(move || {
+            let state = SyncState::open(&SyncState::default_path(&data_dir))
+                .map_err(IpcError::from)?;
+            let config = state.config().map_err(IpcError::from)?;
+            let key_slot = key_slot_factory(&data_dir.join("browser").join("sync"));
+            let key = if config.enabled && !config.account_id.is_empty() {
+                key_slot
+                    .load(&config.account_id)
+                    .map_err(IpcError::from)?
+                    .filter(|k| k.key_id() == config.key_id)
+            } else {
+                None
+            };
+            mailbox
+                .status_report(config.enabled, key.as_ref(), Some(shared.as_ref()), &[])
+                .map_err(IpcError::from)
+        })
+        .await
+    }
+
+    /// Runs the unified 5-step machine removal across vault and browser sync with persisted
+    /// resumable rotation state.
+    pub async fn remove_machine(
+        &self,
+        device_id: &str,
+        show_secret: bool,
+    ) -> Result<UnifiedRemovalOutcome, IpcError> {
+        let Some(mailbox) = self.vault_mailbox.clone() else {
+            return Err(IpcError::new(
+                IpcErrorCode::Custom("SYNC_VAULT_UNAVAILABLE".into()),
+                "vault account mailbox is not attached to this daemon",
+            ));
+        };
+        let _cycle = self.cycle_mutex.lock().await;
+        let (ctx, _) = self.build_context().map_err(IpcError::from)?;
+        let device_id = device_id.to_owned();
+        let outcome = crate::ipc::run_blocking(move || {
+            mailbox
+                .remove_machine(&ctx, &device_id, show_secret)
+                .map_err(IpcError::from)
+        })
+        .await?;
+        if outcome.recovery_secret_changed || outcome.rotation_pending {
+            self.emit_event(
+                DAEMON_EVENT_BROWSER_SYNC_CHANGED,
+                json!({
+                    "vaultRotationPending": outcome.rotation_pending,
+                    "recoverySecretChanged": outcome.recovery_secret_changed,
+                }),
+            );
+        }
+        self.immediate_wake.notify_one();
+        Ok(outcome)
     }
 
     /// Dispatches one `DaemonRequest::BrowserSyncCall { op }`.
@@ -1429,15 +1610,31 @@ impl DaemonBrowserSyncService {
                 serde_json::to_value(report).map_err(|e| IpcError::internal(e.to_string()))
             }
             BrowserSyncOp::RemoveDevice { device_id } => {
-                let _cycle = self.cycle_mutex.lock().await;
-                let (ctx, _) = self.build_context().map_err(IpcError::from)?;
-                crate::ipc::run_blocking(move || {
-                    ctx.server
-                        .delete_device(&device_id)
-                        .map_err(IpcError::from)
-                })
-                .await?;
-                Ok(Value::Null)
+                if self.vault_mailbox.is_some() {
+                    let outcome = self.remove_machine(&device_id, false).await?;
+                    serde_json::to_value(outcome).map_err(|e| IpcError::internal(e.to_string()))
+                } else {
+                    let _cycle = self.cycle_mutex.lock().await;
+                    let (ctx, _) = self.build_context().map_err(IpcError::from)?;
+                    crate::ipc::run_blocking(move || {
+                        ctx.server
+                            .delete_device(&device_id)
+                            .map_err(IpcError::from)
+                    })
+                    .await?;
+                    Ok(Value::Null)
+                }
+            }
+            BrowserSyncOp::SetVaultAccountSync { enabled } => {
+                let deleted = self.set_vault_account_sync(enabled).await?;
+                Ok(json!({
+                    "accountSyncEnabled": enabled,
+                    "deletedRecords": deleted,
+                }))
+            }
+            BrowserSyncOp::VaultAccountSyncStatus => {
+                let report = self.vault_account_sync_status().await?;
+                serde_json::to_value(report).map_err(|e| IpcError::internal(e.to_string()))
             }
             BrowserSyncOp::PublishTabs { spaces } => {
                 if self.should_pause().await {

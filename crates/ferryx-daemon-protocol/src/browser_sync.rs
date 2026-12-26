@@ -99,13 +99,22 @@ pub enum BrowserSyncOp {
     },
     /// Read other devices' legacy `tabs` records.
     RemoteTabs,
+    /// Enable or disable `vault.accountSync` (turning it off deletes the server's `vault`
+    /// collection and clears local `vault` mirror rows).
+    SetVaultAccountSync { enabled: bool },
+    /// Read per-device vault sync status (`lastSync`, `route`, `pendingCount`,
+    /// `accountSyncEnabled`, `rotationPending`).
+    VaultAccountSyncStatus,
 }
 
 impl BrowserSyncOp {
     /// Whether this operation is read-only and safe to retry across a stale pooled connection.
     #[must_use]
     pub fn is_retry_safe(&self) -> bool {
-        matches!(self, Self::Status | Self::Devices | Self::RemoteTabs)
+        matches!(
+            self,
+            Self::Status | Self::Devices | Self::RemoteTabs | Self::VaultAccountSyncStatus
+        )
     }
 }
 
@@ -262,6 +271,8 @@ mod tests {
                 defaults: Map::new(),
             },
             BrowserSyncOp::RemoteTabs,
+            BrowserSyncOp::SetVaultAccountSync { enabled: false },
+            BrowserSyncOp::VaultAccountSyncStatus,
         ];
         for op in sync_ops {
             let encoded = serde_json::to_string(&op).unwrap();

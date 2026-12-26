@@ -153,6 +153,61 @@ pub trait SharedSyncBackend: Send + Sync {
     ) -> Result<bool, SyncError> {
         Ok(false)
     }
+
+    /// Batch hook called during `apply()` for all pulled records belonging to
+    /// [`Self::extra_known_collections`].
+    ///
+    /// Defaults to invoking [`Self::apply_extra_record`] for each record in order.
+    fn apply_extra_batch(
+        &self,
+        records: &[(String, String, i64, Vec<u8>)],
+        _key: &crypto::SyncKey,
+        _server: &dyn SyncServer,
+    ) -> Result<bool, SyncError> {
+        let mut changed = false;
+        for (collection, id, version, plaintext) in records {
+            changed |= self.apply_extra_record(collection, id, *version, plaintext)?;
+        }
+        Ok(changed)
+    }
+
+    /// Optional hook returning outbound `(collection, record_id, plaintext_bytes)` records for
+    /// extra daemon-only collections (such as `"vault"`). `engine::push()` hashes each record
+    /// against `sync_mirror`, seals changed records with `key`, and uploads them through the
+    /// shared conflict-retrying batch writer.
+    fn collect_extra_outbound(
+        &self,
+        _key: &crypto::SyncKey,
+    ) -> Result<Vec<(String, String, Vec<u8>)>, SyncError> {
+        Ok(Vec::new())
+    }
+
+    /// Clears every `sync_mirror` row for one daemon-only collection (for example when
+    /// `vault.accountSync` is turned off and `DELETE /api/account/v1/sync/collections/vault` runs).
+    fn clear_collection_mirror(&self, _collection: &str) -> Result<usize, SyncError> {
+        Ok(0)
+    }
+
+    /// Records `first_unseen_seq` for `collection` in `sync_unseen_collections` so the next pull
+    /// replays from `seq - 1` (used when re-enabling `vault.accountSync`).
+    fn record_unseen_collection_for_replay(
+        &self,
+        _collection: &str,
+        _seq: i64,
+    ) -> Result<(), SyncError> {
+        Ok(())
+    }
+
+    /// Optional hook notified after a full sync cycle commits (used by `vault` account mailbox
+    /// telemetry to record last-sync timestamp and recompute pending item counts).
+    fn on_extra_sync_committed(
+        &self,
+        _uploaded: usize,
+        _pulled: usize,
+        _synced_at_ms: i64,
+    ) -> Result<(), SyncError> {
+        Ok(())
+    }
 }
 
 /// Every dependency one sync operation needs. Tests build it from in-process fakes and a real

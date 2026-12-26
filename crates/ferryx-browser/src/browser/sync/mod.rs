@@ -116,6 +116,8 @@ pub struct SyncReport {
     pub tabs_changed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vault_changed: bool,
     #[serde(default)]
     pub keys_shared: usize,
     /// Why sharing the key with vault devices was skipped, when it was.

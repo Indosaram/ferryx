@@ -36,6 +36,9 @@ use crate::daemon::protocol::{
 };
 use crate::ipc::browser_library::{library, BROWSER_LIBRARY_CHANGED_EVENT};
 use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::vault::account_mailbox::{
+    UnifiedRemovalOutcome, VaultSyncStatusReport, REMOVE_MACHINE_CONFIRM_TEXT,
+};
 
 pub const BROWSER_SYNC_CHANGED_EVENT: &str = "browser_sync_changed";
 
@@ -372,6 +375,10 @@ pub struct SyncStatusView {
     pub state: Option<BrowserSyncLifecycleState>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opted_out: bool,
+    #[serde(default)]
+    pub vault_account_sync_enabled: bool,
+    #[serde(default)]
+    pub vault_rotation_pending: bool,
 }
 
 #[tauri::command]
@@ -400,6 +407,8 @@ pub async fn cmd_browser_sync_status<R: tauri::Runtime>(
             last_error: state.last_error()?,
             state: None,
             opted_out: false,
+            vault_account_sync_enabled: false,
+            vault_rotation_pending: false,
         })
     })
     .await
@@ -541,6 +550,70 @@ pub async fn cmd_browser_sync_remove_device<R: tauri::Runtime>(
         local.context()?.0.server.delete_device(&device_id)
     })
     .await
+}
+
+/// Returns the confirmation warning shown before removing a synced machine across browser & vault
+/// (explicitly noting that un-uploaded edits on the removed machine will be lost and the recovery
+/// secret will change).
+#[tauri::command]
+pub fn cmd_browser_sync_remove_machine_confirm_text() -> String {
+    REMOVE_MACHINE_CONFIRM_TEXT.to_owned()
+}
+
+/// Removes a synced machine across BOTH browser sync and vault in one resumable action, returning
+/// whether key rotation is pending (`rotationPending`) and whether the recovery secret changed.
+#[tauri::command]
+pub async fn cmd_browser_sync_remove_machine<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    device_id: String,
+) -> Result<UnifiedRemovalOutcome, IpcError> {
+    if let Some(result) = try_daemon_sync(
+        &app,
+        BrowserSyncOp::RemoveDevice {
+            device_id: device_id.clone(),
+        },
+    )
+    .await
+    {
+        return result;
+    }
+    Err(IpcError::new(
+        IpcErrorCode::DaemonUpgradeRequired,
+        "unified machine removal requires a daemon supporting browserSyncV1",
+    ))
+}
+
+/// Enables or disables `vault.accountSync`. Turning it off deletes the server's `vault`
+/// collection and clears local `vault` mirror entries.
+#[tauri::command]
+pub async fn cmd_browser_sync_set_vault_account_sync<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    enabled: bool,
+) -> Result<Value, IpcError> {
+    if let Some(result) =
+        try_daemon_sync(&app, BrowserSyncOp::SetVaultAccountSync { enabled }).await
+    {
+        return result;
+    }
+    Err(IpcError::new(
+        IpcErrorCode::DaemonUpgradeRequired,
+        "vault.accountSync requires a daemon supporting browserSyncV1",
+    ))
+}
+
+/// Returns per-device vault sync status (`lastSync`, `route`, `pendingCount`,
+/// `accountSyncEnabled`, `rotationPending`).
+#[tauri::command]
+pub async fn cmd_browser_sync_vault_status<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<VaultSyncStatusReport, IpcError> {
+    if let Some(result) = try_daemon_sync(&app, BrowserSyncOp::VaultAccountSyncStatus).await {
+        return result;
+    }
+    Err(IpcError::new(
+        IpcErrorCode::DaemonUpgradeRequired,
+        "vault account sync status requires a daemon supporting browserSyncV1",
+    ))
 }
 
 /// Publishes this device's open Spaces and tabs. Ignored while sync is off.

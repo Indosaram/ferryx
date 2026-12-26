@@ -304,11 +304,18 @@ pub async fn dispatch_with_presence(
     }
     if method == "status" {
         let pending_approvals = broker.pending_approvals().map_err(map_broker_error)?;
+        let sync = super::auto_sync::status_report_for_home(broker.home(), paired_hosts.as_ref()).await;
         return Ok(json!({
             "ready": true,
             "device_id": broker.device_id().to_string(),
             "writer_epoch": broker.writer_epoch(),
             "pending_approvals": pending_approvals,
+            "accountSyncEnabled": sync.account_sync_enabled,
+            "rotationPending": sync.rotation_pending,
+            "pendingRotationDeviceId": sync.pending_rotation_device_id,
+            "accountLastSync": sync.account_last_sync,
+            "accountPendingCount": sync.account_pending_count,
+            "devices": sync.devices,
         }));
     }
     let request = Envelope { id, method, params };

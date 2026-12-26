@@ -32,10 +32,10 @@ mod tests_removal;
 mod tests_sync;
 
 pub use enrollment::{
-    apply_device_introduction_with_lock, approve_device_join_with_sink,
-    auto_enroll_device_with_lock, build_device_introduction, build_device_introduction_for_peer,
-    device_capabilities, device_supports_causal, reject_device_join_with_sink,
-    remove_device_with_sink,
+    active_device_ids, active_recipients_for_store, apply_device_introduction_with_lock,
+    approve_device_join_with_sink, auto_enroll_device_with_lock, build_device_introduction,
+    build_device_introduction_for_peer, device_capabilities, device_supports_causal,
+    reject_device_join_with_sink, remove_device_with_sink, revoke_device_only_with_lock,
 };
 // Only the removal tests bind and read the principal index directly; production code reaches it
 // through `approve_device_join_with_sink` and `remove_device_with_sink`.
@@ -129,8 +129,27 @@ pub fn build_sync_batches_for_peer_with_lock(
     store: &mut Store<'_>,
     identity: &Identity,
     peer_supports_causal: bool,
-    _lock: &super::store_lock::VaultStoreLockGuard,
+    lock: &super::store_lock::VaultStoreLockGuard,
 ) -> Result<Vec<VaultSyncV1>, DeviceSyncError> {
+    let records =
+        collect_sync_item_records_with_lock(store, identity, peer_supports_causal, true, lock)?;
+    pack_batches(identity, records)
+}
+
+/// Collects signed [`SyncItemRecord`]s for every known item in `store`.
+///
+/// When `include_parked` is `false` (used by the encrypted account mailbox), any item id that
+/// currently holds a parked undecryptable record is excluded so this device never overwrites an
+/// unreadable server record.
+///
+/// Caller must hold `lock` for the store's home; do not nest lock acquisition.
+pub fn collect_sync_item_records_with_lock(
+    store: &mut Store<'_>,
+    identity: &Identity,
+    peer_supports_causal: bool,
+    include_parked: bool,
+    _lock: &super::store_lock::VaultStoreLockGuard,
+) -> Result<Vec<SyncItemRecord>, DeviceSyncError> {
     let sender_device_id = identity.device_id().to_string();
     let _ = parse_device_id(&sender_device_id)?;
     let store_ids = store.all_item_ids().map_err(|_| DeviceSyncError::Store)?;
@@ -154,6 +173,9 @@ pub fn build_sync_batches_for_peer_with_lock(
     }
     let mut records = Vec::with_capacity(ids.len());
     for id_str in ids {
+        if !include_parked && parked_ids.contains(&id_str) {
+            continue;
+        }
         if in_items.contains(&id_str) {
             let id = parse_item_id(&id_str)?;
             let row = store
@@ -221,16 +243,45 @@ pub fn build_sync_batches_for_peer_with_lock(
                 tombstone_blob_b64: tombstone_blob.map(|bytes| BASE64.encode(bytes)),
                 tombstone_signature_b64: tombstone_signature.map(|bytes| BASE64.encode(bytes)),
             });
-        } else if let Some(mut parked) = highest_parked_record(store, &id_str)? {
-            // Parked records were sealed before this device was a recipient: relay verbatim under
-            // the original writer's signature rather than dropping or tombstoning the item id.
-            if !peer_supports_causal {
-                parked.strip_tombstone();
+        } else if include_parked {
+            if let Some(mut parked) = highest_parked_record(store, &id_str)? {
+                // Parked records were sealed before this device was a recipient: relay verbatim under
+                // the original writer's signature rather than dropping or tombstoning the item id.
+                if !peer_supports_causal {
+                    parked.strip_tombstone();
+                }
+                records.push(parked);
             }
-            records.push(parked);
         }
     }
-    pack_batches(identity, records)
+    Ok(records)
+}
+
+/// Rekeys every decryptable item (and sealed tombstone) in `store` to all active enrolled devices
+/// plus `identity`, clearing stale relayed signatures so subsequent exports sign under `identity`.
+/// Returns the sorted active device ids sealed to.
+///
+/// Caller must hold `lock` for the store's home; do not nest lock acquisition.
+pub fn rekey_store_to_active_devices_with_lock(
+    store: &mut Store<'_>,
+    identity: &Identity,
+    _lock: &super::store_lock::VaultStoreLockGuard,
+) -> Result<Vec<String>, DeviceSyncError> {
+    let active_ids = active_device_ids(store, identity)?;
+    let recipients = active_recipients_for_store(store, identity)?;
+    match store.rekey(&recipients) {
+        Ok(()) => {}
+        Err(StoreError::Integrity) => {
+            tracing::warn!("vault rekey to active devices skipped an unreadable row");
+        }
+        Err(_) => return Err(DeviceSyncError::Store),
+    }
+    for id in store.all_item_ids().map_err(|_| DeviceSyncError::Store)? {
+        store
+            .set_meta(&record_signature_key(&id.to_string()), &[])
+            .map_err(|_| DeviceSyncError::Store)?;
+    }
+    Ok(active_ids)
 }
 
 /// Packs records into batches whose final serialized form is guaranteed at most
@@ -914,6 +965,81 @@ pub fn apply_sync_batch_with_lock_and_sink(
             store,
             sink,
             &batch.sender_device_id,
+            wire,
+            &sync_record,
+            true,
+        )? {
+            ApplyOneOutcome::Written(_) => {
+                existing_ids.insert(wire.id.clone());
+                written += 1;
+            }
+            ApplyOneOutcome::Unchanged(_) | ApplyOneOutcome::Parked => {
+                existing_ids.insert(wire.id.clone());
+            }
+            ApplyOneOutcome::Skipped => {
+                skipped += 1;
+            }
+        }
+    }
+    if written > 0 || existing_ids.len() != initial_tracked_len {
+        save_existing_item_ids(store, &existing_ids)?;
+    }
+    Ok(MergeResult { written, skipped })
+}
+
+/// Applies individual signed [`SyncItemRecord`]s (such as records pulled from the encrypted
+/// account mailbox) through the exact same causal merge and parked-record path as
+/// [`apply_sync_batch_with_lock_and_sink`].
+///
+/// Each record is authenticated by its own `writer_device_id` and Ed25519 signature inside
+/// `Store::merge_apply_detailed`; unapproved or revoked writers are skipped, authenticated
+/// undecryptable records are parked without overwriting, and older replayed records are no-ops
+/// via causal ancestors (no version filter).
+///
+/// Caller must hold `lock` for the store's home; do not nest lock acquisition.
+pub fn apply_sync_item_records_with_lock_and_sink(
+    store: &mut Store<'_>,
+    sink: Option<&dyn AuditSink>,
+    local_device_id: &str,
+    items: &[SyncItemRecord],
+    _lock: &super::store_lock::VaultStoreLockGuard,
+) -> Result<MergeResult, DeviceSyncError> {
+    let _ = parse_device_id(local_device_id)?;
+    if items.len() > MAX_SYNC_ITEMS {
+        return Err(DeviceSyncError::ItemLimitReached);
+    }
+
+    let mut decoded = Vec::with_capacity(items.len());
+    let mut incoming_ids: BTreeSet<String> = BTreeSet::new();
+    for item in items {
+        let sync_record = decode_sync_item_record(item)?;
+        incoming_ids.insert(item.id.clone());
+        decoded.push((item, sync_record));
+    }
+
+    let mut existing_ids = load_tracked_item_ids(store)?;
+    for id in store.all_item_ids().map_err(|_| DeviceSyncError::Store)? {
+        existing_ids.insert(id.to_string());
+    }
+    for id in parked_item_ids(store)? {
+        existing_ids.insert(id);
+    }
+    let net_new = incoming_ids
+        .iter()
+        .filter(|id_str| !existing_ids.contains(*id_str))
+        .count();
+    if existing_ids.len().saturating_add(net_new) > MAX_SYNC_ITEMS {
+        return Err(DeviceSyncError::ItemLimitReached);
+    }
+
+    let initial_tracked_len = existing_ids.len();
+    let mut written = 0;
+    let mut skipped = 0;
+    for (wire, sync_record) in decoded {
+        match apply_decoded_record(
+            store,
+            sink,
+            &wire.writer_device_id,
             wire,
             &sync_record,
             true,

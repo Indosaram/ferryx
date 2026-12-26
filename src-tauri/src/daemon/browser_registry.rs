@@ -1944,6 +1944,35 @@ impl crate::browser::sync::SharedSyncBackend for BrowserRegistryService {
         }
         Ok(pruned)
     }
+
+    fn clear_collection_mirror(
+        &self,
+        collection: &str,
+    ) -> Result<usize, crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| store.clear_sync_mirror_collection(collection))
+            .map_err(crate::browser::sync::SyncError::local)
+    }
+
+    fn record_unseen_collection_for_replay(
+        &self,
+        collection: &str,
+        seq: i64,
+    ) -> Result<(), crate::browser::sync::SyncError> {
+        self.with_store_blocking(|store| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO sync_unseen_collections (collection, first_unseen_seq)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(collection) DO UPDATE SET
+                         first_unseen_seq = MIN(sync_unseen_collections.first_unseen_seq, excluded.first_unseen_seq)",
+                    params![collection, seq],
+                )
+                .map_err(storage_err)?;
+            Ok(())
+        })
+        .map_err(crate::browser::sync::SyncError::local)
+    }
 }
 
 fn conn_get_sync_meta(conn: &Connection, key: &str) -> Result<Option<String>, BrowserRegistryError> {

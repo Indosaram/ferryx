@@ -26,6 +26,11 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
+use super::account_mailbox::{
+    load_account_sync_config, load_account_sync_telemetry, load_removal_state, DirectDeviceStatus,
+    RemovalRotationStep, VaultDeviceSyncStatus, VaultSyncRoute, VaultSyncStatusReport,
+    REMOVE_MACHINE_CONFIRM_TEXT,
+};
 use super::broker_host::{VaultBrokerError, VaultBrokerSlot};
 use super::device_sync::{
     DevicePubkeys, VaultDeviceIntroV1, VaultSyncV1, VAULT_CAUSAL_CAPABILITY,
@@ -76,6 +81,7 @@ struct HostState {
     retry_at: Option<Instant>,
     pushed_digest: Option<[u8; 32]>,
     introduced_digest: Option<[u8; 32]>,
+    pushed_item_versions: BTreeMap<String, (i64, String, bool)>,
 }
 
 #[derive(Default)]
@@ -84,11 +90,42 @@ struct Coordinator {
     hosts: std::sync::Mutex<HashMap<String, HostState>>,
     /// Set while a round runs, so the round's own owner writes do not schedule another round.
     in_round: std::sync::atomic::AtomicBool,
+    /// Set while the account mailbox is applying pulled records, so pulls do not trigger a
+    /// redundant account-mailbox push debounce.
+    in_account_pull: std::sync::atomic::AtomicBool,
+    /// Optional daemon browser-sync local-change notifier woken on vault writes (300 ms debounce).
+    account_mailbox_wake: std::sync::Mutex<Option<Arc<Notify>>>,
 }
 
 fn coordinator() -> &'static Coordinator {
     static COORDINATOR: OnceLock<Coordinator> = OnceLock::new();
     COORDINATOR.get_or_init(Coordinator::default)
+}
+
+/// RAII guard suppressing account-mailbox push re-notifications while applying pulled records.
+pub(crate) struct AccountPullGuard;
+
+impl Drop for AccountPullGuard {
+    fn drop(&mut self) {
+        coordinator()
+            .in_account_pull
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn enter_account_pull_guard() -> AccountPullGuard {
+    coordinator()
+        .in_account_pull
+        .store(true, std::sync::atomic::Ordering::Release);
+    AccountPullGuard
+}
+
+/// Registers (or clears) the daemon browser-sync local-change `Notify` woken whenever the local
+/// vault mutates, so vault writes ride the shared 300 ms debounced push loop.
+pub fn set_account_mailbox_wake(wake: Option<Arc<Notify>>) {
+    if let Ok(mut slot) = coordinator().account_mailbox_wake.lock() {
+        *slot = wake;
+    }
 }
 
 /// Schedules a sync round soon. Called after owner writes; coalesced, and ignored while a round
@@ -101,6 +138,45 @@ pub fn local_change() {
     {
         coordinator.wake.notify_one();
     }
+    if !coordinator
+        .in_account_pull
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        if let Ok(slot) = coordinator.account_mailbox_wake.lock() {
+            if let Some(wake) = slot.as_ref() {
+                wake.notify_one();
+            }
+        }
+    }
+}
+
+/// Marks any paired-host link pointing to `device_id` as removed so the direct 20 s exchange
+/// stops syncing with it immediately after unified removal.
+pub(crate) fn mark_device_removed_in_links(home: &Path, device_id: &str) {
+    let mut links = load_links(home);
+    let mut removed_hosts = Vec::new();
+    for (host_id, link) in links.hosts.iter_mut() {
+        if link.host_device_id == device_id && !link.removed {
+            link.removed = true;
+            removed_hosts.push(host_id.clone());
+        }
+    }
+    if !removed_hosts.is_empty() {
+        let _ = save_links(home, &links);
+        for host_id in removed_hosts {
+            forget_state(&host_id);
+        }
+    }
+}
+
+/// Returns vault device ids already marked `removed: true` in `<vault_home>/paired-sync.json`.
+pub(crate) fn removed_device_ids_in_links(home: &Path) -> Vec<String> {
+    load_links(home)
+        .hosts
+        .into_values()
+        .filter(|link| link.removed)
+        .map(|link| link.host_device_id)
+        .collect()
 }
 
 /// Starts the coordinator for this daemon generation. A predecessor's loop stops doing work as
@@ -117,7 +193,8 @@ pub fn spawn(vault: Arc<VaultBrokerSlot>, paired_hosts: PairedHostService) {
     });
 }
 
-/// Answers `sync.status` and `sync.now`; `None` for every other method.
+/// Answers `sync.status`, `sync.now`, `sync.account_sync.get`, and
+/// `sync.remove_machine_confirm_text`; `None` for every other method.
 pub(crate) async fn try_dispatch(
     home: &Path,
     method: &str,
@@ -133,8 +210,32 @@ pub(crate) async fn try_dispatch(
                 }
             }
             coordinator.wake.notify_one();
+            if let Ok(slot) = coordinator.account_mailbox_wake.lock() {
+                if let Some(wake) = slot.as_ref() {
+                    wake.notify_one();
+                }
+            }
             Some(Ok(json!({ "ok": true })))
         }
+        "sync.account_sync.get" => {
+            let home_owned = home.to_path_buf();
+            let config = ferryx_foundation::task::spawn_blocking(move || {
+                let cfg = load_account_sync_config(&home_owned);
+                let pending = load_removal_state(&home_owned)
+                    .is_some_and(|state| state.step != RemovalRotationStep::Done);
+                (cfg, pending)
+            })
+            .await
+            .unwrap_or_default();
+            Some(Ok(json!({
+                "explicitOverride": config.0.account_sync,
+                "enabled": config.0.account_sync.unwrap_or(true),
+                "rotationPending": config.1,
+            })))
+        }
+        "sync.remove_machine_confirm_text" => Some(Ok(json!({
+            "confirmText": REMOVE_MACHINE_CONFIRM_TEXT,
+        }))),
         _ => None,
     }
 }
@@ -143,39 +244,240 @@ fn eligible(host: &HostView) -> bool {
     host.grant_scope == GrantScope::Machine && host.unavailable_reason.is_none()
 }
 
-async fn status(home: &Path, paired_hosts: Option<&PairedHostService>) -> OwnerResult {
-    let Some(service) = paired_hosts else {
-        return Ok(json!({ "hosts": [] }));
+/// Builds the combined direct + account-mailbox per-device `vault status` report for `home`.
+pub(crate) async fn status_report_for_home(
+    home: &Path,
+    paired_hosts: Option<&PairedHostService>,
+) -> VaultSyncStatusReport {
+    let hosts = match paired_hosts {
+        Some(service) => service.list().await.unwrap_or_default(),
+        None => Vec::new(),
     };
-    let hosts = service.list().await.unwrap_or_default();
     let links = load_links_async(home).await;
-    let states = coordinator()
-        .hosts
-        .lock()
-        .map_err(|_| VaultBrokerError::Unavailable)?;
-    let rows: Vec<Value> = hosts
-        .iter()
-        .filter(|host| eligible(host))
-        .map(|host| {
-            let link = links.hosts.get(&host.host_id);
-            let state = states.get(&host.host_id);
-            let removed = link.is_some_and(|link| link.removed);
-            json!({
-                "hostId": host.host_id,
-                "displayLabel": host.display_label,
-                "online": host.online,
-                "enrolled": link.is_some_and(|link| !link.removed),
-                "hostDeviceId": link.map(|link| link.host_device_id.clone()),
-                "lastSyncAt": state.and_then(|state| state.last_sync_at_ms),
-                "lastError": if removed {
-                    Some(DEVICE_REMOVED.to_owned())
-                } else {
-                    state.and_then(|state| state.last_error.clone())
-                },
-            })
+    let home_owned = home.to_path_buf();
+    let (account_cfg, telemetry, removal, enrolled_devices, current_items) =
+        ferryx_foundation::task::spawn_blocking(move || {
+            let cfg = load_account_sync_config(&home_owned);
+            let telemetry = load_account_sync_telemetry(&home_owned);
+            let removal =
+                load_removal_state(&home_owned).filter(|s| s.step != RemovalRotationStep::Done);
+            let mut enrolled: Vec<(String, String)> = Vec::new();
+            let mut items_map: BTreeMap<String, (i64, String, bool)> = BTreeMap::new();
+            if let Ok(identity) = super::owner_ipc::load_identity(&home_owned) {
+                let own_id = identity.device_id().to_string();
+                if let Ok(store) = super::device_sync::open_authorized_store(&home_owned, &identity)
+                {
+                    if let Ok(devices) = store.list_devices() {
+                        for device in devices {
+                            if device.revoked_at.is_none() {
+                                let id = device.device_id.to_string();
+                                if id != own_id {
+                                    enrolled.push((id, device.name));
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(ids) = store.all_item_ids() {
+                        for id in ids {
+                            if let Ok(Some(row)) = store.sync_row(&id) {
+                                items_map.insert(
+                                    id.to_string(),
+                                    (row.version, row.writer_device_id, row.deleted),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            (cfg, telemetry, removal, enrolled, items_map)
         })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Default::default(),
+                Default::default(),
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+            )
+        });
+
+    let direct_rows: Vec<DirectDeviceStatus> = {
+        let states = coordinator().hosts.lock().ok();
+        hosts
+            .iter()
+            .filter(|host| eligible(host))
+            .map(|host| {
+                let link = links.hosts.get(&host.host_id);
+                let removed = link.is_some_and(|l| l.removed);
+                let state = states.as_ref().and_then(|map| map.get(&host.host_id));
+                let pending_count = match state {
+                    Some(st) if !st.pushed_item_versions.is_empty() => current_items
+                        .iter()
+                        .filter(|(id, version)| st.pushed_item_versions.get(*id) != Some(*version))
+                        .count(),
+                    Some(st) if st.last_sync_at_ms.is_some() => current_items.len(),
+                    _ => current_items.len(),
+                };
+                DirectDeviceStatus {
+                    host_id: host.host_id.clone(),
+                    display_label: host.display_label.clone(),
+                    device_id: link.filter(|l| !l.removed).map(|l| l.host_device_id.clone()),
+                    online: host.online,
+                    last_sync_at_ms: state.and_then(|s| s.last_sync_at_ms),
+                    pending_count,
+                    last_error: if removed {
+                        Some(DEVICE_REMOVED.to_owned())
+                    } else {
+                        state.and_then(|s| s.last_error.clone())
+                    },
+                }
+            })
+            .collect()
+    };
+
+    let account_sync_enabled = account_cfg
+        .account_sync
+        .unwrap_or(telemetry.last_sync_at_ms.is_some());
+    let direct_by_device: BTreeMap<&str, &DirectDeviceStatus> = direct_rows
+        .iter()
+        .filter_map(|row| row.device_id.as_deref().map(|id| (id, row)))
         .collect();
-    Ok(json!({ "hosts": rows }))
+
+    let mut devices = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (device_id, name) in enrolled_devices {
+        seen.insert(device_id.clone());
+        let direct = direct_by_device.get(device_id.as_str()).copied();
+        let direct_last = direct.and_then(|d| d.last_sync_at_ms);
+        let direct_pending = direct.map_or(current_items.len(), |d| d.pending_count);
+        let account_last = if account_sync_enabled {
+            telemetry
+                .device_last_sync_ms
+                .get(&device_id)
+                .copied()
+                .or(telemetry.last_sync_at_ms)
+        } else {
+            None
+        };
+        let has_direct = direct.is_some_and(|d| d.last_sync_at_ms.is_some() || d.online);
+        let has_account = account_sync_enabled && account_last.is_some();
+        let (route, last_sync, pending_count) = match (has_direct, has_account) {
+            (true, true) => (
+                VaultSyncRoute::Both,
+                direct_last.max(account_last),
+                direct_pending.min(telemetry.pending_count),
+            ),
+            (true, false) => (VaultSyncRoute::Direct, direct_last, direct_pending),
+            (false, true) => (VaultSyncRoute::Account, account_last, telemetry.pending_count),
+            (false, false) => (
+                VaultSyncRoute::None,
+                None,
+                if account_sync_enabled {
+                    telemetry.pending_count
+                } else {
+                    direct_pending
+                },
+            ),
+        };
+        devices.push(VaultDeviceSyncStatus {
+            device_id,
+            name: direct
+                .map(|d| d.display_label.clone())
+                .filter(|label| !label.is_empty())
+                .unwrap_or(name),
+            host_id: direct.map(|d| d.host_id.clone()),
+            last_sync,
+            route,
+            pending_count,
+            last_error: direct.and_then(|d| d.last_error.clone()),
+        });
+    }
+
+    for direct in direct_rows {
+        let key_id = direct
+            .device_id
+            .clone()
+            .unwrap_or_else(|| direct.host_id.clone());
+        if seen.contains(&key_id) {
+            continue;
+        }
+        devices.push(VaultDeviceSyncStatus {
+            device_id: key_id,
+            name: direct.display_label,
+            host_id: Some(direct.host_id),
+            last_sync: direct.last_sync_at_ms,
+            route: if direct.last_sync_at_ms.is_some() || direct.online {
+                VaultSyncRoute::Direct
+            } else {
+                VaultSyncRoute::None
+            },
+            pending_count: direct.pending_count,
+            last_error: direct.last_error,
+        });
+    }
+
+    VaultSyncStatusReport {
+        account_sync_enabled,
+        rotation_pending: removal.is_some(),
+        pending_rotation_device_id: removal.map(|s| s.target_device_id),
+        account_last_sync: if account_sync_enabled {
+            telemetry.last_sync_at_ms
+        } else {
+            None
+        },
+        account_pending_count: if account_sync_enabled {
+            telemetry.pending_count
+        } else {
+            0
+        },
+        devices,
+    }
+}
+
+async fn status(home: &Path, paired_hosts: Option<&PairedHostService>) -> OwnerResult {
+    let report = status_report_for_home(home, paired_hosts).await;
+    let rows: Vec<Value> = if let Some(service) = paired_hosts {
+        let hosts = service.list().await.unwrap_or_default();
+        let links = load_links_async(home).await;
+        let states = coordinator()
+            .hosts
+            .lock()
+            .map_err(|_| VaultBrokerError::Unavailable)?;
+        hosts
+            .iter()
+            .filter(|host| eligible(host))
+            .map(|host| {
+                let link = links.hosts.get(&host.host_id);
+                let state = states.get(&host.host_id);
+                let removed = link.is_some_and(|link| link.removed);
+                json!({
+                    "hostId": host.host_id,
+                    "displayLabel": host.display_label,
+                    "online": host.online,
+                    "enrolled": link.is_some_and(|link| !link.removed),
+                    "hostDeviceId": link.map(|link| link.host_device_id.clone()),
+                    "lastSyncAt": state.and_then(|state| state.last_sync_at_ms),
+                    "lastError": if removed {
+                        Some(DEVICE_REMOVED.to_owned())
+                    } else {
+                        state.and_then(|state| state.last_error.clone())
+                    },
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "hosts": rows,
+        "accountSyncEnabled": report.account_sync_enabled,
+        "rotationPending": report.rotation_pending,
+        "pendingRotationDeviceId": report.pending_rotation_device_id,
+        "accountLastSync": report.account_last_sync,
+        "accountPendingCount": report.account_pending_count,
+        "devices": report.devices,
+    }))
 }
 
 async fn run_round(vault: &Arc<VaultBrokerSlot>, paired_hosts: &PairedHostService) {
@@ -424,8 +726,20 @@ async fn exchange(
                 .await
                 .map_err(|error| error.code().to_owned())?;
         }
+        let pushed_versions: BTreeMap<String, (i64, String, bool)> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch.items.iter().map(|item| {
+                    (
+                        item.id.clone(),
+                        (item.version, item.writer_device_id.clone(), item.deleted),
+                    )
+                })
+            })
+            .collect();
         set_state(&host.host_id, |state| {
-            state.pushed_digest = Some(push_digest)
+            state.pushed_digest = Some(push_digest);
+            state.pushed_item_versions = pushed_versions;
         });
     }
     Ok(())
