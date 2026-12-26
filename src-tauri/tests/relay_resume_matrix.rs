@@ -36,6 +36,8 @@ use ferryx_lib::terminal::paired_daemon::Descriptor;
 
 #[path = "support/account_grant.rs"]
 mod account_grant;
+#[path = "support/free_port.rs"]
+mod ports;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -551,10 +553,7 @@ impl Rig {
             .mode(0o700)
             .create(root.path().join("relay"))
             .expect("create a home");
-        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        let port = ports::free_port();
         let relay_process = RelayProcess {
             binary: relay.relay.clone(),
             port,

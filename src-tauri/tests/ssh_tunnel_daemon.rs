@@ -27,6 +27,9 @@
 
 #[path = "support/hermetic_home.rs"]
 mod hermetic_home;
+#[path = "support/free_port.rs"]
+mod ports;
+
 use ferryx_lib::daemon::protocol::{
     DaemonRequest, DaemonResponse, TunnelForgetHostRequest, TunnelListResponse,
     TunnelSpecsSaveRequest, TunnelStartRequest, TunnelStopRequest, DAEMON_PROTOCOL_VERSION,
@@ -45,6 +48,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
+
+use ports::free_port;
 
 const READY: &str = "FERRYX_DAEMON_READY";
 /// Boot, handshake and one full observer tick must fit comfortably inside this.
@@ -838,14 +843,6 @@ fn spec(id: &str, label: &str, local_port: u16, destination_port: u16) -> Tunnel
         remote_port: destination_port,
         enabled: true,
     }
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .expect("reserve a loopback port");
-    let port = listener.local_addr().expect("reserved address").port();
-    drop(listener);
-    port
 }
 
 fn runtime_id_of(view: &TunnelView) -> String {

@@ -24,17 +24,16 @@ use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 
+#[path = "support/free_port.rs"]
+mod ports;
+use ports::free_port;
+
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 const RELAY: &str = env!("CARGO_BIN_EXE_ferryx-relay");
 const LOGIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(20);
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 /// A relay command that sees nothing of the caller's environment but `env`.
 fn relay(home: &Path, env: &[(&str, &str)]) -> Command {

@@ -567,6 +567,15 @@ async fn ended(session: &mut Live, limit: Duration, started: Instant) -> f64 {
     started.elapsed().as_secs_f64()
 }
 
+/// The sockets a test binds to port 0 while a relay starts must not take that relay's port.
+#[test]
+fn a_port_kept_for_a_relay_is_outside_the_ports_an_os_gives_out() {
+    let ports: Vec<u16> = (0..64).map(|_| free_port()).collect();
+    assert!(ports.iter().all(|port| *port < 32_768), "{ports:?}");
+    let distinct: std::collections::HashSet<&u16> = ports.iter().collect();
+    assert_eq!(distinct.len(), ports.len());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_client_reaches_a_homed_machine() {
     let world = World::start().await;
