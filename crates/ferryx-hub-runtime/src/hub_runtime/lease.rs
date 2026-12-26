@@ -1410,7 +1410,7 @@ async fn take_owner_notice(
     Ok(json!({ "ok": true }))
 }
 
-/// Takes a stop or resume the owner said last to the standby.
+/// Takes the stop or resume a standby has for this holder.
 async fn take_owner_decision(
     pool: &ferryx_hub::goals::SqlitePool,
     observation: &Value,
@@ -1419,7 +1419,7 @@ async fn take_owner_decision(
     use serde::Deserialize;
     let said = ferryx_hub::supervisor::owner_decision::OwnerDecision::deserialize(observation)
         .map_err(|error| RequestFailure::new("INVALID_REQUEST", format!("observation: {error}")))?;
-    ferryx_hub::supervisor::owner_commands::take_standby_stop(pool, said)
+    ferryx_hub::supervisor::owner_commands::take_standby_stop(pool, &said)
         .await
         .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     Ok(json!({ "ok": true }))

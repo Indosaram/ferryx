@@ -272,9 +272,12 @@ pub fn current() -> Pinning {
 /// Whether a stop the owner said to a computer of the bot (and not one left by an older build)
 /// keeps scheduled jobs of this machine from running.
 pub async fn held_by_stop(pool: &SqlitePool, pinning: &Pinning) -> Result<bool> {
+    let last = crate::supervisor::owner_commands::stop_state(pool).await?;
+    if !last.stopped || !last.recorded() {
+        return Ok(false);
+    }
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_stop_decision WHERE stopped = 1 AND counted = 1)
-            AND EXISTS(SELECT 1 FROM scheduled_jobs WHERE enabled = 1 AND machine_id IS ?)",
+        "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE enabled = 1 AND machine_id IS ?)",
     )
     .bind(&pinning.machine)
     .fetch_one(pool)
@@ -378,9 +381,9 @@ pub async fn record_import_source(
 
 /// What a staged import gets before it becomes this machine's hub database, once its copy `pool`
 /// is opened and migrated. `previous` is the database it replaces: this machine's run state, its
-/// own jobs the holder does not know yet, its deletions and a newer stop or resume are taken from
-/// it ([`merge_database`] with the replaced database as the run-state authority). Unpinned rows
-/// stay unpinned: only the lease settles them.
+/// own jobs the holder does not know yet, its deletions and the owner's stop or resume are taken
+/// from it ([`merge_database`] with the replaced database as the run-state authority). Unpinned
+/// rows stay unpinned: only the lease settles them.
 pub async fn settle_opened(
     pool: &SqlitePool,
     previous: Option<&Path>,
@@ -450,9 +453,9 @@ pub enum Authority {
 /// (`enabled_at`); a newer definition that changed the schedule or pin, or set `enabled`,
 /// takes the defining side's next run. A row `other` leaves
 /// unpinned gets `other_unpinned`. The holder's copy also carries the owner's last resume, which
-/// lifts this machine's older harness fences. The owner's newest stop or resume of the two
-/// databases holds or frees this machine's jobs under either authority. Returns the jobs added,
-/// changed or deleted, one more when the stop changed.
+/// lifts this machine's older harness fences. The stop or resume that counts of the two databases
+/// ([`owner_decision::merge`]) holds or frees this machine's jobs under either authority. Returns
+/// the jobs added, changed or deleted, one more when the stop changed or left a line for the owner.
 ///
 /// The merge holds a pooled connection (never a detached one) and the write lock from before it
 /// reads, so a scheduler claim cannot interleave and closing the pool for a staged swap waits
@@ -645,19 +648,15 @@ fn local_payload(local: &str, defining: &str) -> String {
     merged.to_string()
 }
 
-/// The owner's last stop or resume in `other`. One without a count says nothing in this machine's
-/// previous database, where it may be a stop from its own time as the holder.
+/// The owner's last stop or resume in `other`; none in one older than the stop itself.
 async fn others_decision(
     conn: &mut sqlx::SqliteConnection,
-    holders: bool,
 ) -> Result<Option<owner_decision::OwnerDecision>> {
     if table_exists(conn, "other", "supervisor_stop_decision").await? {
-        let decision = owner_decision::read(conn, "other").await?;
-        return Ok((holders || decision.counted).then_some(decision));
+        return Ok(Some(owner_decision::read(conn, "other").await?));
     }
-    // A holder older than the record, or older than the stop itself.
-    if holders && table_exists(conn, "other", "supervisor_stop").await? {
-        return Ok(Some(owner_decision::read_uncounted_other(conn).await?));
+    if table_exists(conn, "other", "supervisor_stop").await? {
+        return Ok(Some(owner_decision::read_unrecorded_other(conn).await?));
     }
     Ok(None)
 }
@@ -673,12 +672,9 @@ async fn merge_attached(
     if definitions {
         crate::spend_guard::release_resumed(conn).await?;
     }
-    if let Some(decision) = others_decision(conn, definitions).await? {
-        let merged = owner_decision::merge(conn, decision, definitions).await?;
-        changed += u64::from(merged.moved);
-        if !definitions && merged.decision == decision {
-            owner_decision::carry_unheard(conn).await?;
-        }
+    if let Some(decision) = others_decision(conn).await? {
+        let merged = owner_decision::merge(conn, &decision, definitions).await?;
+        changed += u64::from(merged.moved || merged.told);
     }
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
@@ -1148,43 +1144,59 @@ mod tests {
         crate::storage::close_fully(&local).await;
     }
 
-    /// A holder of a build without the decision record: a standby's jobs follow its stop and its
-    /// resume, and a stop left from an earlier build here does not hold them for good.
-    #[tokio::test]
-    async fn a_standby_follows_the_owners_stop_and_resume_on_the_holder() {
-        use crate::supervisor::owner_commands::is_stopped;
-        let dir = ScratchDir::new();
-        let (local, _) = file_db(&dir.0, "local.sqlite").await;
-        let standby = Pinning::of(Some("m-s"));
-        for (name, stopped) in [("stop.sqlite", true), ("resume.sqlite", false)] {
-            let (holder, holder_path) = file_db(&dir.0, name).await;
-            sqlx::query("DROP TABLE supervisor_stop_decision")
+    /// The database of a holder on a released build, which keeps the stop but no decision.
+    async fn released_holder(dir: &Path, name: &str, stopped_at: Option<&str>) -> PathBuf {
+        let (holder, path) = file_db(dir, name).await;
+        sqlx::query("DROP TABLE supervisor_stop_decision")
+            .execute(&holder)
+            .await
+            .unwrap();
+        if let Some(at) = stopped_at {
+            sqlx::query("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
+                .bind(at)
                 .execute(&holder)
                 .await
                 .unwrap();
-            if stopped {
-                sqlx::query("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
-                    .bind(T0)
-                    .execute(&holder)
-                    .await
-                    .unwrap();
-            }
-            crate::storage::close_fully(&holder).await;
-            // The same state again is no change, so the scheduler is not woken for it.
-            for changed in [1, 0] {
-                let merged = merge_database(
-                    &local,
-                    &holder_path,
-                    &standby,
-                    Authority::Definitions,
-                    Some("m-h"),
-                )
+        }
+        crate::storage::close_fully(&holder).await;
+        path
+    }
+
+    /// A holder of a build without the decision record: a standby's jobs follow its stop and its
+    /// resume. A resume said here lifts the stop it knew; against another stop of that holder it
+    /// does not count, and the owner is told once.
+    #[tokio::test]
+    async fn a_standby_follows_the_owners_stop_and_resume_on_the_holder() {
+        use crate::supervisor::owner_commands::{is_stopped, resume};
+        let dir = ScratchDir::new();
+        let (local, _) = file_db(&dir.0, "local.sqlite").await;
+        let standby = Pinning::of(Some("m-s"));
+        let merge = async |holder: &Path| {
+            let definitions = Authority::Definitions;
+            merge_database(&local, holder, &standby, definitions, Some("m-h"))
                 .await
-                .unwrap();
-                assert_eq!(merged, changed);
+                .unwrap()
+        };
+        let stop = released_holder(&dir.0, "stop.sqlite", Some(T0)).await;
+        let resumed = released_holder(&dir.0, "resume.sqlite", None).await;
+        // The same state again is no change, so the scheduler is not woken for it.
+        for (holder, stopped) in [(&stop, true), (&resumed, false)] {
+            for changed in [1, 0] {
+                assert_eq!(merge(holder).await, changed);
                 assert_eq!(is_stopped(&local).await.unwrap(), stopped);
             }
         }
+        assert!(!resume(&local).await.unwrap());
+        assert_eq!(merge(&stop).await, 0, "the resume knew that stop");
+        let another = released_holder(&dir.0, "another.sqlite", Some(T1)).await;
+        for changed in [1, 0] {
+            assert_eq!(merge(&another).await, changed);
+            assert!(is_stopped(&local).await.unwrap());
+            let told = crate::spend_guard::waiting_notices(&local).await.unwrap();
+            assert_eq!(told.len(), 1);
+        }
+        assert_eq!(merge(&resumed).await, 1);
+        assert!(!is_stopped(&local).await.unwrap());
         crate::storage::close_fully(&local).await;
     }
 
@@ -1224,12 +1236,12 @@ mod tests {
         let resumed = stop_state(&holder).await.unwrap();
         let resume = copy(&holder, &dir.0, "resume.sqlite").await;
 
-        let newer = take_holder_stop(&local, stopped, None).await.unwrap();
+        let newer = take_holder_stop(&local, &stopped).await.unwrap();
         assert_eq!(newer, None);
         assert!(merge(&before).await, "the checkpoint is older than it");
         assert!(!merge(&resume).await);
         assert!(!merge(&stop).await, "the checkpoint is older than it");
-        let newer = take_holder_stop(&local, stopped, None).await.unwrap();
+        let newer = take_holder_stop(&local, &stopped).await.unwrap();
         assert_eq!(newer, Some(resumed), "an older answer changes nothing");
         assert!(!is_stopped(&local).await.unwrap());
         crate::storage::close_fully(&holder).await;
@@ -1237,11 +1249,10 @@ mod tests {
     }
 
     /// A take-over replaces this machine's database with the last checkpoint the relay knows: the
-    /// owner's newest decision of the two stays, whichever has it. One said on this machine stays
-    /// marked as that; a checkpoint brings no mark.
+    /// owner's last decision of the two stays, whichever has it.
     #[tokio::test]
     async fn a_take_over_keeps_the_owners_last_decision() {
-        use crate::supervisor::owner_commands::{is_stopped, resume, stop_all, stop_state};
+        use crate::supervisor::owner_commands::{is_stopped, resume, stop_all};
         let dir = ScratchDir::new();
         let (holder, _) = file_db(&dir.0, "holder.sqlite").await;
         let mut said = vec![copy(&holder, &dir.0, "never.sqlite").await];
@@ -1255,16 +1266,9 @@ mod tests {
                 let live = dir.0.join(format!("hub-{checkpoint}-{heard}.sqlite"));
                 std::fs::copy(imported, &live).unwrap();
                 let pool = crate::storage::connect(&live).await.unwrap();
-                sqlx::query("DELETE FROM supervisor_stop_unheard")
-                    .execute(&pool)
-                    .await
-                    .unwrap();
                 settle_opened(&pool, Some(previous), &Pinning::of(Some("m-s")))
                     .await
                     .unwrap();
-                let last = stop_state(&pool).await.unwrap();
-                let clock = owner_decision::holder_clock(&pool, &last).await.unwrap();
-                assert_eq!(clock.said_ms.is_some(), heard > 0 && heard >= checkpoint);
                 let last_is_stop = checkpoint.max(heard) == 1;
                 assert_eq!(
                     is_stopped(&pool).await.unwrap(),
@@ -1273,6 +1277,49 @@ mod tests {
                 );
                 crate::storage::close_fully(&pool).await;
             }
+        }
+    }
+
+    /// The imported checkpoint and this machine's database each have a decision that did not know
+    /// the other's: the stop stays whichever has it, and a resume it wins over is told once. The
+    /// times on their stops, each by its own clock, say nothing.
+    #[tokio::test]
+    async fn a_take_over_keeps_a_stop_said_apart_from_a_resume() {
+        use crate::supervisor::owner_commands::{is_stopped, resume, stop_all};
+        let dir = ScratchDir::new();
+        for (nth, (stop_at, stop_is_here)) in [(T0, true), (T0, false), (T2, true), (T2, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let (one, _) = file_db(&dir.0, &format!("stopped-{nth}.sqlite")).await;
+            stop_all(&one).await.unwrap();
+            sqlx::query("UPDATE supervisor_stop SET stopped_at = ?")
+                .bind(stop_at)
+                .execute(&one)
+                .await
+                .unwrap();
+            let stopped = copy(&one, &dir.0, &format!("stop-{nth}.sqlite")).await;
+            crate::storage::close_fully(&one).await;
+            let (other, _) = file_db(&dir.0, &format!("resumed-{nth}.sqlite")).await;
+            stop_all(&other).await.unwrap();
+            resume(&other).await.unwrap();
+            let resumed = copy(&other, &dir.0, &format!("resume-{nth}.sqlite")).await;
+            crate::storage::close_fully(&other).await;
+            let (previous, live) = if stop_is_here {
+                (stopped, resumed)
+            } else {
+                (resumed, stopped)
+            };
+            let pool = crate::storage::connect(&live).await.unwrap();
+            for _ in 0..2 {
+                settle_opened(&pool, Some(&previous), &Pinning::of(Some("m-s")))
+                    .await
+                    .unwrap();
+                assert!(is_stopped(&pool).await.unwrap(), "{stop_at} {stop_is_here}");
+                let told = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+                assert_eq!(told.len(), 1);
+            }
+            crate::storage::close_fully(&pool).await;
         }
     }
 

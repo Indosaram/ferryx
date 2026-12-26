@@ -446,7 +446,8 @@ fn an_owner_stop_is_read_on_its_change_and_on_connect() {
     }
 }
 
-/// A standby takes the holder's newer stop, and hands the holder a resume that is newer than it.
+/// A standby takes the holder's stop, and hands the holder a resume that lifted it, or a stop said
+/// here out of reach of it.
 #[tokio::test]
 async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
     use crate::hub_runtime::holder_link::tests::{host, FakeAccount, FakeHosts};
@@ -469,7 +470,7 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
         hosts: &hosts,
         account: &account,
     };
-    let stop = json!({"saidAtMs": 1_000, "stopped": true, "counted": true});
+    let stop = json!({"id": "stop-1", "known": [], "stopped": true});
     let answers = |snapshot: Value| hosts.replies.lock().push_back(Ok(snapshot));
 
     // A holder of an older build says nothing of it.
@@ -495,23 +496,25 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
         stop_state(&pool).await.unwrap()
     );
 
-    // One is said here, and a minute later the opposite on a holder whose clock is ten minutes off.
-    for ahead_ms in [-600_000, 600_000] {
-        for stopped in [true, false] {
-            let pool = ferryx_hub::storage::memory().await.unwrap();
-            if stopped {
-                stop_all(&pool).await.unwrap();
-            } else {
-                resume(&pool).await.unwrap();
-            }
-            let now_ms = crate::hub_runtime::panel::unix_ms() + ahead_ms;
-            let said_ms = now_ms + 60_000;
-            answers(json!({
-                "ownerStop": {"saidAtMs": said_ms, "stopped": !stopped, "counted": true},
-                "ownerStopClock": {"nowMs": now_ms, "saidMs": said_ms},
-            }));
-            agree_on_owner_stop(&pool, &route, || true).await.unwrap();
-            assert_eq!(is_stopped(&pool).await.unwrap(), !stopped, "{ahead_ms}");
+    // Of a stop and a resume said out of reach of each other, the stop stays on either side.
+    for stopped in [true, false] {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        if stopped {
+            stop_all(&pool).await.unwrap();
+        } else {
+            resume(&pool).await.unwrap();
         }
+        let theirs = json!({"id": "theirs", "known": [], "stopped": !stopped});
+        answers(json!({ "ownerStop": theirs }));
+        agree_on_owner_stop(&pool, &route, || true).await.unwrap();
+        assert!(is_stopped(&pool).await.unwrap());
+        let last = stop_state(&pool).await.unwrap();
+        let handed = hosts.sent.lock().last().unwrap().1.clone();
+        assert_eq!(OwnerDecision::deserialize(&handed).unwrap(), last);
+        // The holder has it now, so it is only read.
+        let sent = hosts.sent.lock().len();
+        answers(json!({ "ownerStop": last }));
+        agree_on_owner_stop(&pool, &route, || true).await.unwrap();
+        assert_eq!(hosts.sent.lock().len(), sent + 1);
     }
 }

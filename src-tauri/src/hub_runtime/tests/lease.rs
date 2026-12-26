@@ -512,9 +512,6 @@ async fn the_owners_stop_is_taken_from_a_standby_and_shown_to_the_others() {
     assert!(is_stopped(&pool).await.unwrap());
     let after = supervisor_snapshot(server.remote_state()).await;
     assert_eq!(after["ownerStop"], json!(said));
-    // Said on another computer, so only this one's current time goes with it.
-    assert!(after["ownerStopClock"]["nowMs"].is_i64());
-    assert_eq!(after["ownerStopClock"]["saidMs"], Value::Null);
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
 }
@@ -574,7 +571,7 @@ async fn a_stop_an_older_holder_cannot_lift_names_the_computer_to_update() {
     assert_eq!(reads(closed).await, (false, None));
     let told = reads(older).await.1.expect("the owner is told");
     assert!(told.contains("Laptop B"), "{told}");
-    let updated = json!({"saidAtMs": 0, "stopped": false, "counted": false});
+    let updated = json!({"id": "", "known": [], "stopped": false});
     assert_eq!(reads(json!({ "ownerStop": updated })).await, (true, None));
     let handed = hosts.sent.lock().last().unwrap().1.clone();
     assert_eq!(handed["kind"], holder_events::OWNER_DECISION);

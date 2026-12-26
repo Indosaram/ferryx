@@ -16,7 +16,7 @@ use super::autonomy_rules::{self, Action, Decision};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
 use super::orchestration::AgentHost;
-use super::owner_decision::{self, MeasuredClock, OwnerDecision};
+use super::owner_decision::{self, OwnerDecision};
 use super::questions;
 use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
@@ -239,6 +239,15 @@ fn parse(text: &str) -> Option<Command> {
     }
 }
 
+/// Whether `text` is "stop everything" (`true`) or "resume" (`false`); `None` for anything else.
+pub(super) fn stop_or_resume(text: &str) -> Option<bool> {
+    match parse(text)? {
+        Command::Stop => Some(true),
+        Command::Resume => Some(false),
+        _ => None,
+    }
+}
+
 pub async fn is_stopped(pool: &SqlitePool) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
@@ -426,45 +435,38 @@ pub async fn stop_state(pool: &SqlitePool) -> Result<OwnerDecision> {
     owner_decision::read(&mut conn, "main").await
 }
 
-/// Takes the decision the holder answered to this standby ([`stop_state`]) unless the owner's last
-/// one is known here. Returns that one when the holder has yet to hear it; tell
-/// [`owner_decision::holder_took`] once it has. `clock` is the holder's, which an older one does
-/// not answer.
+/// Settles the decision the holder answered to this standby ([`stop_state`]) with the one known
+/// here. Returns the one that counts when the holder has yet to hear it.
 pub async fn take_holder_stop(
     pool: &SqlitePool,
-    holders: OwnerDecision,
-    clock: Option<MeasuredClock>,
+    holders: &OwnerDecision,
 ) -> Result<Option<OwnerDecision>> {
     let mut tx = pool.begin_write().await?;
-    let merged = owner_decision::agree(&mut tx, holders, clock).await?;
+    let merged = owner_decision::merge(&mut tx, holders, true).await?;
     tx.commit().await?;
     if merged.changed {
         announce_stop_change();
     }
-    if merged.moved {
+    if merged.moved || merged.told {
         crate::schedule::poke_scheduler();
     }
-    let kept = merged.decision;
-    Ok((kept.counted && kept.supersedes(&holders)).then_some(kept))
+    let last = merged.decision;
+    Ok(last.is_news_to(holders).then_some(last))
 }
 
-/// Takes, on the holder, the decision a standby was told while it held the bot itself or that it
-/// has from an earlier holder ([`take_holder_stop`]). A newer stop ends what runs here.
-pub async fn take_standby_stop(pool: &SqlitePool, standbys: OwnerDecision) -> Result<()> {
+/// Settles, on the holder, the decision a standby has for it ([`take_holder_stop`]) with its own.
+/// A stop taken ends what runs here.
+pub async fn take_standby_stop(pool: &SqlitePool, standbys: &OwnerDecision) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let merged = owner_decision::merge(&mut tx, standbys, false).await?;
-    if merged.changed {
-        owner_decision::clear_unheard(&mut tx).await?;
-    }
     tx.commit().await?;
     if merged.changed {
         announce_stop_change();
     }
-    if !merged.moved {
-        return Ok(());
-    }
-    if !merged.decision.stopped {
+    if merged.moved || merged.told {
         crate::schedule::poke_scheduler();
+    }
+    if !merged.moved || !merged.decision.stopped {
         return Ok(());
     }
     // Not the standby's to wait for: its request may end before the turns do.
@@ -1098,14 +1100,33 @@ mod tests {
         assert!(elsewhere(None).await.is_empty());
     }
 
-    const MINUTE_MS: i64 = 60_000;
-
-    fn stop_said(minutes_ago: i64) -> OwnerDecision {
-        OwnerDecision {
-            said_at_ms: Utc::now().timestamp_millis() - minutes_ago * MINUTE_MS,
-            stopped: true,
-            counted: true,
+    /// The standby reads the holder's decision and hands it its own, as over the link. Both end
+    /// with the same one, and a second exchange changes nothing. Returns whether they are stopped.
+    async fn exchange(standby: &SqlitePool, holder: &SqlitePool) -> bool {
+        for repeated in [false, true] {
+            let holders = stop_state(holder).await.unwrap();
+            let news = take_holder_stop(standby, &holders).await.unwrap();
+            assert!(!repeated || news.is_none(), "{news:?}");
+            if let Some(news) = news {
+                take_standby_stop(holder, &news).await.unwrap();
+            }
         }
+        let last = stop_state(holder).await.unwrap();
+        assert_eq!(stop_state(standby).await.unwrap(), last);
+        for pool in [standby, holder] {
+            assert_eq!(is_stopped(pool).await.unwrap(), last.stopped);
+        }
+        last.stopped
+    }
+
+    /// The lines the two computers have for the owner.
+    async fn told(pools: [&SqlitePool; 2]) -> usize {
+        let mut lines = 0;
+        for pool in pools {
+            let waiting = crate::spend_guard::waiting_notices(pool).await.unwrap();
+            lines += waiting.len();
+        }
+        lines
     }
 
     /// The holder is stopped while it is offline, and another computer takes the bot over without
@@ -1115,77 +1136,55 @@ mod tests {
         let former = crate::storage::memory().await.unwrap();
         let holder = crate::storage::memory().await.unwrap();
         stop_all(&former).await.unwrap();
-        let unheard = stop_state(&holder).await.unwrap();
-        let newer = take_holder_stop(&former, unheard, None).await.unwrap();
-        assert!(is_stopped(&former).await.unwrap());
-        take_standby_stop(&holder, newer.expect("the holder has yet to hear it"))
-            .await
-            .unwrap();
-        assert!(is_stopped(&holder).await.unwrap());
-        let heard = stop_state(&holder).await.unwrap();
-        assert_eq!(take_holder_stop(&former, heard, None).await.unwrap(), None);
-        assert!(is_stopped(&former).await.unwrap());
+        assert!(exchange(&former, &holder).await);
+        assert_eq!(told([&former, &holder]).await, 0);
     }
 
-    /// "resume" on a new holder that never heard of the stop is the owner's last word for the
-    /// computer that did.
+    /// "stop everything", then "resume" said to one computer while it is out of reach, and "stop
+    /// everything" to another one: they stay stopped whichever of the two holds the bot and
+    /// whatever the times of the stops say, the owner is told once, and his "resume" then counts.
     #[tokio::test]
-    async fn a_resume_after_a_take_over_wins_over_the_older_stop() {
+    async fn a_stop_wins_over_a_resume_said_out_of_reach_of_it() {
+        for stopped_at in ["2026-01-01T00:00:00+00:00", "2036-01-01T00:00:00+00:00"] {
+            for resumed_holds in [true, false] {
+                let resumed = crate::storage::memory().await.unwrap();
+                let stopped = crate::storage::memory().await.unwrap();
+                stop_all(&resumed).await.unwrap();
+                assert!(resume(&resumed).await.unwrap());
+                stop_all(&stopped).await.unwrap();
+                sqlx::query("UPDATE supervisor_stop SET stopped_at = ?")
+                    .bind(stopped_at)
+                    .execute(&stopped)
+                    .await
+                    .unwrap();
+                let (standby, holder) = if resumed_holds {
+                    (&stopped, &resumed)
+                } else {
+                    (&resumed, &stopped)
+                };
+                assert!(exchange(standby, holder).await);
+                assert_eq!(told([standby, holder]).await, 1);
+                assert!(resume(holder).await.unwrap());
+                assert!(!exchange(standby, holder).await);
+                assert_eq!(told([standby, holder]).await, 1);
+            }
+        }
+    }
+
+    /// "resume" on a new holder that knew the stop is the owner's last word for the computer the
+    /// stop was said to, and the old stop offered late changes nothing.
+    #[tokio::test]
+    async fn a_resume_after_a_take_over_wins_over_the_stop_it_knew() {
         let former = crate::storage::memory().await.unwrap();
         let holder = crate::storage::memory().await.unwrap();
-        take_standby_stop(&former, stop_said(1)).await.unwrap();
-        assert!(is_stopped(&former).await.unwrap());
-        assert!(!resume(&holder).await.unwrap(), "nothing was stopped there");
-        let resumed = stop_state(&holder).await.unwrap();
-        let newer = take_holder_stop(&former, resumed, None).await.unwrap();
-        assert_eq!(newer, None);
-        assert!(!is_stopped(&former).await.unwrap());
-        // Offered late, the old stop changes nothing.
-        take_standby_stop(&holder, stop_said(1)).await.unwrap();
-        assert!(!is_stopped(&holder).await.unwrap());
-    }
-
-    /// Several decisions said on the holder while it was offline lose to one later decision on the
-    /// holder after it, whichever that is.
-    #[tokio::test]
-    async fn a_later_decision_wins_over_several_earlier_ones_said_offline() {
-        for stops in [true, false] {
-            let former = crate::storage::memory().await.unwrap();
-            let holder = crate::storage::memory().await.unwrap();
-            stop_all(&former).await.unwrap();
-            resume(&former).await.unwrap();
-            if !stops {
-                stop_all(&former).await.unwrap();
-            }
-            let later = OwnerDecision {
-                stopped: stops,
-                ..stop_said(-1)
-            };
-            take_standby_stop(&holder, later).await.unwrap();
-            let heard = stop_state(&holder).await.unwrap();
-            assert_eq!(heard, later);
-            assert_eq!(take_holder_stop(&former, heard, None).await.unwrap(), None);
-            for pool in [&former, &holder] {
-                assert_eq!(is_stopped(pool).await.unwrap(), stops);
-            }
-        }
-    }
-
-    /// The clock of the computer that was stopped is an hour ahead.
-    #[tokio::test]
-    async fn a_resume_wins_over_a_stop_from_a_fast_clock() {
-        let holder = crate::storage::memory().await.unwrap();
-        let standby = crate::storage::memory().await.unwrap();
-        let ahead = stop_said(-60);
-        for pool in [&holder, &standby] {
-            assert_eq!(take_holder_stop(pool, ahead, None).await.unwrap(), None);
-            assert!(is_stopped(pool).await.unwrap());
-        }
+        stop_all(&former).await.unwrap();
+        let stop = stop_state(&former).await.unwrap();
+        take_standby_stop(&holder, &stop).await.unwrap();
         assert!(resume(&holder).await.unwrap());
-        let resumed = stop_state(&holder).await.unwrap();
-        let newer = take_holder_stop(&standby, resumed, None).await.unwrap();
-        assert_eq!(newer, None);
-        assert!(!is_stopped(&standby).await.unwrap());
+        assert!(!exchange(&former, &holder).await);
+        take_standby_stop(&holder, &stop).await.unwrap();
+        assert!(!is_stopped(&holder).await.unwrap());
+        assert_eq!(told([&former, &holder]).await, 0);
     }
 
     #[tokio::test]

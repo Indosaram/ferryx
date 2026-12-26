@@ -848,85 +848,38 @@ async fn tell_fenced(pool: &SqlitePool, harness: &str, reason: &str, now_ms: i64
 /// Keeps one line for the owner under `key`; a key already used says nothing again. A new line
 /// wakes the scheduler, which hands those of a standby to the holder.
 async fn tell_owner(pool: &SqlitePool, key: &str, text: &str) -> Result<()> {
-    let new = sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
-        .bind(format!("{NOTICE_PREFIX}{key}"))
-        .bind(text)
-        .execute(pool)
-        .await?
-        .rows_affected()
-        > 0;
-    if new {
+    let mut conn = pool.acquire().await?;
+    if keep_line(&mut conn, key, text).await? {
         crate::schedule::poke_scheduler();
     }
     Ok(())
 }
 
-/// Where [`tell_no_harness`] keeps since when, and until when, no agent could take a task.
-const NO_HARNESS_KEY: &str = "no_harness_since";
-/// How long no agent must have been available before the owner hears of it.
-const NO_HARNESS_AFTER_SECS: i64 = 60;
-/// A wait not seen for this long is over; the next one is timed anew.
-const NO_HARNESS_GAP_SECS: i64 = 300;
+async fn keep_line(conn: &mut sqlx::SqliteConnection, key: &str, text: &str) -> Result<bool> {
+    let kept = sqlx::query("INSERT OR IGNORE INTO main.hub_meta(key, value) VALUES(?, ?)")
+        .bind(format!("{NOTICE_PREFIX}{key}"))
+        .bind(text)
+        .execute(conn)
+        .await?;
+    Ok(kept.rows_affected() > 0)
+}
 
-/// Tells the owner that no agent can take the waiting tasks, naming `goal_id` as the first, once
-/// that has lasted a minute and at most once a day. `listed` says why for each harness. A stop the
-/// owner asked for is not reported back.
-pub async fn tell_no_harness(pool: &SqlitePool, goal_id: &str, listed: &str) -> Result<()> {
-    if crate::supervisor::owner_commands::is_stopped(pool).await? {
-        return Ok(());
-    }
-    let now = chrono::Utc::now();
-    let seen = now.timestamp();
-    let kept: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(NO_HARNESS_KEY)
-        .fetch_optional(pool)
-        .await?;
-    let since = kept
-        .as_deref()
-        .and_then(|value| value.split_once(','))
-        .and_then(|(since, last)| Some((since.parse::<i64>().ok()?, last.parse::<i64>().ok()?)))
-        .filter(|(_, last)| seen - last <= NO_HARNESS_GAP_SECS)
-        .map_or(seen, |(since, _)| since);
-    sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES(?, ?)")
-        .bind(NO_HARNESS_KEY)
-        .bind(format!("{since},{seen}"))
-        .execute(pool)
-        .await?;
-    if seen - since < NO_HARNESS_AFTER_SECS {
-        return Ok(());
-    }
-    let title = goal_title(pool, goal_id).await?;
-    tell_owner(
-        pool,
-        &format!("held-no-agent:{}", now.date_naive()),
+/// Tells the owner that his "resume" with the id `resume` did not count. Wake the scheduler once
+/// `conn`'s transaction is committed.
+pub(crate) async fn tell_resume_overruled(
+    conn: &mut sqlx::SqliteConnection,
+    resume: &str,
+) -> Result<()> {
+    keep_line(
+        conn,
+        &format!("resume-overruled:{resume}"),
         &crate::locale::text(
-            &format!("작업을 맡을 수 있는 에이전트가 없어 작업들이 기다리는 중입니다(첫 작업: \"{title}\"). {listed}\n이 컴퓨터에서 에이전트에 로그인하거나 에이전트를 설치해 주세요. 기다리는 작업은 그다음 저절로 시작합니다."),
-            &format!("Tasks are waiting: no agent can take them (first: \"{title}\"). {listed}\nSign in to or install an agent on this computer; waiting tasks then start by themselves."),
+            "컴퓨터끼리 연결이 끊긴 동안 한쪽에는 '모두 멈춰', 다른 쪽에는 '재개'라고 하셨습니다. 어느 쪽이 나중인지 알 수 없어 모두 멈춘 상태로 둡니다. 다시 시작하려면 '재개'라고 말씀해 주세요.",
+            "While your computers were out of reach of each other, you said 'stop everything' to one and 'resume' to another. Which came last is not known, so everything stays stopped. Say 'resume' to start again.",
         ),
     )
-    .await
-}
-
-/// An agent can take a task again: the wait is over, and a message about it not yet sent is dropped.
-pub async fn harness_available(pool: &SqlitePool) -> Result<()> {
-    sqlx::query("DELETE FROM hub_meta WHERE key = ? OR (key LIKE ? AND value <> '')")
-        .bind(NO_HARNESS_KEY)
-        .bind(format!("{NOTICE_PREFIX}held-no-agent:%"))
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// The title of the lane of `goal_id`, or the id where there is none.
-async fn goal_title(pool: &SqlitePool, goal_id: &str) -> Result<String> {
-    let title: Option<String> = sqlx::query_scalar(
-        "SELECT l.title FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
-          WHERE g.goal_id = ?",
-    )
-    .bind(goal_id)
-    .fetch_optional(pool)
     .await?;
-    Ok(title.unwrap_or_else(|| goal_id.to_owned()))
+    Ok(())
 }
 
 /// Tells the owner why a run for `goal_id` did not start, once a day per goal and harness. A
@@ -1040,13 +993,7 @@ pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usiz
 /// again is not said again. A fence it tells of is one the owner's "resume" here lifts.
 pub async fn take_notice(pool: &SqlitePool, machine: &str, key: &str, text: &str) -> Result<()> {
     let mut tx = pool.begin_write().await?;
-    let new = sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
-        .bind(format!("{NOTICE_PREFIX}{key}"))
-        .bind(text)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-        > 0;
+    let new = keep_line(&mut tx, key, text).await?;
     let fenced_at = key
         .strip_prefix(FENCE_NOTICE)
         .and_then(|fence| fence.rsplit_once(':'))

@@ -13,7 +13,7 @@
 //! The holder's owner stop is followed the same way: on each connect and each `supervisorChanged`
 //! that carries [`OWNER_STOP_CHANGED`], this standby reads the holder's last stop or resume and
 //! takes it, so its scheduled jobs end or start again without waiting for the next checkpoint. When
-//! the owner's last one is known here instead (it was said here while this machine held the bot out
+//! the one that counts is known here instead (it was said here while this machine held the bot out
 //! of reach of the others), the holder is handed it as an [`OWNER_DECISION`] observation. A holder
 //! on a release older than all this can do neither, so while a stop said here holds this machine's
 //! jobs the lease status tells the owner which computer to update.
@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferryx_hub::supervisor::owner_commands::{stop_changes, take_holder_stop};
-use ferryx_hub::supervisor::owner_decision::{holder_took, HolderClock, OwnerDecision};
+use ferryx_hub::supervisor::owner_decision::OwnerDecision;
 use ferryx_hub::supervisor::request::RequestFailure;
 use futures_util::stream::BoxStream;
 use futures_util::{SinkExt, StreamExt};
@@ -60,7 +60,7 @@ pub const HOLDER_EVENTS_IDLE: Duration = Duration::from_secs(90);
 /// Key of a `supervisorChanged` payload: the owner stopped or resumed everything on the holder.
 pub(crate) const OWNER_STOP_CHANGED: &str = "ownerStop";
 
-/// Kind of the observation that hands the holder a stop or resume newer than its own; its other
+/// Kind of the observation that hands the holder a stop or resume it has yet to hear; its other
 /// fields are those of the [`OwnerDecision`].
 pub(crate) const OWNER_DECISION: &str = "ownerDecision";
 
@@ -163,21 +163,17 @@ async fn follow_owner_stop(
 }
 
 /// Takes the last stop or resume of the holder `route` leads to, or hands it the one kept in `pool`
-/// when that is newer. The clock the holder sends beside its answer converts one said here to its
-/// time; without a clock the recorded times decide. A holder older than the `ownerStop`
-/// snapshot field still brings its stop with its checkpoints, and is remembered as
-/// [`super::OLDER_HOLDER`]; one whose hub is not open has to be asked again. `leads`: whether that
-/// machine is the holder still.
-pub(super) async fn agree_on_owner_stop(
+/// when that counts ([`take_holder_stop`]). A holder older than the `ownerStop` snapshot field
+/// still brings its stop with its checkpoints, and is remembered as [`super::OLDER_HOLDER`]; one
+/// whose hub is not open has to be asked again. `leads`: whether that machine is the holder still.
+pub async fn agree_on_owner_stop(
     pool: &ferryx_hub::goals::SqlitePool,
     route: &HolderRoute<'_>,
     leads: impl Fn() -> bool,
 ) -> Result<(), String> {
-    let sent_ms = super::panel::unix_ms();
     let seen = read_holder_snapshot(route)
         .await
         .map_err(|failure| failure.code)?;
-    let received_ms = super::panel::unix_ms();
     let Some(stop) = seen.snapshot.get("ownerStop") else {
         // A holder whose hub is not open leaves the field out too.
         let older = seen.snapshot["hub"]["available"] == true;
@@ -191,25 +187,17 @@ pub(super) async fn agree_on_owner_stop(
     super::slot_set(&super::OLDER_HOLDER, None);
     let holders = OwnerDecision::deserialize(stop)
         .map_err(|error| format!("the holder did not read its stop: {error}"))?;
-    let clock = match seen.snapshot.get("ownerStopClock") {
-        Some(clock) => Some(
-            HolderClock::deserialize(clock)
-                .map_err(|error| format!("the holder's clock was not read: {error}"))?
-                .measured(sent_ms, received_ms),
-        ),
-        None => None,
-    };
     // The lease may have moved during the read.
     if !leads() {
         return Ok(());
     }
-    let newer = take_holder_stop(pool, holders, clock)
+    let news = take_holder_stop(pool, &holders)
         .await
         .map_err(|error| error.to_string())?;
-    let Some(newer) = newer else {
+    let Some(news) = news else {
         return Ok(());
     };
-    let mut observation = json!(newer);
+    let mut observation = json!(news);
     observation["kind"] = json!(OWNER_DECISION);
     let answer = route
         .link
@@ -224,9 +212,7 @@ pub(super) async fn agree_on_owner_stop(
     if answer["ok"] != true {
         return Err("the holder did not take the owner's stop".to_owned());
     }
-    holder_took(pool, &newer)
-        .await
-        .map_err(|error| error.to_string())
+    Ok(())
 }
 
 /// The holder this standby follows, from the lease client's role (the role [`super::standby_holder`]
