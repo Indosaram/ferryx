@@ -1,4 +1,4 @@
-//! Separate-process final machine-close retirement regression.
+// Separate-process final machine-close retirement regression.
 use super::*;
 use serde_json::{json, Value};
 
