@@ -4,9 +4,11 @@
 //! the host drives it through [`host`] and [`dispatch`].
 
 pub mod account;
+pub mod alert_policy;
 pub mod backfill;
 pub mod capabilities;
 pub mod credentials;
+pub mod decision_sync;
 pub mod discovery;
 pub mod dispatch;
 pub mod error;

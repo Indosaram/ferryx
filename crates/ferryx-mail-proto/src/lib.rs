@@ -30,6 +30,9 @@ pub enum MailEvent {
         message_id: String,
         sender: String,
         subject: String,
+        /// The Smart Inbox category of the message; empty when the sender did not say.
+        #[serde(default)]
+        category: String,
         cursor: u64,
         epoch: u64,
     },
@@ -148,6 +151,8 @@ pub enum MailEvent {
     },
 }
 
+pub mod sync;
+
 #[cfg(test)]
 mod tests {
     use super::MailEvent;
@@ -164,6 +169,7 @@ mod tests {
                 message_id: "<m1@example.com>".into(),
                 sender: "alice@example.com".into(),
                 subject: "Hello".into(),
+                category: "personal".into(),
                 cursor: 42,
                 epoch: 7,
             },

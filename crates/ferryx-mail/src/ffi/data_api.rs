@@ -6,6 +6,7 @@ use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
 use uuid::Uuid;
 
+use crate::decision_sync::journal::{self, Stamp};
 use crate::error::{MailFfiError, Result};
 use crate::ffi::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
 
@@ -554,6 +555,11 @@ pub extern "C" fn MahoMailCreateSignature(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
 
+                let demoted = if is_default {
+                    journal::other_defaults(&conn, request.account_id.as_deref(), &id)?
+                } else {
+                    Vec::new()
+                };
                 if is_default {
                     conn.execute(
                         "UPDATE signatures SET is_default = 0 WHERE account_id IS ?1",
@@ -565,6 +571,9 @@ pub extern "C" fn MahoMailCreateSignature(
                     "INSERT INTO signatures (id, account_id, name, body_html, body_text, is_default) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![id, request.account_id, request.name, request.body_html, request.body_text, is_default],
                 )?;
+                for changed in demoted.iter().chain([&id]) {
+                    journal::signature(&conn, changed, false, Stamp::Now)?;
+                }
 
                 let sig = conn.query_row(
                     "SELECT id, account_id, name, body_html, body_text, is_default, created_at, updated_at FROM signatures WHERE id = ?1",
@@ -602,6 +611,12 @@ pub extern "C" fn MahoMailUpdateSignature(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
 
+                journal::signature_moving(&conn, &id, request.account_id.as_deref())?;
+                let demoted = if is_default {
+                    journal::other_defaults(&conn, request.account_id.as_deref(), &id)?
+                } else {
+                    Vec::new()
+                };
                 if is_default {
                     conn.execute(
                         "UPDATE signatures SET is_default = 0 WHERE account_id IS ?1",
@@ -613,6 +628,9 @@ pub extern "C" fn MahoMailUpdateSignature(
                     "UPDATE signatures SET account_id = ?1, name = ?2, body_html = ?3, body_text = ?4, is_default = ?5, updated_at = datetime('now') WHERE id = ?6",
                     params![request.account_id, request.name, request.body_html, request.body_text, is_default, id],
                 )?;
+                for changed in demoted.iter().chain([&id]) {
+                    journal::signature(&conn, changed, false, Stamp::Now)?;
+                }
 
                 let sig = conn.query_row(
                     "SELECT id, account_id, name, body_html, body_text, is_default, created_at, updated_at FROM signatures WHERE id = ?1",
@@ -641,6 +659,7 @@ pub extern "C" fn MahoMailDeleteSignature(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                journal::signature(&conn, &id, true, Stamp::Now)?;
                 conn.execute("DELETE FROM signatures WHERE id = ?1", params![id])?;
                 Ok("{}".to_string())
             })
@@ -732,6 +751,7 @@ pub extern "C" fn MahoMailCreateTemplate(
                     "INSERT INTO email_templates (id, name, subject, body_html, body_text) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![id, request.name, request.subject, request.body_html, request.body_text],
                 )?;
+                journal::template(&conn, &id, false, Stamp::Now)?;
 
                 let tpl = conn.query_row(
                     "SELECT id, name, subject, body_html, body_text, created_at, updated_at FROM email_templates WHERE id = ?1",
@@ -771,6 +791,7 @@ pub extern "C" fn MahoMailUpdateTemplate(
                     "UPDATE email_templates SET name = ?1, subject = ?2, body_html = ?3, body_text = ?4, updated_at = datetime('now') WHERE id = ?5",
                     params![request.name, request.subject, request.body_html, request.body_text, id],
                 )?;
+                journal::template(&conn, &id, false, Stamp::Now)?;
 
                 let tpl = conn.query_row(
                     "SELECT id, name, subject, body_html, body_text, created_at, updated_at FROM email_templates WHERE id = ?1",
@@ -799,6 +820,7 @@ pub extern "C" fn MahoMailDeleteTemplate(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                journal::template(&conn, &id, true, Stamp::Now)?;
                 conn.execute("DELETE FROM email_templates WHERE id = ?1", params![id])?;
                 Ok("{}".to_string())
             })

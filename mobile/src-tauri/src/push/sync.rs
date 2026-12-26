@@ -7,6 +7,10 @@ use ferryx_mail::host::{self, AccountRunStatus, RunOnceReport};
 
 use super::hook::HookOutcome;
 use super::Syncer;
+#[cfg(target_os = "android")]
+use ferryx_mail::alert_policy;
+
+use crate::mail::alerts::{Alerts, Relay};
 use crate::mail::arrivals;
 use crate::mail::commands::MailHost;
 use crate::mail::keystore::{self, MailPlatform};
@@ -48,9 +52,10 @@ impl PhoneSync {
         }
     }
 
-    fn pass(&self, deadline: Instant) -> Result<HookOutcome, String> {
+    /// The report is absent when no pass ran.
+    fn pass(&self, deadline: Instant) -> Result<(HookOutcome, Option<RunOnceReport>), String> {
         if let Some(outcome) = self.open()? {
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         let ctx = ferryx_mail::state::ctx().map_err(|error| error.to_string())?;
         let accounts: Vec<String> = ferryx_mail::read::list_accounts(&ctx)
@@ -59,8 +64,16 @@ impl PhoneSync {
             .map(|account| account.id)
             .collect();
         let report = host::run_once(deadline, &accounts).map_err(|error| error.to_string())?;
-        arrivals::announce_report(&report);
-        Ok(outcome_of(&report))
+        let seen_at = chrono::Utc::now().timestamp_millis();
+        let mut slots = Default::default();
+        self.with_platform(&mut |platform| {
+            match Alerts::new(platform, Relay::from_build()).slots() {
+                Ok(found) => slots = found,
+                Err(error) => eprintln!("the fast alert slots were not read: {error}"),
+            }
+        });
+        arrivals::announce_report(&report, &slots, seen_at);
+        Ok((outcome_of(&report), Some(report)))
     }
 }
 
@@ -76,10 +89,44 @@ impl Syncer for PhoneSync {
     }
 
     fn sync_all(&self, deadline: Instant) -> HookOutcome {
-        self.pass(deadline).unwrap_or_else(|error| {
-            eprintln!("the background mail sync failed: {error}");
-            HookOutcome::Failed
-        })
+        self.sync_watched(None, deadline).0
+    }
+
+    fn sync_watched(&self, account_id: Option<&str>, deadline: Instant) -> (HookOutcome, bool) {
+        match self.pass(deadline) {
+            Ok((outcome, report)) => {
+                let failed = report.is_some_and(|report| {
+                    report.accounts.iter().any(|account| {
+                        Some(account.account_id.as_str()) == account_id
+                            && account.status == AccountRunStatus::Failed
+                    })
+                });
+                (outcome, !failed)
+            }
+            Err(error) => {
+                eprintln!("the background mail sync failed: {error}");
+                (HookOutcome::Failed, false)
+            }
+        }
+    }
+
+    fn post_fallback(&self, account_id: &str) {
+        #[cfg(target_os = "android")]
+        {
+            // An account whose alerts are off stays quiet; an unreadable setting alerts.
+            let off = ferryx_mail::state::ctx()
+                .and_then(|ctx| ctx.with_db(|conn| alert_policy::rule(conn, account_id)))
+                .is_ok_and(|rule| rule.mode == alert_policy::AlertMode::Off);
+            if off {
+                return;
+            }
+            let id = arrivals::fallback_id(account_id);
+            if let Err(error) = crate::mail::arrivals_android::show_fallback(&id) {
+                eprintln!("the generic mail alert was not shown: {error}");
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = account_id;
     }
 }
 

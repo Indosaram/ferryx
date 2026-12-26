@@ -12,9 +12,9 @@ use axum::routing::{post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use ferryx_account::machine_requests::Peer;
+use ferryx_account::machine_requests::{requester_ip, Peer};
 use ferryx_account::mail_alerts::host_watch::{
-    host_seen, register_host_watcher, remove_host_watcher,
+    host_seen, register_host_watcher, remove_host_watcher, verify_host_capability,
 };
 use ferryx_account::mail_alerts::routes::authorize;
 use ferryx_account::service::{AccountState, ApiError};
@@ -138,19 +138,28 @@ async fn revoke(
 }
 
 /// Authenticates the capability, records the check-in and announces a restored computer.
-async fn seen(hosts: &MailHosts, headers: &HeaderMap, handle: &str) -> Result<(), ApiError> {
+async fn seen(
+    hosts: &MailHosts,
+    peer: Peer,
+    headers: &HeaderMap,
+    handle: &str,
+) -> Result<(), ApiError> {
     require_registry(&hosts.account)?;
-    hosts
-        .account
-        .mail_alerts
-        .rate_limiter
-        .check_device(&format!("host:{handle}"))?;
+    // A bucket of its own, so a computer's alerts never spend the phone's signed requests.
+    let ip = requester_ip(headers, peer, hosts.account.proxy_headers);
+    let limiter = &hosts.account.mail_alerts.rate_limiter;
+    limiter.check_ip(&format!("host:{ip}"))?;
     let capability = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or("");
     let hash: [u8; 32] = Sha256::digest(capability.as_bytes()).into();
+    let (dir, watched) = (hosts.account.data_dir.clone(), handle.to_string());
+    blocking(move || verify_host_capability(&dir, &watched, &hash)).await?;
+    // Only the holder of the capability spends the mailbox's limit: a stranger who knows the
+    // handle cannot block it.
+    limiter.check_device(&format!("host:{handle}"))?;
     let (dir, watched) = (hosts.account.data_dir.clone(), handle.to_string());
     let restored =
         blocking(move || host_seen(&dir, &watched, &hash, now_secs())).await?;
@@ -163,9 +172,10 @@ async fn seen(hosts: &MailHosts, headers: &HeaderMap, handle: &str) -> Result<()
 async fn checkin(
     State(hosts): State<MailHosts>,
     AxumPath(handle): AxumPath<String>,
+    peer: Peer,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    seen(&hosts, &headers, &handle).await?;
+    seen(&hosts, peer, &headers, &handle).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -193,10 +203,11 @@ fn sealed_envelope(body: &[u8]) -> Option<SealedMailEnvelope> {
 async fn signal(
     State(hosts): State<MailHosts>,
     AxumPath(handle): AxumPath<String>,
+    peer: Peer,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    seen(&hosts, &headers, &handle).await?;
+    seen(&hosts, peer, &headers, &handle).await?;
     let envelope = sealed_envelope(&body).ok_or_else(|| {
         ApiError::new(
             StatusCode::BAD_REQUEST,

@@ -23,6 +23,21 @@ fun main() {
     expect(MailPolicy.retry(4, MailPolicy.MAX_ATTEMPTS - 1), false, "retries end")
     expect(MailPolicy.retry(0, 0), false, "a finished pass is not repeated")
 
+    // A watching computer's sealed alert takes the mail path; an agent alert does not.
+    expect(MailPolicy.isMailAlert("mail-new:0b5a"), true, "sealed mail alert")
+    expect(MailPolicy.isMailAlert(""), false, "agent alert")
+    expect(MailPolicy.MAIL_LINK, "/?panel=mail", "the tap opens Mail")
+
+    // The account's setting applies to a computer's alert too.
+    fun shown(mode: String, preview: String, category: String) =
+        MailPolicy.shown(mode, preview, "새 메일", category, "Kim", " Lunch ")
+    expect(shown("people", "sender_subject", "newsletter"), null, "people only drops a newsletter")
+    expect(shown("people", "sender_subject", "personal"), "Kim" to "Lunch", "people only keeps a person")
+    expect(shown("people", "sender_subject", ""), "Kim" to "Lunch", "unclassified alerts")
+    expect(shown("all", "sender_only", "newsletter"), "Kim" to "새 메일", "sender only")
+    expect(shown("all", "generic", "personal"), "Ferryx" to "새 메일", "generic")
+    expect(shown("off", "sender_subject", "personal"), null, "off")
+
     // Priority downgrade and recovery.
     expect(MailPolicy.bestEffort(false, "gmail-changed", 1, 2), true, "downgrade")
     expect(MailPolicy.bestEffort(true, "refresh-pulse", 2, 2), true, "a pulse proves nothing")

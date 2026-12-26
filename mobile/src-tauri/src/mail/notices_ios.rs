@@ -76,6 +76,7 @@ fn add(
     body: &str,
     link: Option<&str>,
     after: Option<f64>,
+    slot: Option<(&str, bool)>,
 ) -> Result<(), String> {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let identifier = NSString::from_str(identifier);
@@ -102,6 +103,14 @@ fn add(
                 forKey: &*key
             ];
             let _: () = msg_send![&*content, setUserInfo: &*info];
+        }
+        if let Some((subtitle, sound)) = slot {
+            let _: () = msg_send![&*content, setSubtitle: &*NSString::from_str(subtitle)];
+            if sound {
+                let default: Retained<AnyObject> =
+                    msg_send![class(c"UNNotificationSound")?, defaultSound];
+                let _: () = msg_send![&*content, setSound: &*default];
+            }
         }
         let trigger: Option<Retained<AnyObject>> = match after {
             Some(seconds) => Some(msg_send![
@@ -177,7 +186,23 @@ impl NoticePlatform for Notices {
 impl Notices {
     /// A new message, shown at once under its ledger key.
     pub(super) fn show_new(&self, identifier: &str, title: &str, body: &str) -> Result<(), String> {
-        add(identifier, title, body, None, None)
+        add(identifier, title, body, None, None, None)
+    }
+
+    /// The one notification of a fast-alert account; it replaces what is listed under `slot`.
+    pub(super) fn show_slot(
+        &self,
+        slot: &str,
+        title: &str,
+        subtitle: &str,
+        body: &str,
+        sound: bool,
+    ) -> Result<(), String> {
+        add(slot, title, body, None, None, Some((subtitle, sound)))
+    }
+
+    pub(super) fn delivered(&self, identifier: &str) -> Result<bool, String> {
+        Ok(identifiers(true)?.iter().any(|found| found == identifier))
     }
 
     /// The open-Ferryx notice, with the text of the app's `Localizable.strings`.
@@ -192,10 +217,10 @@ impl Notices {
                 arguments: None::<&AnyObject>
             ]
         };
-        add("ferryx-mail-attention", "Ferryx", &body.to_string(), None, None)
+        add("ferryx-mail-attention", "Ferryx", &body.to_string(), None, None, None)
     }
 
     pub(super) fn show_outbox(&self, title: &str, body: &str) -> Result<(), String> {
-        add(OUTBOX_ID, title, body, None, None)
+        add(OUTBOX_ID, title, body, None, None, None)
     }
 }

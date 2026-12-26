@@ -109,6 +109,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     run_mig!(63, migrate_v63);
     run_mig!(64, migrate_v64);
     run_mig!(65, migrate_v65);
+    run_mig!(66, migrate_v66);
 
     let _ = ver;
     Ok(())
@@ -2281,6 +2282,47 @@ fn migrate_v65(conn: &Connection) -> Result<(), AppError> {
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         INSERT OR IGNORE INTO schema_version (version) VALUES (65);",
+    )?;
+    Ok(())
+}
+
+/// End-to-end encrypted sync of mail decisions (`ferryx-mail` `decision_sync`).
+/// `mail_sync_journal` collects what the user changed, by account address, until a sync turns
+/// it into `mail_sync_records`, the merged state of every synced decision. No rows are added
+/// for existing data here: a device records it when it first joins sync.
+fn migrate_v66(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mail_sync_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            origin TEXT,
+            user_id TEXT,
+            session BLOB,
+            key BLOB,
+            cursor INTEGER NOT NULL DEFAULT 0,
+            last_synced_at INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            accounts TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS mail_sync_journal (
+            kind TEXT NOT NULL,
+            account TEXT NOT NULL,
+            item TEXT NOT NULL,
+            value TEXT,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (kind, account, item)
+        );
+        CREATE TABLE IF NOT EXISTS mail_sync_records (
+            record_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            account TEXT NOT NULL,
+            item TEXT NOT NULL,
+            value TEXT,
+            updated_at INTEGER NOT NULL,
+            version INTEGER NOT NULL,
+            dirty INTEGER NOT NULL,
+            applied INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO schema_version (version) VALUES (66);",
     )?;
     Ok(())
 }

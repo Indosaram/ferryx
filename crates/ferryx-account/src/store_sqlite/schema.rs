@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -40,6 +40,8 @@ const MULTI_BOT_HOSTING_SCHEMA_VERSION: u32 = 12;
 const MAIL_ALERTS_SCHEMA_VERSION: u32 = 13;
 /// Schema version written by the mail host watcher and expiry notice migration.
 const MAIL_HOST_WATCH_SCHEMA_VERSION: u32 = 14;
+/// Schema version written by the mail decision sync migration.
+const MAIL_SYNC_SCHEMA_VERSION: u32 = 15;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -338,6 +340,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     }
     if user_version < MAIL_HOST_WATCH_SCHEMA_VERSION && !read_only {
         migrate_to_v14(conn)?;
+    }
+    if user_version < MAIL_SYNC_SCHEMA_VERSION && !read_only {
+        migrate_to_v15(conn)?;
     }
 
     Ok(())
@@ -924,6 +929,41 @@ fn migrate_to_v14(conn: &mut Connection) -> Result<(), String> {
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v14 mail host watcher migration: {error}"))
+}
+
+/// Adds the end-to-end encrypted mail decision store (`mail_sync_accounts`,
+/// `mail_sync_records`), separate from browser sync.
+fn migrate_to_v15(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v15 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_sync_accounts (
+            user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+            key_id TEXT,
+            seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS mail_sync_records (
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            record_id TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version > 0),
+            seq INTEGER NOT NULL,
+            ciphertext BLOB NOT NULL,
+            deleted INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, record_id)
+        );
+        CREATE INDEX IF NOT EXISTS mail_sync_records_feed ON mail_sync_records(user_id, seq);
+        "#,
+    )
+    .map_err(|error| format!("Failed to apply v15 mail sync migration: {error}"))?;
+    tx.pragma_update(None, "user_version", MAIL_SYNC_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {MAIL_SYNC_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v15 mail sync migration: {error}"))
 }
 
 #[cfg(test)]

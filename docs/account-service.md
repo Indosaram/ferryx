@@ -296,6 +296,35 @@ checkout, quantity adjustments, and webhook synchronization. For complete deploy
 systemd drop-in configuration, SQLite storage maintenance, and 7-day grace period enforcement,
 see the [Billing Operations Runbook](billing-operations.md).
 
+## Mail decision sync (Schema v15)
+
+An end-to-end encrypted record store for the owner's mail decisions: snooze, reminders, muted
+threads, sender decisions, rules, templates, signatures and alert settings. Mail, subjects,
+passwords, OAuth tokens and the fast-alert switch and its consent are never synced. It has its own
+tables, so turning browser sync off or replacing its key cannot erase it.
+
+All routes take the session bearer. Records are opaque: the service learns their count, sizes,
+times and which are tombstones.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| `GET` | `/api/account/v1/mail-sync/meta` | Account id, key id (or none), cursor, usage and quota. |
+| `POST` | `/api/account/v1/mail-sync/key` | `{"keyId"}`. Create-once; a second device gets `409 MAIL_SYNC_KEY_EXISTS`. |
+| `GET` | `/api/account/v1/mail-sync/changes?since=` | Records changed after the cursor, paged. |
+| `POST` | `/api/account/v1/mail-sync/records` | Batch write with the `x-ferryx-mail-sync-key-id` header and each record's expected version. `409 MAIL_SYNC_CONFLICT` writes nothing. |
+| `DELETE` | `/api/account/v1/mail-sync` | Deletes records and key (lost key). |
+
+Limits: 64 KiB per record, 100 records per batch, 8 MiB and 20,000 records per account
+(`MAIL_SYNC_QUOTA_EXCEEDED`). Tombstones are kept 90 days; a device away longer reads the whole
+store again.
+
+The client is `ferryx-mail` (`decision_sync`). The key is 32 random bytes made on the first
+device and given to another one as a recovery code or its QR; records use XChaCha20-Poly1305 with
+the record id and version as associated data. Accounts are named by a keyed hash of the address,
+messages by Message-ID or the provider's remote id. The latest change per record wins. The desktop
+and phone apps hand their account session to the mail engine; a paired computer's mail screen
+cannot reach these methods.
+
 ## Content-Free Mail Alert Registry (Schema v13, host watchers v14)
 
 The account service, standalone or embedded in `ferryx-relay` on the account role (data nodes

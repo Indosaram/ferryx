@@ -10,7 +10,10 @@ object MailPolicy {
     const val PERIODIC_WORK = "ferryx-mail-periodic"
     const val PERIODIC_MINUTES = 15L
     const val MAX_ATTEMPTS = 3
+    /** Opens Mail; accepted by `apns::validate_tap_url`. */
+    const val MAIL_LINK = "/?panel=mail"
     private const val LEDGER_LIMIT = 500
+    private val BULK_CATEGORIES = setOf("newsletter", "promotion", "notification")
 
     /** `RemoteMessage.PRIORITY_HIGH`. */
     private const val PRIORITY_HIGH = 1
@@ -34,6 +37,34 @@ object MailPolicy {
     /** The unique periodic job exists exactly while a local account does. */
     fun reconcilePeriodic(hasAccount: Boolean, schedule: () -> Unit, cancel: () -> Unit) {
         if (hasAccount) schedule() else cancel()
+    }
+
+    /**
+     * Whether a sealed alert announces a message (a watching computer's `mail_key`, the value of
+     * `notification_key`), so it is shown through the announced ledger and opens Mail.
+     */
+    fun isMailAlert(mailKey: String): Boolean = mailKey.startsWith("mail-new:")
+
+    /**
+     * The title and body of one message's alert under the account's setting (`mail/alerts/
+     * rules.rs`), or `null` for none: `AlertRule::alert` in `ferryx-mail`. An empty body is a
+     * message without a subject.
+     */
+    fun shown(
+        mode: String,
+        preview: String,
+        newMail: String,
+        category: String,
+        sender: String,
+        subject: String,
+    ): Pair<String, String>? {
+        if (mode == "off") return null
+        if (mode == "people" && category in BULK_CATEGORIES) return null
+        return when (preview) {
+            "sender_only" -> sender to newMail
+            "generic" -> "Ferryx" to newMail
+            else -> sender to subject.trim()
+        }
     }
 
     /** The ledger with `key` added, or `null` when it was already announced. */

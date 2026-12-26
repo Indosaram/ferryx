@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { parseMailAccounts } from "../mail/common/mail/mail_onboarding_api";
 import { createInboundRelay, type RelayedMailTransport } from "../mail/inboundRelay";
 import { createMobileMailTransport } from "../mail/mobileMailTransport";
-import { hasScheduledTap, SCHEDULED_TAP_EVENT } from "../mail/app/scheduled_link";
+import { SCHEDULED_TAP_EVENT, takeMailOpenRequest } from "../mail/app/scheduled_link";
 import { isMobileCompanion } from "../lib/clientRuntime";
 
 /** `reset`: a store exists whose key is gone, so the accounts in it cannot be read. */
@@ -21,7 +21,7 @@ export interface LocalMail {
   readonly reset: () => Promise<void>;
 }
 
-/** `onOpenRequest` shows this phone's mail: something was shared to it or a due notice tapped. */
+/** `onOpenRequest` shows this phone's mail: something was shared to it or a mail notice tapped. */
 export function useLocalMail(onOpenRequest: () => void): LocalMail {
   const [transport] = useState(() => (isMobileCompanion() ? createInboundRelay(createMobileMailTransport()) : null));
   const [state, setState] = useState<LocalMailState>(transport ? "checking" : "none");
@@ -83,13 +83,15 @@ export function useLocalMail(onOpenRequest: () => void): LocalMail {
     return transport.startInbound(() => onOpenRef.current());
   }, [transport, state]);
 
-  // A tapped due notice: bring mail up so its prompt can show. A tap that started the app waits
+  // A tapped mail notice: bring mail up (a due notice's prompt shows there). A tap that started the app waits
   // until the account is known.
   useEffect(() => {
     if (!transport || state !== "ready") return;
-    const open = () => onOpenRef.current();
+    const open = () => {
+      if (takeMailOpenRequest()) onOpenRef.current();
+    };
     window.addEventListener(SCHEDULED_TAP_EVENT, open);
-    if (hasScheduledTap()) open();
+    open();
     return () => window.removeEventListener(SCHEDULED_TAP_EVENT, open);
   }, [transport, state]);
 

@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{client, gate, Alerts, AlertsError, NewMailbox, Relay, State};
+use super::{client, gate, Alerts, AlertsError, NewMailbox, Relay, State, CONFIRM_WAIT};
 use crate::mail::commands::{blocking, MailCommandError, MailHost};
 
 /// What the webview sends to the selected computer.
@@ -48,6 +48,10 @@ impl Alerts<'_> {
         };
         if self.deletion_pending(account_id)? {
             return Err(refused("WATCH_DELETION_PENDING"));
+        }
+        // The switch counts before its upload got through.
+        if self.fast_on(account_id)? {
+            return Err(refused("SERVER_WATCH_ACTIVE"));
         }
         let entry = match self.mailbox(account_id)? {
             Some(entry) if entry.handle.is_some() => entry,
@@ -138,7 +142,7 @@ impl Alerts<'_> {
 }
 
 /// The address and mailbox kind of a stored account.
-fn account(account_id: &str) -> Result<(String, String), MailCommandError> {
+pub(super) fn account(account_id: &str) -> Result<(String, String), MailCommandError> {
     let unavailable = |error: String| MailCommandError::new("MAIL_UNAVAILABLE", error);
     let ctx = ferryx_mail::state::ctx().map_err(|error| unavailable(error.to_string()))?;
     let conn = ctx.pool.get().map_err(|error| unavailable(error.to_string()))?;
@@ -163,7 +167,7 @@ async fn on_alerts<T: Send + 'static>(
     blocking(move || {
         host.ensure_open()?;
         let platform = host.platform()?;
-        work(&Alerts::new(platform.as_ref(), Relay::from_build()))
+        work(&Alerts::new(platform.as_ref(), Relay::from_build()).waiting(CONFIRM_WAIT))
     })
     .await
 }
@@ -187,6 +191,13 @@ pub async fn cmd_mail_alerts_host_select(
             google_id_token,
             ..NewMailbox::default()
         };
+        if !alerts
+            .mailbox(&account_id)
+            .map_err(failed)?
+            .is_some_and(|mailbox| mailbox.handle.is_some())
+        {
+            alerts.register_first().map_err(failed)?;
+        }
         alerts
             .select_host(&account_id, &email, &mailbox)
             .map_err(failed)

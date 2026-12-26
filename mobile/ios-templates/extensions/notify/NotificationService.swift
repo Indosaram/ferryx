@@ -79,8 +79,8 @@ final class NotificationService: UNNotificationServiceExtension {
                 mutable.userInfo["url"] = url
             }
             applyLoudness(payload?.loudness, to: mutable)
-            if let mailKey = payload?.mail_key {
-                deliverSealedMail(mailKey, content: mutable)
+            if let payload, let mailKey = payload.mail_key {
+                deliverSealedMail(mailKey, payload: payload, content: mutable)
                 return
             }
             contentHandler(mutable)
@@ -102,6 +102,11 @@ final class NotificationService: UNNotificationServiceExtension {
     }
 
     private func deliverMail(kind: String, handle: String?, content: UNMutableNotificationContent) {
+        if kind == "watched-arrived", let handle {
+            // The relay's text stands; the app's next sync names the message in the same slot.
+            if finish(with: content) { MailAlertEnvironment.recordWatched(handle) }
+            return
+        }
         guard kind == "gmail-changed" || kind == "outlook-arrived", let handle else {
             finish(with: content)
             return
@@ -115,27 +120,57 @@ final class NotificationService: UNNotificationServiceExtension {
                 if self.finish(with: content) { MailAlertEnvironment.recordAnnounced(key) }
             } else if MailAlert.suppresses(result, kind: kind, filtering: filtering) {
                 self.finish(with: UNNotificationContent())
+            } else if result == .filtered {
+                // Without the entitlement something is shown: the relay's text, silently.
+                self.quiet(content)
+                self.finish(with: content)
             } else {
                 self.finish(with: content)
             }
         }
     }
 
-    /// A message the phone already announced is not alerted again.
-    private func deliverSealedMail(_ key: String, content: UNMutableNotificationContent) {
-        guard MailAlertEnvironment.device().isAnnounced(key) else {
+    /// A watching computer's alert follows the account's setting, and a message the phone
+    /// already announced is not alerted again.
+    private func deliverSealedMail(_ key: String, payload: DecryptedPushPayload, content: UNMutableNotificationContent) {
+        let environment = MailAlertEnvironment.device()
+        let filtering = Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false
+        let rule = environment.rule(payload.account ?? "")
+        guard let alert = MailAlert.shown(
+            rule,
+            category: payload.category ?? "",
+            sender: nonEmpty(payload.title) ?? "Ferryx",
+            subject: payload.body ?? ""
+        ) else {
+            if filtering {
+                finish(with: UNNotificationContent())
+            } else {
+                content.title = "Ferryx"
+                content.body = rule.newMail
+                quiet(content)
+                finish(with: content)
+            }
+            return
+        }
+        content.title = alert.title
+        content.body = alert.body
+        let plan = MailAlert.sealedDelivery(announced: environment.isAnnounced(key), filtering: filtering)
+        switch plan {
+        case .announce:
             if finish(with: content) { MailAlertEnvironment.recordAnnounced(key) }
-            return
-        }
-        if Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false {
+        case .withdraw:
             finish(with: UNNotificationContent())
-            return
+        case .quiet:
+            quiet(content)
+            finish(with: content)
         }
+    }
+
+    private func quiet(_ content: UNMutableNotificationContent) {
         content.sound = nil
         if #available(iOS 15.0, macOS 12.0, *) {
             content.interruptionLevel = .passive
         }
-        finish(with: content)
     }
 
     /// Delivers once; false when the other path already did.

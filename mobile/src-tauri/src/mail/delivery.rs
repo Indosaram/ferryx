@@ -20,7 +20,7 @@ pub struct AlertDelivery {
     pub late_account_ids: Vec<String>,
 }
 
-fn downgraded() -> Result<bool, String> {
+pub(super) fn downgraded() -> Result<bool, String> {
     #[cfg(target_os = "android")]
     return crate::push::android::with_app_class(
         "com.ferryx.mobile.MailPeriodicWork",
@@ -90,7 +90,8 @@ pub async fn cmd_mail_alerts_delivery(
         let failed = |message: String| MailCommandError::new("MAIL_ALERTS_DELIVERY", message);
         let platform = host.platform()?;
         let alerts = Alerts::new(platform.as_ref(), Relay::from_build());
-        let watches = alerts.watches().map_err(|error| failed(error.code()))?;
+        let mut watches = alerts.watches().map_err(|error| failed(error.code()))?;
+        watches.retain(|_, watch| !watch.removing);
         let hosts = alerts.hosts().map_err(|error| failed(error.code()))?;
         let mut late_account_ids: Vec<String> = watches
             .iter()

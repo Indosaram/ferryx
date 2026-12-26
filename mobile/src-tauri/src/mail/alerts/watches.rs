@@ -161,7 +161,7 @@ pub struct Sources<'a> {
 }
 
 impl Sources<'static> {
-    fn store() -> Self {
+    pub(super) fn store() -> Self {
         Self {
             accounts: &StoreAccounts,
             endpoints: Endpoints::default(),
@@ -183,6 +183,14 @@ pub struct Watch {
     /// Another installation holds the Outlook subscription, so this phone is best effort.
     #[serde(default)]
     pub held_elsewhere: bool,
+    /// Alerts were turned off and the provider has not yet confirmed it stopped; every run tries
+    /// again until it does or the watch expires.
+    #[serde(default)]
+    pub removing: bool,
+    /// The relay said no other device watches this Gmail address, kept for the retry because
+    /// the mailbox it asked about is gone by then.
+    #[serde(default)]
+    pub sole: bool,
 }
 
 fn watch_gate() -> MutexGuard<'static, ()> {
@@ -231,7 +239,11 @@ impl Alerts<'_> {
             watched_at: 0,
             needs_app: false,
             held_elsewhere: false,
+            removing: false,
+            sole: false,
         });
+        watch.removing = false;
+        watch.sole = false;
         // Turning alerts on always starts the Gmail watch again.
         watch.watched_at = 0;
         let outcome = self.refresh(account_id, watch, Trigger::Routine, sources, google_id_token);
@@ -251,7 +263,19 @@ impl Alerts<'_> {
         let _gate = watch_gate();
         let mut watches = self.watches()?;
         let mut first_failure = Ok(());
+        let mut removed = Vec::new();
         for (account_id, watch) in &mut watches {
+            if watch.removing {
+                match self.remove_at_provider(account_id, watch, sources) {
+                    Ok(()) => removed.push(account_id.clone()),
+                    // The provider dropped it on its own by now.
+                    Err(_) if watch.expires_at.is_none_or(|at| at <= self.now) => {
+                        removed.push(account_id.clone())
+                    }
+                    Err(failure) => first_failure = first_failure.and(Err(failure)),
+                }
+                continue;
+            }
             let mailbox = self.mailbox(account_id)?.and_then(|m| m.handle);
             let trigger = event
                 .filter(|(handle, _)| mailbox.as_deref() == Some(*handle))
@@ -281,6 +305,7 @@ impl Alerts<'_> {
             }
         }
         if !watches.is_empty() {
+            watches.retain(|account_id, _| !removed.contains(account_id));
             self.save_watches(&watches)?;
         }
         first_failure
@@ -480,21 +505,44 @@ impl Alerts<'_> {
             .unwrap_or(true))
     }
 
-    /// Removes the account's provider watch. `users.stop` ends it for every device, so it is
-    /// called only when the relay says no other device watches the address. What cannot be
-    /// removed now expires at the provider within seven days.
+    /// Removes the account's provider watch. A removal that fails stays listed as
+    /// [`Watch::removing`] and is retried by every run until the watch expires at the provider.
     pub fn unwatch(&self, account_id: &str, sources: &Sources) -> Result<(), WatchFailure> {
         let _gate = watch_gate();
         let mut watches = self.watches()?;
-        let Some(watch) = watches.remove(account_id) else {
+        let Some(watch) = watches.get_mut(account_id) else {
             return Ok(());
         };
+        watch.removing = true;
+        watch.needs_app = false;
+        // Saved first: a process that ends during the request still retries.
         self.save_watches(&watches)?;
         self.publish_extension();
+        let Some(watch) = watches.get_mut(account_id) else {
+            return Ok(());
+        };
+        let outcome = self.remove_at_provider(account_id, watch, sources);
+        if outcome.is_ok() {
+            watches.remove(account_id);
+        }
+        self.save_watches(&watches)?;
+        outcome
+    }
+
+    /// `users.stop` ends a Gmail watch for every device, so it is called only when the relay says
+    /// no other device watches the address.
+    fn remove_at_provider(
+        &self,
+        account_id: &str,
+        watch: &mut Watch,
+        sources: &Sources,
+    ) -> Result<(), WatchFailure> {
         let providers = self.providers(sources);
         match watch.provider {
             Provider::Gmail => {
-                if !self.gmail_shared(account_id)? {
+                // A watch Google never accepted has nothing to stop.
+                if watch.expires_at.is_some() && (watch.sole || !self.gmail_shared(account_id)?) {
+                    watch.sole = true;
                     let token = sources.accounts.token(account_id, Provider::Gmail)?;
                     providers.gmail_stop(&token)?;
                 }
@@ -521,8 +569,11 @@ impl Alerts<'_> {
         }
     }
 
-    /// Keeps the notification extension's credential list equal to the watch list.
-    fn publish_extension(&self) {
+    /// Publishes the alert settings for the native alert code, then keeps the notification
+    /// extension's credential list equal to the watch list.
+    pub(super) fn publish_extension(&self) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        super::rules::publish();
         #[cfg(target_os = "ios")]
         super::extension::publish(self);
     }
@@ -532,6 +583,7 @@ impl Alerts<'_> {
         if host::is_open() {
             report_watch(self.maintain_watches(&Sources::store(), None));
             self.publish_extension();
+            self.maintain_fast(&super::fast::FastSources::store());
         }
     }
 }

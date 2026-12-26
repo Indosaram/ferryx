@@ -241,3 +241,58 @@ fn a_watch_that_starts_waiting_for_the_user_is_announced_once() {
     }
     assert_eq!(posted.get(), 1);
 }
+
+#[test]
+fn a_provider_removal_that_failed_is_retried_until_the_provider_confirmed() {
+    let (relay, _fake) = fake_relay();
+    let (url, graph) = cloud();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    let accounts = Accounts(Provider::Outlook, Cell::new(false));
+    let sources = sources(&accounts, &url);
+    alerts(&phone, &relay, 100).watch("a", &sources, None).expect("created");
+    calls(&graph);
+
+    accounts.1.set(true);
+    assert!(alerts(&phone, &relay, 100).alerts_off("a", &sources).is_ok());
+    assert!(alerts(&phone, &relay, 100).watches().unwrap()["a"].removing);
+    assert!(alerts(&phone, &relay, 100).maintain_watches(&sources, None).is_err());
+    assert!(calls(&graph).is_empty());
+
+    accounts.1.set(false);
+    alerts(&phone, &relay, 100).maintain_watches(&sources, None).expect("removed");
+    assert_eq!(calls(&graph), ["DELETE /subscriptions/sub1"]);
+    assert!(alerts(&phone, &relay, 100).watches().unwrap().is_empty());
+}
+
+#[test]
+fn turning_alerts_off_removes_the_subscription_and_mailbox_and_on_creates_them_again() {
+    let (relay, fake) = fake_relay();
+    let (url, graph) = cloud();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    let accounts = Accounts(Provider::Outlook, Cell::new(false));
+    let sources = sources(&accounts, &url);
+
+    let on = alerts(&phone, &relay, 100).alerts_on("a", &sources, None).expect("on");
+    assert_eq!(on.problem, None);
+    assert_eq!(calls(&graph), ["POST /subscriptions"]);
+    // Saving another preview of a working account asks the provider for nothing.
+    alerts(&phone, &relay, 100).alerts_on("a", &sources, None).expect("kept");
+    assert!(calls(&graph).is_empty());
+
+    alerts(&phone, &relay, 100).alerts_off("a", &sources).expect("off");
+    assert_eq!(calls(&graph), ["DELETE /subscriptions/sub1"]);
+    assert_eq!(requests(&fake, "DELETE", "/mailboxes/handle1").len(), 1);
+    assert!(alerts(&phone, &relay, 100).watches().unwrap().is_empty());
+    assert!(alerts(&phone, &relay, 100).mailbox("a").unwrap().is_none());
+
+    // The last mailbox took the registration with it: the relay's nonce comes first.
+    let first = alerts(&phone, &relay, 100).alerts_on("a", &sources, None).expect("on again");
+    assert_eq!(first.problem.as_deref(), Some("NOT_REGISTERED"));
+    alerts(&phone, &relay, 100).confirm("nonce").expect("confirm");
+    let again = alerts(&phone, &relay, 100).alerts_on("a", &sources, None).expect("registered");
+    assert_eq!(again.problem, None);
+    assert_eq!(calls(&graph), ["POST /subscriptions"]);
+    assert_eq!(requests(&fake, "POST", "/mailboxes").len(), 2);
+}

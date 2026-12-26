@@ -394,6 +394,7 @@ describe("ios patches", () => {
     expect(out).toContain("        ITSAppUsesNonExemptEncryption: false\n");
     // The call surface records audio; without the purpose string iOS kills the app on first record.
     expect(out).toContain("        NSMicrophoneUsageDescription: Talk to the supervisor by voice.\n");
+    expect(out).toContain("        NSCameraUsageDescription: Scan the recovery code of mail sync.\n");
     expect(out).not.toContain("DEVELOPMENT_TEAM: undefined");
   });
 

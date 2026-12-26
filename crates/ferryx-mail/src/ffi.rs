@@ -244,6 +244,7 @@ pub type MahoMailNewMailCallback = Option<
         message_id: *const c_char,
         sender: *const c_char,
         subject: *const c_char,
+        category: *const c_char,
         cursor: u64,
         epoch: u64,
     ),
@@ -262,6 +263,7 @@ type NewMailCallback = unsafe extern "C" fn(
     message_id: *const c_char,
     sender: *const c_char,
     subject: *const c_char,
+    category: *const c_char,
     cursor: u64,
     epoch: u64,
 );
@@ -477,6 +479,7 @@ pub fn emit_new_mail_event(
     message_id: &str,
     sender: &str,
     subject: &str,
+    category: &str,
     cursor: u64,
     epoch: u64,
 ) {
@@ -486,6 +489,7 @@ pub fn emit_new_mail_event(
         let message_id = safe_c_string(message_id);
         let sender = safe_c_string(sender);
         let subject = safe_c_string(subject);
+        let category = safe_c_string(category);
         unsafe {
             callback(
                 account_id.as_ptr(),
@@ -493,6 +497,7 @@ pub fn emit_new_mail_event(
                 message_id.as_ptr(),
                 sender.as_ptr(),
                 subject.as_ptr(),
+                category.as_ptr(),
                 cursor,
                 epoch,
             );

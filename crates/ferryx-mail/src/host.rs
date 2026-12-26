@@ -208,6 +208,7 @@ pub fn start_workers() -> Result<()> {
     if !crate::ffi::MahoMailStartAllAccountSync() {
         log::error!("mail sync did not start for the stored accounts");
     }
+    crate::decision_sync::start(ctx);
     Ok(())
 }
 
@@ -218,6 +219,7 @@ pub fn stop_workers() {
     STOPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     state::registry().stop_all_sync();
     state::registry().stop_all_backfill();
+    crate::decision_sync::stop();
     crate::ffi::organize_api::stop_scheduler_for_host();
 }
 
@@ -547,6 +549,7 @@ unsafe extern "C" fn on_new_mail(
     message_id: *const c_char,
     sender: *const c_char,
     subject: *const c_char,
+    category: *const c_char,
     cursor: u64,
     epoch: u64,
 ) {
@@ -556,6 +559,7 @@ unsafe extern "C" fn on_new_mail(
         message_id: text(message_id),
         sender: text(sender),
         subject: text(subject),
+        category: text(category),
         cursor,
         epoch,
     });
@@ -573,6 +577,7 @@ mod tests {
             message_id: "m".into(),
             sender: "s".into(),
             subject: "t".into(),
+            category: "personal".into(),
             cursor: 3,
             epoch: 9,
         })

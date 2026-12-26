@@ -40,7 +40,10 @@ pub fn run() {
     // Before the app finishes launching; `setup` can run later than that with scenes.
     #[cfg(target_os = "ios")]
     push::ios::register_refresh_task();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(mobile)]
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(mail::inbound::plugin())
         .manage(std::sync::Arc::clone(&mail))
@@ -134,7 +137,12 @@ pub fn run() {
             mail::delivery::cmd_mail_alerts_delivery,
             mail::oauth::cmd_mail_oauth_take_failure,
             push::cmd_mail_push_enable,
-            mail::alerts::cmd_mail_alerts_status
+            mail::alerts::cmd_mail_alerts_status,
+            mail::alerts::settings::cmd_mail_alert_overview,
+            mail::alerts::settings::cmd_mail_alert_set,
+            mail::alerts::settings::cmd_mail_alert_computer,
+            mail::alerts::fast::cmd_mail_alert_fast,
+            mail::alerts::system::cmd_mail_alert_open_settings
         ])
         .setup(move |app| {
             apns::remember_app(app.handle().clone());

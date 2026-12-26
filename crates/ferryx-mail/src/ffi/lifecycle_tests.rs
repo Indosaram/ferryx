@@ -58,8 +58,8 @@ use ferryx_mail_core::models::account::{CreateAccountRequest, Encryption};
 use std::sync::{Mutex, OnceLock};
 
 static EVENT_LOG: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
-/// One captured new-mail callback: five string fields plus two counters.
-type NewMailEntry = (String, String, String, String, String, u64, u64);
+/// One captured new-mail callback: six string fields plus two counters.
+type NewMailEntry = (String, String, String, String, String, String, u64, u64);
 
 static NEW_MAIL_LOG: OnceLock<Mutex<Vec<NewMailEntry>>> = OnceLock::new();
 
@@ -85,6 +85,7 @@ unsafe extern "C" fn test_new_mail_cb(
     message_id: *const std::os::raw::c_char,
     sender: *const std::os::raw::c_char,
     subject: *const std::os::raw::c_char,
+    category: *const std::os::raw::c_char,
     cursor: u64,
     epoch: u64,
 ) {
@@ -103,6 +104,7 @@ unsafe extern "C" fn test_new_mail_cb(
             read(message_id),
             read(sender),
             read(subject),
+            read(category),
             cursor,
             epoch,
         ));
@@ -131,6 +133,7 @@ fn accounts_changed_event_emission_and_reconnect() {
         "thread-7",
         "Sender",
         "Subject",
+        "personal",
         7,
         1234,
     );
@@ -142,6 +145,7 @@ fn accounts_changed_event_emission_and_reconnect() {
             "thread-7".to_string(),
             "Sender".to_string(),
             "Subject".to_string(),
+            "personal".to_string(),
             7,
             1234,
         )],

@@ -52,6 +52,7 @@ export function patchProjectYml(source, team, profileName, identity) {
     .replace(/^ *TARGETED_DEVICE_FAMILY: "(?:1|1,2)"\n/gm, "")
     .replace(/^ *ITSAppUsesNonExemptEncryption: false\n/gm, "")
     .replace(/^ *NSMicrophoneUsageDescription: .*\n/gm, "")
+    .replace(/^ *NSCameraUsageDescription: .*\n/gm, "")
     .replace(/^ *CODE_SIGN_STYLE: Manual\n/gm, "")
     .replace(/^ *PROVISIONING_PROFILE_SPECIFIER: .*\n/gm, "")
     .replace(/^ *CODE_SIGN_IDENTITY: .*\n/gm, "");
@@ -78,7 +79,7 @@ export function patchProjectYml(source, team, profileName, identity) {
   s = replaceRequired(
     s,
     /(\n        LSRequiresIPhoneOS: true\n)/,
-    "$1        ITSAppUsesNonExemptEncryption: false\n        NSMicrophoneUsageDescription: Talk to the supervisor by voice.\n",
+    "$1        ITSAppUsesNonExemptEncryption: false\n        NSMicrophoneUsageDescription: Talk to the supervisor by voice.\n        NSCameraUsageDescription: Scan the recovery code of mail sync.\n",
     "Info.plist properties",
   );
   return replaceRequired(s, /(\n      - path: LaunchScreen\.storyboard\n)/, "$1      - path: PrivacyInfo.xcprivacy\n        buildPhase: resources\n      - path: MailStrings\n", "target sources");

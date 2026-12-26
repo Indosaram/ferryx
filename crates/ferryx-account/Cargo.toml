@@ -15,6 +15,7 @@ test-support = ["dep:tempfile"]
 
 [dependencies]
 ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-mail-proto = { path = "../ferryx-mail-proto" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"

@@ -138,6 +138,34 @@ pub fn remove_host_watcher(
     })
 }
 
+/// Whether the capability belongs to the watcher of this mailbox. Writes nothing, so callers
+/// can authenticate before they spend the mailbox's rate limit.
+pub fn verify_host_capability(
+    dir: &Path,
+    mailbox_handle: &str,
+    capability_hash: &[u8; 32],
+) -> Result<(), ApiError> {
+    lease_read(dir, |conn| {
+        if !tables_ready(conn)? {
+            return Err(unavailable());
+        }
+        let stored: Vec<u8> = conn
+            .query_row(
+                "SELECT capability_hash FROM mail_alert_host_watchers WHERE mailbox_handle = ?1",
+                params![mailbox_handle],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err("failed to query host capability"))?
+            .ok_or_else(revoked)?;
+        if ferryx_foundation::util::constant_time_eq(&stored, capability_hash) {
+            Ok(())
+        } else {
+            Err(revoked())
+        }
+    })
+}
+
 /// Authenticates the watching computer and records that it is alive. Returns the new state
 /// number when this brought a lost watcher back.
 pub fn host_seen(

@@ -6,6 +6,7 @@ import type {
   MailTransport,
 } from "../mail/shellTransport";
 import type { MailErrorInfo } from "../mail/app/mail_errors";
+import type { MailAlertWatcher } from "../mail/mailAlerts";
 import { remoteFetch, remoteFetchE2E, remoteOpenSocket } from "./relayE2E";
 
 export interface RemoteMailTransportOptions {
@@ -79,7 +80,9 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
  * WebSocket event feed through the owner's remote gateway (E2E Noise IK over relay, or direct
  * authenticated owner connection).
  */
-export function createRemoteMailTransport(options: RemoteMailTransportOptions): MailTransport {
+export function createRemoteMailTransport(
+  options: RemoteMailTransportOptions,
+): MailTransport & { readonly alertWatcher: MailAlertWatcher } {
   const { baseUrl, token, requireE2E } = options;
   const doFetch = requireE2E ? remoteFetchE2E : remoteFetch;
 
@@ -97,8 +100,30 @@ export function createRemoteMailTransport(options: RemoteMailTransportOptions): 
     return await response.blob();
   };
 
+  const alertWatcher: MailAlertWatcher = {
+    async watch(request) {
+      const response = await doFetch(baseUrl, "/api/v1/mail/watcher", {
+        method: "PUT",
+        headers: authHeaders(token, true),
+        body: JSON.stringify(request),
+      });
+      if (response.ok) return null;
+      // A computer without the route predates mail watching.
+      if (response.status === 404) return "MAIL_WATCHER_UNSUPPORTED";
+      return (await parseErrorResponse(response)).error.code;
+    },
+    async unwatch(mailboxHandle) {
+      const response = await doFetch(baseUrl, `/api/v1/mail/watcher/${encodeURIComponent(mailboxHandle)}`, {
+        method: "DELETE",
+        headers: authHeaders(token),
+      });
+      if (!response.ok) throw new Error((await parseErrorResponse(response)).message);
+    },
+  };
+
   return {
     kind: "remote",
+    alertWatcher,
 
     async call(method: string, args: readonly unknown[]): Promise<MailHandlerResult> {
       try {

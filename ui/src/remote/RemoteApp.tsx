@@ -9596,6 +9596,7 @@ export const RemoteHostConnection: React.FC<{
           key: `paired:${previewMachineId ?? hostId}`,
           label: (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : activeHost?.name?.trim()) || mailLabels.computer,
           transport: remoteMailTransport,
+          alertWatcher: remoteMailTransport.alertWatcher,
           takesSchedules: chatGateway?.capabilities.includes(SCHEDULE_HANDOFF_CAPABILITY) === true,
         }
         : null}

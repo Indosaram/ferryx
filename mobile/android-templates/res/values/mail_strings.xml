@@ -6,4 +6,5 @@
     <string name="mail_checking">Checking mail</string>
     <string name="mail_no_subject">(No subject)</string>
     <string name="mail_attention_body">Open Ferryx to check mail alerts</string>
+    <string name="mail_new_body">You have new mail</string>
 </resources>

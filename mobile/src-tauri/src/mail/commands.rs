@@ -228,6 +228,9 @@ impl MailHost {
                 super::alerts::account_removed(&self, &account_id);
                 super::delivery::reconcile_periodic(&self);
             }
+            if method == "UpdateAccount" {
+                super::alerts::account_changed(&self);
+            }
             Ok(result)
         })
         .await
@@ -300,13 +303,26 @@ pub fn on_foreground<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Ok(platform) = host.platform() {
         super::alerts::spawn_run(platform, super::alerts::foreground_reason());
     }
-    if host.lifecycle.foreground() {
-        tauri::async_runtime::spawn_blocking(move || {
+    let restart = host.lifecycle.foreground();
+    tauri::async_runtime::spawn_blocking(move || {
+        if restart {
             if let Err(error) = host.lifecycle.start_if_foreground() {
                 eprintln!("mail workers did not restart: {error}");
             }
-        });
-    }
+        }
+        // A sync may have turned an account's alerts off since the app was last in front.
+        if ferryx_mail::host::is_open() {
+            if let Ok(platform) = host.platform() {
+                let alerts = super::alerts::Alerts::new(
+                    platform.as_ref(),
+                    super::alerts::Relay::from_build(),
+                );
+                if let Err(error) = super::alerts::settings::follow_synced_rules(&alerts) {
+                    eprintln!("synced alert settings were not applied: {}", error.code);
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]

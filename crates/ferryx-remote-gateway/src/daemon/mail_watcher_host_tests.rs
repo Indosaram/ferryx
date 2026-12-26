@@ -110,6 +110,7 @@ fn new_mail(account_id: &str) -> MailEvent {
         message_id: "<1@x>".into(),
         sender: "Kim".into(),
         subject: "Quarterly numbers".into(),
+        category: "newsletter".into(),
         cursor: 1,
         epoch: 1,
     }
@@ -126,9 +127,19 @@ fn only_an_encrypted_relay_and_a_known_account_are_accepted() {
     assert_eq!(account_for_email(accounts, "other@example.com"), None);
 }
 
+fn synced(connected: bool) -> MailEvent {
+    MailEvent::Connection {
+        account_id: "host-account".into(),
+        connected,
+    }
+}
+
 #[tokio::test]
 async fn check_ins_keep_their_interval_and_stop_without_the_account() {
     let mut f = fixture().await;
+    f.watcher.tick(1_000, &f.accounts).await;
+    assert!(paths(&f.relay).is_empty(), "no sync has succeeded yet");
+    f.watcher.on_event(synced(true), 1_000).await;
     f.watcher.tick(1_000, &f.accounts).await;
     f.watcher.tick(1_000 + CHECKIN_INTERVAL_SECS - 1, &f.accounts).await;
     assert_eq!(paths(&f.relay), ["/api/mail/v1/host-watch/handle1/checkin"]);
@@ -136,22 +147,52 @@ async fn check_ins_keep_their_interval_and_stop_without_the_account() {
     assert_eq!(paths(&f.relay).len(), 2);
     f.watcher.tick(1_000 + 3 * CHECKIN_INTERVAL_SECS, &HashSet::new()).await;
     f.watcher
-        .on_event(MailEvent::AuthRequired {
-            account_id: "host-account".into(),
-            provider: "gmail".into(),
-            reason: "revoked".into(),
-        })
+        .on_event(
+            MailEvent::AuthRequired {
+                account_id: "host-account".into(),
+                provider: "gmail".into(),
+                reason: "revoked".into(),
+            },
+            1_000,
+        )
         .await;
     f.watcher.tick(1_000 + 4 * CHECKIN_INTERVAL_SECS, &f.accounts).await;
     assert_eq!(paths(&f.relay).len(), 2, "a computer that cannot watch is silent");
 }
 
 #[tokio::test]
+async fn a_computer_whose_sync_failed_or_stopped_does_not_check_in() {
+    let failures = [
+        synced(false),
+        MailEvent::Sync {
+            account_id: "host-account".into(),
+            state: "error".into(),
+            error: Some("parse".into()),
+        },
+    ];
+    for failure in failures {
+        let mut f = fixture().await;
+        f.watcher.on_event(synced(true), 1_000).await;
+        f.watcher.on_event(failure, 1_001).await;
+        f.watcher.tick(1_002, &f.accounts).await;
+        assert!(paths(&f.relay).is_empty());
+    }
+
+    let mut f = fixture().await;
+    f.watcher.on_event(synced(true), 1_000).await;
+    f.watcher.tick(1_000 + MAX_SYNC_SILENCE_SECS + 1, &f.accounts).await;
+    assert!(paths(&f.relay).is_empty(), "a silent sync worker is not healthy");
+    f.watcher.on_event(synced(true), 10_000).await;
+    f.watcher.tick(10_000, &f.accounts).await;
+    assert_eq!(paths(&f.relay).len(), 1);
+}
+
+#[tokio::test]
 async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
     let mut f = fixture().await;
-    f.watcher.on_event(new_mail("another-account")).await;
+    f.watcher.on_event(new_mail("another-account"), 1_000).await;
     assert!(paths(&f.relay).is_empty());
-    f.watcher.on_event(new_mail("host-account")).await;
+    f.watcher.on_event(new_mail("host-account"), 1_000).await;
 
     let requests = f.relay.requests.lock().unwrap();
     let (path, headers, body) = &requests[0];
@@ -166,6 +207,8 @@ async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
     let plain = crate::remote::push_seal::unseal_push_envelope(&KEY, &envelope).unwrap();
     let plain: serde_json::Value = serde_json::from_slice(&plain).unwrap();
     assert_eq!(plain["title"], "Kim");
+    assert_eq!(plain["category"], "newsletter");
+    assert_eq!(plain["account"], "a");
     assert_eq!(plain["body"], "Quarterly numbers");
     // Pinned by the phone's `the_key_matches_the_extension`.
     assert_eq!(
@@ -178,14 +221,15 @@ async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
 async fn revocation_and_unpairing_forget_the_selection() {
     let mut f = fixture().await;
     f.relay.revoked.store(true, Ordering::SeqCst);
+    f.watcher.on_event(synced(true), 1_000).await;
     f.watcher.tick(1_000, &f.accounts).await;
     assert!(load(&f.path).unwrap().is_empty());
-    f.watcher.on_event(new_mail("host-account")).await;
+    f.watcher.on_event(new_mail("host-account"), 1_000).await;
     assert_eq!(paths(&f.relay).len(), 1);
 
     let mut f = fixture().await;
     f.phones.unpaired.store(true, Ordering::SeqCst);
-    f.watcher.on_event(new_mail("host-account")).await;
+    f.watcher.on_event(new_mail("host-account"), 1_000).await;
     f.watcher.tick(1_000, &f.accounts).await;
     assert!(paths(&f.relay).is_empty());
     assert!(load(&f.path).unwrap().is_empty());

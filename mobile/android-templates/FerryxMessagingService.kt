@@ -173,9 +173,17 @@ class FerryxMessagingService : FirebaseMessagingService() {
             DecodedAlertFields("Ferryx", "You have a new update. Open Ferryx to view.", "", "")
         }
         // A watching computer's new-mail alert shares the announced ledger of the phone's sync.
-        val mailKey = runCatching { JSONObject(plaintextJson).optString("mail_key") }.getOrDefault("")
-        if (mailKey.isNotBlank()) {
-            MailNoticeBridge.showNew(this, mailKey, decoded.title, decoded.body)
+        val mail = runCatching { JSONObject(plaintextJson) }.getOrNull()
+        val mailKey = mail?.optString("mail_key").orEmpty()
+        if (mail != null && MailPolicy.isMailAlert(mailKey)) {
+            MailNoticeBridge.showSealed(
+                this,
+                mailKey,
+                mail.optString("account"),
+                mail.optString("category"),
+                decoded.title,
+                mail.optString("body"),
+            )
             return
         }
         val autoMessaging = isSupervisorOrDecisionAlert(

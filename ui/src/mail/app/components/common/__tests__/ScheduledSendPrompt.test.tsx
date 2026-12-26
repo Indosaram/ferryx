@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getMailTransport, setMailTransport, type MailTransport } from "../../../../shellTransport";
-import { captureScheduledLink, takeScheduledTap } from "../../../scheduled_link";
+import { captureMailLink, takeScheduledTap } from "../../../scheduled_link";
 import { announceScheduleChanged, scheduleMode } from "../../../scheduled_confirm";
 import type { SendLaterItem } from "../../../types";
 import { ScheduledSendPrompt } from "../ScheduledSendPrompt";
@@ -104,7 +104,7 @@ describe("ScheduledSendPrompt", () => {
 
   it("opens the tapped message first", async () => {
     api.listScheduledSends.mockResolvedValue([row("s1", "2026-09-05T10:00:00Z"), row("s2", "2026-09-05T11:00:00Z")]);
-    expect(captureScheduledLink("/?panel=mail&scheduled=s2")).toBe(true);
+    expect(captureMailLink("/?panel=mail&scheduled=s2")).toBe(true);
     await mount();
     expect(screen.getByText("body s2")).toBeInTheDocument();
   });

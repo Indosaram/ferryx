@@ -9,15 +9,19 @@ mod client;
 #[cfg(test)]
 mod tests;
 pub mod extension;
+pub mod fast;
 pub mod hosts;
+pub mod rules;
+pub mod settings;
+pub mod system;
 pub mod watches;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -41,6 +45,10 @@ const CHALLENGE_TTL_SECS: u64 = 600;
 /// Serializes every read-modify-write of the state file, including the requests that lead to one.
 /// Plain reads need no gate: the file is replaced atomically.
 static GATE: Mutex<()> = Mutex::new(());
+/// Woken, under [`GATE`], when the relay confirmed a registration.
+static CONFIRMED: Condvar = Condvar::new();
+/// How long a user action waits for the registration nonce to arrive by push.
+const CONFIRM_WAIT: Duration = Duration::from_secs(20);
 /// An attention notice was tapped and no run has taken it yet.
 static ATTENTION_TAPPED: AtomicBool = AtomicBool::new(false);
 
@@ -169,6 +177,12 @@ struct State {
     /// Mailboxes whose computer still has to be revoked at the relay.
     host_removals: Vec<String>,
     last_error: Option<String>,
+    /// Fast alerts by account ID: the consent record and the switch.
+    fast: BTreeMap<String, fast::Fast>,
+    /// The iPhone notification slot (and relay collapse ID) of each account, by account ID.
+    slots: BTreeMap<String, String>,
+    /// The version of the last sealed upload; each one is higher.
+    envelope_version: u64,
 }
 
 impl State {
@@ -183,6 +197,8 @@ impl State {
         let Some(mailbox) = self.mailboxes.remove(account_id) else {
             return;
         };
+        // Deleting the mailbox revokes its computer too.
+        self.hosts.remove(account_id);
         self.force |= mailbox.fast;
         self.deletions.push(Deletion {
             account_id: account_id.to_string(),
@@ -234,6 +250,7 @@ pub struct Alerts<'a> {
     relay: Relay,
     now: u64,
     deadline: Option<Instant>,
+    confirm_wait: Duration,
 }
 
 impl<'a> Alerts<'a> {
@@ -246,7 +263,14 @@ impl<'a> Alerts<'a> {
             relay,
             now,
             deadline: None,
+            confirm_wait: Duration::ZERO,
         }
+    }
+
+    /// For a user action: [`Self::register_first`] waits this long for the pushed nonce.
+    pub fn waiting(mut self, wait: Duration) -> Self {
+        self.confirm_wait = wait;
+        self
     }
 
     /// Ends every request by `deadline`.
@@ -360,6 +384,33 @@ impl<'a> Alerts<'a> {
             self.save(&state)?;
         }
         self.run(Reason::Foreground)
+    }
+
+    /// Registers this installation before a mailbox is needed (deleting the last one
+    /// unregistered it) and waits for the relay's nonce. Holds no lock while it waits.
+    pub fn register_first(&self) -> Result<(), AlertsError> {
+        let gate = gate();
+        let mut state = self.open()?;
+        state.wanted = true;
+        state.unregister_due = false;
+        self.save(&state)?;
+        let sent = self.register(&mut state);
+        self.save(&state)?;
+        sent?;
+        let confirmed = || self.load().is_ok_and(|s| s.is_some_and(|s| s.confirmed));
+        // Without a push token no nonce can arrive.
+        if !confirmed() && self.tokens()?.load().is_some() {
+            drop(
+                CONFIRMED
+                    .wait_timeout_while(gate, self.confirm_wait, |_| !confirmed())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+        if confirmed() {
+            Ok(())
+        } else {
+            Err(AlertsError::NotRegistered)
+        }
     }
 
     /// Everything that is due: registration, queued deletions, check-in and unregistration.
@@ -487,6 +538,7 @@ impl<'a> Alerts<'a> {
         state.last_checkin = Some(self.now);
         state.last_error = None;
         self.save(&state)?;
+        CONFIRMED.notify_all();
         self.flush_deletions(&mut state)
     }
 
@@ -628,13 +680,23 @@ impl<'a> Alerts<'a> {
             }
             None => {}
         }
+        let collapse_id = fast::slot(&mut state, account_id);
+        // An earlier mailbox of this account whose handle was never learnt is found by the same
+        // ID: it is deleted before another one can carry it.
+        if state
+            .deletions
+            .iter()
+            .any(|d| d.handle.is_none() && d.collapse_id == collapse_id)
+        {
+            self.flush_deletions(&mut state)?;
+        }
         let mut entry = state
             .mailboxes
             .get(account_id)
             .cloned()
             .unwrap_or_else(|| PhoneMailbox {
                 handle: None,
-                collapse_id: client::random_id(),
+                collapse_id,
                 fast,
                 watch_state: None,
                 watch_state_num: 0,
@@ -735,17 +797,23 @@ impl<'a> Alerts<'a> {
         accounts: impl FnOnce() -> Result<Vec<String>, AlertsError>,
     ) -> Result<(), AlertsError> {
         let _gate = gate();
-        let Some(mut state) = self.load()?.filter(|state| !state.mailboxes.is_empty()) else {
+        let Some(mut state) = self
+            .load()?
+            .filter(|state| !state.mailboxes.is_empty() || !state.slots.is_empty())
+        else {
             return Ok(());
         };
         let accounts = accounts()?;
+        let known = state.slots.len();
+        state.slots.retain(|id, _| accounts.contains(id));
+        state.fast.retain(|id, _| accounts.contains(id));
         let removed: Vec<String> = state
             .mailboxes
             .keys()
             .filter(|id| !accounts.contains(id))
             .cloned()
             .collect();
-        if removed.is_empty() {
+        if removed.is_empty() && state.slots.len() == known {
             return Ok(());
         }
         for account_id in removed {
@@ -848,7 +916,18 @@ fn spawn(
 /// account ([`Alerts::reconcile_accounts`]).
 pub(crate) fn account_removed(mail: &MailHost, account_id: &str) {
     let account_id = account_id.to_string();
-    removed(mail, move |alerts| alerts.delete_mailbox(&account_id));
+    removed(mail, move |alerts| {
+        alerts.forget_fast(&account_id)?;
+        alerts.delete_mailbox(&account_id)
+    });
+}
+
+/// An account was edited: a changed password is uploaded again while fast alerts are on.
+pub(crate) fn account_changed(mail: &MailHost) {
+    removed(mail, |alerts| {
+        alerts.maintain_if_open();
+        Ok(())
+    });
 }
 
 /// The mail store was reset, which removed every account.
@@ -860,6 +939,7 @@ pub(crate) fn all_accounts_removed(mail: &MailHost) {
     });
 }
 
+/// Runs `work` for a change of the stored accounts on its own thread.
 fn removed(
     mail: &MailHost,
     work: impl FnOnce(&Alerts) -> Result<(), AlertsError> + Send + 'static,
@@ -905,6 +985,7 @@ pub(crate) fn foreground_reason() -> Reason {
 /// The nonce handler of the signal registry.
 pub(crate) fn register_handlers(router: &Router) {
     register_nonce_handler(router, Relay::from_build());
+    fast::register_handler(router, Relay::from_build());
 }
 
 fn register_nonce_handler(router: &Router, relay: Relay) {
@@ -968,6 +1049,11 @@ pub(crate) fn after_hook(
         );
     }
     watches::after_hook(platform, signal, deadline);
+    if ferryx_mail::host::is_open() {
+        Alerts::new(platform, Relay::from_build())
+            .until(deadline)
+            .maintain_fast(&fast::FastSources::store());
+    }
 }
 
 /// Whether alerts work on this phone, for the settings screens.

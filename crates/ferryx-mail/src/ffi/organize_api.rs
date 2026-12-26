@@ -68,6 +68,8 @@ fn map_email_summary(row: &rusqlite::Row) -> rusqlite::Result<EmailSummary> {
     })
 }
 
+use crate::decision_sync::journal::Stamp;
+
 // ==========================================
 // Snooze Commands
 // ==========================================
@@ -96,6 +98,7 @@ pub extern "C" fn MahoMailSnoozeEmail(
                     "UPDATE emails SET snoozed_until = ?1 WHERE id = ?2",
                     params![snooze_until, email_id],
                 )?;
+                crate::decision_sync::journal::snooze(&conn, &email_id, Stamp::Now)?;
                 Ok("{}".to_string())
             })
         })
@@ -122,6 +125,7 @@ pub extern "C" fn MahoMailUnsnoozeEmail(
                     "UPDATE emails SET snoozed_until = NULL WHERE id = ?1",
                     params![email_id],
                 )?;
+                crate::decision_sync::journal::snooze(&conn, &email_id, Stamp::Now)?;
                 Ok("{}".to_string())
             })
         })
@@ -205,6 +209,7 @@ pub extern "C" fn MahoMailSetReminder(
                     "UPDATE emails SET reminder_at = ?1 WHERE id = ?2",
                     params![reminder_at, email_id],
                 )?;
+                crate::decision_sync::journal::reminder(&conn, &email_id, Stamp::Now)?;
                 Ok("{}".to_string())
             })
         })
@@ -231,6 +236,7 @@ pub extern "C" fn MahoMailClearReminder(
                     "UPDATE emails SET reminder_at = NULL WHERE id = ?1",
                     params![email_id],
                 )?;
+                crate::decision_sync::journal::reminder(&conn, &email_id, Stamp::Now)?;
                 Ok("{}".to_string())
             })
         })
@@ -427,6 +433,7 @@ pub extern "C" fn MahoMailMuteThread(
                     "INSERT OR IGNORE INTO muted_threads (id, account_id, thread_id) VALUES (?1, ?2, ?3)",
                     params![id, account_id, message_id],
                 )?;
+                crate::decision_sync::journal::mute(&conn, &account_id, &message_id, Stamp::Now)?;
                 Ok("{}".to_string())
             })
         })
@@ -457,6 +464,7 @@ pub extern "C" fn MahoMailUnmuteThread(
                     "DELETE FROM muted_threads WHERE account_id = ?1 AND thread_id = ?2",
                     params![account_id, message_id],
                 )?;
+                crate::decision_sync::journal::mute(&conn, &account_id, &message_id, Stamp::Now)?;
                 Ok("{}".to_string())
             })
         })
@@ -804,6 +812,8 @@ pub extern "C" fn MahoMailCreateMailRule(
                     ],
                 )?;
 
+                crate::decision_sync::journal::rule(&conn, &id, false, Stamp::Now)?;
+
                 let created = conn.query_row(
                     "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at, revision
                      FROM mail_rules WHERE id = ?1",
@@ -897,6 +907,7 @@ pub extern "C" fn MahoMailUpdateMailRule(
                         .map(|v| v as &dyn rusqlite::types::ToSql)
                         .collect();
                     conn.execute(&sql, params_refs.as_slice())?;
+                    crate::decision_sync::journal::rule(&conn, &rule.id, false, Stamp::Now)?;
                 }
 
                 let updated = conn.query_row(
@@ -927,6 +938,7 @@ pub extern "C" fn MahoMailDeleteMailRule(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                crate::decision_sync::journal::rule(&conn, &rule_id, true, Stamp::Now)?;
                 conn.execute("DELETE FROM mail_rules WHERE id = ?1", params![rule_id])?;
                 Ok("{}".to_string())
             })
@@ -992,6 +1004,7 @@ pub extern "C" fn MahoMailReorderMailRules(
                         "UPDATE mail_rules SET priority = ?1, updated_at = datetime('now') WHERE id = ?2 AND account_id = ?3",
                         params![idx as i64, rule_id, account_id],
                     )?;
+                    crate::decision_sync::journal::rule(&tx, rule_id, false, Stamp::Now)?;
                 }
                 tx.commit()?;
                 Ok("{}".to_string())

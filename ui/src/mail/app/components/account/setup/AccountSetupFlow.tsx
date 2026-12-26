@@ -8,6 +8,9 @@ import { ProviderStep } from './ProviderStep';
 import { ExchangeSetup } from './ExchangeSetup';
 import { TranslationSetupStep } from './TranslationSetupStep';
 import { MicrosoftGraphSwitch } from '../MicrosoftGraphSwitch';
+import type { MailAlertsApi } from '../../../../mailAlerts';
+import { FastAlertsOffer } from '../../../../settings/fast_alerts_offer';
+import { getMailTransport, type MailTransport } from '../../../../shellTransport';
 
 import {
   isOAuthProvider,
@@ -30,6 +33,8 @@ export function AccountSetupFlow({ onComplete, onAccountCreated }: AccountSetupF
   const [step, setStep] = useState<SetupStep | 'exchange'>('provider');
   const [selectedProvider, setSelectedProvider] = useState<ProviderId | null>(null);
   const [accountId, setAccountId] = useState<string | null>(null);
+  // Only the phone's transport offers alerts.
+  const [alerts] = useState(() => (getMailTransport() as MailTransport & { readonly alerts?: MailAlertsApi }).alerts);
 
   const steps = [
     {
@@ -120,6 +125,7 @@ export function AccountSetupFlow({ onComplete, onAccountCreated }: AccountSetupF
 
       <div>
         {selectedProvider === 'outlook' && accountId && <MicrosoftGraphSwitch accountId={accountId} />}
+        {alerts && accountId && (step === 'translation' || step === 'success') && <FastAlertsOffer api={alerts} accountId={accountId} />}
         {step === 'provider' && <ProviderStep onSelect={handleProviderSelect} onExchange={() => setStep('exchange')} />}
         {step === 'exchange' && <ExchangeSetup onBack={handleBack} onSuccess={handleSuccess} />}
         {step === 'oauth' && selectedProvider && isOAuthProvider(selectedProvider) && (

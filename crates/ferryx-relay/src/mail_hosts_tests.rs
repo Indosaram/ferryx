@@ -303,6 +303,20 @@ async fn a_revoked_or_wrong_capability_delivers_nothing() {
 }
 
 #[tokio::test]
+async fn a_stranger_cannot_spend_a_mailbox_rate_limit() {
+    let fixture = Fixture::new().await;
+    let handle = fixture.mailbox(None);
+    fixture.select_at(&handle, now_secs()).unwrap();
+    // More than the mailbox's 60 per minute.
+    for _ in 0..70 {
+        let (status, _) = fixture.host(&handle, "checkin", "another-capability", "").await;
+        assert_eq!(status, 401);
+    }
+    let (status, _) = fixture.host(&handle, "checkin", CAPABILITY, "").await;
+    assert_eq!(status, 204);
+}
+
+#[tokio::test]
 async fn a_computer_silent_for_45_minutes_is_lost_once_and_resumes() {
     let fixture = Fixture::new().await;
     let handle = fixture.mailbox(None);

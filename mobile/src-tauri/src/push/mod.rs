@@ -47,6 +47,16 @@ pub trait Syncer: Send + Sync {
 
     /// Runs `work` with the platform of this process; the default has none.
     fn with_platform(&self, _work: &mut dyn FnMut(&dyn MailPlatform)) {}
+
+    /// [`Self::sync_all`] for a watched mailbox; also whether `account_id` itself was synced.
+    fn sync_watched(&self, _account_id: Option<&str>, deadline: Instant) -> (HookOutcome, bool) {
+        let outcome = self.sync_all(deadline);
+        let failed = matches!(outcome, HookOutcome::Failed | HookOutcome::TimedOut);
+        (outcome, !failed)
+    }
+
+    /// Says mail arrived without naming it, where the platform does not already (Android).
+    fn post_fallback(&self, _account_id: &str) {}
 }
 
 pub type Handler = Arc<dyn Fn(&MailSignal, &dyn Syncer, Instant) -> HookOutcome + Send + Sync>;

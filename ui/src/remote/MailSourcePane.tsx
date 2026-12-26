@@ -4,6 +4,7 @@ import { cn } from "../lib/cn";
 import { MailSourceProvider } from "../mail/MailSourceProvider";
 import { ScheduleComputerContext } from "../mail/app/schedule_handoff";
 import type { MailTransport } from "../mail/shellTransport";
+import { AlertComputerContext, type MailAlertWatcher } from "../mail/mailAlerts";
 import { RemoteMailSurface, remoteMailLabels, type RemoteMailSurfaceProps } from "./RemoteMailSurface";
 import type { LocalMail } from "./useLocalMail";
 
@@ -16,6 +17,8 @@ export interface PairedMailSource {
   readonly transport: MailTransport;
   /** It advertises `mailScheduleHandoffV1`: this phone's scheduled mail can move there. */
   readonly takesSchedules?: boolean;
+  /** It can watch this phone's accounts for alerts. */
+  readonly alertWatcher?: MailAlertWatcher;
 }
 
 export interface MailSourcePaneProps extends Omit<RemoteMailSurfaceProps, "reconnecting"> {
@@ -32,10 +35,14 @@ export function MailSourcePane({ local, paired, selected, onSelect, pairedReconn
   const labels = remoteMailLabels();
   const source: MailSourceKind = !local.transport ? "paired" : !paired ? "local" : selected;
   // `paired` is a new object every render; the handoff views reload when this value changes.
-  const { key, label, transport, takesSchedules } = paired ?? {};
+  const { key, label, transport, takesSchedules, alertWatcher } = paired ?? {};
   const scheduleComputer = useMemo(
     () => (takesSchedules && key && label && transport ? { key, label, transport } : null),
     [key, label, transport, takesSchedules],
+  );
+  const alertComputer = useMemo(
+    () => (key && label && alertWatcher ? { key, label, watcher: alertWatcher } : null),
+    [key, label, alertWatcher],
   );
   const choices: readonly { readonly kind: MailSourceKind; readonly label: string }[] = [
     { kind: "local", label: labels.thisPhone },
@@ -81,9 +88,11 @@ export function MailSourcePane({ local, paired, selected, onSelect, pairedReconn
       ) : (
         <div className="flex min-h-0 min-w-0 flex-1">
           <ScheduleComputerContext.Provider value={scheduleComputer}>
-            <MailSourceProvider key="local" source="local" transport={local.transport!}>
-              <RemoteMailSurface {...surface} />
-            </MailSourceProvider>
+            <AlertComputerContext.Provider value={alertComputer}>
+              <MailSourceProvider key="local" source="local" transport={local.transport!}>
+                <RemoteMailSurface {...surface} />
+              </MailSourceProvider>
+            </AlertComputerContext.Provider>
           </ScheduleComputerContext.Provider>
         </div>
       )}

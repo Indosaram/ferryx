@@ -128,6 +128,8 @@ const TAP_URL_PREFIXES: [&str; 5] = [
 ];
 /// The hub's link that opens the decision panel without naming a card.
 const PANEL_ONLY_TAP_URL: &str = "/?panel=decision";
+/// A new-mail alert: a watching computer's sealed one, or the phone's own notice.
+const MAIL_TAP_URL: &str = "/?panel=mail";
 const MAX_TAP_URL_LEN: usize = 2048;
 
 /// Accepts only the relative links the hub mints (`push_policy::{decision,session}_deep_link`,
@@ -140,7 +142,7 @@ pub fn validate_tap_url(raw: &str) -> Option<String> {
     if raw.len() > MAX_TAP_URL_LEN {
         return None;
     }
-    if raw == PANEL_ONLY_TAP_URL {
+    if raw == PANEL_ONLY_TAP_URL || raw == MAIL_TAP_URL {
         return Some(raw.to_owned());
     }
     let value = TAP_URL_PREFIXES
@@ -1670,6 +1672,7 @@ mod tests {
             "/?panel=session&session=mac%3As1",
             "/#/supervisor?session=mac%3As1",
             "/?panel=decision",
+            "/?panel=mail",
             "/?panel=chat&thread=thr-123",
             "/?panel=chat&thread=thr-0b8f6c2e-4d1a-4f7e-9c3b-5a2d7e1f8c90",
             "/?panel=chat&thread=thr+a%2Fb",

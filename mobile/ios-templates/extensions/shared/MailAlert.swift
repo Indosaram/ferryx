@@ -21,6 +21,21 @@ public struct MailAlertAccount: Codable, Equatable {
     public var blocked: [String]? = nil
 }
 
+/// One account's alert setting as `mail/alerts/rules.rs` publishes it.
+public struct MailAlertRule: Codable, Equatable {
+    /// `off`, `all` or `people`.
+    public let mode: String
+    /// `sender_subject`, `sender_only` or `generic`.
+    public let preview: String
+    public let newMail: String
+
+    public init(mode: String = "all", preview: String = "sender_subject", newMail: String = "New mail") {
+        self.mode = mode
+        self.preview = preview
+        self.newMail = newMail
+    }
+}
+
 public enum MailAlertResult: Equatable {
     /// A message nobody announced yet; `key` is recorded once it is delivered.
     case arrival(key: String, title: String, body: String)
@@ -28,12 +43,26 @@ public enum MailAlertResult: Equatable {
     case nonArrival
     /// Every new message was already announced.
     case duplicate
+    /// Mail arrived, and the account's setting alerts for none of it.
+    case filtered
     /// Logged out, locked, offline, too slow or a stale cursor: nothing is known.
     case unavailable
 }
 
+/// What becomes of a watching computer's sealed new-mail alert.
+public enum SealedMailDelivery: Equatable {
+    /// Shown as sent; the key is recorded once it is delivered.
+    case announce
+    /// Already announced and nothing may be shown (filtering entitlement).
+    case withdraw
+    /// Already announced, but the extension must show something: no sound, passive.
+    case quiet
+}
+
 public struct MailAlertEnvironment {
     public var accounts: () -> [MailAlertAccount]
+    /// The default rule for an account nothing was published for.
+    public var rule: (_ accountID: String) -> MailAlertRule
     public var saveRefreshToken: (_ accountID: String, _ token: String) -> Void
     public var isAnnounced: (_ key: String) -> Bool
     public var historyID: (_ accountID: String) -> String?
@@ -47,7 +76,11 @@ public struct MailAlertEnvironment {
 
 public enum MailAlert {
     public static let ledgerKey = "ferryx.mail.notified"
+    /// `RULES_KEY` in `src-tauri/src/mail/arrivals_ios.rs`.
+    public static let rulesKey = "ferryx.mail.rules"
     static let ledgerLimit = 500
+    /// `watched_key` in `src-tauri/src/mail/arrivals_ios.rs`.
+    public static func watchedKey(_ handle: String) -> String { "ferryx.mail.watched.\(handle)" }
     static var noSubject: String { NSLocalizedString("mail_no_subject", value: "(No subject)", comment: "") }
     /// `REFRESH_TASK_ID` in `src-tauri/src/push/mod.rs`; the app registers its handler.
     static let refreshTaskID = "com.ferryx.mobile.refresh"
@@ -66,10 +99,52 @@ public enum MailAlert {
         return "mail-new:" + SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Whether the notification is withdrawn: only a Gmail change that is no arrival, and only
-    /// with the filtering entitlement, which alone lets an extension show nothing.
+    /// Whether the notification is withdrawn: mail the setting does not alert for, or a Gmail
+    /// change that is no arrival, and only with the filtering entitlement, which alone lets an
+    /// extension show nothing.
     public static func suppresses(_ result: MailAlertResult, kind: String, filtering: Bool) -> Bool {
-        filtering && kind == "gmail-changed" && (result == .nonArrival || result == .duplicate)
+        guard filtering else { return false }
+        if result == .filtered { return true }
+        return kind == "gmail-changed" && (result == .nonArrival || result == .duplicate)
+    }
+
+    /// `heuristic_classify` of `ferryx-mail`, the Smart Inbox class of a message.
+    public static func category(from address: String, subject: String) -> String {
+        let from = address.lowercased()
+        let subject = subject.lowercased()
+        func any(_ text: String, _ words: [String]) -> Bool { words.contains { text.contains($0) } }
+        if any(from, ["noreply", "no-reply", "notifications@", "alert@", "notify@"])
+            || any(subject, ["notification", "alert:", "security alert", "password reset", "verification code", "confirm your"]) {
+            return "notification"
+        }
+        if any(from, ["newsletter", "digest@", "weekly@", "updates@"])
+            || any(subject, ["newsletter", "weekly digest", "monthly update", "unsubscribe"]) {
+            return "newsletter"
+        }
+        if any(from, ["promo", "marketing@", "deals@", "offers@", "sales@"])
+            || any(subject, ["% off", "limited time", "free shipping", "exclusive offer", "deal", "discount", "coupon"]) {
+            return "promotion"
+        }
+        return "personal"
+    }
+
+    /// The title and body of one message's alert, `nil` for none: `AlertRule::alert` in
+    /// `ferryx-mail`.
+    public static func shown(_ rule: MailAlertRule, category: String, sender: String, subject: String) -> (title: String, body: String)? {
+        if rule.mode == "off" { return nil }
+        if rule.mode == "people" && ["newsletter", "promotion", "notification"].contains(category) { return nil }
+        switch rule.preview {
+        case "sender_only": return (sender, rule.newMail)
+        case "generic": return ("Ferryx", rule.newMail)
+        default:
+            let subject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (sender, subject.isEmpty ? noSubject : subject)
+        }
+    }
+
+    public static func sealedDelivery(announced: Bool, filtering: Bool) -> SealedMailDelivery {
+        if !announced { return .announce }
+        return filtering ? .withdraw : .quiet
     }
 
     public static func appending(_ key: String, to ledger: [String]) -> [String] {
@@ -153,6 +228,8 @@ public enum MailAlert {
             // The API only promises `id` and `threadId` here; the message itself is checked below.
             .filter { isUnreadInbox($0) }
             .compactMap { $0["id"] as? String }
+        let rule = environment.rule(account.account_id)
+        var filtered = false
         for id in added.reversed().prefix(3) {
             let url = "\(base)/messages/\(id)?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Message-ID"
             let response = get(url, token, environment)
@@ -170,12 +247,20 @@ public enum MailAlert {
             guard !messageID.isEmpty else { return .unavailable }
             let key = notificationKey(accountID: account.account_id, messageID: messageID)
             if environment.isAnnounced(key) { continue }
+            let subject = decodeWords(header("Subject"))
+            let kind = category(from: senderAddress(header("From")), subject: subject)
+            guard let alert = shown(rule, category: kind, sender: senderName(header("From")), subject: subject) else {
+                filtered = true
+                continue
+            }
             environment.setHistoryID(account.account_id, current)
-            return arrival(key, sender: senderName(header("From")), subject: header("Subject"))
+            return .arrival(key: key, title: alert.title, body: alert.body)
         }
-        // More history than one page holds is not proof of anything.
-        if page["nextPageToken"] != nil { return .unavailable }
+        // More history than one page holds, or than was looked at beside filtered mail, is not
+        // proof of anything.
+        if page["nextPageToken"] != nil || (filtered && added.count > 3) { return .unavailable }
         environment.setHistoryID(account.account_id, current)
+        if filtered { return .filtered }
         return added.isEmpty ? .nonArrival : .duplicate
     }
 
@@ -202,7 +287,9 @@ public enum MailAlert {
         else { return .unavailable }
         let oldest = environment.now().addingTimeInterval(-outlookWindow)
         let dates = ISO8601DateFormatter()
+        let rule = environment.rule(account.account_id)
         var seen = false
+        var filtered = false
         for message in messages {
             guard message["isRead"] as? Bool == false,
                   let received = (message["receivedDateTime"] as? String).flatMap(dates.date(from:)),
@@ -217,14 +304,16 @@ public enum MailAlert {
             if environment.isAnnounced(key) { continue }
             let name = from?["name"] as? String ?? ""
             let sender = name.isEmpty ? address : name
-            return arrival(key, sender: sender, subject: message["subject"] as? String ?? "")
+            let subject = message["subject"] as? String ?? ""
+            let kind = category(from: address, subject: subject)
+            guard let alert = shown(rule, category: kind, sender: sender, subject: subject) else {
+                filtered = true
+                continue
+            }
+            return .arrival(key: key, title: alert.title, body: alert.body)
         }
+        if filtered { return .filtered }
         return seen ? .duplicate : .nonArrival
-    }
-
-    private static func arrival(_ key: String, sender: String, subject: String) -> MailAlertResult {
-        let subject = decodeWords(subject).trimmingCharacters(in: .whitespacesAndNewlines)
-        return .arrival(key: key, title: sender, body: subject.isEmpty ? noSubject : subject)
     }
 
     /// The display name of a `From` header, or its address.
@@ -294,6 +383,11 @@ extension MailAlertEnvironment {
         }
         return MailAlertEnvironment(
             accounts: accounts,
+            rule: { accountID in
+                let published = defaults?.string(forKey: MailAlert.rulesKey)
+                    .flatMap { try? JSONDecoder().decode([String: MailAlertRule].self, from: Data($0.utf8)) }
+                return published?[accountID] ?? MailAlertRule()
+            },
             saveRefreshToken: { accountID, token in
                 var all = accounts()
                 guard let index = all.firstIndex(where: { $0.account_id == accountID }) else { return }
@@ -334,6 +428,12 @@ extension MailAlertEnvironment {
         let defaults = UserDefaults(suiteName: "group.com.ferryx.mobile")
         let ledger = defaults?.stringArray(forKey: MailAlert.ledgerKey) ?? []
         defaults?.set(MailAlert.appending(key, to: ledger), forKey: MailAlert.ledgerKey)
+    }
+
+    /// The app's next sync names the message in the slot the watched-mailbox push took.
+    public static func recordWatched(_ handle: String) {
+        let defaults = UserDefaults(suiteName: "group.com.ferryx.mobile")
+        defaults?.set(Date().timeIntervalSince1970 * 1000, forKey: MailAlert.watchedKey(handle))
     }
 }
 #endif

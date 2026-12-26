@@ -263,7 +263,12 @@ impl DispatchError {
             Self::Failed(message) if message.contains(crate::account::CALENDAR_REAUTH_REQUIRED) => {
                 crate::account::CALENDAR_REAUTH_REQUIRED
             }
-            Self::Failed(_) => "MAIL_FAILED",
+            // Decision sync refusals lead with their code.
+            Self::Failed(message) => crate::decision_sync::CODES
+                .iter()
+                .find(|code| message.starts_with(&format!("{code}:")))
+                .copied()
+                .unwrap_or("MAIL_FAILED"),
         }
     }
 }
@@ -345,6 +350,9 @@ pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
         | "UnblockSender"
         | "SetGatekeeperEnabled" => Some("changes mail rules"),
         "ConfigureCaldav" => Some("changes mail accounts"),
+        // Holds the account session and hands out the sync key.
+        "MailSyncConfigure" | "MailSyncCreate" | "MailSyncDisable" | "MailSyncJoin"
+        | "MailSyncNow" | "MailSyncRecovery" | "MailSyncReset" => Some("changes mail settings"),
         "ImportEmlContent" | "ImportMboxContent" => Some("imports mail into the store"),
         _ => None,
     }
@@ -465,6 +473,14 @@ pub const METHODS: &[&str] = &[
     "ListTemplates",
     "ListThread",
     "ListVipContacts",
+    "MailSyncConfigure",
+    "MailSyncCreate",
+    "MailSyncDisable",
+    "MailSyncJoin",
+    "MailSyncNow",
+    "MailSyncRecovery",
+    "MailSyncReset",
+    "MailSyncStatus",
     "MarkRead",
     "MarkUnread",
     "Md5Hash",
@@ -2109,6 +2125,10 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 MahoMailVerifyEmailSmimeFrom(signed_body.as_ptr(), from_address.as_ptr(), cb, ud)
             })
         }
+        "MailSyncConfigure" | "MailSyncCreate" | "MailSyncDisable" | "MailSyncJoin"
+        | "MailSyncNow" | "MailSyncRecovery" | "MailSyncReset" | "MailSyncStatus" => {
+            return decision_sync(method, &args).await;
+        }
         "CallBackend" => {
             let command = args.str(0, "command")?;
             let body: Value = match args.str(1, "args_json")?.as_str() {
@@ -3005,6 +3025,37 @@ fn assistant_error(error: crate::error::MailFfiError) -> DispatchError {
 }
 
 /// The positional arguments of a mojom method.
+/// The `MailSync*` methods ([`crate::decision_sync`]).
+async fn decision_sync(method: &str, args: &Args) -> Result<Value, DispatchError> {
+    use crate::decision_sync as sync;
+
+    let failed = |error: sync::SyncError| DispatchError::Failed(error.to_string());
+    let ctx = crate::state::ctx().map_err(|error| DispatchError::Failed(error.to_string()))?;
+    let status = match method {
+        "MailSyncConfigure" => {
+            let origin = args.str(0, "origin")?;
+            let token = args.str(1, "session_token")?;
+            sync::configure(&ctx, &origin, &token).await
+        }
+        "MailSyncCreate" => sync::create(&ctx).await,
+        "MailSyncJoin" => sync::join(&ctx, &args.str(0, "recovery_code")?).await,
+        "MailSyncDisable" => sync::disable(&ctx).await,
+        "MailSyncReset" => sync::reset(&ctx).await,
+        "MailSyncNow" => match sync::sync(&ctx).await {
+            Ok(()) => sync::status(&ctx).await,
+            Err(error) => Err(error),
+        },
+        "MailSyncRecovery" => {
+            let recovery = sync::recovery(&ctx).await.map_err(failed)?;
+            return serde_json::to_value(recovery)
+                .map_err(|error| DispatchError::Failed(error.to_string()));
+        }
+        _ => sync::status(&ctx).await,
+    }
+    .map_err(failed)?;
+    serde_json::to_value(status).map_err(|error| DispatchError::Failed(error.to_string()))
+}
+
 struct Args(Value);
 
 impl Args {

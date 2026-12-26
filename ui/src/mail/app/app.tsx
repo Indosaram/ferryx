@@ -68,6 +68,7 @@ import { useToolbarConfig } from "./hooks/useToolbarConfig";
 import { ACTION_REGISTRY, type ActionId } from "./types/toolbar";
 import { ShortcutCheatsheet } from "./components/ui/ShortcutCheatsheet";
 import { useSettings } from "./hooks/useSettings";
+import { useMailSyncSession } from "../mailSync";
 import { useTrayBadge } from "./hooks/useTrayBadge";
 import { useNetworkStatus } from "./hooks/useNetworkStatus";
 import {
@@ -2414,6 +2415,7 @@ export function App({renderMailClient}: AppProps = {}) {
   const settings = useSettings();
   const { t } = useTranslation();
   useSignInFailure();
+  useMailSyncSession();
 
   const refreshAccounts = useCallback(async () => {
     const expectedGeneration = lifecycleRef.current.generation;

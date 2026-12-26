@@ -14,10 +14,13 @@ private final class World {
     var added: [String] = []
     var historyExpired = false
     var scheduledSyncs = 0
+    var rule = MailAlertRule()
+    var subject = "=?UTF-8?B?7JWI64WV?="
 
     func environment(_ accounts: [MailAlertAccount]) -> MailAlertEnvironment {
         MailAlertEnvironment(
             accounts: { accounts },
+            rule: { _ in self.rule },
             saveRefreshToken: { _, _ in },
             isAnnounced: { self.announced.contains($0) },
             historyID: { _ in self.history },
@@ -37,7 +40,7 @@ private final class World {
                 } else {
                     body = ["payload": ["headers": [
                         ["name": "From", "value": "Kim <kim@example.invalid>"],
-                        ["name": "Subject", "value": "=?UTF-8?B?7JWI64WV?="],
+                        ["name": "Subject", "value": self.subject],
                         ["name": "Message-ID", "value": "<1@x>"],
                     ]]]
                 }
@@ -63,6 +66,28 @@ private enum MailAlertTest {
         world.added = ["m1"]
         expect(MailAlert.check(handle: "h", environment: world.environment([account])), .arrival(key: key, title: "Kim", body: "안녕"), "arrival")
 
+        world.rule = MailAlertRule(mode: "people")
+        expect(MailAlert.check(handle: "h", environment: world.environment([account])), .arrival(key: key, title: "Kim", body: "안녕"), "people only keeps a person")
+        world.subject = "Weekly digest"
+        expect(MailAlert.check(handle: "h", environment: world.environment([account])), .filtered, "people only drops a newsletter")
+        world.rule = MailAlertRule(preview: "generic", newMail: "새 메일")
+        expect(MailAlert.check(handle: "h", environment: world.environment([account])), .arrival(key: key, title: "Ferryx", body: "새 메일"), "generic preview")
+        world.rule = MailAlertRule()
+        world.subject = "=?UTF-8?B?7JWI64WV?="
+
+        // The same list as `the_classes_the_extension_repeats` in `alert_policy.rs`.
+        for (from, subject, category) in [
+            ("noreply@x.example", "Hi", "notification"),
+            ("a@x.example", "Security alert", "notification"),
+            ("newsletter@shop.example", "Hi", "newsletter"),
+            ("a@x.example", "Weekly Digest", "newsletter"),
+            ("deals@shop.example", "Hi", "promotion"),
+            ("a@x.example", "50% off today", "promotion"),
+            ("kim@example.com", "Lunch?", "personal"),
+        ] {
+            expect(MailAlert.category(from: from, subject: subject), category, "\(from) \(subject)")
+        }
+
         world.announced = [key]
         expect(MailAlert.check(handle: "h", environment: world.environment([account])), .duplicate, "duplicate")
 
@@ -84,9 +109,19 @@ private enum MailAlertTest {
             expect(MailAlert.suppresses(.nonArrival, kind: "gmail-changed", filtering: filtering), filtering, "gmail non-arrival")
             expect(MailAlert.suppresses(.unavailable, kind: "gmail-changed", filtering: filtering), false, "unknown is shown")
             expect(MailAlert.suppresses(.nonArrival, kind: "outlook-arrived", filtering: filtering), false, "outlook is shown")
+            for kind in ["gmail-changed", "outlook-arrived"] {
+                expect(MailAlert.suppresses(.filtered, kind: kind, filtering: filtering), filtering, "filtered \(kind)")
+            }
         }
 
+        for filtering in [true, false] {
+            expect(MailAlert.sealedDelivery(announced: false, filtering: filtering), .announce, "new sealed alert")
+        }
+        expect(MailAlert.sealedDelivery(announced: true, filtering: true), .withdraw, "announced, filtered")
+        expect(MailAlert.sealedDelivery(announced: true, filtering: false), .quiet, "announced, shown quietly")
+
         expect(MailAlert.appending("b", to: ["a", "b"]), ["a", "b"], "ledger keeps one entry")
+        expect(MailAlert.watchedKey("h"), "ferryx.mail.watched.h", "watched key shared with Rust")
         print("mail_alert_test passed")
     }
 }

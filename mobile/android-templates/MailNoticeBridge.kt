@@ -26,6 +26,8 @@ object MailNoticeBridge {
     private const val NEW_MAIL_CHANNEL_ID = "ferryx_new_mail"
     private const val LEDGER_PREFS = "ferryx_mail_announced"
     private const val LEDGER = "keys"
+    private const val RULES_PREFS = "ferryx_mail_rules"
+    private const val RULES = "rules"
 
     @JvmStatic
     fun permission(context: Context): Boolean = PushBridge.requestPermission(context)
@@ -66,6 +68,35 @@ object MailNoticeBridge {
         )
     }
 
+    /** The alert settings by account ID, published by `mail/alerts/rules.rs`. */
+    @JvmStatic
+    fun setRules(context: Context, json: String) {
+        val prefs = context.getSharedPreferences(RULES_PREFS, Context.MODE_PRIVATE)
+        check(prefs.edit().putString(RULES, json).commit()) { "MAIL_NOTICE_STORE_FAILED" }
+    }
+
+    /** A watching computer's alert, shown as the account's setting says. */
+    fun showSealed(
+        context: Context,
+        key: String,
+        accountId: String,
+        category: String,
+        sender: String,
+        subject: String,
+    ) {
+        val stored = context.getSharedPreferences(RULES_PREFS, Context.MODE_PRIVATE).getString(RULES, null)
+        val rule = stored?.let { runCatching { JSONObject(it).optJSONObject(accountId) }.getOrNull() }
+        val (title, body) = MailPolicy.shown(
+            rule?.optString("mode") ?: "all",
+            rule?.optString("preview") ?: "sender_subject",
+            rule?.optString("newMail") ?: "New mail",
+            category,
+            sender,
+            subject,
+        ) ?: return
+        showNew(context, key, title, body)
+    }
+
     /** A new message, once per key: the ledger is committed before anyone else can read it. */
     @JvmStatic
     @Synchronized
@@ -77,11 +108,28 @@ object MailNoticeBridge {
             key,
             title,
             body.ifEmpty { context.getString(R.string.mail_no_subject) },
-            null,
+            MailPolicy.MAIL_LINK,
             NEW_MAIL_CHANNEL_ID,
             context.getString(R.string.mail_new_channel),
         )
         check(prefs.edit().putString(LEDGER, ledger).commit()) { "MAIL_NOTICE_STORE_FAILED" }
+    }
+
+    /**
+     * A watched mailbox signalled mail and the sync behind it failed. One per account, so a repeat
+     * replaces it; the next successful sync removes it and shows the messages.
+     */
+    @JvmStatic
+    fun showFallback(context: Context, id: String) {
+        post(
+            context,
+            id,
+            "Ferryx",
+            context.getString(R.string.mail_new_body),
+            MailPolicy.MAIL_LINK,
+            NEW_MAIL_CHANNEL_ID,
+            context.getString(R.string.mail_new_channel),
+        )
     }
 
     /** The alarm of `id` fired. */

@@ -29,11 +29,15 @@ struct Fake {
     watched: HashSet<String>,
     offline: bool,
     lose_create_answer: bool,
+    /// Told about every registration, so a test can push the nonce for it.
+    registrations: Option<std::sync::mpsc::Sender<()>>,
     /// What the listing says about other devices on the same Gmail address.
     shared: bool,
     created: u32,
     /// The relay's time, when it refuses other timestamps.
     clock: Option<u64>,
+    /// What the watcher answers an upload instead of accepting it.
+    watch_refusal: Option<(u16, &'static str)>,
 }
 
 impl Fake {
@@ -42,7 +46,12 @@ impl Fake {
         let handle = path.strip_prefix("/mailboxes/").unwrap_or("").to_string();
         let exists = self.mailboxes.iter().any(|(h, _)| *h == handle);
         Some(match (method, path) {
-            ("POST", "/register") => (200, json!({ "challengePending": true })),
+            ("POST", "/register") => {
+                if let Some(sender) = &self.registrations {
+                    let _ = sender.send(());
+                }
+                (200, json!({ "challengePending": true }))
+            }
             ("POST", "/confirm") => (200, json!({ "confirmed": true })),
             ("DELETE", "/device") => (204, Value::Null),
             ("GET", "/mailboxes") => {
@@ -91,6 +100,15 @@ impl Fake {
                 (200, json!({ "watchState": "active", "watchStateNum": 1 }))
             }
             ("DELETE", _) if handle.ends_with("/host-watcher") => (204, Value::Null),
+            ("PUT", _) if handle.ends_with("/watch") => match self.watch_refusal {
+                Some((status, code)) => (status, json!({ "code": code })),
+                None => {
+                    let watched = handle.trim_end_matches("/watch").to_string();
+                    self.watched.insert(watched.clone());
+                    self.watch.insert(watched, ("active".into(), 1));
+                    (200, json!({ "watchState": "active", "watchStateNum": 1 }))
+                }
+            },
             ("PATCH", _) if exists => (200, json!({ "mailboxHandle": handle })),
             ("DELETE", _) if exists => {
                 self.mailboxes.retain(|(h, _)| *h != handle);
@@ -315,6 +333,31 @@ impl Syncer for Hook {
     fn with_platform(&self, work: &mut dyn FnMut(&dyn MailPlatform)) {
         work(&self.0);
     }
+}
+
+#[test]
+fn a_user_action_registers_and_waits_for_the_nonce_instead_of_failing() {
+    let (relay, fake) = fake_relay();
+    let phone = Phone::new();
+    phone.token("first");
+    let (sender, registrations) = std::sync::mpsc::channel();
+    fake.lock().unwrap().registrations = Some(sender);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            registrations
+                .recv_timeout(Duration::from_secs(10))
+                .expect("registration");
+            // Takes the gate only once the pending registration is on disk.
+            alerts(&phone, &relay, 100).confirm("nonce").expect("confirm");
+        });
+        alerts(&phone, &relay, 100)
+            .waiting(Duration::from_secs(10))
+            .register_first()
+            .expect("registered");
+    });
+    alerts(&phone, &relay, 100)
+        .create_mailbox("a", &imap(false))
+        .expect("mailbox");
 }
 
 #[test]
@@ -614,4 +657,260 @@ fn a_computer_is_not_selected_while_the_server_watches_or_still_deletes() {
         .log
         .iter()
         .all(|(_, path, ..)| !path.ends_with("/host-watcher")));
+}
+
+struct Stored(std::sync::Mutex<String>);
+
+impl fast::PasswordAccounts for Stored {
+    fn credentials(&self, _: &str) -> Result<Option<ferryx_mail_seal::Credentials>, AlertsError> {
+        Ok(Some(ferryx_mail_seal::Credentials {
+            protocol: ferryx_mail_seal::Protocol::Imap,
+            host: "imap.naver.com".into(),
+            port: 993,
+            username: "vector@naver.com".into(),
+            password: self.0.lock().unwrap().clone(),
+        }))
+    }
+}
+
+fn stored(password: &str) -> Stored {
+    Stored(std::sync::Mutex::new(password.into()))
+}
+
+/// The key pair of the vector the watcher opens.
+fn watcher_keys() -> ([u8; 32], ferryx_mail_seal::PinnedKey) {
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../../../crates/ferryx-mail-seal/src/test_vector.json"
+    ))
+    .expect("vector");
+    let private: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(vector["recipientPrivateKey"].as_str().expect("key"))
+        .expect("base64")
+        .try_into()
+        .expect("32 bytes");
+    let key = ferryx_mail_seal::PinnedKey {
+        key_id: "k1".into(),
+        public_key: ferryx_mail_seal::public_key(&private),
+    };
+    (private, key)
+}
+
+fn sources(accounts: &Stored) -> fast::FastSources<'_> {
+    fast::FastSources {
+        accounts,
+        key: Ok(watcher_keys().1),
+    }
+}
+
+/// The device ID, envelope and opened password of each upload to `handle`.
+fn uploads(fake: &Mutex<Fake>, handle: &str) -> Vec<(u64, String)> {
+    requests(fake, "PUT", &format!("/mailboxes/{handle}/watch"))
+        .into_iter()
+        .map(|(device, body)| {
+            assert!(!body.to_string().contains("secret"), "sealed: {body}");
+            let key: Vec<u8> = URL_SAFE_NO_PAD.decode(device).expect("device key");
+            let device_id: String = sha2::Sha256::digest(&key)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let envelope: ferryx_mail_seal::Envelope =
+                serde_json::from_value(body).expect("envelope");
+            let opened =
+                ferryx_mail_seal::open(&watcher_keys().0, &device_id, handle, &envelope)
+                    .expect("the watcher opens it");
+            (envelope.version, opened.password.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn turning_fast_alerts_on_needs_consent_and_a_key_and_uploads_sealed() {
+    let (relay, fake) = fake_relay();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    let accounts = stored("secret-1");
+    let at = |now| alerts(&phone, &relay, now);
+
+    let refused = at(100).turn_fast_on("a", 0, &sources(&accounts)).expect("answered");
+    assert_eq!(refused.problem.as_deref(), Some("MAIL_WATCH_CONSENT"));
+    let unkeyed = fast::FastSources {
+        accounts: &accounts,
+        key: Err(ferryx_mail_seal::PinnedKeyError::Unconfigured),
+    };
+    let unavailable = at(100).turn_fast_on("a", fast::CONSENT_VERSION, &unkeyed).expect("answered");
+    assert_eq!(unavailable.problem.as_deref(), Some("MAIL_WATCH_KEY_MISSING"));
+    at(100).maintain_fast(&sources(&accounts));
+    assert!(requests(&fake, "POST", "/mailboxes").is_empty(), "nothing leaves before consent");
+
+    let on = at(100)
+        .turn_fast_on("a", fast::CONSENT_VERSION, &sources(&accounts))
+        .expect("on");
+    assert_eq!(on.problem, None);
+    let record = at(100).load().unwrap().unwrap().fast["a"].clone();
+    assert_eq!((record.consent_version, record.consented_at), (fast::CONSENT_VERSION, 100));
+    assert_eq!(uploads(&fake, "handle1")[0].1, "secret-1");
+    let slot = at(100).slots().unwrap()["a"].id.clone();
+    assert_eq!(requests(&fake, "POST", "/mailboxes")[0].1["collapseId"], json!(slot));
+
+    // Unchanged credentials are not sent again; a changed password is.
+    at(101).maintain_fast(&sources(&accounts));
+    assert_eq!(uploads(&fake, "handle1").len(), 1);
+    *accounts.0.lock().unwrap() = "secret-2".into();
+    at(102).maintain_fast(&sources(&accounts));
+    let sent = uploads(&fake, "handle1");
+    assert_eq!(sent[1].1, "secret-2");
+    assert!(sent[1].0 > sent[0].0);
+}
+
+#[test]
+fn a_lost_record_is_uploaded_again_and_a_rejected_password_is_not() {
+    let (relay, fake) = fake_relay();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    let accounts = stored("secret-1");
+    let at = |now| alerts(&phone, &relay, now);
+    at(100)
+        .turn_fast_on("a", fast::CONSENT_VERSION, &sources(&accounts))
+        .expect("on");
+    let report = |state: &str, number| Reason::WatchSignal {
+        handle: "handle1".into(),
+        watch_state: state.into(),
+        number,
+    };
+
+    fake.lock().unwrap().watch.insert("handle1".into(), ("missing".into(), 2));
+    at(200).run(report("missing", 2)).ok();
+    at(200).maintain_fast(&sources(&accounts));
+    assert_eq!(uploads(&fake, "handle1").len(), 2);
+
+    fake.lock().unwrap().watch.insert("handle1".into(), ("login-rejected".into(), 3));
+    at(300).run(report("login-rejected", 3)).ok();
+    at(300).maintain_fast(&sources(&accounts));
+    at(301).maintain_fast(&sources(&accounts));
+    assert_eq!(uploads(&fake, "handle1").len(), 2);
+    *accounts.0.lock().unwrap() = "secret-2".into();
+    at(302).maintain_fast(&sources(&accounts));
+    assert_eq!(uploads(&fake, "handle1").len(), 3);
+    // A stale action changes nothing.
+    at(303).run(report("missing", 0)).ok();
+    at(303).maintain_fast(&sources(&accounts));
+    assert_eq!(uploads(&fake, "handle1").len(), 3);
+}
+
+#[test]
+fn turning_fast_alerts_off_offline_stays_pending_until_the_watcher_acknowledges() {
+    let (relay, fake) = fake_relay();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    let accounts = stored("secret-1");
+    let at = |now| alerts(&phone, &relay, now);
+    at(100)
+        .turn_fast_on("a", fast::CONSENT_VERSION, &sources(&accounts))
+        .expect("on");
+    let slot = at(100).slots().unwrap()["a"].id.clone();
+
+    fake.lock().unwrap().offline = true;
+    at(101).turn_fast_off("a").expect("off");
+    assert_eq!(at(101).deletion_pending("a"), Ok(true));
+    fake.lock().unwrap().offline = false;
+    at(102).run(Reason::Background).expect("sent");
+    assert_eq!(at(102).deletion_pending("a"), Ok(true));
+    // Nothing is uploaded again without the switch.
+    at(102).maintain_fast(&sources(&accounts));
+    assert_eq!(uploads(&fake, "handle1").len(), 1);
+    fake.lock().unwrap().watcher_pending.remove("handle1");
+    at(103).run(Reason::Background).expect("acknowledged");
+    assert_eq!(at(103).deletion_pending("a"), Ok(false));
+    // Local alerts keep the account's slot.
+    assert_eq!(at(103).slots().unwrap()["a"].id, slot);
+}
+
+#[test]
+fn a_refused_provider_switches_off_and_removes_the_record() {
+    let (relay, fake) = fake_relay();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    fake.lock().unwrap().watch_refusal = Some((422, "PROVIDER_UNCONFIRMED"));
+    let change = alerts(&phone, &relay, 100)
+        .turn_fast_on("a", fast::CONSENT_VERSION, &sources(&stored("secret-1")))
+        .expect("answered");
+    assert_eq!(change.problem.as_deref(), Some("PROVIDER_UNCONFIRMED"));
+    assert_eq!(alerts(&phone, &relay, 100).fast_on("a"), Ok(false));
+    assert!(fake.lock().unwrap().mailboxes.is_empty());
+}
+
+#[test]
+fn switching_from_a_computer_uploads_only_after_the_relay_confirms_the_revocation() {
+    let (relay, fake) = fake_relay();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    let accounts = stored("secret-1");
+    alerts(&phone, &relay, 100)
+        .select_host("a", "me@example.com", &imap(false))
+        .expect("selected");
+
+    fake.lock().unwrap().offline = true;
+    let failed = alerts(&phone, &relay, 101)
+        .turn_fast_on("a", fast::CONSENT_VERSION, &sources(&accounts))
+        .expect("answered");
+    assert_eq!(failed.problem.as_deref(), Some("RELAY_UNREACHABLE"));
+    assert_eq!(alerts(&phone, &relay, 101).fast_on("a"), Ok(false));
+    assert!(uploads(&fake, "handle1").is_empty());
+
+    fake.lock().unwrap().offline = false;
+    let on = alerts(&phone, &relay, 102)
+        .turn_fast_on("a", fast::CONSENT_VERSION, &sources(&accounts))
+        .expect("on");
+    assert_eq!(on.problem, None);
+    let order: Vec<String> = fake
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .map(|(method, path, ..)| format!("{method} {path}"))
+        .filter(|line| line.ends_with("watch") || line.ends_with("watcher"))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "PUT /mailboxes/handle1/host-watcher",
+            "DELETE /mailboxes/handle1/host-watcher",
+            "PUT /mailboxes/handle1/watch",
+        ]
+    );
+}
+
+/// A sync that failed for every account.
+struct Unreachable(Phone, std::sync::Mutex<Vec<String>>);
+
+impl Syncer for Unreachable {
+    fn sync_all(&self, _: Instant) -> HookOutcome {
+        HookOutcome::Failed
+    }
+    fn with_platform(&self, work: &mut dyn FnMut(&dyn MailPlatform)) {
+        work(&self.0);
+    }
+    fn post_fallback(&self, account_id: &str) {
+        self.1.lock().unwrap().push(account_id.to_string());
+    }
+}
+
+#[test]
+fn a_watched_signal_whose_sync_fails_posts_the_accounts_fallback() {
+    let (relay, _) = fake_relay();
+    let phone = Phone::new();
+    registered(&phone, &relay, 100);
+    alerts(&phone, &relay, 100).create_mailbox("a", &imap(false)).expect("create");
+    let router = crate::push::Router::new();
+    fast::register_handler(&router, relay.clone());
+    let syncer = Unreachable(phone.clone(), Default::default());
+    let fields = json!({ "kind": "watched-arrived", "mailbox": "handle1" });
+    let trigger = Trigger::Signal(fields.as_object().expect("object").clone());
+
+    for _ in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(router.dispatch(&trigger, &syncer, deadline), HookOutcome::Failed);
+    }
+    // The same identifier both times, so the second replaces the first.
+    assert_eq!(*syncer.1.lock().unwrap(), ["a", "a"]);
 }

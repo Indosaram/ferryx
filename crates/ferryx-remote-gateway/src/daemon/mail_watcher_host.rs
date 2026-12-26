@@ -2,9 +2,10 @@
 //!
 //! The phone selects it with a delivery capability over the paired encrypted route
 //! (`PUT /api/v1/mail/watcher`). For every new message of the watched account the daemon seals
-//! sender and subject with the phone's `push_seal` key and hands the envelope to the relay,
+//! sender, subject and Smart Inbox class with the phone's `push_seal` key and hands the envelope to the relay,
 //! which holds the APNs and FCM credentials; this computer needs none. It checks in every 15
-//! minutes while it can watch, so the relay reports it lost when it cannot.
+//! minutes while the account's mail sync is succeeding, so the relay reports it lost when the
+//! computer cannot sign in, cannot reach the server or its sync stopped.
 //!
 //! The selections live in one owner-only file beside the device store, so they survive a daemon
 //! restart. A capability the relay refuses, or an unpaired phone, removes its selection.
@@ -27,6 +28,9 @@ const FILE: &str = "mail-host-watches.json";
 /// Three attempts fit into the relay's 45 minutes.
 const CHECKIN_INTERVAL_SECS: u64 = 15 * 60;
 const TICK: Duration = Duration::from_secs(60);
+/// A successful sync older than this means the sync stopped: the longest sync interval the owner
+/// can choose is 60 minutes (`ferryx_mail::sync::set_sync_interval_minutes`).
+const MAX_SYNC_SILENCE_SECS: u64 = 75 * 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SENDER_CHARS: usize = 100;
 const MAX_SUBJECT_CHARS: usize = 250;
@@ -201,6 +205,7 @@ fn seal(
     message_id: &str,
     sender: &str,
     subject: &str,
+    category: &str,
 ) -> Result<crate::remote::push_seal::SealedEnvelope, String> {
     let key = crate::remote::push_seal::decode_key_b64(key_b64).map_err(|e| e.to_string())?;
     let mail_key = notification_key(&watch.phone_account_id, message_id);
@@ -212,6 +217,9 @@ fn seal(
         "body": clip(subject, MAX_SUBJECT_CHARS),
         "url": "/?panel=mail",
         "mail_key": mail_key,
+        // The phone applies the account's alert setting with these.
+        "account": watch.phone_account_id,
+        "category": category,
     })
     .to_string();
     let id = uuid::Uuid::new_v4().to_string();
@@ -235,8 +243,9 @@ pub struct Watcher {
     http: reqwest::Client,
     /// By mailbox handle.
     checked_in: HashMap<String, u64>,
-    /// Accounts that cannot sync, so this computer cannot watch them.
-    signed_out: HashSet<String>,
+    /// When each account last synced successfully. Absent until a pass succeeds, and again
+    /// after one fails, so this computer never claims to watch mail it does not fetch.
+    synced: HashMap<String, u64>,
 }
 
 impl Watcher {
@@ -249,7 +258,7 @@ impl Watcher {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             checked_in: HashMap::new(),
-            signed_out: HashSet::new(),
+            synced: HashMap::new(),
         })
     }
 
@@ -318,26 +327,39 @@ impl Watcher {
                 .get(&watch.mailbox_handle)
                 .is_none_or(|last| now.saturating_sub(*last) >= CHECKIN_INTERVAL_SECS);
             let able = accounts.contains(&watch.account_id)
-                && !self.signed_out.contains(&watch.account_id);
+                && self
+                    .synced
+                    .get(&watch.account_id)
+                    .is_some_and(|last| now.saturating_sub(*last) <= MAX_SYNC_SILENCE_SECS);
             if due && able && self.post(&watch, "checkin", None).await {
                 self.checked_in.insert(watch.mailbox_handle.clone(), now);
             }
         }
     }
 
-    pub async fn on_event(&mut self, event: MailEvent) {
+    pub async fn on_event(&mut self, event: MailEvent, now: u64) {
         match event {
-            MailEvent::AuthRequired { account_id, .. } => {
-                self.signed_out.insert(account_id);
+            MailEvent::Connection {
+                account_id,
+                connected: true,
+            } => {
+                self.synced.insert(account_id, now);
             }
-            MailEvent::AuthRefreshSucceeded { account_id } => {
-                self.signed_out.remove(&account_id);
+            MailEvent::Connection { account_id, .. }
+            | MailEvent::AuthRequired { account_id, .. } => {
+                self.synced.remove(&account_id);
+            }
+            MailEvent::Sync {
+                account_id, state, ..
+            } if state == "error" => {
+                self.synced.remove(&account_id);
             }
             MailEvent::NewMail {
                 account_id,
                 message_id,
                 sender,
                 subject,
+                category,
                 ..
             } => {
                 for watch in self.watches().await {
@@ -345,13 +367,17 @@ impl Watcher {
                         continue;
                     }
                     let (phones, sealed) = (Arc::clone(&self.phones), watch.clone());
-                    let (message, sender, subject) =
-                        (message_id.clone(), sender.clone(), subject.clone());
+                    let (message, sender, subject, category) = (
+                        message_id.clone(),
+                        sender.clone(),
+                        subject.clone(),
+                        category.clone(),
+                    );
                     let envelope = ferryx_foundation::blocking::run_blocking(move || {
                         let Some((key, seq)) = phones.seal_key(&sealed.device_id) else {
                             return Err(IpcError::internal("the phone has no seal key"));
                         };
-                        seal(&sealed, &key, seq, &message, &sender, &subject)
+                        seal(&sealed, &key, seq, &message, &sender, &subject, &category)
                             .and_then(|e| serde_json::to_string(&e).map_err(|e| e.to_string()))
                             .map_err(IpcError::internal)
                     })
@@ -384,6 +410,12 @@ async fn next_event(events: &mut Option<broadcast::Receiver<MailEvent>>) -> Opti
     }
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 /// Runs for the life of the gateway. The mail store is opened only once a phone selected this
 /// computer.
 pub fn spawn(state: &Arc<RemoteGatewayState>) -> Option<tokio::task::JoinHandle<()>> {
@@ -407,7 +439,7 @@ pub fn spawn(state: &Arc<RemoteGatewayState>) -> Option<tokio::task::JoinHandle<
                 _ = changed().notified() => {}
                 event = next_event(&mut events) => {
                     match event {
-                        Some(event) => watcher.on_event(event).await,
+                        Some(event) => watcher.on_event(event, unix_now()).await,
                         None => events = None,
                     }
                     continue;
@@ -425,11 +457,8 @@ pub fn spawn(state: &Arc<RemoteGatewayState>) -> Option<tokio::task::JoinHandle<
                             .ok()
                             .map(|sender| sender.subscribe());
                     }
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |elapsed| elapsed.as_secs());
                     let ids = accounts.into_iter().map(|(id, _)| id).collect();
-                    watcher.tick(now, &ids).await;
+                    watcher.tick(unix_now(), &ids).await;
                 }
                 Err(error) => {
                     tracing::warn!(code = ?error.code, "mail watching waits for the mail store")

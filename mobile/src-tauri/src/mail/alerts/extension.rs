@@ -1,7 +1,8 @@
 //! The separate refresh credential of the iOS notification extension: one shared-Keychain item
 //! listing only the accounts whose alerts are on, read by
 //! `ios-templates/extensions/shared/MailAlert.swift`. It is rewritten from the watch list, so
-//! turning alerts off, removing an account or resetting the store removes its entry.
+//! turning alerts off, removing an account or resetting the store removes its entry. The alert
+//! settings both phones' native alert code applies are published first ([`super::rules`]).
 
 use std::collections::BTreeMap;
 
@@ -33,6 +34,7 @@ pub fn extension_accounts(
 ) -> Vec<ExtensionAccount> {
     watches
         .iter()
+        .filter(|(_, watch)| !watch.removing)
         .filter_map(|(account_id, watch)| {
             let (handle, client_id, client_secret, refresh_token, blocked) = lookup(account_id)?;
             Some(ExtensionAccount {
@@ -96,6 +98,8 @@ mod tests {
             watched_at: 0,
             needs_app: false,
             held_elsewhere: false,
+            removing: false,
+            sole: false,
         }
     }
 

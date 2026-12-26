@@ -45,7 +45,7 @@ vi.mock("../../mail/app/app", async () => {
   return { MailRoot: () => <button type="button" onClick={() => void callMail("SendEmail", [])}>send</button> };
 });
 
-import { captureScheduledLink, takeScheduledTap } from "../../mail/app/scheduled_link";
+import { captureMailLink, takeScheduledTap } from "../../mail/app/scheduled_link";
 import { MailSourcePane, type MailSourceKind } from "../MailSourcePane";
 import { RemoteApp } from "../RemoteApp";
 import { useLocalMail } from "../useLocalMail";
@@ -96,7 +96,7 @@ describe("phone mail without a paired computer", () => {
 
   it("opens mail for a tapped due notice, at launch and while running", async () => {
     backend.accounts = [account];
-    captureScheduledLink("/?panel=mail&scheduled=s1");
+    captureMailLink("/?panel=mail&scheduled=s1");
     render(<RemoteApp />);
     await screen.findByTestId("mail-source-pane");
 
@@ -105,9 +105,23 @@ describe("phone mail without a paired computer", () => {
     fireEvent.click(screen.getByTestId("unpaired-nav-start"));
     await waitFor(() => expect(screen.queryByTestId("mail-source-pane")).toBeNull());
     await act(async () => {
-      captureScheduledLink("/?panel=mail&scheduled=s2");
+      captureMailLink("/?panel=mail&scheduled=s2");
     });
     await screen.findByTestId("mail-source-pane");
+  });
+
+  it("opens mail for a tapped new-mail alert, once", async () => {
+    backend.accounts = [account];
+    expect(captureMailLink("/?panel=mail")).toBe(true);
+    render(<RemoteApp />);
+    await screen.findByTestId("mail-source-pane");
+
+    // The request was consumed: leaving mail stays left.
+    fireEvent.click(screen.getByTestId("unpaired-nav-start"));
+    await waitFor(() => expect(screen.queryByTestId("mail-source-pane")).toBeNull());
+    await accountsChanged();
+    expect(screen.queryByTestId("mail-source-pane")).toBeNull();
+    expect(captureMailLink("/?panel=chat&thread=t1")).toBe(false);
   });
 
   it("offers a confirmed local reset when the store key is gone", async () => {

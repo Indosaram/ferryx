@@ -269,6 +269,19 @@ async fn idle_loop(
     }
 }
 
+/// Keeps the time the account's alert status shows. A failed write only leaves the older time.
+async fn record_checked(ctx: &Arc<AppCtx>, account_id: &str) {
+    let ctx = Arc::clone(ctx);
+    let account_id = account_id.to_string();
+    let outcome = spawn_blocking_result("last check", move || {
+        ctx.with_db(|conn| crate::alert_policy::record_checked(conn, &account_id))
+    })
+    .await;
+    if let Err(error) = outcome {
+        log::warn!("the last mail check was not recorded: {error}");
+    }
+}
+
 /// One sync pass of an account, reported as `sync {accountId, state, error}`
 /// events (contract C1): `started`, then `finished` or `error`. Carried by the
 /// generic backend event callback with the state in the `provider` slot and
@@ -279,6 +292,7 @@ pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usi
     let result = sync_account_pass(Arc::clone(&ctx), account_id).await;
     match &result {
         Ok(_) => {
+            record_checked(&ctx, account_id).await;
             crate::ffi::emit_event("sync", account_id, "finished", "");
             crate::ffi::emit_connection_event(account_id, true);
             let unread_ctx = Arc::clone(&ctx);
@@ -485,6 +499,7 @@ async fn emit_arrivals(
             &arrival.message_id,
             &arrival.sender,
             &arrival.subject,
+            &arrival.category,
             arrival.cursor,
             arrival.epoch,
         );
@@ -761,6 +776,7 @@ pub(crate) async fn run_once_receive_only(
         match sync_account_receive_only_pass(Arc::clone(&ctx), deadline, &mut outcome).await {
             Ok(()) => {
                 outcome.status = AccountRunStatus::Complete;
+                record_checked(&ctx, account_id).await;
                 crate::ffi::emit_event("sync", account_id, "finished", "");
                 crate::ffi::emit_connection_event(account_id, true);
             }
@@ -1104,6 +1120,8 @@ pub struct NewMailArrival {
     pub message_id: String,
     pub sender: String,
     pub subject: String,
+    /// The Smart Inbox category stored with the message.
+    pub category: String,
     pub cursor: u64,
     pub epoch: u64,
 }
@@ -1578,6 +1596,7 @@ fn insert_envelopes_with_arrivals_inner(
                                 .filter(|name| !name.is_empty())
                                 .unwrap_or_else(|| env.from_address.clone()),
                             subject: env.subject.clone(),
+                            category: smart_category.to_string(),
                             cursor: u64::from(env.uid),
                             epoch: u64::from(effective_uid_validity),
                         });
@@ -2065,6 +2084,7 @@ mod tests {
             message_id: message_id.to_string(),
             sender: "b".to_string(),
             subject: "s".to_string(),
+            category: "personal".to_string(),
             cursor: 1,
             epoch: 1,
         };

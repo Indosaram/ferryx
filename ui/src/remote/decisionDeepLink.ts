@@ -19,7 +19,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 
 import type { DeepLinkPanel } from "../lib/scopedContracts";
-import { captureScheduledLink } from "../mail/app/scheduled_link";
+import { captureMailLink } from "../mail/app/scheduled_link";
 
 /** Where the panel focuses: one card, or just the panel when no valid session is named. */
 export type DecisionFocus = {
@@ -163,8 +163,8 @@ export function useDecisionDeepLink(
 
   useEffect(() => {
     const follow = (url: unknown) => {
-      // A scheduled-mail tap is taken by the mail prompt, not by the panels.
-      if (typeof url !== "string" || captureScheduledLink(url)) return;
+      // A mail tap is taken by the mail view, not by the panels.
+      if (typeof url !== "string" || captureMailLink(url)) return;
       const target = parseDecisionLink(url);
       if (!target) return;
       seqRef.current += 1;

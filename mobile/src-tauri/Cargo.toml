@@ -37,6 +37,8 @@ rand = "0.8"
 ferryx-attach-core = { path = "../../crates/ferryx-attach-core" }
 ferryx-mail = { path = "../../crates/ferryx-mail" }
 ferryx-mail-core = { path = "../../crates/ferryx-mail-core" }
+# Fast alerts seal the mail password to the watcher's public key (src/mail/alerts/fast.rs).
+ferryx-mail-seal = { path = "../../crates/ferryx-mail-seal" }
 # Due times of scheduled mail notices, and the expiry of Google access tokens on Android.
 chrono = "0.4"
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
@@ -66,6 +68,10 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSObject", "NSData", "NSPathUtilities", "NSValue"] }
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "UIActivity", "UIActivityViewController", "UIViewController", "UIView", "UIWindow", "UIPopoverPresentationController", "UIPresentationController", "objc2-core-foundation", "UIResponder", "UIApplication", "UIFeedbackGenerator", "UISelectionFeedbackGenerator", "UIImpactFeedbackGenerator", "UINotificationFeedbackGenerator"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
+
+# Scanning the recovery QR code of mail decision sync.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
 
 [dev-dependencies]
 tempfile = "3.17"

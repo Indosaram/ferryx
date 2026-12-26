@@ -7,7 +7,7 @@
 pub mod alerts;
 pub mod arrivals;
 #[cfg(target_os = "android")]
-mod arrivals_android;
+pub(crate) mod arrivals_android;
 #[cfg(target_os = "ios")]
 mod arrivals_ios;
 pub mod attachments;

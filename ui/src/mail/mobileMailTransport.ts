@@ -6,12 +6,14 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { toIpcError } from "@/lib/tauri";
 import { listen } from "@tauri-apps/api/event";
+import type { AlertChange, AlertOverview, HostWatchRequest, MailAlertsApi } from "./mailAlerts";
 import type { InboundCompose, MailBackendEvent, MailHandlerResult, MailStatus, MailTransport, ScheduleNotice } from "./shellTransport";
 
 export const MAIL_UNSUPPORTED = "MAIL_UNSUPPORTED";
 
 export interface MobileMailTransport extends Required<MailTransport> {
   readonly kind: "mobile";
+  readonly alerts: MailAlertsApi;
   shareAttachment(token: string): Promise<{ ok: boolean; errorMsg: string }>;
   /** A Google ID token for relay registration; the caller sends it on and never stores it. */
   googleIdToken(nonce: string): Promise<string>;
@@ -70,8 +72,35 @@ export function createMobileMailTransport(): MobileMailTransport {
     }, 0);
   };
 
+  const alerts: MailAlertsApi = {
+    overview: () => command<AlertOverview>("cmd_mail_alert_overview"),
+    set: (accountId, mode, preview, newMail, googleIdToken) =>
+      command<AlertChange>("cmd_mail_alert_set", { accountId, mode, preview, newMail, googleIdToken: googleIdToken ?? null }),
+    async requestPermission() {
+      await command("cmd_mail_push_enable");
+    },
+    async openSettings(screen) {
+      await command("cmd_mail_alert_open_settings", { screen });
+    },
+    async graphConsent(accountId) {
+      await command("cmd_mail_graph_alerts_consent", { accountId });
+    },
+    googleIdToken: (nonce) => command<string>("cmd_mail_google_id_token", { nonce }),
+    hostSelect: (accountId, googleIdToken) =>
+      command<HostWatchRequest>("cmd_mail_alerts_host_select", { accountId, googleIdToken: googleIdToken ?? null }),
+    async hostRemove(accountId) {
+      await command("cmd_mail_alerts_host_remove", { accountId });
+    },
+    async setComputer(accountId, computer) {
+      await command("cmd_mail_alert_computer", { accountId, computer });
+    },
+    setFast: (accountId, on, consentVersion) =>
+      command<AlertChange>("cmd_mail_alert_fast", { accountId, on, consentVersion: consentVersion ?? null }),
+  };
+
   return {
     kind: "mobile",
+    alerts,
 
     async call(method: string, args: readonly unknown[]): Promise<MailHandlerResult> {
       try {

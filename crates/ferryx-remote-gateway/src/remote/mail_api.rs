@@ -98,7 +98,9 @@ fn ipc_refusal(error: ferryx_foundation::ipc_error::IpcError) -> Response {
 
 /// Methods that touch the host's local filesystem or desktop OS shell and must never run remotely.
 fn is_remote_forbidden_method(method: &str) -> bool {
-    matches!(
+    // Decision sync holds this machine's account session and hands out its key.
+    method.starts_with("MailSync")
+        || matches!(
         method,
         "MailImportLegacy"
             | "ImportLegacy"
@@ -109,7 +111,7 @@ fn is_remote_forbidden_method(method: &str) -> bool {
             | "PickAttachmentFile"
             | "MailOpenAttachment"
             | "MailSaveAttachment"
-    )
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,7 +197,7 @@ pub(super) async fn http_watcher_select(
     if state.push.store.device_seal_key(&device.id).is_none() {
         return refuse("MAIL_SEAL_KEY_MISSING");
     }
-    let accounts = match host::accounts().await {
+    let accounts = match crate::mail_service::mail_gateway_service().accounts().await {
         Ok(accounts) => accounts,
         Err(error) => return ipc_refusal(error),
     };
@@ -471,6 +473,7 @@ mod tests {
     #[test]
     fn remote_forbidden_methods_are_refused() {
         assert!(is_remote_forbidden_method("MailImportLegacy"));
+        assert!(is_remote_forbidden_method("MailSyncRecovery"));
         assert!(is_remote_forbidden_method("OpenAttachment"));
         assert!(is_remote_forbidden_method("SaveAttachment"));
         assert!(!is_remote_forbidden_method("ListAccounts"));
