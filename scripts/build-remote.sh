@@ -312,7 +312,9 @@ if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; t
         "echo \"batch-gate: remote testing \$_fx_b_head in \$_fx_b_wt\" >&2")
       # Runs after the cleanup trap is set, so a failed setup still removes the worktree.
       batch_skip_ui=""
-      if [ -z "${FERRYX_BATCH_SKIP_UI+set}" ]; then
+      if [ -n "${FERRYX_BATCH_SKIP_UI+set}" ]; then
+        batch_skip_ui="FERRYX_BATCH_SKIP_UI=$(fx_shquote "$FERRYX_BATCH_SKIP_UI") "
+      else
         case "$quoted" in
           *test-fleet/shard.mjs*|*"--cwd ui"*|*gridFrameSeam*|*"src-tauri/Cargo.toml"*)
             case "$quoted" in
