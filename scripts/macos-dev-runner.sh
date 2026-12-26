@@ -112,9 +112,9 @@ install_atomic "$SRC_TAURI_DIR/icons/icon.icns" "$RESOURCES_DIR/icon.icns"
 # falling back to an installed Ferryx team identity or ad-hoc "-" for contributors.
 SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
-    if security find-identity -v -p codesigning 2>/dev/null | grep -q 'Developer ID Application: Indo Yoon (5DUM8WPB4C)'; then
-        SIGN_ID="Developer ID Application: Indo Yoon (5DUM8WPB4C)"
-    else
+    SIGN_ID="Developer ID Application: Indo Yoon (5DUM8WPB4C)"
+    # Not `| grep -q`: it stops at the match, and under pipefail the lookup it cuts off counts as failed.
+    if [[ "$(security find-identity -v -p codesigning 2>/dev/null || true)" != *"$SIGN_ID"* ]]; then
         SIGN_ID="-"
     fi
 fi
