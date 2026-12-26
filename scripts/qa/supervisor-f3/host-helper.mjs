@@ -195,10 +195,13 @@ async function awaitExit({ key, deadlineMs = 120_000 }) {
  * prompt with a Reply naming its token, and every other turn (assessments) with "complete".
  */
 let engineStub = null;
-async function startEngineStub({ profile, mhcBin }) {
+async function startEngineStub({ profile, mhcBin, worktree }) {
   requireProfile(profile);
   if (engineStub) throw fail('SPAWN_REFUSED', 'engine stub already running');
   if (!isAbsolute(mhcBin ?? '') || !existsSync(mhcBin)) throw fail('ENGINE_REFUSED', `mhc ${mhcBin} is not an absolute existing path`);
+  // The core runs on the fap runtime of its checkout: without it the daemon only ever reports the
+  // core unavailable, so a missing one is refused here with the command that fetches it.
+  await run(process.execPath, [join(worktree, 'scripts', 'fetch-fap.mjs'), '--check']);
   const requests = join(profile, 'evidence', 'f3-provider-requests.jsonl');
   mkdirSync(dirname(requests), { recursive: true });
   const server = createHttpServer((request, response) => {

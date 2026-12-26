@@ -36,6 +36,8 @@ export const SCENARIOS = Object.freeze([
   { id: 'F3-D1', clause: 'macOS and Windows desktop show the same decision card', lanes: ['macos', 'windows'],
     artifacts: ['screenshot', 'ocr', 'panel-read', 'gui-receipt'],
     assertions: ['card-is-the-fleet-decision', 'card-command-on-screen', 'recommended-option-on-screen'], cross: ['same-card-both-desktops'] },
+  // The macOS lane types the prompt. The supervisor core does not run on Windows, so without the
+  // macOS lane F3-D2 and F3-D3 end blocked (seams replyBlock) after proving the prompt.
   { id: 'F3-D2', clause: 'macOS and Windows desktop show the same prompt and Reply', lanes: ['macos', 'windows'],
     artifacts: ['screenshot', 'ocr', 'transcript-read'],
     assertions: ['prompt-row-stored', 'reply-row-stored', 'prompt-on-screen', 'reply-on-screen'], cross: ['same-prompt-and-reply-both-desktops'] },

@@ -25,7 +25,7 @@ import { FRONTEND_DEV_URL } from '../../lib/qa-scenarios/frontend-server.mjs';
 import { connectRemoteAgent } from './remote-agent.mjs';
 import { LaneBlocked, StepFailed, recordIdentity, markNotRun, runStep, stopExact, until } from './steps.mjs';
 import { scenariosForLane } from './contract.mjs';
-import { acceptedReply, configureGateway, engineReady, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, ocrShows, reportGoalRequest, decisionsNamingNonce, gatewayPortFor, hubEnv, isolationProblems, globalRetryRule, namesNonce, rowFocusVerdict, rpcCommand, rulesLineText, typedInto, uniqueSession, windowRect } from './seams.mjs';
+import { acceptedReply, configureGateway, framePoint, ownerRowOf, pairOf, panelReadRequest, replyBlock, turnOnSupervisor, typingLane, compactOcrShows, workspaceProblem, ocrShows, reportGoalRequest, decisionsNamingNonce, gatewayPortFor, hubEnv, isolationProblems, globalRetryRule, namesNonce, rowFocusVerdict, rpcCommand, rulesLineText, typedInto, uniqueSession, windowRect } from './seams.mjs';
 import { terminalTokenShown, singleLineOcrShows, scrollDelta, startupDsrObserved } from './seams.mjs';
 import { decodePng, encodePng, ocrImage } from './png.mjs';
 
@@ -136,9 +136,11 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
       FERRYX_QA_GATEWAY_PORT: String(gatewayPort) };
     // The lane typing the owner prompt runs the supervisor core on mhc against a loopback stub
     // provider: without a core that can take a turn the composer's message is not answered.
-    const typing = lane.name === (run.lanes.includes('windows') ? 'windows' : 'macos');
-    if (typing && host.mhcBin) {
-      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin });
+    const typing = lane.name === typingLane(run.lanes);
+    const noReply = replyBlock(run.lanes);
+    const core = typing && !noReply && Boolean(host.mhcBin);
+    if (core) {
+      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin, worktree: host.worktree });
       lane.write('engine', 'engine-stub.json', engine);
       Object.assign(env, engine.env);
     }
@@ -160,13 +162,8 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
     // The supervisor's owner: the app's own setup (the "Turn on the supervisor" action) run on
     // this daemon, which provisions the local account as the one owner and maps the worktree.
     // Without an owner every composer message is refused UNAUTHORIZED.
-    lane.write('supervisor', 'setup.json', await call('supervisor-setup', [{ type: 'supervisorSetup', request: { action: 'run', importMemory: false, projects: [{ name: 'f3', path: setup.repo }] } }]));
-    if (typing && host.mhcBin) {
-      const ready = await until('the supervisor engine ready', async () => (await exchange('engine-status', [{ type: 'supervisorEngine', request: { action: 'status' } }])).at(-1),
-        engineReady, { deadlineMs: 180_000, gapMs: 2_000 });
-      lane.write('supervisor', 'engine-status.json', ready);
-    }
-    if (shared.panesOnDesktop && lane.name === (run.lanes.includes('windows') ? 'windows' : 'macos')) {
+    await turnOnSupervisor({ exchange, write: (...entry) => lane.write(...entry), repo: setup.repo, core });
+    if (shared.panesOnDesktop && typing) {
       shared.hostPanes({ call, helper, setup, wrappers });
       await shared.spawnPanes();
     }
@@ -327,15 +324,26 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
       await frame('decision-final', step);
     });
 
-    // F3-D2: one owner prompt, typed into the Windows desktop's composer through MahoRD, and the
+    // F3-D2: one owner prompt, typed into one desktop's composer through MahoRD, and the
     // supervisor's Reply: both on each desktop's screen and in each desktop's transcript read.
+    // The macOS lane types it; a run without that lane proves the prompt and blocks on the Reply.
     await runStep(lane, 'F3-D2', async (step) => {
       const prompt = shared.prompt;
       const token = shared.promptToken;
-      // One desktop types the prompt: Windows when it is in the run, else macOS.
-      if (lane.name === (run.lanes.includes('windows') ? 'windows' : 'macos')) {
+      if (typing) {
         await frame('before-prompt', step);
         await sendComposer(step, prompt, token);
+        shared.promptSettled(true);
+      } else if (!(await shared.promptTyped)) {
+        throw new LaneBlocked('PROMPT_NOT_TYPED', `the ${typingLane(run.lanes)} lane ended before it typed the owner prompt`);
+      }
+      if (noReply) {
+        const page = await until('the prompt in the transcript', () => transcript(null), (seen) => ownerRowOf(seen, prompt) !== null, { deadlineMs: 60_000 });
+        step.artifact('transcript-read', 'transcript.json', page);
+        step.assert('prompt-row-stored', ownerRowOf(page, prompt) !== null, { prompt });
+        const shown = await visible(step, 'prompt-on-screen', (r) => shows(r.text, token));
+        step.assert('prompt-on-screen', shows(shown.read.text, token), { token });
+        throw new LaneBlocked(noReply.code, noReply.detail);
       }
       const rows = await until('prompt and reply in the transcript', () => transcript(null), (page) => pairOf(page, prompt) !== null, { deadlineMs: 180_000 });
       step.artifact('transcript-read', 'transcript.json', rows);
@@ -372,9 +380,11 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
       const bytes = Buffer.from(file.base64, 'base64');
       step.artifact('export-file', `export/${fresh.name}`, bytes);
       const rows = await transcript(step, 'at-export');
-      const pair = pairOf(rows, shared.prompt);
       const text = bytes.toString('utf8');
-      step.assert('export-holds-prompt', pair !== null && text.includes(pair.owner.text), { name: fresh.name, bytes: bytes.length });
+      const owner = ownerRowOf(rows, shared.prompt);
+      step.assert('export-holds-prompt', owner !== null && text.includes(owner.text), { name: fresh.name, bytes: bytes.length });
+      if (noReply) throw new LaneBlocked(noReply.code, noReply.detail);
+      const pair = pairOf(rows, shared.prompt);
       step.assert('export-holds-reply', pair !== null && text.includes(pair.reply.text), { name: fresh.name });
       await frame('after-export', step);
     });
@@ -557,6 +567,7 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
     if (mahord) await mahord.screenshot(AbortSignal.timeout(10_000)).then((bytes) => lane.write('screenshot', 'frames/failure.png', bytes)).catch(() => {});
   } finally {
     markNotRun(lane, ids, lane.receipt.blocked ? `${lane.receipt.blocked.code}` : 'lane stopped before this step');
+    if (lane.name === typingLane(run.lanes)) shared.promptSettled(false);
     shared.desktopDone(lane.name);
     await cleanupLane({ lane, agent, helper, mahord, setup, gui, daemon, wrappers });
   }
@@ -638,15 +649,6 @@ async function launchGui({ agent, helper, mahord, setup, host, run, lane }) {
   lane.write('gui-receipt', 'gui-launch.json', gui);
   if (gui.role !== 'gui' || gui.status !== 'spawned' || gui.executable !== setup.guiBinary || !gui.processStart) throw new StepFailed('GUI_LAUNCH', JSON.stringify(gui));
   return gui;
-}
-
-export function pairOf(page, prompt) {
-  const rows = page?.rows ?? page?.messages ?? page?.items ?? [];
-  const owner = rows.find((row) => row.role === 'owner' && row.text === prompt);
-  if (!owner) return null;
-  const reply = rows.find((row) => row.role === 'supervisor' && row.requestId === `reply:${owner.requestId}`)
-    ?? rows.find((row) => row.role === 'supervisor' && row.id > owner.id);
-  return reply ? { owner, reply } : null;
 }
 
 const firstWords = (text) => String(text).replace(/\s+/g, ' ').trim().split(' ').slice(0, 3).join(' ');
