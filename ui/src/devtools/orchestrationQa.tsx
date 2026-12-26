@@ -95,7 +95,8 @@ function fakeClient(state: string): UnifiedSupervisorClient {
     switch (change.op) {
       case "setBacklogPriority":
         if (entry) entry.priority = change.priority as number;
-        view.backlog.items.sort((left, right) => left.priority - right.priority);
+        // The hub's order: priority, then age. The ids here count up with age.
+        view.backlog.items.sort((left, right) => left.priority - right.priority || left.itemId.localeCompare(right.itemId));
         break;
       case "cancelBacklogItem":
         view.backlog.items = view.backlog.items.filter((candidate) => candidate !== entry);

@@ -13,7 +13,9 @@
  *
  * --orchestration captures instead the parts, delivery and backlog panel (`?panel=orchestration`):
  * every state, desktop at 1280 px and phone at 390 px, light and dark, plus the confirm steps
- * open. It fails on horizontal overflow, a logged error or a capture that cannot be reached.
+ * open and a `saved` shot after changing a delivery mode, reordering and cancelling a backlog
+ * item. It fails on horizontal overflow, a logged error, a capture that cannot be reached or a
+ * change the page does not show.
  *
  * Starts its own Vite dev server on a free port and a headless browser on a throwaway profile;
  * both stop before exit.
@@ -159,12 +161,71 @@ const HIDDEN_HEIGHT_PROBE = () =>
   Math.max(0, ...Array.from(document.querySelectorAll('[data-testid="qa-orchestration"] *'), (el) =>
     /auto|scroll/.test(getComputedStyle(el).overflowY) ? el.scrollHeight - el.clientHeight : 0));
 
+const BACKLOG_TITLES = () =>
+  Array.from(document.querySelectorAll('[data-testid="backlog-item"]'), (item) => item.querySelector("p")?.textContent ?? "");
+
+/**
+ * Changes a delivery mode, a backlog priority and cancels an item through the panel's controls,
+ * then checks the page shows what the hub saved. Returns what was observed before and after.
+ */
+async function saveChanges(page, name, report) {
+  const fail = (message) => report.failures.push(`${name}: ${message}`);
+  // Waits for the hub's answer to reach the page; the checks below name what did not.
+  const answered = async (predicate, arg) => {
+    try {
+      await page.waitForFunction(predicate, arg, { timeout: 15_000 });
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+    }
+  };
+  const modeSelect = 'select[aria-label="ferryx"]';
+  const before = { mode: await page.inputValue(modeSelect), order: await page.evaluate(BACKLOG_TITLES) };
+  const [asking, running, waiting] = before.order;
+  const mode = before.mode === "local" ? "pr" : "local";
+
+  await page.selectOption(modeSelect, mode);
+  await answered(([selector, value]) => {
+    const select = document.querySelector(selector);
+    return select?.value === value && !select.disabled;
+  }, [modeSelect, mode]);
+
+  // The waiting item goes to the highest priority, ahead of the running one.
+  await page.selectOption(`select[aria-label="Priority of ${waiting}"]`, "0");
+  await answered(([ahead, behind]) => {
+    const titles = Array.from(document.querySelectorAll('[data-testid="backlog-item"]'), (item) => item.querySelector("p")?.textContent);
+    return titles.indexOf(ahead) < titles.indexOf(behind);
+  }, [waiting, running]);
+  const reordered = await page.evaluate(BACKLOG_TITLES);
+
+  // The item with a question is not running, so it is cancelled without a confirmation; the
+  // reordered pair stays on screen.
+  await page.click(`button[aria-label="Cancel ${asking}"]`);
+  await answered((title) =>
+    Array.from(document.querySelectorAll('[data-testid="backlog-item"]')).every((item) => item.querySelector("p")?.textContent !== title), asking);
+
+  const after = { mode: await page.inputValue(modeSelect), order: await page.evaluate(BACKLOG_TITLES) };
+  if (after.mode !== mode) fail(`delivery mode of ferryx shows "${after.mode}", expected "${mode}"`);
+  if (!(before.order.indexOf(waiting) > before.order.indexOf(running) && reordered.indexOf(waiting) < reordered.indexOf(running))) {
+    fail(`"${waiting}" did not move ahead of "${running}": ${JSON.stringify(before.order)} -> ${JSON.stringify(reordered)}`);
+  }
+  if (after.order.includes(asking)) fail(`cancelled item "${asking}" is still listed`);
+  const expected = [waiting, running];
+  if (JSON.stringify(after.order) !== JSON.stringify(expected)) {
+    fail(`backlog shows ${JSON.stringify(after.order)}, expected ${JSON.stringify(expected)}`);
+  }
+  return { before, reordered, after, cancelled: asking };
+}
+
 async function captureOrchestration(context, port, evidenceDir, report) {
   for (const theme of ["light", "dark"]) {
     for (const { surface, viewport } of ORCHESTRATION_SIZES) {
-      const shots = [...ORCHESTRATION_STATES.map((state) => ({ state, confirm: false })), { state: "full", confirm: true }];
-      for (const { state, confirm } of shots) {
-        const name = `orchestration-${confirm ? "confirm" : state}-${viewport.width}-${theme}`;
+      const shots = [
+        ...ORCHESTRATION_STATES.map((state) => ({ kind: state, state })),
+        { kind: "confirm", state: "full" },
+        { kind: "saved", state: "full" },
+      ];
+      for (const { kind, state } of shots) {
+        const name = `orchestration-${kind}-${viewport.width}-${theme}`;
         const page = await context.newPage();
         page.on("console", (message) => {
           if (message.type() === "error") report.consoleErrors.push(`${name}: ${message.text()}`);
@@ -190,7 +251,8 @@ async function captureOrchestration(context, port, evidenceDir, report) {
             await page.click('button[aria-label^="Try delivering again: Tidy"]');
             await page.waitForSelector('[data-testid="delivery-item"] [role="alert"]', { timeout: 15_000 });
           }
-          if (confirm) {
+          const changes = kind === "saved" ? await saveChanges(page, name, report) : undefined;
+          if (kind === "confirm") {
             await page.click('button[aria-label^="No, do not deliver"]');
             await page.click('[data-testid="backlog-item"] button[aria-label^="Cancel Rewrite"]');
           }
@@ -201,7 +263,7 @@ async function captureOrchestration(context, port, evidenceDir, report) {
           const shot = join(evidenceDir, `${name}.png`);
           await page.screenshot({ path: shot, fullPage: true, animations: "disabled" });
           const overflow = await page.evaluate(OVERFLOW_PROBE);
-          report.captures[name] = { screenshot: shot, viewport, overflow };
+          report.captures[name] = { screenshot: shot, viewport, overflow, ...(changes ? { changes } : {}) };
           if (overflow.length > 0) report.failures.push(`${name}: horizontal overflow: ${overflow.join("; ")}`);
           console.log(`captured ${shot}`);
         } catch (error) {
