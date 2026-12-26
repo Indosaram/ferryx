@@ -7,11 +7,17 @@ pub const ENGINE_EXE: &str = "ferryx_engine.app/Contents/MacOS/ferryx_engine";
 const ENGINE_BUNDLE: &str = "ferryx_engine.app";
 const CEF_FRAMEWORK: &str = "Contents/Frameworks/Chromium Embedded Framework.framework";
 
-/// Chromium's macOS notification bridge drives UNUserNotificationCenter under the engine's own
-/// bundle id, so macOS asked to allow notifications for "Ferryx Browser Engine" (F3). Pages
-/// already notify through Ferryx (the Notification shim and the engine's permission requests),
-/// so the engine never shows OS notifications of its own.
-pub const PLATFORM_SWITCHES: &[&str] = &["--disable-features=NativeNotifications"];
+/// Switches every macOS engine (windowed desktop and headless daemon) gets:
+/// - `--disable-features=NativeNotifications`: Chromium's macOS notification bridge drives
+///   `UNUserNotificationCenter` under the engine's own bundle id, so macOS asked to allow
+///   notifications for "Ferryx Browser Engine" (F3). Pages notify through Ferryx instead.
+/// - `--use-mock-keychain`: matches `ferryx_engine`'s `MAC_MOCK_KEYCHAIN_SWITCH` so desktop
+///   and headless daemon launches explicitly advertise the same deterministic cookie-encryption
+///   key source without prompting the login keychain.
+pub const PLATFORM_SWITCHES: &[&str] = &[
+    "--disable-features=NativeNotifications",
+    "--use-mock-keychain",
+];
 
 pub fn configure(command: &mut std::process::Command, parent: isize) {
     command.arg(format!("--ferryx-parent-window={parent}"));

@@ -12,8 +12,15 @@ pub use super::wayland_osr::OffscreenUnavailable;
 
 pub const ENGINE_EXE: &str = "ferryx_engine";
 
-/// Switches only Linux engines get: none.
-pub const PLATFORM_SWITCHES: &[&str] = &[];
+/// Switches every Linux engine (windowed desktop, Wayland OSR, and headless daemon) gets.
+///
+/// `--password-store=basic` forces Chromium's `os_crypt_linux` to use the exact same cookie
+/// encryption key source whether launched from a graphical desktop session (with D-Bus GNOME
+/// Keyring / KWallet) or from a headless daemon (systemd / SSH without an unlocked keyring).
+/// Without this, daemon-written and desktop-written cookies use incompatible encryption keys
+/// (`v10` vs `v11`) and cannot be decrypted across profile handover. Profile directories are
+/// created with owner-only (`0700`) permissions on Unix.
+pub const PLATFORM_SWITCHES: &[&str] = &["--password-store=basic"];
 
 /// The engine "parent" of a native Wayland session: no window, tabs paint off screen.
 pub const OFFSCREEN_PARENT: isize = 0;

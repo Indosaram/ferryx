@@ -480,7 +480,7 @@ static TAB_OPENED: LazyLock<tokio::sync::Notify> = LazyLock::new(Default::defaul
 /// single [`EngineProcess`] waiter until it exits.
 static EXITING: LazyLock<Mutex<HashMap<String, EngineProcess>>> = LazyLock::new(Default::default);
 /// How long a quitting engine gets before the next engine of its profile ends it.
-const PREVIOUS_ENGINE_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PREVIOUS_ENGINE_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How the profile's previous engine was out of the way of a new one.
 #[derive(Debug, PartialEq, Eq)]
@@ -924,6 +924,61 @@ pub fn is_running(profile: &str) -> bool {
     ENGINES.lock().contains_key(profile)
 }
 
+/// Returns the OS PID of the currently running engine process for `profile`, if any.
+pub fn engine_pid(profile: &str) -> Option<u32> {
+    ENGINES.lock().get(profile).map(|engine| engine.process.pid())
+}
+
+/// Waits for a previously stopped engine of `profile` (already moved to `EXITING`) to exit
+/// cleanly, killing it after `timeout`. Blocking: run through `run_blocking`.
+pub fn wait_profile_engine_exited(profile: &str, timeout: Duration) {
+    let _launching = LAUNCHING.lock();
+    let _ = end_previous_engine(profile, timeout);
+}
+
+/// Closes every tab belonging to `profile`, tells its engine to quit, and waits (up to
+/// `timeout`, killing the process on timeout) until the engine has exited and flushed its
+/// profile cookies/storage to disk. Blocking: run through `run_blocking`.
+pub fn stop_profile_engine(profile: &str, timeout: Duration) {
+    let tab_ids: Vec<String> = {
+        let mut tabs = TABS.lock();
+        let ids: Vec<String> = tabs
+            .iter()
+            .filter(|(_, tab)| tab.profile == profile)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            tabs.remove(id);
+        }
+        ids
+    };
+    for id in &tab_ids {
+        drop_surface(id);
+        send(profile, &EngineCommand::Close { tab: id.clone() });
+    }
+    end_if_idle(profile);
+    wait_profile_engine_exited(profile, timeout);
+}
+
+/// Command-line switches that guarantee desktop and headless daemon engines use the exact same
+/// Chromium cookie-encryption key source for a shared profile directory on this OS.
+pub const fn cookie_encryption_switches() -> &'static [&'static str] {
+    #[cfg(target_os = "linux")]
+    {
+        &["--password-store=basic"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["--use-mock-keychain"]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows Chromium uses the current user's DPAPI key, identical across desktop and
+        // user-session daemon processes.
+        &[]
+    }
+}
+
 /// A debug build appends these whitespace-separated Chromium switches to the engine command
 /// line (QA: `--remote-debugging-port` for a CDP virtual authenticator,
 /// `--use-fake-device-for-media-stream`); release builds ignore it.
@@ -978,7 +1033,16 @@ pub fn ensure_running(
             let failed =
                 |error: std::io::Error| BrowserError::CreateFailed(format!("CEF engine: {error}"));
             if let Some(cache_dir) = launch.cache_dir {
-                std::fs::create_dir_all(cache_dir).map_err(failed)?;
+                if !cache_dir.is_dir() {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    builder.create(cache_dir).map_err(failed)?;
+                }
             }
             // Runs under `LAUNCHING`, so no other engine takes the fixed port in between.
             let mut takes_fixed_port = false;
@@ -4314,5 +4378,360 @@ mod tests {
             Err(BrowserError::NavigationFailed(_))
         ));
         TABS.lock().remove("orphan-print-tab");
+    }
+
+    /// Both desktop and headless daemon `ferryx_engine` launches must carry the exact same
+    /// cookie-encryption key-source switches (e.g. `--password-store=basic` on Linux,
+    /// `--use-mock-keychain` on macOS) and the same `FERRYX_CEF_CACHE` path so cookies written
+    /// by either owner are readable by the other after profile handover.
+    #[test]
+    fn desktop_and_headless_engines_use_matching_cookie_encryption_key_source() {
+        let dir = Path::new("engine");
+        let profile_dir = Path::new("/tmp/ferryx-profile-parity");
+        let desktop_parents: Vec<isize> = {
+            #[cfg(target_os = "linux")]
+            {
+                vec![7, OFFSCREEN_PARENT]
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                vec![7]
+            }
+        };
+
+        let headless_cmd = engine_command(
+            &EngineLaunch {
+                engine_dir: dir,
+                cache_dir: Some(profile_dir),
+                parent: HEADLESS_PARENT,
+            },
+            Vec::new(),
+        );
+        let headless_args: Vec<String> = headless_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let headless_cache = headless_cmd
+            .get_envs()
+            .find(|(k, _)| k.to_str() == Some("FERRYX_CEF_CACHE"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(
+            headless_cache.as_deref(),
+            Some(profile_dir.to_str().unwrap())
+        );
+
+        for &required in cookie_encryption_switches() {
+            assert!(
+                headless_args.iter().any(|arg| arg.as_str() == required),
+                "headless launch missing cookie key switch {required}: {headless_args:?}"
+            );
+        }
+
+        for parent in desktop_parents {
+            let desktop_cmd = engine_command(
+                &EngineLaunch {
+                    engine_dir: dir,
+                    cache_dir: Some(profile_dir),
+                    parent,
+                },
+                Vec::new(),
+            );
+            let desktop_args: Vec<String> = desktop_cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let desktop_cache = desktop_cmd
+                .get_envs()
+                .find(|(k, _)| k.to_str() == Some("FERRYX_CEF_CACHE"))
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!(desktop_cache, headless_cache);
+            for &required in cookie_encryption_switches() {
+                assert!(
+                    desktop_args.iter().any(|arg| arg.as_str() == required),
+                    "desktop launch (parent={parent}) missing cookie key switch {required}: {desktop_args:?}"
+                );
+            }
+        }
+    }
+
+    /// Engine integration test on Linux: proves that a cookie written by the daemon engine
+    /// (`HEADLESS_PARENT`) in profile P is readable by the desktop engine (`OFFSCREEN_PARENT`)
+    /// after profile lock handover, AND a cookie written by the desktop engine is readable by
+    /// the daemon engine afterwards (matching `--password-store=basic` cookie-encryption key
+    /// source). Runs whenever `FERRYX_CEF_ENGINE_DIR` or an installed engine is present; skips
+    /// cleanly otherwise unless `FERRYX_REQUIRE_ENGINE_TESTS=1`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_daemon_and_desktop_engines_share_readable_cookies_across_handover() {
+        use crate::browser::data_paths::{cef_profile_dir, process_data_root};
+        use crate::browser::profile_lock::{ProfileOwnerKind, ProfileOwnerLock};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let engine_dir = std::env::var_os("FERRYX_CEF_ENGINE_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.join(ENGINE_EXE).is_file())
+            .or_else(|| process_data_root().and_then(|root| super::engine_dir(&root)));
+        let Some(engine_dir) = engine_dir else {
+            if std::env::var("FERRYX_REQUIRE_ENGINE_TESTS").as_deref() == Ok("1") {
+                panic!(
+                    "FERRYX_REQUIRE_ENGINE_TESTS=1 but no Linux ferryx_engine binary was found"
+                );
+            }
+            return;
+        };
+
+        // Tiny local HTTP fixture page on loopback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback http");
+        let port = listener.local_addr().unwrap().port();
+        let page_url = format!("http://127.0.0.1:{port}/");
+        let server_task = tokio::spawn(async move {
+            let body = "<!doctype html><html><body>cookie-handover-ok</body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let profile_id = format!("linux-cookie-handover-{}", uuid::Uuid::new_v4());
+        let profile_dir = cef_profile_dir(root.path(), &profile_id);
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+
+        async fn open_and_wait_load(
+            engine_dir: PathBuf,
+            profile_dir: PathBuf,
+            profile_id: String,
+            parent: isize,
+            tab_id: String,
+            url: String,
+        ) {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+            let sink: EventSink = Arc::new(move |_profile: &str, event: Event| {
+                let _ = tx.send(event);
+            });
+            let open_tab = tab_id.clone();
+            let open_url = url.clone();
+            tokio::task::spawn_blocking(move || {
+                let launch = EngineLaunch {
+                    engine_dir: &engine_dir,
+                    cache_dir: Some(&profile_dir),
+                    parent,
+                };
+                open(
+                    &launch,
+                    &profile_id,
+                    sink,
+                    &open_tab,
+                    PhysicalRect {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    },
+                    &open_url,
+                    true,
+                    None,
+                    &OpenRequest::default(),
+                )
+            })
+            .await
+            .expect("open task")
+            .expect("open CEF tab");
+
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let mut reached_target = false;
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        Event::Address { tab, url: addr } if tab == tab_id => {
+                            if addr.starts_with(&url) {
+                                reached_target = true;
+                            }
+                        }
+                        Event::Loading {
+                            tab,
+                            loading: false,
+                            url: loaded_url,
+                            ..
+                        } if tab == tab_id => {
+                            if reached_target
+                                || loaded_url
+                                    .as_deref()
+                                    .is_some_and(|u| u.starts_with(&url))
+                            {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("tab finished loading within timeout");
+        }
+
+        async fn read_cookies(tab: &str, url: &str) -> HashMap<String, String> {
+            let value = devtools(
+                tab,
+                "Network.getCookies",
+                serde_json::json!({ "urls": [url] }),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("Network.getCookies");
+            value["cookies"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|c| {
+                    Some((
+                        c["name"].as_str()?.to_string(),
+                        c["value"].as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        }
+
+        // Phase 1: Daemon (HEADLESS_PARENT) acquires lock, sets `daemon_cookie`, stops cleanly.
+        let mut daemon_lock =
+            ProfileOwnerLock::try_acquire(&profile_dir, ProfileOwnerKind::Daemon, None)
+                .expect("daemon acquires profile lock");
+        let tab1 = format!("tab-daemon-1-{}", uuid::Uuid::new_v4());
+        open_and_wait_load(
+            engine_dir.clone(),
+            profile_dir.clone(),
+            profile_id.clone(),
+            HEADLESS_PARENT,
+            tab1.clone(),
+            page_url.clone(),
+        )
+        .await;
+        daemon_lock
+            .update_engine_pid(engine_pid(&profile_id))
+            .expect("update daemon engine pid");
+        let set_res = devtools(
+            &tab1,
+            "Network.setCookie",
+            serde_json::json!({
+                "url": page_url,
+                "name": "daemon_cookie",
+                "value": "from_daemon_1",
+                "path": "/",
+                "expires": expires,
+            }),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("daemon sets cookie");
+        assert_eq!(set_res["success"], true);
+        assert_eq!(
+            read_cookies(&tab1, &page_url)
+                .await
+                .get("daemon_cookie")
+                .map(String::as_str),
+            Some("from_daemon_1")
+        );
+        let stop_profile = profile_id.clone();
+        tokio::task::spawn_blocking(move || {
+            stop_profile_engine(&stop_profile, PREVIOUS_ENGINE_EXIT_TIMEOUT);
+        })
+        .await
+        .expect("stop daemon engine");
+        daemon_lock.release();
+
+        // Phase 2: Desktop (OFFSCREEN_PARENT) acquires lock, reads `daemon_cookie`, sets `desktop_cookie`.
+        let mut desktop_lock =
+            ProfileOwnerLock::try_acquire(&profile_dir, ProfileOwnerKind::Desktop, None)
+                .expect("desktop acquires profile lock after handover");
+        let tab2 = format!("tab-desktop-2-{}", uuid::Uuid::new_v4());
+        open_and_wait_load(
+            engine_dir.clone(),
+            profile_dir.clone(),
+            profile_id.clone(),
+            OFFSCREEN_PARENT,
+            tab2.clone(),
+            page_url.clone(),
+        )
+        .await;
+        desktop_lock
+            .update_engine_pid(engine_pid(&profile_id))
+            .expect("update desktop engine pid");
+        let desktop_seen = read_cookies(&tab2, &page_url).await;
+        assert_eq!(
+            desktop_seen.get("daemon_cookie").map(String::as_str),
+            Some("from_daemon_1"),
+            "desktop engine must decrypt cookie written by daemon engine: {desktop_seen:?}"
+        );
+        let set_res = devtools(
+            &tab2,
+            "Network.setCookie",
+            serde_json::json!({
+                "url": page_url,
+                "name": "desktop_cookie",
+                "value": "from_desktop_2",
+                "path": "/",
+                "expires": expires,
+            }),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("desktop sets cookie");
+        assert_eq!(set_res["success"], true);
+        let stop_profile = profile_id.clone();
+        tokio::task::spawn_blocking(move || {
+            stop_profile_engine(&stop_profile, PREVIOUS_ENGINE_EXIT_TIMEOUT);
+        })
+        .await
+        .expect("stop desktop engine");
+        desktop_lock.release();
+
+        // Phase 3: Daemon (HEADLESS_PARENT) acquires lock again and reads BOTH cookies.
+        let daemon_lock_2 =
+            ProfileOwnerLock::try_acquire(&profile_dir, ProfileOwnerKind::Daemon, None)
+                .expect("daemon reacquires profile lock");
+        let tab3 = format!("tab-daemon-3-{}", uuid::Uuid::new_v4());
+        open_and_wait_load(
+            engine_dir,
+            profile_dir,
+            profile_id.clone(),
+            HEADLESS_PARENT,
+            tab3.clone(),
+            page_url.clone(),
+        )
+        .await;
+        let daemon_seen = read_cookies(&tab3, &page_url).await;
+        assert_eq!(
+            daemon_seen.get("daemon_cookie").map(String::as_str),
+            Some("from_daemon_1"),
+            "daemon must still read its own cookie: {daemon_seen:?}"
+        );
+        assert_eq!(
+            daemon_seen.get("desktop_cookie").map(String::as_str),
+            Some("from_desktop_2"),
+            "daemon engine must decrypt cookie written by desktop engine: {daemon_seen:?}"
+        );
+        let stop_profile = profile_id.clone();
+        tokio::task::spawn_blocking(move || {
+            stop_profile_engine(&stop_profile, PREVIOUS_ENGINE_EXIT_TIMEOUT);
+        })
+        .await
+        .expect("stop daemon engine 2");
+        daemon_lock_2.release();
+        server_task.abort();
     }
 }

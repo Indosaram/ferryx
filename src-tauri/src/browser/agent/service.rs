@@ -686,6 +686,49 @@ impl LeaseWatch {
 static LEASE_WATCH: LazyLock<parking_lot::Mutex<LeaseWatch>> =
     LazyLock::new(|| parking_lot::Mutex::new(LeaseWatch::default()));
 
+/// Optional listener notified whenever agent tab leases change (acquire, release, departure,
+/// tab close, or TTL expiry). Used by `HeadlessBrowserBackend` to re-evaluate deferred desktop
+/// profile handovers without polling.
+static LEASE_CHANGE_OBSERVER: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> =
+    parking_lot::Mutex::new(None);
+
+/// Installs (or clears) the callback invoked whenever agent tab leases change.
+pub fn set_lease_change_observer(observer: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *LEASE_CHANGE_OBSERVER.lock() = observer;
+}
+
+fn notify_lease_change_observer() {
+    let observer = LEASE_CHANGE_OBSERVER.lock().clone();
+    if let Some(observer) = observer {
+        observer();
+    }
+}
+
+/// Returns whether `browser_id` currently holds an unexpired agent tab lease
+/// (`agent/authority.rs:28`).
+pub fn has_active_tab_lease(browser_id: &str) -> bool {
+    let now = Instant::now();
+    SERVICE
+        .lock()
+        .state
+        .active_leases(now)
+        .into_iter()
+        .any(|lease| lease.browser_id == browser_id)
+}
+
+/// Returns the earliest expiry instant among unexpired agent tab leases for `browser_ids`.
+pub fn next_tab_lease_expiry_for(browser_ids: &[String]) -> Option<Instant> {
+    let now = Instant::now();
+    SERVICE
+        .lock()
+        .state
+        .active_leases(now)
+        .into_iter()
+        .filter(|lease| browser_ids.iter().any(|id| id == &lease.browser_id))
+        .map(|lease| now + std::time::Duration::from_millis(lease.expires_in_ms))
+        .min()
+}
+
 /// Tells the host when the tabs controllers act on change: after a request that may take,
 /// renew or release a lease, and when a lease lapses on its own. A tab is shown as controlled
 /// only while a lease is live, so a controller that went away stops showing within
@@ -705,6 +748,7 @@ pub fn announce_lease_changes(host: Arc<dyn BrowserAgentHost>) {
     let (changed, wake) = LEASE_WATCH.lock().observe(leased, next);
     if changed {
         notify_approvals(host.as_ref());
+        notify_lease_change_observer();
     }
     if let Some(at) = wake {
         spawn_host_task(async move {
@@ -1702,6 +1746,8 @@ pub fn execute_tab_lease(
             service
                 .state
                 .release_tab_lease(caller, browser_id, lease_epoch, now)?;
+            drop(service);
+            notify_lease_change_observer();
             Ok(BrowserCliResponse::TabLeaseReleased {
                 browser_id: browser_id.to_string(),
             })
@@ -1717,6 +1763,7 @@ pub fn tab_closed(browser_id: &str) {
     SERVICE.lock().state.release_tab(browser_id);
     CREDENTIAL_GRANTS.bump_generation();
     cleanup_tab_upload_staging(browser_id);
+    notify_lease_change_observer();
 }
 
 #[cfg(feature = "desktop")]

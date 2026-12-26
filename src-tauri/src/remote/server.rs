@@ -818,6 +818,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             delete(close_headless_browser_session),
         )
         .route(
+            "/api/v1/browser/profiles",
+            get(list_headless_browser_profiles),
+        )
+        .route(
             "/api/v1/browser/engine",
             get(headless_browser_engine_status),
         )

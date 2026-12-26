@@ -2716,7 +2716,8 @@ pub(crate) fn remote_browser_error_to_ipc(
         )
         .with_details(serde_json::json!({ "type": kind, "message": message })),
         error @ (RemoteBrowserError::EngineNotInstalled { .. }
-        | RemoteBrowserError::EngineOffscreenUnsupported { .. }) => {
+        | RemoteBrowserError::EngineOffscreenUnsupported { .. }
+        | RemoteBrowserError::ProfileInUse { .. }) => {
             let (code, _, _) = crate::remote::browser_ws::map_remote_browser_error(&error);
             let details = crate::remote::browser_ws::remote_browser_error_details(&error);
             let ipc = IpcError::new(IpcErrorCode::Custom(code.into()), error.to_string());

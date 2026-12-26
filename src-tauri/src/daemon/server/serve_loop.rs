@@ -31,6 +31,9 @@ impl DaemonServer {
         if let Some(handle) = self.browser_agent_server.lock().take() {
             handle.stop();
         }
+        if let Some(headless) = self.remote_state.headless_browser() {
+            headless.shutdown_all_profiles().await;
+        }
         if let Err(error) = crate::browser::agent::service::release_authority_for_handover().await {
             tracing::warn!(%error, "Failed to release browser agent authority lock on shutdown");
         }

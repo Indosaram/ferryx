@@ -678,6 +678,22 @@ impl DaemonServer {
                 remote_event_tx.clone(),
             ),
         );
+        if let Some(headless) = remote_state.headless_browser() {
+            headless.set_registry(Arc::clone(&browser_registry));
+            let handover_tx = remote_event_tx.clone();
+            headless.set_event_sink(Arc::new(move |event, payload| {
+                let _ = handover_tx.send(DaemonRemoteEvent {
+                    event: event.to_string(),
+                    payload,
+                });
+            }));
+            let weak_headless = Arc::downgrade(&headless);
+            crate::browser::agent::service::set_lease_change_observer(Some(Arc::new(move || {
+                if let Some(headless) = weak_headless.upgrade() {
+                    headless.notify_activity_changed();
+                }
+            })));
+        }
 
         remote_state.set_paired_hosts(paired_hosts.clone());
         *session_service.paired_hosts.lock() = Some(paired_hosts.clone());

@@ -34,6 +34,7 @@ pub(crate) fn browser_error_response(
         E::DialogBlocking { .. } => "BROWSER_DIALOG_BLOCKING",
         E::EngineNotInstalled { .. } => "BROWSER_ENGINE_NOT_INSTALLED",
         E::EngineOffscreenUnsupported { .. } => "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED",
+        E::ProfileInUse { .. } => "BROWSER_PROFILE_IN_USE",
         _ => "BROWSER_FAILED",
     };
     DaemonResponse::Error {

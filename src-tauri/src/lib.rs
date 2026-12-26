@@ -2058,7 +2058,10 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
             tx
         };
         loop {
-            match daemon_client.subscribe_remote_events().await {
+            match daemon_client
+                .subscribe_remote_events_as_lock_aware_desktop()
+                .await
+            {
                 Ok(events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
                     let opened = std::time::Instant::now();

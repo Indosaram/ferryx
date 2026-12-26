@@ -38,6 +38,7 @@ pub use ferryx_browser::browser::model;
 pub use ferryx_browser::browser::pick_hover;
 pub mod picker;
 pub use ferryx_browser::browser::popup;
+pub mod profile_lock;
 pub use ferryx_browser::browser::remote_bridge_protocol;
 pub use ferryx_browser::browser::remote_driver;
 pub use ferryx_browser::browser::remote_input;

@@ -55,7 +55,8 @@ use crate::remote::browser_backend::{
     BrowserCommandContext, BrowserCommandResult, RemoteBrowserError,
 };
 use crate::remote::headless_browser_backend::{
-    encode_frame, HeadlessBrowserBackend, HeadlessEngine, DEFAULT_VIEWPORT,
+    encode_frame, HeadlessBrowserBackend, HeadlessEngine, OpenHeadlessTabRequest,
+    DEFAULT_PROFILE_ID, DEFAULT_VIEWPORT,
 };
 
 /// Headless daemon host implementing [`BrowserAgentHost`] over [`HeadlessBrowserBackend`].
@@ -63,6 +64,7 @@ pub struct DaemonBrowserAgentHost {
     headless: Arc<HeadlessBrowserBackend>,
     events: Option<EventSink>,
     data_dir: Option<PathBuf>,
+    default_profile_id: parking_lot::Mutex<String>,
 }
 
 impl DaemonBrowserAgentHost {
@@ -75,11 +77,22 @@ impl DaemonBrowserAgentHost {
             headless,
             events,
             data_dir,
+            default_profile_id: parking_lot::Mutex::new(DEFAULT_PROFILE_ID.to_string()),
         }
     }
 
     pub fn headless(&self) -> &Arc<HeadlessBrowserBackend> {
         &self.headless
+    }
+
+    /// Sets the default profile id used by agent opens that do not specify one.
+    pub fn set_default_profile(&self, profile_id: impl Into<String>) {
+        *self.default_profile_id.lock() = profile_id.into();
+    }
+
+    /// Returns the default profile id used by agent opens.
+    pub fn default_profile(&self) -> String {
+        self.default_profile_id.lock().clone()
     }
 
     fn manager(&self) -> &Arc<BrowserManager> {
@@ -526,7 +539,12 @@ impl DaemonBrowserAgentHost {
                 lease_epoch,
             } => match self.manager().get_state(&browser_id) {
                 Ok(_) => match service::execute_tab_lease(&browser_id, &action, lease_epoch) {
-                    Ok(response) => response,
+                    Ok(response) => {
+                        if action == "release" {
+                            self.headless.reevaluate_pending_handovers().await;
+                        }
+                        response
+                    }
                     Err(error) => error_to_cli_response(error),
                 },
                 Err(error) => error_to_cli_response(error.into()),
@@ -535,16 +553,37 @@ impl DaemonBrowserAgentHost {
     }
 
     async fn open_tab_response(&self, url: &str) -> BrowserCliResponse {
+        let profile_id = self.default_profile();
+        self.open_tab_in_profile(url, Some(&profile_id)).await
+    }
+
+    /// Opens a headless tab for the local browser agent inside `profile_id` (defaulting to
+    /// `"default"` when `None`), using the shared Chromium profile directory & owner lock.
+    pub async fn open_tab_in_profile(
+        &self,
+        url: &str,
+        profile_id: Option<&str>,
+    ) -> BrowserCliResponse {
         if let Err(error) = validate_url(url) {
             return error_to_cli_response(error.into());
         }
         match self
             .headless
-            .open_tab_with_context(url, DEFAULT_VIEWPORT, None, BrowserSecurityContext::Local)
+            .open_tab_in_profile(
+                OpenHeadlessTabRequest {
+                    url: url.to_string(),
+                    viewport: Some(DEFAULT_VIEWPORT),
+                    profile_id: profile_id.map(str::to_string),
+                    tab_id: None,
+                    origin_engine: None,
+                },
+                None,
+                BrowserSecurityContext::Local,
+            )
             .await
         {
-            Ok(state) => BrowserCliResponse::Opened {
-                browser: BrowserSessionSummary::from(state),
+            Ok(opened) => BrowserCliResponse::Opened {
+                browser: BrowserSessionSummary::from(opened.state),
                 adoption: BrowserAdoption {
                     adopted: Some(false),
                     reason: Some(ADOPTION_REASON_HEADLESS.to_string()),

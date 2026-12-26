@@ -124,6 +124,10 @@ pub enum RemoteBrowserError {
         installed: Option<String>,
         required: String,
     },
+    /// Another owner (`desktop` or `daemon`) currently holds `<profile dir>/ferryx-owner.lock`
+    /// for `profile_id`.
+    #[error("Browser profile '{profile_id}' is currently owned by {owner}")]
+    ProfileInUse { profile_id: String, owner: String },
 }
 
 impl RemoteBrowserError {

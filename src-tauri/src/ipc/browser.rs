@@ -1815,11 +1815,14 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let cache_dir = if state.profile_id.is_private() {
         None
     } else {
-        match engine_data_dir(app) {
-            Ok(root) => Some(crate::browser::data_paths::cef_profile_dir(&root, &profile)),
+        match resolve_desktop_cef_profile_dir(app, &profile).await {
+            Ok(dir) => Some(dir),
             Err(error) => return Err(fail(error.message)),
         }
     };
+    if let Some(dir) = cache_dir.as_deref() {
+        acquire_desktop_profile_lock(app, &profile, dir).await?;
+    }
     let sink = cef_event_sink(app.clone(), Arc::clone(manager));
     let open_id = browser_id.clone();
     let visible = state.visible;
@@ -1834,6 +1837,7 @@ async fn open_cef_tab<R: tauri::Runtime>(
             false,
         );
     }
+    let lock_profile = profile.clone();
     let open = crate::ipc::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
@@ -1853,17 +1857,206 @@ async fn open_cef_tab<R: tauri::Runtime>(
         )
         .map_err(IpcError::from)
     });
-    open_within(open, ENGINE_OPEN_TIMEOUT, || {
+    if let Err(error) = open_within(open, ENGINE_OPEN_TIMEOUT, || {
         // The open still runs; abandoned, it leaves no tab whenever it gets through.
         cef_engine::abandon_open(&browser_id, &request);
     })
-    .await?;
+    .await
+    {
+        if !state.profile_id.is_private() {
+            release_desktop_profile_lock_if_idle(&lock_profile);
+        }
+        return Err(error);
+    }
+    if !state.profile_id.is_private() {
+        update_desktop_profile_lock_engine_pid(&lock_profile).await;
+    }
     crate::window_registry::record_owner(app, &browser_id, host_window.label());
     #[cfg(target_os = "linux")]
     if parent == cef_engine::OFFSCREEN_PARENT {
         place_offscreen_tab(&host_window, &browser_id, &bounds, visible);
     }
     Ok(())
+}
+
+/// Exclusive per-profile owner locks held by the desktop app while its Chromium engines run.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static DESKTOP_PROFILE_LOCKS: std::sync::LazyLock<
+    parking_lot::Mutex<
+        std::collections::HashMap<
+            String,
+            Arc<parking_lot::Mutex<crate::browser::profile_lock::ProfileOwnerLock>>,
+        >,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Resolves the Chromium profile directory for `profile`, consulting `profileDirs` in the daemon
+/// browser registry when available and keeping `"remote-headless"` in place without renaming it.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn resolve_desktop_cef_profile_dir<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    profile: &str,
+) -> Result<std::path::PathBuf, IpcError> {
+    let root = engine_data_dir(app)?;
+    if profile == crate::browser::profile_lock::LEGACY_HEADLESS_PROFILE_ID {
+        return Ok(crate::remote::headless_browser_backend::headless_profile_dir(&root));
+    }
+    let mut dir_id = profile.to_string();
+    let daemon = app
+        .try_state::<Arc<crate::daemon::DaemonClient>>()
+        .map(|state| Arc::clone(state.inner()));
+    if let Some(daemon) = daemon {
+        if let Ok(snapshot) = daemon.browser_registry_get(None).await {
+            if let Some(mapped) = snapshot.profile_dirs.get(profile) {
+                if crate::browser::profile_lock::is_safe_profile_dir_segment(mapped) {
+                    dir_id = mapped.clone();
+                }
+            }
+        }
+    }
+    crate::browser::profile_lock::resolve_profile_storage_dir(&root, &dir_id)
+        .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error.to_string()))
+}
+
+/// Acquires `<cache_dir>/ferryx-owner.lock` for the desktop app, requesting safe handover from
+/// the daemon if the daemon currently owns `profile`. Returns typed `BROWSER_PROFILE_IN_USE`
+/// with `blockingTabs` if the daemon profile has active leases, viewers, or unsaved form input.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn acquire_desktop_profile_lock<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    profile: &str,
+    cache_dir: &std::path::Path,
+) -> Result<(), IpcError> {
+    use crate::browser::profile_lock::{ProfileLockError, ProfileOwnerKind, ProfileOwnerLock};
+    use crate::daemon::protocol::ProfileHandoverResult;
+
+    if DESKTOP_PROFILE_LOCKS.lock().contains_key(profile) {
+        return Ok(());
+    }
+
+    let try_lock = |dir: std::path::PathBuf| async move {
+        crate::ipc::run_blocking(move || {
+            Ok(ProfileOwnerLock::try_acquire(
+                &dir,
+                ProfileOwnerKind::Desktop,
+                None,
+            ))
+        })
+        .await
+        .unwrap_or_else(|error| Err(ProfileLockError::Io(error.message)))
+    };
+
+    match try_lock(cache_dir.to_path_buf()).await {
+        Ok(lock) => {
+            DESKTOP_PROFILE_LOCKS
+                .lock()
+                .insert(profile.to_string(), Arc::new(parking_lot::Mutex::new(lock)));
+            Ok(())
+        }
+        Err(ProfileLockError::Held { holder }) => {
+            let owned_by_daemon = holder
+                .as_ref()
+                .is_some_and(|rec| rec.owner == ProfileOwnerKind::Daemon);
+            if owned_by_daemon {
+                let daemon = app
+                    .try_state::<Arc<crate::daemon::DaemonClient>>()
+                    .map(|state| Arc::clone(state.inner()));
+                if let Some(daemon) = daemon {
+                    match daemon.browser_profile_handover(profile).await {
+                        Ok(ProfileHandoverResult::HandedOver { .. }) => {
+                            if let Ok(lock) = try_lock(cache_dir.to_path_buf()).await {
+                                DESKTOP_PROFILE_LOCKS.lock().insert(
+                                    profile.to_string(),
+                                    Arc::new(parking_lot::Mutex::new(lock)),
+                                );
+                                return Ok(());
+                            }
+                        }
+                        Ok(ProfileHandoverResult::InUse { blocking_tabs, .. }) => {
+                            return Err(IpcError::new(
+                                IpcErrorCode::Custom("BROWSER_PROFILE_IN_USE".into()),
+                                format!(
+                                    "browser profile '{profile}' is currently in use by the headless daemon"
+                                ),
+                            )
+                            .with_details(serde_json::json!({
+                                "profileId": profile,
+                                "owner": "daemon",
+                                "blockingTabs": blocking_tabs,
+                            })));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %profile,
+                                %error,
+                                "could not request daemon handover for browser profile"
+                            );
+                        }
+                    }
+                }
+            }
+            let owner = holder
+                .map(|rec| rec.owner.as_str().to_string())
+                .unwrap_or_else(|| "other".to_string());
+            Err(IpcError::new(
+                IpcErrorCode::Custom("BROWSER_PROFILE_IN_USE".into()),
+                format!("browser profile '{profile}' is currently owned by {owner}"),
+            )
+            .with_details(serde_json::json!({
+                "profileId": profile,
+                "owner": owner,
+            })))
+        }
+        Err(error) => Err(IpcError::new(
+            IpcErrorCode::InternalError,
+            format!("failed to acquire profile owner lock for '{profile}': {error}"),
+        )),
+    }
+}
+
+/// Records the desktop Chromium engine's PID inside `<profile dir>/ferryx-owner.lock`.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn update_desktop_profile_lock_engine_pid(profile: &str) {
+    let Some(pid) = crate::browser::cef_engine::engine_pid(profile) else {
+        return;
+    };
+    let Some(lock) = DESKTOP_PROFILE_LOCKS.lock().get(profile).cloned() else {
+        return;
+    };
+    let _ = crate::ipc::run_blocking(move || {
+        let _ = lock.lock().update_engine_pid(Some(pid));
+        Ok(())
+    })
+    .await;
+}
+
+/// Releases the desktop's `<profile dir>/ferryx-owner.lock` once its Chromium engine has
+/// exited cleanly (flushing cookies/storage). Re-checks whether the engine restarted before
+/// dropping the lock.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn release_desktop_profile_lock_if_idle(profile: &str) {
+    if crate::browser::cef_engine::is_running(profile) {
+        return;
+    }
+    if !DESKTOP_PROFILE_LOCKS.lock().contains_key(profile) {
+        return;
+    }
+    let profile = profile.to_string();
+    let release = move || {
+        crate::browser::cef_engine::wait_profile_engine_exited(
+            &profile,
+            crate::browser::cef_engine::PREVIOUS_ENGINE_EXIT_TIMEOUT,
+        );
+        if !crate::browser::cef_engine::is_running(&profile) {
+            let removed = DESKTOP_PROFILE_LOCKS.lock().remove(&profile);
+            drop(removed);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(release);
+    } else {
+        release();
+    }
 }
 
 /// How long a tab create waits for its engine to take the tab: past the up to 10 s a quitting
@@ -2115,10 +2308,14 @@ pub(crate) async fn ensure_cef_engine<R: tauri::Runtime>(
     let cache_dir = if profile.is_private() {
         None
     } else {
-        Some(engine_data_dir(app)?.join("browser-cef").join(&profile_id))
+        Some(resolve_desktop_cef_profile_dir(app, &profile_id).await?)
     };
+    if let Some(dir) = cache_dir.as_deref() {
+        acquire_desktop_profile_lock(app, &profile_id, dir).await?;
+    }
     let sink = cef_event_sink(app.clone(), Arc::clone(manager));
-    crate::ipc::run_blocking(move || {
+    let lock_profile = profile_id.clone();
+    let result = crate::ipc::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
             cache_dir: cache_dir.as_deref(),
@@ -2126,7 +2323,13 @@ pub(crate) async fn ensure_cef_engine<R: tauri::Runtime>(
         };
         cef_engine::ensure_running(&launch, &profile_id, sink).map_err(IpcError::from)
     })
-    .await
+    .await;
+    if result.is_err() && !profile.is_private() {
+        release_desktop_profile_lock_if_idle(&lock_profile);
+    } else if result.is_ok() && !profile.is_private() {
+        update_desktop_profile_lock_engine_pid(&lock_profile).await;
+    }
+    result
 }
 
 /// Applies a Chromium engine's events: page state to the tab, a closed browser to a closed tab,
@@ -2247,6 +2450,9 @@ fn cef_event_sink<R: tauri::Runtime>(
                         session_sequence,
                     },
                 );
+                if reason == BrowserCloseReason::EngineExited {
+                    release_desktop_profile_lock_if_idle(profile);
+                }
                 return;
             }
             // The tabs stay open: a restarting engine reloads them, otherwise the UI offers Reload.
@@ -2269,14 +2475,18 @@ fn cef_event_sink<R: tauri::Runtime>(
                         url: crashed.url,
                     });
                 }
+                let will_retry = cef_engine::will_restart(profile);
                 let _ = app.emit(
                     crate::browser::model::BROWSER_ENGINE_CRASHED_EVENT,
                     crate::browser::model::BrowserEngineCrashedPayload {
                         profile: profile.to_string(),
                         tabs: crashed_tabs,
-                        will_retry: cef_engine::will_restart(profile),
+                        will_retry,
                     },
                 );
+                if !will_retry {
+                    release_desktop_profile_lock_if_idle(profile);
+                }
                 return;
             }
             Event::Popup {
@@ -6509,6 +6719,9 @@ pub async fn close_browser_session<R: tauri::Runtime>(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::close(browser_id) {
         crate::browser::popup::forget_opener(browser_id);
+        if !session.profile_id.is_private() {
+            release_desktop_profile_lock_if_idle(session.profile_id.as_str());
+        }
         return Ok(());
     }
     // As an opener, this tab's pending closes and popup links can never be consumed again.

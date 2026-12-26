@@ -962,6 +962,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::Browser { .. } => "browser",
         DaemonRequest::BrowserRegistryGet { .. } => "browserRegistryGet",
         DaemonRequest::BrowserRegistryApply { .. } => "browserRegistryApply",
+        DaemonRequest::BrowserProfileHandover { .. } => "browserProfileHandover",
         DaemonRequest::HostCapabilities { .. } => "hostCapabilities",
         DaemonRequest::AgentGuardRulesGet { .. } => "agentGuardRulesGet",
         DaemonRequest::AgentGuardRulesSet { .. } => "agentGuardRulesSet",
@@ -4870,11 +4871,51 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     pub async fn subscribe_remote_events(
         &self,
     ) -> Result<mpsc::Receiver<DaemonRemoteEvent>, IpcError> {
+        let conn = self.connect_and_handshake().await?;
+        Self::finish_subscribe_remote_events(conn).await
+    }
+
+    /// Subscribes to desktop-directed remote events while announcing to a supporting daemon
+    /// that this desktop app obeys `<profile dir>/ferryx-owner.lock` (`SetAppSeen(Aware)` on
+    /// the same connection before `SubscribeRemoteEvents`). Falls back cleanly on older daemons
+    /// that do not advertise `browserRegistryV1`.
+    pub async fn subscribe_remote_events_as_lock_aware_desktop(
+        &self,
+    ) -> Result<mpsc::Receiver<DaemonRemoteEvent>, IpcError> {
+        let mut conn = self.connect_and_handshake().await?;
+        if conn.needs_capability_fallback(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY) {
+            if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                conn.request(&DaemonRequest::GetCapabilities).await
+            {
+                conn.merge_capabilities(capabilities);
+            }
+        }
+        if conn.has_capability(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY) {
+            let announce = DaemonRequest::BrowserRegistryApply {
+                ops: vec![crate::daemon::protocol::BrowserRegistryOp::SetAppSeen {
+                    state: crate::daemon::protocol::AppSeenState::Aware,
+                }],
+                base_revision: None,
+            };
+            if let Err(attempt) = conn.request(&announce).await {
+                tracing::debug!(
+                    error = %attempt.error,
+                    "could not announce desktop profile-lock awareness before SubscribeRemoteEvents; reconnecting"
+                );
+                conn = self.connect_and_handshake().await?;
+            }
+        }
+        Self::finish_subscribe_remote_events(conn).await
+    }
+
+    async fn finish_subscribe_remote_events(
+        conn: ActiveConnection,
+    ) -> Result<mpsc::Receiver<DaemonRemoteEvent>, IpcError> {
         let ActiveConnection {
             mut reader,
             writer: mut write_half,
             ..
-        } = self.connect_and_handshake().await?;
+        } = conn;
 
         {
             let req = DaemonRequest::SubscribeRemoteEvents;
@@ -6656,6 +6697,90 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         *slot = Some(conn);
         match response {
             DaemonResponse::BrowserRegistryApplyOk { result } => Ok(result),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let mut err = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                if let Some(details) = details {
+                    err = err.with_details(details);
+                }
+                Err(err)
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    /// Requests handover of a Chromium browser profile currently owned by the daemon
+    /// (`browserProfileHandoverV1`). Never retried once bytes may have been delivered.
+    pub async fn browser_profile_handover(
+        &self,
+        profile_id: &str,
+    ) -> Result<crate::daemon::protocol::ProfileHandoverResult, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if conn
+            .needs_capability_fallback(crate::daemon::protocol::BROWSER_PROFILE_HANDOVER_CAPABILITY)
+        {
+            if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                conn.request(&DaemonRequest::GetCapabilities).await
+            {
+                conn.merge_capabilities(capabilities);
+            }
+        }
+        if !conn.has_capability(crate::daemon::protocol::BROWSER_PROFILE_HANDOVER_CAPABILITY) {
+            *slot = Some(conn);
+            return Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "Running background service does not support browserProfileHandoverV1; restart Ferryx to upgrade.",
+            ));
+        }
+        let request = DaemonRequest::BrowserProfileHandover {
+            profile_id: profile_id.to_string(),
+        };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(error) if from_cache && !error.may_have_been_delivered => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if conn.needs_capability_fallback(
+                    crate::daemon::protocol::BROWSER_PROFILE_HANDOVER_CAPABILITY,
+                ) {
+                    if let Ok(DaemonResponse::CapabilitiesOk { capabilities }) =
+                        conn.request(&DaemonRequest::GetCapabilities).await
+                    {
+                        conn.merge_capabilities(capabilities);
+                    }
+                }
+                if !conn
+                    .has_capability(crate::daemon::protocol::BROWSER_PROFILE_HANDOVER_CAPABILITY)
+                {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support browserProfileHandoverV1; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, true))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, true)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::BrowserProfileHandoverOk { result } => Ok(result),
             DaemonResponse::Error {
                 code,
                 message,

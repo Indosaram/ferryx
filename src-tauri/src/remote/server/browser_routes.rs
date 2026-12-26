@@ -219,6 +219,13 @@ pub(super) fn browser_error_parts(
             Some("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED"),
             unsupported.to_string(),
         ),
+        E::ProfileInUse { profile_id, owner } => (
+            StatusCode::CONFLICT,
+            Some("BROWSER_PROFILE_IN_USE"),
+            sanitize_public_string(&format!(
+                "Browser profile '{profile_id}' is currently owned by {owner}"
+            )),
+        ),
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
             None,
@@ -352,6 +359,24 @@ pub(super) struct OpenHeadlessTabBody {
     pub(super) width: Option<u32>,
     #[serde(default)]
     pub(super) height: Option<u32>,
+    #[serde(default)]
+    pub(super) profile_id: Option<String>,
+    #[serde(default)]
+    pub(super) tab_id: Option<String>,
+    #[serde(default)]
+    pub(super) engine_hint: Option<String>,
+}
+
+/// JSON response of `POST /api/v1/browser/sessions` (headless tab open).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenHeadlessTabResponse {
+    pub browser_id: String,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub visible: bool,
+    pub profile_id: String,
+    pub login_state: crate::daemon::protocol::LoginState,
 }
 
 /// A headless browser route's refusal as the gateway's structured machine error envelope
@@ -372,6 +397,10 @@ pub(super) fn headless_browser_refusal(err: RemoteBrowserError) -> Refusal {
             details.insert("installable".into(), serde_json::json!(false));
             details.insert("installedVersion".into(), serde_json::json!(installed));
             details.insert("requiredVersion".into(), serde_json::json!(required));
+        }
+        RemoteBrowserError::ProfileInUse { profile_id, owner } => {
+            details.insert("profileId".into(), serde_json::json!(profile_id));
+            details.insert("owner".into(), serde_json::json!(owner));
         }
         _ => {}
     }
@@ -429,13 +458,67 @@ pub(super) async fn open_headless_browser_session(
         body.width.unwrap_or(default_width),
         body.height.unwrap_or(default_height),
     );
+    let origin_engine = match body.engine_hint.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(hint) if hint.eq_ignore_ascii_case("system") => {
+            Some(crate::browser::model::BrowserEngine::System)
+        }
+        Some(hint) if hint.eq_ignore_ascii_case("chromium") => {
+            Some(crate::browser::model::BrowserEngine::Chromium)
+        }
+        Some(other) => {
+            return Err(headless_route_refusal(
+                StatusCode::BAD_REQUEST,
+                "BROWSER_INVALID_REQUEST",
+                &format!("unknown engineHint: '{other}'"),
+            ));
+        }
+    };
     // Only a paired device's tab keeps the host awake.
     let awake = request_is_remote_device(&headers).then_some(&state.activity_lease);
-    let session = headless
-        .open_tab(&body.url, viewport, awake)
+    let opened = headless
+        .open_tab_in_profile(
+            crate::remote::headless_browser_backend::OpenHeadlessTabRequest {
+                url: body.url,
+                viewport: Some(viewport),
+                profile_id: body.profile_id,
+                tab_id: body.tab_id,
+                origin_engine,
+            },
+            awake,
+            crate::browser::security::BrowserSecurityContext::Remote,
+        )
         .await
         .map_err(headless_browser_refusal)?;
-    Ok((StatusCode::CREATED, Json(sanitize_session_summary(session))).into_response())
+    let response = OpenHeadlessTabResponse {
+        browser_id: sanitize_public_string(&opened.state.browser_id),
+        title: opened.state.title.as_deref().map(sanitize_public_string),
+        url: Some(sanitize_public_string(&opened.state.url)),
+        visible: true,
+        profile_id: sanitize_public_string(&opened.profile_id),
+        login_state: opened.login_state,
+    };
+    Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+/// Lists available browser profiles on this host, including the legacy `"Headless"` profile
+/// (`remote-headless`) only when its directory exists with data.
+pub(super) async fn list_headless_browser_profiles(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let _device = authenticate_bearer(&state, &headers)
+        .await
+        .map_err(|(status, message)| headless_route_refusal(status, "UNAUTHORIZED", &message))?;
+    let headless = state.headless_browser().ok_or_else(|| {
+        headless_route_refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BROWSER_UNAVAILABLE",
+            "this host serves no headless browser",
+        )
+    })?;
+    let profiles = headless.list_profiles().await;
+    Ok(Json(serde_json::json!({ "profiles": profiles })).into_response())
 }
 
 /// Closes a headless tab. Only the id of a tab the headless browser opened is accepted: any other

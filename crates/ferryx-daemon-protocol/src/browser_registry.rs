@@ -16,10 +16,20 @@ use serde_json::Value;
 /// `<data>/browser/registry.sqlite` and serves `BrowserRegistryGet` / `BrowserRegistryApply`.
 pub const BROWSER_REGISTRY_CAPABILITY: &str = "browserRegistryV1";
 
+/// Capability advertised in `HandshakeOk` and `GetCapabilities` by a daemon that enforces
+/// `<profile dir>/ferryx-owner.lock` and serves `BrowserProfileHandover`.
+pub const BROWSER_PROFILE_HANDOVER_CAPABILITY: &str = "browserProfileHandoverV1";
+
 /// Desktop-directed daemon event emitted on `SubscribeRemoteEvents` after every committed
 /// browser registry revision change. Payload shape: [`BrowserRegistryChangedEvent`]
 /// (`{"revision": <u64>}`).
 pub const DAEMON_EVENT_BROWSER_REGISTRY_CHANGED: &str = "browserRegistryChanged";
+
+/// Desktop-directed daemon event emitted on `SubscribeRemoteEvents` when a daemon-owned
+/// Chromium profile whose handover was previously deferred (`InUse`) becomes idle and ready
+/// for desktop takeover. Payload shape: [`BrowserProfileHandoverReadyEvent`]
+/// (`{"profileId": "..."}`).
+pub const DAEMON_EVENT_BROWSER_PROFILE_HANDOVER_READY: &str = "browserProfileHandoverReady";
 
 /// Error code returned when a mutating op targets a tab whose `closedStamp` is already set.
 pub const BROWSER_REGISTRY_TAB_CLOSED_CODE: &str = "TAB_CLOSED";
@@ -585,6 +595,90 @@ pub struct BrowserRegistryChangedEvent {
     pub revision: u64,
 }
 
+/// Whether a headless tab shares logins/cookies with the desktop app's Chromium profile
+/// (`Shared`) or runs in a separate cookie jar (`Separate`, e.g. system-webview tabs opened
+/// headlessly, or `remote-headless` fallback when an older lock-unaware desktop app uses this
+/// data directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginState {
+    Shared,
+    Separate,
+}
+
+impl LoginState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Separate => "separate",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "shared" => Some(Self::Shared),
+            "separate" => Some(Self::Separate),
+            _ => None,
+        }
+    }
+}
+
+/// Why a daemon-owned headless tab currently blocks closing its profile for desktop handover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HandoverBlockReason {
+    DriverLease,
+    AgentLease,
+    ActiveViewer,
+    UnsavedFormInput,
+}
+
+/// One daemon-owned headless tab currently holding a profile open against desktop handover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoverBlocker {
+    pub browser_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    pub reasons: Vec<HandoverBlockReason>,
+}
+
+/// Outcome of `DaemonRequest::BrowserProfileHandover` (desktop requesting a Chromium profile
+/// currently owned by the daemon).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ProfileHandoverResult {
+    /// The daemon either did not own this profile or closed every idle headless tab, stopped
+    /// the profile's engine process, and released `<profile dir>/ferryx-owner.lock`.
+    HandedOver {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        closed_browser_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        closed_tab_ids: Vec<String>,
+    },
+    /// At least one tab in the profile has an active driver lease, agent lease, viewer, or
+    /// unsaved form input. The daemon keeps owning the profile and will emit
+    /// [`DAEMON_EVENT_BROWSER_PROFILE_HANDOVER_READY`] once the last blocker clears.
+    InUse {
+        profile_id: String,
+        blocking_tabs: Vec<HandoverBlocker>,
+    },
+}
+
+/// Payload of [`DAEMON_EVENT_BROWSER_PROFILE_HANDOVER_READY`] emitted on `SubscribeRemoteEvents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfileHandoverReadyEvent {
+    pub profile_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,10 +688,71 @@ mod tests {
     fn capability_event_and_error_constants_are_pinned() {
         assert_eq!(BROWSER_REGISTRY_CAPABILITY, "browserRegistryV1");
         assert_eq!(
+            BROWSER_PROFILE_HANDOVER_CAPABILITY,
+            "browserProfileHandoverV1"
+        );
+        assert_eq!(
             DAEMON_EVENT_BROWSER_REGISTRY_CHANGED,
             "browserRegistryChanged"
         );
+        assert_eq!(
+            DAEMON_EVENT_BROWSER_PROFILE_HANDOVER_READY,
+            "browserProfileHandoverReady"
+        );
         assert_eq!(BROWSER_REGISTRY_TAB_CLOSED_CODE, "TAB_CLOSED");
+    }
+
+    #[test]
+    fn login_state_and_profile_handover_types_round_trip() {
+        for (state, text) in [
+            (LoginState::Shared, "shared"),
+            (LoginState::Separate, "separate"),
+        ] {
+            assert_eq!(state.as_str(), text);
+            assert_eq!(LoginState::parse(text), Some(state));
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(text));
+        }
+        let handed_over = ProfileHandoverResult::HandedOver {
+            profile_id: "work".into(),
+            closed_browser_ids: vec!["headless-1".into()],
+            closed_tab_ids: vec!["tab-1".into()],
+        };
+        let handed_over_json = serde_json::to_value(&handed_over).unwrap();
+        assert_eq!(handed_over_json["status"], "handedOver");
+        assert_eq!(handed_over_json["profileId"], "work");
+        assert_eq!(
+            serde_json::from_value::<ProfileHandoverResult>(handed_over_json).unwrap(),
+            handed_over
+        );
+
+        let in_use = ProfileHandoverResult::InUse {
+            profile_id: "work".into(),
+            blocking_tabs: vec![HandoverBlocker {
+                browser_id: "headless-2".into(),
+                tab_id: Some("tab-2".into()),
+                reasons: vec![
+                    HandoverBlockReason::DriverLease,
+                    HandoverBlockReason::UnsavedFormInput,
+                ],
+            }],
+        };
+        let in_use_json = serde_json::to_value(&in_use).unwrap();
+        assert_eq!(in_use_json["status"], "inUse");
+        assert_eq!(in_use_json["blockingTabs"][0]["browserId"], "headless-2");
+        assert_eq!(
+            serde_json::from_value::<ProfileHandoverResult>(in_use_json).unwrap(),
+            in_use
+        );
+
+        let ready = BrowserProfileHandoverReadyEvent {
+            profile_id: "work".into(),
+        };
+        let ready_json = serde_json::to_value(&ready).unwrap();
+        assert_eq!(ready_json, json!({ "profileId": "work" }));
+        assert_eq!(
+            serde_json::from_value::<BrowserProfileHandoverReadyEvent>(ready_json).unwrap(),
+            ready
+        );
     }
 
     #[test]

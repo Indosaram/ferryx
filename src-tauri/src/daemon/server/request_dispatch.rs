@@ -117,6 +117,10 @@ impl DaemonServer {
         let mut line = String::new();
         let mut response_buf = Vec::new();
         let mut abort_rx = self.handover_manager.subscribe_client_abort();
+        // Tracks whether this desktop connection announced `<profile dir>/ferryx-owner.lock`
+        // awareness (`SetAppSeen(Aware)`) before opening `SubscribeRemoteEvents`. An attached
+        // desktop that never announced lock support counts as `Old` regardless of bundled version.
+        let mut announced_profile_lock = false;
         // Set once the connection has presented this boot's transport token. Unix inherits the
         // socket's ownership boundary and never needs the check.
         #[cfg(not(unix))]
@@ -2813,6 +2817,21 @@ impl DaemonServer {
                     // before open so every remaining desktop reconciles every presence boundary.
                     let mut sidebar_epoch = self.session_service.workspace_service.sidebar.desktop_epoch();
                     let mut desktop_stream = Some(self.session_service.workspace_service.desktop_stream_opened());
+                    let mut desktop_profile_lock_guard = self
+                        .remote_state
+                        .headless_browser()
+                        .map(|hb| hb.track_attached_desktop(announced_profile_lock));
+                    if !announced_profile_lock && self.browser_registry.is_open() {
+                        if matches!(
+                            self.browser_registry.app_seen().await,
+                            Ok(crate::daemon::protocol::AppSeenState::None)
+                        ) {
+                            let _ = self
+                                .browser_registry
+                                .set_app_seen(crate::daemon::protocol::AppSeenState::Old)
+                                .await;
+                        }
+                    }
                     let mut resp_json =
                         serde_json::to_string(&DaemonResponse::SubscribeRemoteEventsOk).unwrap();
                     resp_json.push('\n');
@@ -2843,6 +2862,7 @@ impl DaemonServer {
                                     if let Some(stream) = desktop_stream.take() {
                                         stream.close().await;
                                     }
+                                    drop(desktop_profile_lock_guard.take());
                                 }
                                 line.clear();
                                 continue;
@@ -3562,8 +3582,21 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::BrowserRegistryApply { ops, base_revision }) => {
+                    let announces_lock_aware = ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            crate::daemon::protocol::BrowserRegistryOp::SetAppSeen {
+                                state: crate::daemon::protocol::AppSeenState::Aware
+                            }
+                        )
+                    });
                     match Box::pin(self.browser_registry.apply(ops, base_revision)).await {
-                        Ok(result) => DaemonResponse::BrowserRegistryApplyOk { result },
+                        Ok(result) => {
+                            if announces_lock_aware {
+                                announced_profile_lock = true;
+                            }
+                            DaemonResponse::BrowserRegistryApplyOk { result }
+                        }
                         Err(error) => {
                             let (message, code, details) = error.to_daemon_error();
                             DaemonResponse::Error {
@@ -3571,6 +3604,33 @@ impl DaemonServer {
                                 code,
                                 details,
                             }
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserProfileHandover { profile_id }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Browser profile handover over daemon socket is local-only"
+                                .into(),
+                            details: None,
+                        }
+                    } else if let Some(headless) = self.remote_state.headless_browser() {
+                        match headless.request_profile_handover(&profile_id).await {
+                            Ok(result) => DaemonResponse::BrowserProfileHandoverOk { result },
+                            Err(error) => {
+                                crate::remote::browser_command_service::browser_error_response(
+                                    error,
+                                )
+                            }
+                        }
+                    } else {
+                        DaemonResponse::BrowserProfileHandoverOk {
+                            result: crate::daemon::protocol::ProfileHandoverResult::HandedOver {
+                                profile_id,
+                                closed_browser_ids: Vec::new(),
+                                closed_tab_ids: Vec::new(),
+                            },
                         }
                     }
                 }

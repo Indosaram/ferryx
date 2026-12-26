@@ -498,6 +498,9 @@ pub fn remote_browser_error_details(err: &RemoteBrowserError) -> Option<serde_js
         } => {
             Some(serde_json::json!({ "installedVersion": installed, "requiredVersion": required }))
         }
+        RemoteBrowserError::ProfileInUse { profile_id, owner } => {
+            Some(serde_json::json!({ "profileId": profile_id, "owner": owner }))
+        }
         _ => None,
     }
 }
@@ -529,6 +532,7 @@ pub fn map_remote_browser_error(err: &RemoteBrowserError) -> (&'static str, bool
         RemoteBrowserError::EngineOffscreenUnsupported { .. } => {
             ("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", false, None)
         }
+        RemoteBrowserError::ProfileInUse { .. } => ("BROWSER_PROFILE_IN_USE", true, Some(1000)),
     }
 }
 

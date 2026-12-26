@@ -601,3 +601,126 @@ async fn only_a_control_device_of_a_headless_host_is_offered_new_tabs() {
     let plain = Gateway::start(None).await;
     assert!(!advertised(&plain, &plain.token(DevicePermission::Control)).await);
 }
+
+#[tokio::test]
+async fn open_route_reports_profile_id_login_state_and_conflict_when_desktop_owns_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+    backend.set_app_seen_override(Some(AppSeenState::Aware));
+
+    // Seed legacy `remote-headless` with data so GET /api/v1/browser/profiles lists "Headless".
+    let legacy_dir = headless_profile_dir(root.path());
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("Local State"), b"{}").unwrap();
+
+    let state = Arc::new(
+        RemoteGatewayState::new(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+        )
+        .with_headless_browser(Arc::clone(&backend)),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let router = create_remote_router(Arc::clone(&state));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await;
+    });
+
+    let pin = state
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code(&pin, "profile-route-test")
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. GET /api/v1/browser/profiles lists Default + legacy "Headless" with no filesystem paths.
+    let profiles_resp: serde_json::Value = client
+        .get(format!("{base}/api/v1/browser/profiles"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let profiles = profiles_resp["profiles"].as_array().unwrap();
+    assert!(profiles.iter().any(|p| p["id"] == "default"));
+    assert!(profiles
+        .iter()
+        .any(|p| p["id"] == HEADLESS_PROFILE_ID && p["name"] == "Headless"));
+    let profiles_raw = profiles_resp.to_string();
+    assert!(
+        !profiles_raw.contains(root.path().to_str().unwrap()),
+        "profile listing must never leak filesystem paths"
+    );
+
+    // 2. Opening a real Chromium profile returns loginState: "shared".
+    let shared_resp = client
+        .post(format!("{base}/api/v1/browser/sessions"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "url": "https://example.com",
+            "profileId": "work",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared_resp.status().as_u16(), 201);
+    let shared_body: serde_json::Value = shared_resp.json().await.unwrap();
+    assert_eq!(shared_body["profileId"], "work");
+    assert_eq!(shared_body["loginState"], "shared");
+
+    // 3. Opening a system-webview tab headlessly returns loginState: "separate".
+    let separate_resp = client
+        .post(format!("{base}/api/v1/browser/sessions"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "url": "https://example.org",
+            "profileId": "work",
+            "engineHint": "system",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(separate_resp.status().as_u16(), 201);
+    let separate_body: serde_json::Value = separate_resp.json().await.unwrap();
+    assert_eq!(separate_body["profileId"], "work");
+    assert_eq!(separate_body["loginState"], "separate");
+
+    // 4. When desktop holds `<profile dir>/ferryx-owner.lock`, POST returns 409 BROWSER_PROFILE_IN_USE.
+    let personal_dir = crate::browser::data_paths::cef_profile_dir(root.path(), "personal");
+    let _desktop_lock =
+        ProfileOwnerLock::try_acquire(&personal_dir, ProfileOwnerKind::Desktop, Some(9090))
+            .unwrap();
+    let conflict_resp = client
+        .post(format!("{base}/api/v1/browser/sessions"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "url": "https://example.net",
+            "profileId": "personal",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status().as_u16(), 409);
+    let conflict_text = conflict_resp.text().await.unwrap();
+    let (code, details) = refusal(&conflict_text);
+    assert_eq!(code, "BROWSER_PROFILE_IN_USE", "{conflict_text}");
+    assert_eq!(details["profileId"], "personal");
+    assert_eq!(details["owner"], "desktop");
+
+    let _ = stop.send(());
+}

@@ -1,42 +1,60 @@
-//! The daemon's own browser: Chromium tabs painted off screen, for remote clients of a machine
-//! with no desktop app attached.
+//! The daemon's own browser: Chromium tabs painted off screen, for remote clients and local
+//! automation on a machine with or without the desktop app attached.
 //!
-//! The daemon starts `ferryx_engine` as a subprocess with no parent window
-//! (`cef_engine::HEADLESS_PARENT`: the engine's switches and sandbox settings are the desktop's)
-//! under its own profile, `<data>/browser-profiles/remote-headless`. No desktop profile uses
-//! that directory, so a desktop app that starts later never meets its profile lock, and the
-//! headless tabs keep running beside the desktop's own.
-//!
-//! Each tab is a session of this backend's own `BrowserManager`, served through the same
-//! [`InProcessBrowserServiceBackend`] the desktop serves its tabs with: viewers, frame capture,
-//! the `RemoteDriverBroker` lease and the command fences are unchanged. Frames are the tab's
-//! off-screen copy (`cef_engine::headless_osr`, whose buffer layout checks apply), encoded per
-//! viewer; commands become engine commands or the page scripts the desktop runs.
-//!
-//! [`DaemonBrowserBackend`] is what the daemon's gateway serves: the desktop app's browser while
-//! one is attached, and the headless tabs, told apart by their id prefix.
-//!
-//! Headless tabs live outside the desktop's sharing scope. Every one is registered under the
-//! fixed [`headless_scope`], and the daemon lists, commands and closes them under that scope
-//! whatever workspace the desktop publishes. A desktop app that attaches later therefore neither
-//! hides nor closes them: they keep running on their own profile until a remote client (or the
-//! engine) closes them, and with them their engine tab and awake lease.
+//! # Real profiles, locking, and safe handover
+//! - Headless tabs accept a `profileId` (defaulting to `"default"`) and open
+//!   `cef_profile_dir(root, profileDirs[profileId])`, the exact directory the desktop's Chromium
+//!   engine uses, so logins made on this machine are shared between desktop and daemon.
+//! - One owner per profile per machine: `<profile dir>/ferryx-owner.lock` names `desktop` or
+//!   `daemon` and the engine PID, and stale locks are reclaimed only after the recorded PIDs are
+//!   proven dead (`crate::browser::profile_lock`).
+//! - Compatibility with older lock-unaware apps: the daemon opens real profile directories only
+//!   when no desktop app has ever used this data directory (`appSeen == None` with no legacy
+//!   desktop data) or the bundled/registered app knows the lock (`appSeen == Aware`), and no
+//!   attached desktop app is unannounced. Otherwise it stays on `remote-headless` and reports
+//!   `loginState: "separate"`. An attached app that has not announced lock support counts as
+//!   `old` whatever the bundled version is.
+//! - System-webview tabs have no Chromium profile: opening them headless uses the Chromium
+//!   profile and reports `loginState: "separate"`.
+//! - The legacy `<data>/browser-profiles/remote-headless` directory is listed as profile
+//!   `"Headless"` only if it exists with data, and no profile directory is ever deleted or renamed.
+//! - Safe handover to desktop (`request_profile_handover`): idle profiles (no driver lease, no
+//!   agent lease, no active viewer, and no unsaved form input) are closed by the daemon, their
+//!   engine process exits cleanly, and `<profile dir>/ferryx-owner.lock` is released so desktop
+//!   reopens tabs from the registry. Busy profiles stay with the daemon (`InUse`) until the last
+//!   blocker clears, emitting `browserProfileHandoverReady` so desktop takes over automatically.
+//! - When the desktop quits, the daemon does not start any engines on its own; engines launch
+//!   lazily on the first request for a profile.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 use crate::browser::engine_install::{self, InstallError};
 use crate::browser::manager::{BrowserManager, EngineLoadEvent};
-use crate::browser::model::{CreateBrowserRequest, LogicalRect};
+use crate::browser::model::{BrowserEngine, BrowserProfileId, CreateBrowserRequest, LogicalRect};
+pub use crate::browser::profile_lock::{
+    decide_real_profile_access, detect_legacy_desktop_browser_data, inspect_profile_lock,
+    is_safe_profile_dir_segment, legacy_headless_profile, legacy_headless_profile_has_data,
+    resolve_profile_storage_dir, LegacyHeadlessProfile, ProfileLockError, ProfileOwnerKind,
+    ProfileOwnerLock, ProfileOwnerLockRecord, RealProfileDecision, RealProfilePolicyInput,
+};
 use crate::browser::remote_driver::RemoteDriverBroker;
 use crate::browser::remote_service::BrowserRemoteService;
 use crate::browser::security::{validate_url_with_context, BrowserError, BrowserSecurityContext};
 use crate::browser::snapshot_source::{
     BrowserSnapshot, BrowserSnapshotSource, SnapshotFormat, SnapshotOptions, MAX_CAPTURE_EDGE,
+};
+use crate::daemon::browser_registry::BrowserRegistryService;
+pub use crate::daemon::protocol::{
+    AppSeenState, BrowserProfileHandoverReadyEvent, HandoverBlockReason, HandoverBlocker,
+    InstanceOwner, InstanceState, LoginState, ProfileHandoverResult, TabInstance,
+    DAEMON_EVENT_BROWSER_PROFILE_HANDOVER_READY as BROWSER_PROFILE_HANDOVER_READY_EVENT,
 };
 use crate::remote::activity_lease::{ActivityLease, SocketLease};
 use crate::remote::browser_backend::{
@@ -49,8 +67,15 @@ use crate::remote::browser_protocol::BrowserSubscribeOptions;
 pub use ferryx_daemon_client::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY;
 use ferryx_foundation::ipc_error::IpcError;
 
-/// The engine profile of headless tabs, and the name of its data directory.
-pub const HEADLESS_PROFILE_ID: &str = "remote-headless";
+/// The legacy headless profile id and the name of its data directory (`browser-profiles/remote-headless`).
+pub const HEADLESS_PROFILE_ID: &str = crate::browser::profile_lock::LEGACY_HEADLESS_PROFILE_ID;
+
+/// Display name when the legacy `remote-headless` directory exists with data.
+pub const HEADLESS_PROFILE_DISPLAY_NAME: &str =
+    crate::browser::profile_lock::LEGACY_HEADLESS_PROFILE_NAME;
+
+/// Built-in default profile id used when a headless open omits `profileId`.
+pub const DEFAULT_PROFILE_ID: &str = crate::browser::profile_lock::DEFAULT_BROWSER_PROFILE_ID;
 
 /// Every headless tab's browser id starts with this; desktop tab ids never do.
 pub const HEADLESS_BROWSER_ID_PREFIX: &str = "headless-";
@@ -68,6 +93,46 @@ pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
 
 /// The smallest viewport side a headless tab accepts.
 const MIN_VIEWPORT_SIDE: u32 = 200;
+
+/// Read-only isolated-world probe checking whether a tab has unsaved user form edits
+/// (never extracts or logs any field values).
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+const UNSAVED_FORM_INPUT_PROBE_SCRIPT: &str = r#"(() => {
+  try {
+    const inputs = document.querySelectorAll('input, textarea, select');
+    for (const el of inputs) {
+      if (el.disabled) continue;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA') {
+        if (el.value !== el.defaultValue && el.value.trim().length > 0) return true;
+      } else if (tag === 'INPUT') {
+        const t = (el.type || 'text').toLowerCase();
+        if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'reset' || t === 'image') continue;
+        if (t === 'checkbox' || t === 'radio') {
+          if (el.checked !== el.defaultChecked) return true;
+        } else if (el.value !== el.defaultValue && el.value.length > 0) {
+          return true;
+        }
+      } else if (tag === 'SELECT') {
+        for (const opt of el.options) {
+          if (opt.selected !== opt.defaultSelected) return true;
+        }
+      }
+    }
+    const editables = document.querySelectorAll('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]');
+    for (const el of editables) {
+      if (el.isContentEditable && (el.innerText || '').trim().length > 0 && document.activeElement === el) {
+        return true;
+      }
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+})()"#;
 
 /// The commands a headless tab serves.
 const HEADLESS_COMMANDS: [&str; 14] = [
@@ -99,7 +164,7 @@ pub fn headless_scope() -> DesktopScope {
     }
 }
 
-/// The Chromium user data of headless tabs: a named profile no desktop tab uses.
+/// The legacy Chromium user data of headless tabs (`<data>/browser-profiles/remote-headless`).
 pub fn headless_profile_dir(data_root: &Path) -> PathBuf {
     crate::browser::data_paths::named_profile_dir(data_root, HEADLESS_PROFILE_ID)
 }
@@ -125,6 +190,50 @@ pub fn engine_readiness(
         }
         None => Err(unsupported(None)),
     }
+}
+
+/// Parameters for opening a headless tab in a specific browser profile.
+#[derive(Debug, Clone, Default)]
+pub struct OpenHeadlessTabRequest {
+    pub url: String,
+    pub viewport: Option<(u32, u32)>,
+    /// Logical profile id (`"default"`, `"work"`, `"remote-headless"`, etc.). Defaults to `"default"`.
+    pub profile_id: Option<String>,
+    /// Optional shared registry tab id associated with this headless instance.
+    pub tab_id: Option<String>,
+    /// Originating engine of the tab being opened headlessly. System-webview tabs have no
+    /// Chromium profile, so opening them headlessly uses the Chromium profile and reports
+    /// `LoginState::Separate`.
+    pub origin_engine: Option<BrowserEngine>,
+}
+
+/// Metadata returned when opening a headless tab in a profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenedHeadlessTab {
+    pub state: crate::browser::model::BrowserState,
+    /// Logical profile id requested (e.g. `"default"`, `"work"`).
+    pub profile_id: String,
+    /// Effective engine profile key (`profile_id`, or `"remote-headless"` when falling back due
+    /// to `appSeen == Old` or an attached unannounced desktop app).
+    pub effective_profile_id: String,
+    /// Resolved on-disk Chromium profile directory, if `data_root` is configured.
+    pub profile_dir: Option<PathBuf>,
+    /// Whether logins/cookies are shared with the desktop Chromium engine or separate.
+    pub login_state: LoginState,
+}
+
+/// Public profile summary served by the daemon (never includes filesystem paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadlessProfileSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProfileOwnerKind>,
+    pub login_state: LoginState,
+    pub active_tab_count: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_legacy_headless: bool,
 }
 
 /// A headless tab's latest page: 32-bit BGRA, `width * 4` bytes per row.
@@ -171,6 +280,13 @@ impl HeadlessTabEvent {
 
 pub type TabEvents = Arc<dyn Fn(HeadlessTabEvent) + Send + Sync>;
 
+/// Event callback emitting desktop-directed daemon events (such as `browserProfileHandoverReady`).
+pub type HandoverEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+/// Optional injectable predicate for active agent tab leases (defaults to
+/// `crate::browser::agent::service::has_active_tab_lease`).
+pub type AgentLeaseChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The engine headless tabs run in. Blocking calls are made off the async workers.
 pub trait HeadlessEngine: Send + Sync {
     /// Whether a tab can open now; the typed refusal otherwise. Blocking (reads the disk).
@@ -184,7 +300,32 @@ pub trait HeadlessEngine: Send + Sync {
         viewport: (u32, u32),
         events: TabEvents,
     ) -> Result<(), RemoteBrowserError>;
+    /// Opens tab `tab` inside Chromium profile `profile_id` backed by `profile_dir`, returning
+    /// the engine process PID if known. Blocking.
+    fn open_in_profile(
+        &self,
+        profile_id: &str,
+        profile_dir: &Path,
+        tab: &str,
+        url: &str,
+        viewport: (u32, u32),
+        events: TabEvents,
+    ) -> Result<Option<u32>, RemoteBrowserError> {
+        let _ = (profile_id, profile_dir);
+        self.open(tab, url, viewport, events)?;
+        Ok(None)
+    }
     fn close(&self, tab: &str);
+    /// Closes every tab of `profile_id` and waits until that profile's engine process has exited
+    /// cleanly (flushing cookies and releasing Chromium's profile lock). Blocking.
+    fn stop_profile(&self, profile_id: &str) {
+        let _ = profile_id;
+    }
+    /// Returns the OS PID of the engine process serving `profile_id`, if running.
+    fn engine_pid(&self, profile_id: &str) -> Option<u32> {
+        let _ = profile_id;
+        None
+    }
     fn navigate(&self, tab: &str, url: &str) -> Result<(), RemoteBrowserError>;
     fn history(&self, tab: &str, forward: bool) -> Result<(), RemoteBrowserError>;
     fn reload(&self, tab: &str) -> Result<(), RemoteBrowserError>;
@@ -206,6 +347,15 @@ pub trait HeadlessEngine: Send + Sync {
     ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
         self.evaluate(tab, script)
     }
+    /// Checks whether `tab` currently contains unsaved user form edits that would be lost if
+    /// the daemon closed the tab for desktop handover.
+    fn has_unsaved_form_input<'a>(
+        &'a self,
+        tab: &'a str,
+    ) -> BoxFuture<'a, Result<bool, RemoteBrowserError>> {
+        let _ = tab;
+        Box::pin(async { Ok(false) })
+    }
     /// Downloads, verifies and installs the published engine; `on_progress` hears
     /// (received, total) archive bytes.
     fn install(
@@ -217,7 +367,21 @@ pub trait HeadlessEngine: Send + Sync {
 /// One open headless tab. A remote device's tab holds the gateway's awake lease while it lives.
 struct HeadlessTab {
     browser_id: String,
+    profile_id: String,
+    engine_profile_key: String,
+    registry_tab_id: Option<String>,
+    login_state: LoginState,
     _awake: Option<SocketLease>,
+}
+
+/// Per-profile headless engine ownership state.
+struct ProfileEngineState {
+    profile_id: String,
+    engine_profile_key: String,
+    profile_dir: PathBuf,
+    lock: Option<Arc<Mutex<ProfileOwnerLock>>>,
+    engine_pid: Option<u32>,
+    handover_pending: bool,
 }
 
 /// Where the engine install stands, for a client that missed its events.
@@ -229,11 +393,49 @@ pub struct EngineInstallStatus {
     pub last: Option<Result<(), InstallError>>,
 }
 
+/// RAII guard tracking one attached desktop app stream on the daemon. Dropping it decrements
+/// the attached count without launching any headless engines.
+pub struct AttachedDesktopGuard {
+    shared: Weak<Shared>,
+    lock_aware: bool,
+}
+
+impl Drop for AttachedDesktopGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.attached_desktop_count.fetch_sub(1, Ordering::AcqRel);
+            if !self.lock_aware {
+                shared
+                    .unannounced_desktop_count
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
 struct Shared {
     engine: Arc<dyn HeadlessEngine>,
     manager: Arc<BrowserManager>,
+    remote_service: Arc<BrowserRemoteService>,
+    data_root: Option<PathBuf>,
+    registry: Mutex<Option<Arc<BrowserRegistryService>>>,
+    event_sink: Mutex<Option<HandoverEventSink>>,
+    agent_lease_checker: Mutex<Option<AgentLeaseChecker>>,
+    /// Per-profile async operation mutexes serializing open, close, and handover per profile.
+    profile_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Active daemon-owned profiles keyed by `engine_profile_key`.
+    profiles: Mutex<HashMap<String, ProfileEngineState>>,
     /// Engine tab id (the session's webview label) -> tab.
     tabs: Mutex<HashMap<String, HeadlessTab>>,
+    /// Test/runtime overrides for `profileDirs` and `appSeen` when no SQLite registry is attached.
+    profile_dir_overrides: Mutex<BTreeMap<String, String>>,
+    app_seen_override: Mutex<Option<AppSeenState>>,
+    bundled_app_lock_aware: AtomicBool,
+    attached_desktop_count: AtomicUsize,
+    unannounced_desktop_count: AtomicUsize,
+    unannounced_override: AtomicBool,
+    /// Earliest scheduled handover lease-expiry wakeup timestamp (dedups timer tasks).
+    handover_wakeup: Mutex<Option<Instant>>,
     installing: AtomicBool,
     last_install: Mutex<Option<Result<(), InstallError>>>,
 }
@@ -251,6 +453,36 @@ impl Shared {
             .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)))
     }
 
+    fn profile_op_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.profile_op_locks.lock();
+        Arc::clone(
+            locks
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn emit_event(&self, event: &str, payload: serde_json::Value) {
+        let sink = self.event_sink.lock().clone();
+        if let Some(sink) = sink {
+            sink(event, payload);
+        }
+    }
+
+    fn has_unannounced_attached_app(&self) -> bool {
+        self.unannounced_override.load(Ordering::Acquire)
+            || self.unannounced_desktop_count.load(Ordering::Acquire) > 0
+    }
+
+    fn has_agent_lease(&self, browser_id: &str) -> bool {
+        if let Some(checker) = self.agent_lease_checker.lock().clone() {
+            if checker(browser_id) {
+                return true;
+            }
+        }
+        crate::browser::agent::service::has_active_tab_lease(browser_id)
+    }
+
     fn events(self: &Arc<Self>) -> TabEvents {
         let shared: Weak<Self> = Arc::downgrade(self);
         Arc::new(move |event: HeadlessTabEvent| {
@@ -260,13 +492,16 @@ impl Shared {
         })
     }
 
-    fn on_event(&self, event: HeadlessTabEvent) {
+    fn on_event(self: &Arc<Self>, event: HeadlessTabEvent) {
         let tab = event.tab().to_string();
-        let Some(browser_id) = self
-            .tabs
-            .lock()
-            .get(&tab)
-            .map(|open| open.browser_id.clone())
+        let Some((browser_id, engine_profile_key, registry_tab_id)) =
+            self.tabs.lock().get(&tab).map(|open| {
+                (
+                    open.browser_id.clone(),
+                    open.engine_profile_key.clone(),
+                    open.registry_tab_id.clone(),
+                )
+            })
         else {
             return;
         };
@@ -324,6 +559,22 @@ impl Shared {
             }
             HeadlessTabEvent::Closed { .. } => {
                 self.forget(&tab);
+                // Reap idle profile lock or notify pending handover asynchronously.
+                let shared = Arc::clone(self);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(ferryx_foundation::task::boxed(async move {
+                        if let Some(tid) = registry_tab_id {
+                            let registry = shared.registry.lock().clone();
+                            if let Some(registry) = registry.filter(|r| r.is_open()) {
+                                let _ = registry.remove_instance(&tid).await;
+                            }
+                        }
+                        shared.cleanup_profile_if_empty(&engine_profile_key).await;
+                        shared.reevaluate_pending_handovers().await;
+                    }));
+                } else {
+                    self.cleanup_profile_if_empty_sync(&engine_profile_key);
+                }
                 Ok(())
             }
         };
@@ -333,24 +584,30 @@ impl Shared {
     }
 
     /// Drops a tab's session, agent leases, engine caches, and its awake lease.
-    fn forget(&self, tab: &str) {
-        if let Some(open) = self.tabs.lock().remove(tab) {
-            self.manager.remove_session(&open.browser_id);
-            crate::browser::agent::service::tab_closed(&open.browser_id);
-            #[cfg(all(
-                feature = "desktop",
-                any(target_os = "windows", target_os = "macos", target_os = "linux")
-            ))]
-            crate::browser::agent::cef_backend::forget(tab);
-        }
+    fn forget(&self, tab: &str) -> Option<HeadlessTab> {
+        let open = self.tabs.lock().remove(tab)?;
+        self.manager.remove_session(&open.browser_id);
+        crate::browser::agent::service::tab_closed(&open.browser_id);
+        #[cfg(all(
+            feature = "desktop",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        ))]
+        crate::browser::agent::cef_backend::forget(tab);
+        Some(open)
     }
 
-    fn tab_of(&self, browser_id: &str) -> Option<String> {
+    fn tab_of(&self, browser_id: &str) -> Option<(String, String, Option<String>)> {
         self.tabs
             .lock()
             .iter()
             .find(|(_, open)| open.browser_id == browser_id)
-            .map(|(tab, _)| tab.clone())
+            .map(|(tab, open)| {
+                (
+                    tab.clone(),
+                    open.engine_profile_key.clone(),
+                    open.registry_tab_id.clone(),
+                )
+            })
     }
 
     async fn readiness(&self) -> Result<(), RemoteBrowserError> {
@@ -358,6 +615,303 @@ impl Shared {
         ferryx_foundation::blocking::run_blocking(move || Ok(engine.readiness()))
             .await
             .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)))
+    }
+
+    async fn effective_app_seen(&self) -> AppSeenState {
+        if let Some(overridden) = *self.app_seen_override.lock() {
+            return overridden;
+        }
+        let registry = self.registry.lock().clone();
+        if let Some(registry) = registry.filter(|r| r.is_open()) {
+            if let Ok(state) = registry.app_seen().await {
+                return state;
+            }
+        }
+        AppSeenState::None
+    }
+
+    async fn known_profile_dirs(&self) -> BTreeMap<String, String> {
+        let mut dirs = self.profile_dir_overrides.lock().clone();
+        let registry = self.registry.lock().clone();
+        if let Some(registry) = registry.filter(|r| r.is_open()) {
+            if let Ok(snapshot) = registry.get(None).await {
+                for (profile_id, dir_id) in snapshot.profile_dirs {
+                    dirs.entry(profile_id).or_insert(dir_id);
+                }
+            }
+        }
+        dirs
+    }
+
+    async fn resolve_profile_target(
+        &self,
+        requested_profile_id: &str,
+        origin_engine: Option<BrowserEngine>,
+    ) -> Result<(String, Option<PathBuf>, LoginState), RemoteBrowserError> {
+        if !is_safe_profile_dir_segment(requested_profile_id)
+            || requested_profile_id.eq_ignore_ascii_case("private")
+        {
+            return Err(RemoteBrowserError::InvalidRequest(format!(
+                "invalid headless profileId: '{requested_profile_id}'"
+            )));
+        }
+
+        let app_seen = self.effective_app_seen().await;
+        let known_dirs = self.known_profile_dirs().await;
+        let legacy_desktop_data_detected = if app_seen == AppSeenState::None {
+            if let Some(root) = self.data_root.clone() {
+                let known_clone = known_dirs.clone();
+                ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(detect_legacy_desktop_browser_data(&root, &known_clone))
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let decision = decide_real_profile_access(RealProfilePolicyInput {
+            app_seen,
+            unannounced_app_attached: self.has_unannounced_attached_app(),
+            legacy_desktop_data_detected,
+            bundled_app_lock_aware: self.bundled_app_lock_aware.load(Ordering::Acquire),
+            tab_origin_engine: origin_engine,
+        });
+
+        if !decision.use_real_profile {
+            let dir = self.data_root.as_deref().map(headless_profile_dir);
+            return Ok((HEADLESS_PROFILE_ID.to_string(), dir, LoginState::Separate));
+        }
+
+        if requested_profile_id == HEADLESS_PROFILE_ID {
+            let dir = self.data_root.as_deref().map(headless_profile_dir);
+            return Ok((HEADLESS_PROFILE_ID.to_string(), dir, decision.login_state));
+        }
+
+        let dir_id = match known_dirs.get(requested_profile_id) {
+            Some(mapped) => mapped.clone(),
+            None => {
+                let fallback = requested_profile_id.to_string();
+                let registry = self.registry.lock().clone();
+                if let Some(registry) = registry.filter(|r| r.is_open()) {
+                    let _ = registry
+                        .set_profile_dir(requested_profile_id, &fallback)
+                        .await;
+                }
+                fallback
+            }
+        };
+
+        let profile_dir = match self.data_root.as_deref() {
+            Some(root) => Some(resolve_profile_storage_dir(root, &dir_id).map_err(|error| {
+                RemoteBrowserError::InvalidRequest(error.to_string())
+            })?),
+            None => None,
+        };
+
+        Ok((
+            requested_profile_id.to_string(),
+            profile_dir,
+            decision.login_state,
+        ))
+    }
+
+    async fn cleanup_profile_if_empty(&self, engine_profile_key: &str) {
+        let op_lock = self.profile_op_lock(engine_profile_key);
+        let _guard = op_lock.lock().await;
+        let still_has_tabs = self
+            .tabs
+            .lock()
+            .values()
+            .any(|tab| tab.engine_profile_key == engine_profile_key);
+        if still_has_tabs {
+            return;
+        }
+        let removed = self.profiles.lock().remove(engine_profile_key);
+        let Some(state) = removed else {
+            return;
+        };
+        let stop_key = state.engine_profile_key.clone();
+        let _ = self
+            .on_engine(move |engine| {
+                engine.stop_profile(&stop_key);
+                Ok(())
+            })
+            .await;
+        if let Some(lock) = state.lock {
+            let _ = ferryx_foundation::blocking::run_blocking(move || {
+                drop(lock);
+                Ok(())
+            })
+            .await;
+        }
+        if state.handover_pending {
+            self.emit_event(
+                BROWSER_PROFILE_HANDOVER_READY_EVENT,
+                serde_json::json!({ "profileId": state.profile_id }),
+            );
+        }
+    }
+
+    fn cleanup_profile_if_empty_sync(&self, engine_profile_key: &str) {
+        let still_has_tabs = self
+            .tabs
+            .lock()
+            .values()
+            .any(|tab| tab.engine_profile_key == engine_profile_key);
+        if still_has_tabs {
+            return;
+        }
+        if let Some(state) = self.profiles.lock().remove(engine_profile_key) {
+            self.engine.stop_profile(&state.engine_profile_key);
+            drop(state.lock);
+            if state.handover_pending {
+                self.emit_event(
+                    BROWSER_PROFILE_HANDOVER_READY_EVENT,
+                    serde_json::json!({ "profileId": state.profile_id }),
+                );
+            }
+        }
+    }
+
+    /// Inspects every tab belonging to `engine_profile_key` for all four handover blockers:
+    /// driver lease, agent lease, active screencast viewer, and unsaved form input.
+    async fn inspect_profile_blockers(
+        &self,
+        engine_profile_key: &str,
+    ) -> (Vec<HandoverBlocker>, Option<Instant>) {
+        let tabs: Vec<(String, String, Option<String>)> = self
+            .tabs
+            .lock()
+            .iter()
+            .filter(|(_, open)| open.engine_profile_key == engine_profile_key)
+            .map(|(tab_label, open)| {
+                (
+                    tab_label.clone(),
+                    open.browser_id.clone(),
+                    open.registry_tab_id.clone(),
+                )
+            })
+            .collect();
+
+        let mut blockers = Vec::new();
+        let mut earliest_expiry: Option<Instant> = None;
+        let browser_ids: Vec<String> = tabs.iter().map(|(_, bid, _)| bid.clone()).collect();
+
+        for (tab_label, browser_id, tab_id) in tabs {
+            let mut reasons = Vec::new();
+
+            if let Some(driver_lease) = self
+                .remote_service
+                .driver_broker()
+                .current_lease(&browser_id)
+            {
+                reasons.push(HandoverBlockReason::DriverLease);
+                earliest_expiry = Some(match earliest_expiry {
+                    Some(prev) => prev.min(driver_lease.expires_at),
+                    None => driver_lease.expires_at,
+                });
+            }
+
+            if self.has_agent_lease(&browser_id) {
+                reasons.push(HandoverBlockReason::AgentLease);
+            }
+
+            if self.remote_service.subscriber_count(&browser_id) > 0 {
+                reasons.push(HandoverBlockReason::ActiveViewer);
+            }
+
+            if self
+                .engine
+                .has_unsaved_form_input(&tab_label)
+                .await
+                .unwrap_or(false)
+            {
+                reasons.push(HandoverBlockReason::UnsavedFormInput);
+            }
+
+            if !reasons.is_empty() {
+                blockers.push(HandoverBlocker {
+                    browser_id,
+                    tab_id,
+                    reasons,
+                });
+            }
+        }
+
+        if let Some(agent_expiry) =
+            crate::browser::agent::service::next_tab_lease_expiry_for(&browser_ids)
+        {
+            earliest_expiry = Some(match earliest_expiry {
+                Some(prev) => prev.min(agent_expiry),
+                None => agent_expiry,
+            });
+        }
+
+        (blockers, earliest_expiry)
+    }
+
+    fn schedule_handover_wakeup(self: &Arc<Self>, at: Instant) {
+        let should_spawn = {
+            let mut slot = self.handover_wakeup.lock();
+            match *slot {
+                Some(existing) if existing <= at => false,
+                _ => {
+                    *slot = Some(at);
+                    true
+                }
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let shared = Arc::clone(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(ferryx_foundation::task::boxed(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                {
+                    let mut slot = shared.handover_wakeup.lock();
+                    if *slot == Some(at) {
+                        *slot = None;
+                    }
+                }
+                shared.reevaluate_pending_handovers().await;
+            }));
+        }
+    }
+
+    async fn reevaluate_pending_handovers(self: &Arc<Self>) {
+        let pending_keys: Vec<String> = self
+            .profiles
+            .lock()
+            .iter()
+            .filter(|(_, state)| state.handover_pending)
+            .map(|(key, _)| key.clone())
+            .collect();
+
+        for key in pending_keys {
+            let op_lock = self.profile_op_lock(&key);
+            let _guard = op_lock.lock().await;
+            let profile_id = match self.profiles.lock().get(&key) {
+                Some(state) if state.handover_pending => state.profile_id.clone(),
+                _ => continue,
+            };
+            let (blockers, earliest_expiry) = self.inspect_profile_blockers(&key).await;
+            if blockers.is_empty() {
+                if let Some(state) = self.profiles.lock().get_mut(&key) {
+                    state.handover_pending = false;
+                }
+                self.emit_event(
+                    BROWSER_PROFILE_HANDOVER_READY_EVENT,
+                    serde_json::json!({ "profileId": profile_id }),
+                );
+            } else if let Some(at) = earliest_expiry {
+                self.schedule_handover_wakeup(at);
+            }
+        }
     }
 }
 
@@ -369,6 +923,16 @@ pub struct HeadlessBrowserBackend {
 
 impl HeadlessBrowserBackend {
     pub fn new(engine: Arc<dyn HeadlessEngine>) -> Arc<Self> {
+        Self::construct(engine, None)
+    }
+
+    /// Creates a headless browser backed by `engine` and storing real profile directories /
+    /// `<profile dir>/ferryx-owner.lock` files under `data_root`.
+    pub fn with_data_root(engine: Arc<dyn HeadlessEngine>, data_root: PathBuf) -> Arc<Self> {
+        Self::construct(engine, Some(data_root))
+    }
+
+    fn construct(engine: Arc<dyn HeadlessEngine>, data_root: Option<PathBuf>) -> Arc<Self> {
         let manager = Arc::new(BrowserManager::new());
         let remote_service = Arc::new(BrowserRemoteService::with_snapshot_source(
             (*manager).clone(),
@@ -378,13 +942,27 @@ impl HeadlessBrowserBackend {
             }),
         ));
         let service = Arc::new(InProcessBrowserServiceBackend::new(
-            remote_service,
+            Arc::clone(&remote_service),
             Arc::clone(&manager),
         ));
         let shared = Arc::new(Shared {
             engine,
             manager,
+            remote_service,
+            data_root,
+            registry: Mutex::new(None),
+            event_sink: Mutex::new(None),
+            agent_lease_checker: Mutex::new(None),
+            profile_op_locks: Mutex::new(HashMap::new()),
+            profiles: Mutex::new(HashMap::new()),
             tabs: Mutex::new(HashMap::new()),
+            profile_dir_overrides: Mutex::new(BTreeMap::new()),
+            app_seen_override: Mutex::new(None),
+            bundled_app_lock_aware: AtomicBool::new(false),
+            attached_desktop_count: AtomicUsize::new(0),
+            unannounced_desktop_count: AtomicUsize::new(0),
+            unannounced_override: AtomicBool::new(false),
+            handover_wakeup: Mutex::new(None),
             installing: AtomicBool::new(false),
             last_install: Mutex::new(None),
         });
@@ -404,12 +982,87 @@ impl HeadlessBrowserBackend {
         any(target_os = "windows", target_os = "macos", target_os = "linux")
     ))]
     pub fn with_cef(data_root: PathBuf) -> Arc<Self> {
-        Self::new(Arc::new(cef::CefHeadlessEngine { data_root }))
+        Self::with_data_root(
+            Arc::new(cef::CefHeadlessEngine {
+                data_root: data_root.clone(),
+            }),
+            data_root,
+        )
+    }
+
+    /// Attaches the daemon's browser registry so headless profile opens consult `profileDirs`
+    /// and `appSeen` and update device-local `instances`.
+    pub fn set_registry(&self, registry: Arc<BrowserRegistryService>) {
+        *self.shared.registry.lock() = Some(registry);
+    }
+
+    /// Installs the event sink used to emit `browserProfileHandoverReady` to the desktop.
+    pub fn set_event_sink(&self, sink: HandoverEventSink) {
+        *self.shared.event_sink.lock() = Some(sink);
+    }
+
+    /// Configures whether the desktop app bundled with this daemon obeys `ferryx-owner.lock`.
+    pub fn set_bundled_app_lock_aware(&self, aware: bool) {
+        self.shared
+            .bundled_app_lock_aware
+            .store(aware, Ordering::Release);
+    }
+
+    /// Overrides `appSeen` for testing or when no SQLite registry is attached.
+    pub fn set_app_seen_override(&self, state: Option<AppSeenState>) {
+        *self.shared.app_seen_override.lock() = state;
+    }
+
+    /// Maps `profile_id` -> `dir_id` in memory (used by tests or when no SQLite registry is attached).
+    pub fn set_profile_dir_override(&self, profile_id: impl Into<String>, dir_id: impl Into<String>) {
+        self.shared
+            .profile_dir_overrides
+            .lock()
+            .insert(profile_id.into(), dir_id.into());
+    }
+
+    /// Installs an extra agent-lease predicate (used in isolated unit tests).
+    pub fn set_agent_lease_checker(&self, checker: Option<AgentLeaseChecker>) {
+        *self.shared.agent_lease_checker.lock() = checker;
+    }
+
+    /// Overrides whether an attached desktop app without lock support is currently connected.
+    pub fn set_unannounced_app_attached(&self, attached: bool) {
+        self.shared
+            .unannounced_override
+            .store(attached, Ordering::Release);
+    }
+
+    /// Tracks one attached desktop event stream. Dropping the guard records desktop detach
+    /// without starting any headless engines.
+    pub fn track_attached_desktop(&self, lock_aware: bool) -> AttachedDesktopGuard {
+        self.shared
+            .attached_desktop_count
+            .fetch_add(1, Ordering::AcqRel);
+        if !lock_aware {
+            self.shared
+                .unannounced_desktop_count
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        AttachedDesktopGuard {
+            shared: Arc::downgrade(&self.shared),
+            lock_aware,
+        }
     }
 
     /// The tabs, viewers, frames and commands of this backend, served as any browser backend.
+    /// Re-evaluates pending profile handovers automatically when a headless viewer unsubscribes
+    /// or a remote driver lease is released.
     pub fn service(&self) -> Arc<dyn RemoteBrowserBackend> {
-        Arc::clone(&self.service) as Arc<dyn RemoteBrowserBackend>
+        Arc::new(HeadlessServiceProxy {
+            inner: Arc::clone(&self.service),
+            shared: Arc::clone(&self.shared),
+        }) as Arc<dyn RemoteBrowserBackend>
+    }
+
+    /// The underlying remote service (viewers + per-tab driver broker) for headless tabs.
+    pub fn remote_service(&self) -> &Arc<BrowserRemoteService> {
+        &self.shared.remote_service
     }
 
     /// The headless tab session manager shared with [`DaemonBrowserAgentHost`].
@@ -429,8 +1082,44 @@ impl HeadlessBrowserBackend {
         self.shared.readiness().await
     }
 
+    /// Returns the engine profile keys currently owned by this daemon.
+    pub fn owned_profile_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.shared.profiles.lock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Returns the recorded engine PID for an active daemon-owned profile, if known.
+    pub fn profile_engine_pid(&self, profile_id: &str) -> Option<u32> {
+        self.shared
+            .profiles
+            .lock()
+            .get(profile_id)
+            .and_then(|state| state.engine_pid)
+    }
+
+    /// Returns the active on-disk profile directory held by the daemon for `profile_id`, if any.
+    pub fn active_profile_dir(&self, profile_id: &str) -> Option<PathBuf> {
+        self.shared
+            .profiles
+            .lock()
+            .get(profile_id)
+            .filter(|state| !state.profile_dir.as_os_str().is_empty())
+            .map(|state| state.profile_dir.clone())
+    }
+
+    /// Returns `(profile_id, login_state)` for an open headless tab, if owned by this backend.
+    pub fn tab_profile_info(&self, browser_id: &str) -> Option<(String, LoginState)> {
+        self.shared
+            .tabs
+            .lock()
+            .values()
+            .find(|open| open.browser_id == browser_id)
+            .map(|open| (open.profile_id.clone(), open.login_state))
+    }
+
     /// Opens a headless tab at `url` (a remote caller's: `file:` and other schemes are refused)
-    /// in the [`headless_scope`]. When `awake` is given, the tab takes a lease of it once it has
+    /// in the default profile. When `awake` is given, the tab takes a lease of it once it has
     /// opened, and holds it while it lives; a refused or failed open never takes one.
     pub async fn open_tab(
         &self,
@@ -438,13 +1127,23 @@ impl HeadlessBrowserBackend {
         viewport: (u32, u32),
         awake: Option<&ActivityLease>,
     ) -> Result<RemoteBrowserSessionSummary, RemoteBrowserError> {
-        let state = self
-            .open_tab_with_context(url, viewport, awake, BrowserSecurityContext::Remote)
+        let opened = self
+            .open_tab_in_profile(
+                OpenHeadlessTabRequest {
+                    url: url.to_string(),
+                    viewport: Some(viewport),
+                    profile_id: None,
+                    tab_id: None,
+                    origin_engine: None,
+                },
+                awake,
+                BrowserSecurityContext::Remote,
+            )
             .await?;
         Ok(RemoteBrowserSessionSummary {
-            browser_id: state.browser_id,
+            browser_id: opened.state.browser_id,
             title: None,
-            url: Some(state.url),
+            url: Some(opened.state.url),
             visible: true,
         })
     }
@@ -458,11 +1157,106 @@ impl HeadlessBrowserBackend {
         awake: Option<&ActivityLease>,
         context: BrowserSecurityContext,
     ) -> Result<crate::browser::model::BrowserState, RemoteBrowserError> {
-        let url = validate_url_with_context(url, context).map_err(manager_error)?;
+        let opened = self
+            .open_tab_in_profile(
+                OpenHeadlessTabRequest {
+                    url: url.to_string(),
+                    viewport: Some(viewport),
+                    profile_id: None,
+                    tab_id: None,
+                    origin_engine: None,
+                },
+                awake,
+                context,
+            )
+            .await?;
+        Ok(opened.state)
+    }
+
+    /// Opens a headless tab in the requested `profileId` (defaulting to `"default"`), resolving
+    /// `cef_profile_dir(root, profileDirs[profileId])`, enforcing `<profile dir>/ferryx-owner.lock`
+    /// and `appSeen` safety, and returning the effective profile + `loginState`.
+    pub async fn open_tab_in_profile(
+        &self,
+        request: OpenHeadlessTabRequest,
+        awake: Option<&ActivityLease>,
+        context: BrowserSecurityContext,
+    ) -> Result<OpenedHeadlessTab, RemoteBrowserError> {
+        let url = validate_url_with_context(&request.url, context).map_err(manager_error)?;
+        let requested_profile_id = request
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(DEFAULT_PROFILE_ID)
+            .to_string();
         self.shared.readiness().await?;
+
+        let (engine_profile_key, profile_dir, login_state) = self
+            .shared
+            .resolve_profile_target(&requested_profile_id, request.origin_engine)
+            .await?;
+
+        let op_lock = self.shared.profile_op_lock(&engine_profile_key);
+        let _profile_guard = op_lock.lock().await;
+
+        // Ensure the daemon holds `<profile dir>/ferryx-owner.lock` for this profile before
+        // opening any engine tab.
+        let mut acquired_fresh_profile = false;
+        let has_profile_entry = self.shared.profiles.lock().contains_key(&engine_profile_key);
+        if !has_profile_entry {
+            let lock = if let Some(dir) = profile_dir.clone() {
+                let lock_profile = requested_profile_id.clone();
+                let acquired = ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(ProfileOwnerLock::try_acquire(
+                        &dir,
+                        ProfileOwnerKind::Daemon,
+                        None,
+                    ))
+                })
+                .await
+                .unwrap_or_else(|error| Err(ProfileLockError::Io(error.message)));
+                match acquired {
+                    Ok(lock) => Some(Arc::new(Mutex::new(lock))),
+                    Err(ProfileLockError::Held { holder }) => {
+                        let owner = holder
+                            .map(|h| h.owner.as_str().to_string())
+                            .unwrap_or_else(|| "other".to_string());
+                        return Err(RemoteBrowserError::ProfileInUse {
+                            profile_id: lock_profile,
+                            owner,
+                        });
+                    }
+                    Err(ProfileLockError::InvalidProfileId(id)) => {
+                        return Err(RemoteBrowserError::InvalidRequest(format!(
+                            "invalid profile id: {id}"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(RemoteBrowserError::ExecutionFailed(error.to_string()));
+                    }
+                }
+            } else {
+                None
+            };
+            self.shared.profiles.lock().insert(
+                engine_profile_key.clone(),
+                ProfileEngineState {
+                    profile_id: requested_profile_id.clone(),
+                    engine_profile_key: engine_profile_key.clone(),
+                    profile_dir: profile_dir.clone().unwrap_or_default(),
+                    lock,
+                    engine_pid: None,
+                    handover_pending: false,
+                },
+            );
+            acquired_fresh_profile = true;
+        }
+
         let scope = headless_scope();
-        let (width, height) = clamp_viewport(viewport);
-        let state = self
+        let (width, height) = clamp_viewport(request.viewport.unwrap_or(DEFAULT_VIEWPORT));
+        let parsed_profile = BrowserProfileId::from_id(&requested_profile_id);
+        let state = match self
             .shared
             .manager
             .register_session(CreateBrowserRequest {
@@ -474,7 +1268,7 @@ impl HeadlessBrowserBackend {
                 worktree_path: (!scope.worktree_slug.is_empty())
                     .then(|| scope.worktree_slug.clone()),
                 url: url.clone(),
-                profile: None,
+                profile: parsed_profile,
                 zoom_factor: None,
                 bounds: Some(LogicalRect {
                     x: 0.0,
@@ -483,51 +1277,432 @@ impl HeadlessBrowserBackend {
                     height: f64::from(height),
                 }),
                 visible: Some(true),
-            })
-            .map_err(manager_error)?;
+            }) {
+            Ok(state) => state,
+            Err(error) => {
+                if acquired_fresh_profile {
+                    if let Some(removed) = self.shared.profiles.lock().remove(&engine_profile_key) {
+                        if let Some(lock) = removed.lock {
+                            let _ = ferryx_foundation::blocking::run_blocking(move || {
+                                drop(lock);
+                                Ok(())
+                            })
+                            .await;
+                        }
+                    }
+                }
+                return Err(manager_error(error));
+            }
+        };
         let state = self
             .shared
             .manager
-            .set_engine(
-                &state.browser_id,
-                crate::browser::model::BrowserEngine::Chromium,
-            )
+            .set_engine(&state.browser_id, BrowserEngine::Chromium)
             .unwrap_or(state);
         let tab = state.webview_label.clone();
-        // Registered before the engine opens it, so the events of its first load are routed.
+
+        // Registered before the engine opens it, so events from its first load are routed.
         self.shared.tabs.lock().insert(
             tab.clone(),
             HeadlessTab {
                 browser_id: state.browser_id.clone(),
+                profile_id: requested_profile_id.clone(),
+                engine_profile_key: engine_profile_key.clone(),
+                registry_tab_id: request.tab_id.clone(),
+                login_state,
                 _awake: None,
             },
         );
+
         let engine = Arc::clone(&self.shared.engine);
         let events = self.shared.events();
-        let (open_tab, open_url) = (tab.clone(), url.clone());
+        let (open_key, open_dir, open_tab, open_url) = (
+            engine_profile_key.clone(),
+            profile_dir.clone().unwrap_or_default(),
+            tab.clone(),
+            url.clone(),
+        );
         let opened = ferryx_foundation::blocking::run_blocking(move || {
-            Ok(engine.open(&open_tab, &open_url, (width, height), events))
+            Ok(engine.open_in_profile(
+                &open_key,
+                &open_dir,
+                &open_tab,
+                &open_url,
+                (width, height),
+                events,
+            ))
         })
         .await
         .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)));
-        if let Err(error) = opened {
-            // The engine may have created its side of the tab before the failure: close it too.
-            let closing = tab.clone();
-            let _ = self
-                .shared
-                .on_engine(move |engine| {
-                    engine.close(&closing);
+
+        let engine_pid = match opened {
+            Ok(pid) => pid,
+            Err(error) => {
+                // The engine may have created its side of the tab before failing: close it too.
+                let closing = tab.clone();
+                let _ = self
+                    .shared
+                    .on_engine(move |engine| {
+                        engine.close(&closing);
+                        Ok(())
+                    })
+                    .await;
+                self.shared.forget(&tab);
+                let still_has_tabs = self
+                    .shared
+                    .tabs
+                    .lock()
+                    .values()
+                    .any(|t| t.engine_profile_key == engine_profile_key);
+                if !still_has_tabs {
+                    if let Some(removed) = self.shared.profiles.lock().remove(&engine_profile_key) {
+                        let stop_key = removed.engine_profile_key.clone();
+                        let _ = self
+                            .shared
+                            .on_engine(move |engine| {
+                                engine.stop_profile(&stop_key);
+                                Ok(())
+                            })
+                            .await;
+                        if let Some(lock) = removed.lock {
+                            let _ = ferryx_foundation::blocking::run_blocking(move || {
+                                drop(lock);
+                                Ok(())
+                            })
+                            .await;
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        // Record the live engine PID inside `<profile dir>/ferryx-owner.lock`.
+        let effective_pid = engine_pid.or_else(|| self.shared.engine.engine_pid(&engine_profile_key));
+        if let Some(pid) = effective_pid {
+            let lock_arc = {
+                let mut profiles = self.shared.profiles.lock();
+                profiles.get_mut(&engine_profile_key).and_then(|entry| {
+                    entry.engine_pid = Some(pid);
+                    entry.lock.clone()
+                })
+            };
+            if let Some(lock_arc) = lock_arc {
+                let _ = ferryx_foundation::blocking::run_blocking(move || {
+                    let _ = lock_arc.lock().update_engine_pid(Some(pid));
                     Ok(())
                 })
                 .await;
-            self.shared.forget(&tab);
-            return Err(error);
+            }
         }
+
         // A tab the engine already closed again holds nothing.
         if let Some(open) = self.shared.tabs.lock().get_mut(&tab) {
             open._awake = awake.map(ActivityLease::attach);
         }
-        Ok(state)
+
+        // Track device-local live instance in `registry.sqlite` when linked to a registry tab.
+        if let Some(tid) = request.tab_id {
+            let registry = self.shared.registry.lock().clone();
+            if let Some(registry) = registry.filter(|r| r.is_open()) {
+                let _ = registry
+                    .upsert_instance(TabInstance {
+                        tab_id: tid,
+                        browser_id: state.browser_id.clone(),
+                        owner: InstanceOwner::Headless,
+                        state: InstanceState::Live,
+                        is_agent_tab: false,
+                        profile_id: Some(requested_profile_id.clone()),
+                        url: Some(state.url.clone()),
+                        title: state.title.clone(),
+                        updated_at: 0,
+                    })
+                    .await;
+            }
+        }
+
+        Ok(OpenedHeadlessTab {
+            state,
+            profile_id: requested_profile_id,
+            effective_profile_id: engine_profile_key,
+            profile_dir,
+            login_state,
+        })
+    }
+
+    /// Requests safe handover of `profile_id` from the daemon to the desktop app.
+    ///
+    /// - If no tab in `profile_id` has an active driver lease, agent lease, active viewer, or
+    ///   unsaved form input: closes all headless tabs in that profile, waits for the profile's
+    ///   engine process to exit cleanly (flushing cookies), releases `<profile dir>/ferryx-owner.lock`,
+    ///   and returns [`ProfileHandoverResult::HandedOver`].
+    /// - If any tab is in use: keeps the profile alive, marks handover pending, schedules a
+    ///   timed wakeup if blocked on expiring leases, and returns [`ProfileHandoverResult::InUse`].
+    ///   When the last blocker ends, emits [`BROWSER_PROFILE_HANDOVER_READY_EVENT`].
+    pub async fn request_profile_handover(
+        &self,
+        profile_id: &str,
+    ) -> Result<ProfileHandoverResult, RemoteBrowserError> {
+        let profile_id = profile_id.trim();
+        if !is_safe_profile_dir_segment(profile_id) || profile_id.eq_ignore_ascii_case("private") {
+            return Err(RemoteBrowserError::InvalidRequest(format!(
+                "invalid profileId for handover: '{profile_id}'"
+            )));
+        }
+
+        let op_lock = self.shared.profile_op_lock(profile_id);
+        let _guard = op_lock.lock().await;
+
+        let owns_profile = self.shared.profiles.lock().contains_key(profile_id);
+        if !owns_profile {
+            return Ok(ProfileHandoverResult::HandedOver {
+                profile_id: profile_id.to_string(),
+                closed_browser_ids: Vec::new(),
+                closed_tab_ids: Vec::new(),
+            });
+        }
+
+        let (blocking_tabs, earliest_expiry) =
+            self.shared.inspect_profile_blockers(profile_id).await;
+        if !blocking_tabs.is_empty() {
+            if let Some(entry) = self.shared.profiles.lock().get_mut(profile_id) {
+                entry.handover_pending = true;
+            }
+            if let Some(at) = earliest_expiry {
+                self.shared.schedule_handover_wakeup(at);
+            }
+            return Ok(ProfileHandoverResult::InUse {
+                profile_id: profile_id.to_string(),
+                blocking_tabs,
+            });
+        }
+
+        // Profile is completely idle: close every tab, stop engine cleanly, release lock.
+        let closing_tabs: Vec<(String, String, Option<String>)> = self
+            .shared
+            .tabs
+            .lock()
+            .iter()
+            .filter(|(_, open)| open.engine_profile_key == profile_id)
+            .map(|(tab_label, open)| {
+                (
+                    tab_label.clone(),
+                    open.browser_id.clone(),
+                    open.registry_tab_id.clone(),
+                )
+            })
+            .collect();
+
+        let mut closed_browser_ids = Vec::with_capacity(closing_tabs.len());
+        let mut closed_tab_ids = Vec::new();
+        for (tab_label, browser_id, registry_tab_id) in closing_tabs {
+            closed_browser_ids.push(browser_id);
+            if let Some(tid) = registry_tab_id {
+                closed_tab_ids.push(tid.clone());
+                let registry = self.shared.registry.lock().clone();
+                if let Some(registry) = registry.filter(|r| r.is_open()) {
+                    let _ = registry.remove_instance(&tid).await;
+                }
+            }
+            let close_label = tab_label.clone();
+            let _ = self
+                .shared
+                .on_engine(move |engine| {
+                    engine.close(&close_label);
+                    Ok(())
+                })
+                .await;
+            self.shared.forget(&tab_label);
+        }
+
+        let stop_key = profile_id.to_string();
+        let _ = self
+            .shared
+            .on_engine(move |engine| {
+                engine.stop_profile(&stop_key);
+                Ok(())
+            })
+            .await;
+
+        if let Some(removed) = self.shared.profiles.lock().remove(profile_id) {
+            if let Some(lock) = removed.lock {
+                let _ = ferryx_foundation::blocking::run_blocking(move || {
+                    drop(lock);
+                    Ok(())
+                })
+                .await;
+            }
+        }
+
+        Ok(ProfileHandoverResult::HandedOver {
+            profile_id: profile_id.to_string(),
+            closed_browser_ids,
+            closed_tab_ids,
+        })
+    }
+
+    /// Re-evaluates all profiles with a pending desktop handover and emits
+    /// [`BROWSER_PROFILE_HANDOVER_READY_EVENT`] for any profile whose last blocker cleared.
+    pub async fn reevaluate_pending_handovers(&self) {
+        self.shared.reevaluate_pending_handovers().await;
+    }
+
+    /// Non-blocking trigger for lease/viewer observers to re-evaluate pending handovers.
+    pub fn notify_activity_changed(&self) {
+        let shared = Arc::clone(&self.shared);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(ferryx_foundation::task::boxed(async move {
+                shared.reevaluate_pending_handovers().await;
+            }));
+        }
+    }
+
+    /// Lists available profiles on this machine, including the legacy `"Headless"` profile
+    /// (`"remote-headless"`) **only** if `<data>/browser-profiles/remote-headless` exists with
+    /// data. Never exposes filesystem paths.
+    pub async fn list_profiles(&self) -> Vec<HeadlessProfileSummary> {
+        let mut ordered: Vec<(String, String, bool)> =
+            vec![(DEFAULT_PROFILE_ID.to_string(), "Default".to_string(), false)];
+        let mut seen: HashSet<String> = HashSet::from([DEFAULT_PROFILE_ID.to_string()]);
+
+        let registry = self.shared.registry.lock().clone();
+        if let Some(registry) = registry.filter(|r| r.is_open()) {
+            if let Ok((_revision, projected)) = registry.read_projected().await {
+                for profile in projected.profiles {
+                    if !profile.profile_id.eq_ignore_ascii_case("private")
+                        && seen.insert(profile.profile_id.clone())
+                    {
+                        ordered.push((profile.profile_id, profile.name, false));
+                    }
+                }
+            }
+        }
+
+        if let Some(root) = self.shared.data_root.clone() {
+            let legacy = ferryx_foundation::blocking::run_blocking(move || {
+                Ok(legacy_headless_profile(&root))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(legacy) = legacy {
+                if seen.insert(legacy.id.clone()) {
+                    ordered.push((legacy.id, legacy.name, true));
+                }
+            }
+        }
+
+        let known_dirs = self.shared.known_profile_dirs().await;
+        let app_seen = self.shared.effective_app_seen().await;
+        let legacy_desktop_data = if app_seen == AppSeenState::None {
+            if let Some(root) = self.shared.data_root.clone() {
+                let kd = known_dirs.clone();
+                ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(detect_legacy_desktop_browser_data(&root, &kd))
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let decision = decide_real_profile_access(RealProfilePolicyInput {
+            app_seen,
+            unannounced_app_attached: self.shared.has_unannounced_attached_app(),
+            legacy_desktop_data_detected: legacy_desktop_data,
+            bundled_app_lock_aware: self.shared.bundled_app_lock_aware.load(Ordering::Acquire),
+            tab_origin_engine: None,
+        });
+
+        let mut tab_counts: HashMap<String, usize> = HashMap::new();
+        for tab in self.shared.tabs.lock().values() {
+            *tab_counts.entry(tab.profile_id.clone()).or_insert(0) += 1;
+        }
+        let daemon_owned: HashSet<String> = self.shared.profiles.lock().keys().cloned().collect();
+
+        let mut summaries = Vec::with_capacity(ordered.len());
+        for (id, name, is_legacy_headless) in ordered {
+            let active_tab_count = tab_counts.get(&id).copied().unwrap_or(0);
+            let owner = if daemon_owned.contains(&id) {
+                Some(ProfileOwnerKind::Daemon)
+            } else if let Some(root) = self.shared.data_root.clone() {
+                let dir_id = known_dirs
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| id.clone());
+                ferryx_foundation::blocking::run_blocking(move || {
+                    let owner = resolve_profile_storage_dir(&root, &dir_id)
+                        .ok()
+                        .and_then(|dir| inspect_profile_lock(&dir).ok().flatten())
+                        .map(|rec| rec.owner);
+                    Ok(owner)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+
+            summaries.push(HeadlessProfileSummary {
+                id,
+                name,
+                owner,
+                login_state: decision.login_state,
+                active_tab_count,
+                is_legacy_headless,
+            });
+        }
+
+        summaries
+    }
+
+    /// Cleanly closes every headless tab, stops every daemon-owned engine process, and releases
+    /// every `<profile dir>/ferryx-owner.lock` on daemon shutdown.
+    pub async fn shutdown_all_profiles(&self) {
+        let keys: Vec<String> = self.shared.profiles.lock().keys().cloned().collect();
+        for key in keys {
+            let op_lock = self.shared.profile_op_lock(&key);
+            let _guard = op_lock.lock().await;
+            let tabs: Vec<String> = self
+                .shared
+                .tabs
+                .lock()
+                .iter()
+                .filter(|(_, open)| open.engine_profile_key == key)
+                .map(|(tab_label, _)| tab_label.clone())
+                .collect();
+            for tab_label in tabs {
+                let close_label = tab_label.clone();
+                let _ = self
+                    .shared
+                    .on_engine(move |engine| {
+                        engine.close(&close_label);
+                        Ok(())
+                    })
+                    .await;
+                self.shared.forget(&tab_label);
+            }
+            let stop_key = key.clone();
+            let _ = self
+                .shared
+                .on_engine(move |engine| {
+                    engine.stop_profile(&stop_key);
+                    Ok(())
+                })
+                .await;
+            if let Some(removed) = self.shared.profiles.lock().remove(&key) {
+                if let Some(lock) = removed.lock {
+                    let _ = ferryx_foundation::blocking::run_blocking(move || {
+                        drop(lock);
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
+        }
     }
 
     #[cfg(all(
@@ -605,12 +1780,15 @@ impl HeadlessBrowserBackend {
     }
 
     /// Closes a headless tab this backend owns and lets go of its awake lease. Any other id,
-    /// a desktop tab's included, is [`RemoteBrowserError::NotFound`].
+    /// a desktop tab's included, is [`RemoteBrowserError::NotFound`]. If that was the last tab
+    /// in its profile, stops the profile's engine and releases `<profile dir>/ferryx-owner.lock`.
     pub async fn close_tab(&self, browser_id: &str) -> Result<(), RemoteBrowserError> {
-        let tab = is_headless_browser_id(browser_id)
+        let (tab, engine_profile_key, registry_tab_id) = is_headless_browser_id(browser_id)
             .then(|| self.shared.tab_of(browser_id))
             .flatten()
             .ok_or_else(|| RemoteBrowserError::NotFound(browser_id.to_string()))?;
+        let op_lock = self.shared.profile_op_lock(&engine_profile_key);
+        let _guard = op_lock.lock().await;
         let closing = tab.clone();
         // A close the blocking pool could not run still forgets the tab: the id is gone either way.
         let _ = self
@@ -621,6 +1799,46 @@ impl HeadlessBrowserBackend {
             })
             .await;
         self.shared.forget(&tab);
+        if let Some(tid) = registry_tab_id {
+            let registry = self.shared.registry.lock().clone();
+            if let Some(registry) = registry.filter(|r| r.is_open()) {
+                let _ = registry.remove_instance(&tid).await;
+            }
+        }
+        let still_has_tabs = self
+            .shared
+            .tabs
+            .lock()
+            .values()
+            .any(|open| open.engine_profile_key == engine_profile_key);
+        if !still_has_tabs {
+            let stop_key = engine_profile_key.clone();
+            let _ = self
+                .shared
+                .on_engine(move |engine| {
+                    engine.stop_profile(&stop_key);
+                    Ok(())
+                })
+                .await;
+            if let Some(removed) = self.shared.profiles.lock().remove(&engine_profile_key) {
+                if let Some(lock) = removed.lock {
+                    let _ = ferryx_foundation::blocking::run_blocking(move || {
+                        drop(lock);
+                        Ok(())
+                    })
+                    .await;
+                }
+                if removed.handover_pending {
+                    self.shared.emit_event(
+                        BROWSER_PROFILE_HANDOVER_READY_EVENT,
+                        serde_json::json!({ "profileId": removed.profile_id }),
+                    );
+                }
+            }
+        } else {
+            drop(_guard);
+            self.shared.reevaluate_pending_handovers().await;
+        }
         Ok(())
     }
 
@@ -813,7 +2031,7 @@ impl crate::remote::browser_backend::BrowserCommandExecutor for HeadlessCommandE
     }
 }
 
-/// The real engine: `ferryx_engine` started headless under the `remote-headless` profile.
+/// The real engine: `ferryx_engine` started headless per profile directory.
 #[cfg(all(
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
@@ -840,13 +2058,31 @@ mod cef {
             &self,
             tab: &str,
             url: &str,
-            (width, height): (u32, u32),
+            viewport: (u32, u32),
             events: TabEvents,
         ) -> Result<(), RemoteBrowserError> {
+            let cache_dir = headless_profile_dir(&self.data_root);
+            self.open_in_profile(HEADLESS_PROFILE_ID, &cache_dir, tab, url, viewport, events)
+                .map(drop)
+        }
+
+        fn open_in_profile(
+            &self,
+            profile_id: &str,
+            profile_dir: &Path,
+            tab: &str,
+            url: &str,
+            (width, height): (u32, u32),
+            events: TabEvents,
+        ) -> Result<Option<u32>, RemoteBrowserError> {
             self.readiness()?;
             let engine_dir = cef_engine::engine_dir(&self.data_root)
                 .ok_or(RemoteBrowserError::EngineNotInstalled { installable: true })?;
-            let cache_dir = headless_profile_dir(&self.data_root);
+            let cache_dir = if profile_dir.as_os_str().is_empty() {
+                headless_profile_dir(&self.data_root)
+            } else {
+                profile_dir.to_path_buf()
+            };
             let launch = cef_engine::EngineLaunch {
                 engine_dir: &engine_dir,
                 cache_dir: Some(&cache_dir),
@@ -862,7 +2098,7 @@ mod cef {
             };
             cef_engine::open(
                 &launch,
-                HEADLESS_PROFILE_ID,
+                profile_id,
                 sink,
                 tab,
                 rect,
@@ -871,11 +2107,20 @@ mod cef {
                 None,
                 &cef_engine::OpenRequest::default(),
             )
-            .map_err(manager_error)
+            .map_err(manager_error)?;
+            Ok(cef_engine::engine_pid(profile_id))
         }
 
         fn close(&self, tab: &str) {
             let _ = cef_engine::close(tab);
+        }
+
+        fn stop_profile(&self, profile_id: &str) {
+            cef_engine::stop_profile_engine(profile_id, cef_engine::PREVIOUS_ENGINE_EXIT_TIMEOUT);
+        }
+
+        fn engine_pid(&self, profile_id: &str) -> Option<u32> {
+            cef_engine::engine_pid(profile_id)
         }
 
         fn navigate(&self, tab: &str, url: &str) -> Result<(), RemoteBrowserError> {
@@ -915,6 +2160,21 @@ mod cef {
                 crate::browser::agent::cef_backend::eval_isolated(tab, script)
                     .await
                     .map_err(manager_error)
+            })
+        }
+
+        fn has_unsaved_form_input<'a>(
+            &'a self,
+            tab: &'a str,
+        ) -> BoxFuture<'a, Result<bool, RemoteBrowserError>> {
+            Box::pin(async move {
+                match self
+                    .evaluate_isolated(tab, UNSAVED_FORM_INPUT_PROBE_SCRIPT)
+                    .await
+                {
+                    Ok(answer) => Ok(answer.trim() == "true"),
+                    Err(_) => Ok(false),
+                }
             })
         }
 
@@ -999,6 +2259,147 @@ mod cef {
     }
 }
 
+/// Thin wrapper around `InProcessBrowserServiceBackend` so direct callers of
+/// `HeadlessBrowserBackend::service()` also wake pending profile handovers when a viewer
+/// unsubscribes or a driver lease is released.
+struct HeadlessServiceProxy {
+    inner: Arc<InProcessBrowserServiceBackend>,
+    shared: Arc<Shared>,
+}
+
+impl RemoteBrowserBackend for HeadlessServiceProxy {
+    fn list_sessions<'a>(
+        &'a self,
+        scope: &'a DesktopScope,
+    ) -> BoxFuture<'a, Result<Vec<RemoteBrowserSessionSummary>, RemoteBrowserError>> {
+        self.inner.list_sessions(scope)
+    }
+
+    fn identify_session<'a>(
+        &'a self,
+        scope: &'a DesktopScope,
+    ) -> BoxFuture<'a, Result<Option<RemoteBrowserSessionSummary>, RemoteBrowserError>> {
+        self.inner.identify_session(scope)
+    }
+
+    fn get_state<'a>(
+        &'a self,
+        browser_id: &'a str,
+        scope: &'a DesktopScope,
+    ) -> BoxFuture<'a, Result<BrowserRemoteState, RemoteBrowserError>> {
+        self.inner.get_state(browser_id, scope)
+    }
+
+    fn execute_command(
+        &self,
+        ctx: BrowserCommandContext,
+    ) -> BoxFuture<'_, Result<BrowserCommandResult, RemoteBrowserError>> {
+        let is_release = ctx.command == "driverRelease";
+        Box::pin(async move {
+            let result = self.inner.execute_command(ctx).await;
+            if is_release && result.is_ok() {
+                self.shared.reevaluate_pending_handovers().await;
+            }
+            result
+        })
+    }
+
+    fn subscribe_frames<'a>(
+        &'a self,
+        browser_id: &'a str,
+    ) -> BoxFuture<'a, Result<tokio::sync::broadcast::Receiver<Vec<u8>>, RemoteBrowserError>> {
+        self.inner.subscribe_frames(browser_id)
+    }
+
+    fn subscribe_shared_frames<'a>(
+        &'a self,
+        browser_id: &'a str,
+    ) -> BoxFuture<'a, Result<FrameStreamReceiver, RemoteBrowserError>> {
+        self.inner.subscribe_shared_frames(browser_id)
+    }
+
+    fn subscribe_viewer<'a>(
+        &'a self,
+        browser_id: &'a str,
+        device_id: &'a str,
+        viewer_instance_id: &'a str,
+        options: Option<BrowserSubscribeOptions>,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            (
+                String,
+                u32,
+                BrowserSubscribeOptions,
+                BrowserSubscribeIdentity,
+            ),
+            RemoteBrowserError,
+        >,
+    > {
+        self.inner
+            .subscribe_viewer(browser_id, device_id, viewer_instance_id, options)
+    }
+
+    fn claim_driver<'a>(
+        &'a self,
+        browser_id: &'a str,
+        device_id: &'a str,
+        connection_id: &'a str,
+        subscription_id: &'a str,
+        lease_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        self.inner.claim_driver(
+            browser_id,
+            device_id,
+            connection_id,
+            subscription_id,
+            lease_epoch,
+        )
+    }
+
+    fn release_driver<'a>(
+        &'a self,
+        subscription_id: &'a str,
+        lease_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move {
+            let res = self.inner.release_driver(subscription_id, lease_epoch).await;
+            self.shared.reevaluate_pending_handovers().await;
+            res
+        })
+    }
+
+    fn heartbeat_driver<'a>(
+        &'a self,
+        device_id: &'a str,
+        connection_id: &'a str,
+        subscription_id: &'a str,
+        lease_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        self.inner
+            .heartbeat_driver(device_id, connection_id, subscription_id, lease_epoch)
+    }
+
+    fn unsubscribe_viewer<'a>(
+        &'a self,
+        browser_id: &'a str,
+        subscription_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move {
+            let res = self
+                .inner
+                .unsubscribe_viewer(browser_id, subscription_id)
+                .await;
+            self.shared.reevaluate_pending_handovers().await;
+            res
+        })
+    }
+
+    fn capabilities(&self) -> BoxFuture<'_, BrowserCapabilities> {
+        self.inner.capabilities()
+    }
+}
+
 /// The browser a daemon serves: the desktop app's (`gui`, reached over its local socket) while
 /// one is attached, and the headless tabs, which are routed by id whether or not it is.
 pub struct DaemonBrowserBackend {
@@ -1006,7 +2407,7 @@ pub struct DaemonBrowserBackend {
     headless: Arc<HeadlessBrowserBackend>,
     /// Subscriptions of headless tabs, so a lease call naming only its subscription is routed. A
     /// claim may name the socket's own subscription id rather than the one `subscribe_viewer` gave.
-    headless_subscriptions: Mutex<std::collections::HashSet<String>>,
+    headless_subscriptions: Mutex<HashSet<String>>,
 }
 
 impl DaemonBrowserBackend {
@@ -1042,11 +2443,11 @@ impl DaemonBrowserBackend {
         }
     }
 
-    fn route_subscription(&self, subscription_id: &str) -> Arc<dyn RemoteBrowserBackend> {
+    fn route_subscription(&self, subscription_id: &str) -> (Arc<dyn RemoteBrowserBackend>, bool) {
         if self.headless_subscriptions.lock().contains(subscription_id) {
-            self.headless.service()
+            (self.headless.service(), true)
         } else {
-            Arc::clone(&self.gui)
+            (Arc::clone(&self.gui), false)
         }
     }
 }
@@ -1111,8 +2512,16 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         &self,
         ctx: BrowserCommandContext,
     ) -> BoxFuture<'_, Result<BrowserCommandResult, RemoteBrowserError>> {
+        let is_headless_release =
+            is_headless_browser_id(&ctx.browser_id) && ctx.command == "driverRelease";
         let backend = self.route(&ctx.browser_id);
-        Box::pin(async move { backend.execute_command(ctx).await })
+        Box::pin(async move {
+            let result = backend.execute_command(ctx).await;
+            if is_headless_release && result.is_ok() {
+                self.headless.reevaluate_pending_handovers().await;
+            }
+            result
+        })
     }
 
     fn subscribe_frames<'a>(
@@ -1197,9 +2606,13 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         lease_epoch: u64,
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
         Box::pin(async move {
-            let backend = self.route_subscription(subscription_id);
+            let (backend, was_headless) = self.route_subscription(subscription_id);
             self.headless_subscriptions.lock().remove(subscription_id);
-            backend.release_driver(subscription_id, lease_epoch).await
+            let res = backend.release_driver(subscription_id, lease_epoch).await;
+            if was_headless {
+                self.headless.reevaluate_pending_handovers().await;
+            }
+            res
         })
     }
 
@@ -1211,7 +2624,8 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         lease_epoch: u64,
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
         Box::pin(async move {
-            self.route_subscription(subscription_id)
+            let (backend, _) = self.route_subscription(subscription_id);
+            backend
                 .heartbeat_driver(device_id, connection_id, subscription_id, lease_epoch)
                 .await
         })
@@ -1224,9 +2638,14 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
         Box::pin(async move {
             self.headless_subscriptions.lock().remove(subscription_id);
-            self.route(browser_id)
+            let res = self
+                .route(browser_id)
                 .unsubscribe_viewer(browser_id, subscription_id)
-                .await
+                .await;
+            if is_headless_browser_id(browser_id) {
+                self.headless.reevaluate_pending_handovers().await;
+            }
+            res
         })
     }
 

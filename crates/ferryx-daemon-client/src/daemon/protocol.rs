@@ -1729,6 +1729,15 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_revision: Option<u64>,
     },
+    /// Requests handover of a Chromium browser profile from the daemon to the desktop app.
+    /// Idle daemon profiles (no driver lease, agent lease, active viewer, or unsaved form input)
+    /// are closed and `<profile dir>/ferryx-owner.lock` is released; busy profiles stay with the
+    /// daemon (`ProfileHandoverResult::InUse`) until the last blocker clears and
+    /// `browserProfileHandoverReady` is emitted. Gated by [`BROWSER_PROFILE_HANDOVER_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserProfileHandover {
+        profile_id: String,
+    },
     /// Reads a paired host's advertised capabilities (`GET /api/v1/capabilities`).
     ///
     /// This is how a caller learns what a host can actually do before asking it, so an
@@ -2404,6 +2413,11 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     BrowserRegistryApplyOk {
         result: BrowserRegistryApplyResult,
+    },
+    /// Result returned by `BrowserProfileHandover`.
+    #[serde(rename_all = "camelCase")]
+    BrowserProfileHandoverOk {
+        result: ProfileHandoverResult,
     },
     #[serde(rename_all = "camelCase")]
     HostCapabilitiesOk {
@@ -6336,6 +6350,32 @@ mod tests {
             serde_json::from_str::<DaemonResponse>(&apply_ok_json).unwrap(),
             DaemonResponse::BrowserRegistryApplyOk { result }
                 if result.revision == 5 && result.rebased && result.applied_count == 1
+        ));
+
+        let handover_req = DaemonRequest::BrowserProfileHandover {
+            profile_id: "work".into(),
+        };
+        let handover_req_json = serde_json::to_string(&handover_req).unwrap();
+        assert!(handover_req_json.contains("\"type\":\"browserProfileHandover\""));
+        assert!(handover_req_json.contains("\"profileId\":\"work\""));
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&handover_req_json).unwrap(),
+            DaemonRequest::BrowserProfileHandover { profile_id } if profile_id == "work"
+        ));
+
+        let handover_ok = DaemonResponse::BrowserProfileHandoverOk {
+            result: ProfileHandoverResult::HandedOver {
+                profile_id: "work".into(),
+                closed_browser_ids: vec!["headless-1".into()],
+                closed_tab_ids: vec!["tab-1".into()],
+            },
+        };
+        let handover_ok_json = serde_json::to_string(&handover_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&handover_ok_json).unwrap(),
+            DaemonResponse::BrowserProfileHandoverOk {
+                result: ProfileHandoverResult::HandedOver { profile_id, .. }
+            } if profile_id == "work"
         ));
     }
 }
