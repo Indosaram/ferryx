@@ -20,7 +20,7 @@ use crate::tunnel::{
     validate_saved_spec, validate_specs_for_host, SpecError, TunnelHostIdentity,
 };
 use crate::SshHost;
-use ferryx_daemon_client::daemon::client::DaemonClient;
+use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 use ferryx_daemon_client::daemon::protocol::{
     DaemonRequest, DaemonResponse, TunnelForgetHostRequest, TunnelForgetHostResponse,
     TunnelInvalidateHostRequest, TunnelInvalidateHostResponse, TunnelListResponse,
@@ -186,7 +186,7 @@ pub trait TunnelDaemon: Send + Sync {
     fn call(&self, call: TunnelCall) -> TunnelFuture<'_>;
 }
 
-impl TunnelDaemon for DaemonClient {
+impl<L: DaemonLifecycle> TunnelDaemon for DaemonClient<L> {
     fn call(&self, call: TunnelCall) -> TunnelFuture<'_> {
         Box::pin(async move {
             match call {

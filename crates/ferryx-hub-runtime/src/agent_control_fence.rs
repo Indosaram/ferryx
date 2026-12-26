@@ -127,10 +127,12 @@ impl ferryx_hub::supervisor::fence_gate::FencePush for DaemonFencePush {
 
 /// The dispatcher's fence gate for one holder term (one hub generation). The hub runtime
 /// passes it to `Dispatcher::with_fence_gate` when it spawns the dispatcher.
-pub fn dispatcher_fence_gate(
-    client: crate::daemon::client::DaemonClient,
+pub fn dispatcher_fence_gate<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
+    client: ferryx_daemon_client::daemon::client::DaemonClient<L>,
     gateway: Option<Arc<crate::remote::state::RemoteGatewayState>>,
 ) -> Arc<ferryx_hub::supervisor::fence_gate::FenceGate> {
+    let client =
+        client.with_lifecycle::<ferryx_daemon_client::daemon::client::RegisteredLifecycle>();
     Arc::new(ferryx_hub::supervisor::fence_gate::FenceGate::new(
         Arc::new(DaemonFencePush { client, gateway }),
     ))

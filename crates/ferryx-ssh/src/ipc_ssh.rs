@@ -7,7 +7,7 @@ use crate::operations::RemoteRemovalReport;
 use crate::password::{self, Password};
 use crate::runtime::RemoteEnvironment;
 use crate::{operations, projects, resources, runtime, worktree, SshHost, SshHostSource};
-use ferryx_daemon_client::daemon::client::DaemonClient;
+use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle};
 use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse};
 use ferryx_daemon_client::daemon::resource_usage::{HostResourceSnapshot, ProcessListSnapshot};
 pub use ferryx_daemon_client::remote::machine_protocol::Platform;
@@ -403,8 +403,8 @@ pub async fn persist_connection_os(
     Ok(())
 }
 
-pub async fn clear_password_in_daemon(
-    daemon_client: &DaemonClient,
+pub async fn clear_password_in_daemon<L: DaemonLifecycle>(
+    daemon_client: &DaemonClient<L>,
     host: SshHost,
 ) -> Result<(), IpcError> {
     password::clear(&host)?;
@@ -423,8 +423,8 @@ pub async fn clear_password_in_daemon(
     }
 }
 
-pub async fn set_password_in_daemon(
-    daemon_client: &DaemonClient,
+pub async fn set_password_in_daemon<L: DaemonLifecycle>(
+    daemon_client: &DaemonClient<L>,
     host: SshHost,
     password_value: Password,
 ) -> Result<(), IpcError> {
@@ -452,9 +452,9 @@ pub async fn set_password_in_daemon(
     }
 }
 
-pub async fn test_connection_with_daemon(
+pub async fn test_connection_with_daemon<L: DaemonLifecycle>(
     path: PathBuf,
-    daemon_client: &DaemonClient,
+    daemon_client: &DaemonClient<L>,
     host: SshHost,
     candidate_password: Option<Password>,
 ) -> Result<SshTargetSummary, IpcError> {

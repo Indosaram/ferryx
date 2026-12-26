@@ -123,12 +123,12 @@ pub fn lines_of(turns: &[ReferenceTurn]) -> Vec<String> {
 
 impl DaemonBridge {
     /// A bridge outside any hub generation.
-    pub fn new(
-        client: DaemonClient,
+    pub fn new<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
+        client: ferryx_daemon_client::daemon::client::DaemonClient<L>,
         gateway: Option<Arc<crate::remote::RemoteGatewayState>>,
     ) -> Self {
         Self {
-            client,
+            client: client.with_lifecycle::<ferryx_daemon_client::daemon::client::RegisteredLifecycle>(),
             gateway,
             host: None,
             generation: None,

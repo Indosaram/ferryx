@@ -5,8 +5,13 @@ pub mod supervisor_lease_client;
 pub mod supervisor_lease_role;
 
 pub(crate) use ferryx_daemon_client::daemon::{
-    agent_state, client, handover, protocol, session_service,
+    agent_state, handover, protocol, session_service,
 };
+pub(crate) mod client {
+    pub use ferryx_daemon_client::daemon::client::*;
+    pub type DaemonClient =
+        ferryx_daemon_client::daemon::client::DaemonClient<RegisteredLifecycle>;
+}
 pub(crate) use ferryx_daemon_client::daemon::handover as handover_transaction;
 pub(crate) use ferryx_foundation::logging;
 pub(crate) use ferryx_remote_gateway::daemon::{
