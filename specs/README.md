@@ -14,7 +14,13 @@ This directory holds TLA+ specifications and trace-validation harnesses verified
 
 Not covered: whether the OS actually shows a banner (Focus modes are invisible to Ferryx), mail notification triggers, and Windows taskbar overlay drawing.
 
-Every trace spec has at least one mutated trace that TLC must reject; CI checks that each one fails on the invariant it names.
+Every trace spec has at least one mutated trace that TLC must reject; the `TLA+ Specs` workflow checks that each one fails on the invariant it names.
+
+Pull requests do not run any of this. Start the workflow by hand after changing a spec or the code it mirrors:
+
+```bash
+gh workflow run tla.yml --ref <branch>
+```
 
 ## Requirements
 
