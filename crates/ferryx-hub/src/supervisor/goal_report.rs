@@ -628,11 +628,15 @@ pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorE
         let now = now_rfc3339();
         let mut tx = pool.begin_write().await?;
         sqlx::query(
-            "UPDATE chat_outbox SET delivered_at = ?, posted_channel = ?, posted_ts = ?,
+            "UPDATE chat_outbox SET delivered_at = ?,
+                    send_uncertain_at = COALESCE(send_uncertain_at,
+                        strftime('%Y-%m-%dT%H:%M:%fZ', send_claim_until, ?)),
+                    posted_channel = ?, posted_ts = ?,
                     send_claim = NULL, send_claim_until = NULL, send_inflight = NULL
               WHERE id = ? AND delivered_at IS NULL",
         )
         .bind(&now)
+        .bind(crate::chat::reply::before_lease())
         .bind(&channel)
         .bind(&ts)
         .bind(outbox_id)

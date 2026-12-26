@@ -413,17 +413,25 @@ pub async fn deliver_stored_posted(
 /// claimant was cancelled or crashed before recording the outcome.
 pub const OUTBOX_SEND_LEASE: chrono::Duration = chrono::Duration::minutes(5);
 
+/// The SQLite time modifier from the end of a send claim back to the attempt that took it.
+pub(crate) fn before_lease() -> String {
+    format!("-{} seconds", OUTBOX_SEND_LEASE.num_seconds())
+}
+
 /// Atomically claims an undelivered, uncancelled row that has not failed for good and whose previous claim is absent or
 /// expired. `None` when another sender holds it or it is finished.
 async fn claim_send(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
     let now = chrono::Utc::now();
     // The durable (claim UUID, inflight chunk index) identifies an unresolved attempt.
     // An expired lease is not proof that the previous sender failed to post.
-    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at, ?),
+    // It is dated by when that attempt began.
+    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at,
+            strftime('%Y-%m-%dT%H:%M:%fZ', send_claim_until, ?), ?),
         send_uncertain_error = COALESCE(send_uncertain_error, 'chunk attempt has no durable outcome')
         WHERE id = ? AND delivered_at IS NULL AND send_inflight IS NOT NULL
           AND (send_claim IS NULL OR julianday(send_claim_until) <= julianday(?))")
-        .bind(now.to_rfc3339()).bind(id).bind(now.to_rfc3339()).execute(pool).await?;
+        .bind(before_lease()).bind(now.to_rfc3339()).bind(id).bind(now.to_rfc3339())
+        .execute(pool).await?;
     let claim = uuid::Uuid::new_v4().to_string();
     let claimed = sqlx::query(
         "UPDATE chat_outbox SET send_claim = ?, send_claim_until = ?
@@ -646,10 +654,12 @@ async fn post_parts(
 }
 
 async fn uncertain_chunk(pool: &SqlitePool, id: i64, error: &str) -> Result<()> {
-    // Only add uncertainty, never overwrite a newer attempt's receipt or progress.
-    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at, ?),
+    // Only add uncertainty, never overwrite a newer attempt's receipt or progress. The attempt is
+    // dated by when it began: something else may have been posted since.
+    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at,
+            strftime('%Y-%m-%dT%H:%M:%fZ', send_claim_until, ?), ?),
         send_uncertain_error = COALESCE(send_uncertain_error, ?) WHERE id = ? AND delivered_at IS NULL")
-        .bind(now_rfc3339()).bind(error).bind(id).execute(pool).await?;
+        .bind(before_lease()).bind(now_rfc3339()).bind(error).bind(id).execute(pool).await?;
     Ok(())
 }
 
@@ -1669,7 +1679,7 @@ mod tests {
             .bind(&key).bind(now_rfc3339()).execute(&pool).await.unwrap().last_insert_rowid();
         let expired = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
         sqlx::query("UPDATE chat_outbox SET send_claim = 'gone', send_claim_until = ?, send_inflight = 0 WHERE id = ?")
-            .bind(expired).bind(id).execute(&pool).await.unwrap();
+            .bind(&expired).bind(id).execute(&pool).await.unwrap();
         // The lease expired, but the chunk it was posting has no recorded outcome.
         assert!(deliver_stored_posted(&pool, id, &key, "notice")
             .await
@@ -1679,5 +1689,14 @@ mod tests {
             crate::control::report_status_reply(&pool, id).await["delivery"],
             "uncertain"
         );
+        let dated_by_the_attempt: bool = sqlx::query_scalar(
+            "SELECT julianday(send_uncertain_at) < julianday(?) FROM chat_outbox WHERE id = ?",
+        )
+        .bind(&expired)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(dated_by_the_attempt);
     }
 }
