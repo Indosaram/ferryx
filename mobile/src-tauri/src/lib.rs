@@ -17,6 +17,7 @@ mod android_notify;
 mod apns;
 mod attach_bridge;
 mod biometric;
+mod car_bridge;
 mod carplay_credentials;
 mod haptics;
 mod preview_proxy;
@@ -49,6 +50,12 @@ pub fn run() {
             biometric::approver::vault_approver_sign,
             carplay_credentials::write_carplay_credentials,
             carplay_credentials::clear_carplay_credentials,
+            car_bridge::sync_car_credentials,
+            car_bridge::clear_car_credentials,
+            car_bridge::native_live_audio_start,
+            car_bridge::native_live_audio_barge_in,
+            car_bridge::native_live_audio_set_muted,
+            car_bridge::native_live_audio_stop,
             haptics::trigger_haptic
         ])
         .setup(|app| {

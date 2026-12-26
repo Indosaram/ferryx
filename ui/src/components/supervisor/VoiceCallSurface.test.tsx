@@ -1,6 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type {
+  LiveVoiceAudioChannel,
+  LiveVoiceCapabilities,
+  LiveVoiceChannelCallbacks,
+  LiveVoicePort,
+  LiveVoiceServerEvent,
+  LiveVoiceSessionStartResponse,
+} from "../../lib/liveVoiceClient";
 import type { UnifiedGoal, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { SpokenAudio, VoiceCallPort, VoiceCallStatus } from "../../lib/voiceCall";
 import { VoiceCallSurface } from "./VoiceCallSurface";
@@ -251,6 +259,137 @@ describe("VoiceCallSurface", () => {
     expect(mute).toHaveAttribute("aria-pressed", "true");
     expect(port.stopRecording).toHaveBeenCalled();
     expect(port.stopPlayback).toHaveBeenCalled();
+  });
+
+  it("runs in full-duplex Live Mode with provider pill, streaming captions, barge-in, tool status, decision notices, and typed text", async () => {
+    let channelCallbacks: LiveVoiceChannelCallbacks | null = null;
+    const channel: LiveVoiceAudioChannel = {
+      sendTypedText: vi.fn(async () => true),
+      bargeIn: vi.fn(async () => undefined),
+      cutPlayback: vi.fn(),
+      setMuted: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const caps: LiveVoiceCapabilities = {
+      available: true,
+      defaultProvider: "gemini",
+      providers: [],
+      settings: { provider: "gemini", voice: "Kore", model: null },
+    };
+    const session: LiveVoiceSessionStartResponse = {
+      sessionId: "live-1",
+      provider: "gemini",
+      transport: "pcm_ws",
+      model: "gemini-2.5-flash-native-audio-preview-12-2025",
+      voice: "Kore",
+      sampleRateInHz: 16_000,
+      sampleRateOutHz: 24_000,
+      threadId: null,
+      pendingDecisionCount: 1,
+    };
+    const livePort: LiveVoicePort = {
+      capabilities: vi.fn(async () => caps),
+      startSession: vi.fn(async () => session),
+      stopSession: vi.fn(async () => undefined),
+      openAudioChannel: vi.fn(async (_sess, callbacks) => {
+        channelCallbacks = callbacks;
+        return channel;
+      }),
+    };
+
+    const { port } = fakePort();
+    const client = fakeClient({});
+    const emit = (event: LiveVoiceServerEvent) => {
+      act(() => {
+        channelCallbacks?.onEvent(event);
+      });
+    };
+
+    const { unmount } = render(
+      <VoiceCallSurface
+        view={view}
+        client={client}
+        projectId="p-1"
+        port={port}
+        livePort={livePort}
+        onClose={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId("voice-call").dataset.mode).toBe("live"));
+    expect(screen.getByTestId("voice-call-provider").textContent).toContain("Gemini Live");
+    expect(port.status).not.toHaveBeenCalled();
+
+    // Streaming caption deltas for user & assistant
+    emit({ type: "caption_delta", role: "user", itemId: "u1", delta: "Approve " });
+    emit({ type: "caption_delta", role: "user", itemId: "u1", delta: "the build" });
+    emit({ type: "tool_status", name: "approve_decision", summary: "Approving…" });
+    expect(screen.getByTestId("voice-call-tool-status").textContent).toContain("Approving…");
+
+    emit({ type: "decision_resolved", sessionRef: "host:sess-42", promptId: "p-9", optionIndex: 0 });
+    expect(screen.getByTestId("voice-call-decision-notice").textContent).toContain("host:sess-42");
+    expect(client.refresh).toHaveBeenCalledOnce();
+
+    emit({ type: "state_changed", state: "speaking" });
+    emit({ type: "caption_delta", role: "assistant", itemId: "a1", delta: "Approved " });
+    emit({ type: "caption_done", role: "assistant", itemId: "a1", text: "Approved the build." });
+    expect(screen.getByTestId("voice-call-transcript").textContent).toContain("Approve the build");
+    expect(screen.getByTestId("voice-call-transcript").textContent).toContain("Approved the build.");
+    expect(screen.getByTestId("voice-call").dataset.phase).toBe("speaking");
+
+    // Tap orb triggers instant barge-in, and barge_in_ack flushes playback
+    fireEvent.click(screen.getByTestId("voice-call-orb"));
+    expect(channel.bargeIn).toHaveBeenCalledOnce();
+    emit({ type: "barge_in_ack" });
+    expect(channel.cutPlayback).toHaveBeenCalledOnce();
+    expect(screen.getByTestId("voice-call").dataset.phase).toBe("listening");
+
+    // Typed fallback sends directly over live channel
+    fireEvent.change(screen.getByTestId("voice-call-input"), { target: { value: "What else is waiting?" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("voice-call-send"));
+    });
+    expect(channel.sendTypedText).toHaveBeenCalledWith("What else is waiting?");
+    expect(client.request).not.toHaveBeenCalled();
+
+    // Mute propagates to live channel
+    fireEvent.click(screen.getByTestId("voice-call-mute"));
+    expect(channel.setMuted).toHaveBeenCalledWith(true);
+
+    // Unmount cleanly closes audio channel and stops live session
+    unmount();
+    expect(channel.close).toHaveBeenCalledWith("client_stop");
+    expect(livePort.stopSession).toHaveBeenCalledWith("live-1");
+  });
+
+  it("falls back to turn-by-turn VoiceCallPort when livePort reports available: false", async () => {
+    const livePort: LiveVoicePort = {
+      capabilities: vi.fn(async () => ({
+        available: false,
+        defaultProvider: null,
+        providers: [],
+        settings: { provider: "auto", voice: null, model: null },
+      })),
+      startSession: vi.fn(),
+      stopSession: vi.fn(),
+      openAudioChannel: vi.fn(),
+    };
+    const { port } = fakePort();
+    render(
+      <VoiceCallSurface
+        view={view}
+        client={fakeClient({})}
+        projectId="p-1"
+        port={port}
+        livePort={livePort}
+        onClose={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId("voice-call").dataset.phase).toBe("idle"));
+    expect(screen.getByTestId("voice-call").dataset.mode).toBe("turn");
+    expect(livePort.startSession).not.toHaveBeenCalled();
+    expect(port.status).toHaveBeenCalledOnce();
   });
 });
 

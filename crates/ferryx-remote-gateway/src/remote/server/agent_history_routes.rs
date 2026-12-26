@@ -136,9 +136,29 @@ pub async fn reference_chat_remote_history_page(
         .map(|page| (stream.clone(), page))
     };
     let kind = identity.native_kind();
-    if !reference_history::remote_reference_history_kind_is_tail_readable(kind) {
-        return scrollback("this agent's transcript on the paired host has no remote reader");
+    #[derive(Clone, Copy)]
+    enum SshReadableMode {
+        TailReadable,
+        BoundedFullFile,
     }
+    let (read_mode, budget) = match reference_history::remote_ssh_history_read_mode(kind) {
+        reference_history::RemoteSshHistoryReadMode::Unavailable => {
+            return scrollback("this agent's transcript on the paired host has no remote reader");
+        }
+        reference_history::RemoteSshHistoryReadMode::RequiresDaemonForwarding => {
+            return scrollback(
+                "this agent's database/projected store on the paired host cannot be streamed over raw SSH; pair the host with ferryx-cli for full history",
+            );
+        }
+        reference_history::RemoteSshHistoryReadMode::TailReadable => (
+            SshReadableMode::TailReadable,
+            reference_history::REFERENCE_HISTORY_MAX_BYTES,
+        ),
+        reference_history::RemoteSshHistoryReadMode::BoundedFullFile => (
+            SshReadableMode::BoundedFullFile,
+            reference_history::REMOTE_SSH_MAX_PI_BYTES,
+        ),
+    };
     let session_id = identity.target.target.backend_session_id.clone();
     let Some(services) = state.machine_services.clone() else {
         return scrollback("the paired host's session record is unavailable");
@@ -167,8 +187,8 @@ pub async fn reference_chat_remote_history_page(
         .or(identity.agent_session_id.as_deref())
         .filter(|id| crate::agent_transcript::is_valid_session_id(id))
         .map(str::to_owned);
-    let budget = reference_history::REFERENCE_HISTORY_MAX_BYTES;
-    // The first line is the resolved path, the second the store's true size; then the tail.
+    // The first line is the resolved path, the second the store's true size; then the payload
+    // (either a bounded tail for line-oriented stores, or the full file when within budget for pi).
     let locate = match (&named, &provider) {
         (Some(path), _) => format!("f={}", crate::ssh::direct::quote_posix(path)),
         (None, Some(id)) if reference_history::remote_reference_history_reads_omo_root(kind) => {
@@ -180,12 +200,20 @@ pub async fn reference_chat_remote_history_page(
         }
         _ => return scrollback("the pane's conversation on the paired host is not identified yet"),
     };
-    let script = format!(
-        "{locate}; if [ -n \"$f\" ] && [ -f \"$f\" ]; then \
-           printf '%s\\n' \"$f\"; n=$(wc -c < \"$f\"); printf '%s\\n' $n; \
-           if [ $n -gt {budget} ]; then tail -c {budget} \"$f\" | tail -n +2; else cat -- \"$f\"; fi; \
-         fi",
-    );
+    let script = match read_mode {
+        SshReadableMode::TailReadable => format!(
+            "{locate}; if [ -n \"$f\" ] && [ -f \"$f\" ]; then \
+               printf '%s\\n' \"$f\"; n=$(wc -c < \"$f\"); printf '%s\\n' $n; \
+               if [ $n -gt {budget} ]; then tail -c {budget} \"$f\" | tail -n +2; else cat -- \"$f\"; fi; \
+             fi",
+        ),
+        SshReadableMode::BoundedFullFile => format!(
+            "{locate}; if [ -n \"$f\" ] && [ -f \"$f\" ]; then \
+               printf '%s\\n' \"$f\"; n=$(wc -c < \"$f\"); printf '%s\\n' $n; \
+               if [ $n -le {budget} ]; then cat -- \"$f\"; fi; \
+             fi",
+        ),
+    };
     let command = format!("sh -c {}", crate::ssh::direct::quote_posix(&script));
     let Ok(plan) = crate::ssh::direct::ssh_plan(&host, command, false) else {
         return scrollback("the paired host cannot be reached over SSH");
@@ -208,8 +236,20 @@ pub async fn reference_chat_remote_history_page(
     else {
         return scrollback("the paired host's transcript read was incomplete");
     };
+    let window_start = match read_mode {
+        SshReadableMode::BoundedFullFile => {
+            if let Err(reason) = reference_history::validate_remote_bounded_full_file_read(
+                true_bytes,
+                body.len(),
+                budget,
+            ) {
+                return scrollback(reason);
+            }
+            0
+        }
+        SshReadableMode::TailReadable => (true_bytes as u64).saturating_sub(body.len() as u64),
+    };
     let stream = reference_history::remote_reference_history_stream(identity, &remote_path);
-    let window_start = (true_bytes as u64).saturating_sub(body.len() as u64);
     let page = reference_history::reference_history_page_from_window(
         &stream,
         identity,

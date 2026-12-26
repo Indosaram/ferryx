@@ -23,13 +23,17 @@ import {
 } from "./ios-patches.mjs";
 
 import {
+  CAR_APP_DEPENDENCY,
   POST_PROMOTED_NOTIFICATIONS_PERMISSION,
+  installAndroidAuto,
   installAndroidExtensions,
   installHapticsBridge,
   patchAgp,
   patchAppGradle,
+  patchAppGradleAndroidAuto,
   patchAppGradleFirebaseGuard,
   patchGradleWrapper,
+  patchManifestAndroidAuto,
   patchManifestExtensions,
   patchManifestNetworkSecurity,
 } from "./android-patches.mjs";
@@ -58,6 +62,8 @@ function verifyIos() {
   assert.equal(plist2, plist1, "iOS Info.plist patch must be idempotent on 2nd run");
   assert.ok(plist1.includes("<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>"), "Info.plist export compliance missing");
   assert.ok(plist1.includes("<key>NSSupportsLiveActivities</key>\n\t<true/>"), "Info.plist NSSupportsLiveActivities missing");
+  assert.ok(plist1.includes("<string>remote-notification</string>"), "Info.plist remote-notification background mode missing");
+  assert.ok(plist1.includes("<string>audio</string>"), "Info.plist audio background mode missing");
   assert.ok(plist1.includes(`<string>${URL_SCHEME}</string>`), "Info.plist ferryx:// URL scheme missing");
 
   // 3. Entitlements + idempotency
@@ -89,10 +95,11 @@ function verifyAndroid() {
   const baseGradle = fixture("app.build.gradle.kts")
     .replace("compileSdk = 36", "compileSdk = 34")
     .replace("targetSdk = 36", "targetSdk = 34");
-  const gradle1 = patchAppGradleFirebaseGuard(patchAppGradle(baseGradle));
-  const gradle2 = patchAppGradleFirebaseGuard(gradle1);
-  assert.equal(gradle2, gradle1, "app.build.gradle.kts Firebase guard must be idempotent");
+  const gradle1 = patchAppGradleAndroidAuto(patchAppGradleFirebaseGuard(patchAppGradle(baseGradle)));
+  const gradle2 = patchAppGradleAndroidAuto(patchAppGradleFirebaseGuard(gradle1));
+  assert.equal(gradle2, gradle1, "app.build.gradle.kts Firebase + Android Auto guard must be idempotent");
   assert.ok(gradle1.includes('if (file("google-services.json").exists())'), "Firebase wiring must be guarded on google-services.json");
+  assert.ok(gradle1.includes(CAR_APP_DEPENDENCY), "app.build.gradle.kts missing Android Auto Car App dependency");
 
   const agp = patchAgp('classpath("com.android.tools.build:gradle:8.11.0")');
   assert.equal(patchAgp(agp), agp, "AGP patch must be idempotent");
@@ -101,10 +108,13 @@ function verifyAndroid() {
 
   // 2. AndroidManifest.xml + idempotency
   const baseManifest = `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application\n        android:icon="@mipmap/ic_launcher">\n    </application>\n</manifest>\n`;
-  const m1 = patchManifestExtensions(patchManifestNetworkSecurity(baseManifest), { fcm: true });
-  const m2 = patchManifestExtensions(patchManifestNetworkSecurity(m1), { fcm: true });
+  const m1 = patchManifestAndroidAuto(patchManifestExtensions(patchManifestNetworkSecurity(baseManifest), { fcm: true }));
+  const m2 = patchManifestAndroidAuto(patchManifestExtensions(patchManifestNetworkSecurity(m1), { fcm: true }));
   assert.equal(m2, m1, "AndroidManifest.xml patch must be idempotent on 2nd run");
   assert.ok(m1.includes(POST_PROMOTED_NOTIFICATIONS_PERMISSION), "Manifest missing POST_PROMOTED_NOTIFICATIONS");
+  assert.ok(m1.includes('android:name=".auto.FerryxCarAppService"'), "Manifest missing FerryxCarAppService");
+  assert.ok(m1.includes('android:name=".auto.AutoReplyReceiver"'), "Manifest missing AutoReplyReceiver");
+  assert.ok(m1.includes('android:name=".auto.LiveVoiceForegroundService"'), "Manifest missing LiveVoiceForegroundService");
   assert.ok(m1.includes('android:name="firebase_messaging_auto_init_enabled"'), "Manifest missing firebase_messaging_auto_init_enabled");
   assert.ok(m1.includes('android:value="false"'), "firebase_messaging_auto_init_enabled must default to false");
   assert.ok(m1.includes('android:name=".FerryxMessagingService"'), "Manifest missing FerryxMessagingService");
@@ -121,6 +131,10 @@ function verifyAndroid() {
     assert.ok(readFileSync(hapticsPath, "utf8").includes("object HapticsBridge"), "HapticsBridge.kt must be preserved");
     const installed = installAndroidExtensions(mobileRoot, tmpGen, { fcm: true });
     assert.equal(installed.length, 5, "expected 5 Android extension Kotlin files installed");
+    const autoInstalled = installAndroidAuto(mobileRoot, tmpGen);
+    assert.ok(autoInstalled.files.length >= 9, "expected Android Auto Kotlin sources installed");
+    assert.ok(readFileSync(autoInstalled.automotiveAppDesc, "utf8").includes('name="template"'), "automotive_app_desc.xml missing template capability");
+    assert.ok(readFileSync(autoInstalled.proguard, "utf8").includes("CarRustBridge"), "proguard-car-auto-bridge.pro missing CarRustBridge keep rule");
   } finally {
     rmSync(tmpGen, { recursive: true, force: true });
   }

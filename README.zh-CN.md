@@ -34,8 +34,9 @@
 | **Linux** | 便携式 AppImage（x64） | [`.AppImage`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.AppImage) |
 | **Linux** | Debian / Ubuntu 软件包（x64） | [`.deb`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.deb) |
 | **无头 CLI** | 无头守护进程和 CLI（Linux x64/arm64、macOS、Windows x64；其他目标请[从源码构建](CONTRIBUTING.md#build-prerequisites)） | [`install.sh`](https://relay.ferryx.dev/install.sh)，参见[连接远程机器](#连接远程机器无需-ssh) |
+| **移动端（iOS 与 Android）** | Tauri v2 原生伴侣应用（`com.ferryx.mobile`；商店尚未上架，当前需从源码构建） | [`mobile/README.md`](mobile/README.md) |
 
-所有链接都指向最新版本。GitHub 上的 `.exe` 安装程序（可能触发 SmartScreen 提示）、`.AppImage` 和 `.deb` 未进行代码签名，请使用与发行版一同发布的 `SHA256SUMS.txt` 进行校验：
+桌面端与 CLI 链接均指向最新版本。GitHub 上的 `.exe` 安装程序（可能触发 SmartScreen 提示）、`.AppImage` 和 `.deb` 未进行代码签名，请使用与发行版一同发布的 `SHA256SUMS.txt` 进行校验：
 
 ```bash
 sha256sum -c SHA256SUMS.txt
@@ -51,11 +52,11 @@ sha256sum -c SHA256SUMS.txt
 ## 功能一览
 
 - **并行运行智能体**：在分屏窗格中运行 Claude Code、Codex、OpenCode、OmO 或任意 CLI 智能体，每个智能体使用独立的 Git worktree，并可直接从标签栏启动。
-- **谁在等你**：每个窗格的实时状态（工作中、等待中、空闲）驱动标签指示和桌面通知。
+- **谁在等你**：每个窗格的实时状态（工作中、等待中、空闲）驱动标签指示、桌面通知与督导队列（桌面端 `InboxPopover`、移动端 `PhoneSupervisorHome`），集中汇总待审批、待提问与计划确认等需要你介入的事项。
 - **会话比窗口活得更久**：无头 Rust PTY 守护进程拥有所有终端并自动生成工作区快照。关闭 GUI 后智能体继续运行；重新打开时会重新连接并重放错过的输出（停止守护进程或重启主机仍可能终止正在运行的 PTY）。每个版本实测的会话存续、内存占用、吞吐量以及哪些升级会保留实时会话，请见[可靠性页面](https://ferryx.dev/docs/reliability/)。
 - **通道监督者（Slack 与 Discord）**：发行版内置监督者，可从 Slack 或 Discord 发起智能体任务，并在汇报前进行检查。
 - **无需 SSH 的远程机器**：通过仅向外发起的中继隧道配对 Linux 服务器、VPS 和云主机：无需入站 SSH、开放端口或公网 IP。
-- **把手机当遥控器**：在 Ferryx 移动应用登录后，即可查看流式终端并操控智能体。
+- **把手机当遥控器（原生伴侣应用）**：在 iOS 与 Android 的 Ferryx 移动伴侣应用（`com.ferryx.mobile`）中登录，即可在 `MobileChatWorkspace` 结构化聊天工作区与终端视图间切换，直接处理交互式审批、提问、计划确认与菜单选择，发送附件，使用语音输入与滑动手势快捷操作，并支持 iOS Live Activities、锁屏回复、CarPlay 与加密推送，以及 Android FCM、实时更新、触觉反馈与生物识别。
 - **原生渲染**：libghostty-vt 解析输出，Ferryx 自有的 wgpu 管线负责渲染。Tauri v2 使用平台 WebView，不使用 Electron。
 - **随需分屏**：垂直和水平分屏、指针拖动调整大小，标签可拖到任意窗格。
 
@@ -148,7 +149,7 @@ Ferryx 原生 Ghostty 和 Rust 组件的实现清单。这不是与基于 Electr
 | 桌面渲染 | WGPU 原生子表面 |
 | PTY 生命周期 | 带环形缓冲区输出重放的无头 Rust 守护进程 |
 | 嵌入式浏览器 | 原生 WebView 分屏标签 |
-| 移动端配对 | 账户登录网关，配合自定义 DOM 终端网格 |
+| 移动端伴侣 | Tauri v2 原生伴侣应用（`com.ferryx.mobile`），通过账户登录网关提供结构化聊天与审批工作区（`MobileChatWorkspace`）、DOM 终端回退视图，以及 iOS/Android 原生桥接（加密推送、Live Activities、CarPlay、FCM、实时更新、触觉反馈与生物识别） |
 | 智能体监控 | 基于清单的状态检测、通知及 Slack/Discord 监督者 |
 
 ## 指南与比较

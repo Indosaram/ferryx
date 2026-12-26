@@ -1,5 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+const tauriCore = vi.hoisted(() => ({ invoke: vi.fn(async () => undefined) }));
+vi.mock("@tauri-apps/api/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tauri-apps/api/core")>();
+  return { ...actual, invoke: tauriCore.invoke };
+});
 import {
+  isMobileTauriShell,
+  syncCarCredentials,
+  clearCarCredentials,
+  writeCarPlayCredentials,
+  clearCarPlayCredentials,
   requestLogin,
   pollLogin,
   consumeLogin,
@@ -1486,5 +1496,97 @@ describe("accountSession review hardening", () => {
     ).rejects.toMatchObject({ code: "INVALID_RELAY_ORIGIN" });
     expect(spy).toHaveBeenCalledTimes(2);
     window.localStorage.removeItem(pinKey("pin-machine"));
+  });
+
+  it("syncs and clears car credentials inside iOS and Android Tauri shells, and clears on token logout", async () => {
+    tauriCore.invoke.mockClear();
+    const origUserAgent = navigator.userAgent;
+    const origPlatform = navigator.platform;
+    const hadInternals = "__TAURI_INTERNALS__" in window;
+    const prevInternals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+
+    const setEnv = (tauri: boolean, ua: string, platform: string) => {
+      if (tauri) {
+        (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+          invoke: (cmd: string, args?: unknown) => tauriCore.invoke(cmd, args),
+        };
+      } else {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      }
+      Object.defineProperty(navigator, "userAgent", { value: ua, configurable: true });
+      Object.defineProperty(navigator, "platform", { value: platform, configurable: true });
+    };
+
+    try {
+      // Outside mobile Tauri shell: no-op
+      setEnv(true, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "MacIntel");
+      expect(isMobileTauriShell()).toBe(false);
+      syncCarCredentials({ mode: "direct", baseUrl: "https://host.example.com", token: "tok-1", label: "Studio" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(tauriCore.invoke).not.toHaveBeenCalled();
+
+      // Android Tauri shell: supports sync_car_credentials (account mode) and clear_car_credentials
+      setEnv(true, "Mozilla/5.0 (Linux; Android 15; Pixel 9)", "Linux armv81");
+      expect(isMobileTauriShell()).toBe(true);
+      const accountCreds = {
+        mode: "account" as const,
+        accountOrigin: "https://relay.example.com",
+        relayOrigin: "https://relay.example.com",
+        accountSessionToken: "acct-tok",
+        installationId: "inst-1",
+        holderMachineId: "mach-1",
+        botId: "default",
+        machines: [
+          {
+            machineId: "mach-1",
+            machineRecordId: "rec-1",
+            displayName: "Studio",
+            enrollmentEpoch: "2",
+            attachPublicKey: "pub-1",
+            relayOrigin: "https://relay.example.com",
+            homeRelayOrigin: "https://home.example.com",
+            online: true,
+          },
+        ],
+      };
+      syncCarCredentials(accountCreds);
+      await vi.waitFor(() =>
+        expect(tauriCore.invoke).toHaveBeenCalledWith("sync_car_credentials", { credentials: accountCreds }),
+      );
+
+      // iOS Tauri shell: compatibility wrappers writeCarPlayCredentials / clearCarPlayCredentials delegate cleanly
+      tauriCore.invoke.mockClear();
+      setEnv(true, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", "iPhone");
+      expect(isMobileTauriShell()).toBe(true);
+      writeCarPlayCredentials("https://direct.example.com", "dev-tok", "Desk");
+      await vi.waitFor(() =>
+        expect(tauriCore.invoke).toHaveBeenCalledWith("sync_car_credentials", {
+          credentials: { mode: "direct", baseUrl: "https://direct.example.com", token: "dev-tok", label: "Desk" },
+        }),
+      );
+
+      tauriCore.invoke.mockClear();
+      clearCarPlayCredentials();
+      await vi.waitFor(() => expect(tauriCore.invoke).toHaveBeenCalledWith("clear_car_credentials"));
+
+      // clearStoredAccountSessionToken clears car credentials too
+      tauriCore.invoke.mockClear();
+      storeAccountSessionToken(sessionToken, origin);
+      clearStoredAccountSessionToken();
+      await vi.waitFor(() => expect(tauriCore.invoke).toHaveBeenCalledWith("clear_car_credentials"));
+
+      tauriCore.invoke.mockClear();
+      clearCarCredentials();
+      await vi.waitFor(() => expect(tauriCore.invoke).toHaveBeenCalledWith("clear_car_credentials"));
+    } finally {
+      if (hadInternals) {
+        (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = prevInternals;
+      } else {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      }
+      Object.defineProperty(navigator, "userAgent", { value: origUserAgent, configurable: true });
+      Object.defineProperty(navigator, "platform", { value: origPlatform, configurable: true });
+    }
   });
 });

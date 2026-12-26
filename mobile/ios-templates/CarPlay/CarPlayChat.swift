@@ -168,17 +168,26 @@ enum CarPlayChat {
     }
 
     static func speech(for outcome: CarPlayChatOutcome) -> String {
+        speech(for: outcome, locale: "en-US")
+    }
+
+    static func speech(for outcome: CarPlayChatOutcome, locale: String) -> String {
+        let strings = CarPlayLocalizedStrings.forIdentifier(locale)
         switch outcome {
         case .reply(let text):
-            let spoken = UtteranceGrammar.capSpokenReply(text)
-            return spoken.isEmpty ? emptySpeech : spoken
-        case .queued: return queuedSpeech
-        case .running: return runningSpeech
-        case .failed: return failedSpeech
+            let spoken = UtteranceGrammar.capSpokenReply(text, locale: locale)
+            return spoken.isEmpty ? strings.emptySpeech : spoken
+        case .queued: return strings.queuedSpeech
+        case .running: return strings.runningSpeech
+        case .failed: return strings.failedSpeech
         }
     }
 
     static func standbySpeech(holderLabel: String?) -> String {
         "Your supervisor runs on \(holderLabel ?? "another computer"), which the car cannot reach. Open Ferryx on your phone."
+    }
+
+    static func standbySpeech(holderLabel: String?, locale: String) -> String {
+        CarPlayLocalizedStrings.forIdentifier(locale).standbySpeech(holderLabel: holderLabel)
     }
 }

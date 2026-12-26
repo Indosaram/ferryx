@@ -16,6 +16,28 @@ export interface LandingLocale {
     workbench: { title: string; description: string; panes: { chat: string; terminal: string; browser: string; desktop: string; mail: string }; points: ReadonlyArray<{ name: string; text: string }> };
     remote: { title: string; description: string; copy: string; copied: string; onServer: string; inFerryx: string; connected: string };
     supervisor: { title: string; description: string; ask: string; started: string; question: string; finished: string; options: ReadonlyArray<string> };
+    mobile: {
+      title: string;
+      description: string;
+      link: string;
+      linkHref: string;
+      points: ReadonlyArray<{ name: string; text: string }>;
+      stage: {
+        inboxBadge: string;
+        syncedBadge: string;
+        secondaryItem: string;
+        userPrompt: string;
+        approvalQuestion: string;
+        approve: string;
+        decline: string;
+        liveActivity: string;
+        voiceToggle: string;
+        terminalToggle: string;
+        statusWaiting: string;
+        statusApproved: string;
+        statusRunning: string;
+      };
+    };
   };
   agents: { title: string; description: string; anyCli: string; footnote: string };
   footer: { closing: string; tagline: string; features: string; architecture: string; useCases: string; compare: string; privacy: string; copyright: string };
@@ -63,6 +85,33 @@ const messages = {
         title: 'Away from your desk? Use Slack.',
         description: 'Give an agent a task and answer its questions from a channel. The work happens on your own machine, in Ferryx. Discord works too.',
         ask: 'Add a yearly toggle to the pricing page and run the tests.', started: 'Claude Code is working on it.', question: 'Claude Code asks: run bun test?', finished: 'Claude Code finished. All 48 tests pass.', options: ['Yes', 'No'],
+      },
+      mobile: {
+        title: 'Control your agents\nfrom your phone.',
+        description: 'A Tauri v2 companion for iOS and Android that connects to your desktop relay. Triage approvals, review agent chats, or drop into a terminal from anywhere. Build from source (com.ferryx.mobile); App Store and Google Play releases are pending.',
+        link: 'Build from source on GitHub',
+        linkHref: 'https://github.com/Indosaram/ferryx/blob/main/mobile/README.md',
+        points: [
+          { name: 'Supervisor queue & approvals', text: 'Triage waiting sessions in one feed and approve or decline agent prompts with a tap.' },
+          { name: 'Chat, voice & terminal', text: 'Work in MobileChatWorkspace with voice input, attachments, and a DOM terminal fallback.' },
+          { name: 'iOS native integrations', text: 'Track progress in Live Activities, use CarPlay voice conversations, and receive encrypted push alerts.' },
+          { name: 'Android native integrations', text: 'Stay updated with FCM push and Live Updates, backed by haptic feedback and biometric unlock.' },
+        ],
+        stage: {
+          inboxBadge: '2 waiting',
+          syncedBadge: 'Synced',
+          secondaryItem: 'Apply migration 014_sessions.sql?',
+          userPrompt: 'Add yearly pricing toggle and run tests.',
+          approvalQuestion: 'Run bun test before pushing?',
+          approve: 'Approve',
+          decline: 'Decline',
+          liveActivity: 'Claude Code · Running tests',
+          voiceToggle: 'Voice',
+          terminalToggle: 'Terminal',
+          statusWaiting: 'Waiting for approval',
+          statusApproved: 'Approved · running',
+          statusRunning: 'All 48 tests passed',
+        },
       },
     },
     agents: {
@@ -114,6 +163,33 @@ const messages = {
         title: '不在电脑前？用 Slack。',
         description: '在频道里给智能体派任务、回答它的提问。工作仍在你自己机器上的 Ferryx 中进行。也支持 Discord。',
         ask: '给定价页加上按年付费的切换，并运行测试。', started: 'Claude Code 正在处理。', question: 'Claude Code 询问：运行 bun test 吗？', finished: 'Claude Code 已完成，48 项测试全部通过。', options: ['是', '否'],
+      },
+      mobile: {
+        title: '用手机随时掌控\n你的编码智能体。',
+        description: '面向 iOS 与 Android 的 Tauri v2 伴侣应用，通过你的桌面中继连接。随时处理审批、查看智能体对话或切入终端。当前需从源码构建（com.ferryx.mobile），App Store 与 Google Play 尚待上架。',
+        link: '在 GitHub 查看源码构建指南（英文）',
+        linkHref: 'https://github.com/Indosaram/ferryx/blob/main/mobile/README.md',
+        points: [
+          { name: '督导队列与交互审批', text: '在一个队列中集中处理等待确认的会话，轻点即可批准或拒绝智能体请求。' },
+          { name: '聊天、语音与终端', text: '在 MobileChatWorkspace 中支持语音输入、附件发送，并可随时切换至 DOM 终端回退视图。' },
+          { name: 'iOS 原生集成', text: '支持实时活动（Live Activities）、CarPlay 语音交互以及端到端加密推送通知。' },
+          { name: 'Android 原生集成', text: '支持 FCM 推送与实时更新通知（Live Updates），并内置触觉反馈和生物识别解锁。' },
+        ],
+        stage: {
+          inboxBadge: '2 项待确认',
+          syncedBadge: '已同步',
+          secondaryItem: '应用迁移 014_sessions.sql 吗？',
+          userPrompt: '加上按年付费切换并运行测试。',
+          approvalQuestion: '推送前先运行 bun test 吗？',
+          approve: '批准',
+          decline: '拒绝',
+          liveActivity: 'Claude Code · 正在运行测试',
+          voiceToggle: '语音',
+          terminalToggle: '终端',
+          statusWaiting: '等待审批',
+          statusApproved: '已批准 · 运行中',
+          statusRunning: '48 项测试全部通过',
+        },
       },
     },
     agents: {

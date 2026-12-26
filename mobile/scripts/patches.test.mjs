@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AGP_VERSION, BIOMETRIC_BRIDGE_PROGUARD, BIOMETRIC_BRIDGE_TARGET, BIOMETRIC_BRIDGE_TEMPLATE, BIOMETRIC_DEPENDENCY, GRADLE_VERSION, MAIN_ACTIVITY,
+  AGP_VERSION, ANDROID_AUTO_FILES, AUTOMOTIVE_APP_DESC_TARGET, BIOMETRIC_BRIDGE_PROGUARD, BIOMETRIC_BRIDGE_TARGET, BIOMETRIC_BRIDGE_TEMPLATE, BIOMETRIC_DEPENDENCY, CAR_APP_DEPENDENCY, CAR_APP_PROJECTED_DEPENDENCY, CAR_AUTO_PROGUARD, GRADLE_VERSION, MAIN_ACTIVITY,
   NDK_VERSION, NETWORK_SECURITY_ATTRIBUTE, NETWORK_SECURITY_DEBUG_TARGET, NETWORK_SECURITY_TARGET, NETWORK_SECURITY_TEMPLATE,
   NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD,
-  TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, FCM_EXTENSION_FILE, GOOGLE_SERVICES_CLASSPATH, installAndroidExtensions, installBiometricBridge,
-  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchGoogleServicesClasspath, patchGradleWrapper,
-  patchManifestExtensions, patchManifestNetworkSecurity,
+  TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, FCM_EXTENSION_FILE, GOOGLE_SERVICES_CLASSPATH, installAndroidAuto, installAndroidExtensions, installBiometricBridge,
+  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchGoogleServicesClasspath, patchGradleWrapper,
+  patchManifestAndroidAuto, patchManifestExtensions, patchManifestNetworkSecurity,
   patchTheme,
 } from "./android-patches.mjs";
 import {
@@ -391,14 +391,14 @@ describe("ios patches", () => {
     const patched = patchInfoPlist(plist);
     expect(patched).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
     expect(patched).toMatch(/<key>NSSupportsLiveActivities<\/key>\n\t<true\/>/);
-    expect(patched).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t<\/array>/);
+    expect(patched).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t\t<string>audio<\/string>\n\t<\/array>/);
     expect(patched).toContain("<string>ferryx</string>");
     expect(patchInfoPlist(patched)).toBe(patched);
     const existing = plist.replace("</dict>", "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n</dict>");
     expect(patchInfoPlist(existing)).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
   });
 
-  test("Info.plist merges remote-notification into existing UIBackgroundModes idempotently", () => {
+  test("Info.plist merges remote-notification and audio into existing UIBackgroundModes idempotently", () => {
     const withAudio = basePlist.replace(
       "</dict>\n</plist>",
       "\t<key>UIBackgroundModes</key>\n\t<array>\n\t\t<string>audio</string>\n\t</array>\n</dict>\n</plist>",
@@ -409,6 +409,7 @@ describe("ios patches", () => {
     );
     expect(merged.match(/<key>UIBackgroundModes<\/key>/g)).toHaveLength(1);
     expect(merged.match(/<string>remote-notification<\/string>/g)).toHaveLength(1);
+    expect(merged.match(/<string>audio<\/string>/g)).toHaveLength(1);
     expect(patchInfoPlist(merged)).toBe(merged);
 
     const alreadyPresent = basePlist.replace(
@@ -418,6 +419,7 @@ describe("ios patches", () => {
     const preserved = patchInfoPlist(alreadyPresent);
     expect(preserved).toContain("<string>fetch</string>");
     expect(preserved.match(/<string>remote-notification<\/string>/g)).toHaveLength(1);
+    expect(preserved.match(/<string>audio<\/string>/g)).toHaveLength(1);
     expect(patchInfoPlist(preserved)).toBe(preserved);
 
     const selfClosing = basePlist.replace(
@@ -426,7 +428,7 @@ describe("ios patches", () => {
     );
     const expanded = patchInfoPlist(selfClosing);
     expect(expanded).not.toContain("<array/>");
-    expect(expanded).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t<\/array>/);
+    expect(expanded).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t\t<string>audio<\/string>\n\t<\/array>/);
     expect(patchInfoPlist(expanded)).toBe(expanded);
 
     const malformed = basePlist.replace(
@@ -544,5 +546,57 @@ describe("carplay patches", () => {
     expect(() => patchCarPlayFrameworks("targets: {}\n")).toThrow(/CarPlay/);
     expect(() => patchCarPlayInfoPlist("<plist></plist>")).toThrow(/CarPlay scene manifest/);
     expect(() => patchCarPlayEntitlements("<plist><array></array></plist>")).toThrow(/CarPlay grant/);
+  });
+});
+
+describe("android auto patches", () => {
+  test("app gradle adds androidx.car.app dependencies idempotently", () => {
+    const once = patchAppGradleAndroidAuto(patchAppGradle(appGradle));
+    expect(once).toContain(`implementation("${CAR_APP_DEPENDENCY}")`);
+    expect(once).toContain(`implementation("${CAR_APP_PROJECTED_DEPENDENCY}")`);
+    expect(patchAppGradleAndroidAuto(once)).toBe(once);
+    expect(() => patchAppGradleAndroidAuto("plugins {}\n")).toThrow(/dependencies block/);
+  });
+
+  test("AndroidManifest declares CarAppService (MESSAGING), AutoReplyReceiver, and LiveVoiceForegroundService idempotently", () => {
+    const baseManifest = `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application\n        android:icon="@mipmap/ic_launcher">\n    </application>\n</manifest>\n`;
+    const once = patchManifestAndroidAuto(baseManifest);
+    expect(once).toContain(`android.permission.RECORD_AUDIO`);
+    expect(once).toContain(`android.permission.FOREGROUND_SERVICE`);
+    expect(once).toContain(`android.permission.FOREGROUND_SERVICE_MICROPHONE`);
+    expect(once).toContain(`android.permission.MODIFY_AUDIO_SETTINGS`);
+    expect(once).toContain(`android:name="com.google.android.gms.car.application"`);
+    expect(once).toContain(`android:resource="@xml/automotive_app_desc"`);
+    expect(once).toContain(`android:name="androidx.car.app.minCarApiLevel"`);
+    expect(once).toContain(`android:value="7"`);
+    expect(once).toContain(`android:name=".auto.FerryxCarAppService"`);
+    expect(once).toContain(`androidx.car.app.category.MESSAGING`);
+    expect(once).toContain(`android:name=".auto.AutoReplyReceiver"`);
+    expect(once).toContain(`android:name=".auto.LiveVoiceForegroundService"`);
+    expect(once).toContain(`android:foregroundServiceType="microphone"`);
+    expect(patchManifestAndroidAuto(once)).toBe(once);
+    expect(() => patchManifestAndroidAuto("<broken/>")).toThrow();
+  });
+
+  test("installAndroidAuto copies Kotlin sources, automotive_app_desc.xml, and R8 keep rules", () => {
+    const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+    const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-auto-"));
+    try {
+      const installed = installAndroidAuto(mobileRoot, genRoot);
+      expect(installed.files.length).toBe(ANDROID_AUTO_FILES.length);
+      expect(installed.automotiveAppDesc).toBe(path.join(genRoot, AUTOMOTIVE_APP_DESC_TARGET));
+      expect(installed.proguard).toBe(path.join(genRoot, CAR_AUTO_PROGUARD));
+      const desc = readFileSync(path.join(genRoot, AUTOMOTIVE_APP_DESC_TARGET), "utf8");
+      expect(desc).toContain(`<uses name="notification"`);
+      expect(desc).toContain(`<uses name="template"`);
+      const keep = readFileSync(path.join(genRoot, CAR_AUTO_PROGUARD), "utf8");
+      expect(keep).toContain("com.ferryx.mobile.auto.CarCredentialsStore");
+      expect(keep).toContain("com.ferryx.mobile.auto.CarRustBridge");
+      expect(keep).toContain("com.ferryx.mobile.auto.FerryxCarAppService");
+      expect(keep).toContain("com.ferryx.mobile.auto.AutoReplyReceiver");
+      expect(keep).toContain("com.ferryx.mobile.auto.LiveVoiceForegroundService");
+    } finally {
+      rmSync(genRoot, { recursive: true, force: true });
+    }
   });
 });

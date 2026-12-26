@@ -96,6 +96,13 @@ pub const REFERENCE_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// pi lane refuses a branch past ([`super::history_pi::PI_MAX_BRANCH_BYTES`]).
 pub const REFERENCE_HISTORY_MAX_PI_BYTES: usize = super::history_pi::PI_MAX_BRANCH_BYTES;
 
+/// How many bytes of a pi session file may be read over a raw SSH fallback.
+///
+/// Smaller than the 64 MiB local disk [`REFERENCE_HISTORY_MAX_PI_BYTES`] cap so a raw SSH read
+/// never pulls tens of megabytes over an interactive SSH pipe; larger pi transcripts require
+/// pairing the host with `ferryx-cli` for daemon-backed history forwarding.
+pub const REMOTE_SSH_MAX_PI_BYTES: usize = REFERENCE_HISTORY_MAX_BYTES;
+
 /// The disclosure a page carries when its store exists but cannot be projected as a conversation.
 pub const REFERENCE_HISTORY_UNREADABLE_REASON: &str =
     "the session store could not be read as a conversation";
@@ -724,15 +731,65 @@ pub fn remote_reference_scrollback_stream(
     }
 }
 
+/// How a paired-host store for a given reader can be acquired over raw SSH when daemon
+/// forwarding is not active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteSshHistoryReadMode {
+    /// No native reader exists for this kind.
+    Unavailable,
+    /// Line-oriented store whose newest window can be streamed via `tail -c`.
+    TailReadable,
+    /// Entry-tree store (`pi`) that requires a bounded full-file read (`cat`, never `tail -c`).
+    BoundedFullFile,
+    /// Database or projected store (`crush`, `cline`, `opencode`, `cursor`) that cannot be
+    /// streamed over raw SSH and requires `ferryx-cli` daemon forwarding.
+    RequiresDaemonForwarding,
+}
+
+/// Classify how a paired-host store of this reader can be read over raw SSH.
+pub fn remote_ssh_history_read_mode(kind: ReferenceNativeHistoryKind) -> RemoteSshHistoryReadMode {
+    if !kind.is_native() {
+        RemoteSshHistoryReadMode::Unavailable
+    } else if kind == ReferenceNativeHistoryKind::Pi {
+        RemoteSshHistoryReadMode::BoundedFullFile
+    } else if kind == ReferenceNativeHistoryKind::Crush || reference_history_kind_is_projected(kind)
+    {
+        RemoteSshHistoryReadMode::RequiresDaemonForwarding
+    } else {
+        RemoteSshHistoryReadMode::TailReadable
+    }
+}
+
 /// Can a paired-host store of this reader be paged from a byte tail read over SSH?
 ///
-/// Line-oriented stores only: pi needs its whole entry tree, and the projected and SQLite
-/// stores are not byte streams.
+/// Line-oriented stores only: pi needs a bounded full-file read of its entry tree, and the
+/// projected and SQLite stores are not byte streams.
 pub fn remote_reference_history_kind_is_tail_readable(kind: ReferenceNativeHistoryKind) -> bool {
-    kind.is_native()
-        && kind != ReferenceNativeHistoryKind::Pi
-        && kind != ReferenceNativeHistoryKind::Crush
-        && !reference_history_kind_is_projected(kind)
+    matches!(
+        remote_ssh_history_read_mode(kind),
+        RemoteSshHistoryReadMode::TailReadable
+    )
+}
+
+/// Guard a bounded full-file raw SSH transcript read (`pi`) before parsing.
+///
+/// Checks the remote-safe size budget first (since the remote shell skips `cat` when over budget),
+/// then requires the received byte count to match the reported file size so truncated reads or
+/// concurrent appends never feed a torn entry tree to the parser.
+pub fn validate_remote_bounded_full_file_read(
+    true_bytes: usize,
+    body_len: usize,
+    budget: usize,
+) -> Result<(), &'static str> {
+    if true_bytes > budget {
+        return Err(
+            "this pi transcript on the paired host exceeds the remote read limit; pair the host with ferryx-cli for full history",
+        );
+    }
+    if body_len != true_bytes {
+        return Err("the paired host's transcript read was incomplete");
+    }
+    Ok(())
 }
 
 /// Does this reader keep its store under the `.omo` session root on the owning host?
@@ -5296,5 +5353,108 @@ mod tests {
         assert!(cache
             .get(&make_key(REFERENCE_HISTORY_PAGE_CACHE_CAPACITY as u64))
             .is_some());
+    }
+
+    #[test]
+    fn remote_ssh_history_read_mode_classifies_all_native_and_unavailable_kinds() {
+        assert_eq!(REMOTE_SSH_MAX_PI_BYTES, REFERENCE_HISTORY_MAX_BYTES);
+        assert!(REMOTE_SSH_MAX_PI_BYTES < REFERENCE_HISTORY_MAX_PI_BYTES);
+
+        // (a) Pi uses bounded full-file read, never raw SSH tail.
+        assert_eq!(
+            remote_ssh_history_read_mode(ReferenceNativeHistoryKind::Pi),
+            RemoteSshHistoryReadMode::BoundedFullFile
+        );
+        assert!(!remote_reference_history_kind_is_tail_readable(
+            ReferenceNativeHistoryKind::Pi
+        ));
+
+        // (b) Line-oriented native stores remain tail-readable.
+        for kind in [
+            ReferenceNativeHistoryKind::Claude,
+            ReferenceNativeHistoryKind::Codex,
+            ReferenceNativeHistoryKind::Omo,
+            ReferenceNativeHistoryKind::Omp,
+            ReferenceNativeHistoryKind::Gjc,
+            ReferenceNativeHistoryKind::Copilot,
+            ReferenceNativeHistoryKind::Antigravity,
+            ReferenceNativeHistoryKind::Kimi,
+            ReferenceNativeHistoryKind::Grok,
+        ] {
+            assert_eq!(
+                remote_ssh_history_read_mode(kind),
+                RemoteSshHistoryReadMode::TailReadable,
+                "{kind:?} must be TailReadable"
+            );
+            assert!(
+                remote_reference_history_kind_is_tail_readable(kind),
+                "{kind:?} must remain tail-readable"
+            );
+        }
+
+        // (c) Non-stream database / projected stores require daemon forwarding.
+        for kind in [
+            ReferenceNativeHistoryKind::Crush,
+            ReferenceNativeHistoryKind::Cline,
+            ReferenceNativeHistoryKind::Opencode,
+            ReferenceNativeHistoryKind::Cursor,
+        ] {
+            assert_eq!(
+                remote_ssh_history_read_mode(kind),
+                RemoteSshHistoryReadMode::RequiresDaemonForwarding,
+                "{kind:?} must require daemon forwarding"
+            );
+            assert!(
+                !remote_reference_history_kind_is_tail_readable(kind),
+                "{kind:?} must never be tail-readable over raw SSH"
+            );
+        }
+
+        // (d) Unavailable has no remote reader.
+        assert_eq!(
+            remote_ssh_history_read_mode(ReferenceNativeHistoryKind::Unavailable),
+            RemoteSshHistoryReadMode::Unavailable
+        );
+        assert!(!remote_reference_history_kind_is_tail_readable(
+            ReferenceNativeHistoryKind::Unavailable
+        ));
+    }
+
+    #[test]
+    fn validate_remote_bounded_full_file_read_enforces_budget_and_exact_size() {
+        let budget = REMOTE_SSH_MAX_PI_BYTES;
+
+        // (e) Over-budget reports the remote read limit + ferryx-cli pairing fallback,
+        // even when the remote shell skipped `cat` (body_len == 0).
+        let over = validate_remote_bounded_full_file_read(budget + 1, 0, budget)
+            .expect_err("over-budget read must fail");
+        assert!(over.contains("remote read limit"), "unexpected reason: {over}");
+        assert!(over.contains("ferryx-cli"), "unexpected reason: {over}");
+
+        // (f) Within budget but truncated or concurrently appended reports incomplete read
+        // (not over-limit).
+        let truncated = validate_remote_bounded_full_file_read(1024, 512, budget)
+            .expect_err("truncated read must fail");
+        assert_eq!(truncated, "the paired host's transcript read was incomplete");
+        assert!(!truncated.contains("remote read limit"));
+
+        let concurrent_append = validate_remote_bounded_full_file_read(1024, 1280, budget)
+            .expect_err("concurrent append size mismatch must fail");
+        assert_eq!(
+            concurrent_append,
+            "the paired host's transcript read was incomplete"
+        );
+        assert!(!concurrent_append.contains("remote read limit"));
+
+        // (g) Exact match within or at budget succeeds.
+        assert_eq!(validate_remote_bounded_full_file_read(0, 0, budget), Ok(()));
+        assert_eq!(
+            validate_remote_bounded_full_file_read(1024, 1024, budget),
+            Ok(())
+        );
+        assert_eq!(
+            validate_remote_bounded_full_file_read(budget, budget, budget),
+            Ok(())
+        );
     }
 }
