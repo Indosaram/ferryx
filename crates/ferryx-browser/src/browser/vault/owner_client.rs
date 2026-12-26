@@ -101,12 +101,19 @@ pub fn reveal(owner: &dyn OwnerTransport, id: &str) -> Result<Zeroizing<String>,
 }
 
 /// Redeems one approved browser-fill use without falling back to reveal.
+/// The value of one approved fill.
+pub struct RedeemedFill {
+    pub password: Zeroizing<String>,
+    /// Set when another machine's vault approved the fill: this machine has no such item.
+    pub holder_username: Option<String>,
+}
+
 pub fn redeem_browser_fill(
     owner: &dyn OwnerTransport,
     lease_id: &str,
     item_id: &str,
     origin: &str,
-) -> Result<Zeroizing<String>, VaultError> {
+) -> Result<RedeemedFill, VaultError> {
     let mut reply = owner.call(
         "lease.redeem_browser_fill",
         json!({
@@ -114,7 +121,13 @@ pub fn redeem_browser_fill(
         }),
     )?;
     match reply.get_mut("secret").map(Value::take) {
-        Some(Value::String(secret)) => Ok(Zeroizing::new(secret)),
+        Some(Value::String(secret)) => Ok(RedeemedFill {
+            password: Zeroizing::new(secret),
+            holder_username: reply
+                .get("username")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }),
         _ => Err(VaultError::Corrupted(
             "broker redemption reply has no secret".into(),
         )),

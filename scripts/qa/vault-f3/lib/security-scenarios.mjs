@@ -83,12 +83,9 @@ async function seed({ approved, capture }, title, secret = CANARY) {
  * The QA gateway port is reserved by binding and immediately releasing a socket, so A's gateway is
  * never the user's one and two runs cannot collide (`FERRYX_QA_GATEWAY_PORT`, daemon/server.rs).
  * `FERRYX_ALLOW_INSECURE_RELAY=1` admits a plaintext loopback pairing origin
- * (`paired_host/inventory.rs` `normalize_origin`). On Linux `vaultEnv` already sets
- * `KEYFERRYX_ALLOW_FILE_IDENTITY=1`, which is what lets the pin key exist with no Secret Service:
- * `vault/remote_lease/pins.rs` `file_key_allowed` gates `file_pin_mac_key`, whose key file is
- * `<vault home>/remote-exec-pins.key` (`PIN_KEY_FILE`).
+ * (`paired_host/inventory.rs` `normalize_origin`).
  */
-async function remoteLeasePeer(context, role) {
+async function holderPeer(context, role) {
   const layout = vaultLayout({
     runDir: path.join(context.plan.layout.root, `f3-11-${role}`),
     runId: context.plan.runId,
@@ -144,7 +141,7 @@ function scanCanaryTree(root, { maxBytes = 4 * 1024 * 1024 } = {}) {
 /**
  * A loopback port nothing is listening on, reserved by binding and releasing a socket.
  *
- * The same trick `remoteLeasePeer` uses for the gateway port, so a relay can never collide with the
+ * The same trick `holderPeer` uses for the gateway port, so a relay can never collide with the
  * user's own relay or with another run.
  */
 async function freeLoopbackPort() {
@@ -260,29 +257,26 @@ async function waitForLogLine(logFile, needle, { timeoutMs = 60_000, after = 0 }
 }
 
 /**
- * F3-11: a remote machine executes a sealed lease and loses it on revoke.
+ * F3-11: a paired machine uses its holder vault for `use.http` and `use.run`.
  *
- * Two isolated daemons on one host, paired through a loopback `ferryx-relay`. A owns the vault and
- * publishes its gateway in relay mode; B pairs to A at machine scope (so A binds B's attach key to
- * the device), is restarted deferring to A through `FERRYX_VAULT_REMOTE_MASTER`, and serves
- * `vault-agent.sock` from the memory-only remote broker (`vault/remote_service.rs`
- * `start_if_remote`, reached from `daemon/server.rs`) instead of a local writer broker.
+ * Two isolated daemons on one host, paired through a loopback `ferryx-relay`. A holds the vault
+ * and publishes its gateway in relay mode; B pairs to A at machine scope and selects A as its
+ * holder via `holder.set` (`vault/holder.rs`, `vault/broker_host.rs`).
  *
- * Assertions are outcomes, not assumptions: each one is decided from what the run observed, and a
- * step that fails throws with the codes it saw so the receipt says exactly where it stopped.
- *   a - `request_lease` over B's agent socket, then `exec` of the pinned program, exit 0, no canary
- *   b - B's private trees hold no canary byte
- *   c - a revoke on A is refused by B's next use within 2000 ms
- *   d - A restarted without a vault broker no longer advertises `vaultRemoteLeaseV1`, which is
- *       exactly what B sees from an older master; B's next `lease.request` answers
- *       `VAULT_REMOTE_UNSUPPORTED`, the client-side refusal (a request that reached A's route
- *       without a broker would answer `BROKER_UNAVAILABLE` instead)
+ *   a - on B, `use.http` against a loopback HTTP server succeeds after scripted approval on A and
+ *       delivers the canary in the header
+ *   b - on B, `use.run` of a pinned harmless program succeeds with the canary redacted from output
+ *   c - a byte scan of B's root, data and runtime trees and all captured B replies finds zero
+ *       canary hits
+ *   d - a request refused on A returns `REJECTED` on B and the HTTP server sees no request
+ *   e - with A stopped, B answers `HOLDER_OFFLINE` and never uses a local vault
  */
-export function scenarioRemoteLease(context) {
+export function scenarioHolderVault(context) {
   return attemptScenario('F3-11', context, async (io) => {
     const peers = [];
     const started = new Map();
     let relay = null;
+    let httpServer = null;
     const tailOf = (peer) => {
       const log = path.join(peer.layout.data, 'logs', 'daemon.log');
       try { return readFileSync(log, 'utf8').split('\n').slice(-80).join('\n'); }
@@ -292,8 +286,6 @@ export function scenarioRemoteLease(context) {
     const ownerFor = (peer) => (method, params = {}) => daemonRequest(
       daemonSocketPath(peer.layout.runtime), { type: 'vaultOwnerV1', op: { method, params } },
     );
-    // The broker spends one scripted outcome per owner operation, so the script is written for this
-    // request and emptied after it: a leftover outcome would approve whoever asked next.
     const approvedFor = (peer) => async (method, params) => {
       appendPresenceOutcomes({ layout: peer.layout, runId: context.plan.runId, outcomes: ['approve'] });
       try { return await ownerFor(peer)(method, params); }
@@ -313,11 +305,26 @@ export function scenarioRemoteLease(context) {
       io.capture(`stop-${label}.json`, { outcome });
       return outcome;
     };
-    // A refusal is data. A transport failure is not: it names itself so the throw is unambiguous.
     const describe = (reply) => (reply?.error ? `error ${reply.error.message}` : `code ${replyCode(reply) ?? '(none)'}`);
     try {
-      // ---- the loopback relay the pairing and every paired operation travel through ----
-      // It also serves the account both daemons sign in to.
+      const httpRecords = [];
+      httpServer = createServer((request, response) => {
+        const chunks = [];
+        request.on('data', (chunk) => chunks.push(chunk));
+        request.on('end', () => {
+          httpRecords.push({
+            method: request.method,
+            url: request.url,
+            headers: request.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+          response.writeHead(200, { 'content-type': 'text/plain' });
+          response.end('ok');
+        });
+      });
+      const httpOrigin = await listen(httpServer);
+      io.capture('fixture-http.json', { httpOrigin });
+
       relay = startLoopbackRelay({
         binaries: context.binaries,
         layout: { ...context.plan.layout, port: await freeLoopbackPort() },
@@ -328,8 +335,8 @@ export function scenarioRemoteLease(context) {
       const relayUrl = relay.handle.relayUrl;
       const machineToken = relay.handle.token;
 
-      // ---- A: the vault owner, reachable through the relay ----
-      const a = await remoteLeasePeer(context, 'a');
+      // ---- A: the vault holder, reachable through the relay ----
+      const a = await holderPeer(context, 'a');
       peers.push(a);
       a.env = { ...a.env, FERRYX_ALLOW_INSECURE_RELAY: '1', FERRYX_MACHINE_TOKEN: machineToken, FERRYX_RELAY_URL: relayUrl };
       await start(a);
@@ -345,48 +352,31 @@ export function scenarioRemoteLease(context) {
       });
       io.capture('gateway-config.json', configured);
       if (configured.type !== 'remoteConfigureOk') throw new Error(`A gateway did not start in relay mode: ${JSON.stringify(configured)}`);
-      // A gateway can only redeem an account grant once its relay control channel is up.
       const connected = await waitForLogLine(path.join(a.layout.data, 'logs', 'daemon.log'), 'relay control channel connected');
       io.capture('relay-control.txt', `relay control channel connected after ${connected.elapsedMs}ms\n`);
       const status = await daemonRequest(aSocket, { type: 'remoteGetStatus' });
       io.capture('gateway-status.json', status);
       const approved = approvedFor(a);
 
-      const seeded = await approved('item.add', { kind: 'api_key', title: 'F3-11 remote lease', secret: CANARY, tags: ['f3'] });
+      const seeded = await approved('item.add', {
+        kind: 'api_key',
+        title: 'F3-11 holder vault',
+        secret: CANARY,
+        tags: ['f3'],
+        host_allow: ['127.0.0.1'],
+        header_name: 'Authorization',
+      });
       io.capture('seed.json', seeded);
       const itemId = seeded?.result?.id;
       if (!itemId) throw new Error(`A item.add failed: ${JSON.stringify(seeded)}`);
-      // The remote lease engine evaluates policy for `PurposeKind::Exec` under the remote
-      // principal, so an allow rule has to exist or the master answers DENIED/OWNER_APPROVAL_REQUIRED.
       const policy = await approved('policy.apply', {
-        toml: '[[rule]]\nmatch = { principal = "*", machine = "*", item = "*", purpose = "*" }\naction = "allow"\nttl = "1h"\nmax_uses = 32\n',
+        toml: '[[rule]]\nmatch = { principal = "*", machine = "*", item = "*", purpose = "*" }\naction = "ask"\nttl = "1h"\nmax_uses = 32\n',
       });
       io.capture('policy.json', policy);
       if (policy?.type !== 'vaultOwnerV1Ok') throw new Error(`A policy.apply failed: ${JSON.stringify(policy)}`);
 
-      // The pin names the program; the digest comes from A's own `remote.pins.digest` so it hashes
-      // through the same `sha256_hex` path `verify_pinned_bytes` will check.
-      const source = ['/usr/bin/printenv', '/bin/printenv'].find(existsSync);
-      if (!source) throw new Error('printenv fixture source is absent');
-      const program = realpathSync(source);
-      const digested = await approved('remote.pins.digest', { program_path: program });
-      io.capture('pin-digest.json', digested);
-      const programSha256 = digested?.result?.sha256;
-      if (typeof programSha256 !== 'string') throw new Error(`A remote.pins.digest returned no sha256: ${JSON.stringify(digested)}`);
-      const PIN_NAME = 'f3-11-remote';
-      const pin = await approved('remote.pins.upsert', {
-        name: PIN_NAME, program_path: program, program_sha256: programSha256,
-        argv: ['KEYFERRYX_SECRET'], params: [], items: [itemId], env_name: 'KEYFERRYX_SECRET',
-      });
-      io.capture('pin.json', pin);
-      if (pin?.type !== 'vaultOwnerV1Ok') throw new Error(`A remote.pins.upsert failed: ${JSON.stringify(pin)}`);
-      const pinKeyFile = path.join(a.layout.vaultHome, 'remote-exec-pins.key');
-      io.capture('pin-key.txt', `remote.pins.upsert ok\n`
-        + `pin key present=${existsSync(pinKeyFile)} (${pinKeyFile})\n`
-        + `pin file present=${existsSync(path.join(a.layout.vaultHome, 'remote-exec-pins.toml'))}\n`);
-
-      // ---- B adds A from their account, which is what binds B's attach key to the device ----
-      const b = await remoteLeasePeer(context, 'b');
+      // ---- B: pairs to A and selects A as its holder ----
+      const b = await holderPeer(context, 'b');
       peers.push(b);
       b.env = { ...b.env, FERRYX_ALLOW_INSECURE_RELAY: '1' };
       await start(b);
@@ -396,176 +386,100 @@ export function scenarioRemoteLease(context) {
       const host = await addAccountMachine((request) => daemonRequest(bSocket, request), machineId)
         .catch((error) => { throw new Error(`B could not add A through ${relayUrl}: ${error.message}\n${tails()}`); });
       io.capture('b-pairing.json', { hostId: host.hostId, machineId, grantScope: host.grantScope, generation: host.generation });
-      // `FERRYX_VAULT_REMOTE_MASTER` names the inventory host id: `PairedMasterLeaseClient::
-      // from_inventory` matches `view.host_id`, not the machine id.
-      const hostIdForMaster = host.hostId;
 
-      // The device A issued to B: its id is what the lease route compares, and the key it carries
-      // is the one the sealed grant must be addressed to.
-      const devices = await daemonRequest(aSocket, { type: 'remoteListDevices' });
-      io.capture('a-devices.json', devices);
-      const device = (devices.devices ?? []).find((row) => row.attachPublicKey);
-      if (!device) {
-        throw new Error(`A issued no device carrying an attach key: ${JSON.stringify(devices.devices ?? devices)}`);
+      const holderSet = await ownerFor(b)('holder.set', { host_id: host.hostId });
+      io.capture('b-holder-set.json', holderSet);
+      if (holderSet?.type !== 'vaultOwnerV1Ok') {
+        throw new Error(`B holder.set failed: ${JSON.stringify(holderSet)}\n${tails()}`);
       }
-      // The capability document A shows this device, read through B's own paired-host client:
-      // the remote lease client refuses with VAULT_REMOTE_UNSUPPORTED unless it lists
-      // vaultRemoteLeaseV1 (remote/server.rs get_capabilities).
-      const peerCaps = await daemonRequest(bSocket, {
-        type: 'pairedHostOperation',
-        request: { hostId: hostIdForMaster, generation: host.generation, operation: { kind: 'capabilities' } },
-      });
-      io.capture('a-capabilities-seen-by-b.json', peerCaps);
 
-      // ---- B restarts deferring to A: no local writer broker, remote broker on the agent socket ----
-      await stop(b, 'b-before-remote');
-      b.env = {
-        ...b.env,
-        FERRYX_ALLOW_INSECURE_RELAY: '1',
-        FERRYX_VAULT_REMOTE_MASTER: hostIdForMaster,
-        // Without this B takes its own writer lock and serves the socket locally, which
-        // `should_start_remote` (vault/remote_service.rs) correctly reads as "this machine owns it".
-        FERRYX_DISABLE_VAULT_BROKER: '1',
-      };
-      await start(b);
       const bAgentSocket = path.join(b.layout.runtime, VAULT_AGENT_SOCKET_FILE);
-      // `agent` here is B's surface, not the plan's; attemptScenario's own helper points at A.
-      const agentB = (method, params = {}) => agentRequest(bAgentSocket, { id: randomUUID(), method, params });
-      // The socket path can still hold the file of B's previous (local-broker) generation, and the
-      // remote surface binds it after readiness, so the surface is ready when it answers `hello`
-      // in remote mode: each attempt is a real request, bounded by a deadline.
-      let hello = null;
-      const helloDeadline = Date.now() + 20_000;
-      while (Date.now() < helloDeadline) {
-        hello = await agentB('hello', {}).catch((error) => ({ error: { message: error.message } }));
-        if (hello?.result?.mode === 'remote') break;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-      io.capture('b-agent-hello.json', hello);
-      if (hello?.result?.mode !== 'remote') {
-        throw new Error(`B's agent surface is not remote mode: ${JSON.stringify(hello)}\n${tails()}`);
-      }
-
-      // ---- a: a sealed lease executed on B ----
-      // `request_lease` takes a full `VaultLeaseRequestV1` (agent_surface.rs `request_lease`), so the
-      // fields A's route checks are the ones A itself issued: the device id and the bound key.
-      const leaseRequest = {
-        item: itemId, pin: PIN_NAME, reason: 'F3-11 remote lease',
-        remoteMachineId: device.id, remoteAttachPubkeyB64: device.attachPublicKey,
+      const bReplies = [];
+      const agentB = async (method, params = {}) => {
+        const reply = await agentRequest(bAgentSocket, { id: randomUUID(), method, params });
+        bReplies.push(reply);
+        return reply;
       };
-      // The remote agent surface names this method `lease.request` (agent_surface.rs
-      // METHOD_LEASE_REQUEST); any other name falls through to VAULT_REMOTE_UNSUPPORTED.
-      // The master reveals the value for the sealed grant through owner presence
-      // (master.rs `with_lease_prompt(.., owner_reveal)`), one scripted approval on A.
-      appendPresenceOutcomes({ layout: a.layout, runId: context.plan.runId, outcomes: ['approve'] });
-      const lease = await agentB('lease.request', leaseRequest);
-      io.capture('lease.json', lease);
-      const leaseId = lease?.result?.leaseId;
-      if (typeof leaseId !== 'string') {
-        // The remote broker folds every master refusal into BROKER_UNAVAILABLE
-        // (master_client.rs request_lease), so ask A the same thing through B's paired-host client
-        // to record the code A actually answered.
-        const direct = await daemonRequest(daemonSocketPath(b.layout.runtime), {
-          type: 'pairedHostOperation',
-          request: { hostId: hostIdForMaster, generation: host.generation,
-            operation: { kind: 'vaultLeaseRequest', request: leaseRequest } },
-        }).catch((error) => ({ error: error.message }));
-        io.capture('lease-direct.json', direct);
-        // A records every refusal it decided (master.rs record_remote_lease_audit) with its code.
-        try {
-          const auditLines = readFileSync(path.join(a.layout.vaultHome, 'audit.jsonl'), 'utf8').trim().split('\n');
-          io.capture('a-audit-tail.json', auditLines.slice(-8).map((line) => {
-            try { const row = JSON.parse(line); return { event: row.event, principal: row.principal, denial_reason: row.denial_reason ?? row.reason ?? null }; }
-            catch { return { unparsed: line.slice(0, 120) }; }
-          }));
-        } catch (error) { io.capture('a-audit-tail.json', { error: error.message }); }
-        throw new Error(`B could not obtain a sealed lease: ${describe(lease)}; device=${device.id}\n${tails()}`);
-      }
-      const execArgs = { leaseId, cwd: b.layout.root, params: {}, timeoutMs: 30_000 };
-      const ran = await agentB('exec', execArgs);
-      io.capture('remote-exec.txt', `${JSON.stringify(ran, null, 2)}\n`);
-      const execResult = ran?.result;
-      io.check('a', execResult?.exitCode === 0 && countCanary(execResult?.stdout ?? '') === 0,
-        `lease=${leaseId} exec exit=${execResult?.exitCode ?? describe(ran)} canary hits=${countCanary(execResult?.stdout ?? '')} stdout=${JSON.stringify((execResult?.stdout ?? '').slice(0, 120))}`);
-      if (execResult?.exitCode !== 0) {
-        throw new Error(`F3-11 stopped at exec: ${describe(ran)} exit=${execResult?.exitCode}; lease ${leaseId} was granted but did not run\n${tails()}`);
-      }
 
-      // ---- b: no canary byte anywhere in B's private trees ----
-      // TMPDIR is the run root for a daemon this harness started, so root, data and runtime cover
-      // the HOME, data and temp trees; the vault home sits inside data.
+      // ---- a: use.http against loopback HTTP server succeeds after scripted approval on A ----
+      appendPresenceOutcomes({ layout: a.layout, runId: context.plan.runId, outcomes: ['approve'] });
+      const httpRes = await agentB('use.http', {
+        item: itemId,
+        method: 'POST',
+        url: `${httpOrigin}/echo`,
+        body: '{{secret}}',
+      });
+      io.capture('holder-http.txt', `${JSON.stringify(httpRes, null, 2)}\n`);
+      const httpDelivered = !httpRes?.error
+        && httpRecords.length === 1
+        && httpRecords[0].headers?.authorization === CANARY;
+      io.check('a', Boolean(httpDelivered),
+        `use.http reply=${describe(httpRes)} requests=${httpRecords.length} headerMatch=${httpRecords[0]?.headers?.authorization === CANARY}`);
+
+      // ---- b: use.run of a pinned harmless program succeeds with canary redacted ----
+      const source = ['/usr/bin/printenv', '/bin/printenv'].find(existsSync);
+      if (!source) throw new Error('printenv fixture source is absent');
+      const program = realpathSync(source);
+      appendPresenceOutcomes({ layout: a.layout, runId: context.plan.runId, outcomes: ['approve'] });
+      const runRes = await agentB('use.run', {
+        item: itemId,
+        program,
+        args: ['KEYFERRYX_SECRET'],
+        env: 'KEYFERRYX_SECRET',
+        cwd: b.layout.root,
+        reason: 'F3-11 holder run',
+      });
+      io.capture('holder-run.txt', `${JSON.stringify(runRes, null, 2)}\n`);
+      const runResult = runRes?.result;
+      const runOk = runResult?.exit_code === 0 && countCanary(runResult?.stdout ?? '') === 0;
+      io.check('b', runOk,
+        `use.run exit=${runResult?.exit_code ?? describe(runRes)} canaryHits=${countCanary(runResult?.stdout ?? '')} stdout=${JSON.stringify((runResult?.stdout ?? '').slice(0, 120))}`);
+
+      // ---- c: byte scan of B root, data, runtime trees and all captured B replies ----
       const scans = [b.layout.root, b.layout.data, b.layout.runtime]
         .filter((dir, index, all) => dir && all.indexOf(dir) === index)
         .map((dir) => scanCanaryTree(dir));
-      io.capture('remote-scan.json', { scanRoots: scans.map((scan) => scan.root), scans });
+      const replyCanaryHits = countCanary(JSON.stringify(bReplies));
+      io.capture('remote-scan.json', { scanRoots: scans.map((scan) => scan.root), scans, replyCanaryHits });
       const hits = scans.reduce((total, scan) => total + scan.hits.length, 0);
       const files = scans.reduce((total, scan) => total + scan.files, 0);
-      io.check('b', hits === 0 && files > 0,
-        `scanned ${files} files under ${scans.map((scan) => scan.root).join(', ')}; canary files=${hits}${hits ? ` ${JSON.stringify(scans.flatMap((scan) => scan.hits))}` : ''}`);
-      if (hits !== 0) {
-        throw new Error(`F3-11 stopped at the B scan: ${hits} file(s) carry the canary ${JSON.stringify(scans.flatMap((scan) => scan.hits))}`);
-      }
+      io.check('c', hits === 0 && files > 0 && replyCanaryHits === 0,
+        `scanned ${files} files under ${scans.map((scan) => scan.root).join(', ')}; fileHits=${hits} replyHits=${replyCanaryHits}`);
 
-      // ---- c: a revoke on A refuses B's next use within 2000 ms ----
-      // A's owner `revoke` op broadcasts `VaultRevokeV1` (vault/broker_host.rs
-      // `revoke_from_owner_op`), which B's poller applies. Time is what this measures, so the wait
-      // is the measurement, not a delay standing in for one.
-      const revoked = await approved('revoke', { target: 'lease', lease_id: leaseId });
-      io.capture('revoke.json', revoked);
-      if (revoked?.type !== 'vaultOwnerV1Ok') throw new Error(`A revoke failed: ${JSON.stringify(revoked)}`);
-      const deadline = Date.now() + 2000;
-      let refused = null;
-      let elapsed = 0;
-      let lastUse = null;
-      while (Date.now() < deadline) {
-        const began = Date.now();
-        lastUse = await agentB('exec', execArgs);
-        elapsed = Date.now() - began;
-        if (replyCode(lastUse) || lastUse?.error) { refused = lastUse; break; }
-        if (Date.now() < deadline) await new Promise((resolve) => { setTimeout(resolve, 50); });
-      }
-      io.capture('revoke.txt', `revoke lease=${leaseId} reply=${revoked?.type}\n`
-        + `next use after ${elapsed}ms: ${refused ? describe(refused) : `STILL ALLOWED exit=${lastUse?.result?.exitCode}`}\n`
-        + `bound=${elapsed}ms within 2000ms=${Boolean(refused) && elapsed <= 2000}\n`);
-      // Only REVOKED proves the revoke reached B; any other refusal (an exhausted or expired
-      // grant) would pass without the revocation path doing anything.
-      const revokedCode = refused?.error?.code ?? replyCode(refused);
-      io.check('c', revokedCode === 'REVOKED' && elapsed <= 2000,
-        `refused after revoke in ${elapsed}ms with ${revokedCode ?? '(allowed)'}: ${refused ? describe(refused) : 'still allowed'}`);
+      // ---- d: request refused on A returns REJECTED on B and server sees no request ----
+      appendPresenceOutcomes({ layout: a.layout, runId: context.plan.runId, outcomes: ['deny'] });
+      const beforeRefused = httpRecords.length;
+      const refused = await agentB('use.http', {
+        item: itemId,
+        method: 'POST',
+        url: `${httpOrigin}/refused`,
+        body: 'hello',
+      });
+      io.capture('refused.json', refused);
+      const refusedCode = refused?.error?.code ?? replyCode(refused);
+      io.check('d', refusedCode === 'REJECTED' && httpRecords.length === beforeRefused,
+        `refused code=${refusedCode ?? describe(refused)} requestsBefore=${beforeRefused} requestsAfter=${httpRecords.length}`);
 
-      // ---- d: a master without vaultRemoteLeaseV1 is refused before any payload ----
-      // A advertises the capability only while its broker is ready (remote/server.rs capabilities
-      // route). Restarted with no broker, A's capability document is what an older master sends:
-      // the same relay, device and pairing, minus vaultRemoteLeaseV1.
-      const aLog = path.join(a.layout.data, 'logs', 'daemon.log');
-      const countIn = (needle) => {
-        try { return readFileSync(aLog, 'utf8').split(needle).length - 1; } catch { return 0; }
-      };
-      const relayLinesBefore = countIn('relay control channel connected');
-      await stop(a, 'a-before-capability-gate');
-      a.env = { ...a.env, FERRYX_DISABLE_VAULT_BROKER: '1' };
-      await start(a);
-      const reconfigured = await daemonRequest(aSocket, {
-        type: 'remoteConfigure',
-        config: { mode: 'relay', port: a.port, allowControl: true, relayUrl },
+      // ---- e: with A stopped, B answers HOLDER_OFFLINE and never uses a local vault ----
+      await stop(a, 'a-offline');
+      const beforeOffline = httpRecords.length;
+      const offline = await agentB('use.http', {
+        item: itemId,
+        method: 'POST',
+        url: `${httpOrigin}/offline`,
+        body: 'hello',
       });
-      io.capture('gateway-config-d.json', reconfigured);
-      if (reconfigured.type !== 'remoteConfigureOk') throw new Error(`A gateway did not restart in relay mode: ${JSON.stringify(reconfigured)}`);
-      await waitForLogLine(aLog, 'relay control channel connected', { after: relayLinesBefore });
-      // A fresh capability read replaces what B cached from the capable generation, as any call
-      // after the 30 s cache window would.
-      const capsAfter = await daemonRequest(bSocket, {
-        type: 'pairedHostOperation',
-        request: { hostId: hostIdForMaster, generation: host.generation, operation: { kind: 'capabilities' } },
-      });
-      io.capture('a-capabilities-without-broker.json', capsAfter);
-      const advertised = JSON.stringify(capsAfter).includes('vaultRemoteLeaseV1');
-      const unsupported = await agentB('lease.request', leaseRequest);
-      io.capture('lease-unsupported.json', unsupported);
-      const unsupportedCode = unsupported?.error?.code ?? replyCode(unsupported);
-      io.check('d', !advertised && unsupportedCode === 'VAULT_REMOTE_UNSUPPORTED',
-        `capability advertised=${advertised}; lease.request -> ${unsupportedCode ?? describe(unsupported)}`);
+      io.capture('offline.json', offline);
+      const offlineCode = offline?.error?.code ?? replyCode(offline);
+      io.check('e', offlineCode === 'HOLDER_OFFLINE' && httpRecords.length === beforeOffline,
+        `offline code=${offlineCode ?? describe(offline)} requestsBefore=${beforeOffline} requestsAfter=${httpRecords.length}`);
     } finally {
+      if (httpServer?.listening) {
+        await new Promise((resolve, reject) => {
+          httpServer.close((error) => (error ? reject(error) : resolve()));
+          httpServer.closeAllConnections();
+        });
+      }
       for (const [role, handle] of [...started.entries()].reverse()) {
         started.delete(role);
         io.capture(`stop-${role}.json`, { outcome: await handle.stop() });

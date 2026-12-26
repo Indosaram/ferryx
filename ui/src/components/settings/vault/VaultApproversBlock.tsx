@@ -18,6 +18,7 @@ import { AlertText, SubsectionHeading } from "../primitives";
 export function VaultApproversBlock() {
   const [approvers, setApprovers] = useState<VaultApprover[]>([]);
   const [requests, setRequests] = useState<VaultApproverRequest[]>([]);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,7 +33,9 @@ export function VaultApproversBlock() {
 
   useEffect(() => {
     const unlisten = onVaultApproverRequests(setRequests);
-    refresh().catch((failure: unknown) => setError(describeVaultError(failure)));
+    refresh()
+      .catch((failure: unknown) => setError(describeVaultError(failure)))
+      .finally(() => setLoading(false));
     return () => void unlisten.then((stop) => stop());
   }, [refresh]);
 
@@ -50,10 +53,17 @@ export function VaultApproversBlock() {
       <SubsectionHeading>Phones that can approve</SubsectionHeading>
       {requests.map((request) => (
         <Row key={request.id} label={request.label} note={`Asks to approve. Its screen must show ${request.code}`}>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => act(() => dismissVaultApprover(request.id))}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => act(() => dismissVaultApprover(request.id))}
+          >
             Dismiss
           </Button>
           <Button
+            type="button"
             size="sm"
             disabled={busy}
             onClick={() => act(() => acceptVaultApprover(request.id))}
@@ -66,6 +76,7 @@ export function VaultApproversBlock() {
       {approvers.map((approver) => (
         <Row key={approver.id} label={approver.label}>
           <Button
+            type="button"
             size="sm"
             variant="outline"
             disabled={busy}
@@ -76,7 +87,9 @@ export function VaultApproversBlock() {
           </Button>
         </Row>
       ))}
-      {!requests.length && !approvers.length ? (
+      {loading ? (
+        <p className="text-[13px] text-muted-foreground">Loading phones...</p>
+      ) : !requests.length && !approvers.length ? (
         <p className="text-[13px] text-muted-foreground">
           None yet. Set one up from the Ferryx mobile app when a request is waiting.
         </p>
@@ -88,7 +101,7 @@ export function VaultApproversBlock() {
 
 function Row({ label, note, children }: { label: string; note?: string; children: ReactNode }) {
   return (
-    <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-[13px]">
+    <div className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2 text-[13px]">
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium">{label}</p>
         {note ? <p className="text-muted-foreground">{note}</p> : null}

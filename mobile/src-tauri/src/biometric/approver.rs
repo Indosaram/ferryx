@@ -195,6 +195,7 @@ mod tests {
     struct Store {
         entry: Mutex<Vec<u8>>,
         prompts: Mutex<Vec<String>>,
+        refuse_unlock: bool,
     }
 
     impl BiometricSecretBackend for Store {
@@ -213,6 +214,9 @@ mod tests {
 
         fn read_for_sealing(&self, _name: &str, prompt: &UnlockPrompt<'_>) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
             self.prompts.lock().unwrap().push(prompt.reason());
+            if self.refuse_unlock {
+                return Err(BiometricError::UserCancelled);
+            }
             Ok(Zeroizing::new(self.entry.lock().unwrap().clone()))
         }
     }
@@ -266,6 +270,48 @@ mod tests {
         let mut with_item = decision(LEASE);
         with_item.item = Some(Zeroizing::new("{}".to_string()));
         assert_eq!(sign(&store, &with_item).err(), Some(BiometricError::InvalidApproval));
+        assert!(store.prompts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tampered_approval_text_changes_the_digest() {
+        let store = Store::default();
+        create(&store).unwrap();
+        let original = sign(&store, &decision(LEASE)).unwrap();
+        let tampered_text = LEASE.replace("api.github.com", "evil.example.com");
+        let tampered = sign(&store, &decision(&tampered_text)).unwrap();
+        assert_ne!(original.request_digest, tampered.request_digest);
+    }
+
+    #[test]
+    fn refused_biometric_prompt_signs_nothing() {
+        let mut store = Store::default();
+        create(&store).unwrap();
+        store.refuse_unlock = true;
+        assert_eq!(sign(&store, &decision(LEASE)).err(), Some(BiometricError::UserCancelled));
+        assert_eq!(store.prompts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn generic_secret_commands_refuse_and_do_not_list_approver_entry() {
+        assert!(!super::super::valid_secret_name(KEY_NAME));
+        let store = Store::default();
+        create(&store).unwrap();
+        let listed: Vec<String> = store
+            .list_names()
+            .unwrap()
+            .into_iter()
+            .filter(|name| super::super::valid_secret_name(name))
+            .collect();
+        assert!(listed.is_empty());
+    }
+
+    #[test]
+    fn malformed_approval_text_yields_invalid_approval() {
+        let store = Store::default();
+        create(&store).unwrap();
+        assert_eq!(sign(&store, &decision("not-json")).err(), Some(BiometricError::InvalidApproval));
+        assert_eq!(sign(&store, &decision("{}")).err(), Some(BiometricError::InvalidApproval));
         assert!(store.prompts.lock().unwrap().is_empty());
     }
 }

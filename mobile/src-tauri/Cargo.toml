@@ -27,9 +27,9 @@ aes-gcm = "=0.10.3"
 hmac = "=0.12.1"
 sha2 = "0.10"
 # Vault approver key (src/biometric/approver): signs approvals the vault broker verifies.
-ed25519-dalek = { version = "2.2", features = ["zeroize"] }
-uuid = { version = "1", features = ["v4"] }
-zeroize = "1.9"
+ed25519-dalek = { version = "2.2", features = ["zeroize", "rand_core"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["serde"] }
 base64 = "0.22"
 rand = "0.8"
 # Noise IK attach transport shared with the desktop (crates/ferryx-attach-core): native direct

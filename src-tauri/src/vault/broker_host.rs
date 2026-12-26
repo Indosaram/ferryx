@@ -601,6 +601,8 @@ pub struct VaultBrokerSlot {
         std::sync::Mutex<Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>>>,
     /// Paired machine whose vault answers instead of this one, kept across broker restarts.
     holder: std::sync::Mutex<Option<Arc<dyn Holder>>>,
+    /// Logins that machine approved for a tab here, until the app reads them.
+    approved_fills: Arc<super::holder::ApprovedFills>,
     /// Phones waiting for the owner to accept them as approvers.
     approver_requests: std::sync::Mutex<ApproverRequests>,
     /// Where pending-approval changes go (the daemon's desktop event channel). Set once per
@@ -633,6 +635,7 @@ impl VaultBrokerSlot {
             on_ready: std::sync::OnceLock::new(),
             browser_fill_handler: std::sync::Mutex::new(None),
             holder: std::sync::Mutex::new(None),
+            approved_fills: Arc::default(),
             approver_requests: std::sync::Mutex::new(ApproverRequests::default()),
             approvals_sink: std::sync::OnceLock::new(),
         }
@@ -1290,7 +1293,8 @@ impl VaultBrokerSlot {
         Some(Ok(serde_json::json!({ "ok": true })))
     }
 
-    /// Answers `holder.get` and `holder.set`; `None` for every other method.
+    /// Answers `holder.get`, `holder.set` and the redemption of a fill the holder approved; `None`
+    /// for everything else.
     ///
     /// Changing the holder needs no presence prompt: a headless machine could not show one, it
     /// can only name a machine the owner already paired, and it never exposes an item.
@@ -1300,6 +1304,12 @@ impl VaultBrokerSlot {
         paired_hosts: Option<&PairedHostService>,
     ) -> Option<super::owner_ipc::OwnerResult> {
         let method = op.get("method").and_then(serde_json::Value::as_str)?;
+        if method == "lease.redeem_browser_fill" {
+            let redeemed = self.approved_fills.redeem(op.get("params")?)?;
+            return Some(redeemed.map_err(|error| {
+                IpcError::new(IpcErrorCode::from_code_str(&error.code), error.message).into()
+            }));
+        }
         if !matches!(method, "holder.get" | "holder.set") {
             return None;
         }
@@ -1354,6 +1364,7 @@ impl VaultBrokerSlot {
                 Some(super::holder::PairedHolder::new(
                     service.clone(),
                     host_id.clone(),
+                    Arc::clone(&self.approved_fills),
                 ))
             }
         };
@@ -1389,6 +1400,7 @@ impl VaultBrokerSlot {
         self.set_holder(Some(Arc::new(super::holder::PairedHolder::new(
             paired_hosts.clone(),
             host_id,
+            Arc::clone(&self.approved_fills),
         ))))
         .await;
     }

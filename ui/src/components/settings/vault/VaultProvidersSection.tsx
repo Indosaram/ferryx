@@ -18,6 +18,7 @@ const PROGRAM = { onepassword: "op", bitwarden: "bw" } as const;
 /** Password managers whose items agents may use through this vault. */
 export function VaultProvidersSection() {
   const [providers, setProviders] = useState<VaultProvider[]>([]);
+  const [loading, setLoading] = useState(true);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,7 +29,7 @@ export function VaultProvidersSection() {
   );
 
   useEffect(() => {
-    void load();
+    void load().finally(() => setLoading(false));
     return () => setPassword("");
   }, [load]);
 
@@ -50,9 +51,14 @@ export function VaultProvidersSection() {
         Connected managers keep the values. Ferryx reads one only after you approve its use.
       </p>
       <div className="divide-y divide-border/40 border-t border-border">
+        {loading ? (
+          <p className="py-3 text-center text-[13px] text-muted-foreground">Loading password managers...</p>
+        ) : !providers.length && !error ? (
+          <p className="py-3 text-center text-[13px] text-muted-foreground">No password managers available.</p>
+        ) : null}
         {providers.map((provider) => (
           <div key={provider.kind} data-testid={`vault-provider-${provider.kind}`} className="space-y-2 py-3 text-[13px]">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <div className="min-w-0 flex-1">
                 <div className="font-medium">{VAULT_PROVIDER_LABEL[provider.kind]}</div>
                 <div className="break-all text-muted-foreground">{describeState(provider)}</div>
@@ -83,7 +89,7 @@ export function VaultProvidersSection() {
             ) : null}
             {provider.connected && provider.unlocked === false ? (
               <form
-                className="flex gap-2"
+                className="flex flex-wrap gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
                   run(() => unlockBitwarden(password));

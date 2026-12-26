@@ -7,9 +7,9 @@
 //! `Presence` trait the broker itself calls, so a test that denies presence fails for the same
 //! reason a real denial would.
 //!
-//! Scope is deliberately limited to surfaces that exist on this branch. Remote sealed leases
-//! (`vaultRemoteLeaseV1`) and multi-device sync (`vaultSyncV1`) are not present here, so this
-//! file has no remote canary-scan test; see the task report for the missing seam.
+//! Scope is deliberately limited to surfaces that exist on this branch. Remote holder
+//! (`vault/holder.rs`, `POST /api/v1/vault/use`) and multi-device sync (`vaultSyncV1`) are
+//! covered end-to-end in `scripts/qa/vault-f3/` rather than in this unit-boundary file.
 
 #![cfg(unix)]
 

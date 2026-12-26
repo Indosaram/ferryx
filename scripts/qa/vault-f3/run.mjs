@@ -34,7 +34,7 @@ import {
   VAULT_ENV, assertFreshRunRoot, assertVaultIsolation, attemptDir, newRunId, vaultEnv, vaultLayout,
 } from './lib/isolation.mjs';
 import { appendPresenceOutcomes, readPresenceScript, writePresenceScript } from './lib/presence.mjs';
-import { scenarioSelfApproval, scenarioPinnedExec, scenarioHttpOrigins, scenarioHandover, scenarioRemoteLease, scenarioDeviceSync } from './lib/security-scenarios.mjs';
+import { scenarioSelfApproval, scenarioPinnedExec, scenarioHttpOrigins, scenarioHandover, scenarioHolderVault, scenarioDeviceSync } from './lib/security-scenarios.mjs';
 import {
   CANARY, assertReceiptShape, canaryForms, countCanary, evidenceRecord, newReceipt, validateReceipt, writeReceipt,
 } from './lib/receipt.mjs';
@@ -933,7 +933,7 @@ const ATTEMPTS = Object.freeze({
   'F3-07': (context) => scenarioPinnedExec({ ...context, env: cliEnv(context.plan) }),
   'F3-08': (context) => scenarioHttpOrigins({ ...context, env: cliEnv(context.plan) }),
   'F3-10': (context) => scenarioHandover({ ...context, env: cliEnv(context.plan), startRunDaemon }),
-  'F3-11': (context) => scenarioRemoteLease({ ...context, env: cliEnv(context.plan), startRunDaemon }),
+  'F3-11': (context) => scenarioHolderVault({ ...context, env: cliEnv(context.plan), startRunDaemon }),
   'F3-12': (context) => scenarioDeviceSync({ ...context, env: cliEnv(context.plan), startRunDaemon }),
 });
 

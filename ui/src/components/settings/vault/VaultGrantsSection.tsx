@@ -66,13 +66,18 @@ export function VaultGrantsSection() {
       <div className="space-y-2">
         <SubsectionHeading>Active approvals</SubsectionHeading>
         <div className="divide-y divide-border/40 border-t border-border">
+          {grants === null && !error ? (
+            <p data-testid="vault-grants-loading" className="py-3 text-center text-[13px] text-muted-foreground">
+              Loading approvals...
+            </p>
+          ) : null}
           {grants?.length === 0 ? (
             <p data-testid="vault-grants-empty" className="py-3 text-center text-[13px] text-muted-foreground">
               No standing approvals. Agents ask each time.
             </p>
           ) : null}
           {grants?.map((grant) => (
-            <div key={grant.id} data-testid="vault-grant-row" className="flex items-center gap-2 py-2 text-[13px]">
+            <div key={grant.id} data-testid="vault-grant-row" className="flex flex-wrap items-center gap-2 py-2 text-[13px]">
               <div className="min-w-0 flex-1">
                 <div className="truncate font-medium">
                   {items.find((item) => item.id === grant.itemId)?.title ?? grant.itemId}

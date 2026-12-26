@@ -256,8 +256,9 @@ part in vault sync.
 
 - The local broker still identifies the pane or supervisor task that asks. The request goes to the
   holder at `POST /api/v1/vault/use` over the paired end-to-end channel, and you approve there.
-- `http` and `fill` run on the holder. `exec` runs on the asking machine: the holder seals the value
-  to that machine's attach key for the exact program, digest and arguments you approved.
+- `http` runs on the holder. `exec` and `fill` finish on the asking machine: the holder seals the
+  value to that machine's attach key, for the exact program, digest and arguments, or the exact site,
+  you approved. A login without a site is never sent to another machine.
 - On the holder the asker is `machine:<device id>/<its own principal>`. Only the device id is
   authenticated; the rest is that machine's claim.
 - An unreachable holder is `HOLDER_OFFLINE`. The local vault is never used instead.

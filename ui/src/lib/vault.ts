@@ -170,10 +170,27 @@ export function extractVaultError(err: unknown): VaultError {
   return { code: FALLBACK_CODE, message: "The vault request failed." };
 }
 
+const VAULT_ERROR_MESSAGES: Record<string, string> = {
+  BROKER_UNAVAILABLE: "The vault service is not available right now.",
+  VAULT_UNAVAILABLE: "The vault needs the desktop app.",
+  VAULT_REQUEST_FAILED: "The vault request failed.",
+  INVALID_ARGUMENT: "That request is invalid or no longer waiting.",
+  SECRET_NOT_FOUND: "This phone's signing key is missing. Set up this phone again.",
+  USER_CANCELLED: "Approval cancelled.",
+  APPROVER_NOT_FOUND: "This phone is not accepted on the computer yet.",
+  APPROVAL_NOT_FOUND: "This request is no longer waiting.",
+  PROVIDER_LOCKED: "Unlock the password manager first.",
+  NOT_CONNECTED: "Connect the password manager first.",
+  PERMISSION_DENIED: "You do not have permission to do that.",
+};
+
 /** Stable code plus the broker's own message; never a guess derived from the message text. */
 export function describeVaultError(err: unknown): string {
   const { code, message } = extractVaultError(err);
-  return message === code ? code : `${code}: ${message}`;
+  if (message === code || !message) {
+    return VAULT_ERROR_MESSAGES[code] ?? code;
+  }
+  return `${code}: ${message}`;
 }
 
 export function vaultErrorCode(err: unknown): string {

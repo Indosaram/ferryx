@@ -55,6 +55,8 @@ export function VaultHolderBlock() {
             </option>
           ))}
         </select>
+      ) : !error ? (
+        <p className="text-[13px] text-muted-foreground">Loading...</p>
       ) : null}
       <p className="text-[13px] text-muted-foreground">
         {status?.hostId

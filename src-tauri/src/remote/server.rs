@@ -85,6 +85,8 @@ mod terminal_frames;
 mod terminal_socket;
 mod token_lifetime;
 mod vault_routes;
+#[cfg(test)]
+mod vault_routes_tests;
 mod workspace_boundaries;
 mod workspace_selection;
 mod workspace_state;
