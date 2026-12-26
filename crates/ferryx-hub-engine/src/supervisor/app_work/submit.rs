@@ -189,10 +189,8 @@ pub(super) async fn resolve_for_turn(
                     None => asked.is_some(),
                 },
                 question_id: question_id.as_deref(),
-                thread: origin
-                    .thread
-                    .as_ref()
-                    .map(|(chat, thread)| (chat.as_str(), thread.as_str())),
+                actor: Some(actor),
+                thread: None,
             };
             let Some(resolved) = resolve_project(
                 pool,

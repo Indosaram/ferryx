@@ -1000,6 +1000,60 @@ async fn a_question_answer_run_again_returns_the_goal_it_admitted() {
     assert_eq!(goals(&pool).await, 1);
 }
 
+/// A turn cut off after it marked its question answered and before it admitted the goal finishes
+/// that answer when it runs again, once, also when the channel no longer finds an open question
+/// for it. Another message, or the same id with another answer, stays refused.
+#[tokio::test]
+async fn a_question_answer_cut_off_before_admission_is_finished_once() {
+    let pool = many_project_pool().await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+
+    let asked = AppTurnGuard::begin(runtime.turns(), "req-cut1", "고쳐줘");
+    let outcome = tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(outcome["missing"], "project");
+    let question_id: String = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions WHERE owner_principal = ? AND status = 'open'",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // The first run got as far as marking the question answered.
+    let actor = APP_TURNS.actor(OWNER, "req-cut2", "1");
+    let answered = crate::supervisor::questions::answer_question(&pool, &actor, &question_id, "1")
+        .await
+        .unwrap()
+        .expect("option 1 answers the question");
+    assert_eq!(goals(&pool).await, 0);
+
+    for (request_id, answer) in [("req-cut3", "1"), ("req-cut2", "2")] {
+        let other =
+            AppTurnGuard::begin_for_question(runtime.turns(), request_id, answer, &question_id);
+        let refused = tools
+            .handle(app(Some(other.token()), submit()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_QUESTION_INVALID", "{request_id}");
+        assert_eq!(goals(&pool).await, 0);
+    }
+
+    for _ in 0..2 {
+        let again = AppTurnGuard::begin(runtime.turns(), "req-cut2", "1");
+        let admitted = tools
+            .handle(app(Some(again.token()), submit()))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+        assert_eq!(goals(&pool).await, 1);
+    }
+    assert_eq!(goal_target(&pool).await.0, answered.selected);
+}
+
 /// Silence (a turn without question_id) leaves the open question unchanged.
 #[tokio::test]
 async fn silence_leaves_question_open() {
