@@ -501,8 +501,8 @@ async fn a_request_past_its_window_is_given_up_aloud() {
     assert!(texts[0].contains("다시 보내 주세요"), "{texts:?}");
 }
 
-/// A failure is told with the work its message had already registered, at the first failure and when
-/// the hub gives up, and never asks for the message again.
+/// A failure is told with the work its message had already registered, at the first failure and
+/// when the hub gives up, and never asks for the message again.
 #[cfg(feature = "hub-slack")]
 #[tokio::test]
 async fn a_failed_request_names_the_work_it_registered() {

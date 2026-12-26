@@ -3776,8 +3776,8 @@ pub(crate) mod stub_tests {
     }
 
     /// A Telegram reply in words answers the question it replies to; after the supervisor offered
-    /// other choices a bare number starts nothing, while a reply to the question still does. A reply
-    /// to another message answers nothing, though the question is the newest post.
+    /// other choices a bare number starts nothing, while a reply to the question still does. A
+    /// reply to another message answers nothing, though the question is the newest post.
     #[tokio::test]
     async fn a_telegram_question_is_answered_in_words_or_by_reply_after_other_choices() {
         use crate::supervisor::system_work::tests::{goal_targets, two_host_pool, Submitting};
