@@ -51,7 +51,7 @@ export const VAULT_TTL_OPTIONS = [
 const DEFAULT_TTL = 900;
 
 const SELECT_CLASS =
-  "h-7 rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "h-7 min-w-0 max-w-full rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 /** How often the same agent may repeat an approved request before it asks again. */
 export const VAULT_REPEAT_OPTIONS = [5, 20, 100] as const;
