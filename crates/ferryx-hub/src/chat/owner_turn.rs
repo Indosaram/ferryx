@@ -742,7 +742,10 @@ async fn upload_tables(pool: &SqlitePool, session: &SessionKey, text: &str) {
     if tables.is_empty() {
         return;
     }
-    let asks = async { questions::asked_in(&mut pool.acquire().await?, text).await };
+    let asks = async {
+        let mut conn = pool.acquire().await?;
+        questions::asked_in(&mut conn, text).await
+    };
     let asks = asks
         .await
         .inspect_err(|error| tracing::warn!(%error, "the questions of a reply were not read"))
