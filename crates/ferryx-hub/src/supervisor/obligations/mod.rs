@@ -27,6 +27,8 @@ use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::time::{sleep_until, Instant};
 
+use super::transcript::HOLDING_PREFIX;
+
 mod lifecycle;
 #[cfg(test)]
 pub(crate) use lifecycle::run_again;
@@ -690,7 +692,7 @@ impl ObligationNotifier for AppTranscriptNotifier {
         }
         sqlx::query("INSERT INTO supervisor_app_transcript(role, text, evidence_json, request_id, created_at) VALUES('supervisor', ?, '[]', ?, ?)")
             .bind(text)
-            .bind(format!("holding:{}:{}:{}:{}", ob.adapter, ob.source_message_id, ob.reminded_count + 1, Utc::now().timestamp_millis()))
+            .bind(format!("{HOLDING_PREFIX}{}:{}:{}:{}", ob.adapter, ob.source_message_id, ob.reminded_count + 1, Utc::now().timestamp_millis()))
             .bind(Utc::now().timestamp_millis())
             .execute(&self.0)
             .await?;
@@ -724,7 +726,9 @@ impl ObligationNotifier for OwnerChatNotifier {
                     return Ok(false);
                 };
                 let mut conn = self.0.acquire().await?;
-                let id = crate::chat::reply::enqueue(&mut conn, &session, text, true).await?;
+                let asks = crate::chat::posts::STATUS_LINE;
+                let id = crate::chat::reply::enqueue_showing(&mut conn, &session, text, true, asks)
+                    .await?;
                 drop(conn);
                 if crate::chat::reply::post_queued(&self.0, id, &session)
                     .await
