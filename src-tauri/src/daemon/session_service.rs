@@ -37,7 +37,9 @@ mod session_metadata_events;
 mod session_metadata_forward;
 #[path = "session_metadata_provider.rs"]
 mod session_metadata_provider;
-pub(crate) use ferryx_daemon_client::daemon::session_service::SpawnOptions;
+pub use ferryx_daemon_client::daemon::session_service::{
+    PaneSpawnOptions, SpawnOptions, WithPaneEnv, WorktreeCustodyCallback,
+};
 pub(crate) use session_metadata_provider::AgentReportObservation;
 
 const SPAWN_REQUEST_TTL: Duration = Duration::from_secs(30);
@@ -187,8 +189,6 @@ mod layout_store_tests;
 #[path = "session_service_machine_tests.rs"]
 mod machine_tests;
 
-pub(crate) type WorktreeCustodyCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
-
 /// The managed account home a manual agent launch names (`AgentLaunch.account_id`). The
 /// account must exist and belong to the provider the launch command starts; a launch without
 /// an account keeps the default home. A refusal keeps the account's typed code. Account homes
@@ -231,28 +231,6 @@ async fn launch_account_pane(
         ..Default::default()
     })
 }
-
-/// Internal extension kept separate because wire callers construct SpawnOptions exhaustively.
-#[derive(Clone, Default)]
-pub(crate) struct PaneSpawnOptions {
-    pub account_id: Option<String>,
-    pub resolved_account_home: Option<crate::terminal::spawn_env::AccountHomeEnv>,
-    pub guard_snapshot_path: Option<PathBuf>,
-    pub git_shim_dir: Option<PathBuf>,
-    pub real_git_path: Option<PathBuf>,
-    pub git_hooks_dir: Option<PathBuf>,
-    pub attribution_bin: Option<PathBuf>,
-    pub on_worktree_spawn: Option<WorktreeCustodyCallback>,
-    pub on_worktree_exit: Option<WorktreeCustodyCallback>,
-}
-
-/// Pairs wire spawn options with the daemon's pane extension, which wire callers never build.
-pub(crate) trait WithPaneEnv: Sized {
-    fn with_pane_env(self, pane: PaneSpawnOptions) -> (Self, PaneSpawnOptions) {
-        (self, pane)
-    }
-}
-impl WithPaneEnv for SpawnOptions {}
 
 /// Names this daemon runtime in the pane custody ledger: its socket path, shared by every
 /// handover generation of one runtime and distinct for a development build.

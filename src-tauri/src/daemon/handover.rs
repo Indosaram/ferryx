@@ -1,6 +1,7 @@
 use crate::daemon::instance_lock::DaemonLockFiles;
 use crate::daemon::manifest::{HandoverManifest, HandoverRoute};
 use crate::terminal::TerminalService;
+pub use ferryx_daemon_client::daemon::handover::SupervisorLeaseHandover;
 pub(crate) use ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
 pub(crate) use ferryx_daemon_client::daemon::handover::HANDOVER_BUSY;
 use ferryx_foundation::runtime_paths::get_runtime_dir;
@@ -1345,15 +1346,6 @@ mod spawn_owner_tests {
 }
 
 type CommitCallbacks = Arc<Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>>;
-
-/// The supervisor lease client as the handover commit sees it (plan todo 9): frozen at the
-/// commit decision, its held lease written into the decision record for the successor.
-pub trait SupervisorLeaseHandover: Send + Sync {
-    /// Stops every further lease request and returns the held lease, `None` when not held.
-    fn freeze_for_handover(&self) -> Option<super::handover_transaction::SupervisorLeaseTransfer>;
-    /// The decision was not written: renewing resumes.
-    fn thaw_after_failed_handover(&self);
-}
 
 pub struct HandoverManager {
     status: Arc<RwLock<HandoverStatus>>,

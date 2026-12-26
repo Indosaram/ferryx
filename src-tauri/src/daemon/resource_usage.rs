@@ -1169,16 +1169,7 @@ pub fn parse_linux_loadavg(text: &str) -> Option<f32> {
     text.split_whitespace().next()?.parse::<f32>().ok()
 }
 
-/// macOS prints this as `{ sec = 1759..., usec = 0 } Thu Jan  1 ...`.
-pub fn parse_boottime_secs(text: &str) -> Option<u64> {
-    text.split("sec = ")
-        .nth(1)?
-        .split(',')
-        .next()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-}
+pub use ferryx_foundation::host_boot::parse_boottime_secs;
 
 pub fn parse_proc_uptime(text: &str) -> Option<u64> {
     text.split_whitespace()
