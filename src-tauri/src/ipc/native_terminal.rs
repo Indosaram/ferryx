@@ -1392,12 +1392,19 @@ async fn native_terminal_attach<R: Runtime>(
         if let Some(tuple) = attach_tuple.as_ref() {
             let served_epoch = attachment.epoch.to_string();
             let paired_epoch = if session_id.starts_with("daemon-session:") {
-                daemon_client
+                let descriptor = daemon_client
                     .paired_terminal_descriptor(session_id.clone())
                     .await
                     .ok()
-                    .flatten()
-                    .map(|descriptor| descriptor.target.daemon_epoch.0.to_string())
+                    .flatten();
+                // A banner click then finds this pane's window without asking the daemon.
+                if let (Some(descriptor), Some(actor)) = (
+                    &descriptor,
+                    app.try_state::<crate::notification::DesktopNotificationActor>(),
+                ) {
+                    actor.learn_paired_owner(&session_id, descriptor);
+                }
+                descriptor.map(|descriptor| descriptor.target.daemon_epoch.0.to_string())
             } else {
                 None
             };

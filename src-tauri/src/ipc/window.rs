@@ -707,6 +707,7 @@ pub fn apply_move<R: Runtime>(
     }
     for session_id in &plan.movable {
         registry.set_owner(session_id, target_label);
+        crate::window_registry::note_pane_shown(app, session_id);
     }
     let payload = WindowSessionsAdoptPayload {
         backend_session_ids: plan.movable.clone(),

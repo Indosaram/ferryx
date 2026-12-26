@@ -65,6 +65,15 @@ struct PairedOwner {
     session_id: String,
 }
 
+impl From<&crate::terminal::paired_daemon::Descriptor> for PairedOwner {
+    fn from(descriptor: &crate::terminal::paired_daemon::Descriptor) -> Self {
+        Self {
+            host_id: descriptor.host_id.clone(),
+            session_id: descriptor.target.session_id.clone(),
+        }
+    }
+}
+
 /// What the daemon said about a proxy id.
 #[derive(Debug)]
 enum OwnerLookup {
@@ -78,8 +87,8 @@ enum OwnerLookup {
 #[derive(Debug)]
 enum PairedAnswer {
     Owner(String, OwnerLookup),
-    /// The owners a banner click waited for have all been answered before this.
-    Clicked(NavigationTarget),
+    /// The owners the banner click of this number waited for have all been answered before this.
+    Clicked(u64, NavigationTarget),
 }
 
 /// What a lookup's answer settles.
@@ -146,6 +155,18 @@ impl PairedOwners {
         }
         self.held.insert(proxy_id.clone(), vec![event]);
         RoutedEvent::Held(Some(proxy_id))
+    }
+
+    /// Whether to look up the owner of a pane a window shows. Its events wait for the answer.
+    fn begin_lookup(&mut self, proxy_id: &str) -> bool {
+        if self.known_owner(proxy_id).is_some()
+            || self.retrying.contains(proxy_id)
+            || self.held.contains_key(proxy_id)
+        {
+            return false;
+        }
+        self.held.insert(proxy_id.to_string(), Vec::new());
+        true
     }
 
     /// Takes a lookup's answer. A click and an event may look the same proxy id up at once.
@@ -266,6 +287,8 @@ enum ActorCmd {
     },
     SyncBrowserApprovals(Vec<BrowserApprovalAlert>),
     HandleOsClick(NavigationTarget),
+    /// A window shows this paired pane; its owner, when the caller knows it.
+    PairedPaneShown(String, Option<PairedOwner>),
     IngestRemoteEvent(DaemonRemoteEvent),
     IngestPanelFallback(serde_json::Value),
     ResyncPresence {
@@ -534,6 +557,26 @@ impl DesktopNotificationActor {
         let _ = self.tx.send(ActorCmd::HandleOsClick(target));
     }
 
+    /// Tells that a window shows the pane of `proxy_id`: its owner is asked for now, so that a
+    /// banner click finds the window without the daemon.
+    pub fn paired_pane_shown(&self, proxy_id: &str) {
+        let _ = self
+            .tx
+            .send(ActorCmd::PairedPaneShown(proxy_id.to_string(), None));
+    }
+
+    /// Tells whose session the pane of `proxy_id` is, as the daemon described it at the attach.
+    pub fn learn_paired_owner(
+        &self,
+        proxy_id: &str,
+        descriptor: &crate::terminal::paired_daemon::Descriptor,
+    ) {
+        let _ = self.tx.send(ActorCmd::PairedPaneShown(
+            proxy_id.to_string(),
+            Some(descriptor.into()),
+        ));
+    }
+
     pub fn ingest_remote_event(&self, event: DaemonRemoteEvent) {
         let _ = self.tx.send(ActorCmd::IngestRemoteEvent(event));
     }
@@ -639,6 +682,8 @@ async fn run_actor_loop<R: Runtime>(
     let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
     let mut paired_owners = PairedOwners::default();
     let (owner_tx, mut owner_rx) = mpsc::unbounded_channel::<PairedAnswer>();
+    // Counts banner clicks: one that waited for an owner gives way to a later one.
+    let mut last_click = 0_u64;
     let mut active_browser_approvals: HashSet<String> = HashSet::new();
     let mut next_deadline_ms: Option<u64> = None;
 
@@ -877,8 +922,10 @@ async fn run_actor_loop<R: Runtime>(
                             ));
                         }
                     }
-                    PairedAnswer::Clicked(target) => {
-                        navigate_to_target(&app, &paired_owners, target);
+                    PairedAnswer::Clicked(click, target) => {
+                        if click == last_click {
+                            navigate_to_target(&app, &paired_owners, target);
+                        }
                     }
                 }
             }
@@ -1038,6 +1085,7 @@ async fn run_actor_loop<R: Runtime>(
                         active_browser_approvals = current_ids;
                     }
                     ActorCmd::HandleOsClick(target) => {
+                        last_click += 1;
                         if let Some(key) = attention_key_for_navigation(&target, &kernel) {
                             effects_to_run = kernel.apply(
                                 AttentionInput::Action(AttentionAction::Acknowledge { key }),
@@ -1049,8 +1097,9 @@ async fn run_actor_loop<R: Runtime>(
                             .map(|registry| paired_owners.unknown_panes_for(&target, &registry))
                             .unwrap_or_default();
                         match daemon_client.clone().filter(|_| !unknown.is_empty()) {
-                            // A pane that has raised no alert yet: ask whose it is first.
+                            // The daemon has not said yet whose these panes are: ask first.
                             Some(client) => {
+                                let click = last_click;
                                 let owner_tx = owner_tx.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let lookups = unknown.into_iter().map(|proxy_id| async {
@@ -1059,10 +1108,28 @@ async fn run_actor_loop<R: Runtime>(
                                             owner_tx.send(PairedAnswer::Owner(proxy_id, lookup));
                                     });
                                     futures_util::future::join_all(lookups).await;
-                                    let _ = owner_tx.send(PairedAnswer::Clicked(target));
+                                    let _ = owner_tx.send(PairedAnswer::Clicked(click, target));
                                 });
                             }
                             None => navigate_to_target(&app, &paired_owners, target),
+                        }
+                    }
+                    ActorCmd::PairedPaneShown(proxy_id, Some(owner)) => {
+                        ingest_paired_owner(
+                            &mut kernel,
+                            &mut session_meta,
+                            &mut paired_owners,
+                            &proxy_id,
+                            OwnerLookup::Found(owner),
+                            t,
+                            &mut effects_to_run,
+                        );
+                    }
+                    ActorCmd::PairedPaneShown(proxy_id, None) => {
+                        if let Some(client) = daemon_client.clone() {
+                            if paired_owners.begin_lookup(&proxy_id) {
+                                spawn_owner_lookup(client, proxy_id, owner_tx.clone());
+                            }
                         }
                     }
                     ActorCmd::IngestRemoteEvent(event) => {
@@ -1080,12 +1147,7 @@ async fn run_actor_loop<R: Runtime>(
                                 // A daemon that does not answer holds only this pane's events.
                                 if let Some((proxy_id, client)) = look_up.zip(daemon_client.clone())
                                 {
-                                    let owner_tx = owner_tx.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        let lookup = look_up_paired_owner(&client, &proxy_id).await;
-                                        let _ =
-                                            owner_tx.send(PairedAnswer::Owner(proxy_id, lookup));
-                                    });
+                                    spawn_owner_lookup(client, proxy_id, owner_tx.clone());
                                 }
                             }
                         }
@@ -1621,10 +1683,7 @@ async fn forward_prompt_response(
 async fn look_up_paired_owner(client: &DaemonClient, proxy_id: &str) -> OwnerLookup {
     let lookup = client.paired_terminal_descriptor(proxy_id.to_string());
     match tokio::time::timeout(PAIRED_OWNER_TIMEOUT, lookup).await {
-        Ok(Ok(Some(descriptor))) => OwnerLookup::Found(PairedOwner {
-            host_id: descriptor.host_id,
-            session_id: descriptor.target.session_id,
-        }),
+        Ok(Ok(Some(descriptor))) => OwnerLookup::Found((&descriptor).into()),
         Ok(Ok(None)) => OwnerLookup::Unknown,
         Ok(Err(error)) => {
             tracing::debug!(code = %error.code, "paired pane's session lookup failed");
@@ -1638,6 +1697,18 @@ async fn look_up_paired_owner(client: &DaemonClient, proxy_id: &str) -> OwnerLoo
             OwnerLookup::Unanswered
         }
     }
+}
+
+/// Looks a proxy id's owner up without holding the actor.
+fn spawn_owner_lookup(
+    client: Arc<DaemonClient>,
+    proxy_id: String,
+    owner_tx: mpsc::UnboundedSender<PairedAnswer>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let lookup = look_up_paired_owner(&client, &proxy_id).await;
+        let _ = owner_tx.send(PairedAnswer::Owner(proxy_id, lookup));
+    });
 }
 
 /// Repeats a lookup the daemon did not answer until it does, or until the actor is gone.
@@ -3117,16 +3188,37 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_click_finds_the_window_of_a_pane_that_raised_no_alert_yet() {
+    fn paired_descriptor(proxy_id: &str) -> crate::terminal::paired_daemon::Descriptor {
+        let epoch = crate::scoped_contracts::Epoch(1);
+        crate::terminal::paired_daemon::Descriptor {
+            host_id: "omarchy".into(),
+            generation: epoch,
+            target: crate::remote::machine_protocol::RemoteTerminalTarget {
+                machine_id: "machine-1".into(),
+                daemon_epoch: epoch,
+                session_id: proxy_id.replace("daemon-session:p", "owner-"),
+            },
+            after_sequence: None,
+        }
+    }
+
+    /// A daemon that names the owner of every paired pane. Each lookup is reported with a sender,
+    /// and its answer waits until that sender is used or dropped.
+    #[cfg(unix)]
+    fn paired_daemon(
+        socket: &std::path::Path,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<(String, oneshot::Sender<()>)>,
+    ) {
         use crate::daemon::protocol::DaemonResponse;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let dir = tempfile::TempDir::new().unwrap();
-        let socket = dir.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let (lookup_tx, lookups) = mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let lookup_tx = lookup_tx.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut lines = BufReader::new(reader).lines();
@@ -3143,21 +3235,12 @@ mod tests {
                                 ]
                             }),
                             Ok(DaemonRequest::PairedTerminalDescriptor { session_id }) => {
-                                let epoch = crate::scoped_contracts::Epoch(1);
-                                let target =
-                                    crate::remote::machine_protocol::RemoteTerminalTarget {
-                                        machine_id: "machine-1".into(),
-                                        daemon_epoch: epoch,
-                                        session_id: session_id
-                                            .replace("daemon-session:p", "owner-"),
-                                    };
+                                let descriptor = Some(paired_descriptor(&session_id));
+                                let (answer, answered) = oneshot::channel();
+                                let _ = lookup_tx.send((session_id, answer));
+                                let _ = answered.await;
                                 serde_json::to_value(DaemonResponse::PairedTerminalDescriptorOk {
-                                    descriptor: Some(crate::terminal::paired_daemon::Descriptor {
-                                        host_id: "omarchy".into(),
-                                        generation: epoch,
-                                        target,
-                                        after_sequence: None,
-                                    }),
+                                    descriptor,
                                 })
                                 .unwrap()
                             }
@@ -3171,17 +3254,23 @@ mod tests {
                 });
             }
         });
+        (server, lookups)
+    }
 
+    /// An app with the windows "main", focused last, and "ws-test", and the windows clicks open.
+    #[cfg(unix)]
+    fn two_windows() -> (
+        tauri::App<tauri::test::MockRuntime>,
+        mpsc::UnboundedReceiver<&'static str>,
+    ) {
         let registry = crate::window_registry::WindowRegistry::default();
-        registry.set_owner("daemon-session:p1", "ws-test");
-        registry.set_owner("daemon-session:p2", "main");
         registry.note_focused("main");
         let queue = crate::window_registry::AttentionNavigationQueue::default();
         let app = tauri::test::mock_builder()
             .manage(registry)
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        let (navigated_tx, mut navigated) = mpsc::unbounded_channel();
+        let (navigated_tx, navigated) = mpsc::unbounded_channel();
         for label in ["main", "ws-test"] {
             queue.mark_ready(label);
             let window =
@@ -3197,6 +3286,36 @@ mod tests {
             );
         }
         app.manage(queue);
+        (app, navigated)
+    }
+
+    #[cfg(unix)]
+    async fn next<T>(events: &mut mpsc::UnboundedReceiver<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event arrives")
+            .expect("the channel is open")
+    }
+
+    #[cfg(unix)]
+    fn session_click(host_id: &str, session_id: &str) -> NavigationTarget {
+        NavigationTarget::Session {
+            host_id: host_id.into(),
+            backend_session_id: session_id.into(),
+            workspace_hint: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_click_finds_the_window_of_a_pane_that_raised_no_alert_yet() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let (server, lookups) = paired_daemon(&socket);
+        drop(lookups);
+        let (app, mut navigated) = two_windows();
+        crate::window_registry::record_owner(app.handle(), "daemon-session:p1", "ws-test");
+        crate::window_registry::record_owner(app.handle(), "daemon-session:p2", "main");
         let actor = DesktopNotificationActor::start_with_paths(
             app.handle().clone(),
             Some(Arc::new(DaemonClient::new_with_socket(socket))),
@@ -3205,15 +3324,94 @@ mod tests {
             None,
         );
 
-        actor.handle_os_click(NavigationTarget::Session {
-            host_id: "omarchy".into(),
-            backend_session_id: "owner-1".into(),
-            workspace_hint: None,
+        actor.handle_os_click(session_click("omarchy", "owner-1"));
+        assert_eq!(next(&mut navigated).await, "ws-test");
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pane_is_looked_up_when_a_window_shows_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let (server, mut lookups) = paired_daemon(&socket);
+        let (app, _navigated) = two_windows();
+        app.manage(DesktopNotificationActor::start_with_paths(
+            app.handle().clone(),
+            Some(Arc::new(DaemonClient::new_with_socket(socket))),
+            Arc::new(NotificationActivations::new()),
+            None,
+            None,
+        ));
+
+        crate::window_registry::record_viewer(app.handle(), "daemon-session:p1", "ws-test");
+        assert_eq!(next(&mut lookups).await.0, "daemon-session:p1");
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_click_on_an_attached_pane_needs_no_answer_from_the_daemon() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        // Connections are queued by the listener and never answered.
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (app, mut navigated) = two_windows();
+        let actor = DesktopNotificationActor::start_with_paths(
+            app.handle().clone(),
+            Some(Arc::new(DaemonClient::new_with_socket(socket))),
+            Arc::new(NotificationActivations::new()),
+            None,
+            None,
+        );
+        app.manage(actor.clone());
+
+        actor.learn_paired_owner("daemon-session:p1", &paired_descriptor("daemon-session:p1"));
+        crate::window_registry::record_viewer(app.handle(), "daemon-session:p1", "ws-test");
+        actor.handle_os_click(session_click("omarchy", "owner-1"));
+        assert_eq!(next(&mut navigated).await, "ws-test");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_click_that_waited_for_an_owner_does_not_undo_a_later_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let (server, mut lookups) = paired_daemon(&socket);
+        let settings_path = dir.path().join("notification-settings.json");
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings_store::save_settings_to_path(&settings_path, &settings).unwrap();
+        let (app, mut navigated) = two_windows();
+        crate::window_registry::record_owner(app.handle(), "daemon-session:p1", "ws-test");
+        crate::window_registry::record_owner(app.handle(), "local-1", "main");
+        let (filed_tx, mut filed) = mpsc::unbounded_channel();
+        app.listen(ATTENTION_SNAPSHOT_UPDATED_EVENT, move |event| {
+            let snapshot: AttentionSnapshot = serde_json::from_str(event.payload()).unwrap();
+            if !snapshot.items.is_empty() {
+                let _ = filed_tx.send(());
+            }
         });
-        let label = tokio::time::timeout(Duration::from_secs(10), navigated.recv())
-            .await
-            .expect("the click navigates");
-        assert_eq!(label, Some("ws-test"));
+        let actor = DesktopNotificationActor::start_with_paths(
+            app.handle().clone(),
+            Some(Arc::new(DaemonClient::new_with_socket(socket))),
+            Arc::new(NotificationActivations::new()),
+            Some(settings_path),
+            None,
+        );
+
+        actor.ingest_remote_event(numbered_bell(1));
+        let _bell_lookup = next(&mut lookups).await;
+        actor.handle_os_click(session_click("omarchy", "owner-1"));
+        let (_, answer_click) = next(&mut lookups).await;
+        actor.handle_os_click(session_click("local", "local-1"));
+        assert_eq!(next(&mut navigated).await, "main");
+
+        // The first click's lookup also files the held bell, which tells that it was answered.
+        let _ = answer_click.send(());
+        next(&mut filed).await;
+        actor.handle_os_click(session_click("local", "local-1"));
+        assert_eq!(next(&mut navigated).await, "main");
         server.abort();
     }
 

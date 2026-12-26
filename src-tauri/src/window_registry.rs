@@ -265,6 +265,18 @@ pub fn record_viewer<R: Runtime>(app: &AppHandle<R>, session_id: &str, window_la
     if let Some(registry) = app.try_state::<WindowRegistry>() {
         registry.add_viewer(session_id, window_label);
     }
+    note_pane_shown(app, session_id);
+}
+
+/// Has the owner of a paired pane looked up as soon as a window has the pane, so a banner click
+/// finds that window.
+pub fn note_pane_shown<R: Runtime>(app: &AppHandle<R>, session_id: &str) {
+    if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
+        return;
+    }
+    if let Some(actor) = app.try_state::<crate::notification::DesktopNotificationActor>() {
+        actor.paired_pane_shown(session_id);
+    }
 }
 
 /// Removes `window_label` from the viewers of `session_id` when the registry is managed.
