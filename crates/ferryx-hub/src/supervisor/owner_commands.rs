@@ -295,14 +295,6 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
             .failed
             .push(format!("{unsettled} turn(s) are still ending"));
     }
-    // The question a stopped turn was answering is the owner's again once that turn is settled, and
-    // the reply to the stop shows it ([`with_question`]).
-    let unsettled = crate::chat::turns::settled(turns, SETTLE_WAIT).await;
-    if unsettled > 0 {
-        outcome
-            .failed
-            .push(format!("{unsettled} turn(s) are still ending"));
-    }
     Ok(outcome)
 }
 
