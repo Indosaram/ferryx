@@ -1353,7 +1353,10 @@ mod tests {
         }
         let given = hub_model_for(&pool, "claude", &[], model("claude-opus-5-5"));
         assert_eq!(given.await.unwrap(), model("claude-opus-5-5"));
-        assert_eq!(hub_model_for(&pool, "agy", &listed, None).await.unwrap(), None);
+        assert_eq!(
+            hub_model_for(&pool, "agy", &listed, None).await.unwrap(),
+            None
+        );
         let told: Vec<String> =
             sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'hub-model:') > 0")
                 .fetch_all(&pool)

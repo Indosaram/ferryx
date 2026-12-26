@@ -1172,7 +1172,9 @@ mod tests {
         assert_eq!(input.matches("run-1234").count(), 1, "{input}");
         // The shipped agents are registered from a folder fap is told to read.
         let folders = std::fs::read_to_string(dir.join("drivers")).expect("drivers");
-        let shipped = std::env::split_paths(folders.trim()).last().expect("folder");
+        let shipped = std::env::split_paths(folders.trim())
+            .last()
+            .expect("folder");
         for (name, spec) in DRIVERS {
             let spec: Value = serde_json::from_str(spec).expect("spec");
             assert_eq!(*name, format!("{}.json", spec["id"].as_str().expect("id")));
