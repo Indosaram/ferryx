@@ -1782,8 +1782,8 @@ mod tests {
 
     /// Signing out while a pass is still pairing: a row the pass already claimed goes, and a
     /// machine the host accepted afterwards is refused instead of stored. A pairing the user asks
-    /// for is not tied to the account session. The supervisor link's grant for the saved session is,
-    /// also when the sign-out came before its request.
+    /// for is not tied to the account session. The supervisor link's grant for the saved session
+    /// is, also when the sign-out came before its request.
     #[tokio::test]
     async fn a_pass_that_outlives_its_session_stores_nothing() {
         use axum::{routing::get, routing::post, Json};
@@ -1953,8 +1953,12 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let account = origin.clone();
         let sign_in = move |token: &str| {
-            crate::account::enroll_client::save_account_session_at(&session_file, &account, token)
-                .unwrap();
+            ferryx_remote_core::enroll_client::save_account_session_at(
+                &session_file,
+                &account,
+                token,
+            )
+            .unwrap();
         };
         sign_in("old-session");
         let list = axum::routing::get(move |headers: axum::http::HeaderMap| {
