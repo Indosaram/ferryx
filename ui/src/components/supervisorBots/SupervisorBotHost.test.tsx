@@ -174,21 +174,22 @@ it("opens the latest thread when the owner returns to a bot this computer stands
   transport.state.threads = [...transport.state.threads].sort((a, b) => a.threadId.localeCompare(b.threadId));
   const chat = createSupervisorChatClient(transport);
   const { sourcesFor } = sources(() => Promise.resolve(quiet));
-  const hubOf = (holderMachineId: string) => ({
+  // Null: this computer holds the bot, and its hub names no holder.
+  const hubOf = (holderMachineId: string | null) => ({
     ...EMPTY_SNAPSHOT,
     hub: {
       available: true,
       running: false,
-      role: "standby" as const,
+      role: holderMachineId ? ("standby" as const) : ("holder" as const),
       holderMachineId,
       holderLabel: holderMachineId,
       holderPaired: true,
       holderPairing: "paired" as const,
-      holderView: { reachedAtMs: 1, error: null },
+      holderView: holderMachineId ? { reachedAtMs: 1, error: null } : undefined,
     },
   });
   let shownStore = createSupervisorStore("work");
-  const standby = (holderMachineId: string) => (botId: string) => {
+  const sourcesNaming = (holderMachineId: string | null) => (botId: string) => {
     const store = createSupervisorStore(botId);
     shownStore = store;
     const load = async () => {
@@ -197,12 +198,12 @@ it("opens the latest thread when the owner returns to a bot this computer stands
     };
     return { ...sourcesFor(botId), store, load, chatClient: { ...chat, botId } } as DesktopBotSources;
   };
-  const setup = (machineId: string) => {
+  const setup = (machineId: string, named: string | null = machineId) => {
     const { bots, ...view } = twoBots();
     const work = botFixture({ id: "work", holder: { machineId, label: machineId }, hostedBy: ["mac", machineId], hostedHere: true });
-    return { directory: fakeDirectory({ ...view, bots: [bots[0]!, work] }).directory, sourcesFor: standby(machineId) };
+    return { directory: fakeDirectory({ ...view, bots: [bots[0]!, work] }).directory, sourcesFor: sourcesNaming(named) };
   };
-  const hosts = { box: setup("box"), nas: setup("nas") };
+  const hosts = { box: setup("box"), nas: setup("nas"), takenOver: setup("nas", null) };
   const host = (holder: keyof typeof hosts) => <SupervisorBotHost onFocusSession={vi.fn()} {...hosts[holder]} />;
   const picker = () => screen.getByTestId("chat-thread-picker");
   const openOlder = async () => {
@@ -227,5 +228,13 @@ it("opens the latest thread when the owner returns to a bot this computer stands
   const surface = picker();
   act(() => shownStore.publish(hubOf("tower")));
   await waitFor(() => expect(picker()).not.toBe(surface));
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
+
+  // This computer takes the bot over while the bot list still says the previous holder.
+  view.rerender(<div />);
+  view.rerender(host("nas"));
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
+  view.rerender(<div />);
+  view.rerender(host("takenOver"));
   await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
 });

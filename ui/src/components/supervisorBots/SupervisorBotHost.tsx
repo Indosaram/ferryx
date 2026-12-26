@@ -57,7 +57,7 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
   // Hosted here or held by another machine: there is a supervisor to show.
   if (!idle) {
     return (
-      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={bot.holder?.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
+      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={bot.holder?.machineId} hereId={view.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
     );
   }
   return (
@@ -81,6 +81,7 @@ function BotPanel({
   botName,
   heldBy,
   holderId,
+  hereId,
   sourcesFor,
   switcher,
   panel,
@@ -89,6 +90,7 @@ function BotPanel({
   botName: string;
   heldBy: string | null;
   holderId: string | undefined;
+  hereId: string | null;
   sourcesFor: typeof desktopBotSources;
   switcher: SupervisorPanelHostProps['switcher'];
   panel: SupervisorPanelHostProps;
@@ -97,5 +99,5 @@ function BotPanel({
   const visible = useRef(true);
   visible.current = useContext(SidebarSupervisorVisibilityContext);
   const sources = useMemo(() => sourcesFor(botId, botName, heldBy, () => visible.current), [sourcesFor, botId, botName, heldBy]);
-  return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy, holderId }} switcher={switcher} />;
+  return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy, holderId, hereId }} switcher={switcher} />;
 }
