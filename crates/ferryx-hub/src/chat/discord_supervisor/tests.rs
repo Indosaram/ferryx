@@ -9,8 +9,9 @@ use sqlx::SqlitePool;
 
 use super::*;
 use crate::agent_control::{AgentOp, RecordingControl};
-use crate::chat::owner_turn::ENGINE_UNAVAILABLE_NOTICE;
+use crate::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION};
 use crate::chat::router::{Outbound, ProfileRouter};
+use crate::supervisor::obligations::{run_again, take_due};
 use crate::supervisor::system_work::tests::{
     goal_targets, open_questions, owner_pool, two_host_pool, Submitting, OWNER,
 };
@@ -439,6 +440,17 @@ impl Dm<'_> {
         run(self.pool, &inbound, facts, &profiles, engine).await;
     }
 
+    /// The hub runs the one request that waits for another run, once its wait is over.
+    async fn run_again(&self) {
+        let later = chrono::Utc::now() + chrono::Duration::minutes(2);
+        let mut due = take_due(self.pool, later).await.unwrap();
+        assert_eq!(due.len(), 1);
+        let control = Arc::new(RecordingControl::default());
+        let again = run_again(self.pool, control, due.remove(0));
+        let again = crate::chat::reply::with_transport(Arc::new(Posted::default()), again);
+        TEST_CONVERSATION.scope(self.engine.clone(), again).await;
+    }
+
     /// The owner asks for work that names no project; `question_message` carries the question.
     async fn ask(&self, message_id: &str, question_message: &str) {
         self.say(message_id, "고쳐줘", None).await;
@@ -455,8 +467,8 @@ impl Dm<'_> {
 }
 
 /// In a Discord channel a number answers the newest open question, a project first and its host
-/// next, also after a cut-off run of the same message, and a reply to an earlier question's message
-/// answers that one.
+/// next, also when the hub runs a cut-off message again, and a reply to an earlier question's
+/// message answers that one.
 #[tokio::test]
 async fn a_number_or_a_reply_answers_the_channels_question() {
     let pool = two_host_pool().await;
@@ -472,7 +484,10 @@ async fn a_number_or_a_reply_answers_the_channels_question() {
     engine.cut.store(true, Ordering::SeqCst);
     dm.say("a1", "1", None).await;
     assert_eq!(open_questions(&pool, "host").await, 0, "nobody read it");
+    // Discord delivering the message again runs nothing: the stored request runs by itself.
     dm.say("a1", "1", None).await;
+    assert_eq!(open_questions(&pool, "host").await, 0);
+    dm.run_again().await;
     assert_eq!(open_questions(&pool, "host").await, 1);
     dm.say("a2", "2", None).await;
     let ferryx = ("ferryx".to_owned(), "host-b".to_owned());

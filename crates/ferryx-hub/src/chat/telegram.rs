@@ -2638,7 +2638,7 @@ pub(crate) mod stub_tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use super::super::owner_turn::{Conversation, ENGINE_UNAVAILABLE_NOTICE};
+    use super::super::owner_turn::{Conversation, ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION};
     use super::*;
     use crate::agent_control::{AgentOp, RecordingControl};
     use crate::chat::work_tools::ChatWorkTools;
@@ -3108,11 +3108,15 @@ pub(crate) mod stub_tests {
         )])
         .await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        let update = parsed(&private(1, OWNER_ID, 5, "status?"));
         let handled = with_test_api(base, TOKEN.into(), async {
-            telegram
-                .handle_update(parsed(&private(1, OWNER_ID, 5, "status?")))
-                .await
-                .unwrap()
+            let Accepted::Turn(queued) = telegram.accept(update).await.unwrap() else {
+                panic!("an owner message waits for its turn");
+            };
+            // The turn, which shows typing of its own, has not started.
+            let typing = calls_of(&calls, "sendChatAction").len();
+            assert_eq!(typing, 1, "the typing action stands in");
+            telegram.run(queued).await
         })
         .await;
         assert_eq!(handled, Handled::Conversed { posted: true });
@@ -3120,11 +3124,6 @@ pub(crate) mod stub_tests {
         assert_eq!(reactions.len(), 1, "{reactions:?}");
         assert_eq!(reactions[0]["message_id"], 5);
         assert_eq!(reactions[0]["reaction"][0]["emoji"], READ_RECEIPT_EMOJI);
-        assert_eq!(
-            calls_of(&calls, "sendChatAction").len(),
-            1,
-            "the typing action stands in"
-        );
         assert_eq!(
             count(&pool, "SELECT COUNT(*) FROM owner_answer_obligations WHERE adapter = 'telegram' AND answered_at IS NOT NULL").await,
             1
@@ -3658,7 +3657,7 @@ pub(crate) mod stub_tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let expected = ("telegram", "telegram:4242:80", Some(bound), OWNER);
+        let expected = ("telegram", "telegram:4242:123456:80", Some(bound), OWNER);
         assert_eq!(
             (
                 admitted.0.as_str(),
@@ -3672,7 +3671,7 @@ pub(crate) mod stub_tests {
 
     /// The owner answers a project on two hosts with a number and the host question with the next
     /// one, from the chat alone. A turn cut off after it asked for the host leaves no host question.
-    /// The same message asks it once more, and a reply to the project question then picks a host.
+    /// The hub's next run of it asks once more, and a reply to the project question then picks one.
     /// The app's own open question is neither answered nor closed by any of it.
     #[tokio::test]
     async fn a_telegram_project_and_its_host_are_picked_by_number_in_that_chat_only() {
@@ -3733,7 +3732,15 @@ pub(crate) mod stub_tests {
             engine.cut.store(true, std::sync::atomic::Ordering::SeqCst);
             say(private(3, OWNER_ID, 82, "1")).await;
             assert_eq!(open_questions(&pool, "host").await, 0, "nobody read it");
+            // Delivered again, the message runs nothing: the stored request runs by itself.
             say(private(4, OWNER_ID, 82, "1")).await;
+            assert_eq!(open_questions(&pool, "host").await, 0);
+            let later = chrono::Utc::now() + chrono::Duration::minutes(2);
+            let mut due = obligations::take_due(&pool, later).await.unwrap();
+            assert_eq!(due.len(), 1);
+            let control = Arc::new(RecordingControl::default());
+            let again = obligations::run_again(&pool, control, due.remove(0));
+            TEST_CONVERSATION.scope(engine.clone(), again).await;
             assert_eq!(open_questions(&pool, "host").await, 1);
             assert!(goal_targets(&pool).await.is_empty());
 
@@ -4345,9 +4352,15 @@ pub(crate) mod stub_tests {
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
         let update = parse_update(&private(1, OWNER_ID, 5, "status?"), "654321").unwrap();
-        with_test_api(base, TOKEN.into(), telegram.handle_update(update))
-            .await
-            .unwrap();
+        with_test_api(base, TOKEN.into(), async {
+            let Accepted::Turn(queued) = telegram.accept(update).await.unwrap() else {
+                panic!("an owner message waits for its turn");
+            };
+            // The turn, which shows typing of its own, has not started.
+            assert!(calls_of(&calls, "sendChatAction").is_empty());
+            telegram.run(queued).await;
+        })
+        .await;
         let source: String =
             sqlx::query_scalar("SELECT source_message_id FROM owner_answer_obligations")
                 .fetch_one(&pool)
@@ -4355,18 +4368,18 @@ pub(crate) mod stub_tests {
                 .unwrap();
         assert_eq!(source, "telegram:4242:654321:5");
         assert!(calls_of(&calls, "setMessageReaction").is_empty());
-        assert!(calls_of(&calls, "sendChatAction").is_empty());
     }
 
     /// A request of an earlier bot runs again under a new one without a read receipt: its
-    /// message number may name another message of the new bot's chat.
+    /// message number may name another message of the new bot's chat. A message the new bot gets
+    /// has its receipt.
     #[tokio::test]
     async fn a_request_of_an_earlier_bot_puts_no_receipt_on_the_new_bots_message() {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
         with_test_api(base, TOKEN.into(), async {
-            for (message_id, bot) in [(5, "654321"), (6, ""), (7, "123456")] {
+            for (message_id, bot) in [(5, "654321"), (6, "")] {
                 let message = OwnerText {
                     chat: OWNER_ID.to_string(),
                     message_id,
@@ -4379,6 +4392,8 @@ pub(crate) mod stub_tests {
                 let handled = converse(&telegram, &message).await;
                 assert_eq!(handled, Handled::Conversed { posted: true });
             }
+            let own = parsed(&private(1, OWNER_ID, 7, "anything new?"));
+            telegram.handle_update(own).await.unwrap();
         })
         .await;
         let receipts: Vec<Value> = calls_of(&calls, "setMessageReaction")
@@ -4386,7 +4401,6 @@ pub(crate) mod stub_tests {
             .map(|call| call["message_id"].clone())
             .collect();
         assert_eq!(receipts, [json!(7)]);
-        assert!(calls_of(&calls, "sendChatAction").is_empty());
     }
 
     #[tokio::test]
