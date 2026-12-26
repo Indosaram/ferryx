@@ -919,6 +919,156 @@ async fn a_no_reply_answer_stores_and_shows_nothing_and_a_retry_runs_no_second_t
     );
 }
 
+/// How a [`SubmittingApp`] turn ends.
+#[derive(Clone, Copy, PartialEq)]
+enum AppTurnEnd {
+    /// With what the hub said to the submit.
+    Answered,
+    Failed,
+    /// It works on until it is stopped.
+    Stopped,
+}
+
+/// An app turn whose model submits work.
+struct SubmittingApp {
+    tools: crate::supervisor::app_work::AppWorkTools,
+    request: ConverseInput,
+    end: AppTurnEnd,
+    submitted: Notify,
+}
+
+#[async_trait]
+impl AppConversation for SubmittingApp {
+    async fn converse(
+        &self,
+        scope: &ConversationScope,
+        _: &str,
+    ) -> Result<String, SupervisorFault> {
+        use crate::supervisor::app_work::AppTurnGuard;
+        use crate::supervisor::work_call::{
+            WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
+        };
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let request_id = self.request.request_id.as_str();
+        let turn = AppTurnGuard::begin(runtime.turns(), request_id, &self.request.text);
+        let submit = WorkToolRequest {
+            engine_corrects: false,
+            request_id: "app-submit".into(),
+            scope: scope.clone(),
+            turn: Some(turn.token()),
+            call: WorkToolCall::Submit {
+                title: "Write notes.txt".into(),
+                requirements: vec![
+                    "notes.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            },
+        };
+        let done = self.tools.handle(submit).await.unwrap();
+        self.submitted.notify_one();
+        if self.end == AppTurnEnd::Answered {
+            return Ok(done["detail"].as_str().unwrap().to_owned());
+        }
+        if self.end == AppTurnEnd::Stopped {
+            let stop = crate::chat::turns::cancelled(&format!("app:{request_id}"));
+            let mut stop = stop.expect("the turn is registered");
+            stop.wait_for(|stop| *stop).await.expect("a stop");
+        }
+        Err(SupervisorFault::provider("the turn was stopped"))
+    }
+}
+
+/// "Stop everything" while the app works on an answer shows the question it was for, open again;
+/// so does the notice in place of a turn that failed before the stop and would have run again.
+/// After "resume" the same number answers it.
+#[tokio::test]
+async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
+    use crate::supervisor::app_work::AppWorkTools;
+    use crate::supervisor::system_work::tests::{open_questions, two_host_pool};
+    for end in [AppTurnEnd::Stopped, AppTurnEnd::Failed] {
+        let stop = end == AppTurnEnd::Stopped;
+        let pool = two_host_pool().await;
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let app = |text: &str, request_id: &str, end| SubmittingApp {
+            tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+            request: input(text, request_id),
+            end,
+            submitted: Notify::new(),
+        };
+        let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+        converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+        let question: String = sqlx::query_scalar("SELECT question_id FROM supervisor_questions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let answer = app("1", "req-answer", end);
+        let quiet = FakeEngine::replying("noted");
+        let stopping = input("stop everything", "req-stop");
+        let (ended, stopped) =
+            tokio::join!(converse_at(&pool, &answer, &answer.request, 2), async {
+                answer.submitted.notified().await;
+                if stop {
+                    assert_eq!(open_questions(&pool, "host").await, 1);
+                    return converse_at(&pool, &quiet, &stopping, 3).await.unwrap();
+                }
+                Value::Null
+            });
+        ended.unwrap_err();
+        let said = if stop {
+            stopped
+        } else {
+            let elsewhere = crate::supervisor::owner_commands::handle(&pool, "stop everything");
+            assert!(elsewhere.await.is_some());
+            converse_at(&pool, &quiet, &answer.request, 3)
+                .await
+                .unwrap()
+        };
+        let said = said["reply"]["text"].as_str().unwrap();
+        assert!(said.contains(&question), "{said}");
+        assert_eq!(open_questions(&pool, "host").await, 0);
+        assert_eq!(open_questions(&pool, "project").await, 1);
+        assert!(quiet.turns().is_empty(), "the hub answered itself");
+
+        converse_at(&pool, &quiet, &input("resume", "req-resume"), 4)
+            .await
+            .unwrap();
+        let again = app("1", "req-again", AppTurnEnd::Answered);
+        converse_at(&pool, &again, &again.request, 5).await.unwrap();
+        assert_eq!(open_questions(&pool, "host").await, 1, "it was answered");
+        assert_eq!(open_questions(&pool, "project").await, 0);
+    }
+}
+
+/// A holding line in the app is not the newest thing said, so it hides no question.
+#[tokio::test]
+async fn a_holding_line_in_the_app_hides_no_question() {
+    use crate::supervisor::obligations::{
+        open_obligation, AppTranscriptNotifier, Obligation, ObligationNotifier as _,
+    };
+    let pool = crate::storage::memory().await.unwrap();
+    append(&pool, Role::Supervisor, "which one?", &[], "reply:ask", 1)
+        .await
+        .unwrap();
+    let id = open_obligation(&pool, "desktop", "app", "req-slow", None, None)
+        .await
+        .unwrap();
+    let request: Obligation = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let notifier = AppTranscriptNotifier(pool.clone());
+    assert!(notifier.send_holding(&request, "thinking").await.unwrap());
+    let newest = crate::supervisor::transcript::newest_said(&pool, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(newest.as_deref(), Some("which one?"));
+}
+
 /// The owner stops everything after a question in the app, sends its number, resumes and sends it
 /// again: the hub asked for it, so it answers, wherever he stopped and resumed.
 #[tokio::test]

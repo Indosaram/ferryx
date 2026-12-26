@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::SqlitePool;
+use tokio::sync::watch;
 
 use super::adapter::{adapter_for, Attachment, ChannelAdapter};
 use super::owner_reply::finish_reply;
@@ -152,7 +153,7 @@ pub(crate) async fn take_answer(
         }
     };
     let answer = core_answer(pool, actor, &conversation, reference, unnamed).await;
-    close_core_questions(pool, &conversation).await;
+    close_core_questions(pool, &conversation, &questions::source_of(actor)).await;
     answer
 }
 
@@ -354,15 +355,20 @@ async fn core_answer(
     ))
 }
 
-/// Closes the core's open questions in `conversation`: the owner's next message there reaches the
-/// same thread, whatever it says.
-async fn close_core_questions(pool: &SqlitePool, conversation: &questions::Conversation) {
+/// Closes the core's open questions in `conversation`: the owner's next message there, `source`,
+/// reaches the same thread, whatever it says. They open again when its turn is cut off.
+async fn close_core_questions(
+    pool: &SqlitePool,
+    conversation: &questions::Conversation,
+    source: &str,
+) {
     if let Err(error) = sqlx::query(
-        "UPDATE supervisor_questions SET status = 'answered', answered_at = ?
+        "UPDATE supervisor_questions SET status = 'answered', answered_at = ?, answered_by = ?
          WHERE missing = ? AND status = 'open'
            AND adapter = ? AND channel_id = ? AND thread_id = ?",
     )
     .bind(chrono::Utc::now().to_rfc3339())
+    .bind(source)
     .bind(questions::CORE_QUESTION)
     .bind(conversation.adapter().as_str())
     .bind(conversation.channel_id())
@@ -500,6 +506,29 @@ pub(crate) struct Outcome {
 /// The error of a turn the owner stopped.
 pub(crate) const STOPPED: &str = "supervisor turn stopped by the owner";
 
+/// Runs `turn`, a turn of `engine` in `scope`, until `stop` turns true ([`super::turns`]): then it
+/// ends as [`STOPPED`]. A turn that answered before it was stopped keeps its answer.
+pub(crate) async fn until_stopped<T>(
+    engine: &dyn Conversation,
+    scope: &ConversationScope,
+    stop: &mut watch::Receiver<bool>,
+    turn: impl std::future::Future<Output = std::result::Result<T, String>>,
+) -> std::result::Result<T, String> {
+    if !*stop.borrow() {
+        let ended = tokio::select! {
+            biased;
+            ended = turn => Some(ended),
+            Ok(_) = stop.wait_for(|stop| *stop) => None,
+        };
+        match ended {
+            Some(ended) if ended.is_ok() || !*stop.borrow() => return ended,
+            _ => {}
+        }
+    }
+    engine.stop(scope).await;
+    Err(STOPPED.to_owned())
+}
+
 /// What a channel adds around a message's turn; one without it adds nothing.
 #[async_trait]
 pub(crate) trait TurnContext: Send + Sync {
@@ -509,7 +538,8 @@ pub(crate) trait TurnContext: Send + Sync {
     async fn prompt(&self, engine: &dyn Conversation) -> String;
     /// The engine's words as the channel posts them.
     fn outgoing(&self, text: String) -> String;
-    /// The turn ended, before its answer is posted; a stop is the error [`STOPPED`].
+    /// The turn ended, before its answer is posted; a stop is the error [`STOPPED`] and is settled
+    /// already.
     async fn finished(&self, turn: std::result::Result<(), &str>);
 }
 
@@ -609,6 +639,7 @@ impl Exchange<'_> {
         let end = match &turn {
             Ok(reply) if reply.text.trim().is_empty() => TurnEnd::Nothing,
             Ok(reply) => TurnEnd::Answer(&reply.text),
+            Err(Failure { error, .. }) if error == STOPPED => TurnEnd::Stopped,
             Err(Failure { error, notice }) => {
                 tracing::warn!(%error, "lead continuation failed");
                 TurnEnd::Failed { error, notice }
@@ -1031,6 +1062,9 @@ impl<'a> OwnerMessage<'a> {
         let place = self.place(&owner);
         self.note_answer(&owner).await;
         let _turn = self.exchange.begin(request, self.heard).await;
+        // Held until the request is settled: "stop everything" waits for it before it answers.
+        let registration = super::turns::begin(&self.exchange.transcript, place.channel_id);
+        let mut stop = registration.stop();
         let reference = self.reference();
         // Only the owner's own words teach, answer a question or close record items he names;
         // quoted text does none of it.
@@ -1069,19 +1103,24 @@ impl<'a> OwnerMessage<'a> {
         if let Some(context) = self.context {
             context.started();
         }
-        let converse = self.stoppable(engine, guard, &place, &prompt);
+        let converse = self.converse(engine, guard, &place, &prompt, "owner_message", &mut stop);
         let turn = match (messenger, self.exchange.channel_id) {
             (Some(messenger), Some(chat)) => while_typing(messenger, chat, converse).await,
             _ => converse.await,
         };
+        let stopped = matches!(&turn, Err(failure) if failure.error == STOPPED);
+        if stopped {
+            tracing::info!(session = %self.exchange.transcript, "the owner stopped his turn");
+            // Before the channel's own calls, which the answer to the stop need not wait for.
+            request.settle(None, TurnEnd::Stopped).await;
+            drop(registration);
+        }
         if let Some(context) = self.context {
             let ended = turn.as_ref().map(|_| ());
             let ended = ended.map_err(|failure| failure.error.as_str());
             context.finished(ended).await;
         }
-        if matches!(&turn, Err(failure) if failure.error == STOPPED) {
-            tracing::info!(session = %self.exchange.transcript, "the owner stopped his turn");
-            request.settle(None, TurnEnd::Stopped).await;
+        if stopped {
             return Outcome {
                 ended: Ended::Stopped,
                 text: String::new(),
@@ -1110,7 +1149,8 @@ impl<'a> OwnerMessage<'a> {
                     None,
                     origin,
                 );
-                self.converse(engine, guard, &place, &notice, "owner_continuation")
+                let kind = "owner_continuation";
+                self.converse(engine, guard, &place, &notice, kind, &mut stop)
                     .await
             })
             .await;
@@ -1142,37 +1182,9 @@ impl<'a> OwnerMessage<'a> {
         }
     }
 
-    /// The message's turn, registered so the owner can stop or steer it.
-    async fn stoppable(
-        &self,
-        engine: &dyn Conversation,
-        guard: AppTurnGuard,
-        place: &Place<'_>,
-        prompt: &str,
-    ) -> std::result::Result<Reply, Failure> {
-        let key = &self.exchange.transcript;
-        let _registration = super::turns::begin(key, place.channel_id);
-        let cancel = super::turns::cancelled(key);
-        let turn = super::turns::scope(
-            key.clone(),
-            self.converse(engine, guard, place, prompt, "owner_message"),
-        );
-        let Some(mut cancel) = cancel else {
-            return turn.await;
-        };
-        tokio::pin!(turn);
-        tokio::select! {
-            reply = &mut turn => return reply,
-            Ok(_) = cancel.wait_for(|stop| *stop) => {}
-        }
-        engine.stop(&self.scope()).await;
-        Err(Failure {
-            error: STOPPED.to_owned(),
-            notice: String::new(),
-        })
-    }
-
-    /// One engine turn registered as `guard`, with its reply rendered from what it did.
+    /// One engine turn registered as `guard`, with its reply rendered from what it did. The owner
+    /// can steer it, and `stop` ends it while the engine works on it; what follows runs to its end,
+    /// so a question the core ended on is either shown or never recorded.
     async fn converse(
         &self,
         engine: &dyn Conversation,
@@ -1180,6 +1192,7 @@ impl<'a> OwnerMessage<'a> {
         place: &Place<'_>,
         prompt: &str,
         kind: &str,
+        stop: &mut watch::Receiver<bool>,
     ) -> std::result::Result<Reply, Failure> {
         let pool = self.exchange.pool;
         let adapter = self.channel.adapter.as_str();
@@ -1196,7 +1209,15 @@ impl<'a> OwnerMessage<'a> {
             ..TurnRequest::new(prompt)
         };
         let turn = engine.converse_request(&scope, guard.token(), request);
-        let turn = crate::usage::with_cause(cause, turn).await;
+        let turn = crate::usage::with_cause(cause, turn);
+        let turn = super::turns::scope(self.exchange.transcript.clone(), turn);
+        let turn = until_stopped(engine, &scope, stop, turn).await;
+        if turn.as_ref().is_err_and(|error| error == STOPPED) {
+            return Err(Failure {
+                error: STOPPED.to_owned(),
+                notice: String::new(),
+            });
+        }
         let concluded = match turn {
             Ok(reply) => {
                 let outgoing = |text: String| match self.context {
@@ -1458,9 +1479,9 @@ mod tests {
         };
         assert_eq!(open().await, 1);
         let elsewhere = questions::Conversation::channel(app, "other");
-        close_core_questions(&pool, &elsewhere).await;
+        close_core_questions(&pool, &elsewhere, "desktop:app:m1").await;
         assert_eq!(open().await, 1, "another chat answers nothing here");
-        close_core_questions(&pool, &conversation).await;
+        close_core_questions(&pool, &conversation, "desktop:app:m1").await;
         assert_eq!(open().await, 0);
         // The core took the answer, so its question stays closed once the turn is done.
         let mut conn = pool.acquire().await.unwrap();
@@ -1470,6 +1491,54 @@ mod tests {
             .unwrap();
         drop(conn);
         assert_eq!(open().await, 0);
+    }
+
+    /// A stop shows the question of the core that the turn it ended had closed, whether the owner's
+    /// message picked an option of it or asked back.
+    #[tokio::test]
+    async fn a_stop_shows_the_core_question_its_turn_was_answering() {
+        use crate::supervisor::transcript::{append, Role};
+        for text in ["2", "what do you mean?"] {
+            let pool = crate::storage::memory().await.unwrap();
+            let owner = "slack:C:U";
+            crate::supervisor::provision_identity(&pool, owner)
+                .await
+                .unwrap();
+            let reply = TurnReply {
+                text: "Which?".into(),
+                note: None,
+                question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
+            };
+            let channel = crate::supervisor::app_work::APP_TURNS;
+            let place = Place {
+                owner,
+                adapter: channel.adapter,
+                conversation_id: "app",
+                channel_id: "app",
+                thread_id: None,
+                reply_thread: None,
+            };
+            let shown = record_question(&pool, &place, reply).await.unwrap();
+            append(&pool, Role::Supervisor, &shown, &[], "reply:m0", 1)
+                .await
+                .unwrap();
+            let answering = channel.actor(owner, "m1", text);
+            let answer = take_answer(&pool, &place, &answering, None, true).await;
+            assert_eq!(answer.is_some(), text == "2");
+
+            let stop = channel.actor(owner, "m2", "stop everything");
+            let said = owner_commands::handle(&pool, &stop.source_body).await;
+            let said = said.expect("a command");
+            let mut conn = pool.acquire().await.unwrap();
+            let ended = questions::TurnEnded::Cut;
+            questions::settle_turn(&mut conn, "desktop", "m1", ended)
+                .await
+                .unwrap();
+            drop(conn);
+            let conversation = place.conversation(&pool).await.unwrap();
+            let told = owner_commands::with_question(&pool, &stop, &conversation, None, said).await;
+            assert!(told.ends_with(&shown), "{text}: {told}");
+        }
     }
 
     #[test]

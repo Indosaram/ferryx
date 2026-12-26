@@ -7,7 +7,9 @@ use serde_json::json;
 use super::*;
 use crate::chat::posts;
 use crate::supervisor::bind_project_host;
-use crate::supervisor::obligations::take_due;
+use crate::supervisor::obligations::{
+    take_due, Obligation, ObligationNotifier as _, OwnerChatNotifier,
+};
 use crate::supervisor::system_work::tests::{
     goal_targets, open_questions, two_host_pool, Submitting,
 };
@@ -304,6 +306,85 @@ async fn a_number_after_a_stop_and_a_resume_answers_the_question_before_them() {
         assert_eq!(goals, [target("other", "host-a")], "{}", chat.platform);
     })
     .await;
+}
+
+impl Chat {
+    /// The owner writes `text`, then "stop everything" once its turn is past its tool calls and
+    /// `before` ran.
+    async fn stop_during(&self, text: &str, before: impl std::future::Future<Output = ()>) {
+        let held = Arc::new(tokio::sync::Notify::new());
+        *self.engine.hold.lock().unwrap() = Some(held.clone());
+        tokio::join!(self.say("2", text, None), async {
+            held.notified().await;
+            before.await;
+            self.say("3", "stop everything", None).await;
+        });
+    }
+}
+
+/// "stop everything" while the turn of an answer is at work shows the question that turn answered,
+/// open again, in place of the one it asked. After "resume" the same number answers it.
+#[tokio::test]
+async fn a_stop_shows_the_question_whose_answer_it_cut_off() {
+    on_each(async |chat| {
+        chat.say("1", "고쳐줘", None).await;
+        chat.stop_during("1", async {
+            assert_eq!(open_questions(&chat.pool, "host").await, 1);
+        })
+        .await;
+        assert_eq!(open_questions(&chat.pool, "host").await, 0);
+        assert_eq!(open_questions(&chat.pool, "project").await, 1);
+        let shown = chat.asking().await;
+        assert_eq!(shown.len(), 2, "the stop shows it: {}", chat.platform);
+
+        chat.say("4", "resume", None).await;
+        chat.quiet();
+        chat.say("5", "1", None).await;
+        assert_eq!(open_questions(&chat.pool, "host").await, 1);
+        chat.say("6", "2", None).await;
+        let goals = chat.goals().await;
+        assert_eq!(goals, [target("ferryx", "host-b")], "{}", chat.platform);
+    })
+    .await;
+}
+
+/// The hub's line that it is still thinking hides no question, also when its send has no known
+/// outcome.
+#[tokio::test]
+async fn a_holding_line_hides_no_question_from_a_stop() {
+    for uncertain in [false, true] {
+        on_each(async |chat| {
+            chat.say("1", "고쳐줘", None).await;
+            chat.quiet();
+            chat.stop_during("2", async {
+                let request: Obligation = sqlx::query_as(
+                    "SELECT * FROM owner_answer_obligations ORDER BY id DESC LIMIT 1",
+                )
+                .fetch_one(&chat.pool)
+                .await
+                .unwrap();
+                let notifier = OwnerChatNotifier(chat.pool.clone());
+                assert!(notifier.send_holding(&request, "thinking").await.unwrap());
+                if uncertain {
+                    sqlx::query(
+                        "UPDATE chat_outbox
+                            SET send_uncertain_at = delivered_at, delivered_at = NULL
+                          WHERE text = 'thinking'",
+                    )
+                    .execute(&chat.pool)
+                    .await
+                    .unwrap();
+                }
+            })
+            .await;
+            assert_eq!(chat.asking().await.len(), 2, "{}", chat.platform);
+            chat.say("4", "resume", None).await;
+            chat.say("5", "2", None).await;
+            let goals = chat.goals().await;
+            assert_eq!(goals, [target("other", "host-a")], "{}", chat.platform);
+        })
+        .await;
+    }
 }
 
 /// A message whose send had no known outcome, found in the chat after a question was posted, was

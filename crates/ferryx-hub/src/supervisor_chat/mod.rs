@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, Notify};
 
+use crate::chat::turns;
 use crate::error::{HubError, Result};
 use crate::harness::{
     self, HarnessTurnRequest, PermissionMode, RuntimeStamp, TurnImage, DEFAULT_TURN_TIMEOUT,
@@ -959,6 +960,8 @@ pub(super) async fn send_turn_for_caller(
             return settle_command(pool, user_turn, &request_id, reply).await;
         }
     }
+    // Held until the turn is settled: "stop everything" waits for it before it answers.
+    let registration = turns::begin(&format!("chat:{thread_id}:{request_id}"), thread_id);
     // The claimed turn runs in its own task, so a caller that goes away (a dropped HTTP
     // connection, a cancelled IPC call) detaches from it instead of stranding it `running`.
     let pool = pool.clone();
@@ -972,7 +975,8 @@ pub(super) async fn send_turn_for_caller(
     let turn = ops::scope_machine_id(ops::installed_machine_id(), async move {
         let _in_flight = in_flight;
         let user_turn_id = user_turn.turn_id.clone();
-        let outcome = run_claimed_turn(
+        let mut stop = registration.stop();
+        let run = run_claimed_turn(
             &pool,
             &memory,
             &thread,
@@ -986,8 +990,20 @@ pub(super) async fn send_turn_for_caller(
                 tainted: is_webhook,
             },
             &origin_machine_id,
-        )
-        .await;
+        );
+        tokio::pin!(run);
+        let ended = tokio::select! {
+            biased;
+            outcome = &mut run => Some(outcome),
+            Ok(_) = stop.wait_for(|stop| *stop) => None,
+        };
+        let outcome = match ended {
+            Some(outcome) => outcome,
+            None => {
+                cancel::cancel_turn(&thread.thread_id, &request_id);
+                run.await
+            }
+        };
         if let Err(failure) = &outcome {
             if let Err(error) = mark_turn_error(&pool, &user_turn_id, &failure.message).await {
                 tracing::warn!(
@@ -1008,6 +1024,7 @@ pub(super) async fn send_turn_for_caller(
                 }),
             );
         }
+        drop(registration);
         outcome
     });
     let run = crate::running_bot::spawn(crate::holder::carry_scope(turn));
@@ -2605,6 +2622,47 @@ mod tests {
             .unwrap();
             assert!(replayed.replayed);
             assert_eq!(replayed.status, TurnStatus::Cancelled);
+        }
+
+        /// "stop everything" ends the turn under way and answers once it is settled: the answer
+        /// shows the question that turn had answered, open again, and the one it asked is gone.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_stop_of_everything_answers_after_the_turn_it_ended_is_settled() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let release = Release::new();
+            let thread_id = thread_running(&pool, gated_cat(&release.0)).await;
+            let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let mut bus = chat_bus().subscribe();
+            let send = tokio::spawn({
+                let (pool, memory) = (pool.clone(), memory.clone());
+                let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
+                async move {
+                    let input = send_input(&request_id);
+                    let sent = send_turn(&pool, &memory, &thread_id, input, "mach-holder");
+                    as_holder(sent).await
+                }
+            });
+            bus_event(&mut bus, "turn_user", &request_id).await;
+            let question = answered_question(&pool, &thread_id, &request_id).await;
+            let next = follow_up_question(&pool, &question).await;
+
+            let stop = SendTurnInput {
+                prompt: "stop everything".to_owned(),
+                ..send_input(&format!("req-{}", uuid::Uuid::new_v4()))
+            };
+            let told = as_holder(send_turn(&pool, &memory, &thread_id, stop, "mach-holder"))
+                .await
+                .unwrap();
+
+            assert_eq!(user_status(&pool, &request_id).await, "cancelled");
+            assert_eq!(question_status(&pool, &question).await, "open");
+            assert!(!question_exists(&pool, &next).await, "nobody read it");
+            let told = told.assistant_turn.expect("the hub answers").content;
+            assert!(told.contains(&question), "{told}");
+            let ended = tokio::time::timeout(BUS_WAIT, send).await.unwrap();
+            assert_eq!(ended.unwrap().unwrap().status, TurnStatus::Cancelled);
         }
 
         #[cfg(unix)]

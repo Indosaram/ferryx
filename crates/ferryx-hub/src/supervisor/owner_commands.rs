@@ -45,6 +45,9 @@ pub(crate) fn announce_stop_change() {
     STOP_CHANGES.send_replace(());
 }
 
+/// How long a stop waits for the turns it ended to be settled before it answers.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Gives "stop everything" the host whose runs it must stop.
 pub fn install_agent_host(host: Arc<dyn AgentHost>) {
     HOST.set(host);
@@ -248,7 +251,8 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
         ..Stopped::default()
     };
     // A bot turn already under way is work too.
-    outcome.stopped += crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
+    let turns = crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
+    outcome.stopped += turns.len();
     if let Some(core) = super::core_agent::installed() {
         outcome.failed.extend(core.stop_running_turns().await);
     }
@@ -282,6 +286,14 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
             Ok(_) => outcome.stopped += 1,
             Err(error) => outcome.failed.push(format!("pane {session_id}: {error}")),
         }
+    }
+    // The question a stopped turn was answering is the owner's again once that turn is settled, and
+    // the reply to the stop shows it ([`with_question`]).
+    let unsettled = crate::chat::turns::settled(turns, SETTLE_WAIT).await;
+    if unsettled > 0 {
+        outcome
+            .failed
+            .push(format!("{unsettled} turn(s) are still ending"));
     }
     // The question a stopped turn was answering is the owner's again once that turn is settled, and
     // the reply to the stop shows it ([`with_question`]).
@@ -732,8 +744,14 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let _turn = crate::chat::turns::begin("turn-under-way", "C1");
-        let cancelled = crate::chat::turns::cancelled("turn-under-way").unwrap();
+        let turn = crate::chat::turns::begin("turn-under-way", "C1");
+        let cancelled = turn.stop();
+        let mut asked = turn.stop();
+        let ending = tokio::spawn(async move {
+            let heard = asked.wait_for(|stop| *stop).await.is_ok();
+            drop(turn);
+            heard
+        });
         assert!(handle(&pool, "resume").await.is_none());
         assert!(handle(&pool, "stop everything").await.is_some());
         assert!(is_stopped(&pool).await.unwrap());
@@ -743,6 +761,8 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(*cancelled.borrow());
+        assert!(ending.is_finished(), "the reply waits for the turn");
+        assert!(ending.await.unwrap());
         assert!(crate::control::is_paused(&pool).await.unwrap());
         let now = chrono::Utc::now();
         assert!(crate::schedule::claim_due(&pool, now, 1)

@@ -41,6 +41,7 @@ use super::questions::{self, TurnEnded};
 use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
 use crate::chat::owner_turn::{self, Conversation};
+use crate::chat::turns;
 use crate::storage::WriteTx as _;
 use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::scope::ConversationScope;
@@ -54,6 +55,8 @@ const FAILED_PREFIX: &str = "failed:";
 /// Prefix of the request id a worker report is stored under (`report:<wake event id>`). Owner
 /// request ids may not start with it, so a client can never occupy a report's row.
 pub const REPORT_PREFIX: &str = "report:";
+/// Prefix of the request id a holding or progress line ([`obligations`]) is stored under.
+pub(super) const HOLDING_PREFIX: &str = "holding:";
 /// Text of the failure marker.
 const ABANDONED_TEXT: &str = "This request did not finish: the connection was dropped before the supervisor answered. Send it again to retry.";
 /// Shortest retry interval a rule change may set, in seconds.
@@ -182,10 +185,13 @@ impl AppConversation for CoreAppTurn {
             request_id: Some(input.request_id.clone()),
             ..TurnRequest::new(answered.as_deref().unwrap_or(message))
         };
-        let turn = self
-            .core
-            .converse_request(scope, guard.token(), request)
-            .await;
+        let core: &dyn Conversation = &*self.core;
+        let turn = core.converse_request(scope, guard.token(), request);
+        // [`converse`] registered it.
+        let turn = match turns::cancelled(&turn_key(&input.request_id)) {
+            Some(mut stop) => owner_turn::until_stopped(core, scope, &mut stop, turn).await,
+            None => turn.await,
+        };
         let Some(place) = place else {
             return turn.map(|reply| reply.shown()).map_err(failed);
         };
@@ -290,18 +296,19 @@ pub async fn append(
     Ok((stored, done.rows_affected() == 1))
 }
 
-/// The last thing the supervisor had said in the app by `at_ms`; the marker of a dropped request
-/// ([`ABANDONED_TEXT`]) is none of its words.
+/// The last thing the supervisor had said in the app by `at_ms`. Neither the marker of a dropped
+/// request ([`ABANDONED_TEXT`]) nor a line that he is still at work ([`HOLDING_PREFIX`]) counts.
 pub(super) async fn newest_said(pool: &SqlitePool, at_ms: i64) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT text FROM supervisor_app_transcript
-          WHERE role = 'supervisor' AND created_at <= ?
-            AND substr(request_id, 1, length(?)) <> ?
+          WHERE role = 'supervisor' AND created_at <= ?1
+            AND substr(request_id, 1, length(?2)) <> ?2
+            AND substr(request_id, 1, length(?3)) <> ?3
           ORDER BY id DESC LIMIT 1",
     )
     .bind(at_ms)
     .bind(FAILED_PREFIX)
-    .bind(FAILED_PREFIX)
+    .bind(HOLDING_PREFIX)
     .fetch_optional(pool)
     .await
 }
@@ -723,6 +730,7 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     .await;
     request.started().await;
     let question_id = input.question_id.as_deref();
+    let mut turn = None;
     let outcome = run(
         ctx,
         request_id,
@@ -730,20 +738,31 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
         &mentions,
         question_id,
         change.as_ref(),
+        &mut turn,
     )
     .await;
+    let stopped = turn.as_ref().is_some_and(|turn| *turn.stop().borrow());
     // The reply is in the transcript the app reads, so it is delivered as it is stored.
     let end = match &outcome {
         Ok(done) if done["reply"].is_null() => TurnEnd::Silence,
         Ok(_) => TurnEnd::Answer(""),
+        // As in a messenger: what the owner stopped does not run again by itself.
+        Err(_) if stopped => TurnEnd::Stopped,
         Err(failure) => TurnEnd::Failed {
             error: &failure.code,
             notice: "",
         },
     };
     request.settle(None, end).await;
+    // "Stop everything" waits for this before it answers.
+    drop(turn);
     lead.finish(&outcome);
     outcome
+}
+
+/// The registration of the turn of the app message `request_id` ([`turns`]).
+fn turn_key(request_id: &str) -> String {
+    format!("app:{request_id}")
 }
 
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
@@ -796,6 +815,8 @@ async fn keep_question(
         .await
 }
 
+/// Answers or runs one request. The turn it runs is left registered in `turn` until the caller has
+/// settled the request.
 async fn run(
     ctx: &Converse<'_>,
     request_id: &str,
@@ -803,6 +824,7 @@ async fn run(
     mentions: &[SessionRef],
     question_id: Option<&str>,
     change: Option<&RuleChange>,
+    turn: &mut Option<turns::TurnGuard>,
 ) -> Outcome {
     let pool = ctx.pool;
     let (owner, fresh) = append(pool, Role::Owner, text, &[], request_id, (ctx.now)()).await?;
@@ -836,7 +858,20 @@ async fn run(
         _ => None,
     };
     let command = match command {
-        None if change.is_none() => super::owner_commands::stopped_notice(pool).await,
+        None if change.is_none() => {
+            // Registered before the stop is read, so a stop either is read here or ends this turn.
+            *turn = Some(turns::begin(&turn_key(request_id), APP_CHANNEL));
+            let notice = super::owner_commands::stopped_notice(pool).await;
+            if notice.is_some() {
+                // The owner is told to send it again, so no earlier run of it is finished: the
+                // question it answered is his again, and the notice shows it.
+                let mut tx = pool.begin_write().await?;
+                let app = ChannelProvider::DESKTOP.as_str();
+                questions::settle_turn(&mut tx, app, request_id, TurnEnded::Cut).await?;
+                tx.commit().await?;
+            }
+            notice
+        }
         command => command,
     };
     let command = match command {
