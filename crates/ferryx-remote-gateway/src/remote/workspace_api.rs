@@ -879,7 +879,7 @@ fn read_remote_origin_url(common_dir: &std::path::Path) -> Option<Option<String>
 }
 
 fn sanitize_git_remote(s: String) -> Option<String> {
-    if let Ok(mut url) = reqwest::Url::parse(&s) {
+    if let Ok(mut url) = url::Url::parse(&s) {
         let _ = url.set_username("");
         let _ = url.set_password(None);
         url.set_query(None);

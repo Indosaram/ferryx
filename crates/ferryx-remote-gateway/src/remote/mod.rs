@@ -7,7 +7,7 @@ pub use ferryx_browser_host::remote::{
 pub use ferryx_daemon_client::remote::{machine_agent_state, machine_protocol};
 pub use ferryx_foundation::attach_identity;
 pub use ferryx_power::activity_lease;
-pub use ferryx_reference_chat::remote::{mirror, protocol};
+pub use ferryx_reference_chat::{mirror, protocol};
 pub use ferryx_remote_core::{
     account_grants, account_protocol, approval_receipts, attach_client, attach_crypto, auth,
     browser_security, companion_state, design_mode, device_key, direct_lease, local_hostname,
