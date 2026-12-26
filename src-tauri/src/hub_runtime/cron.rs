@@ -652,6 +652,8 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().open();
     slot_set(&CRON_POOL, Some(pool.clone()));
+    // Cron posts on every lease role, so also where no generation runs.
+    ferryx_hub::chat::posts::install_pool(pool.clone());
     #[cfg(unix)]
     for path in ferryx_hub::schedule::native_socket_paths(&home_dir()) {
         CRON_TASKS.track(&ferryx_foundation::task::spawn(

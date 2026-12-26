@@ -396,6 +396,8 @@ pub(super) async fn spawn_generation(
     };
     slot_set(&SUPERVISOR_RUNTIME, Some(Arc::clone(&supervisor)));
     ferryx_hub::supervisor::SupervisorRuntime::install_current(&supervisor);
+    // Before anything here can post: every message put in a messenger is recorded.
+    ferryx_hub::chat::posts::install_pool(launch.hub.pool.clone());
     let mut tasks = Vec::new();
     #[cfg(feature = "hub-discord")]
     {
