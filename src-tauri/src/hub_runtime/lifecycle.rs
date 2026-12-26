@@ -804,14 +804,16 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
 /// Slack, the cron scheduler and sockets, `:9119`, the watchers and the control listener end
 /// here, before the successor's hub starts, so there is never a second Socket Mode connection
 /// or a second scheduler. `hub_stopped` is left as it is: the successor reads it to decide
-/// whether to open the hub.
+/// whether to open the hub. Cron jobs claimed but not started are given back to the successor
+/// before the commit is answered ([`hand_over_cron`]).
 pub fn retire_for_handover() {
+    // The hub's own tasks first: from then on no scheduler pass claims anything.
+    let hub = HUB_TASKS.retire();
     // The lease client is aborted with the other hub tasks, without a release: the handover
     // (plan todo 9) freezes the lease and hands it to the successor on commit.
-    let boot = BOOT_TASKS.retire().unwrap_or(0)
-        + LEASE_CLIENT.retire().unwrap_or(0)
-        + CRON_TASKS.retire().unwrap_or(0);
-    if let Some(aborted) = HUB_TASKS.retire().map(|aborted| aborted + boot) {
+    let boot =
+        BOOT_TASKS.retire().unwrap_or(0) + LEASE_CLIENT.retire().unwrap_or(0) + retire_cron();
+    if let Some(aborted) = hub.map(|aborted| aborted + boot) {
         tracing::info!(aborted, "hub stopped at handover commit; the successor owns Slack, cron, :9119 and control.sock");
     }
 }
@@ -832,7 +834,7 @@ pub(super) async fn switch_hosted_bot(
 }
 
 /// Whether a handover gave this daemon's hub to its successor.
-fn handed_over() -> bool {
+pub(super) fn handed_over() -> bool {
     #[cfg(test)]
     if TEST_HANDED_OVER.with(std::cell::Cell::get) {
         return true;

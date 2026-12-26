@@ -101,6 +101,8 @@ pub use panel::*;
 
 pub(crate) use observer::*;
 
+pub(crate) use cron::hand_over_cron;
+
 use control_socket::*;
 use cron::*;
 use generation::*;
