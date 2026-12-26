@@ -884,15 +884,23 @@ pub async fn tell_job_held(pool: &SqlitePool, job_id: &str, why: &str) -> Result
         return Ok(());
     }
     let day = chrono::Utc::now().date_naive();
-    tell_owner(
-        pool,
-        &format!("held-job:{job_id}:{day}"),
-        &crate::locale::text(
-            &format!("예약 작업 {job_id}을 실행하지 않았습니다: {why}"),
-            &format!("Scheduled job {job_id} did not run: {why}"),
-        ),
-    )
-    .await
+    let mut text = crate::locale::text(
+        &format!("예약 작업 {job_id}을 실행하지 않았습니다: {why}"),
+        &format!("Scheduled job {job_id} did not run: {why}"),
+    );
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT enabled FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
+    if enabled == Some(true) {
+        text.push('\n');
+        text.push_str(&crate::locale::text(
+            "예약은 그대로 있고 나중에 다시 실행합니다.",
+            "It stays scheduled and runs again later.",
+        ));
+    }
+    tell_owner(pool, &format!("held-job:{job_id}:{day}"), &text).await
 }
 
 /// Sends the lines not yet sent. Returns how many.

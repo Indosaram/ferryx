@@ -372,13 +372,23 @@ pub fn cron_total_timeout(value: Option<&str>) -> Duration {
     }
 }
 
-/// The model of scheduled agent jobs: one restricted turn per run on the installed core.
+/// The model of scheduled agent jobs: one restricted turn per run on this machine's core.
 pub struct JobModel;
+
+const NO_CORE: &str = "the supervisor core has not started on this computer";
 
 #[async_trait]
 impl crate::lanes::kibitzer::ModelTurn for JobModel {
     async fn complete(&self, prompt: &str) -> Result<String> {
         self.complete_with(prompt, None, &[]).await
+    }
+
+    async fn held(&self) -> Result<Option<String>> {
+        let Some(core) = core_agent::for_jobs() else {
+            return Ok(Some(NO_CORE.to_owned()));
+        };
+        let harness = core.settings().await?.core.harness;
+        Ok(core.guarded(&harness).await?.err())
     }
 
     async fn complete_with(
@@ -387,10 +397,8 @@ impl crate::lanes::kibitzer::ModelTurn for JobModel {
         model: Option<&str>,
         toolsets: &[String],
     ) -> Result<String> {
-        let core = core_agent::installed().ok_or_else(|| HubError::Agent {
-            code: core_agent::CORE_STOPPED,
-            message: "the supervisor core is not running".to_owned(),
-        })?;
+        let core = core_agent::for_jobs()
+            .ok_or_else(|| HubError::message(format!("{JOB_HELD}{NO_CORE}")))?;
         run_job(&core, prompt, model, toolsets).await
     }
 }

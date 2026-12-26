@@ -407,6 +407,23 @@ pub fn skill_names(payload: &Value) -> Vec<String> {
     names
 }
 
+/// Whether a run of `job_id` can take a turn on the supervisor core: a job that is more than its
+/// script.
+pub fn needs_agent(job_id: &str, payload: &Value) -> bool {
+    let says = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    job_id != crate::inbox::DIGEST_JOB_ID
+        && payload.get("no_agent").and_then(Value::as_bool) != Some(true)
+        && (says("prompt")
+            || says("message")
+            || says("brief_file")
+            || !skill_names(payload).is_empty())
+}
+
 pub fn find_skill_file(root: &Path, name: &str) -> Option<PathBuf> {
     let direct = [
         root.join(format!("{name}.md")),
@@ -471,6 +488,15 @@ pub async fn run_payload(
         return Err(HubError::message(format!(
             "cron job {job_id} sets both monitor_script and monitor_url"
         )));
+    }
+    // Before the script: a held run is tried again, and its script would run each time.
+    if needs_agent(job_id, payload) {
+        if let Some(why) = model.held().await? {
+            return Err(HubError::message(format!(
+                "{}{why}",
+                crate::supervisor::restricted::JOB_HELD
+            )));
+        }
     }
     let cwd = script_working_directory(pool).await;
     let model_id = job_model(payload);

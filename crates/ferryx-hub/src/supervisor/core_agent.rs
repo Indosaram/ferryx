@@ -1387,6 +1387,25 @@ pub fn installed() -> Option<Arc<AgentCore>> {
     CORE.get()
 }
 
+/// The core of this machine's scheduled agent jobs. It has no conversation, and it runs on a
+/// standby too: each machine runs the jobs pinned to it, whoever holds the supervisor.
+static JOB_CORE: BotSlot<Arc<AgentCore>> = BotSlot::new();
+
+/// The core a scheduled job's turn runs on: the hub's own, else this machine's job core.
+pub fn for_jobs() -> Option<Arc<AgentCore>> {
+    installed().or_else(|| JOB_CORE.get())
+}
+
+/// Makes `core` the one this machine's scheduled jobs run on.
+pub(crate) fn install_for_jobs(core: Arc<AgentCore>) {
+    JOB_CORE.set(core);
+}
+
+/// Removes the job core, when the scheduler it served ends.
+pub fn clear_for_jobs() {
+    JOB_CORE.clear();
+}
+
 /// [`SupervisorCore::readiness`] of this bot's core for the screens that show it: a core that
 /// has not started, or cannot be asked, is unavailable with that reason.
 pub async fn status() -> CoreStatus {
@@ -1435,17 +1454,29 @@ pub async fn start(
     data_dir: &Path,
     runtime: Arc<SupervisorRuntime>,
 ) -> Result<Arc<dyn AgentHost>> {
+    let (core, host) = build(pool, data_dir, runtime).await?;
+    install(core);
+    Ok(host)
+}
+
+/// Starts the job core ([`for_jobs`]) in `data_dir`.
+pub async fn start_for_jobs(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
+    let (core, _) = build(pool, data_dir, SupervisorRuntime::new()).await?;
+    install_for_jobs(core);
+    Ok(())
+}
+
+async fn build(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    runtime: Arc<SupervisorRuntime>,
+) -> Result<(Arc<AgentCore>, Arc<FapHost>)> {
     write_default(pool).await?;
     tokio::fs::create_dir_all(data_dir).await?;
     let host = Arc::new(FapHost::new(FapHostConfig::bundled(pool, data_dir).await?));
     let cwd = data_dir.to_string_lossy().into_owned();
-    install(Arc::new(AgentCore::new(
-        pool.clone(),
-        host.clone(),
-        runtime,
-        cwd,
-    )));
-    Ok(host)
+    let core = AgentCore::new(pool.clone(), host.clone(), runtime, cwd);
+    Ok((Arc::new(core), host))
 }
 
 /// Removes the core of the generation whose runtime is `runtime_id` and stops its running turns.

@@ -2035,6 +2035,17 @@ pub async fn claim_due_as(
     owner_pid: u32,
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Vec<ClaimedJob>> {
+    claim_due_with(pool, now, owner_pid, pinning, true).await
+}
+
+/// [`claim_due_as`]; without `core_up`, a job that needs a turn on the supervisor core stays due.
+async fn claim_due_with(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    owner_pid: u32,
+    pinning: &crate::cron_pin::Pinning,
+    core_up: bool,
+) -> Result<Vec<ClaimedJob>> {
     recover_stale_runs(pool, now, process_alive).await?;
     recover_dead_owner_runs(pool, now, pinning, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
@@ -2056,7 +2067,8 @@ pub async fn claim_due_as(
         .into_iter()
         .filter_map(
             |(id, observed, expression, payload)| match parse_instant(&observed) {
-                Some(at) => (at <= now).then_some((at, id, observed, expression, payload)),
+                Some(at) => (at <= now && (core_up || !needs_core(&id, &payload)))
+                    .then_some((at, id, observed, expression, payload)),
                 None => {
                     warn_unparseable_next_run_at_once(&id, &observed);
                     None
@@ -2079,6 +2091,12 @@ pub async fn claim_due_as(
         }
     }
     Ok(claimed)
+}
+
+/// Whether a run of the job takes a turn on the supervisor core.
+fn needs_core(job_id: &str, payload_json: &str) -> bool {
+    serde_json::from_str::<Value>(payload_json)
+        .is_ok_and(|payload| crate::cron_exec::needs_agent(job_id, &payload))
 }
 
 /// A due job: its instant, id, `next_run_at` as read, expression and payload.
@@ -2152,6 +2170,9 @@ pub async fn start_claim(pool: &SqlitePool, run_id: &str) -> Result<bool> {
 /// Maximum window (in seconds) a claimed cron job waits/retries for a busy lane before
 /// settling as `skipped` and advancing to its next future occurrence.
 pub const BUSY_RETRY_WINDOW_SECS: i64 = 600;
+
+/// When a `once:` job whose run did not start is due again.
+const ONCE_RETRY: TimeDelta = TimeDelta::minutes(10);
 
 /// Payload keys recorded while a claimed run is waiting in the busy-retry window.
 pub const BUSY_RETRY_CLAIMED_AT_KEY: &str = "busy_retry_claimed_at";
@@ -2363,9 +2384,11 @@ async fn roll_back_claim(
     Ok(true)
 }
 
-/// Settles a claimed cron run that was skipped after waiting in the busy-retry window: marks
-/// `cron_runs.status = 'skipped'` and reschedules `scheduled_jobs.next_run_at` to the next
-/// future occurrence without incrementing `consecutive_failures`.
+/// Settles a claimed cron run that did not start, because its lane stayed busy past the
+/// busy-retry window or a stop, a limit or a fence held it: marks `cron_runs.status = 'skipped'`
+/// and reschedules `scheduled_jobs.next_run_at` to the next future occurrence without
+/// incrementing `consecutive_failures`. A `once:` job has no other occurrence, so it is due
+/// again after [`ONCE_RETRY`].
 pub async fn settle_busy_skipped_run(
     pool: &SqlitePool,
     job_id: &str,
@@ -2414,18 +2437,16 @@ pub async fn settle_busy_skipped_run(
             obj.remove(BUSY_RETRY_CLAIMED_AT_KEY);
             obj.remove(BUSY_RETRY_ATTEMPTS_KEY);
         }
-        let next = if enabled == 1 && !expression.starts_with("once:") {
+        let next = if enabled != 1 {
+            None
+        } else if expression.starts_with("once:") {
+            Some(now + ONCE_RETRY)
+        } else {
             next_run_tz(&expression, now, tz.as_deref())
                 .ok()
                 .filter(|next| *next > now)
-        } else {
-            None
         };
-        let next_enabled = if enabled == 1 && (expression.starts_with("once:") || next.is_none()) {
-            0_i64
-        } else {
-            enabled
-        };
+        let next_enabled = if next.is_some() { enabled } else { 0 };
         let updated_payload = serde_json::to_string(&payload).unwrap_or(payload_json);
         sqlx::query(
             "UPDATE scheduled_jobs \
@@ -2935,13 +2956,24 @@ pub async fn next_wait_as(
     now: DateTime<Utc>,
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Duration> {
+    next_wait_with(pool, now, pinning, true).await
+}
+
+/// [`next_wait_as`]; without `core_up`, a due job that needs the supervisor core is not claimed,
+/// so it does not wake the scheduler. The core's start does.
+async fn next_wait_with(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    pinning: &crate::cron_pin::Pinning,
+    core_up: bool,
+) -> Result<Duration> {
     // Nothing is claimed under a stop, so a due job must not wake the scheduler at once; resume
     // pokes it.
     if crate::supervisor::owner_commands::is_stopped(pool).await? {
         return Ok(STOPPED_RESCAN);
     }
-    let scheduled_rows: Vec<(String, String)> = sqlx::query_as(&format!(
-        "SELECT id, next_run_at FROM scheduled_jobs
+    let scheduled_rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+        "SELECT id, next_run_at, payload_json FROM scheduled_jobs
          WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}"
     ))
     .bind(&pinning.machine)
@@ -2988,8 +3020,8 @@ pub async fn next_wait_as(
     // `now`, which would spin the scheduler loop at Duration::ZERO because `claim_due` skips them.
     let scheduled = scheduled_rows
         .iter()
-        .filter_map(|(id, text)| match parse_instant(text) {
-            Some(at) => Some(at),
+        .filter_map(|(id, text, payload)| match parse_instant(text) {
+            Some(at) => (at > now || core_up || !needs_core(id, payload)).then_some(at),
             None => {
                 warn_unparseable_next_run_at_once(id, text);
                 None
@@ -3063,7 +3095,8 @@ pub async fn next_wait_now_as(
     pool: &SqlitePool,
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Duration> {
-    next_wait_as(pool, Utc::now(), pinning).await
+    let core_up = crate::supervisor::core_agent::for_jobs().is_some();
+    next_wait_with(pool, Utc::now(), pinning, core_up).await
 }
 
 pub async fn drive_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<DueDelivery>> {
@@ -3137,7 +3170,8 @@ pub async fn claim_due_now(pool: &SqlitePool) -> Result<Vec<ClaimedJob>> {
     claim_due_now_as(pool, &crate::cron_pin::current()).await
 }
 
-/// [`claim_due_now`] for the jobs `pinning` owns.
+/// [`claim_due_now`] for the jobs `pinning` owns. A job that needs the supervisor core stays due
+/// until this machine's core is up.
 pub async fn claim_due_now_as(
     pool: &SqlitePool,
     pinning: &crate::cron_pin::Pinning,
@@ -3146,7 +3180,8 @@ pub async fn claim_due_now_as(
     if let Err(error) = confirm_due_outages(pool, now).await {
         tracing::warn!(%error, "due cron outages were not confirmed");
     }
-    claim_due_as(pool, now, std::process::id(), pinning).await
+    let core_up = crate::supervisor::core_agent::for_jobs().is_some();
+    claim_due_with(pool, now, std::process::id(), pinning, core_up).await
 }
 
 /// Classifies long-running or agent-backed jobs so the scheduler can isolate them
@@ -3170,19 +3205,7 @@ pub async fn is_long_running_job(pool: &SqlitePool, job_id: &str) -> bool {
     if timeout_secs > 600 {
         return true;
     }
-    let no_agent = payload.get("no_agent").and_then(Value::as_bool) == Some(true);
-    if no_agent {
-        return false;
-    }
-    payload
-        .get("prompt")
-        .or_else(|| payload.get("message"))
-        .and_then(Value::as_str)
-        .is_some_and(|text| !text.trim().is_empty())
-        || payload
-            .get("brief_file")
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.trim().is_empty())
+    crate::cron_exec::needs_agent(job_id, &payload)
 }
 
 /// Executes a single previously claimed job, already started by [`start_claim`], with its own
@@ -7383,5 +7406,101 @@ mod tests {
         assert_eq!(parsed["last_status"], serde_json::json!("skipped"));
         assert!(parsed.get(BUSY_RETRY_CLAIMED_AT_KEY).is_none());
         assert!(parsed.get(BUSY_RETRY_ATTEMPTS_KEY).is_none());
+    }
+
+    async fn insert_payload(pool: &SqlitePool, id: &str, payload: Value, due: DateTime<Utc>) {
+        insert_job(pool, id, 1, Some(due)).await;
+        sqlx::query("UPDATE scheduled_jobs SET expression = ?, payload_json = ? WHERE id = ?")
+            .bind(format!("once:{}", due.to_rfc3339()))
+            .bind(payload.to_string())
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    fn a_bot() -> crate::running_bot::BotScope {
+        crate::running_bot::BotScope::open(Default::default(), None)
+    }
+
+    #[tokio::test]
+    async fn a_once_job_whose_lane_stayed_busy_runs_later() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = at("2026-12-25T10:00:00Z");
+        insert_payload(&pool, "once", serde_json::json!({"command": "true"}), now).await;
+        let run_id = claim_as(&pool, now, 1).await.remove(0).run_id;
+
+        settle_busy_skipped_run(&pool, "once", &run_id, "busy", now)
+            .await
+            .unwrap();
+        assert_eq!(run_row(&pool, &run_id).await.0, "skipped");
+        assert!(claim_as(&pool, now, 1).await.is_empty());
+        assert_eq!(claim_as(&pool, now + ONCE_RETRY, 1).await.len(), 1);
+    }
+
+    /// Cron starts before the hub's core, and a standby never gets the hub's core: the job waits
+    /// for this machine's job core and then runs once.
+    #[tokio::test]
+    async fn an_agent_job_stays_due_until_the_job_core_is_up_and_then_runs_once() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) =
+            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
+        insert_payload(&pool, "script", serde_json::json!({"command": "true"}), due).await;
+        a_bot()
+            .scope(async {
+                let claimed = claim_due_now(&pool).await.unwrap();
+                let ids: Vec<&str> = claimed.iter().map(|job| job.id.as_str()).collect();
+                assert_eq!(ids, ["script"]);
+                assert_eq!(
+                    job_row(&pool, "agent").await,
+                    (1, Some(due.to_rfc3339())),
+                    "still due"
+                );
+                let here = crate::cron_pin::current();
+                assert!(next_wait_now_as(&pool, &here).await.unwrap() > Duration::ZERO);
+
+                crate::supervisor::core_agent::install_for_jobs(core);
+                assert_eq!(
+                    next_wait_now_as(&pool, &here).await.unwrap(),
+                    Duration::ZERO
+                );
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let run_id = job.run_id.clone();
+                assert!(start_claim(&pool, &run_id).await.unwrap());
+                execute_claimed_now(&pool, job).await.unwrap();
+                assert_eq!(run_row(&pool, &run_id).await.0, "succeeded");
+                assert_eq!(host.runs().len(), 1);
+                assert!(claim_due_now(&pool).await.unwrap().is_empty());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_once_job_over_the_usage_limit_is_kept_and_its_script_does_not_run() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) =
+            crate::supervisor::fake_core_host::core_on(&pool, "omo-compatible").await;
+        crate::supervisor::usage_limits::use_up_today(&pool).await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        // The script fails, so a run that reached it would be a failed one.
+        let payload = serde_json::json!({"command": "exit 3", "prompt": "report"});
+        insert_payload(&pool, "once", payload, due).await;
+        a_bot()
+            .scope(async {
+                crate::supervisor::core_agent::install_for_jobs(core);
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let run_id = job.run_id.clone();
+                assert!(start_claim(&pool, &run_id).await.unwrap());
+                execute_claimed_now(&pool, job).await.unwrap();
+
+                assert_eq!(run_row(&pool, &run_id).await.0, "skipped");
+                assert!(host.runs().is_empty());
+                let (enabled, next) = job_row(&pool, "once").await;
+                assert_eq!(enabled, 1);
+                assert!(at(&next.expect("the job is due again")) > Utc::now());
+            })
+            .await;
     }
 }

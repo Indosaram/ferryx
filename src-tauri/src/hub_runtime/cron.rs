@@ -552,6 +552,7 @@ fn claiming() -> &'static tokio::sync::Mutex<()> {
 pub(super) async fn end_cron() {
     let _claiming = claiming().lock().await;
     CRON_TASKS.abort_all();
+    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().end().await;
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         if let Err(error) = ferryx_hub::schedule::settle_ended_runs(&hub.pool).await {
@@ -648,6 +649,7 @@ async fn settle_handed_over(
 /// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running.
 pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     CRON_TASKS.abort_all();
+    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().open();
     slot_set(&CRON_POOL, Some(pool.clone()));
     #[cfg(unix)]
@@ -662,8 +664,40 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
         ));
     }
     CRON_TASKS.track(&ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(start_job_core(pool.clone())),
+    ));
+    CRON_TASKS.track(&ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(run_scheduler(pool)),
     ));
+}
+
+/// The pause between two tries of [`start_job_core`].
+const JOB_CORE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Starts the core this machine's agent jobs run on, on every lease role; until it is up those
+/// jobs stay due.
+async fn start_job_core(pool: ferryx_hub::goals::SqlitePool) {
+    let bot = hosted_bot_or_default();
+    let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
+    while let Err(error) =
+        ferryx_hub::supervisor::core_agent::start_for_jobs(&pool, &data_dir).await
+    {
+        tracing::warn!(%error, "the core of scheduled agent jobs did not start; trying again");
+        tokio::time::sleep(JOB_CORE_RETRY).await;
+    }
+    ferryx_hub::schedule::poke_scheduler();
+}
+
+/// Tells the owner why an agent job did not run. The hub generation sends these lines too, but a
+/// standby has none.
+async fn send_held_notices(pool: &ferryx_hub::goals::SqlitePool) {
+    let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) else {
+        return;
+    };
+    let owner = hub.owner_session().storage_key();
+    if let Err(error) = ferryx_hub::spend_guard::send_notices(pool, &owner).await {
+        tracing::warn!(%error, "the reason a cron job did not run was not sent");
+    }
 }
 
 async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
@@ -931,7 +965,7 @@ pub(super) async fn run_pass_with_window(
                                 );
                             }
                         }
-                        Ok(None) => {}
+                        Ok(None) => send_held_notices(&pool).await,
                         Err(error) => {
                             tracing::warn!(%error, job_id = %job_id, "cron job execution failed");
                         }
@@ -1044,6 +1078,32 @@ mod busy_retry_tests {
             slow: Arc::new(tokio::sync::Semaphore::new(1)),
             waiting: Arc::default(),
         }
+    }
+
+    /// Cron starts before the supervisor core, on a standby too.
+    #[tokio::test]
+    async fn a_pass_leaves_an_agent_job_due_while_no_core_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "agent", "mach-a");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE scheduled_jobs SET payload_json = '{\"prompt\":\"report\"}'",
+                [],
+            )
+            .unwrap();
+        let due = next_run_of(&path, "agent");
+        cron_runs().open();
+        let pinning = Pinning::of(Some("mach-a"));
+        let bot = ferryx_hub::running_bot::BotScope::open(Default::default(), None);
+        let started = bot
+            .scope(run_pass(&pool, &pinning, &CronLanes::default()))
+            .await
+            .unwrap();
+        assert!(started.is_empty());
+        assert_eq!(next_run_of(&path, "agent"), due);
     }
 
     /// A started job is no longer an unstarted claim, so an interruption never runs it twice.
