@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use keyferryx_core::lease::{hash_executable, Purpose};
+use keyferryx_core::service::broker::{BrowserFillHandler, BrowserFillRequest};
 use keyferryx_core::service::exec::run_sealed;
 use keyferryx_core::service::holder::{
     machine_principal, serve_machine, Holder, HolderError, HolderFuture, HOLDER_METHODS,
 };
-use keyferryx_core::service::broker::{BrowserFillHandler, BrowserFillRequest};
 use keyferryx_core::service::use_layer::{RemoteFill, RemoteRun};
 use keyferryx_core::service::{error_code, Broker, BrokerError, Principal};
 use keyferryx_core::store::ItemId;
@@ -506,8 +506,8 @@ impl SealedValue {
         use base64::Engine as _;
         let failed = || refusal("SEAL_FAILED", "the value could not be sealed");
         let plaintext = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| failed())?);
-        let sealed = seal_with_aad(attach_key, &aad(domain, lease_id), &plaintext)
-            .map_err(|_| failed())?;
+        let sealed =
+            seal_with_aad(attach_key, &aad(domain, lease_id), &plaintext).map_err(|_| failed())?;
         Ok(Self {
             lease_id,
             sealed: base64::engine::general_purpose::STANDARD.encode(sealed),
@@ -551,8 +551,9 @@ pub async fn serve(
         }
         let principal = machine_principal(machine_id, &request.principal)
             .map_err(|error| broker_refusal(&error))?;
-        let attach_key =
-            || attach_key.ok_or_else(|| refusal("ATTACH_KEY_MISSING", "pair the two machines again"));
+        let attach_key = || {
+            attach_key.ok_or_else(|| refusal("ATTACH_KEY_MISSING", "pair the two machines again"))
+        };
         match request.method.as_str() {
             "use.run" => serve_run(broker, &principal, attach_key()?, request.params).await,
             "use.fill" => serve_fill(broker, &principal, attach_key()?, request.params).await,
@@ -623,7 +624,9 @@ async fn serve_fill(
             RemoteFill {
                 item: fill.item,
                 origin: fill.origin,
-                reason: fill.reason.unwrap_or_else(|| "sign in to a site".to_owned()),
+                reason: fill
+                    .reason
+                    .unwrap_or_else(|| "sign in to a site".to_owned()),
             },
         )
         .await
@@ -698,14 +701,19 @@ mod tests {
             },
             secret: "sentinel".to_owned(),
         };
-        let mut sealed = SealedValue::seal(RUN_SEAL_DOMAIN, Uuid::new_v4(), &own.public_key, &payload).unwrap();
+        let mut sealed =
+            SealedValue::seal(RUN_SEAL_DOMAIN, Uuid::new_v4(), &own.public_key, &payload).unwrap();
         assert!(!serde_json::to_string(&sealed).unwrap().contains("sentinel"));
         let opened: RunPayload = sealed.open(RUN_SEAL_DOMAIN, &own).unwrap();
         assert_eq!(opened.secret, "sentinel");
         assert!(opened.is_for(Path::new("/usr/bin/env"), &[7; 32]));
         assert!(!opened.is_for(Path::new("/usr/bin/env"), &[8; 32]));
         let refused = |sealed: &SealedValue, domain: &str, identity: &AttachIdentity| {
-            sealed.open::<RunPayload>(domain, identity).err().unwrap().code
+            sealed
+                .open::<RunPayload>(domain, identity)
+                .err()
+                .unwrap()
+                .code
         };
         assert_eq!(refused(&sealed, RUN_SEAL_DOMAIN, &other), "UNSEAL_FAILED");
         assert_eq!(refused(&sealed, FILL_SEAL_DOMAIN, &own), "UNSEAL_FAILED");
@@ -724,7 +732,8 @@ mod tests {
             secret: Zeroizing::new("sentinel".to_owned()),
         };
         let lease = Uuid::new_v4();
-        let ask = |origin: &str| json!({ "lease_id": lease, "item_id": "item-1", "origin": origin });
+        let ask =
+            |origin: &str| json!({ "lease_id": lease, "item_id": "item-1", "origin": origin });
 
         let waiting = fills.offer(lease, login());
         let reply = fills.redeem(&ask("https://example.com")).unwrap().unwrap();
@@ -733,7 +742,10 @@ mod tests {
         drop(waiting);
 
         let waiting = fills.offer(lease, login());
-        assert!(fills.redeem(&ask("https://other.example")).unwrap().is_err());
+        assert!(fills
+            .redeem(&ask("https://other.example"))
+            .unwrap()
+            .is_err());
         assert!(fills.redeem(&ask("https://example.com")).is_none());
         drop(waiting);
 

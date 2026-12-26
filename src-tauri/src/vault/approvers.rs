@@ -38,7 +38,9 @@ impl ApproverRequest {
     }
 
     fn is_valid(&self) -> bool {
-        self.id.parse::<keyferryx_core::identity::DeviceId>().is_ok()
+        self.id
+            .parse::<keyferryx_core::identity::DeviceId>()
+            .is_ok()
             && !self.label.trim().is_empty()
             && self.label.chars().count() <= 80
             && !self.label.chars().any(char::is_control)
@@ -126,10 +128,7 @@ pub fn describe(approval: &Value) -> String {
         .unwrap_or("An agent");
     let text = |pointer: &str| approval.pointer(pointer).and_then(Value::as_str);
     match text("/kind/kind") {
-        Some("need") => format!(
-            "{who} needs {}",
-            text("/kind/title").unwrap_or("a secret")
-        ),
+        Some("need") => format!("{who} needs {}", text("/kind/title").unwrap_or("a secret")),
         Some("register_agent") => format!("{who} asks to register with the vault"),
         _ => format!("{who} asks to use a secret"),
     }

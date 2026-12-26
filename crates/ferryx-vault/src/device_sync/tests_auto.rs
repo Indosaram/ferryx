@@ -287,7 +287,10 @@ fn signed_capability_lists_are_sent_only_to_causal_peers_and_verified() {
         build_device_introduction_for_peer(&store, &hub.identity, false).unwrap()
     };
     assert!(legacy_intro.capabilities.is_none());
-    assert!(legacy_intro.devices.iter().all(|d| d.capabilities.is_none()));
+    assert!(legacy_intro
+        .devices
+        .iter()
+        .all(|d| d.capabilities.is_none()));
     let legacy_json = serde_json::to_string(&legacy_intro).unwrap();
     assert!(!legacy_json.contains("capabilities"));
 

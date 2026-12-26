@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::paired_host::service::PairedHostService;
-use crate::vault::approvers::{
-    ApproverRequest, ApproverRequests, VAULT_APPROVER_REQUESTS_EVENT,
-};
+use crate::vault::approvers::{ApproverRequest, ApproverRequests, VAULT_APPROVER_REQUESTS_EVENT};
 pub use ferryx_daemon_client::vault::broker_host::{
     VaultBrokerErrorCode, VaultBrokerStatus, VAULT_BROKER_CAPABILITY,
 };
@@ -1293,8 +1291,7 @@ impl VaultBrokerSlot {
             let Some(broker) = self.broker().await else {
                 return Some(Err(VaultBrokerError::Unavailable.into()));
             };
-            let accepted =
-                blocking(move || super::approvers::accept(&broker, &request)).await;
+            let accepted = blocking(move || super::approvers::accept(&broker, &request)).await;
             if accepted.is_err() {
                 return Some(accepted);
             }
@@ -1361,7 +1358,10 @@ impl VaultBrokerSlot {
                     .ok_or_else(|| {
                         IpcError::new(IpcErrorCode::InvalidArgument, "choose a paired machine")
                     })?;
-                let hosts = service.list().await.map_err(IpcError::internal)?;
+                let hosts = service
+                    .list()
+                    .await
+                    .map_err(|error| IpcError::internal(error.message))?;
                 if !hosts.iter().any(|host| {
                     host.host_id == *host_id
                         && host.grant_scope == crate::paired_host::inventory::GrantScope::Machine

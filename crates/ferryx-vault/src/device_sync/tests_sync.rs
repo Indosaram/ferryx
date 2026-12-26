@@ -90,7 +90,11 @@ fn concurrent_edits_converge_regardless_of_merge_order() {
 
     let expected_displayed = store_a.get(&item_id).unwrap().item;
     let expected_versions = store_a.item_versions(&item_id).unwrap();
-    assert_eq!(expected_versions.len(), 2, "both concurrent heads must stay");
+    assert_eq!(
+        expected_versions.len(),
+        2,
+        "both concurrent heads must stay"
+    );
     for store in [&store_a, &store_b, &store_c1, &store_c2] {
         assert_eq!(store.get(&item_id).unwrap().item, expected_displayed);
         assert_eq!(store.item_versions(&item_id).unwrap(), expected_versions);
@@ -404,9 +408,8 @@ fn offline_edit_survives_a_rekey_elsewhere() {
         // Meanwhile A enrolls C (which calls Store::rekey) and rekeys again so A's version is
         // strictly higher than B's offline edit while still holding "initial".
         let join_c = join_for(&device_c, &[11_u8; 32]);
-        let sas_c =
-            request_device_join(&home_a, &mut store_a, join_c.clone(), &device_a.pubkeys())
-                .unwrap();
+        let sas_c = request_device_join(&home_a, &mut store_a, join_c.clone(), &device_a.pubkeys())
+            .unwrap();
         let ctx_a = SyncContext {
             home: &home_a,
             identity: &device_a.identity,
@@ -636,10 +639,7 @@ fn concurrent_edits_keep_both_values() {
     for store in [&store_a, &store_b] {
         let versions = store.item_versions(&item_id).unwrap();
         assert_eq!(versions.len(), 2);
-        let titles: BTreeSet<_> = versions
-            .iter()
-            .filter_map(|v| v.title.as_deref())
-            .collect();
+        let titles: BTreeSet<_> = versions.iter().filter_map(|v| v.title.as_deref()).collect();
         assert_eq!(titles, BTreeSet::from(["title-from-a", "title-from-b"]));
         let displayed = store.get(&item_id).unwrap().item;
         assert!(
@@ -802,7 +802,11 @@ fn three_devices_converge_in_any_order() {
 
         let displayed_0 = stores[0].get(&item_id).unwrap().item;
         let versions_0 = stores[0].item_versions(&item_id).unwrap();
-        assert_eq!(versions_0.len(), 3, "all three concurrent edits must survive");
+        assert_eq!(
+            versions_0.len(),
+            3,
+            "all three concurrent edits must survive"
+        );
         for i in 1..3 {
             assert_eq!(stores[i].get(&item_id).unwrap().item, displayed_0);
             assert_eq!(stores[i].item_versions(&item_id).unwrap(), versions_0);
@@ -966,7 +970,8 @@ fn mixed_old_and_new_devices_converge_safely() {
     }
 
     // 1. Introduction sent to an older peer omits `capabilities` and passes strict legacy decode.
-    let legacy_intro = build_device_introduction_for_peer(&store_a, &new_a.identity, false).unwrap();
+    let legacy_intro =
+        build_device_introduction_for_peer(&store_a, &new_a.identity, false).unwrap();
     let legacy_intro_bytes = serde_json::to_vec(&legacy_intro).unwrap();
     let _: LegacyVaultDeviceIntroV1 = serde_json::from_slice(&legacy_intro_bytes)
         .expect("older peer with deny_unknown_fields must accept legacy introduction");
@@ -975,11 +980,15 @@ fn mixed_old_and_new_devices_converge_safely() {
     //    both the batch signature and the legacy record signature valid.
     let deleted_by_new = ItemId::new();
     store_a
-        .add(&new_item_with_id(deleted_by_new.clone(), "doomed", "s-doomed"))
+        .add(&new_item_with_id(
+            deleted_by_new.clone(),
+            "doomed",
+            "s-doomed",
+        ))
         .unwrap();
     store_a.delete(&deleted_by_new).unwrap();
-    let for_old = build_sync_batches_for_peer(&home_a, &mut store_a, &new_a.identity, false)
-        .unwrap();
+    let for_old =
+        build_sync_batches_for_peer(&home_a, &mut store_a, &new_a.identity, false).unwrap();
     let for_old_bytes = serde_json::to_vec(&for_old[0]).unwrap();
     let parsed_old: LegacyVaultSyncV1 = serde_json::from_slice(&for_old_bytes)
         .expect("older peer with deny_unknown_fields must accept stripped tombstone batch");
@@ -1065,7 +1074,10 @@ fn mixed_old_and_new_devices_converge_safely() {
     // Relaying A's legacy tombstone to B also deletes on B and converges with zero rewrites.
     let from_a = build_sync_batches(&home_a, &mut store_a, &new_a.identity).unwrap();
     apply_sync_batch(&home_b, &mut store_b, &new_b.device_id(), &from_a[0]).unwrap();
-    assert!(matches!(store_b.get(&pre_upgrade_id), Err(StoreError::NotFound)));
+    assert!(matches!(
+        store_b.get(&pre_upgrade_id),
+        Err(StoreError::NotFound)
+    ));
     let from_b = build_sync_batches(&home_b, &mut store_b, &new_b.identity).unwrap();
     assert_eq!(
         apply_sync_batch(&home_a, &mut store_a, &new_a.device_id(), &from_b[0])
@@ -1101,10 +1113,7 @@ fn mixed_old_and_new_devices_converge_safely() {
     );
     let versions = store_a.item_versions(&shared_id).unwrap();
     assert_eq!(versions.len(), 2);
-    let titles: BTreeSet<_> = versions
-        .iter()
-        .filter_map(|v| v.title.as_deref())
-        .collect();
+    let titles: BTreeSet<_> = versions.iter().filter_map(|v| v.title.as_deref()).collect();
     assert_eq!(titles, BTreeSet::from(["from-new", "from-old"]));
 }
 
@@ -1119,7 +1128,11 @@ struct OldRelay<'a> {
 }
 
 impl<'a> OldRelay<'a> {
-    fn new(fixture: &'a Fixture, recipients: &[age::x25519::Recipient], peers: &[&Fixture]) -> Self {
+    fn new(
+        fixture: &'a Fixture,
+        recipients: &[age::x25519::Recipient],
+        peers: &[&Fixture],
+    ) -> Self {
         let home = fixture.root.path().join("old-relay");
         let mut store = Store::open(&home, &fixture.identity, recipients).unwrap();
         let mut pubkeys = BTreeMap::new();
@@ -1260,7 +1273,11 @@ fn old_relay_between_new_peers() {
         .add(&new_item_with_id(id_del.clone(), "to-delete", "s-del"))
         .unwrap();
     store_a
-        .add(&new_item_with_id(id_del_conc.clone(), "base-conc", "s-conc"))
+        .add(&new_item_with_id(
+            id_del_conc.clone(),
+            "base-conc",
+            "s-conc",
+        ))
         .unwrap();
 
     let seed = build_sync_batches_for_peer(&home_a, &mut store_a, &new_a.identity, false).unwrap();
@@ -1274,7 +1291,11 @@ fn old_relay_between_new_peers() {
         .update(&new_item_with_id(id_edit.clone(), "edit-b", "sb"))
         .unwrap();
     store_b
-        .update(&new_item_with_id(id_del_conc.clone(), "b-conc-edit", "sb-conc"))
+        .update(&new_item_with_id(
+            id_del_conc.clone(),
+            "b-conc-edit",
+            "sb-conc",
+        ))
         .unwrap();
 
     store_a
@@ -1314,10 +1335,7 @@ fn old_relay_between_new_peers() {
     for store in [&store_a, &store_b] {
         let versions = store.item_versions(&id_edit).unwrap();
         assert_eq!(versions.len(), 2);
-        let titles: BTreeSet<_> = versions
-            .iter()
-            .filter_map(|v| v.title.as_deref())
-            .collect();
+        let titles: BTreeSet<_> = versions.iter().filter_map(|v| v.title.as_deref()).collect();
         assert_eq!(titles, BTreeSet::from(["edit-a", "edit-b"]));
     }
     assert_eq!(
@@ -1330,7 +1348,10 @@ fn old_relay_between_new_peers() {
     assert!(matches!(store_b.get(&id_del), Err(StoreError::NotFound)));
 
     // B's concurrent edit under the higher-version stripped delete was preserved as restorable.
-    assert!(matches!(store_b.get(&id_del_conc), Err(StoreError::NotFound)));
+    assert!(matches!(
+        store_b.get(&id_del_conc),
+        Err(StoreError::NotFound)
+    ));
     let restorable = store_b.item_versions(&id_del_conc).unwrap();
     assert!(restorable
         .iter()
@@ -1364,15 +1385,31 @@ fn undecryptable_record_is_parked() {
     store_a.delete(&tomb_id).unwrap();
 
     let unsealed_for_b = build_sync_batches(&home_a, &mut store_a, &dev_a.identity).unwrap();
-    let merged =
-        apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &unsealed_for_b[0]).unwrap();
-    assert_eq!(merged.written, 0, "undecryptable records are parked, not written");
-    assert_eq!(merged.skipped, 0, "authenticated records are parked, not skipped");
+    let merged = apply_sync_batch(
+        &home_b,
+        &mut store_b,
+        &dev_b.device_id(),
+        &unsealed_for_b[0],
+    )
+    .unwrap();
+    assert_eq!(
+        merged.written, 0,
+        "undecryptable records are parked, not written"
+    );
+    assert_eq!(
+        merged.skipped, 0,
+        "authenticated records are parked, not skipped"
+    );
 
     let parked_ids = parked_item_ids(&store_b).unwrap();
     assert!(parked_ids.contains(&secret_id.to_string()));
     assert!(parked_ids.contains(&tomb_id.to_string()));
-    assert_eq!(parked_records(&store_b, &secret_id.to_string()).unwrap().len(), 1);
+    assert_eq!(
+        parked_records(&store_b, &secret_id.to_string())
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(matches!(store_b.get(&secret_id), Err(StoreError::NotFound)));
     assert_eq!(
         store_b.list().unwrap().len(),
@@ -1469,15 +1506,22 @@ fn merging_more_than_sixteen_concurrent_heads_audits_item_heads_capped() {
             ))
             .unwrap();
         let batch = build_sync_batches(&b_home, &mut store_b, &dev_b.identity).unwrap();
-        apply_sync_batch_with_sink(&home_a, &mut store_a, &sink_a, &dev_a.device_id(), &batch[0])
-            .unwrap();
+        apply_sync_batch_with_sink(
+            &home_a,
+            &mut store_a,
+            &sink_a,
+            &dev_a.device_id(),
+            &batch[0],
+        )
+        .unwrap();
     }
 
     assert_eq!(store_a.item_versions(&item_id).unwrap().len(), 16);
     assert!(
         audit_tail(&home_a)
             .iter()
-            .any(|line| line.contains("\"item_heads_capped\"") && line.contains(&item_id.to_string())),
+            .any(|line| line.contains("\"item_heads_capped\"")
+                && line.contains(&item_id.to_string())),
         "dropping concurrent heads beyond 16 must emit Event::ItemHeadsCapped"
     );
     audit_a.verify().unwrap();

@@ -1,18 +1,24 @@
 use super::*;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use keyferryx_core::identity::{DeviceId, Identity, IdentityError, IdentityStore, MemoryStore, Secret};
-use keyferryx_core::presence::{PresenceError, PresenceMethod, ScriptedPresence};
+use keyferryx_core::identity::{
+    load_for_broker, DeviceId, IdentityError, IdentityStore, MemoryStore, Secret,
+};
+use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
 use keyferryx_core::service::owner::ItemInput;
-use keyferryx_core::service::{approval_request_digest, ApprovalInfo, Broker, RemoteAttestation};
+use keyferryx_core::service::protocol::ApprovalInfo;
+use keyferryx_core::service::provider_admin::ItemPatch;
+use keyferryx_core::service::use_layer::FIELD_HTTP_HOSTS;
+use keyferryx_core::service::{approval_request_digest, Broker, RemoteAttestation};
 use keyferryx_core::store::ItemKind;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
 use tower::ServiceExt as _;
 
+use crate::terminal::TerminalService;
 use crate::vault::approvers::ApproverRequest;
 use crate::vault::holder::VAULT_USE_MAX_REQUEST_BYTES;
 use crate::vault::{VaultBrokerHost, VaultBrokerSlot};
@@ -45,10 +51,7 @@ struct VaultRouteHarness {
 }
 
 impl VaultRouteHarness {
-    async fn new(
-        with_broker: bool,
-        presence_script: Vec<Result<PresenceMethod, PresenceError>>,
-    ) -> Self {
+    async fn new(with_broker: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(RemoteGatewayState::new_with_paths(
             Arc::new(TerminalService::default()),
@@ -62,7 +65,7 @@ impl VaultRouteHarness {
             let runtime = dir.path().join("vault-runtime");
             std::fs::create_dir_all(&home).unwrap();
             std::fs::create_dir_all(&runtime).unwrap();
-            let presence = Arc::new(ScriptedPresence::new(presence_script));
+            let presence = Arc::new(ScriptedPresence::new((0..4).map(|_| Ok(PresenceMethod::Scripted))));
             let identity = Arc::new(SyncMemoryStore::default());
             let host = VaultBrokerHost::start_in_with_identity(
                 home,
@@ -96,10 +99,24 @@ impl VaultRouteHarness {
         permission: DevicePermission,
         scope: DeviceAccessScope,
     ) -> (String, String) {
-        let code = self
-            .state
+        self.issue_token_with_attach(permission, scope, None)
+    }
+
+    fn issue_token_with_attach(
+        &self,
+        permission: DevicePermission,
+        scope: DeviceAccessScope,
+        attach_public_key: Option<String>,
+    ) -> (String, String) {
+        let code = uuid::Uuid::new_v4().to_string();
+        self.state
             .auth_manager
-            .issue_test_grant(permission, scope)
+            .register_scoped_pairing_capability_with_attach(
+                &code,
+                permission,
+                scope,
+                attach_public_key,
+            )
             .unwrap();
         let (token, device) = self
             .state
@@ -115,15 +132,24 @@ impl VaultRouteHarness {
 
     fn seed_canary_item(&self, title: &str) -> String {
         self.broker()
-            .owner_item_add(&ItemInput {
-                id: None,
-                kind: ItemKind::ApiKey,
-                title: title.to_owned(),
-                username: None,
-                secret: CANARY.to_owned(),
-                origin: Some("https://api.example.test".to_owned()),
-                tags: vec!["ci".to_owned()],
-            })
+            .owner_item_add_with(
+                &ItemInput {
+                    id: None,
+                    kind: ItemKind::ApiKey,
+                    title: title.to_owned(),
+                    username: None,
+                    secret: CANARY.to_owned(),
+                    origin: None,
+                    tags: Vec::new(),
+                },
+                ItemPatch {
+                    settings: std::collections::BTreeMap::from([(
+                        FIELD_HTTP_HOSTS.to_owned(),
+                        Some("api.example.test".to_owned()),
+                    )]),
+                    ..ItemPatch::default()
+                },
+            )
             .expect("seed canary item")
             .to_string()
     }
@@ -168,7 +194,7 @@ async fn wait_for_pending_approval(
 
 #[tokio::test]
 async fn vault_routes_require_token() {
-    let harness = VaultRouteHarness::new(false, vec![]).await;
+    let harness = VaultRouteHarness::new(false).await;
     for (method, uri, body) in [
         ("POST", "/api/v1/vault/use", b"{}".to_vec()),
         ("GET", "/api/v1/vault/approvals", Vec::new()),
@@ -182,7 +208,7 @@ async fn vault_routes_require_token() {
 
 #[tokio::test]
 async fn vault_routes_reject_view_only_device() {
-    let harness = VaultRouteHarness::new(false, vec![]).await;
+    let harness = VaultRouteHarness::new(false).await;
     let (token, _) = harness.issue_token(DevicePermission::View, DeviceAccessScope::Machine);
 
     let (status, body) = harness
@@ -204,7 +230,7 @@ async fn vault_routes_reject_view_only_device() {
 
 #[tokio::test]
 async fn vault_use_rejects_device_without_machine_scope() {
-    let harness = VaultRouteHarness::new(false, vec![]).await;
+    let harness = VaultRouteHarness::new(false).await;
     let (token, _) = harness.issue_token(DevicePermission::Control, DeviceAccessScope::Mirror);
     let (status, body) = harness
         .send("POST", "/api/v1/vault/use", Some(&token), b"{}".to_vec())
@@ -215,7 +241,7 @@ async fn vault_use_rejects_device_without_machine_scope() {
 
 #[tokio::test]
 async fn vault_routes_return_broker_unavailable_when_no_broker() {
-    let harness = VaultRouteHarness::new(false, vec![]).await;
+    let harness = VaultRouteHarness::new(false).await;
     let (token, _) = harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
 
     let use_body = serde_json::to_vec(&json!({
@@ -243,7 +269,7 @@ async fn vault_routes_return_broker_unavailable_when_no_broker() {
 
 #[tokio::test]
 async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
-    let harness = VaultRouteHarness::new(true, vec![]).await;
+    let harness = VaultRouteHarness::new(true).await;
     let (token, _) = harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
 
     let oversized_use = vec![b' '; VAULT_USE_MAX_REQUEST_BYTES + 1];
@@ -310,7 +336,7 @@ async fn vault_routes_reject_oversized_and_unknown_field_bodies() {
 
 #[tokio::test]
 async fn vault_use_binds_principal_to_device_id_even_when_body_claims_another_machine() {
-    let harness = Arc::new(VaultRouteHarness::new(true, vec![]).await);
+    let harness = Arc::new(VaultRouteHarness::new(true).await);
     let (token, device_id) =
         harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
     let item_id = harness.seed_canary_item("api-key");
@@ -359,17 +385,15 @@ async fn vault_use_binds_principal_to_device_id_even_when_body_claims_another_ma
 #[tokio::test]
 async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
     let harness = Arc::new(
-        VaultRouteHarness::new(true, vec![Ok(PresenceMethod::Scripted)]).await,
+        VaultRouteHarness::new(true).await,
     );
-    let (token, device_id) =
-        harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
     let attach_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
     let attach_public = x25519_dalek::PublicKey::from(&attach_secret);
-    let attach_b64 = URL_SAFE_NO_PAD.encode(attach_public.as_bytes());
-    assert!(harness
-        .state
-        .auth_manager
-        .set_device_attach_public_key(&device_id, &attach_b64));
+    let (token, _) = harness.issue_token_with_attach(
+        DevicePermission::Control,
+        DeviceAccessScope::Machine,
+        Some(STANDARD.encode(attach_public.as_bytes())),
+    );
 
     let item_id = harness.seed_canary_item("run-secret");
     let broker = harness.broker();
@@ -380,9 +404,10 @@ async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
         "method": "use.run",
         "params": {
             "item": item_id,
-            "program": "/bin/echo",
+            "program": std::env::current_exe().unwrap(),
+            "program_sha256": [7u8; 32],
             "args": ["ok"],
-            "envName": "TEST_SECRET"
+            "env": "TEST_SECRET"
         }
     }))
     .unwrap();
@@ -415,18 +440,21 @@ async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
 #[tokio::test]
 async fn vault_answer_refusing_needs_no_signature_and_attestation_checks_enforce_key_digest_and_replay() {
     let harness = Arc::new(
-        VaultRouteHarness::new(true, vec![Ok(PresenceMethod::Scripted)]).await,
+        VaultRouteHarness::new(true).await,
     );
     let (token, _) = harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
     let item_id = harness.seed_canary_item("attested-secret");
     let broker = harness.broker();
 
-    let phone = Identity::generate();
-    let stranger = Identity::generate();
-    let phone_pk = URL_SAFE_NO_PAD.encode(phone.public_key_bytes());
+    let new_signer = || load_for_broker(&MemoryStore::default(), DeviceId::new()).unwrap();
+    let phone = new_signer();
+    let stranger = new_signer();
     broker
-        .owner_approver_accept(phone.device_id(), "test-phone", &phone_pk)
-        .await
+        .owner_approver_add(
+            &phone.device_id().to_string(),
+            "test-phone",
+            phone.verifying_key().to_bytes(),
+        )
         .expect("accept phone approver");
 
     // Verify GET /api/v1/vault/approvals lists the accepted approver and seeded item.
@@ -558,7 +586,7 @@ async fn vault_answer_refusing_needs_no_signature_and_attestation_checks_enforce
 
 #[tokio::test]
 async fn vault_approver_request_returns_code() {
-    let harness = VaultRouteHarness::new(true, vec![]).await;
+    let harness = VaultRouteHarness::new(true).await;
     let (token, _) = harness.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
     let req = ApproverRequest {
         id: DeviceId::new().to_string(),

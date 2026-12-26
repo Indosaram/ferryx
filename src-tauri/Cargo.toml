@@ -475,6 +475,7 @@ keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "c7c7b7
 proptest = "1"
 tempfile = "3.17"
 tokio-test = "0.4"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1.53", features = ["test-util"] }
 # The remote-desktop loopback contract tests drive a real HostServer over TLS-PSK and
 # encrypted UDP without a physical display. The `testing` feature opens the synthetic

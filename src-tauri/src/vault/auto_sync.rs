@@ -27,9 +27,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
 use super::broker_host::{VaultBrokerError, VaultBrokerSlot};
-use super::device_sync::{
-    DevicePubkeys, VaultDeviceIntroV1, VaultSyncV1, VAULT_CAUSAL_CAPABILITY,
-};
+use super::device_sync::{DevicePubkeys, VaultDeviceIntroV1, VaultSyncV1, VAULT_CAUSAL_CAPABILITY};
 use super::joiner::{self, SyncTransport};
 use super::owner_ipc::{OwnerError, OwnerResult, PairedHostSyncTransport};
 use crate::paired_host::client as paired_host_client;

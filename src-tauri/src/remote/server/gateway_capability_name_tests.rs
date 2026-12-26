@@ -106,8 +106,12 @@ fn vault_causal_capability_is_advertised_beside_vault_sync_for_machine_control_o
     let machine_control = gateway_capability_names(true, true, true, false, false, false);
     assert!(machine_control.contains(&crate::vault::VAULT_SYNC_CAPABILITY));
     assert!(machine_control.contains(&crate::vault::VAULT_CAUSAL_CAPABILITY));
-    assert!(!gateway_capability_names(true, true, false, true, true, true)
-        .contains(&crate::vault::VAULT_CAUSAL_CAPABILITY));
-    assert!(!gateway_capability_names(true, false, true, true, true, true)
-        .contains(&crate::vault::VAULT_CAUSAL_CAPABILITY));
+    assert!(
+        !gateway_capability_names(true, true, false, true, true, true)
+            .contains(&crate::vault::VAULT_CAUSAL_CAPABILITY)
+    );
+    assert!(
+        !gateway_capability_names(true, false, true, true, true, true)
+            .contains(&crate::vault::VAULT_CAUSAL_CAPABILITY)
+    );
 }

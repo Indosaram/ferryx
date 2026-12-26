@@ -391,8 +391,9 @@ fn load_parked_item_ids(store: &Store<'_>) -> Result<BTreeSet<String>, DeviceSyn
         .get_meta(PARKED_ITEM_INDEX_KEY)
         .map_err(|_| DeviceSyncError::Store)?
     {
-        Some(bytes) if !bytes.is_empty() => serde_json::from_slice::<BTreeSet<String>>(&bytes)
-            .map_err(|_| DeviceSyncError::Store),
+        Some(bytes) if !bytes.is_empty() => {
+            serde_json::from_slice::<BTreeSet<String>>(&bytes).map_err(|_| DeviceSyncError::Store)
+        }
         _ => Ok(BTreeSet::new()),
     }
 }

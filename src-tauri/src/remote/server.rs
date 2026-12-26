@@ -744,15 +744,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/vault/approvals", get(vault_approvals))
         .route(
             "/api/v1/vault/approvals/answer",
-            post(vault_answer).layer(axum::extract::DefaultBodyLimit::max(
-                VAULT_ANSWER_MAX_BYTES,
-            )),
+            post(vault_answer).layer(axum::extract::DefaultBodyLimit::max(VAULT_ANSWER_MAX_BYTES)),
         )
         .route(
             "/api/v1/vault/approver",
-            post(vault_approver_request).layer(axum::extract::DefaultBodyLimit::max(
-                VAULT_ANSWER_MAX_BYTES,
-            )),
+            post(vault_approver_request)
+                .layer(axum::extract::DefaultBodyLimit::max(VAULT_ANSWER_MAX_BYTES)),
         )
         .route(
             "/api/v1/workspace/paste-upload",

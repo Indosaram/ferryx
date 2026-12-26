@@ -84,10 +84,7 @@ pub fn device_capabilities(
 ///
 /// # Errors
 /// As [`device_capabilities`].
-pub fn device_supports_causal(
-    store: &Store<'_>,
-    device_id: &str,
-) -> Result<bool, DeviceSyncError> {
+pub fn device_supports_causal(store: &Store<'_>, device_id: &str) -> Result<bool, DeviceSyncError> {
     Ok(device_capabilities(store, device_id)?
         .iter()
         .any(|cap| cap == VAULT_CAUSAL_CAPABILITY))

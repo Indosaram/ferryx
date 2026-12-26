@@ -885,9 +885,8 @@ fn dispatch_device_sync(
                 .get("causal")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let intro =
-                build_device_introduction_for_peer(&store, &identity, peer_supports_causal)
-                    .map_err(VaultBrokerError::DeviceSync)?;
+            let intro = build_device_introduction_for_peer(&store, &identity, peer_supports_causal)
+                .map_err(VaultBrokerError::DeviceSync)?;
             serde_json::to_value(intro)
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
         }

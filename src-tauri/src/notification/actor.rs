@@ -1532,10 +1532,8 @@ fn sync_vault_approvals(
         ));
     }
     for answered in active.difference(&current) {
-        effects.append(&mut kernel.apply(
-            AttentionInput::RemoveItem { key: key(answered) },
-            now_ms,
-        ));
+        effects
+            .append(&mut kernel.apply(AttentionInput::RemoveItem { key: key(answered) }, now_ms));
     }
     *active = current;
     effects

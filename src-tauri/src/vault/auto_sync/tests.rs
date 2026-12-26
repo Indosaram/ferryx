@@ -90,10 +90,7 @@ fn capability_probing_gates_causal_sync_on_host_and_signed_intro() {
         &json!({ "capabilities": ["vaultSyncV1", "vaultCausalV1"] }),
         VAULT_CAUSAL_CAPABILITY
     ));
-    assert!(!capabilities_include(
-        &json!({}),
-        VAULT_CAUSAL_CAPABILITY
-    ));
+    assert!(!capabilities_include(&json!({}), VAULT_CAUSAL_CAPABILITY));
 
     let legacy_intro = VaultDeviceIntroV1 {
         sender_device_id: "dev-1".to_owned(),

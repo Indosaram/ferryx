@@ -78,9 +78,7 @@ pub(super) fn sealed_record(mut record: SyncItemRecord, writer: &Fixture) -> Syn
     sealed.seal(&writer.identity);
     record.writer_device_id = sealed.writer_device_id;
     record.signature_b64 = BASE64.encode(sealed.signature);
-    record.tombstone_signature_b64 = sealed
-        .tombstone_signature
-        .map(|bytes| BASE64.encode(bytes));
+    record.tombstone_signature_b64 = sealed.tombstone_signature.map(|bytes| BASE64.encode(bytes));
     record
 }
 

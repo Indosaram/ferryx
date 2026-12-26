@@ -727,13 +727,8 @@ pub async fn push_local_batches(
         let _lock = super::store_lock::acquire(&home_b).map_err(|_| JoinError::Transport)?;
         let mut store =
             open_authorized_store(&home_b, &identity_b).map_err(|_| JoinError::Transport)?;
-        build_sync_batches_for_peer_with_lock(
-            &mut store,
-            &identity_b,
-            peer_supports_causal,
-            &_lock,
-        )
-        .map_err(JoinError::from)
+        build_sync_batches_for_peer_with_lock(&mut store, &identity_b, peer_supports_causal, &_lock)
+            .map_err(JoinError::from)
     })
     .await
     .map_err(|_| JoinError::Transport)??;
