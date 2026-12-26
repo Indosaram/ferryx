@@ -739,7 +739,11 @@ fn is_local_joiner_method(method: &str) -> bool {
 fn is_broker_joiner_method(method: &str) -> bool {
     matches!(
         method,
-        "join.begin" | "join.confirm" | "join.begin_paired" | "join.confirm_paired" | "join.pending_hosts"
+        "join.begin"
+            | "join.confirm"
+            | "join.begin_paired"
+            | "join.confirm_paired"
+            | "join.pending_hosts"
     )
 }
 

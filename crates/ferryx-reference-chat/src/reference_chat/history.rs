@@ -5428,14 +5428,20 @@ mod tests {
         // even when the remote shell skipped `cat` (body_len == 0).
         let over = validate_remote_bounded_full_file_read(budget + 1, 0, budget)
             .expect_err("over-budget read must fail");
-        assert!(over.contains("remote read limit"), "unexpected reason: {over}");
+        assert!(
+            over.contains("remote read limit"),
+            "unexpected reason: {over}"
+        );
         assert!(over.contains("ferryx-cli"), "unexpected reason: {over}");
 
         // (f) Within budget but truncated or concurrently appended reports incomplete read
         // (not over-limit).
         let truncated = validate_remote_bounded_full_file_read(1024, 512, budget)
             .expect_err("truncated read must fail");
-        assert_eq!(truncated, "the paired host's transcript read was incomplete");
+        assert_eq!(
+            truncated,
+            "the paired host's transcript read was incomplete"
+        );
         assert!(!truncated.contains("remote read limit"));
 
         let concurrent_append = validate_remote_bounded_full_file_read(1024, 1280, budget)

@@ -389,13 +389,15 @@ fn join_failure(error: OwnerCallError) -> ExitCode {
         OwnerCallError::Unexpected(reply) => ("BROKER_ERROR".to_owned(), reply),
     };
     eprintln!("ferryx-cli vault join: {code}: {message}");
-    ExitCode::from(if code == JoinError::SasNotConfirmed.code() || code == JoinError::SasMismatch.code() {
-        3
-    } else if code == JoinError::Transport.code() {
-        5
-    } else {
-        4
-    })
+    ExitCode::from(
+        if code == JoinError::SasNotConfirmed.code() || code == JoinError::SasMismatch.code() {
+            3
+        } else if code == JoinError::Transport.code() {
+            5
+        } else {
+            4
+        },
+    )
 }
 
 #[cfg(test)]
