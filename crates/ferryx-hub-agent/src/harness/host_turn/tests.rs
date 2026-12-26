@@ -293,6 +293,58 @@ async fn a_failed_chat_turn_names_the_work_it_started() {
     assert!(shown.contains(&goal_id), "{shown}");
 }
 
+/// A panel chat turn ends once its harness took the stop, also when the run goes on.
+#[tokio::test]
+async fn a_stopped_chat_turn_does_not_wait_for_its_run_to_end() {
+    let pool = crate::supervisor::system_work::tests::owner_pool().await;
+    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+    host.hold("README");
+    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+    bot.scope_sync(|| crate::supervisor::core_agent::install(core.clone()));
+    let req = HarnessTurnRequest {
+        thread_id: "thr-held".to_owned(),
+        turn_id: "turn-held".to_owned(),
+        request_id: Some("req-held".to_owned()),
+        prompt: "fix the README".to_owned(),
+        system_context: None,
+        model_override: None,
+        effort_override: None,
+        permission_override: None,
+        workspace_path: None,
+        host_id: "local".to_owned(),
+        timeout: Duration::from_secs(600),
+        images: Vec::new(),
+        tainted: false,
+    };
+    let registry = TurnCancellationRegistry::new();
+    let handle = registry.register(&req.thread_id, &req.turn_id);
+    let (_stop, generation) = watch::channel(false);
+    let working = Arc::new(Notify::new());
+    let on_event = {
+        let working = Arc::clone(&working);
+        Arc::new(move |_: HarnessStreamEvent| working.notify_one())
+    };
+    let turn = super::super::core_turn::execute(&req, None, &[], handle, generation, on_event);
+    let stops = async {
+        host.asked().await;
+        host.start_held();
+        host.work_held();
+        working.notified().await;
+        assert!(registry.cancel_turn(&req.thread_id, &req.turn_id).cancelled);
+    };
+    let ended = bot.scope(async { tokio::join!(turn, stops) });
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(60), ended)
+        .await
+        .expect("the turn ends with the stop");
+    assert!(matches!(
+        outcome.unwrap(),
+        CliExecutionOutcome::Cancelled { .. }
+    ));
+    assert_eq!(host.stopped(), ["held"]);
+    assert!(core.stop_running_turns().await.is_empty());
+    assert_eq!(host.stopped(), ["held"], "nothing is left to stop");
+}
+
 #[tokio::test]
 async fn a_refused_permission_or_effort_reaches_the_caller() {
     for code in [PERMISSION_UNSUPPORTED, EFFORT_UNSUPPORTED] {
