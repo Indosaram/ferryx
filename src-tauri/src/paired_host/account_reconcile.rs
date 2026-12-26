@@ -175,7 +175,10 @@ pub(super) struct AccountSessionFence {
     seen: u64,
     /// The session file and what it held when the work started. Another process
     /// (`ferryx-cli account login`) replaces it without this daemon counting an end.
-    saved: Option<(std::path::PathBuf, crate::account::enroll_client::StoredAccountSession)>,
+    saved: Option<(
+        std::path::PathBuf,
+        crate::account::enroll_client::StoredAccountSession,
+    )>,
 }
 
 impl AccountSessionFence {

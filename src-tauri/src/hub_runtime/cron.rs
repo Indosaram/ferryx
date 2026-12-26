@@ -1141,7 +1141,10 @@ mod busy_retry_tests {
             claimed_occurrence_time(raw.as_deref(), std::time::SystemTime::UNIX_EPOCH)
         };
         assert_eq!(at(next_run_of(&path, "handed-over")), at(due));
-        assert!(!running.is_finished(), "the daemon goes on, so does its run");
+        assert!(
+            !running.is_finished(),
+            "the daemon goes on, so does its run"
+        );
         assert_eq!(run_status_of(&path, "started"), "running");
 
         settle_handed_over(&pool, &lanes, true).await;

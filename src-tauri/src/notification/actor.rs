@@ -3144,11 +3144,13 @@ mod tests {
                             }),
                             Ok(DaemonRequest::PairedTerminalDescriptor { session_id }) => {
                                 let epoch = crate::scoped_contracts::Epoch(1);
-                                let target = crate::remote::machine_protocol::RemoteTerminalTarget {
-                                    machine_id: "machine-1".into(),
-                                    daemon_epoch: epoch,
-                                    session_id: session_id.replace("daemon-session:p", "owner-"),
-                                };
+                                let target =
+                                    crate::remote::machine_protocol::RemoteTerminalTarget {
+                                        machine_id: "machine-1".into(),
+                                        daemon_epoch: epoch,
+                                        session_id: session_id
+                                            .replace("daemon-session:p", "owner-"),
+                                    };
                                 serde_json::to_value(DaemonResponse::PairedTerminalDescriptorOk {
                                     descriptor: Some(crate::terminal::paired_daemon::Descriptor {
                                         host_id: "omarchy".into(),
@@ -3187,9 +3189,12 @@ mod tests {
                     .build()
                     .unwrap();
             let navigated_tx = navigated_tx.clone();
-            window.listen(crate::window_registry::ATTENTION_NAVIGATE_EVENT, move |_| {
-                let _ = navigated_tx.send(label);
-            });
+            window.listen(
+                crate::window_registry::ATTENTION_NAVIGATE_EVENT,
+                move |_| {
+                    let _ = navigated_tx.send(label);
+                },
+            );
         }
         app.manage(queue);
         let actor = DesktopNotificationActor::start_with_paths(
