@@ -587,6 +587,53 @@ async fn slack_two_open_questions_are_answered_newest_first_or_by_reply() {
     assert_eq!(projects, [ferryx, other]);
 }
 
+/// In the thread below a question a newer question was asked. A number there answers the newer one,
+/// also when the model calls no work tool, and then nothing more; the older one still takes an
+/// option's name.
+#[tokio::test]
+async fn a_slack_thread_reply_answers_the_newest_question_of_the_thread() {
+    use crate::supervisor::system_work::tests::open_questions;
+    let (pool, _, ferryx, other) = multi_project_pool().await;
+    let asking = FakeConversation::new(&pool, true, "Pick one");
+    let quiet = FakeConversation::new(&pool, false, "Just a message");
+    let (base, _) = serve_scripted("UBOT", Vec::new()).await;
+    let root = "7985.000009";
+    with_test_api(base, "xoxb-test".into(), async {
+        let first = dm("UOWNER", "D27", "7985.000001", "오타 고쳐줘");
+        t21_turn(&pool, &asking, &first).await;
+        sqlx::query("UPDATE supervisor_questions SET question_message_ts = ?")
+            .bind(root)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = dm_in_thread("D27", root, "7985.000010", "문서도 고쳐줘");
+        t21_turn(&pool, &asking, &second).await;
+        assert_eq!(open_questions(&pool, "project").await, 2);
+
+        let number = dm_in_thread("D27", root, "7985.000011", "2");
+        t21_turn(&pool, &quiet, &number).await;
+        let older: Vec<String> = sqlx::query_scalar(
+            "SELECT question_message_ts FROM supervisor_questions WHERE status = 'open'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(older, [root]);
+        let again = dm_in_thread("D27", root, "7985.000012", "2");
+        t21_turn(&pool, &quiet, &again).await;
+        assert_eq!(goals(&pool).await, 1);
+        let name = dm_in_thread("D27", root, "7985.000013", "ferryx");
+        t21_turn(&pool, &quiet, &name).await;
+    })
+    .await;
+    let projects: Vec<String> =
+        sqlx::query_scalar("SELECT project_id FROM supervisor_goals ORDER BY rowid")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(projects, [other, ferryx]);
+}
+
 /// In a real Slack thread the question is a reply, not the root, so the owner's answer
 /// references the thread root. It still answers the thread's open question, with or without
 /// the question id in front of the option.
