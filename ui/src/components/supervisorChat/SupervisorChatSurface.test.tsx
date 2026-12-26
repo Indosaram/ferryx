@@ -8,7 +8,7 @@ import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIden
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
-import { keepUnconfirmed, revokeDrafts } from "../../remote/chat/composer/draftStorage";
+import { keepUnconfirmed, revokeDrafts, saveDraft } from "../../remote/chat/composer/draftStorage";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
@@ -955,8 +955,8 @@ describe("SupervisorChatSurface", () => {
       await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
       fireEvent.click(row("thr-older"));
       const away = () => view.rerender(<div />);
-      const show = (threadId?: string, serving?: string | null) =>
-        view.rerender(<SupervisorChatSurface client={client} variant="desktop" hostId="mac-a" serving={serving} threadId={threadId} />);
+      const show = (threadId?: string, serving?: string | null, voicePort?: VoiceCallPort) =>
+        view.rerender(<SupervisorChatSurface client={client} variant="desktop" hostId="mac-a" serving={serving} threadId={threadId} voicePort={voicePort} />);
       return { fake, client, view, onThreadChange, away, show, move: () => view.rerender(surface("mac-b")) };
     }
 
@@ -1005,6 +1005,44 @@ describe("SupervisorChatSurface", () => {
       away();
       show();
       await waitFor(() => expect(row("thr-older")).toHaveAttribute("aria-current", "true"));
+    });
+
+    it.each(["a voice message", "a draft kept from before", "a retry"])("stays on the thread %s was sent in before the serving computer was known", async (way) => {
+      const { fake, away, show } = await openOlder();
+      away();
+      const latest = { hostId: "mac-a", supervisorId: "default", threadId: "thr-latest" };
+      if (way === "a draft kept from before") saveDraft(window.localStorage, latest, { text: "deploy it", attachments: [] });
+      if (way === "a retry") {
+        keepUnconfirmed(window.localStorage, latest, {
+          requestId: "req-retry",
+          prompt: "deploy it",
+          modelOverride: null,
+          effortOverride: null,
+          permissionOverride: null,
+          hadImages: false,
+          sentAt: AT,
+        });
+      }
+      const voicePort: VoiceCallPort = {
+        ...fakeVoicePort("deploy it"),
+        record: vi.fn(() => new Promise<string>(() => undefined)).mockResolvedValueOnce("UklGRg=="),
+      };
+      show(undefined, null, voicePort);
+      await waitFor(() => expect(row("thr-latest")).toHaveAttribute("aria-current", "true"));
+      if (way === "a voice message") {
+        const button = await screen.findByTestId("voice-conversation-button");
+        await act(async () => void fireEvent.click(button));
+      } else if (way === "a retry") {
+        fireEvent.click(await screen.findByTestId("chat-retry"));
+      } else {
+        await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toHaveValue("deploy it"));
+        fireEvent.click(screen.getByTestId("chat-send"));
+      }
+      expect(await screen.findByText("echo: deploy it")).toBeInTheDocument();
+      expect(sends(fake)).toMatchObject([{ threadId: "thr-latest" }]);
+
+      show(undefined, "mac-b", voicePort);
+      expect(row("thr-latest")).toHaveAttribute("aria-current", "true");
     });
 
     it("stays on the list after Back when the list is read again", async () => {
