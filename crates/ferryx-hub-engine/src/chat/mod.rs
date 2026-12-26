@@ -18,6 +18,7 @@ pub mod mrkdwn;
 pub mod notice_reply;
 pub mod owner_reply;
 pub mod owner_turn;
+pub mod posts;
 pub mod reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;

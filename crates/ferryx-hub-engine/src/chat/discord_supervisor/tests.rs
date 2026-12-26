@@ -456,14 +456,14 @@ impl Dm<'_> {
     async fn ask(&self, message_id: &str, question_message: &str) {
         self.say(message_id, "고쳐줘", None).await;
         // The stand-in transport reports no message id.
-        sqlx::query(
-            "UPDATE supervisor_questions SET question_message_ts = ?
-              WHERE question_message_ts IS NULL",
+        let asked: Vec<String> = sqlx::query_scalar(
+            "SELECT question_id FROM supervisor_questions WHERE question_message_ts IS NULL",
         )
-        .bind(question_message)
-        .execute(self.pool)
+        .fetch_all(self.pool)
         .await
         .unwrap();
+        crate::chat::posts::store_shown(self.pool, PLATFORM, "908", None, question_message, &asked)
+            .await;
     }
 }
 
@@ -642,8 +642,8 @@ async fn the_newer_of_two_questions_asked_together_takes_the_number() {
     for id in ids {
         sqlx::query(
             "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
-             conversation_id, channel_id, thread_id, question_message_ts, missing, options_json, draft_json, status, created_at)
-             VALUES(?, ?, ?, 'discord', 'discord:908:y', '908', '', 'q-both', 'project', ?, '{}', 'open', ?)",
+             conversation_id, channel_id, thread_id, missing, options_json, draft_json, status, created_at)
+             VALUES(?, ?, ?, 'discord', 'discord:908:y', '908', '', 'project', ?, '{}', 'open', ?)",
         )
         .bind(id)
         .bind(&supervisor_id)
@@ -657,6 +657,8 @@ async fn the_newer_of_two_questions_asked_together_takes_the_number() {
     let session = SessionKey::new("discord", None::<String>, "908", None::<String>, OWNER_ID);
     let both = format!("Question {}\nQuestion {}", ids[0], ids[1]);
     crate::chat::reply::store_posted(&pool, &session, &both).await;
+    let asked = ids.map(str::to_owned);
+    crate::chat::posts::store_shown(&pool, PLATFORM, "908", None, "q-both", &asked).await;
     let actor = owner_channel("908").actor(OWNER, "m-both", "2");
     let conversation = Conversation::channel(ChannelProvider::DISCORD, "908");
     for reference in [None, Some(Reference::Message("q-both".into()))] {

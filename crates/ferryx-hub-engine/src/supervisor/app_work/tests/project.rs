@@ -748,26 +748,32 @@ async fn a_turn_that_asked_runs_again_in_full() {
     assert_eq!(host.messages().len(), 2);
 }
 
-/// A later reply that shows the question again keeps it the one a number answers.
+/// A later reply that shows the question again, by its id, keeps it the one a number answers. One
+/// that only lists the same projects does not.
 #[tokio::test]
 async fn a_question_shown_again_still_takes_a_number() {
     use crate::supervisor::transcript::{append, Role};
-    let pool = many_project_pool().await;
-    let tools = t21_tools(&pool);
-    t21_submit(&tools, "req-shown1", "고쳐줘").await;
-    for (request, text) in [
-        ("reply:req-shown2", "All quiet."),
-        (
-            "reply:req-shown3",
-            "Still open:\n1. ferryx\n2. other\n3. pane",
-        ),
-    ] {
-        append(&pool, Role::Supervisor, text, &[], request, 1)
+    for (names_it, started) in [(true, 1), (false, 0)] {
+        let pool = many_project_pool().await;
+        let tools = t21_tools(&pool);
+        t21_submit(&tools, "req-shown1", "고쳐줘").await;
+        let question: String = sqlx::query_scalar("SELECT question_id FROM supervisor_questions")
+            .fetch_one(&pool)
             .await
             .unwrap();
+        let named = if names_it { question.as_str() } else { "" };
+        let again = format!("Still open: {named}\n1. ferryx\n2. other\n3. pane");
+        for (request, text) in [
+            ("reply:req-shown2", "All quiet."),
+            ("reply:req-shown3", again.as_str()),
+        ] {
+            append(&pool, Role::Supervisor, text, &[], request, 1)
+                .await
+                .unwrap();
+        }
+        say(&tools, &APP_TURNS, "req-shown4", "2", false).await;
+        assert_eq!(goals(&pool).await, started, "{again}");
     }
-    say(&tools, &APP_TURNS, "req-shown4", "2", false).await;
-    assert_eq!(goals(&pool).await, 1);
 }
 
 /// An answer refused after the model wrote its reply is named in that reply.
