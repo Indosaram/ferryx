@@ -167,17 +167,25 @@ pub struct ReconcileState {
     ended_sessions: Arc<AtomicU64>,
 }
 
-/// The account session a pass works for. It ends when the account signs out, even while the pass
-/// still holds the old token.
+/// The account session a pass works for. It ends when the account signs out or another session is
+/// saved in its place, even while the pass still holds the old token.
 #[derive(Clone, Default)]
 pub(super) struct AccountSessionFence {
     ended_sessions: Arc<AtomicU64>,
     seen: u64,
+    /// The session file and what it held when the work started. Another process
+    /// (`ferryx-cli account login`) replaces it without this daemon counting an end.
+    saved: Option<(std::path::PathBuf, crate::account::enroll_client::StoredAccountSession)>,
 }
 
 impl AccountSessionFence {
+    /// Blocking: reads the session file.
     pub(super) fn is_current(&self) -> bool {
+        use crate::account::enroll_client::load_account_session_at;
         self.ended_sessions.load(Ordering::SeqCst) == self.seen
+            && self.saved.as_ref().is_none_or(|(path, started)| {
+                load_account_session_at(path).is_some_and(|saved| saved == *started)
+            })
     }
 }
 
@@ -186,6 +194,7 @@ impl ReconcileState {
         AccountSessionFence {
             ended_sessions: Arc::clone(&self.ended_sessions),
             seen: self.ended_sessions.load(Ordering::SeqCst),
+            saved: None,
         }
     }
 
@@ -249,30 +258,30 @@ struct Credential {
 
 impl Credential {
     fn read(session: AccountSessionFence) -> Option<Self> {
-        Self::from_stored(
-            crate::account::enroll_client::load_account_session()?,
+        Self::read_from(
+            crate::account::enroll_client::account_session_path()?,
             session,
         )
     }
 
     fn read_in(dir: &std::path::Path, session: AccountSessionFence) -> Option<Self> {
-        use crate::account::enroll_client::{load_account_session_at, ACCOUNT_SESSION_FILE};
-        let path = dir.join(ACCOUNT_SESSION_FILE);
-        Self::from_stored(load_account_session_at(&path)?, session)
+        let path = dir.join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
+        Self::read_from(path, session)
     }
 
-    fn from_stored(
-        stored: crate::account::enroll_client::StoredAccountSession,
-        session: AccountSessionFence,
-    ) -> Option<Self> {
+    fn read_from(path: std::path::PathBuf, session: AccountSessionFence) -> Option<Self> {
+        let stored = crate::account::enroll_client::load_account_session_at(&path)?;
         let origin = stored.account_origin.trim_end_matches('/').to_owned();
         if origin.is_empty() || stored.session_token.trim().is_empty() {
             return None;
         }
         Some(Self {
             origin,
-            token: stored.session_token,
-            session,
+            token: stored.session_token.clone(),
+            session: AccountSessionFence {
+                saved: Some((path, stored)),
+                ..session
+            },
         })
     }
 }
@@ -469,8 +478,8 @@ impl PairedHostService {
     }
 
     /// [`PairedHostService::redeem_grant`] for a grant issued to the account session saved on this
-    /// machine: nothing is stored once that session has ended, also when it ended before the
-    /// grant arrived here.
+    /// machine: nothing is stored once that session has ended or was replaced, also when that
+    /// happened before the grant arrived here.
     pub(crate) async fn redeem_saved_session_grant(
         &self,
         request: RedeemGrantRequest,
@@ -486,19 +495,16 @@ impl PairedHostService {
     ) -> Result<HostView, ServiceError> {
         // Taken before the credential is read, as a reconcile pass does.
         let fence = self.reconcile_state.session_fence();
-        let session = fence.clone();
-        let saved = ferryx_foundation::blocking::run_blocking(move || {
-            let credential = env.read_credential(session);
-            Ok(credential.map(|credential| credential.token))
-        })
-        .await
-        .ok()
-        .flatten();
+        let saved =
+            ferryx_foundation::blocking::run_blocking(move || Ok(env.read_credential(fence)))
+                .await
+                .ok()
+                .flatten();
         let token = request.account_session_token.0.trim();
-        if saved.is_none_or(|saved| saved.trim() != token) {
+        let Some(credential) = saved.filter(|saved| saved.token.trim() == token) else {
             return Err(ServiceError::account_session_ended());
-        }
-        self.redeem_account_grant(request, fence).await
+        };
+        self.redeem_account_grant(request, credential.session).await
     }
 
     /// Idempotent: an already-usable host costs one inventory read and no network call.
@@ -507,7 +513,24 @@ impl PairedHostService {
             .await
     }
 
+    /// A pass whose session was replaced under it starts over with the one saved now: the pass
+    /// of the new sign-in leaves out the machines this one still had claimed.
     async fn reconcile_account_machines_with(&self, env: ReconcileEnv) -> ReconcileReport {
+        let mut paired = Vec::new();
+        loop {
+            match self.reconcile_session(env.clone()).await {
+                Ok(mut report) => {
+                    report.paired.extend(paired);
+                    return report;
+                }
+                Err(before) => paired.extend(before),
+            }
+        }
+    }
+
+    /// One pass for the session saved now; `Err` with the hosts it paired when that session ended
+    /// before the account's list could be applied to this machine.
+    async fn reconcile_session(&self, env: ReconcileEnv) -> Result<ReconcileReport, Vec<String>> {
         let mut report = ReconcileReport::default();
         let cred_env = env.clone();
         // Taken before the credential is read: a sign-out clears the credential first and ends
@@ -522,20 +545,20 @@ impl PairedHostService {
             .flatten()
         else {
             report.blocked = Some("NOT_SIGNED_IN".into());
-            return report;
+            return Ok(report);
         };
         let mut list = match self.account_machines(&credential).await {
             Ok(list) => list,
             Err(code) => {
                 report.blocked = Some(code);
-                return report;
+                return Ok(report);
             }
         };
         let paired = match self.paired_machine_epochs().await {
             Ok(epochs) => epochs,
             Err(_) => {
                 report.blocked = Some("INVENTORY_UNAVAILABLE".into());
-                return report;
+                return Ok(report);
             }
         };
         let id_env = env.clone();
@@ -551,6 +574,12 @@ impl PairedHostService {
         let mut report = self
             .reconcile_machine_batch(&credential, list.machines, &paired, local.as_deref(), &env)
             .await;
+        // The list of an ended session neither forgets rows nor enrolls this machine again.
+        let session = credential.session.clone();
+        let current = ferryx_foundation::blocking::run_blocking(move || Ok(session.is_current()));
+        if !current.await.unwrap_or(false) {
+            return Err(report.paired);
+        }
         // From here the pass pairs or self-heals; the prune must not have run yet, because a
         // forget may still be needed for a host the pairing pass itself dropped from the list.
         if list.authoritative {
@@ -564,7 +593,7 @@ impl PairedHostService {
         } else {
             tracing::debug!("account machine list was not an authoritative array; prune skipped");
         }
-        report
+        Ok(report)
     }
 
     /// Takes the home relay of every listed machine over into its inventory row. A machine that is
@@ -1851,10 +1880,38 @@ mod tests {
             stored = direct.host_id;
         }
 
-        // The saved session ended, or another one replaced it, before the link's request arrived.
         service
             .forget_account_hosts_for_origin(&relay.origin, &env)
             .await;
+        // A login by another process replaces the saved session without ending it in this daemon.
+        for from_link in [false, true] {
+            sign_in("fixture-session");
+            let pass = async {
+                if from_link {
+                    return service
+                        .redeem_saved_session_grant_with(grant("from-pass"), env.clone())
+                        .await;
+                }
+                let credential = env
+                    .read_credential(service.reconcile_state.session_fence())
+                    .unwrap();
+                service
+                    .redeem_account_grant(grant("from-pass"), credential.session)
+                    .await
+            };
+            let login = async {
+                let wait = std::time::Duration::from_secs(20);
+                let release = tokio::time::timeout(wait, arrivals.recv()).await;
+                sign_in("other-session");
+                release.unwrap().unwrap().send(()).unwrap();
+            };
+            let (paired, ()) = tokio::join!(pass, login);
+
+            assert_eq!(paired.unwrap_err().code, "ACCOUNT_SESSION_ENDED");
+            assert!(service.list().await.unwrap().is_empty());
+        }
+
+        // The saved session ended, or another one replaced it, before the link's request arrived.
         for replaced_by in [None, Some("next-session")] {
             if let Some(token) = replaced_by {
                 sign_in(token);
@@ -1873,6 +1930,49 @@ mod tests {
             .unwrap();
         assert_eq!(service.list().await.unwrap().len(), 1);
         relay.shutdown_graceful().await;
+    }
+
+    /// Another process signs in while a pass reads the old session's list: that list forgets no
+    /// row, and the pass goes on with the session saved now.
+    #[tokio::test]
+    async fn a_pass_whose_session_was_replaced_applies_the_new_sessions_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = env_in(directory.path());
+        let session_file = directory
+            .path()
+            .join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let account = origin.clone();
+        let sign_in = move |token: &str| {
+            crate::account::enroll_client::save_account_session_at(&session_file, &account, token)
+                .unwrap();
+        };
+        sign_in("old-session");
+        let list = axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let mut machines = serde_json::json!([]);
+            if headers["authorization"] == "Bearer old-session" {
+                sign_in("new-session");
+            } else {
+                machines =
+                    serde_json::json!([{ "machineId": "machine-kept", "enrollmentEpoch": 1 }]);
+            }
+            async move { axum::Json(machines) }
+        });
+        let router = axum::Router::new().route("/api/account/v1/machines", list);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let service = PairedHostService::open_test_loopback(directory.path().join("data"));
+        let kept = pair_attached(&service, &origin, "machine-kept").await;
+
+        let report = service.reconcile_account_machines_with(env).await;
+
+        assert_eq!(report.blocked, None);
+        assert!(report.forgotten.is_empty(), "{:?}", report.forgotten);
+        assert_eq!(report.already_usable, vec!["machine-kept".to_owned()]);
+        assert_eq!(service.list().await.unwrap()[0].host_id, kept);
+        server.abort();
     }
 
     /// A forget that loses the generation race inside the prune loop hits the

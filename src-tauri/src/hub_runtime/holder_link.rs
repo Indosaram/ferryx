@@ -260,20 +260,22 @@ impl HolderLink {
             Ok(grant) => hosts.redeem(grant).await,
             Err(reason) => Err(reason),
         };
-        // The account signed out meanwhile, which says nothing about the holder: the session of
-        // a new sign-in is tried at once instead of after the backoff.
-        if redeemed
-            .as_ref()
-            .is_err_and(|reason| reason.starts_with(ACCOUNT_SESSION_ENDED))
+        let needs_login = redeemed.as_ref().is_err_and(|reason| {
+            reason.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED)
+        });
+        // The account is signed out, or signed out meanwhile, which says nothing about the
+        // holder: the session of a new sign-in is tried at once instead of after the backoff.
+        // Without a session an attempt ends before any network call.
+        if needs_login
+            || redeemed
+                .as_ref()
+                .is_err_and(|reason| reason.starts_with(ACCOUNT_SESSION_ENDED))
         {
             *self.last_attempt.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
-        self.needs_login.store(
-            redeemed.as_ref().is_err_and(|reason| {
-                reason.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED)
-            }),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let needed_login = self
+            .needs_login
+            .swap(needs_login, std::sync::atomic::Ordering::Relaxed);
         match redeemed {
             Ok(host) if usable(&host) => {
                 tracing::info!(host_id = %host.host_id, "paired to the supervisor holder through the account");
@@ -289,7 +291,12 @@ impl HolderLink {
                 None
             }
             Err(reason) => {
-                tracing::warn!(%reason, "not paired to the supervisor holder");
+                // While signed out every forwarded call gets here: warn once.
+                if needs_login && needed_login {
+                    tracing::debug!(%reason, "not paired to the supervisor holder");
+                } else {
+                    tracing::warn!(%reason, "not paired to the supervisor holder");
+                }
                 self.set(Pairing::NotPaired);
                 None
             }
@@ -1146,7 +1153,8 @@ pub(crate) mod tests {
     }
 
     /// Signing out while the holder is being paired says nothing about the holder: a new sign-in
-    /// is tried at once, while a refused grant waits out the backoff.
+    /// is tried at once, also when something was forwarded while signed out, while a refused grant
+    /// waits out the backoff.
     #[tokio::test(start_paused = true)]
     async fn a_sign_out_during_the_pairing_does_not_hold_the_next_attempt() {
         let link = HolderLink::new();
@@ -1163,6 +1171,15 @@ pub(crate) mod tests {
             .await
             .is_none());
         assert_eq!(link.pairing_state(), "not paired to holder");
+        let signed_out = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        assert!(link
+            .holder_host(&holder(), &hosts, &signed_out)
+            .await
+            .is_none());
+        assert_eq!(link.pairing_reason(), Some(NEEDS_LOGIN_REASON));
         assert!(link
             .holder_host(&holder(), &hosts, &account)
             .await
