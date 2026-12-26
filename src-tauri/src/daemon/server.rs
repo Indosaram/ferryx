@@ -6,7 +6,6 @@ mod machine_gateway;
 mod control_server;
 #[path = "paired_fleet.rs"]
 pub(crate) mod paired_fleet;
-#[cfg(any(unix, test))]
 use super::handover::HandoverManager;
 use super::session_service::*;
 use crate::agent_detect::OwnerProof;
@@ -94,7 +93,6 @@ mod serve_loop;
 mod ssh_store;
 mod stream_pump;
 mod subscription_streams;
-#[cfg(any(unix, test))]
 mod transferred_ownership;
 mod transport_endpoints;
 
