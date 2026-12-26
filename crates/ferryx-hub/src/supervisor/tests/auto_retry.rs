@@ -261,10 +261,7 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
             );
         } else {
             let failure = failure.expect("the last failed retry is reported");
-            assert!(
-                failure.starts_with("실패: Write result.txt\n"),
-                "{failure}"
-            );
+            assert!(failure.starts_with("실패: Write result.txt\n"), "{failure}");
             assert!(failure.contains("다시 하라고 하거나"), "{failure}");
         }
         backdate_last_retry(&pool, &goal_id).await;

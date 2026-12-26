@@ -212,7 +212,7 @@ fn body_of(facts: &Facts<'_>) -> String {
     };
     let change = facts.change.clone().unwrap_or_else(|| {
         crate::locale::text(
-            "아직 확정된 변경이 없습니다",
+            "커밋된 변경이 없습니다",
             "Ferryx recorded no change for this goal",
         )
     });
@@ -454,11 +454,18 @@ pub async fn report_settled(
             .as_deref()
             .is_some_and(super::is_config_launch_failure)
         && super::auto_retry_count(pool, goal_id).await? < super::AUTO_RETRY_LIMIT;
+    let files = super::parts_finish::committed_files(pool, goal_id).await?;
+    let change: Vec<String> = pr
+        .map(|(url, state)| format!("pull request {url} ({state})"))
+        .into_iter()
+        .chain(files.map(|files| files.join(", ")))
+        .collect();
+    let change = (!change.is_empty()).then(|| change.join("; "));
     let body = body_of(&Facts {
         state: goal.run_state,
         title: &title,
         detail: goal.state_detail.as_deref(),
-        change: pr.map(|(url, state)| format!("pull request {url} ({state})")),
+        change,
         run,
         not_run,
         setup_wait,

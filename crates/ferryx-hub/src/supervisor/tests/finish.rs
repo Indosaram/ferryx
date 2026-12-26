@@ -23,7 +23,9 @@ use crate::supervisor::completion::{
 };
 use crate::supervisor::goal_report::report_settled;
 use crate::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
-use crate::supervisor::parts_finish::{integrate, merge_when_allowed, Integration};
+use crate::supervisor::parts_finish::{
+    committed_files, integrate, merge_when_allowed, Integration,
+};
 use crate::supervisor::{
     admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
     AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorRuntime,
@@ -344,6 +346,10 @@ async fn a_conflict_between_two_parts_is_left_for_the_integration_run() {
         integrate(&split.pool, &parent).await.unwrap(),
         Integration::Ready { merged: true, .. }
     ));
+    assert_eq!(
+        committed_files(&split.pool, &split.parent).await.unwrap(),
+        Some(vec!["shared.txt".to_owned()])
+    );
     split.complete(&split.parent).await;
     merge_when_allowed(&split.pool, &split.parent)
         .await

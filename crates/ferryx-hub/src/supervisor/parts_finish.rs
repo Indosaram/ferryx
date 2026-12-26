@@ -57,15 +57,15 @@ pub async fn parts_summary(
     }
     let list = |lines: Vec<String>| {
         if lines.is_empty() {
-            "none".to_owned()
+            crate::locale::text("없음", "none")
         } else {
             lines.join("; ")
         }
     };
-    let mut summary = format!(
-        "Parts finished: {}\nParts not finished: {}",
-        list(finished),
-        list(unfinished)
+    let (finished, unfinished) = (list(finished), list(unfinished));
+    let mut summary = crate::locale::text(
+        &format!("끝난 작업: {finished}\n끝나지 않은 작업: {unfinished}"),
+        &format!("Parts finished: {finished}\nParts not finished: {unfinished}"),
     );
     if let Some(line) = main_branch_line(pool, goal_id).await? {
         summary.push('\n');
@@ -92,6 +92,41 @@ async fn parent_branch(
     Ok(owned.map(|(repo, branch)| (PathBuf::from(repo), branch)))
 }
 
+/// The files the commits on the goal's own branch changed; `None` when it has no branch of its
+/// own on this machine or committed nothing there.
+pub async fn committed_files(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<Option<Vec<String>>, SupervisorError> {
+    let Some((repo, branch)) = parent_branch(pool, goal_id).await? else {
+        return Ok(None);
+    };
+    let start: Option<String> = sqlx::query_scalar(
+        "SELECT o.start_commit FROM lane_owned_worktrees o
+           JOIN supervisor_goals g ON g.lane_key = o.lane_key
+          WHERE g.goal_id = ? AND o.branch = ? AND o.start_commit IS NOT NULL
+          ORDER BY o.rowid DESC LIMIT 1",
+    )
+    .bind(goal_id)
+    .bind(&branch)
+    .fetch_optional(pool)
+    .await?;
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    let range = format!("{start}...{branch}");
+    let args = ["-c", "core.quotepath=off", "diff", "--name-only", &range];
+    // The report still goes out when the branch is gone; it then names no files.
+    match git(&repo, &args).await {
+        Ok(names) if names.is_empty() => Ok(None),
+        Ok(names) => Ok(Some(names.lines().map(str::to_owned).collect())),
+        Err(error) => {
+            tracing::warn!(%error, %goal_id, "the changed files could not be read for the report");
+            Ok(None)
+        }
+    }
+}
+
 /// Where a completed parent's change is: in the main checkout or only on its branch.
 async fn main_branch_line(
     pool: &SqlitePool,
@@ -104,9 +139,15 @@ async fn main_branch_line(
         return Ok(None);
     };
     Ok(Some(if contains(&repo, &branch).await? {
-        format!("Main branch: the change from {branch} is merged")
+        crate::locale::text(
+            &format!("기본 브랜치: {branch}의 변경을 합쳤습니다"),
+            &format!("Main branch: the change from {branch} is merged"),
+        )
     } else {
-        format!("Main branch: not merged; the change is on branch {branch}")
+        crate::locale::text(
+            &format!("기본 브랜치: 아직 합치지 않았고, 변경은 {branch} 브랜치에 있습니다"),
+            &format!("Main branch: not merged; the change is on branch {branch}"),
+        )
     }))
 }
 
