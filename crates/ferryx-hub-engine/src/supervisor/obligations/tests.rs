@@ -537,7 +537,7 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
                     .to_owned(),
             ],
             &[],
-            crate::meta::mhc_supervisor::WorkerPreference::Any,
+            crate::supervisor::work_call::WorkerPreference::Any,
             &actor,
         )
         .unwrap();
@@ -546,11 +546,12 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
             work,
             supervisor_id: supervisor_id.clone(),
             owner_principal: owner.clone(),
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             conversation_id: request_id.into(),
             channel_id: app_work::APP_CHANNEL.into(),
             thread_id: String::new(),
             missing: "host".into(),
+            parts: Vec::new(),
             asked_by: None,
             follows: None,
         };
@@ -624,7 +625,7 @@ async fn a_dead_hubs_question_goes_unless_the_transcript_shows_it() {
             "Fix the release build",
             &[check],
             &[],
-            crate::meta::mhc_supervisor::WorkerPreference::Any,
+            crate::supervisor::work_call::WorkerPreference::Any,
             &actor,
         )
         .unwrap();
@@ -632,11 +633,12 @@ async fn a_dead_hubs_question_goes_unless_the_transcript_shows_it() {
             work,
             supervisor_id: supervisor_id.clone(),
             owner_principal: owner.clone(),
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             conversation_id: request_id.clone(),
             channel_id: app_work::APP_CHANNEL.into(),
             thread_id: String::new(),
             missing: "project".into(),
+            parts: Vec::new(),
             asked_by: None,
             follows: None,
         };

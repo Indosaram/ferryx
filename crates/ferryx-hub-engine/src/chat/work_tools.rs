@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 
 use super::adapter::{ScopeOwner, ADAPTERS};
 use crate::supervisor::app_work::{AppWorkTools, OwnerChannel};
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{
     WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
@@ -112,5 +113,15 @@ impl WorkToolHandler for ChatWorkTools {
             tools = tools.with_sessions(sessions.clone());
         }
         tools.handle(request).await
+    }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        let live =
+            crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), Some(turn));
+        if let Some(channel) = live.filter(|live| live.channel_key == scope.channel_key) {
+            AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel)
+                .finish_turn(scope, turn)
+                .await;
+        }
     }
 }

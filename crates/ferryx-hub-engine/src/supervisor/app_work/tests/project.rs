@@ -773,7 +773,7 @@ async fn binding_beats_conflicting_model_hint() {
         &work,
         Some(turn.token()),
         None,
-        &questions::Conversation::channel(ChannelProvider::Desktop, APP_CHANNEL),
+        &questions::Conversation::channel(ChannelProvider::DESKTOP, APP_CHANNEL),
     )
     .await
     .unwrap();
@@ -1374,11 +1374,12 @@ async fn a_cut_off_answer_that_corrects_running_work_admits_nothing_else() {
         .unwrap(),
         supervisor_id: ensure_identity(&pool, OWNER).await.unwrap().supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         conversation_id: "app:req-turned0".into(),
         channel_id: "app".into(),
         thread_id: String::new(),
         missing: "project".into(),
+        parts: Vec::new(),
         asked_by: None,
         follows: None,
     };
