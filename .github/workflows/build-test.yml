@@ -669,7 +669,7 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\drivers\test-sign-windows-mic.ps1
 
       - name: Cargo Check
-        run: cargo check --manifest-path src-tauri/Cargo.toml --features server --target ${{ matrix.target }}
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
 
       - name: Cargo Check (split crates)
         shell: bash

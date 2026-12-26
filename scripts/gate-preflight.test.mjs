@@ -176,7 +176,7 @@ for (const [name, header] of [
 test("preflight stops before test on cargo check failure with exit 11 and forwards package/features", async () => {
   const { repo, bin, log } = makeFixtureRepo("check-fail");
   const r = await runBash(
-    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --features server --lib -- my_test`,
+    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --features cli-full --lib -- my_test`,
     repo,
     {
       PATH: `${bin}:${process.env.PATH}`,
@@ -189,7 +189,7 @@ test("preflight stops before test on cargo check failure with exit 11 and forwar
   const calls = readFileSync(log, "utf8").trim().split("\n");
   expect(calls).toHaveLength(2);
   expect(calls[0]).toStartWith("fmt ");
-  expect(calls[1]).toContain("check --manifest-path src-tauri/Cargo.toml --features server --profile test --lib");
+  expect(calls[1]).toContain("check --manifest-path src-tauri/Cargo.toml --features cli-full --profile test --lib");
   expect(calls.some(c => c.startsWith("test "))).toBe(false);
 });
 

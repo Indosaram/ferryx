@@ -25,6 +25,8 @@ const MAX_ARGS = 24_000;
 // A process in which no new test starts for this long is stuck. A whole library shard takes one to
 // three minutes; an integration target may take longer in total than this, one test at a time.
 const CHUNK_TIMEOUT_MS = 600_000;
+// Integration targets that spawn `ferryx-relay` from the split `crates/ferryx-relay` crate.
+export const RELAY_BIN_TARGETS = new Set(["relay_two_node", "relay_node_processes", "relay_mixed_versions", "relay_resume_matrix"]);
 
 const listed = text => text.split(/\r?\n/).filter(l => l.endsWith(": test")).map(l => l.slice(0, -": test".length));
 
@@ -285,6 +287,9 @@ async function runTargets(r, targets, exe) {
     env.A12_PROVIDER_FIXTURE_SHELL = shell;
   }
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  if (targets.some(t => RELAY_BIN_TARGETS.has(t.name))) {
+    env.FERRYX_RELAY_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
+  }
   for (const t of targets) {
     if (t.name === "relay_mixed_versions" && !env.FERRYX_BASE_BIN_DIR) {
       r.skipped.push({ name: t.name, reason: "needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR)" });
