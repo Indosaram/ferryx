@@ -1155,7 +1155,7 @@ impl crate::daemon::handover::SupervisorLeaseHandover for SupervisorLeaseState {
 }
 
 /// Requests other daemon tasks make of the lease client.
-enum LeaseCommand {
+pub enum LeaseCommand {
     Acquire {
         force: bool,
         reply: oneshot::Sender<Role>,
