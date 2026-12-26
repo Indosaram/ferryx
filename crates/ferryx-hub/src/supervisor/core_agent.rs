@@ -1498,14 +1498,18 @@ pub async fn start(
     runtime: Arc<SupervisorRuntime>,
     accounts: Option<Arc<dyn AgentAccounts>>,
 ) -> Result<Arc<dyn AgentHost>> {
-    let (core, host) = build(pool, data_dir, runtime).await?;
+    let (core, host) = build(pool, data_dir, runtime, accounts).await?;
     install(core);
     Ok(host)
 }
 
 /// Starts the job core ([`for_jobs`]) in `data_dir`.
-pub async fn start_for_jobs(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
-    let (core, _) = build(pool, data_dir, SupervisorRuntime::new()).await?;
+pub async fn start_for_jobs(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    accounts: Option<Arc<dyn AgentAccounts>>,
+) -> Result<()> {
+    let (core, _) = build(pool, data_dir, SupervisorRuntime::new(), accounts).await?;
     install_for_jobs(core);
     Ok(())
 }
@@ -1514,6 +1518,7 @@ async fn build(
     pool: &SqlitePool,
     data_dir: &Path,
     runtime: Arc<SupervisorRuntime>,
+    accounts: Option<Arc<dyn AgentAccounts>>,
 ) -> Result<(Arc<AgentCore>, Arc<FapHost>)> {
     write_default(pool).await?;
     tokio::fs::create_dir_all(data_dir).await?;

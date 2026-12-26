@@ -681,8 +681,12 @@ const JOB_CORE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 async fn start_job_core(pool: ferryx_hub::goals::SqlitePool) {
     let bot = hosted_bot_or_default();
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    while let Err(error) =
-        ferryx_hub::supervisor::core_agent::start_for_jobs(&pool, &data_dir).await
+    while let Err(error) = ferryx_hub::supervisor::core_agent::start_for_jobs(
+        &pool,
+        &data_dir,
+        Some(Arc::new(super::orchestration::StoredAccounts)),
+    )
+    .await
     {
         tracing::warn!(%error, "the core of scheduled agent jobs did not start; trying again");
         tokio::time::sleep(JOB_CORE_RETRY).await;
