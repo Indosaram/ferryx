@@ -116,8 +116,7 @@ impl WorkToolHandler for ChatWorkTools {
     }
 
     async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
-        let live =
-            crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), Some(turn));
+        let live = crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), Some(turn));
         if let Some(channel) = live.filter(|live| live.channel_key == scope.channel_key) {
             AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel)
                 .finish_turn(scope, turn)
