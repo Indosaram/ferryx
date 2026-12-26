@@ -293,7 +293,7 @@ static PROCESS_TABLE_CACHE: Mutex<Option<(Instant, Arc<ProcessTable>)>> = Mutex:
 fn process_table_entries() -> Option<Arc<ProcessTable>> {
     // Tests assert on exact `ps` / PowerShell behavior (and mutate the environment between
     // cases), so they always take a fresh sample instead of inheriting a sibling test's table.
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-support")) {
         return process_table_entries_uncached().map(Arc::new);
     }
     // Scoped so the guard is released before the sample below re-locks it: `std::sync::Mutex` is
