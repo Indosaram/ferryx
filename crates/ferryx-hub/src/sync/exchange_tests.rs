@@ -927,6 +927,7 @@ fn memory_exchange_request_and_response_reject_null_non_string_malformed_and_ove
         agent_memory: None,
     };
     assert!(manual_overlong.parse_supervisor_id().is_err());
-    assert!(!manual_overlong
-        .matches_supervisor_id(&crate::supervisor_home::SupervisorId::default()));
+    assert!(
+        !manual_overlong.matches_supervisor_id(&crate::supervisor_home::SupervisorId::default())
+    );
 }

@@ -344,7 +344,8 @@ impl AppWorkTools {
         }
         let conversation = self.conversation(actor, turn).await?;
         let pool = &self.pool;
-        let bound = questions::bind(pool, actor, &conversation, reference.as_ref(), unnamed).await?;
+        let bound =
+            questions::bind(pool, actor, &conversation, reference.as_ref(), unnamed).await?;
         match bound {
             Some(bound) if questions::is_core(pool, &bound.question_id).await? => Ok(None),
             bound => Ok(bound),
@@ -539,7 +540,9 @@ impl AppWorkTools {
         Ok(if threaded {
             format!("{question}\nReply in this thread with the question id and an option number or name: {question_id}")
         } else {
-            format!("{question}\nAnswer with question id {question_id} and an option number or name.")
+            format!(
+                "{question}\nAnswer with question id {question_id} and an option number or name."
+            )
         })
     }
 
@@ -828,8 +831,7 @@ impl AppWorkTools {
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
                 let command = OwnershipCommand::of(&actor.source_body);
-                let outcome = if let Some(command) =
-                    command.filter(|_| self.channel.owner_authored)
+                let outcome = if let Some(command) = command.filter(|_| self.channel.owner_authored)
                 {
                     ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
                         .await

@@ -805,9 +805,8 @@ impl Asked {
         let answer = answer_text(&self.question_id, &options, text);
         let exact = exact_option(&options, &answer).is_some();
         let loose = || {
-            let confirmed = self.recommended_index.is_some()
-                && is_affirmative(&answer)
-                && !self.passed(place);
+            let confirmed =
+                self.recommended_index.is_some() && is_affirmative(&answer) && !self.passed(place);
             self.pending() && (confirmed || typo_option(&options, &answer).is_some())
         };
         Ok((exact || loose()).then_some(Bound {
@@ -1259,8 +1258,9 @@ pub(crate) async fn answer_core(
     let Some((draft, options)) = row else {
         return Ok(None);
     };
-    let unreadable =
-        |error: serde_json::Error| AdmissionError::Store(SupervisorError::Invalid(error.to_string()));
+    let unreadable = |error: serde_json::Error| {
+        AdmissionError::Store(SupervisorError::Invalid(error.to_string()))
+    };
     let draft: QuestionDraft = serde_json::from_str(&draft).map_err(unreadable)?;
     let options: Vec<QuestionOption> = serde_json::from_str(&options).map_err(unreadable)?;
     let answer = answer_text(&question_id, &options, &actor.source_body);
