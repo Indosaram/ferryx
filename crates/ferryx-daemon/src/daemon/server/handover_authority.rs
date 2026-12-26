@@ -510,12 +510,15 @@ impl DaemonServer {
     pub(super) fn hand_over_cron(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        crate::hub_runtime::hand_over_cron(self.exits_after_commit())
+    }
+
+    /// Whether this committed daemon exits now: a draining one stays for its last session.
+    pub(super) fn exits_after_commit(&self) -> bool {
         use crate::daemon::handover::HandoverStatus;
 
-        // A draining daemon exits with its last session, a retired one now.
-        let draining = self.handover_manager.status() == HandoverStatus::Draining;
-        let exiting = !draining || self.terminal_service.list_sessions().is_empty();
-        crate::hub_runtime::hand_over_cron(exiting)
+        self.handover_manager.status() != HandoverStatus::Draining
+            || self.terminal_service.list_sessions().is_empty()
     }
 
     /// After a committed decision the transferred local PTYs belong to the successor: drop this

@@ -52,7 +52,7 @@ pub use panel::*;
 
 pub(crate) use observer::*;
 
-pub(crate) use cron::hand_over_cron;
+pub(crate) use cron::{hand_over_cron, settle_cron_before_exit};
 
 use control_socket::*;
 use cron::*;
@@ -254,6 +254,12 @@ fn publish_hub(launch: &HubLaunch, running: &Arc<tokio::sync::Mutex<Option<Gener
 struct HubInputs {
     server: Arc<DaemonServer>,
     config: HubConfig,
+}
+
+hub_slot! {
+    /// The pool the running scheduler uses: what a standby merges the holder's pulled job
+    /// definitions into (`merge_pulled_definitions`). Cleared when the hub parks.
+    CRON_POOL: ferryx_hub::goals::SqlitePool
 }
 
 hub_slot! {
