@@ -18,7 +18,7 @@ use super::authority::{AuthorityState, PersistedRegistry};
 use super::catalog::{GrantScope, ToolId};
 use super::policy::{Authorization, Obligation};
 use super::protocol::{
-    AuthorityError, ControllerId, ControllerStanding, Principal, SessionEpoch,
+    AuthorityError, ControllerDirectory, ControllerId, ControllerStanding, Principal, SessionEpoch,
 };
 use crate::browser::BrowserError;
 

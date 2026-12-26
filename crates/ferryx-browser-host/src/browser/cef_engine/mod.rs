@@ -2575,7 +2575,7 @@ pub mod fake {
             return Ok(false);
         };
         drop(input);
-        Ok(process.wait()?.success())
+        Ok(process.wait().is_some_and(|status| status.success()))
     }
 
     /// `None` when no stand-in serves `profile` (the real engine path then runs).
