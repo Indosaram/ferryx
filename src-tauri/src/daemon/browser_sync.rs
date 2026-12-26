@@ -1497,14 +1497,12 @@ impl DaemonBrowserSyncService {
                             if !delete_server_data
                                 && (error.is_transient() || error == SyncError::NotSignedIn) =>
                         {
-                            disable_locally(&data_dir, key_slot_factory.as_ref())
-                                .map_err(IpcError::from)
+                            disable_locally(&data_dir, &key_slot_factory).map_err(IpcError::from)
                         }
                         Err(error) => Err(IpcError::from(error)),
                     },
                     Err(SyncError::NotSignedIn) if !delete_server_data => {
-                        disable_locally(&data_dir, key_slot_factory.as_ref())
-                            .map_err(IpcError::from)
+                        disable_locally(&data_dir, &key_slot_factory).map_err(IpcError::from)
                     }
                     Err(error) => Err(IpcError::from(error)),
                 })

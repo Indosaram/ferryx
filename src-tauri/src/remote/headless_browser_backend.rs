@@ -1281,7 +1281,8 @@ impl HeadlessBrowserBackend {
             Ok(state) => state,
             Err(error) => {
                 if acquired_fresh_profile {
-                    if let Some(removed) = self.shared.profiles.lock().remove(&engine_profile_key) {
+                    let removed = self.shared.profiles.lock().remove(&engine_profile_key);
+                    if let Some(removed) = removed {
                         if let Some(lock) = removed.lock {
                             let _ = ferryx_foundation::blocking::run_blocking(move || {
                                 drop(lock);
@@ -1355,7 +1356,8 @@ impl HeadlessBrowserBackend {
                     .values()
                     .any(|t| t.engine_profile_key == engine_profile_key);
                 if !still_has_tabs {
-                    if let Some(removed) = self.shared.profiles.lock().remove(&engine_profile_key) {
+                    let removed = self.shared.profiles.lock().remove(&engine_profile_key);
+                    if let Some(removed) = removed {
                         let stop_key = removed.engine_profile_key.clone();
                         let _ = self
                             .shared
@@ -1524,7 +1526,8 @@ impl HeadlessBrowserBackend {
             })
             .await;
 
-        if let Some(removed) = self.shared.profiles.lock().remove(profile_id) {
+        let removed = self.shared.profiles.lock().remove(profile_id);
+        if let Some(removed) = removed {
             if let Some(lock) = removed.lock {
                 let _ = ferryx_foundation::blocking::run_blocking(move || {
                     drop(lock);
@@ -1693,7 +1696,8 @@ impl HeadlessBrowserBackend {
                     Ok(())
                 })
                 .await;
-            if let Some(removed) = self.shared.profiles.lock().remove(&key) {
+            let removed = self.shared.profiles.lock().remove(&key);
+            if let Some(removed) = removed {
                 if let Some(lock) = removed.lock {
                     let _ = ferryx_foundation::blocking::run_blocking(move || {
                         drop(lock);
@@ -1820,7 +1824,8 @@ impl HeadlessBrowserBackend {
                     Ok(())
                 })
                 .await;
-            if let Some(removed) = self.shared.profiles.lock().remove(&engine_profile_key) {
+            let removed = self.shared.profiles.lock().remove(&engine_profile_key);
+            if let Some(removed) = removed {
                 if let Some(lock) = removed.lock {
                     let _ = ferryx_foundation::blocking::run_blocking(move || {
                         drop(lock);

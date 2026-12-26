@@ -1617,7 +1617,8 @@ impl RemoteApprovalService {
         if self.offered_tx.receiver_count() > 0 {
             return true;
         }
-        if let Some(service) = self.paired_hosts.read().clone() {
+        let service = self.paired_hosts.read().clone();
+        if let Some(service) = service {
             if let Ok(hosts) = service.list().await {
                 if hosts.iter().any(|host| {
                     host.grant_scope == GrantScope::Machine
@@ -2143,6 +2144,7 @@ fn build_vault_offer(
                                 .map(|slot| match slot {
                                     ArgSlot::Literal(lit) => lit.clone(),
                                     ArgSlot::Param { name, .. } => format!("{{{name}}}"),
+                                    _ => "{arg}".to_owned(),
                                 })
                                 .collect(),
                         );

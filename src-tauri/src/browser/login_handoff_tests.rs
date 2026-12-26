@@ -217,7 +217,15 @@ impl LoginHandoffTransport for DirectHttpTransport {
         _target_host: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(String, Device), LoginHandoffError>> + Send + 'a>> {
         let label = self.target_label.clone();
-        let device = self.target_device.clone();
+        let d = &self.target_device;
+        let device = Device {
+            device_id: d.device_id,
+            x25519_recipient: d.x25519_recipient.clone(),
+            ed25519_pub: d.ed25519_pub,
+            name: d.name.clone(),
+            added_at: d.added_at,
+            revoked_at: d.revoked_at,
+        };
         Box::pin(async move { Ok((label, device)) })
     }
 
@@ -410,7 +418,7 @@ impl NodeFixture {
         let verifier = MapDeviceVerifier::new();
         state
             .login_handoff()
-            .set_device_verifier(Arc::clone(&verifier));
+            .set_device_verifier(Arc::clone(&verifier) as Arc<dyn VaultDeviceVerifier>);
         let clock_ref = Arc::clone(&clock);
         state
             .login_handoff()
@@ -646,7 +654,7 @@ async fn private_profile_is_refused_on_sender_and_target() {
     sender
         .state
         .login_handoff()
-        .set_browser_adapter(Arc::clone(&sender_adapter));
+        .set_browser_adapter(Arc::clone(&sender_adapter) as Arc<dyn LoginHandoffBrowserAdapter>);
     let transport = DirectHttpTransport::new(
         target.device("Mac Studio"),
         "Mac Studio",
@@ -656,7 +664,7 @@ async fn private_profile_is_refused_on_sender_and_target() {
     sender
         .state
         .login_handoff()
-        .set_transport(Arc::clone(&transport));
+        .set_transport(Arc::clone(&transport) as Arc<dyn LoginHandoffTransport>);
 
     let err = sender
         .state
@@ -675,7 +683,7 @@ async fn private_profile_is_refused_on_sender_and_target() {
     target
         .state
         .login_handoff()
-        .set_browser_adapter(Arc::clone(&target_adapter));
+        .set_browser_adapter(Arc::clone(&target_adapter) as Arc<dyn LoginHandoffBrowserAdapter>);
     let forged_private_bundle = LoginHandoffBundle {
         version: LOGIN_HANDOFF_BUNDLE_VERSION,
         signer_device_id: sender.identity.device_id().to_string(),
@@ -723,11 +731,11 @@ async fn presence_required_on_sender_every_time_and_denied_aborts_export() {
     sender
         .state
         .login_handoff()
-        .set_browser_adapter(Arc::clone(&sender_adapter));
+        .set_browser_adapter(Arc::clone(&sender_adapter) as Arc<dyn LoginHandoffBrowserAdapter>);
     target
         .state
         .login_handoff()
-        .set_browser_adapter(Arc::clone(&target_adapter));
+        .set_browser_adapter(Arc::clone(&target_adapter) as Arc<dyn LoginHandoffBrowserAdapter>);
     let transport = DirectHttpTransport::new(
         target.device("Mac Studio"),
         "Mac Studio",
@@ -737,7 +745,7 @@ async fn presence_required_on_sender_every_time_and_denied_aborts_export() {
     sender
         .state
         .login_handoff()
-        .set_transport(Arc::clone(&transport));
+        .set_transport(Arc::clone(&transport) as Arc<dyn LoginHandoffTransport>);
 
     // 1st send: presence succeeds (call #1), export runs (call #1), target imports (call #1).
     let res = sender
@@ -810,11 +818,11 @@ async fn nothing_written_to_disk_on_sender_or_target_during_handoff() {
     sender
         .state
         .login_handoff()
-        .set_browser_adapter(Arc::clone(&sender_adapter));
+        .set_browser_adapter(Arc::clone(&sender_adapter) as Arc<dyn LoginHandoffBrowserAdapter>);
     target
         .state
         .login_handoff()
-        .set_browser_adapter(Arc::clone(&target_adapter));
+        .set_browser_adapter(Arc::clone(&target_adapter) as Arc<dyn LoginHandoffBrowserAdapter>);
     let transport = DirectHttpTransport::new(
         target.device("Mac Studio"),
         "Mac Studio",
@@ -1096,7 +1104,7 @@ async fn route_rejects_non_control_and_phone_devices_with_403() {
     target
         .state
         .login_handoff()
-        .set_browser_adapter(Arc::clone(&target_adapter));
+        .set_browser_adapter(Arc::clone(&target_adapter) as Arc<dyn LoginHandoffBrowserAdapter>);
 
     let payload = filter_exported_state_for_domain(
         "https://app.example.com/home",

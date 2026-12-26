@@ -1991,7 +1991,7 @@ mod tests {
             let presence: Arc<dyn Presence> = Arc::new(ScriptedPresence::new(
                 (0..approvals)
                     .map(|_| Ok(PresenceMethod::Scripted))
-                    .collect(),
+                    .collect::<Vec<_>>(),
             ));
             let config = keyferryx_core::service::BrokerConfig::new(
                 home.clone(),

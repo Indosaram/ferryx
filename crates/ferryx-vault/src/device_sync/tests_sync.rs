@@ -868,11 +868,14 @@ fn edit_beats_concurrent_delete() {
 
         // Between A and B, B's concurrent edit beats A's delete regardless of arrival order.
         if delete_first {
+            // B already holds the winning live head at equal version 2, so applying A's
+            // concurrent delete leaves B's merged state unchanged (written == 0); sending
+            // B's live record to A then replaces A's tombstone (written == 1).
             assert_eq!(
                 apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &batches_a[0])
                     .unwrap()
                     .written,
-                1
+                0
             );
             let live_b = build_sync_batches(&home_b, &mut store_b, &dev_b.identity).unwrap();
             assert_eq!(

@@ -1888,8 +1888,8 @@ pub(crate) async fn execute_headless_remote_command(
                 .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             let action = BrowserAutomationAction::Scroll {
                 reference: None,
-                x: dx,
-                y: dy,
+                x: dx.map(i64::from),
+                y: dy.map(i64::from),
             };
             run_headless_untargeted_action(manager, engine, &tab, browser_id, state.generation, action)
                 .await

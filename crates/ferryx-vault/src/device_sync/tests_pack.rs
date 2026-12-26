@@ -5,7 +5,7 @@ use keyferryx_core::store::{ItemId, Store};
 
 use super::tests::{
     encrypted_legacy_record, enroll_peer, fixture, legacy_tombstone_record, new_item,
-    new_item_with_id, signed_batch,
+    new_item_with_id, sealed_record, signed_batch,
 };
 use super::*;
 
@@ -116,47 +116,67 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
     enroll_peer(&mut store, &sender, "sender");
 
     let recipients = [owner.identity.recipient()];
-    let make_record = |raw_len: usize, updated_at: i64| -> SyncItemRecord {
-        encrypted_legacy_record(
-            &new_item("packed", &"x".repeat(raw_len)),
+    // `age` adds a small random-length GREASE stanza per encryption, so size each pair directly
+    // against `MAX_SYNC_BATCH_BYTES` and tune the final 0..=15 bytes via `updated_at` digits
+    // (re-signing without re-encrypting) so every pair lands on `MAX_SYNC_BATCH_BYTES` exactly.
+    let make_exact_pair = || -> (SyncItemRecord, SyncItemRecord) {
+        let first = encrypted_legacy_record(
+            &new_item("packed", &"x".repeat(392_200)),
             1,
-            updated_at,
+            1,
             &recipients,
             &sender,
-        )
-    };
-    let sample_pair = |raw_len: usize| -> Vec<SyncItemRecord> {
-        vec![make_record(raw_len, 1), make_record(raw_len, 1)]
-    };
-    let pair_len = |raw_len: usize| -> usize {
-        serde_json::to_vec(&signed_batch(&sender, 0, 1, sample_pair(raw_len)))
+        );
+        let mut second_len = 392_200_usize;
+        for _ in 0..32 {
+            let mut second = encrypted_legacy_record(
+                &new_item("packed", &"x".repeat(second_len)),
+                1,
+                1,
+                &recipients,
+                &sender,
+            );
+            let wire_len = serde_json::to_vec(&signed_batch(
+                &sender,
+                0,
+                1,
+                vec![first.clone(), second.clone()],
+            ))
             .unwrap()
-            .len()
-    };
-    let mut lo = 300_000_usize;
-    let mut hi = 400_000_usize;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if pair_len(mid) <= MAX_SYNC_BATCH_BYTES {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+            .len();
+            if wire_len <= MAX_SYNC_BATCH_BYTES {
+                let slack = MAX_SYNC_BATCH_BYTES - wire_len;
+                if slack <= 15 {
+                    second.updated_at = 10_i64.pow(u32::try_from(slack).unwrap());
+                    let second = sealed_record(second, &sender);
+                    assert_eq!(
+                        serde_json::to_vec(&signed_batch(
+                            &sender,
+                            0,
+                            1,
+                            vec![first.clone(), second.clone()],
+                        ))
+                        .unwrap()
+                        .len(),
+                        MAX_SYNC_BATCH_BYTES
+                    );
+                    return (first, second);
+                }
+                second_len += ((slack - 4) * 3) / 4;
+            } else {
+                let excess = wire_len - MAX_SYNC_BATCH_BYTES;
+                second_len = second_len.saturating_sub(((excess + 8) * 3) / 4);
+            }
         }
-    }
-    let slack = MAX_SYNC_BATCH_BYTES - pair_len(lo);
-    assert!(slack < 8, "expected tight 1 MiB slack, got {slack}");
-    let padded_ts = 10_i64.pow(u32::try_from(slack).unwrap());
-    let exact_pair = vec![make_record(lo, 1), make_record(lo, padded_ts)];
-    assert_eq!(
-        serde_json::to_vec(&signed_batch(&sender, 0, 1, exact_pair))
-            .unwrap()
-            .len(),
-        MAX_SYNC_BATCH_BYTES
-    );
+        panic!("could not construct exact 1 MiB encrypted sync pair");
+    };
 
-    let records: Vec<SyncItemRecord> = (0..20)
-        .map(|idx| make_record(lo, if idx % 2 == 0 { 1 } else { padded_ts }))
-        .collect();
+    let mut records = Vec::with_capacity(20);
+    for _ in 0..10 {
+        let (a, b) = make_exact_pair();
+        records.push(a);
+        records.push(b);
+    }
     let batches = pack_batches(&sender.identity, records).unwrap();
     assert!(
         batches.len() >= 10,

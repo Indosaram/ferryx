@@ -1171,11 +1171,9 @@ pub fn apply_sealed_policy_with_broker(
     };
 
     let (final_portable, next_rev, next_ancestors, merge_notice) = if is_fast_forward {
-        let mut ancestors = merge_ancestors(
-            &state.ancestors,
-            &payload.ancestors,
-            state.rev.as_deref().map_or(&[][..], |r| &[r][..]),
-        );
+        let extra_ancestors: Vec<&str> = state.rev.as_deref().into_iter().collect();
+        let mut ancestors =
+            merge_ancestors(&state.ancestors, &payload.ancestors, &extra_ancestors);
         ancestors.retain(|rev| rev != &payload.rev);
         (incoming_portable, payload.rev.clone(), ancestors, None)
     } else {
@@ -1364,7 +1362,9 @@ mod tests {
             let identity =
                 load_for_broker(id_store.as_ref(), device_id).expect("create identity");
             let presence: Arc<dyn Presence> = Arc::new(ScriptedPresence::new(
-                (0..approvals).map(|_| Ok(PresenceMethod::Scripted)).collect(),
+                (0..approvals)
+                    .map(|_| Ok(PresenceMethod::Scripted))
+                    .collect::<Vec<_>>(),
             ));
             let config = BrokerConfig::new(home.clone(), device_id, id_store);
             let broker = Broker::start(config, presence).expect("start broker");

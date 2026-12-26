@@ -1043,7 +1043,7 @@ mod tests {
         let refused =
             ProfileOwnerLock::try_acquire(&profile_dir, ProfileOwnerKind::Desktop, None);
         assert!(
-            matches!(refused, Err(ProfileLockError::Held { holder: Some(rec) }) if rec.pid == child_pid),
+            matches!(&refused, Err(ProfileLockError::Held { holder: Some(rec) }) if rec.pid == child_pid),
             "live pid must refuse takeover: {refused:?}"
         );
 

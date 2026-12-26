@@ -870,7 +870,7 @@ async fn headless_commands_delegate_through_unified_observe_and_cdp_path_without
         document_generation: None,
         browser_instance_id: None,
         desktop_epoch: None,
-        lease_epoch: Some(1),
+        lease_epoch: Some("1".into()),
         device_id: Some("dev-1".into()),
         connection_id: Some("conn-1".into()),
     };

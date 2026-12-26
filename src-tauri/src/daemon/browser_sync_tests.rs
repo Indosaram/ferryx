@@ -725,13 +725,13 @@ struct FutureBuildBackend {
 
 impl SharedSyncBackend for FutureBuildBackend {
     fn load_daemon_sync_meta(&self) -> Result<DaemonSyncMeta, SyncError> {
-        self.inner.load_daemon_sync_meta()
+        SharedSyncBackend::load_daemon_sync_meta(self.inner.as_ref())
     }
     fn sync_key_id_or_reset(&self, key_id: &str) -> Result<bool, SyncError> {
-        self.inner.sync_key_id_or_reset(key_id)
+        SharedSyncBackend::sync_key_id_or_reset(self.inner.as_ref(), key_id)
     }
     fn get_mirror(&self, collection: &str, record_id: &str) -> Result<Option<(i64, String)>, SyncError> {
-        self.inner.get_mirror(collection, record_id)
+        SharedSyncBackend::get_mirror(self.inner.as_ref(), collection, record_id)
     }
     fn set_mirror(
         &self,
@@ -741,8 +741,14 @@ impl SharedSyncBackend for FutureBuildBackend {
         hash: &str,
         updated_at: i64,
     ) -> Result<(), SyncError> {
-        self.inner
-            .set_mirror(collection, record_id, version, hash, updated_at)
+        SharedSyncBackend::set_mirror(
+            self.inner.as_ref(),
+            collection,
+            record_id,
+            version,
+            hash,
+            updated_at,
+        )
     }
     fn commit_daemon_pull(
         &self,
@@ -751,17 +757,22 @@ impl SharedSyncBackend for FutureBuildBackend {
         newly_unseen: &BTreeMap<String, i64>,
         replayed_collections: &[String],
     ) -> Result<(), SyncError> {
-        self.inner
-            .commit_daemon_pull(mirrors, new_cursor, newly_unseen, replayed_collections)
+        SharedSyncBackend::commit_daemon_pull(
+            self.inner.as_ref(),
+            mirrors,
+            new_cursor,
+            newly_unseen,
+            replayed_collections,
+        )
     }
     fn record_daemon_sync_time(&self, synced_at_ms: i64) -> Result<(), SyncError> {
-        self.inner.record_daemon_sync_time(synced_at_ms)
+        SharedSyncBackend::record_daemon_sync_time(self.inner.as_ref(), synced_at_ms)
     }
     fn read_shared_state(&self) -> Result<SharedBrowserState, SyncError> {
-        self.inner.read_shared_state()
+        SharedSyncBackend::read_shared_state(self.inner.as_ref())
     }
     fn merge_remote_batch(&self, batch: &SharedSyncBatch, now: i64) -> Result<bool, SyncError> {
-        self.inner.merge_remote_batch(batch, now)
+        SharedSyncBackend::merge_remote_batch(self.inner.as_ref(), batch, now)
     }
     fn reconcile_stale_offline_pull(
         &self,
@@ -769,11 +780,15 @@ impl SharedSyncBackend for FutureBuildBackend {
         last_sync_at: i64,
         now: i64,
     ) -> Result<(bool, SharedSyncBatch), SyncError> {
-        self.inner
-            .reconcile_stale_offline_pull(remote, last_sync_at, now)
+        SharedSyncBackend::reconcile_stale_offline_pull(
+            self.inner.as_ref(),
+            remote,
+            last_sync_at,
+            now,
+        )
     }
     fn prune_expired_tombstones(&self, now: i64) -> Result<usize, SyncError> {
-        self.inner.prune_expired_tombstones(now)
+        SharedSyncBackend::prune_expired_tombstones(self.inner.as_ref(), now)
     }
     fn extra_known_collections(&self) -> Vec<String> {
         vec![self.extra_collection.clone()]
