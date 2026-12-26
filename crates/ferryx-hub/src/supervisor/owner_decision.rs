@@ -13,8 +13,9 @@ use crate::error::Result;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerDecision {
-    /// Higher than that of every decision known where it was said, whatever the clocks say.
-    pub seq: i64,
+    /// When it was said, and always later than the last decision known there, whatever its clock
+    /// says ([`say`]). It alone orders decisions, so one said while out of reach of the others
+    /// never beats a later one said elsewhere.
     pub said_at_ms: i64,
     pub stopped: bool,
     /// False for what a build without this record left behind: it has only its time, and a missing
@@ -25,14 +26,7 @@ pub struct OwnerDecision {
 impl OwnerDecision {
     /// Whether this one is newer than `other`. At the very same time a stop wins.
     pub fn supersedes(&self, other: &Self) -> bool {
-        let seq = |decision: &Self| {
-            if self.counted && other.counted {
-                decision.seq
-            } else {
-                0
-            }
-        };
-        (seq(self), self.said_at_ms, self.stopped) > (seq(other), other.said_at_ms, other.stopped)
+        (self.said_at_ms, self.stopped) > (other.said_at_ms, other.stopped)
     }
 }
 
@@ -48,14 +42,13 @@ pub(crate) struct Merged {
 
 /// The decision in the database attached as `schema`.
 pub(crate) async fn read(conn: &mut SqliteConnection, schema: &str) -> Result<OwnerDecision> {
-    let row: Option<(i64, i64, bool, bool)> = sqlx::query_as(&format!(
-        "SELECT seq, said_at_ms, stopped, counted FROM {schema}.supervisor_stop_decision"
+    let row: Option<(i64, bool, bool)> = sqlx::query_as(&format!(
+        "SELECT said_at_ms, stopped, counted FROM {schema}.supervisor_stop_decision"
     ))
     .fetch_optional(conn)
     .await?;
-    let (seq, said_at_ms, stopped, counted) = row.unwrap_or_default();
+    let (said_at_ms, stopped, counted) = row.unwrap_or_default();
     Ok(OwnerDecision {
-        seq,
         said_at_ms,
         stopped,
         counted,
@@ -82,8 +75,9 @@ pub(crate) async fn read_uncounted_other(conn: &mut SqliteConnection) -> Result<
 pub(crate) async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bool> {
     let last = read(conn, "main").await?;
     let said = OwnerDecision {
-        seq: last.seq.saturating_add(1),
-        said_at_ms: Utc::now().timestamp_millis(),
+        said_at_ms: Utc::now()
+            .timestamp_millis()
+            .max(last.said_at_ms.saturating_add(1)),
         stopped,
         counted: true,
     };
@@ -99,8 +93,7 @@ pub(crate) async fn merge(
 ) -> Result<Merged> {
     let mine = read(conn, "main").await?;
     let taken = theirs.supersedes(&mine) || (follows && !mine.counted);
-    let mut decision = if taken { theirs } else { mine };
-    decision.seq = mine.seq.max(theirs.seq);
+    let decision = if taken { theirs } else { mine };
     let changed = decision != mine;
     Ok(Merged {
         decision,
@@ -111,13 +104,12 @@ pub(crate) async fn merge(
 
 async fn keep(conn: &mut SqliteConnection, decision: &OwnerDecision) -> Result<bool> {
     sqlx::query(
-        "INSERT INTO main.supervisor_stop_decision(id, seq, said_at_ms, stopped, counted)
-         VALUES(1, ?, ?, ?, ?)
+        "INSERT INTO main.supervisor_stop_decision(id, said_at_ms, stopped, counted)
+         VALUES(1, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
-             seq = excluded.seq, said_at_ms = excluded.said_at_ms,
-             stopped = excluded.stopped, counted = excluded.counted",
+             said_at_ms = excluded.said_at_ms, stopped = excluded.stopped,
+             counted = excluded.counted",
     )
-    .bind(decision.seq)
     .bind(decision.said_at_ms)
     .bind(decision.stopped)
     .bind(decision.counted)
@@ -142,24 +134,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_counter_orders_decisions_and_the_time_breaks_a_tie() {
-        let said = |seq, said_at_ms, stopped, counted| OwnerDecision {
-            seq,
+    fn the_later_decision_wins_and_a_stop_wins_a_tie() {
+        let said = |said_at_ms, stopped, counted| OwnerDecision {
             said_at_ms,
             stopped,
             counted,
         };
-        let stop = said(2, 1_000, true, true);
-        for (newer, why) in [
-            (said(3, 10, false, true), "said later on a slow clock"),
-            (said(2, 1_001, false, true), "said later at the same count"),
-            (said(0, 1_001, false, false), "an older build has only time"),
-        ] {
-            assert!(newer.supersedes(&stop), "{why}");
-            assert!(!stop.supersedes(&newer), "{why}");
+        let stop = said(1_000, true, true);
+        for counted in [true, false] {
+            let resume = said(1_001, false, counted);
+            assert!(resume.supersedes(&stop));
+            assert!(!stop.supersedes(&resume));
         }
-        assert!(stop.supersedes(&said(2, 1_000, false, true)));
+        assert!(stop.supersedes(&said(1_000, false, true)));
         assert!(!stop.supersedes(&stop));
         assert!(stop.supersedes(&OwnerDecision::default()));
+    }
+
+    /// A clock behind the last decision known here still says a later one.
+    #[tokio::test]
+    async fn a_decision_said_on_a_slow_clock_is_later_than_the_last_one_known() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let heard = OwnerDecision {
+            said_at_ms: Utc::now().timestamp_millis() + 3_600_000,
+            stopped: true,
+            counted: true,
+        };
+        merge(&mut conn, heard, true).await.unwrap();
+        for (nth, stopped) in [(1, false), (2, true)] {
+            assert!(say(&mut conn, stopped).await.unwrap());
+            let said = read(&mut conn, "main").await.unwrap();
+            assert_eq!(said.said_at_ms, heard.said_at_ms + nth);
+            assert_eq!(said.stopped, stopped);
+        }
     }
 }

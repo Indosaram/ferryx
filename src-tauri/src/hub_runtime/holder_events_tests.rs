@@ -469,7 +469,7 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
         hosts: &hosts,
         account: &account,
     };
-    let stop = json!({"seq": 3, "saidAtMs": 1_000, "stopped": true, "counted": true});
+    let stop = json!({"saidAtMs": 1_000, "stopped": true, "counted": true});
     let answers = |snapshot: Value| hosts.replies.lock().push_back(Ok(snapshot));
 
     // A holder of an older build says nothing of it.
@@ -494,5 +494,4 @@ async fn a_standby_and_the_holder_agree_on_the_owners_last_word() {
         OwnerDecision::deserialize(&handed).unwrap(),
         stop_state(&pool).await.unwrap()
     );
-    assert_eq!(handed["seq"], 4);
 }

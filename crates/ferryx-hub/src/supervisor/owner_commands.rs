@@ -667,9 +667,8 @@ mod tests {
 
     const MINUTE_MS: i64 = 60_000;
 
-    fn stop_said(seq: i64, minutes_ago: i64) -> OwnerDecision {
+    fn stop_said(minutes_ago: i64) -> OwnerDecision {
         OwnerDecision {
-            seq,
             said_at_ms: Utc::now().timestamp_millis() - minutes_ago * MINUTE_MS,
             stopped: true,
             counted: true,
@@ -701,15 +700,41 @@ mod tests {
     async fn a_resume_after_a_take_over_wins_over_the_older_stop() {
         let former = crate::storage::memory().await.unwrap();
         let holder = crate::storage::memory().await.unwrap();
-        take_standby_stop(&former, stop_said(1, 1)).await.unwrap();
+        take_standby_stop(&former, stop_said(1)).await.unwrap();
         assert!(is_stopped(&former).await.unwrap());
         assert!(!resume(&holder).await.unwrap(), "nothing was stopped there");
         let resumed = stop_state(&holder).await.unwrap();
         assert_eq!(take_holder_stop(&former, resumed).await.unwrap(), None);
         assert!(!is_stopped(&former).await.unwrap());
         // Offered late, the old stop changes nothing.
-        take_standby_stop(&holder, stop_said(1, 1)).await.unwrap();
+        take_standby_stop(&holder, stop_said(1)).await.unwrap();
         assert!(!is_stopped(&holder).await.unwrap());
+    }
+
+    /// Several decisions said on the holder while it was offline lose to one later decision on the
+    /// holder after it, whichever that is.
+    #[tokio::test]
+    async fn a_later_decision_wins_over_several_earlier_ones_said_offline() {
+        for stops in [true, false] {
+            let former = crate::storage::memory().await.unwrap();
+            let holder = crate::storage::memory().await.unwrap();
+            stop_all(&former).await.unwrap();
+            resume(&former).await.unwrap();
+            if !stops {
+                stop_all(&former).await.unwrap();
+            }
+            let later = OwnerDecision {
+                stopped: stops,
+                ..stop_said(-1)
+            };
+            take_standby_stop(&holder, later).await.unwrap();
+            let heard = stop_state(&holder).await.unwrap();
+            assert_eq!(heard, later);
+            assert_eq!(take_holder_stop(&former, heard).await.unwrap(), None);
+            for pool in [&former, &holder] {
+                assert_eq!(is_stopped(pool).await.unwrap(), stops);
+            }
+        }
     }
 
     /// The clock of the computer that was stopped is an hour ahead.
@@ -717,7 +742,7 @@ mod tests {
     async fn a_resume_wins_over_a_stop_from_a_fast_clock() {
         let holder = crate::storage::memory().await.unwrap();
         let standby = crate::storage::memory().await.unwrap();
-        let ahead = stop_said(4, -60);
+        let ahead = stop_said(-60);
         for pool in [&holder, &standby] {
             assert_eq!(take_holder_stop(pool, ahead).await.unwrap(), None);
             assert!(is_stopped(pool).await.unwrap());
