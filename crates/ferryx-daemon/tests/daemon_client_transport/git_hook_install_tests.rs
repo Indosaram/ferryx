@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
 use ferryx_daemon::daemon::git_hook_install::*;
 use ferryx_scope::ssh::git_hook_stage;
+use std::path::{Path, PathBuf};
 
 mod tests {
     use super::git_hook_stage::{

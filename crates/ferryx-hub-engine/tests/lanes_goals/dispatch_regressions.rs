@@ -1,7 +1,7 @@
-use ferryx_hub_engine::lanes::dispatch::*;
-use ferryx_hub_engine::chat::session::SessionKey;
-use sqlx::SqlitePool;
 use ferryx_hub_core::storage::WriteTx as _;
+use ferryx_hub_engine::chat::session::SessionKey;
+use ferryx_hub_engine::lanes::dispatch::*;
+use sqlx::SqlitePool;
 
 struct Fixture {
     pool: SqlitePool,
@@ -206,11 +206,12 @@ async fn flushed_github_item(
     )
     .bind(id).bind(id).bind(now.to_rfc3339()).bind(id).bind(now.to_rfc3339())
     .execute(&fixture.pool).await.unwrap();
-    let event = ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone())
-        .flush(now)
-        .await
-        .unwrap()
-        .expect("the item is listed");
+    let event =
+        ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone())
+            .flush(now)
+            .await
+            .unwrap()
+            .expect("the item is listed");
     sqlx::query("UPDATE lane_events SET release_at = NULL, wake_policy = 'wake' WHERE id = ?")
         .bind(event)
         .execute(&fixture.pool)
@@ -257,7 +258,8 @@ async fn a_lead_turn_closes_the_action_loop_item_and_it_is_not_relisted() {
             1
         )
     );
-    let action_loop = ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
+    let action_loop =
+        ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
     for minutes in [31, 61, 120] {
         let at = now + chrono::Duration::minutes(minutes);
         assert!(
@@ -294,7 +296,8 @@ async fn an_undelivered_action_loop_item_still_requeues() {
     );
     assert_eq!(outcome(&fixture, "github:pr-2").await.0, "enqueued");
     // When: REQUEUE_AFTER passes without delivery.
-    let action_loop = ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
+    let action_loop =
+        ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
     let again = action_loop
         .flush(now + chrono::Duration::minutes(31))
         .await
@@ -328,9 +331,14 @@ async fn only_a_lead_turn_or_supervisor_wake_closes_an_item_and_a_closed_item_is
     assert_eq!(outcome(&fixture, "github:pr-3").await.0, "enqueued");
     assert!(ferryx_hub_engine::autonomy::DELIVERED_REASONS.contains(&SUPERVISOR_WAKE));
     assert_eq!(
-        ferryx_hub_engine::autonomy::close_delivered(&fixture.pool, &[event], SUPERVISOR_WAKE, &stamp)
-            .await
-            .unwrap(),
+        ferryx_hub_engine::autonomy::close_delivered(
+            &fixture.pool,
+            &[event],
+            SUPERVISOR_WAKE,
+            &stamp
+        )
+        .await
+        .unwrap(),
         1
     );
     assert_eq!(
@@ -347,7 +355,8 @@ async fn only_a_lead_turn_or_supervisor_wake_closes_an_item_and_a_closed_item_is
         .execute(&fixture.pool)
         .await
         .unwrap();
-    let action_loop = ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
+    let action_loop =
+        ferryx_hub_engine::autonomy::ActionLoop::new(fixture.pool.clone(), fixture.lead.clone());
     assert!(action_loop
         .flush(now + chrono::Duration::minutes(5))
         .await

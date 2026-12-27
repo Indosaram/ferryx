@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use ferryx_daemon::daemon::handover_transaction::*;
+use std::collections::BTreeMap;
 
 fn sample_transaction(client_id: &str, fingerprint: &str) -> HandoverTransaction {
     let pty_session = SessionInventoryEntry::pty("pty-sess-1");
@@ -679,15 +679,13 @@ mod proptest_handover {
             Just(TxOp::Prepare),
             any::<Option<u8>>().prop_map(TxOp::Freeze),
             Just(TxOp::StartTransfer),
-            (-2i64..=3i64, 0u8..4u8, 0u8..3u8).prop_map(
-                |(seq_offset, digest_tag, role_idx)| {
-                    TxOp::RecordFrame {
-                        seq_offset,
-                        digest_tag,
-                        role_idx,
-                    }
+            (-2i64..=3i64, 0u8..4u8, 0u8..3u8).prop_map(|(seq_offset, digest_tag, role_idx)| {
+                TxOp::RecordFrame {
+                    seq_offset,
+                    digest_tag,
+                    role_idx,
                 }
-            ),
+            }),
             any::<bool>().prop_map(TxOp::MarkCommitReady),
             any::<bool>().prop_map(TxOp::Commit),
             Just(TxOp::Rollback),

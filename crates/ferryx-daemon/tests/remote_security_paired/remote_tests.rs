@@ -978,8 +978,6 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
     pty.close_session(&s2).await.unwrap();
 }
 
-
-
 async fn setup_test_daemon_with_remote_paths(
     config_path: Option<PathBuf>,
     auth_path: Option<PathBuf>,
@@ -3203,7 +3201,6 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
     assert_eq!(ws_state.active_context.terminal_tabs[1].label, "Terminal 2");
     assert!(!body.contains(dir.path().to_str().expect("temp utf-8")));
 }
-
 
 #[test]
 fn test_remote_terminal_tab_info_serializes_and_deserializes_session_id() {

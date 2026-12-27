@@ -11,8 +11,8 @@ pub use remote_support::*;
 mod remote {
     pub use crate::remote_support::remote::*;
 
-    mod workspace_api_tests;
     mod machine_grid_tests;
+    mod workspace_api_tests;
 
     #[path = "."]
     pub mod machine_events {
@@ -90,7 +90,9 @@ mod remote {
 
             use {
                 super::*,
-                crate::worktree::{CreateWorktreeOptions, WorkspaceRegistry, WorktreeError, WorktreeManager},
+                crate::worktree::{
+                    CreateWorktreeOptions, WorkspaceRegistry, WorktreeError, WorktreeManager,
+                },
             };
 
             #[path = "worktree_authority_tests.rs"]

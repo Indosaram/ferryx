@@ -3,32 +3,32 @@
 //! (`PanelPublisher`) are recorded fakes; nothing here waits on time.
 use std::sync::Mutex;
 
+use async_trait::async_trait;
 use ferryx_hub_core::error::Result;
+use ferryx_hub_engine::fleet::EscalationSource as _;
+use ferryx_hub_engine::supervisor::answer_history::AnswerHistory;
 use ferryx_hub_engine::supervisor::autonomy::*;
 use ferryx_hub_engine::supervisor::panel_contract::ActionEntry;
 use ferryx_hub_engine::supervisor::panel_contract::ActionKind;
-use ferryx_hub_engine::supervisor::answer_history::AnswerHistory;
-use std::sync::Arc;
+use ferryx_hub_engine::supervisor::panel_contract::ActionLog as _;
 use ferryx_hub_engine::supervisor::panel_contract::Escalation;
 use ferryx_hub_engine::supervisor::panel_contract::EvidenceRef;
 use ferryx_hub_engine::supervisor::panel_contract::FleetSession;
 use ferryx_hub_engine::supervisor::panel_contract::PendingPrompt;
-use ferryx_hub_engine::supervisor::recovery::RecoveryEscalations;
+use ferryx_hub_engine::supervisor::panel_contract::RuleStore as _;
 use ferryx_hub_engine::supervisor::panel_contract::SessionControl;
 use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
-use sqlx::SqlitePool;
 use ferryx_hub_engine::supervisor::panel_contract::StandingRule;
-use ferryx_hub_engine::supervisor::undo::UndoError;
-use async_trait::async_trait;
-use ferryx_hub_engine::supervisor::panel_contract::ActionLog as _;
-use ferryx_hub_engine::supervisor::panel_contract::RuleStore as _;
-use ferryx_hub_engine::supervisor::undo::ActionUndo as _;
-use ferryx_hub_engine::fleet::EscalationSource as _;
-use ferryx_hub_engine::supervisor::session_tools::AnswerGate as _;
 use ferryx_hub_engine::supervisor::prompt_judge::{JudgeVerdict, PromptJudge};
+use ferryx_hub_engine::supervisor::recovery::RecoveryEscalations;
+use ferryx_hub_engine::supervisor::session_tools::AnswerGate as _;
 use ferryx_hub_engine::supervisor::session_tools::{FleetSource, SessionTools};
+use ferryx_hub_engine::supervisor::undo::ActionUndo as _;
+use ferryx_hub_engine::supervisor::undo::UndoError;
 use ferryx_hub_engine::supervisor::work_call::{parse_work_call, WorkToolCall};
 use serde_json::json;
+use sqlx::SqlitePool;
+use std::sync::Arc;
 
 #[derive(Default)]
 struct Control {

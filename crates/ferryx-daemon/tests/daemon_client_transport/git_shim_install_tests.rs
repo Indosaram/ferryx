@@ -1,9 +1,9 @@
+use ferryx_daemon::daemon::git_shim_install::*;
+use ferryx_daemon::terminal::spawn_env::PaneEnvInputs;
+use ferryx_scope::ssh::git_shim_stage;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ferryx_daemon::terminal::spawn_env::PaneEnvInputs;
-use ferryx_daemon::daemon::git_shim_install::*;
-use ferryx_scope::ssh::git_shim_stage;
 
 mod tests {
     use super::git_shim_stage::{

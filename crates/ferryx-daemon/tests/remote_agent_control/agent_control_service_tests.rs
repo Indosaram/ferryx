@@ -20,9 +20,7 @@ fn a_multi_select_card_has_no_desktop_view_and_a_single_choice_card_does() {
 
     let single = reference_prompts::detect_reference_prompt(
         "claude",
-        include_str!(
-            "../../../ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
-        ),
+        include_str!("../../../ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"),
     )
     .expect("the question fixture is a card");
     assert!(!single.multi_select);
@@ -2031,9 +2029,8 @@ async fn a_mutation_path_observation_never_reads_the_history_store() {
     }
 }
 
-const CLAUDE_APPROVAL: &str = include_str!(
-    "../../../ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
-);
+const CLAUDE_APPROVAL: &str =
+    include_str!("../../../ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen");
 /// A finished Claude turn that fits the 100x30 test pane whole: user echo, reply, timing line,
 /// input box and footer.
 const CLAUDE_TURN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
@@ -3612,8 +3609,7 @@ async fn a_slack_approval_answers_a_claude_card_and_a_codex_card() {
     }
 }
 
-const CODEX_MENU: &str =
-    include_str!("../../../ferryx-remote-chat/src/fixtures/codex/menu.txt");
+const CODEX_MENU: &str = include_str!("../../../ferryx-remote-chat/src/fixtures/codex/menu.txt");
 
 async fn desktop_prompt(
     state: &Arc<RemoteGatewayState>,

@@ -12,18 +12,18 @@ mod remote {
     pub use crate::remote_support::remote::*;
 
     #[cfg(unix)]
-    #[path = "remote_tests.rs"]
-    mod tests;
-    mod relay_e2e_unit_tests;
+    mod cloud_socket_forward_tests;
     #[cfg(unix)]
     mod dag_paired_tests;
-    mod machine_agent_state_tests;
-    mod machine_grant_admission_tests;
-    mod machine_dag_paired_tests;
-    #[cfg(unix)]
-    mod cloud_socket_forward_tests;
     mod exec_api_tests;
+    mod machine_agent_state_tests;
+    mod machine_dag_paired_tests;
+    mod machine_grant_admission_tests;
+    mod relay_e2e_unit_tests;
     mod tcp_forward_tests;
+    #[cfg(unix)]
+    #[path = "remote_tests.rs"]
+    mod tests;
 
     #[path = "."]
     pub mod relay_client {

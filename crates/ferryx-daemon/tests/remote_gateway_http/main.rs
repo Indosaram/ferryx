@@ -12,9 +12,9 @@ mod remote {
     pub use crate::remote_support::remote::*;
 
     mod filesystem_tests;
+    mod holder_label_http_tests;
     mod layout_route_tests;
     mod session_attention_privacy_tests;
-    mod holder_label_http_tests;
     mod worktree_file_read_tests;
 
     #[path = "."]
@@ -86,10 +86,10 @@ mod remote {
     pub mod server {
         pub use crate::remote_support::server::*;
 
+        mod capability_tests;
+        mod same_device_reconnect_tests;
         #[path = "server_tests.rs"]
         mod tests;
-        mod same_device_reconnect_tests;
-        mod capability_tests;
 
         #[path = "."]
         pub mod machine_owner_socket {
@@ -102,7 +102,9 @@ mod remote {
                 },
                 futures_util::StreamExt,
                 std::time::Duration,
-                tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::derive_accept_key},
+                tokio_tungstenite::tungstenite::{
+                    client::IntoClientRequest, handshake::derive_accept_key,
+                },
             };
 
             #[path = "machine_owner_socket_tests.rs"]

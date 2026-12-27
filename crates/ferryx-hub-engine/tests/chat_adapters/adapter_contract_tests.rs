@@ -6,25 +6,29 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
+use ferryx_hub_core::agent_control::RecordingControl;
+use ferryx_hub_core::HubError;
 #[cfg(all(
     feature = "hub-telegram",
     feature = "hub-discord",
     feature = "hub-slack"
 ))]
 use ferryx_hub_engine::chat::adapter::Attachment;
-use ferryx_hub_engine::chat::adapter::{adapter_for, available, Abilities, ChannelAdapter, ADAPTERS};
+use ferryx_hub_engine::chat::adapter::{
+    adapter_for, available, Abilities, ChannelAdapter, ADAPTERS,
+};
 use ferryx_hub_engine::chat::intake::{intake, Incoming, Intake};
 use ferryx_hub_engine::chat::memory_adapter::{owner_turn, Room, ROOM};
 use ferryx_hub_engine::chat::owner_turn::{Ended, Engine, TEST_CONVERSATION};
-use ferryx_hub_engine::chat::reply::{deliver_stored_posted, enqueue, note_owner_address, PostedMessage, STAND_IN};
+use ferryx_hub_engine::chat::reply::{
+    deliver_stored_posted, enqueue, note_owner_address, PostedMessage, STAND_IN,
+};
 use ferryx_hub_engine::chat::session::SessionKey;
 use ferryx_hub_engine::chat::slack::SlackSend;
-use ferryx_hub_core::agent_control::RecordingControl;
 use ferryx_hub_engine::supervisor::fake_core_host;
 use ferryx_hub_engine::supervisor::obligations::{run_again, take_due};
 use ferryx_hub_engine::supervisor::system_work::tests::owner_pool;
 use ferryx_hub_engine::supervisor::ChannelProvider;
-use ferryx_hub_core::HubError;
 
 const OWNER: &str = "4242";
 
@@ -223,7 +227,11 @@ impl ChannelAdapter for StandIn {
         self.messenger.split(text, card)
     }
 
-    async fn send(&self, _: &SessionKey, _: &str) -> ferryx_hub_core::error::Result<Option<PostedMessage>> {
+    async fn send(
+        &self,
+        _: &SessionKey,
+        _: &str,
+    ) -> ferryx_hub_core::error::Result<Option<PostedMessage>> {
         Err(HubError::message("the outbox posts by part"))
     }
 

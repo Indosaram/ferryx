@@ -1,11 +1,11 @@
-use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonRequest};
+use ferryx_daemon::daemon::client::*;
+use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse};
 use ferryx_foundation::ipc_error::IpcErrorCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
-use ferryx_daemon::daemon::client::*;
 
 #[cfg(unix)]
 fn stream_pair() -> (DaemonStream, DaemonStream) {
@@ -54,8 +54,7 @@ async fn paste_connection_does_not_block_keys_on_same_session() {
         for index in 0..2 {
             let mut line = String::new();
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
-            let response = match (index, serde_json::from_str::<DaemonRequest>(&line).unwrap())
-            {
+            let response = match (index, serde_json::from_str::<DaemonRequest>(&line).unwrap()) {
                 (0, DaemonRequest::RemoteSessionDetails { session_id: id }) => {
                     assert_eq!(id, session_id);
                     DaemonResponse::RemoteSessionDetailsOk {
@@ -78,9 +77,7 @@ async fn paste_connection_does_not_block_keys_on_same_session() {
                 (_, request) => panic!("unexpected request: {request:?}"),
             };
             writer
-                .write_all(
-                    format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes(),
-                )
+                .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
                 .await
                 .unwrap();
         }
@@ -221,9 +218,7 @@ async fn public_local_control_bypasses_busy_general_and_shared_interactive_conne
                 (_, request) => panic!("unexpected request: {request:?}"),
             };
             writer
-                .write_all(
-                    format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes(),
-                )
+                .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
                 .await
                 .unwrap();
         }
@@ -271,8 +266,7 @@ async fn local_write_preserves_partial_delivery_error_details() {
             closed: AtomicBool::new(false),
         }),
     );
-    let details =
-        serde_json::json!({ "inputWritten": true, "bytesWritten": 3, "partial": true });
+    let details = serde_json::json!({ "inputWritten": true, "bytesWritten": 3, "partial": true });
     let expected = details.clone();
     let server = tokio::spawn(async move {
         let (reader, mut writer) = server_stream.into_split();
@@ -397,9 +391,7 @@ async fn two_session_contention_session_b_proceeds_while_session_a_classificatio
             paired: None,
         };
         writer
-            .write_all(
-                format!("{}\n", serde_json::to_string(&details_resp).unwrap()).as_bytes(),
-            )
+            .write_all(format!("{}\n", serde_json::to_string(&details_resp).unwrap()).as_bytes())
             .await
             .unwrap();
 
@@ -448,9 +440,7 @@ async fn two_session_contention_session_b_proceeds_while_session_a_classificatio
             paired: None,
         };
         writer
-            .write_all(
-                format!("{}\n", serde_json::to_string(&details_resp).unwrap()).as_bytes(),
-            )
+            .write_all(format!("{}\n", serde_json::to_string(&details_resp).unwrap()).as_bytes())
             .await
             .unwrap();
 
@@ -626,9 +616,7 @@ async fn remote_generation_fence_rejects_unversioned_write_and_preserves_local_s
                     paired: None,
                 };
                 writer
-                    .write_all(
-                        format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes(),
-                    )
+                    .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
                     .await
                     .unwrap();
             }

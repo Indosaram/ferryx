@@ -1,13 +1,17 @@
-use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonRequest, DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1, LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery, SplitIdentity, SplitOperationResult, LOCAL_SPLIT_LIFECYCLE_CAPABILITY};
+use ferryx_daemon::daemon::client::*;
+use ferryx_daemon::daemon::protocol::{
+    DaemonRequest, DaemonResponse, LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery,
+    SplitIdentity, SplitOperationResult, DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1,
+    LOCAL_SPLIT_LIFECYCLE_CAPABILITY,
+};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde_json::json;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
-use ferryx_daemon::daemon::client::*;
 
 #[cfg(unix)]
 fn stream_pair() -> (DaemonStream, DaemonStream) {
@@ -55,10 +59,7 @@ impl AsyncWrite for HeldWriter {
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -182,9 +183,7 @@ async fn local_split_reliability_wire_deadline_transport() {
             .unwrap()
             .unwrap();
         assert!(tasks.is_empty());
-        eprintln!(
-            "LOCAL_SPLIT_TRANSPORT stage={stage} socket_disposed=true workers_joined=true"
-        );
+        eprintln!("LOCAL_SPLIT_TRANSPORT stage={stage} socket_disposed=true workers_joined=true");
     }
 }
 
@@ -586,15 +585,12 @@ async fn local_split_reliability_attach_stream_outlives_deadline_and_disposes_on
         let mut byte = [0_u8; 1];
         std::future::poll_fn(|cx| {
             let mut buffer = tokio::io::ReadBuf::new(&mut byte);
-            match tokio::io::AsyncRead::poll_read(
-                Pin::new(&mut connection.reader),
-                cx,
-                &mut buffer,
-            ) {
+            match tokio::io::AsyncRead::poll_read(Pin::new(&mut connection.reader), cx, &mut buffer)
+            {
                 Poll::Pending => Poll::Ready(()),
-                Poll::Ready(result) => panic!(
-                    "attachment lost its write half or sent unexpected control: {result:?}"
-                ),
+                Poll::Ready(result) => {
+                    panic!("attachment lost its write half or sent unexpected control: {result:?}")
+                }
             }
         })
         .await;
@@ -702,7 +698,9 @@ async fn test_attach_stream_terminates_when_receiver_dropped() {
         drop(attachment.messages);
         tokio::time::timeout(Duration::from_secs(2), attachment.stream_task)
             .await
-            .expect("stream_task must terminate upon receiver drop without waiting for socket input")
+            .expect(
+                "stream_task must terminate upon receiver drop without waiting for socket input",
+            )
             .unwrap();
     };
     let peer = async {
@@ -1015,13 +1013,7 @@ async fn spawn_connection_pool_runs_concurrent_spawns_in_parallel_and_reuses_idl
         // A third spawn reuses one of the two cached idle connections (no 3rd accept).
         let third = fixture
             .client
-            .spawn_terminal_with_startup(
-                "req-3".into(),
-                "ws-pool".into(),
-                spawn_opts(),
-                None,
-                None,
-            )
+            .spawn_terminal_with_startup("req-3".into(), "ws-pool".into(), spawn_opts(), None, None)
             .await
             .unwrap();
         assert_eq!(third.session_id, "session-req-3");
@@ -1344,7 +1336,9 @@ async fn retiring_predecessor_handshake_reconnects_to_successor() {
         .force_prepared_for_test(fixture.root.path().join("legacy.sock"));
     predecessor
         .handover_manager
-        .commit_handover_v5(&Arc::new(ferryx_daemon::terminal::TerminalService::default()))
+        .commit_handover_v5(&Arc::new(
+            ferryx_daemon::terminal::TerminalService::default(),
+        ))
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), retired_rx)
         .await

@@ -27,7 +27,8 @@ pub mod test_support {
         rows.windows(2)
             .map(|pair| {
                 let (from, to) = (pair[0], pair[1]);
-                let left = frame.replacen(&format!("{marker} {from}"), &format!("{blank}{from}"), 1);
+                let left =
+                    frame.replacen(&format!("{marker} {from}"), &format!("{blank}{from}"), 1);
                 assert_ne!(left, frame, "the highlight is drawn on {from:?}");
                 let landed = left.replacen(&format!("{blank}{to}"), &format!("{marker} {to}"), 1);
                 assert_ne!(landed, left, "the row {to:?} is drawn unhighlighted");
@@ -76,14 +77,14 @@ pub mod test_support {
     }
 }
 
-pub use ferryx_foundation::{scoped_contracts, util};
-pub use ferryx_remote_core::install_crypto_provider;
-pub use {ferryx_agent_detect as agent_detect, ferryx_dag as dag, ferryx_vault as vault};
 pub use ferryx_browser_host::browser;
 pub use ferryx_daemon::{daemon, terminal};
+pub use ferryx_foundation::{scoped_contracts, util};
 pub use ferryx_hub_runtime::{hub_runtime, supervisor_checkpoint};
 pub use ferryx_reference_chat::agent_transcript;
+pub use ferryx_remote_core::install_crypto_provider;
 pub use ferryx_worktree as worktree;
+pub use {ferryx_agent_detect as agent_detect, ferryx_dag as dag, ferryx_vault as vault};
 
 pub mod cli {
     pub use ferryx_daemon::DAEMON_WORKER_STACK_BYTES;
@@ -190,7 +191,9 @@ pub mod server {
         RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend, RemoteSessionDetails,
     };
     pub use crate::remote::browser_admission::AdmissionController;
-    pub use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteBrowserError};
+    pub use crate::remote::browser_backend::{
+        DesktopScope, RemoteBrowserBackend, RemoteBrowserError,
+    };
     pub use crate::remote::browser_protocol::ServerMessage;
     pub use crate::remote::browser_security::sanitize_public_string;
     pub use crate::remote::browser_ws::BrowserWsSession;
@@ -218,7 +221,9 @@ pub mod server {
         AttachmentReceipt, ScopeError, ScopeErrorCode, ATTACHMENT_MAX_FILE_BYTES,
     };
     pub use crate::terminal::{AttachmentSnapshot, OutputChunk, SessionAttachment, TerminalSignal};
-    pub use crate::worktree::{parse_host_scoped_session_id, CreateWorktreeOptions, WorktreeIdentity};
+    pub use crate::worktree::{
+        parse_host_scoped_session_id, CreateWorktreeOptions, WorktreeIdentity,
+    };
     pub use axum::{
         extract::{
             rejection::QueryRejection,

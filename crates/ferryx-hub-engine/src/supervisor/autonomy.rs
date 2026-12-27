@@ -1325,4 +1325,3 @@ impl ActionUndo for Autonomy {
         Ok(())
     }
 }
-

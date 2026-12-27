@@ -96,9 +96,16 @@ async fn lane_open_posts_a_kickoff_with_its_checks() {
 #[tokio::test]
 async fn an_open_legacy_file_only_lane_is_blocked_at_start() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    ferryx_hub_engine::lanes::state::insert_lane(&pool, "old-file", "Old", "lead", "/tmp", "file marker")
-        .await
-        .unwrap();
+    ferryx_hub_engine::lanes::state::insert_lane(
+        &pool,
+        "old-file",
+        "Old",
+        "lead",
+        "/tmp",
+        "file marker",
+    )
+    .await
+    .unwrap();
     assert_eq!(migrate_legacy_file_only_lanes(&pool).await.unwrap(), 1);
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'old-file'")
         .fetch_one(&pool)
@@ -131,10 +138,12 @@ async fn a_cron_fix_lane_keeps_its_rerun_settlement() {
             .await
             .unwrap();
     assert!(stored.contains("file marker"));
-    assert!(ferryx_hub_engine::cron_remediate::settle_lane(&pool, "cron-fix-task")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        ferryx_hub_engine::cron_remediate::settle_lane(&pool, "cron-fix-task")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

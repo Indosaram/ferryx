@@ -4,9 +4,9 @@
 mod nonremote_support;
 
 use nonremote_support::{
-    account, agent_control, cli, daemon, hub_runtime, ipc, paired_host, remote,
-    scoped_contracts, ssh, supervisor_checkpoint, supervisor_final_release, supervisor_move,
-    supervisor_takeover, terminal, test_e2e_relay, test_support, vault, worktree,
+    account, agent_control, cli, daemon, hub_runtime, ipc, paired_host, remote, scoped_contracts,
+    ssh, supervisor_checkpoint, supervisor_final_release, supervisor_move, supervisor_takeover,
+    terminal, test_e2e_relay, test_support, vault, worktree,
 };
 
 // The scope `tests` resolves through `super::*`: the hub runtime and what its suites import.

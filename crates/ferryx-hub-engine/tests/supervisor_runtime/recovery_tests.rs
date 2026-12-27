@@ -7,22 +7,22 @@ use std::sync::Mutex;
 
 use sqlx::SqlitePool;
 
-use ferryx_hub_engine::supervisor::recovery::*;
+use async_trait::async_trait;
+use ferryx_hub_core::error::{HubError, Result};
+use ferryx_hub_engine::supervisor::health::SessionHealthClassifier;
 use ferryx_hub_engine::supervisor::panel_contract::ActionLog;
-use std::sync::Arc;
 use ferryx_hub_engine::supervisor::panel_contract::Escalation;
-use ferryx_hub_engine::supervisor::session_tools::FleetSource;
+use ferryx_hub_engine::supervisor::panel_contract::HealthClassifier as _;
 use ferryx_hub_engine::supervisor::panel_contract::RuleStore;
 use ferryx_hub_engine::supervisor::panel_contract::SessionControl;
 use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
-use serde_json::json;
-use async_trait::async_trait;
-use ferryx_hub_engine::supervisor::panel_contract::HealthClassifier as _;
-use ferryx_hub_core::error::{HubError, Result};
-use ferryx_hub_engine::supervisor::health::SessionHealthClassifier;
 use ferryx_hub_engine::supervisor::panel_contract::{
     default_rules, ActionEntry, ActionKind, FleetSession, HealthKind, RuleKind, StandingRule,
 };
+use ferryx_hub_engine::supervisor::recovery::*;
+use ferryx_hub_engine::supervisor::session_tools::FleetSource;
+use serde_json::json;
+use std::sync::Arc;
 
 const T0: i64 = 1_800_000_000_000;
 const MIN: i64 = 60_000;
@@ -1392,9 +1392,16 @@ async fn a_vanished_session_is_never_reported_as_resumed() {
 #[tokio::test]
 async fn recovery_and_wakes_never_continue_a_held_lane() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    ferryx_hub_engine::lanes::state::insert_lane(&pool, "held-lane", "Held", "lead-a", "/tmp", "done")
-        .await
-        .unwrap();
+    ferryx_hub_engine::lanes::state::insert_lane(
+        &pool,
+        "held-lane",
+        "Held",
+        "lead-a",
+        "/tmp",
+        "done",
+    )
+    .await
+    .unwrap();
     ferryx_hub_engine::lanes::state::transition(
         &pool,
         "held-lane",
@@ -1411,9 +1418,13 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     )
     .await
     .unwrap();
-    ferryx_hub_engine::lanes::threads::remember_thread_ref(&pool, "held-lane", "slack:C123:1700000000.000001")
-        .await
-        .unwrap();
+    ferryx_hub_engine::lanes::threads::remember_thread_ref(
+        &pool,
+        "held-lane",
+        "slack:C123:1700000000.000001",
+    )
+    .await
+    .unwrap();
 
     let gate = Arc::new(PersistedPause {
         pool: pool.clone(),
@@ -1437,9 +1448,11 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     }));
     rig.clock.0.fetch_add(2 * MIN, Ordering::SeqCst);
     scheduler.tick().await;
-    assert!(ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
+            .await
+            .unwrap()
+    );
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'")
         .fetch_one(&pool)
         .await
@@ -1452,9 +1465,11 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
         Arc::new(NoopWake),
     );
     wake.tick(chrono::Utc::now()).await.unwrap();
-    assert!(ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
+            .await
+            .unwrap()
+    );
 
     let worker = FleetSession {
         state: "working".into(),
@@ -1510,9 +1525,13 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     assert_eq!(gate.alerts.lock().unwrap().len(), 1);
     // Explicit continue releases the lane and clears its stretch, so a lane held again is news.
     assert_eq!(
-        ferryx_hub_engine::supervisor::hold::resume_slack_thread(&pool, "C123", "1700000000.000001")
-            .await
-            .unwrap(),
+        ferryx_hub_engine::supervisor::hold::resume_slack_thread(
+            &pool,
+            "C123",
+            "1700000000.000001"
+        )
+        .await
+        .unwrap(),
         vec!["held-lane".to_owned()]
     );
     assert!(ferryx_hub_engine::lanes::pause::pause(
@@ -1532,9 +1551,11 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
         3,
         "one notice per active stretch, never per pass"
     );
-    assert!(ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
+            .await
+            .unwrap()
+    );
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'")
         .fetch_one(&pool)
         .await
@@ -1587,18 +1608,20 @@ async fn an_ordinary_prompt_after_the_probe_send_is_progress_and_sweeps_the_rest
     {
         let mut fleet = rig.fleet.0.lock().unwrap();
         let s = fleet.iter_mut().find(|s| s.session_ref == s1).unwrap();
-        s.pending_prompt = Some(ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
-            origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
-            replace_key: None,
-            blocking: false,
-            secret_meta: None,
-            prompt_id: "p-ask".to_owned(),
-            kind: "permission".to_owned(),
-            question: "Do you want to proceed?".to_owned(),
-            command: None,
-            options: vec!["Yes".to_owned(), "No".to_owned()],
-            screen_revision: Some("rev-1".to_owned()),
-        });
+        s.pending_prompt = Some(
+            ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+                origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
+                prompt_id: "p-ask".to_owned(),
+                kind: "permission".to_owned(),
+                question: "Do you want to proceed?".to_owned(),
+                command: None,
+                options: vec!["Yes".to_owned(), "No".to_owned()],
+                screen_revision: Some("rev-1".to_owned()),
+            },
+        );
     }
     rig.world.up.store(true, Ordering::SeqCst);
     for _ in 0..4 {
@@ -1631,18 +1654,20 @@ async fn a_restarted_stall_that_asks_a_prompt_closes_instead_of_escalating() {
     quiet_until_stalled(&rig).await;
     assert_eq!(rig.world.ops().len(), 2);
     let mut asking = provider_working(T0 - 10 * MIN);
-    asking.pending_prompt = Some(ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
-        origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
-        replace_key: None,
-        blocking: false,
-        secret_meta: None,
-        prompt_id: "p-ask".to_owned(),
-        kind: "permission".to_owned(),
-        question: "Run the tests?".to_owned(),
-        command: None,
-        options: vec!["Yes".to_owned(), "No".to_owned()],
-        screen_revision: Some("rev-1".to_owned()),
-    });
+    asking.pending_prompt = Some(
+        ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+            origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
+            prompt_id: "p-ask".to_owned(),
+            kind: "permission".to_owned(),
+            question: "Run the tests?".to_owned(),
+            command: None,
+            options: vec!["Yes".to_owned(), "No".to_owned()],
+            screen_revision: Some("rev-1".to_owned()),
+        },
+    );
     *rig.fleet.0.lock().unwrap() = vec![asking];
     for _ in 0..30 {
         rig.step(30_000).await;

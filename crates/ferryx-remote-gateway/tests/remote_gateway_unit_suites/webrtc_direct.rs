@@ -4,6 +4,7 @@ pub use ferryx_remote_gateway::remote::webrtc_direct::*;
 
 #[allow(unused_imports)]
 use {
+    crate::paired_host::direct::{STUN_BINDING_RESPONSE, STUN_MAGIC_COOKIE},
     crate::remote::attach_crypto::AttachError,
     crate::remote::attach_identity::AttachIdentity,
     crate::remote::direct_api::DIRECT_SESSION_LIFETIME,
@@ -11,7 +12,6 @@ use {
     crate::remote::session_transport::{
         connect_registered_gateway, establish_session, serve_secure_gateway, SessionTransport,
     },
-    crate::paired_host::direct::{STUN_BINDING_RESPONSE, STUN_MAGIC_COOKIE},
     crate::remote::state::RemoteGatewayState,
     axum::http::{header, HeaderMap, StatusCode},
     std::collections::HashSet,

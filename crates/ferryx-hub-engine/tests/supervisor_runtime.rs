@@ -8,6 +8,8 @@ mod autonomy_tests;
 mod owner_memory_tests;
 #[path = "supervisor_runtime/plan_parts_tests.rs"]
 mod plan_parts_tests;
+#[path = "supervisor_runtime/supervisor_project_memory_tests.rs"]
+mod project_items_tests;
 #[path = "supervisor_runtime/recovery_tests.rs"]
 mod recovery_tests;
 #[path = "supervisor_runtime/run_queue_tests.rs"]
@@ -34,8 +36,6 @@ mod supervisor_lane_launch_tests;
 mod supervisor_ownership_tests;
 #[path = "supervisor_runtime/supervisor_panel_contract_tests.rs"]
 mod supervisor_panel_contract_tests;
-#[path = "supervisor_runtime/supervisor_project_memory_tests.rs"]
-mod project_items_tests;
 #[path = "supervisor_runtime/supervisor_prompt_judge_tests.rs"]
 mod supervisor_prompt_judge_tests;
 #[path = "supervisor_runtime/supervisor_reference_docs_tests.rs"]

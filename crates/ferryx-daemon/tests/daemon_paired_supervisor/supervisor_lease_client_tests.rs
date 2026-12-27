@@ -1,6 +1,12 @@
 use ferryx_daemon::daemon::handover_transaction::SupervisorLeaseTransfer;
-use ferryx_daemon::daemon::supervisor_lease_role::{Event, LastRole, LeaseAck, Now, PersistedLease, Role, RoleConfig, RoleMachine, StandDownReason};
-use ferryx_daemon::remote::protocol::{SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest};
+use ferryx_daemon::daemon::supervisor_lease_client::*;
+use ferryx_daemon::daemon::supervisor_lease_role::{
+    Event, LastRole, LeaseAck, Now, PersistedLease, Role, RoleConfig, RoleMachine, StandDownReason,
+};
+use ferryx_daemon::remote::protocol::{
+    SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseRelease, SupervisorLeaseRenew,
+    SupervisorLeaseRequest,
+};
 use ferryx_daemon::remote::relay_client::LeaseCallError;
 use ferryx_hub::supervisor_home::SupervisorId;
 use std::path::PathBuf;
@@ -8,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{oneshot, watch};
-use ferryx_daemon::daemon::supervisor_lease_client::*;
 
 /// The daemon's crate-private `agent_control::fence` facade, rebuilt from the same two crates.
 mod agent_fence {
@@ -18,9 +23,9 @@ mod agent_fence {
     };
 }
 
+use ferryx_account::supervisor_lease as lease;
 use ferryx_daemon::daemon::supervisor_lease_role::RELAY_LEASE_UNSUPPORTED;
 use ferryx_daemon::remote::protocol::SupervisorLeaseOutcome;
-use ferryx_account::supervisor_lease as lease;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
@@ -1140,9 +1145,7 @@ fn state_at(
 
 #[test]
 fn a_fence_source_past_its_deadline_refuses_the_send() {
-    use agent_fence::{
-        stamp, FenceRefusal, SupervisorFence, SupervisorFenceSource,
-    };
+    use agent_fence::{stamp, FenceRefusal, SupervisorFence, SupervisorFenceSource};
     let latched = PersistedLease {
         last_role: LastRole::Standby,
         lease_capable: true,
@@ -1341,9 +1344,7 @@ async fn a_clock_jump_then_dispatch_waits_without_releasing_the_lease() {
 
 #[tokio::test]
 async fn a_reset_capability_latch_keeps_dispatching_unfenced_past_a_stored_maximum() {
-    use agent_fence::{
-        stamp, FenceRatchet, SupervisorFence, SupervisorFenceSource,
-    };
+    use agent_fence::{stamp, FenceRatchet, SupervisorFence, SupervisorFenceSource};
     let reset = PersistedLease {
         last_role: LastRole::Holder,
         last_fence: 0,
@@ -1584,9 +1585,7 @@ fn a_free_answer_without_the_span_keeps_the_known_span() {
 
 #[test]
 fn a_fence_gate_stand_down_reaches_the_hub_stop_signal() {
-    use agent_fence::{
-        dispatcher_fence_gate, install_source, SupervisorFenceSource,
-    };
+    use agent_fence::{dispatcher_fence_gate, install_source, SupervisorFenceSource};
     // Account-less, so every other stamp stays unfenced while this source is installed.
     let (state, _) = state_at(None, None);
     let (wanted, mut decisions) = watch::channel(true);
@@ -1609,7 +1608,10 @@ async fn a_stale_fence_stand_down_releases_and_stops_renewing() {
     a_stale_fence_stand_down_case().await;
 }
 
-fn checkpoint(id: char, pulled: bool) -> ferryx_hub_runtime::supervisor_checkpoint::StoredCheckpoint {
+fn checkpoint(
+    id: char,
+    pulled: bool,
+) -> ferryx_hub_runtime::supervisor_checkpoint::StoredCheckpoint {
     ferryx_hub_runtime::supervisor_checkpoint::StoredCheckpoint {
         id: id.to_string().repeat(64),
         at: 1,
@@ -2975,7 +2977,10 @@ struct FakeSync {
 }
 
 impl FakeSync {
-    fn new(serves: ferryx_hub_runtime::supervisor_checkpoint::StoredCheckpoint, delay: Duration) -> Arc<Self> {
+    fn new(
+        serves: ferryx_hub_runtime::supervisor_checkpoint::StoredCheckpoint,
+        delay: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             serves,
             delay,

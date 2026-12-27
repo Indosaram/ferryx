@@ -2,9 +2,9 @@
 use super::*;
 use crate::terminal::TerminalService;
 use crate::worktree::WorktreeIdentity;
-use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn test_desktop_ipc_active_selection_lifecycle() {

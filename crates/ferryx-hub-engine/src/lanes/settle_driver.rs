@@ -190,4 +190,3 @@ pub async fn resume_recorded_close_intents(
     }
     Ok(resumed)
 }
-

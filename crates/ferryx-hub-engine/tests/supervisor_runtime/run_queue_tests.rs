@@ -8,25 +8,25 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use ferryx_hub_engine::supervisor::run_queue::*;
-use ferryx_hub_engine::supervisor::orchestration::AgentHost;
-use ferryx_hub_engine::supervisor::changes::Change;
-use ferryx_hub_engine::supervisor::orchestration::HarnessInfo;
-use ferryx_hub_engine::supervisor::orchestration::RunEnd;
-use ferryx_hub_engine::supervisor::orchestration::RunEvent;
-use ferryx_hub_engine::supervisor::orchestration::RunRequest;
-use ferryx_hub_engine::supervisor::RunState;
-use ferryx_hub_engine::supervisor::SupervisorRuntime;
-use ferryx_hub_engine::supervisor::goal_of;
-use serde_json::json;
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_core::agent_control::{FixedLauncher, RecordingControl, LOCAL_HOST_ID};
+use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::goals::contract::RequirementSpec;
 use ferryx_hub_engine::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
+use ferryx_hub_engine::supervisor::changes::Change;
 use ferryx_hub_engine::supervisor::dispatcher::{DispatchResult, Dispatcher};
+use ferryx_hub_engine::supervisor::goal_of;
+use ferryx_hub_engine::supervisor::orchestration::AgentHost;
+use ferryx_hub_engine::supervisor::orchestration::HarnessInfo;
+use ferryx_hub_engine::supervisor::orchestration::RunEnd;
+use ferryx_hub_engine::supervisor::orchestration::RunEvent;
+use ferryx_hub_engine::supervisor::orchestration::RunRequest;
+use ferryx_hub_engine::supervisor::run_queue::*;
+use ferryx_hub_engine::supervisor::RunState;
+use ferryx_hub_engine::supervisor::SupervisorRuntime;
 use ferryx_hub_engine::supervisor::{provision_owner, ChannelProvider};
+use serde_json::json;
 
 const OWNER: &str = "qa-owner";
 /// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
@@ -56,7 +56,10 @@ impl AgentHost for FakeHost {
             })
             .collect())
     }
-    async fn run(&self, request: RunRequest) -> ferryx_hub_core::error::Result<mpsc::Receiver<RunEvent>> {
+    async fn run(
+        &self,
+        request: RunRequest,
+    ) -> ferryx_hub_core::error::Result<mpsc::Receiver<RunEvent>> {
         let (events, receiver) = mpsc::channel(8);
         let _ = self.runs.send((request, events));
         Ok(receiver)
@@ -193,9 +196,10 @@ async fn until(
 async fn correct(f: &Fixture, goal: &str) {
     let revision = goal_of(&f.pool, goal).await.unwrap().unwrap().revision;
     let mut tx = f.pool.begin_write().await.unwrap();
-    let revised = ferryx_hub_engine::supervisor::revise_goal_in(&mut tx, &f.runtime, goal, revision)
-        .await
-        .unwrap();
+    let revised =
+        ferryx_hub_engine::supervisor::revise_goal_in(&mut tx, &f.runtime, goal, revision)
+            .await
+            .unwrap();
     sqlx::query(
         "INSERT INTO supervisor_dispatches(goal_id, goal_revision, ordinal, request_id,
                 generation, instruction, state, created_at, updated_at)
@@ -603,7 +607,11 @@ struct PairedLauncher(tokio::sync::Barrier);
 
 #[async_trait]
 impl ferryx_hub_core::agent_control::TaskLauncher for PairedLauncher {
-    async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> ferryx_hub_core::error::Result<String> {
+    async fn launch_pane(
+        &self,
+        _cwd: &str,
+        _command: &[String],
+    ) -> ferryx_hub_core::error::Result<String> {
         unreachable!("a supervisor goal launches an agent pane")
     }
 

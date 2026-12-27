@@ -3,8 +3,8 @@
 //! and the real entry points are driven without touching this process's globals.
 
 use super::*;
-use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 use crate::chat_relay::Relay;
+use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 use crate::hub_runtime::chat_tokens::{Saved, TEST_TRANSPORT, WIRING_CHILD};
 use ferryx_hub::control::ControlOp;
 use ferryx_hub::supervisor_home::SupervisorId;

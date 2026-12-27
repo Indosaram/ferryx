@@ -7,18 +7,18 @@ use async_trait::async_trait;
 use serde_json::json;
 use sqlx::SqlitePool;
 
-use ferryx_hub_engine::chat::discord_supervisor::*;
-use ferryx_hub_engine::chat::owner_turn::Conversation;
-use ferryx_hub_engine::supervisor::scope::ConversationScope;
-use ferryx_hub_engine::chat::owner_turn::Engine;
-use ferryx_hub_engine::chat::router::Inbound;
-use ferryx_hub_engine::supervisor::obligations::OwnerLanguage;
-use ferryx_hub_engine::chat::session::SessionKey;
-use ferryx_hub_engine::chat::owner_turn;
 use ferryx_hub_core::agent_control::{AgentOp, RecordingControl};
+use ferryx_hub_engine::chat::discord_supervisor::*;
+use ferryx_hub_engine::chat::owner_turn;
+use ferryx_hub_engine::chat::owner_turn::Conversation;
+use ferryx_hub_engine::chat::owner_turn::Engine;
 use ferryx_hub_engine::chat::owner_turn::ENGINE_UNAVAILABLE_NOTICE;
+use ferryx_hub_engine::chat::router::Inbound;
 use ferryx_hub_engine::chat::router::{Outbound, ProfileRouter};
+use ferryx_hub_engine::chat::session::SessionKey;
 use ferryx_hub_engine::supervisor::app_work::QuestionAnswer;
+use ferryx_hub_engine::supervisor::obligations::OwnerLanguage;
+use ferryx_hub_engine::supervisor::scope::ConversationScope;
 use ferryx_hub_engine::supervisor::system_work::tests::{owner_pool, OWNER};
 
 const OWNER_ID: &str = "4242";
@@ -114,9 +114,11 @@ async fn run(
         meta_session_id: META,
         control: control.as_ref(),
     };
-    let handled =
-        ferryx_hub_engine::chat::reply::with_transport(posted.clone(), handle(pool, message, &engine, false))
-            .await;
+    let handled = ferryx_hub_engine::chat::reply::with_transport(
+        posted.clone(),
+        handle(pool, message, &engine, false),
+    )
+    .await;
     (handled, posted.all(), control)
 }
 
@@ -189,7 +191,8 @@ async fn a_failed_turn_tells_the_owner_so_in_the_same_channel() {
     assert_eq!(handled, Handled::Conversed { posted: true });
     assert_eq!(posted.len(), 1);
     assert_eq!(posted[0].0, "901");
-    let notice = ferryx_hub_engine::chat::turn_outcome::owner_failure_text("MHC_ENGINE_EXITED: gone");
+    let notice =
+        ferryx_hub_engine::chat::turn_outcome::owner_failure_text("MHC_ENGINE_EXITED: gone");
     assert!(posted[0].1.starts_with(&notice), "{posted:?}");
     assert!(
         !posted[0].1.contains("gone"),

@@ -395,4 +395,3 @@ async fn object(
     object_claim(pool, rt, key, &reasons).await?;
     Ok(Settlement::Objected { reasons })
 }
-

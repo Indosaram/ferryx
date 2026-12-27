@@ -4,12 +4,12 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use ferryx_hub_engine::supervisor::plan_parts::{parse_parts, parts_of, PlanRefusal};
 use ferryx_hub_engine::supervisor::admission::{
     submit_turn_plan, submit_turn_work, ActorContext, AdmissionError, AdmittedWork, OperationClass,
     OwnerChoices, SubmitOutcome, SubmitWork, TurnSubmit,
 };
 use ferryx_hub_engine::supervisor::orchestration::PlanPart;
+use ferryx_hub_engine::supervisor::plan_parts::{parse_parts, parts_of, PlanRefusal};
 use ferryx_hub_engine::supervisor::request::cancel_goal;
 use ferryx_hub_engine::supervisor::wakes::{StateHandler, WakeScheduler};
 use ferryx_hub_engine::supervisor::{
@@ -309,7 +309,9 @@ async fn unpushed_work_only_counts_against_a_goal_that_may_push() {
 
 #[tokio::test]
 async fn a_part_settles_without_the_objection_window_of_its_parent() {
-    use ferryx_hub_engine::lanes::settle::{claim_done, ClaimRequest, SettleTarget, OBJECTION_WINDOW_SECS};
+    use ferryx_hub_engine::lanes::settle::{
+        claim_done, ClaimRequest, SettleTarget, OBJECTION_WINDOW_SECS,
+    };
     let pool = owner_pool().await;
     let rt = SupervisorRuntime::of_test_thread();
     let parent = admitted(plan(&pool, &rt, "m-1", &[part("a", &[])]).await.unwrap());

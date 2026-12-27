@@ -960,4 +960,3 @@ pub async fn summary(pool: &SqlitePool) -> Result<Value, SupervisorError> {
         "digest": digest_state(pool).await?,
     }))
 }
-

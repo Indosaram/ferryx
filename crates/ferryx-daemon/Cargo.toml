@@ -152,7 +152,6 @@ ferryx-account = { path = "../ferryx-account", features = ["test-support"] }
 ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
 ferryx-browser = { path = "../ferryx-browser", features = ["test-support"] }
 ferryx-browser-host = { path = "../ferryx-browser-host", features = ["desktop", "test-support"] }
-ferryx-cli = { path = "../ferryx-cli", features = ["test-support"] }
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
 ferryx-hub = { path = "../ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }

@@ -1,4 +1,3 @@
-
 #[allow(dead_code)]
 mod hermetic_home {
     use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
@@ -13,10 +12,8 @@ mod hermetic_home {
         let started = std::time::UNIX_EPOCH
             .elapsed()
             .map_or(0, |elapsed| elapsed.as_nanos());
-        let home = std::env::temp_dir().join(format!(
-            "ferryx-test-home-{}-{started}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("ferryx-test-home-{}-{started}", std::process::id()));
         let _ = std::fs::create_dir(&home);
         let real = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
@@ -80,7 +77,10 @@ use ferryx_daemon_client::remote::machine_protocol::*;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const TM_WIRE_GOLDEN: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src-tauri/src/remote/fixtures/tm_wire_golden.json"));
+const TM_WIRE_GOLDEN: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../src-tauri/src/remote/fixtures/tm_wire_golden.json"
+));
 
 fn tm_golden() -> Value {
     serde_json::from_str(TM_WIRE_GOLDEN).expect("the golden wire fixture is JSON")
@@ -205,12 +205,10 @@ fn tm_payloads_missing_a_request_id_are_refused_without_panicking() {
         )
         .is_err()
     );
-    assert!(
-        serde_json::from_value::<ferryx_daemon_client::daemon::protocol::WorkloadWindowAcquireReq>(
-            json!({"workload": "build", "weight": 1, "ttlMs": 1000})
-        )
-        .is_err()
-    );
+    assert!(serde_json::from_value::<
+        ferryx_daemon_client::daemon::protocol::WorkloadWindowAcquireReq,
+    >(json!({"workload": "build", "weight": 1, "ttlMs": 1000}))
+    .is_err());
 }
 
 #[test]

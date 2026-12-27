@@ -486,4 +486,3 @@ async fn converse(
         Ended::Silent | Ended::Nothing | Ended::NoOwner | Ended::Stopped => Handled::Silent,
     }
 }
-

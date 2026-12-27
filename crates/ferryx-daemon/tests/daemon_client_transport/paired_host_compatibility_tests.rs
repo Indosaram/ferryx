@@ -1,11 +1,15 @@
-use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonRequest, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY, LOCAL_SPLIT_LIFECYCLE_CAPABILITY};
+use ferryx_daemon::daemon::client::*;
+use ferryx_daemon::daemon::protocol::{
+    DaemonRequest, DaemonResponse, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION,
+    HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
+    LOCAL_SPLIT_LIFECYCLE_CAPABILITY,
+};
 use ferryx_foundation::ipc_error::IpcErrorCode;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
-use ferryx_daemon::daemon::client::*;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::test]
 async fn session_summaries_use_one_request_and_follow_connection_capabilities() {
@@ -68,9 +72,7 @@ async fn session_summaries_use_one_request_and_follow_connection_capabilities() 
                 DaemonResponse::Pong
             };
             writer
-                .write_all(
-                    format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes(),
-                )
+                .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
                 .await
                 .unwrap();
             assert!(
@@ -129,8 +131,7 @@ async fn paired_host_lists_negotiate_once_on_the_request_connection() {
                     let (reader, mut writer) = stream.into_split();
                     let mut lines = BufReader::new(reader).lines();
                     let handshake: DaemonRequest =
-                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
-                            .unwrap();
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
                     assert!(matches!(handshake, DaemonRequest::Handshake { .. }));
                     let response = json!({
                         "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
@@ -201,38 +202,37 @@ async fn paired_host_lists_negotiate_once_on_the_request_connection() {
                 };
                 let client = DaemonClient::new_with_socket(socket);
                 let action = async {
-                    let present = match kind {
-                        0 => client.paired_host_reachability_list().await.unwrap().map(
-                            |entries| {
-                                assert!(entries.is_empty());
-                            },
-                        ),
-                        1 => client
-                            .paired_host_platform_list()
-                            .await
-                            .unwrap()
-                            .map(|entries| {
-                                assert!(entries.is_empty());
-                            }),
-                        2 => client
-                            .paired_host_route_list()
-                            .await
-                            .unwrap()
-                            .map(|entries| {
-                                assert!(entries.is_empty());
-                            }),
-                        _ => {
-                            assert!(client.paired_host_list().await.unwrap().is_empty());
-                            Some(())
-                        }
-                    };
+                    let present =
+                        match kind {
+                            0 => client.paired_host_reachability_list().await.unwrap().map(
+                                |entries| {
+                                    assert!(entries.is_empty());
+                                },
+                            ),
+                            1 => client
+                                .paired_host_platform_list()
+                                .await
+                                .unwrap()
+                                .map(|entries| {
+                                    assert!(entries.is_empty());
+                                }),
+                            2 => client
+                                .paired_host_route_list()
+                                .await
+                                .unwrap()
+                                .map(|entries| {
+                                    assert!(entries.is_empty());
+                                }),
+                            _ => {
+                                assert!(client.paired_host_list().await.unwrap().is_empty());
+                                Some(())
+                            }
+                        };
                     assert_eq!(present.is_some(), supported || kind == 3);
                 };
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::join!(peer, action)
-                })
-                .await
-                .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
+                    .await
+                    .unwrap();
                 assert!(!client.upgrade_requested.load(Ordering::SeqCst));
             }
         }
@@ -399,9 +399,7 @@ async fn legacy_partial_handshake_capabilities_fall_back_to_get_capabilities() {
                 entries: Vec::new(),
             };
             writer
-                .write_all(
-                    format!("{}\n", serde_json::to_string(&list_resp).unwrap()).as_bytes(),
-                )
+                .write_all(format!("{}\n", serde_json::to_string(&list_resp).unwrap()).as_bytes())
                 .await
                 .unwrap();
 
@@ -450,7 +448,9 @@ async fn legacy_partial_handshake_capabilities_fall_back_to_get_capabilities() {
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert!(matches!(query, DaemonRequest::GetCapabilities));
             let caps = DaemonResponse::CapabilitiesOk {
-                capabilities: vec![ferryx_daemon::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into()],
+                capabilities: vec![
+                    ferryx_daemon::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into()
+                ],
             };
             writer
                 .write_all(format!("{}\n", serde_json::to_string(&caps).unwrap()).as_bytes())
@@ -468,9 +468,7 @@ async fn legacy_partial_handshake_capabilities_fall_back_to_get_capabilities() {
                 value: json!({"sections": [], "revision": 0}),
             };
             writer
-                .write_all(
-                    format!("{}\n", serde_json::to_string(&lane_resp).unwrap()).as_bytes(),
-                )
+                .write_all(format!("{}\n", serde_json::to_string(&lane_resp).unwrap()).as_bytes())
                 .await
                 .unwrap();
 
@@ -698,9 +696,7 @@ async fn session_summaries_reconnects_once_on_stale_cached_connection() {
                 DaemonResponse::Pong
             };
             writer
-                .write_all(
-                    format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes(),
-                )
+                .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
                 .await
                 .unwrap();
             assert!(lines.next_line().await.unwrap().is_none());
@@ -738,8 +734,7 @@ async fn session_summaries_reconnects_once_on_stale_cached_connection() {
 /// request: that older name must never stand in for the new capability. The unsupported peer
 /// receives no enum frame at all, and the caller learns a typed refusal.
 #[tokio::test]
-async fn ambiguous_prompt_resolve_negotiates_its_own_capability_and_never_sends_to_a_predecessor(
-) {
+async fn ambiguous_prompt_resolve_negotiates_its_own_capability_and_never_sends_to_a_predecessor() {
     for (advertised, supported) in [
         (vec!["agentPromptV1"], false),
         (vec!["agentPromptV1", "agentPromptResolveAmbiguousV1"], true),
@@ -782,9 +777,8 @@ async fn ambiguous_prompt_resolve_negotiates_its_own_capability_and_never_sends_
                     DaemonRequest::AgentPromptResolveAmbiguous { session_id, prompt_id, screen_revision }
                         if session_id == "s-1" && prompt_id == "p-1" && screen_revision == "rev-1")
                 );
-                let mut bytes =
-                    serde_json::to_vec(&DaemonResponse::AgentPromptResolveAmbiguousOk)
-                        .expect("serialize reply");
+                let mut bytes = serde_json::to_vec(&DaemonResponse::AgentPromptResolveAmbiguousOk)
+                    .expect("serialize reply");
                 bytes.push(b'\n');
                 writer.write_all(&bytes).await.expect("resolve reply");
             } else {
@@ -1000,14 +994,15 @@ async fn update_desktop_presence_uses_new_request_and_falls_back_on_legacy_daemo
         };
         let mut windows = ferryx_notify::DesktopPresenceMap::new();
         windows.set_focus("main", true, 100);
-        let action =
-            client.update_desktop_presence(ferryx_daemon::daemon::protocol::DesktopPresenceUpdate {
+        let action = client.update_desktop_presence(
+            ferryx_daemon::daemon::protocol::DesktopPresenceUpdate {
                 any_focused: true,
                 active_recently: true,
                 observed_session: Some("local:s1".into()),
                 windows,
                 privacy_silence: false,
-            });
+            },
+        );
         let (_, res) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
                 .await
@@ -1018,12 +1013,12 @@ async fn update_desktop_presence_uses_new_request_and_falls_back_on_legacy_daemo
 
 #[tokio::test]
 async fn paired_host_operation_transfers_full_32kib_paste_upload_chunk_over_uds() {
+    use base64::Engine as _;
+    use ferryx_daemon::remote::machine_protocol as m;
     use ferryx_paired_host_runtime::client::{
         Operation, OperationRequest, OperationResponse, OperationResult,
     };
     use ferryx_paired_host_runtime::upload::UPLOAD_CHUNK_BYTES;
-    use ferryx_daemon::remote::machine_protocol as m;
-    use base64::Engine as _;
 
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("paired-upload.sock");
@@ -1147,10 +1142,7 @@ async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
                 binary_path: None,
                 binary_mtime_ms: None,
                 daemon_version: Some("test".into()),
-                capabilities: vec![
-                    "pairedHostInventoryV1".into(),
-                    "pairedDaemonProxyV1".into(),
-                ],
+                capabilities: vec!["pairedHostInventoryV1".into(), "pairedDaemonProxyV1".into()],
                 admission_time_unix_ms: None,
             };
             let mut hs_bytes = serde_json::to_vec(&hs).unwrap();
@@ -1164,9 +1156,7 @@ async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
                 response: OperationResponse {
                     host_id: "https://relay.example/host/m1".into(),
                     generation: ferryx_foundation::scoped_contracts::Epoch(1),
-                    result: OperationResult::Supervisor(
-                        serde_json::json!({ "blob": big_payload }),
-                    ),
+                    result: OperationResult::Supervisor(serde_json::json!({ "blob": big_payload })),
                 },
             };
             let mut reply_bytes = serde_json::to_vec(&reply).unwrap();
@@ -1203,9 +1193,9 @@ async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
 
 #[tokio::test]
 async fn paired_host_operation_oversized_request_returns_non_ambiguous_payload_too_large() {
+    use ferryx_daemon::remote::machine_protocol as m;
     use ferryx_paired_host_runtime::client::{Operation, OperationRequest};
     use ferryx_paired_host_runtime::upload::is_retryable_client_error;
-    use ferryx_daemon::remote::machine_protocol as m;
 
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("paired-oversized.sock");

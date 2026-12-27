@@ -4,10 +4,6 @@ mod common;
 
 #[path = "chat_adapters/adapter_contract_tests.rs"]
 mod adapter_contract_tests;
-#[path = "chat_adapters/discord_supervisor_tests.rs"]
-mod discord_supervisor_tests;
-#[path = "chat_adapters/id_literal_tests.rs"]
-mod id_literal_tests;
 #[path = "chat_adapters/chat_adapter_tests.rs"]
 mod chat_adapter_tests;
 #[path = "chat_adapters/chat_approval_tests.rs"]
@@ -32,3 +28,7 @@ mod chat_slack_lead_tests;
 mod chat_transcript_tests;
 #[path = "chat_adapters/chat_turns_tests.rs"]
 mod chat_turns_tests;
+#[path = "chat_adapters/discord_supervisor_tests.rs"]
+mod discord_supervisor_tests;
+#[path = "chat_adapters/id_literal_tests.rs"]
+mod id_literal_tests;

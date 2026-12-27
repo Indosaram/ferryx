@@ -11,7 +11,6 @@ pub use remote_support::*;
 mod remote {
     pub use crate::remote_support::remote::*;
 
-
     #[path = "."]
     pub mod server {
         pub use crate::remote_support::server::*;
@@ -38,14 +37,16 @@ mod remote {
                 super::*,
                 axum::extract::rejection::JsonRejection,
                 ferryx_hub::supervisor::request::RequestFailure,
-                ferryx_hub::supervisor_chat::ops::{ChatCaller, ChatOp, DeferredTurn, PutMemoryInput},
+                ferryx_hub::supervisor_chat::ops::{
+                    ChatCaller, ChatOp, DeferredTurn, PutMemoryInput,
+                },
                 ferryx_hub::supervisor_chat::{CreateThreadInput, SendTurnInput, ThreadListQuery},
                 ferryx_hub::sync::MemoryQuery,
             };
 
+            mod stream_and_mcp_tests;
             #[path = "supervisor_chat_api_tests.rs"]
             mod tests;
-            mod stream_and_mcp_tests;
         }
 
         #[path = "."]

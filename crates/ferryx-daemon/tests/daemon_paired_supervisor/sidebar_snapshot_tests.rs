@@ -1,6 +1,6 @@
-use ferryx_daemon::daemon::sidebar_snapshot::*;
 use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse};
 use ferryx_daemon::daemon::server::DaemonServer;
+use ferryx_daemon::daemon::sidebar_snapshot::*;
 use ferryx_daemon::remote::auth::{DeviceAccessScope, DevicePermission};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
