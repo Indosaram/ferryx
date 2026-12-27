@@ -79,10 +79,12 @@ jobs:
       - name: Full cargo build (src-tauri -> aarch64-apple-darwin)
         run: |
           set -euo pipefail
-          # macos-arm64-clang wrapper already passes -target/-isysroot; space-separated
-          # CFLAGS_aarch64_apple_darwin breaks openssl-src's perl Configure parser.
-          cat "$CC_aarch64_apple_darwin" || true
+          # 1) macos-arm64-clang wrapper already passes -target/-isysroot; space-separated
+          #    CFLAGS_aarch64_apple_darwin breaks openssl-src's perl Configure parser.
+          # 2) Use llvm-ranlib for Mach-O .a archives (GNU ranlib rejects Mach-O archives).
           unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
+          export RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
+          echo "RANLIB_aarch64_apple_darwin=${RANLIB_aarch64_apple_darwin}"
           START_TS=$(date +%s)
           cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
           END_TS=$(date +%s)
