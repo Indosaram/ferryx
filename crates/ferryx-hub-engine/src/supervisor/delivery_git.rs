@@ -372,6 +372,37 @@ pub(super) async fn sync(
     }
 }
 
+/// The merge commits on HEAD's own line since `from` that brought `target`, local or origin's,
+/// into the branch.
+pub(super) async fn target_merges(repo: &Path, from: &str, target: &str) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    for name in [
+        format!("refs/heads/{target}"),
+        format!("refs/remotes/origin/{target}"),
+    ] {
+        if ref_exists(repo, &name).await? {
+            targets.push(name);
+        }
+    }
+    let range = format!("{from}..HEAD");
+    let args = ["rev-list", "--first-parent", "--merges", "--parents", &range];
+    let listed = git(repo, &args).await?;
+    let mut merges = Vec::new();
+    for line in listed.lines() {
+        let mut shas = line.split_whitespace();
+        let (Some(merge), Some(_), Some(brought)) = (shas.next(), shas.next(), shas.next()) else {
+            continue;
+        };
+        for name in &targets {
+            if is_ancestor(repo, brought, name).await? {
+                merges.push(merge.to_owned());
+                break;
+            }
+        }
+    }
+    Ok(merges)
+}
+
 /// Parses `git worktree list --porcelain -z` and returns the path of the worktree that has
 /// `refs/heads/<target>` checked out, if any.
 fn find_checked_out_worktree(porcelain_z: &[u8], target: &str) -> Option<PathBuf> {

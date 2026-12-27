@@ -974,6 +974,7 @@ impl AppWorkTools {
                 let item = super::backlog::add(&self.pool, &work, priority, Some(&source_key))
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                turns.update(turn, |record| record.queued = true);
                 // The starter runs after the dispatcher's drain.
                 self.runtime.poke_dispatcher();
                 Ok(serde_json::json!({

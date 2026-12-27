@@ -39,6 +39,10 @@ CREATE TABLE supervisor_deliveries (
     ci_wait_started_at TEXT,
     repair_body TEXT,
     repair_goal_id TEXT,
+    -- The tree's HEAD before a sync whose merges are not yet recorded, and the merge commits
+    -- (space separated) in which Ferryx brought the target into the branch.
+    sync_from TEXT,
+    hub_merges TEXT NOT NULL DEFAULT '',
     reason_code TEXT,
     reason TEXT,
     -- The end ('<state>:<review_round>') the owner was last told about.

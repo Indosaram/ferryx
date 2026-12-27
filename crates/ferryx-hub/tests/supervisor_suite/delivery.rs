@@ -284,11 +284,47 @@ async fn two_goals_finish_together_and_the_second_is_checked_and_reviewed_again(
     git(&split.repo, &["cat-file", "-e", "main:a.txt"]);
     git(&split.repo, &["cat-file", "-e", "main:b.txt"]);
     assert_eq!(host.requests.lock().unwrap().len(), 2);
-    assert!(host.requests.lock().unwrap()[1].prompt.contains("..."));
+    {
+        let requests = host.requests.lock().unwrap();
+        assert!(requests[1].prompt.contains("..."));
+        assert!(!requests[0].prompt.contains("Ferryx itself merged"));
+        let merge = landed.checked_head.as_deref().unwrap();
+        let told = format!("in merge commit {merge},");
+        assert!(requests[1].prompt.contains(&told), "{}", requests[1].prompt);
+    }
     assert_eq!(
         std::fs::read_to_string(split.repo.join("base.txt")).unwrap(),
         "owner's edit\n"
     );
+}
+
+#[tokio::test]
+async fn only_the_hubs_own_merge_is_excused_and_is_remembered_across_a_crash() {
+    for hub_made_it in [true, false] {
+        let (split, tree, head) = ready(Mode::Local).await;
+        commit(&split.repo, "c.txt", "other goal\n");
+        git(&tree, &["merge", "--no-edit", "main"]);
+        let merge = git(&tree, &["rev-parse", "HEAD"]);
+        if hub_made_it {
+            // What a hub that stopped between its merge and the record of it leaves.
+            sqlx::query(
+                "UPDATE supervisor_deliveries SET state = 'syncing', sync_from = ?
+                  WHERE goal_id = ?",
+            )
+            .bind(&head)
+            .bind(&split.parent)
+            .execute(&split.pool)
+            .await
+            .unwrap();
+        }
+        let host = Arc::new(PassingReviewer::default());
+        drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+        let requests = host.requests.lock().unwrap();
+        let prompt = &requests[0].prompt;
+        let told = format!("in merge commit {merge},");
+        assert_eq!(prompt.contains(&told), hub_made_it, "{prompt}");
+    }
 }
 
 #[tokio::test]
@@ -448,6 +484,8 @@ async fn a_conflict_starts_one_repair_goal_even_after_a_crash_in_submission() {
     drive(&split, &mut driver(&split, &host), Utc::now()).await;
     let first = row(&split, &split.parent).await;
     assert_eq!(first.state, State::Repairing);
+    let body = first.repair_body.unwrap();
+    assert!(body.contains("Ferryx started this merge"), "{body}");
     let repair_id = first.repair_goal_id.unwrap();
 
     sqlx::query("UPDATE supervisor_deliveries SET repair_goal_id = NULL")

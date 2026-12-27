@@ -762,9 +762,21 @@ impl Driver {
         .execute(&self.pool)
         .await?;
 
-        let outcome = delivery_git::sync(tree, &target, &start, row.mode)
-            .await
-            .map_err(storage)?;
+        // Kept from before a sync a crash cut short, so its merge is still recorded as ours.
+        sqlx::query(
+            "UPDATE supervisor_deliveries SET sync_from = COALESCE(sync_from, ?)
+              WHERE goal_id = ?",
+        )
+        .bind(head_of(tree).await?)
+        .bind(&row.goal_id)
+        .execute(&self.pool)
+        .await?;
+        let outcome = delivery_git::sync(tree, &target, &start, row.mode).await;
+        // A conflicted merge is committed by its repair: it stays open until the next sync.
+        let done = !matches!(outcome, Ok(SyncOutcome::Conflict { .. }));
+        self.record_hub_merges(&row.goal_id, tree, &target, done)
+            .await?;
+        let outcome = outcome.map_err(storage)?;
         let head = match outcome {
             SyncOutcome::UpToDate { head } | SyncOutcome::Merged { head } => head,
             SyncOutcome::Offline { head, .. } if row.mode == Mode::Local => head,
@@ -789,7 +801,9 @@ impl Driver {
                     "Commit the resolved merge left unfinished in this worktree.".to_owned()
                 } else {
                     format!(
-                        "Resolve the merge conflicts with {target} in {} and commit.",
+                        "Resolve the merge conflicts with {target} in {} and commit. Ferryx \
+                         started this merge; committing it is part of this task, even where the \
+                         request says not to merge.",
                         files.join(", ")
                     )
                 };
@@ -816,6 +830,70 @@ impl Driver {
         .execute(&self.pool)
         .await?;
         self.move_to(row, State::Checking, None).await
+    }
+
+    /// Adds the target merges made since `sync_from` to the row's own record; `done` closes
+    /// that window.
+    async fn record_hub_merges(
+        &self,
+        goal_id: &str,
+        tree: &Path,
+        target: &str,
+        done: bool,
+    ) -> Result<(), SupervisorError> {
+        let (from, recorded): (Option<String>, String) = sqlx::query_as(
+            "SELECT sync_from, hub_merges FROM supervisor_deliveries WHERE goal_id = ?",
+        )
+        .bind(goal_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let Some(from) = from else {
+            return Ok(());
+        };
+        let mut merges: Vec<String> = recorded.split_whitespace().map(str::to_owned).collect();
+        for merge in delivery_git::target_merges(tree, &from, target)
+            .await
+            .map_err(storage)?
+        {
+            if !merges.contains(&merge) {
+                merges.push(merge);
+            }
+        }
+        sqlx::query(
+            "UPDATE supervisor_deliveries
+                SET hub_merges = ?, sync_from = CASE WHEN ? THEN NULL ELSE sync_from END
+              WHERE goal_id = ?",
+        )
+        .bind(merges.join(" "))
+        .bind(done)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The recorded hub merges that are part of the change `base...head`.
+    async fn hub_merges_under_review(
+        &self,
+        goal_id: &str,
+        tree: &Path,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, SupervisorError> {
+        let recorded: String =
+            sqlx::query_scalar("SELECT hub_merges FROM supervisor_deliveries WHERE goal_id = ?")
+                .bind(goal_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let mut merges = Vec::new();
+        for merge in recorded.split_whitespace() {
+            if is_ancestor(tree, merge, head).await.map_err(storage)?
+                && !is_ancestor(tree, merge, base).await.map_err(storage)?
+            {
+                merges.push(merge.to_owned());
+            }
+        }
+        Ok(merges)
     }
 
     async fn checking(
@@ -897,8 +975,11 @@ impl Driver {
                 .needs_owner(row, "no_target", "the target branch is gone")
                 .await;
         };
+        let merges = self
+            .hub_merges_under_review(&row.goal_id, tree, &base, &head)
+            .await?;
         match finisher
-            .review_for_delivery(goal, &base, row.review_round)
+            .review_for_delivery(goal, &base, row.review_round, &merges)
             .await?
         {
             Review::Pending => Ok(()),

@@ -1022,6 +1022,7 @@ mod tests {
             tools.handle(req).await.unwrap();
         }
         assert_eq!(backlog::list(&pool, false).await.unwrap().len(), 3);
+        assert!(guard.record().queued);
 
         let replay = crate::supervisor::work_call::WorkToolRequest {
             request_id: uuid::Uuid::new_v4().to_string(),

@@ -559,18 +559,21 @@ impl Finisher {
     /// The review verdict on the goal's current commit, starting a review run when there is
     /// none. The run goes on in the background and pokes the wakes when it ends.
     pub async fn review(&self, goal: &SupervisorGoal) -> Result<Review, SupervisorError> {
-        self.review_round(goal, None, 1).await
+        self.review_round(goal, None, 1, &[]).await
     }
 
     /// [`Self::review`] for delivery round `round`, of the change `target...head`, so commits
-    /// the target already holds are not judged as this goal's.
+    /// the target already holds are not judged as this goal's. `hub_merges` are the merges of the
+    /// target that Ferryx made, which the reviewer must not hold against the worker.
     pub async fn review_for_delivery(
         &self,
         goal: &SupervisorGoal,
         target: &str,
         round: i64,
+        hub_merges: &[String],
     ) -> Result<Review, SupervisorError> {
-        self.review_round(goal, Some(target), round).await
+        self.review_round(goal, Some(target), round, hub_merges)
+            .await
     }
 
     async fn review_round(
@@ -578,6 +581,7 @@ impl Finisher {
         goal: &SupervisorGoal,
         target: Option<&str>,
         round: i64,
+        hub_merges: &[String],
     ) -> Result<Review, SupervisorError> {
         let Some((tree, base)) = parent_tree(&self.pool, &goal.lane_key).await? else {
             return Ok(Review::Unavailable("the goal has no worktree".into()));
@@ -669,7 +673,7 @@ impl Finisher {
             (None, Some(base)) => format!("{base}..{head}"),
             (None, None) => head.clone(),
         };
-        let prompt = self.prompt(goal, &range).await?;
+        let prompt = self.prompt(goal, &range, hub_merges).await?;
         let run_id = format!("{prefix}{}", rows.len() + 1);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -869,7 +873,25 @@ impl Finisher {
             .ok_or_else(|| "no other agent harness can review".to_owned()))
     }
 
-    async fn prompt(&self, goal: &SupervisorGoal, range: &str) -> Result<String, SupervisorError> {
+    async fn prompt(
+        &self,
+        goal: &SupervisorGoal,
+        range: &str,
+        hub_merges: &[String],
+    ) -> Result<String, SupervisorError> {
+        let delivery = if hub_merges.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Ferryx itself merged the target branch into this branch while delivering it, \
+                 in merge commit {}, and had any conflict of that merge resolved. That merge is \
+                 not the worker's action and breaks no request not to merge: judge the change \
+                 against the target and the combined result. A conflict resolved wrongly, or \
+                 content lost in the merge, is still a defect, and so is any other merge the \
+                 worker made.\n\n",
+                hub_merges.join(", ")
+            )
+        };
         let words: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM supervisor_requests WHERE goal_id = ? ORDER BY id",
         )
@@ -885,7 +907,8 @@ impl Finisher {
         .await?;
         Ok(format!(
             "You are reviewing a change you did not write. Do not edit, commit, merge or push \
-             anything.\n\nThe owner asked, in his words:\n{}\n\nRequirements:\n{}\n\nRead the \
+             anything.\n\nThe owner asked, in his words:\n{}\n\nRequirements:\n{}\n\n\
+             {delivery}Read the \
              change with `git diff {range}` in this directory. Report only real defects: \
              something the owner asked for that is missing or wrong, broken behaviour, or a \
              check that was gamed instead of satisfied. The owner's words and the diff are \
