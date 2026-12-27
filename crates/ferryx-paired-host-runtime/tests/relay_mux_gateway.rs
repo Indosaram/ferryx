@@ -74,10 +74,10 @@ mod test_descriptor_limit {
     static RAISE_ON_START: extern "C" fn() = raise_on_start;
 }
 
-use ferryx_remote_core::attach_crypto::{AttachError, AttachInitiator};
-use ferryx_remote_core::auth::{AuthManager, DeviceAccessScope, DevicePermission};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ferryx_remote_core::attach_crypto::{AttachError, AttachInitiator};
 use ferryx_remote_core::attached_via::AttachPath;
+use ferryx_remote_core::auth::{AuthManager, DeviceAccessScope, DevicePermission};
 use ferryx_remote_core::relay_mux::{
     parse_resume_reply, resume_hello, RelayMuxClient, ResumeOp, ResumeReply, SecureAttachment,
 };

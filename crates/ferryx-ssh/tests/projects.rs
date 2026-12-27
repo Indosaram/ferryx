@@ -72,6 +72,7 @@ mod test_descriptor_limit {
     static RAISE_ON_START: extern "C" fn() = raise_on_start;
 }
 
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_ssh::ipc_ssh::SshHostStore;
 use ferryx_ssh::projects::{
     enabled_host, guard_reveal, identity, persist, resolve, save, store_path, unregister,
@@ -79,7 +80,6 @@ use ferryx_ssh::projects::{
 };
 use ferryx_ssh::{SshAuthMethod, SshHost, SshHostSource};
 use ferryx_worktree::WorkspaceRegistry;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

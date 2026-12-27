@@ -1,4 +1,3 @@
-
 use ferryx_hub_engine::chat::fence::*;
 
 #[test]

@@ -1,4 +1,3 @@
-
 use ferryx_hub_engine::supervisor::reference_docs::*;
 
 fn doc(path: &str, description: &str, body: &str) -> ReferenceDoc {

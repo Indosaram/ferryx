@@ -1,4 +1,3 @@
-
 use async_trait::async_trait;
 use ferryx_hub_core::agent_control::AgentControl as _;
 use ferryx_hub_core::agent_control::AgentOp;

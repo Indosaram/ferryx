@@ -1,4 +1,3 @@
-
 #[allow(dead_code)]
 mod hermetic_home {
     use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
@@ -13,10 +12,8 @@ mod hermetic_home {
         let started = std::time::UNIX_EPOCH
             .elapsed()
             .map_or(0, |elapsed| elapsed.as_nanos());
-        let home = std::env::temp_dir().join(format!(
-            "ferryx-test-home-{}-{started}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("ferryx-test-home-{}-{started}", std::process::id()));
         let _ = std::fs::create_dir(&home);
         let real = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {

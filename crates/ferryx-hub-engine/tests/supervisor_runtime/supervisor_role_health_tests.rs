@@ -1,4 +1,3 @@
-
 use ferryx_hub_engine::supervisor::obligations::STOPPED;
 use ferryx_hub_engine::supervisor::role_health::*;
 use sqlx::SqlitePool;

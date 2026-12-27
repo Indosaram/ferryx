@@ -1,4 +1,3 @@
-
 use sqlx::SqlitePool;
 
 use ferryx_hub_engine::goals::contract::RequirementSpec;

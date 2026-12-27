@@ -1,4 +1,3 @@
-
 use ferryx_hub_engine::supervisor::health::*;
 use ferryx_hub_engine::supervisor::panel_contract::FleetSession;
 use ferryx_hub_engine::supervisor::panel_contract::HealthClassifier as _;

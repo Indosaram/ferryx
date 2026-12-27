@@ -1,4 +1,3 @@
-
 use ferryx_hub_engine::supervisor::panel_contract::*;
 use serde_json::json;
 

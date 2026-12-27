@@ -1,4 +1,3 @@
-
 use ferryx_hub_engine::inbox_mail::*;
 
 fn message(email_id: &str, at: &str, category: Option<&str>) -> MailMessage {

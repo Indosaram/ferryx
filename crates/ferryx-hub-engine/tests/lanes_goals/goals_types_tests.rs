@@ -1,4 +1,3 @@
-
 use ferryx_hub_core::error::HubError;
 use ferryx_hub_engine::goals::types::*;
 use ferryx_hub_proto::supervisor::OperationClass;

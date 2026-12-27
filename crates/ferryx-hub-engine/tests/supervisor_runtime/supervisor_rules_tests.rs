@@ -1,4 +1,3 @@
-
 use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::supervisor::panel_contract::default_rules;
 use ferryx_hub_engine::supervisor::panel_contract::RuleStore as _;
