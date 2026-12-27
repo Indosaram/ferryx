@@ -1731,9 +1731,8 @@ pub extern "C" fn MahoMailVerifyEmailSmime(
 /// against the message's From (`Name <a@b>` or `a@b`).
 ///
 /// # Safety
-/// `signed_body` and `from_address` must each be null or point to a NUL-terminated string that
-/// stays valid and unmodified for this call. `callback` must accept `user_data`, which must stay
-/// usable until the callback has run.
+///
+/// Each string must be null or NUL-terminated and stay valid for this call.
 #[no_mangle]
 pub unsafe extern "C" fn MahoMailVerifyEmailSmimeFrom(
     signed_body: *const c_char,

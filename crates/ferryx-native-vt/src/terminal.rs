@@ -784,10 +784,12 @@ impl TerminalEngine for NativeTerminal {
             let mut handles = self.render_handles.lock();
             capture_render_snapshot(self.handle.as_ptr(), &mut handles)?
         };
-        let capture = self
-            .image_cache
-            .borrow_mut()
-            .capture(self.handle.as_ptr())?;
+        // SAFETY: the handle keeps the terminal live, and this engine is its only user.
+        let capture = unsafe {
+            self.image_cache
+                .borrow_mut()
+                .capture(self.handle.as_ptr())?
+        };
         let mut placeholder_tiles = super::placeholders::resolve_placements(
             &snapshot.grid,
             &capture.virtuals,
