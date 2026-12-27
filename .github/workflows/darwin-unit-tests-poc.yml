@@ -1,0 +1,72 @@
+name: Darwin Unit Tests PoC (iDroid on ARM Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/darwin-unit-test-poc
+
+jobs:
+  darwin-unit-test-poc:
+    name: macOS ARM64 unit tests on ubuntu-24.04-arm
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain + aarch64-apple-darwin target
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin
+          rustc --version
+          cargo --version
+
+      - name: Setup macOS cross-compilation toolchain
+        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+
+      - name: Build aarch64-apple-darwin unit test binaries
+        id: build
+        run: |
+          set -euo pipefail
+          FOUNDATION_BIN=$(
+            cargo test --lib -p ferryx-foundation --target aarch64-apple-darwin --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and (.executable != null)) | .executable' \
+              | tail -n 1
+          )
+          POWER_BIN=$(
+            cargo test --lib -p ferryx-power --target aarch64-apple-darwin --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and (.executable != null)) | .executable' \
+              | tail -n 1
+          )
+          echo "foundation_bin=${FOUNDATION_BIN}" >> "$GITHUB_OUTPUT"
+          echo "power_bin=${POWER_BIN}" >> "$GITHUB_OUTPUT"
+          file "${FOUNDATION_BIN}" "${POWER_BIN}"
+
+      - name: Run ferryx-foundation unit tests in headless iDroid (macOS)
+        id: test-foundation
+        uses: ShintoKosei/xcode-linux-arm-action/actions/test-binary@v1
+        with:
+          accept-apple-license: "true"
+          system: "macos"
+          binary-path: ${{ steps.build.outputs.foundation_bin }}
+          binary-args: "--test-threads=1"
+
+      - name: Run ferryx-power unit tests in headless iDroid (macOS + CoreFoundation)
+        id: test-power
+        continue-on-error: true
+        uses: ShintoKosei/xcode-linux-arm-action/actions/test-binary@v1
+        with:
+          accept-apple-license: "true"
+          system: "macos"
+          binary-path: ${{ steps.build.outputs.power_bin }}
+          binary-args: "--test-threads=1"
+          free-disk-space: "false"
+
+      - name: Report test summary
+        if: always()
+        run: |
+          echo "ferryx-foundation exit_code=${{ steps.test-foundation.outputs.exit-code }}"
+          echo "ferryx-power exit_code=${{ steps.test-power.outputs.exit-code }}"
