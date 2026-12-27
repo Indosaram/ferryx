@@ -72,6 +72,7 @@ jobs:
         run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
 
       - name: Setup macOS cross-compilation toolchain
+        id: cross
         uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
@@ -82,9 +83,22 @@ jobs:
           # 1) macos-arm64-clang wrapper already passes -target/-isysroot; space-separated
           #    CFLAGS_aarch64_apple_darwin breaks openssl-src's perl Configure parser.
           # 2) Use llvm-ranlib for Mach-O .a archives (GNU ranlib rejects Mach-O archives).
+          # 3) Wrap meson so webrtc-audio-processing-sys's `meson setup` uses the macOS arm64 cross file.
           unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
           export RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
-          echo "RANLIB_aarch64_apple_darwin=${RANLIB_aarch64_apple_darwin}"
+          MESON_CROSS="${{ steps.cross.outputs.meson-cross-arm64 }}"
+          mkdir -p "$RUNNER_TEMP/meson-wrap"
+          cat > "$RUNNER_TEMP/meson-wrap/meson" <<EOF
+          #!/usr/bin/env bash
+          if [ "\${1:-}" = "setup" ]; then
+            shift
+            exec /usr/bin/meson setup --cross-file "${MESON_CROSS}" "\$@"
+          fi
+          exec /usr/bin/meson "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/meson-wrap/meson"
+          export PATH="$RUNNER_TEMP/meson-wrap:$PATH"
+
           START_TS=$(date +%s)
           cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
           END_TS=$(date +%s)
