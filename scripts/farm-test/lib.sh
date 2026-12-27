@@ -290,6 +290,11 @@ ensure_fast_linux_linker() {
 
 ensure_all_linux_deps() {
   [ "$(os)" = linux ] || return 0
+  if [ "${FERRYX_CI_IMAGE:-0}" = "1" ]; then
+    as_root mkdir -p /run/sshd 2>/dev/null || mkdir -p /run/sshd 2>/dev/null || true
+    echo "linux-deps: pre-baked CI container image (0s apt)"
+    return 0
+  fi
   apt_install libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev \
     libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config cmake \
     libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang mold fonts-noto-cjk openssh-server \

@@ -74,7 +74,13 @@ if [ "$bf_mode" = auto ] || [ -z "$bf_mode" ]; then
   esac
 fi
 
-if [ "$bf_mode" = full ] && [ -n "${GITHUB_ACTIONS:-}" ] && [ "$(os)" = linux ] && ! swapon --show 2>/dev/null | grep -q /bf-swap; then
+# Only commands that compile the heavy src-tauri app binary/lib need extra disk & 18 GB swap
+# on hosted Linux VMs (saves ~90s on ferryx-daemon, ferryx-cli, ferryx-rd, and other full crates).
+needs_heavy_swap=0
+case "${BF_CMD:-}" in
+  *"src-tauri"*|*test-fleet/shard.mjs*|*gridFrameSeam*|*"--workspace"*) needs_heavy_swap=1 ;;
+esac
+if [ "$bf_mode" = full ] && [ "$needs_heavy_swap" = 1 ] && [ ! -f /.dockerenv ] && [ -n "${GITHUB_ACTIONS:-}" ] && [ "$(os)" = linux ] && ! swapon --show 2>/dev/null | grep -q /bf-swap; then
   # Hosted runners leave ~14 GB free on / and the ferryx test target outgrows it, and the
   # 7 GB of RAM is tight while linking the lib test binary: drop unused preinstalled SDKs,
   # then add swap. The ferryx lib test rustc alone peaks above 15 GB (OOM-killed at 7 GB RAM
@@ -178,7 +184,9 @@ elif [ "$bf_mode" = pure-rust ] || [ "$bf_mode" = vt-rust ]; then
   fi
   if [ "$bf_mode" = vt-rust ]; then
     export FERRYX_GHOSTTY_CACHE_DIR="$(ghostty_cache_dir_native)"
-    if _ghostty_entry=$(ghostty_vt_cached_entry); then
+    _needs_ghostty_src=0
+    case "${BF_CMD:-}" in *ferryx-vt*|*ghostty*) _needs_ghostty_src=1 ;; esac
+    if [ "$_needs_ghostty_src" = 0 ] && _ghostty_entry=$(ghostty_vt_cached_entry); then
       if command -v cygpath >/dev/null 2>&1; then
         export FERRYX_GHOSTTY_VT_PREFIX="$(cygpath -w "$_ghostty_entry")"
       else
@@ -186,10 +194,12 @@ elif [ "$bf_mode" = pure-rust ] || [ "$bf_mode" = vt-rust ]; then
       fi
       echo "== farm-test ghostty-vt=cached ($FERRYX_GHOSTTY_VT_PREFIX)"
     else
-      echo "== farm-test ghostty-vt=miss (building via Zig 0.17.0)"
+      echo "== farm-test ghostty-vt=checkout (building/checking via Zig 0.17.0)"
       ensure_zig 0.17.0
-      [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
-      bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+      [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --depth 1 src-tauri/vendor/ghostty
+      if ! ghostty_vt_cached_entry >/dev/null 2>&1; then
+        bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+      fi
     fi
   fi
 else
@@ -208,7 +218,6 @@ else
     exit 10
   fi
   ensure_bun
-  ensure_zig 0.17.0
   ensure_all_linux_deps
   ensure_fast_linux_linker
   ensure_nextest
@@ -222,13 +231,26 @@ else
   if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
     export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
   fi
-  [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
-  if _ghostty_entry=$(ghostty_vt_cached_entry); then
-    echo "== farm-test ghostty-vt=cached-dir ($_ghostty_entry)"
+  _needs_ghostty_src=0
+  case "${BF_CMD:-}" in *"src-tauri"*|*test-fleet/shard.mjs*|*ferryx-vt*|*ghostty*) _needs_ghostty_src=1 ;; esac
+  if [ "$_needs_ghostty_src" = 0 ] && _ghostty_entry=$(ghostty_vt_cached_entry); then
+    if command -v cygpath >/dev/null 2>&1; then
+      export FERRYX_GHOSTTY_VT_PREFIX="$(cygpath -w "$_ghostty_entry")"
+    else
+      export FERRYX_GHOSTTY_VT_PREFIX="$_ghostty_entry"
+    fi
+    echo "== farm-test ghostty-vt=cached ($FERRYX_GHOSTTY_VT_PREFIX)"
   else
-    echo "== farm-test ghostty-vt=miss (prefetching + building via Zig 0.17.0)"
-    # zig's own package fetch fails some of the time on hosted runners; curl with retries does not.
-    bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+    ensure_zig 0.17.0
+    # Checkout ONLY src-tauri/vendor/ghostty (never macOS-only drivers/macos/third_party/libASPL).
+    [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --depth 1 src-tauri/vendor/ghostty
+    if _ghostty_entry=$(ghostty_vt_cached_entry); then
+      echo "== farm-test ghostty-vt=cached-dir ($_ghostty_entry)"
+    else
+      echo "== farm-test ghostty-vt=miss (prefetching + building via Zig 0.17.0)"
+      # zig's own package fetch fails some of the time on hosted runners; curl with retries does not.
+      bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+    fi
   fi
   if [ "$(os)" = linux ] || [ "$(os)" = windows ]; then
     # Multi-GB staticlib/cdylib outputs overflow the runner disk; tests need only the rlib.
