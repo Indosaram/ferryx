@@ -95,7 +95,7 @@ pub use server::*;
 pub use state::*;
 
 #[cfg(all(test, unix))]
-mod tests;
+mod desktop_ipc_tests;
 
 pub use ferryx_remote_core::design_mode;
 

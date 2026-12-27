@@ -117,6 +117,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+ferryx-account = { path = "../ferryx-account", features = ["test-support"] }
 ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
 ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-support"] }
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
@@ -135,8 +136,22 @@ ferryx-scope = { path = "../ferryx-scope", features = ["test-support"] }
 ferryx-ssh = { path = "../ferryx-ssh", features = ["test-support"] }
 ferryx-terminal = { path = "../ferryx-terminal", features = ["test-support"] }
 ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime", features = ["test-support"] }
+ferryx-vault = { path = "../ferryx-vault", features = ["test-support"] }
 ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
 portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
 tokio = { version = "1.53", features = ["test-util"] }
 tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[[test]]
+name = "remote_gateway_unit_suites"
+path = "tests/remote_gateway_unit_suites.rs"
+required-features = ["test-support", "remote-desktop"]

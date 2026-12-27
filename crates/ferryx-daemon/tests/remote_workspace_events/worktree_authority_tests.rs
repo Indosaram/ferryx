@@ -288,6 +288,7 @@ async fn followthrough_write_failures_non_head_and_prunable_preview() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn followthrough_delete_publication_blocks_spawn() {
     let root = tempfile::tempdir().unwrap();
@@ -454,6 +455,7 @@ async fn ipc(owner: Arc<DaemonServer>, request: DaemonRequest) -> DaemonResponse
     serde_json::from_str(&line).unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn local_worktree_errors_survive_owner_wire_and_native_adapter() {
     let (root, owner, path) = tokio::task::spawn_blocking(|| {
@@ -901,6 +903,7 @@ fn local_worktree_error_wire_roundtrip() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn owner_http_gate_and_eight_admissions() {
     let (root, owner, workspace, token, device) = tokio::task::spawn_blocking(|| {

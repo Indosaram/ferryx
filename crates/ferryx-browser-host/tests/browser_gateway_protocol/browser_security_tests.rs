@@ -1,8 +1,8 @@
 //! Security unit tests covering URL allowlist, permissions, path redaction, eval truncation, and deduplication
 //! Authoritative Spec: docs/plans/REMOTE_BROWSER_SCREENCAST_PLAN_2026-09-17.md (§6.1, §6.3, §6.4, §7.1, Phase 7A)
 
-use super::browser_security::*;
-use crate::remote::auth::DevicePermission;
+use ferryx_browser_host::browser_security::*;
+use ferryx_remote_core::auth::DevicePermission;
 use std::time::{Duration, Instant};
 
 #[test]
