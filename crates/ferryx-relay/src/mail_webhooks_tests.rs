@@ -6,20 +6,24 @@ use ferryx_account::mail_alerts::storage::{
 };
 use ferryx_account::mail_alerts::MailAlertConfig;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 const KEY: [u8; 32] = [0x11; 32];
 const HMAC_KEY: [u8; 32] = [0x22; 32];
 
 /// A window ends only when the test releases it.
 #[derive(Default)]
-struct ManualClock(Mutex<Vec<oneshot::Sender<()>>>);
+struct ManualClock {
+    open: Mutex<Vec<oneshot::Sender<()>>>,
+    opened: Notify,
+}
 
 impl CoalesceClock for ManualClock {
     fn wait(&self, duration: Duration) -> BoxFuture {
         assert_eq!(duration, Duration::from_secs(10));
         let (release, released) = oneshot::channel();
-        self.0.lock().unwrap().push(release);
+        self.open.lock().unwrap().push(release);
+        self.opened.notify_one();
         Box::pin(async move {
             released.await.expect("released by the test");
         })
@@ -29,7 +33,7 @@ impl CoalesceClock for ManualClock {
 impl ManualClock {
     /// Ends every open window and returns how many there were.
     fn release(&self) -> usize {
-        let open: Vec<_> = self.0.lock().unwrap().drain(..).collect();
+        let open: Vec<_> = self.open.lock().unwrap().drain(..).collect();
         let count = open.len();
         for window in open {
             window.send(()).expect("the window is waiting");
@@ -38,12 +42,17 @@ impl ManualClock {
     }
 }
 
-struct Sink(mpsc::UnboundedSender<(String, MailSignal)>);
+struct Sink {
+    sent: mpsc::UnboundedSender<(String, MailSignal)>,
+    /// Every send waits for it, so a test that holds it is a provider outage.
+    provider: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl SignalSink for Sink {
     fn signal(&self, mailbox: String, signal: MailSignal) -> BoxFuture {
-        self.0.send((mailbox, signal)).expect("test receiver");
-        Box::pin(async {})
+        self.sent.send((mailbox, signal)).expect("test receiver");
+        let provider = Arc::clone(&self.provider);
+        Box::pin(async move { drop(provider.lock().await) })
     }
 }
 
@@ -53,6 +62,7 @@ struct Relay {
     url: String,
     clock: Arc<ManualClock>,
     sent: mpsc::UnboundedReceiver<(String, MailSignal)>,
+    provider: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn vectors() -> Value {
@@ -96,7 +106,12 @@ async fn relay(pubsub: Option<PubsubConfig>) -> Relay {
         .set_url(format!("{keys}/certs"));
     let clock = Arc::new(ManualClock::default());
     let (sender, sent) = mpsc::unbounded_channel();
-    let webhooks = Webhooks::new(account, Some(Arc::new(Sink(sender))), clock.clone(), pubsub);
+    let provider = Arc::new(tokio::sync::Mutex::new(()));
+    let sink = Arc::new(Sink {
+        sent: sender,
+        provider: provider.clone(),
+    });
+    let webhooks = Webhooks::new(account, Some(sink), clock.clone(), pubsub);
     let url = serve(routes(webhooks)).await;
     Relay {
         _dir: dir,
@@ -104,6 +119,7 @@ async fn relay(pubsub: Option<PubsubConfig>) -> Relay {
         url,
         clock,
         sent,
+        provider,
     }
 }
 
@@ -281,6 +297,29 @@ async fn graph_notifications_need_the_client_state_and_duplicates_signal_once() 
         relay.sent.recv().await.unwrap().1,
         MailSignal::OutlookArrived { mailbox: handle }
     );
+}
+
+#[tokio::test]
+async fn changes_during_an_outage_are_one_more_signal_after_it() {
+    let mut relay = relay(None).await;
+    let handle = mailbox(&relay, 1, "outlook");
+    let arrived = json!([{ "subscriptionId": "current", "clientState": "state" }]);
+    let outage = relay.provider.clone().lock_owned().await;
+    assert_eq!(graph(&relay, &handle, arrived.clone()).await, 202);
+    relay.clock.opened.notified().await;
+    assert_eq!(relay.clock.release(), 1);
+    relay.sent.recv().await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(graph(&relay, &handle, arrived.clone()).await, 202);
+    }
+    assert_eq!(relay.clock.release(), 0, "one send at a time");
+    drop(outage);
+    relay.clock.opened.notified().await;
+    assert_eq!(relay.clock.release(), 1);
+    relay.sent.recv().await.unwrap();
+    // Nothing changed during that send: the next change opens a window at once.
+    assert_eq!(graph(&relay, &handle, arrived).await, 202);
+    assert_eq!(relay.clock.release(), 1);
 }
 
 #[tokio::test]

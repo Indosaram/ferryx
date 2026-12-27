@@ -358,6 +358,26 @@ async fn every_registry_deletion_reaches_the_watcher() {
     assert!(fx.pending(json!(ids)).await.is_empty());
 }
 
+#[tokio::test]
+async fn a_long_list_of_deletions_is_served_in_parts() {
+    let fx = Fixture::new().await;
+    rusqlite::Connection::open(fx.dir.path().join("account-store.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 501)
+             INSERT INTO mail_alert_pending_watcher_deletions
+                 (deletion_id, mailbox_handle, watcher_capability_hash, created_at)
+             SELECT printf('%032x', i), 'm' || i, randomblob(32), i FROM n;",
+        )
+        .unwrap();
+    let first = fx.pending(json!([])).await;
+    assert_eq!(first.len(), 500);
+    let ids: Vec<&Value> = first.iter().map(|d| &d["deletionId"]).collect();
+    let rest = fx.pending(json!(ids)).await;
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["mailboxHandle"], "m501");
+}
+
 fn action(signal: &MailSignal) -> Option<&SubscriptionAction> {
     match signal {
         MailSignal::SubscriptionAction { action, .. } => Some(action),

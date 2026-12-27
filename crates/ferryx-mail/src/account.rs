@@ -90,7 +90,7 @@ pub fn resolve_account_auth(
 }
 
 /// The backend settings of an authenticated account.
-fn mailbox_config(resolved: &AccountAuth) -> MailboxConfig {
+pub(crate) fn mailbox_config(resolved: &AccountAuth) -> MailboxConfig {
     let account = &resolved.account;
     MailboxConfig {
         protocol: account.protocol,

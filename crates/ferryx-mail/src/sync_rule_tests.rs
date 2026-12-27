@@ -1141,3 +1141,70 @@ fn two_devices_apply_a_rule_once_against_one_server() {
         assert_eq!(pending(ctx), 0, "the rule ran again after the move");
     }
 }
+
+fn inbox(conn: &rusqlite::Connection) -> FolderSyncTarget {
+    sync_targets(conn, "acc1")
+        .unwrap()
+        .into_iter()
+        .find(|folder| folder.path == "INBOX")
+        .unwrap()
+}
+
+#[test]
+fn rules_skip_every_part_of_a_first_listing_and_run_on_later_mail() {
+    let mut conn = database();
+    conn.execute(
+        "UPDATE folders SET uid_validity=0, last_synced_uid=0 WHERE id='inbox-1'",
+        [],
+    )
+    .unwrap();
+    add_rule(
+        &conn,
+        "rule",
+        "acc1",
+        "Delete",
+        json!([{"field":"from","operator":"equals","value":"sender@example.invalid"}]),
+        json!([{"type":"delete"}]),
+    );
+    let mail = |id: &str| {
+        let mut envelope = envelope_with_sender(0, "sender@example.invalid", id);
+        envelope.message_id = format!("<{id}@example.invalid>");
+        envelope.remote_id = Some(id.to_string());
+        envelope
+    };
+    let partial = store::partial_state("next");
+    // Names a message of the first part again.
+    let second = vec![mail("a"), mail("b")];
+    let passes = [
+        (None, partial.as_str(), vec![mail("a")], 1, 0),
+        (Some(partial.as_str()), "delta", second, 2, 0),
+        (Some("delta"), "later", vec![mail("c")], 3, 1),
+    ];
+    for (from, to, envelopes, stored, queued) in passes {
+        let cursor = CursorUpdate {
+            from: from.map(str::to_string),
+            to: Some(to.to_string()),
+            removed: Vec::new(),
+        };
+        let folder = inbox(&conn);
+        let (_, arrivals) = sync_envelopes_with_cursor(
+            &mut conn,
+            "acc1",
+            &folder,
+            &envelopes,
+            1,
+            None,
+            None,
+            None,
+            Some(&cursor),
+        )
+        .unwrap();
+        assert!(arrivals.is_empty());
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM emails", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, stored);
+        let pending = offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
+        assert_eq!(pending.len(), queued);
+    }
+}

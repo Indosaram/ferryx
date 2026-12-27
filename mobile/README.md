@@ -11,7 +11,9 @@ intentionally not supported yet. The only cleartext traffic permitted is local
 loopback `127.0.0.1` for the companion's own dev-server preview proxy
 (`src-tauri/src/preview_proxy.rs`), which tunnels over an authenticated Noise IK
 stream (`android-templates/network_security_config.xml`,
-`ios-templates/Info-local-networking.plist`).
+`ios-templates/Info-local-networking.plist`). On Android a CA the user installed is
+trusted for their own mail servers, but not for Ferryx accounts and relays
+(`ferryx.dev`) or the Google and Microsoft sign-in and API hosts.
 
 ## Native capabilities
 
@@ -76,7 +78,7 @@ stream (`android-templates/network_security_config.xml`,
     `ACTION_CREATE_DOCUMENT` save dialog for transcript export.
   - `android-templates/network_security_config.xml` — Release network security
     policy disabling cleartext traffic everywhere except loopback `127.0.0.1` for
-    `preview_proxy.rs`.
+    `preview_proxy.rs`, and user-installed CAs for the hosts it lists.
 
 ## Identity and versioning
 
@@ -206,6 +208,19 @@ keyPassword=...
 ```
 
 A relative `storeFile` resolves against the directory containing `keystore.properties`.
+
+### Mail settings
+
+Export these before a release build; they are compiled into the app. A build without them
+succeeds, but `scripts/tauri.mjs` prints a `WARNING:` line for each missing one before and after
+the build, and the feature it names is off.
+
+| Variable | Platform | Value | Without it |
+| --- | --- | --- | --- |
+| `FERRYX_GOOGLE_IOS_CLIENT_ID` | iOS | Google OAuth client of type iOS for `com.ferryx.mobile` (`...apps.googleusercontent.com`) | No Gmail sign-in |
+| `FERRYX_MICROSOFT_ANDROID_SIGNATURE_HASH` | Android | Base64 SHA-1 of the certificate that signs the installed app (Google's app signing key under Play App Signing, not the upload key), as in the Entra app's Android redirect URI | No Microsoft sign-in |
+| `FERRYX_GOOGLE_SERVER_CLIENT_ID` | Android | Google OAuth client of type Web application | No instant Gmail alerts |
+| `FERRYX_MAIL_GMAIL_TOPIC` | both | `projects/<project>/topics/<topic>` that Gmail publishes to ([account service](../docs/account-service.md)) | No instant Gmail alerts |
 
 ### Android AAB
 

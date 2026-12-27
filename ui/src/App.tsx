@@ -6553,7 +6553,7 @@ function WorkspaceApp({
   useEffect(() => {
     if (!isNativeRuntime) return;
     const delivery = startInboundUrlDelivery({
-      canDrain: () => !activeRemoteHostRef.current,
+      canOpenWeb: () => !activeRemoteHostRef.current,
       open: (url) => inboundOpenRef.current(url),
       openMailto: (url) => inboundMailtoRef.current(url),
     });

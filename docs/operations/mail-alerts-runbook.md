@@ -141,7 +141,9 @@ A separate host (in Korea for production) and host account from the relay.
 - Disable core dumps and swap of the service (`LimitCORE=0`, `MemorySwapMax=0` in its systemd
   unit), so no password reaches disk in clear.
 - Production requires `FERRYX_MAIL_WATCH_KEY_COMMAND`. No adapter for a concrete key service exists
-  yet; the local key file is for tests and staging only.
+  yet; the local key file is for tests and staging only. A call that takes longer than 10 seconds
+  is killed and the registration or login that needed it fails, so the program must not leave the
+  work to a child that outlives it.
 - Only Naver is allowed today. Another preset provider is enabled only after the owner records its
   terms check in `crates/ferryx-mail-watch/src/providers.rs`.
 - Login and registration limits are in memory and reset on restart. After a restart every mailbox

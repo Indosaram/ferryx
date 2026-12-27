@@ -41,6 +41,8 @@ const EMPTY: Stored = { order: [], accounts: {}, aiExcluded: [] };
 let state: Stored = EMPTY;
 /** The source these settings were read from; another source has its own store. */
 let loadedFrom: MailTransport | null = null;
+/** Counts loads: an answer to an older one belongs to a source that is no longer shown. */
+let loadSequence = 0;
 const listeners = new Set<() => void>();
 
 function publish(next: Stored): void {
@@ -76,17 +78,19 @@ export async function loadAccountDisplay(): Promise<void> {
   if (loadedFrom === source) return;
   if (loadedFrom !== null) publish(EMPTY);
   loadedFrom = source;
+  const sequence = ++loadSequence;
   try {
     const [raw, aiExcluded] = await Promise.all([api.getAppSetting(SETTING_KEY), api.getAppSetting(AI_EXCLUDED_KEY)]);
-    publish(parse(raw, aiExcluded));
+    if (sequence === loadSequence) publish(parse(raw, aiExcluded));
   } catch (error) {
-    loadedFrom = null;
+    if (sequence === loadSequence) loadedFrom = null;
     throw error;
   }
 }
 
 async function save(next: Stored): Promise<void> {
   const previous = state;
+  const sequence = loadSequence;
   publish(next);
   try {
     if (next.aiExcluded !== previous.aiExcluded) {
@@ -95,7 +99,7 @@ async function save(next: Stored): Promise<void> {
       await api.setAppSetting(SETTING_KEY, JSON.stringify({ order: next.order, accounts: next.accounts }));
     }
   } catch (error) {
-    publish(previous);
+    if (sequence === loadSequence) publish(previous);
     throw error;
   }
 }

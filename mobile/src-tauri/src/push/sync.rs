@@ -39,7 +39,7 @@ impl PhoneSync {
                 app.ensure_open().map_err(|error| error.code)?;
                 Ok(app
                     .lifecycle
-                    .workers_running()
+                    .workers_in_front()
                     .then_some(HookOutcome::LeftToWorkers))
             }
             Self::Cold(platform) => {
@@ -66,16 +66,14 @@ impl PhoneSync {
             .into_iter()
             .map(|account| account.id)
             .collect();
+        let _announcing = arrivals::announcing();
         let report = host::run_once(deadline, &accounts).map_err(|error| error.to_string())?;
         let mut slots = Default::default();
         self.with_platform(&mut |platform| {
             let alerts = Alerts::new(platform, Relay::from_build());
             // The pass may have added messages to muted threads or applied synced decisions.
             alerts.publish_extension();
-            match alerts.slots() {
-                Ok(found) => slots = found,
-                Err(error) => eprintln!("the fast alert slots were not read: {error}"),
-            }
+            slots = arrivals::slots(&alerts);
         });
         arrivals::announce_report(&report, &slots);
         Ok((outcome_of(&report), Some(report)))

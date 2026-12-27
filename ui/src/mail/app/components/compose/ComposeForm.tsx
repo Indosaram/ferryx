@@ -278,6 +278,8 @@ export interface ComposeFormProps {
   initialBody?: string;
   initialBodyHtml?: string;
   initialBodyIsComplete?: boolean;
+  /** Reopened from a composition that was never sent; it stays unsaved work until a draft holds it. */
+  initialRestored?: boolean;
   initialAttachments?: ComposeAttachment[];
   forwardEmailUid?: number;
   forwardFolderId?: string;
@@ -311,6 +313,7 @@ export function ComposeForm({
   initialBody,
   initialBodyHtml,
   initialBodyIsComplete = false,
+  initialRestored = false,
   initialAttachments,
   forwardEmailUid,
   forwardFolderId,
@@ -567,6 +570,7 @@ export function ComposeForm({
 
   const currentUserText = splitBodyForTone(body, bodyHtml).userText;
   const isFormDirty =
+    (initialRestored && lastSavedSnapshot === null) ||
     to.trim() !== baselineTo.trim() ||
     cc.trim() !== baselineCc.trim() ||
     bcc.trim() !== baselineBcc.trim() ||

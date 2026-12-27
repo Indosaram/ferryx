@@ -344,6 +344,16 @@ pub trait MailboxBackend: Send {
         unsupported(MailboxOperation::Append)
     }
 
+    /// The message a move put in `folder`; `remote_id` is the id it had in its source folder.
+    fn find_moved(
+        &mut self,
+        folder: &str,
+        message_id: &str,
+        _remote_id: Option<&str>,
+    ) -> Result<Option<MessageRef>, AppError> {
+        self.find_by_message_id(folder, message_id)
+    }
+
     fn find_by_message_id(
         &mut self,
         _folder: &str,

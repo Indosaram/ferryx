@@ -18,6 +18,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use ferryx_account::machine_requests::{requester_ip, Peer};
+use ferryx_account::mail_alerts::auth::client_network;
 use ferryx_account::mail_alerts::routes::authorize;
 use ferryx_account::mail_alerts::storage::{
     list_pending_watcher_deletions, mailbox_delivery_target, set_watch_state,
@@ -411,7 +412,8 @@ async fn put_watch(
         .json(&json!({
             "deviceId": device_id,
             "mailboxHandle": handle,
-            "clientIp": client_ip,
+            // The watcher only counts registrations and failed logins by it.
+            "clientIp": client_network(&client_ip),
             "envelope": envelope,
         }))
         .send()

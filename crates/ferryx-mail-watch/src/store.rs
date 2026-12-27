@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension as _, Row};
 
 use crate::keys::SealedRecord;
 use crate::policy::Position;
+use crate::relay::SyncAnswer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchState {
@@ -56,14 +57,14 @@ pub struct Record {
     pub has_credentials: bool,
 }
 
-pub struct NewRecord<'a> {
-    pub handle: &'a str,
-    pub device_id: &'a str,
+pub struct NewRecord {
+    pub handle: String,
+    pub device_id: String,
     pub version: u64,
     pub protocol: Protocol,
     pub naver: bool,
     pub now: u64,
-    pub secret: &'a SealedRecord,
+    pub secret: SealedRecord,
 }
 
 pub struct Store(Mutex<Connection>);
@@ -155,9 +156,10 @@ impl Store {
             .map(|n| n as u64)
     }
 
-    /// Inserts or replaces the watch. The position survives a replacement over the same protocol,
-    /// so mail that arrived while the old password failed still gives a signal.
-    pub fn put(&self, new: NewRecord<'_>) -> rusqlite::Result<()> {
+    /// Inserts or replaces the watch and returns it as stored. The position survives a replacement
+    /// over the same protocol, so mail that arrived while the old password failed still gives a
+    /// signal.
+    pub fn put(&self, new: &NewRecord) -> rusqlite::Result<Record> {
         let mut conn = self.0.lock();
         let tx = conn.transaction()?;
         tx.execute(
@@ -187,7 +189,13 @@ impl Store {
                 new.now as i64,
             ],
         )?;
-        tx.commit()
+        let stored = tx.query_row(
+            &format!("SELECT {RECORD_COLUMNS} FROM watches WHERE handle = ?1"),
+            params![new.handle],
+            record,
+        )?;
+        tx.commit()?;
+        Ok(stored)
     }
 
     pub fn load(&self, handle: &str) -> rusqlite::Result<Option<Record>> {
@@ -292,20 +300,44 @@ impl Store {
         Ok(())
     }
 
-    pub fn checked_in(&self, handle: &str, at: u64) -> rusqlite::Result<()> {
-        self.0.lock().execute(
-            "UPDATE watches SET last_checkin = MAX(last_checkin, ?2) WHERE handle = ?1",
-            params![handle, at as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn mark_dirty(&self, handle: &str) -> rusqlite::Result<()> {
-        self.0.lock().execute(
-            "UPDATE watches SET dirty = 1 WHERE handle = ?1",
-            params![handle],
-        )?;
-        Ok(())
+    /// Applies one answer of the relay in one transaction: deletes what it deleted, takes over its
+    /// check-ins and marks the records whose state it has wrong. Rows that stay the same are not
+    /// written. Returns the mailboxes it believes watched that have no record.
+    pub fn apply(&self, answer: &SyncAnswer) -> rusqlite::Result<Vec<String>> {
+        let mut conn = self.0.lock();
+        let tx = conn.transaction()?;
+        let deletions = &answer.deletions;
+        let mut missing = Vec::new();
+        {
+            let mut delete = tx.prepare("DELETE FROM watches WHERE handle = ?1")?;
+            for deletion in deletions {
+                delete.execute(params![deletion.mailbox_handle])?;
+            }
+            let mut check_in = tx.prepare(
+                "UPDATE watches
+                 SET last_checkin = MAX(last_checkin, ?2), dirty = MAX(dirty, state <> ?3)
+                 WHERE handle = ?1 AND (last_checkin < ?2 OR (state <> ?3 AND dirty = 0))",
+            )?;
+            let mut stored = tx.prepare("SELECT 1 FROM watches WHERE handle = ?1")?;
+            for checkin in &answer.checkins {
+                let handle = &checkin.mailbox_handle;
+                let changed = check_in.execute(params![
+                    handle,
+                    checkin.last_checkin_at as i64,
+                    checkin.watch_state
+                ])?;
+                if changed > 0 || stored.exists(params![handle])? {
+                    continue;
+                }
+                let deleted = deletions.iter().any(|d| d.mailbox_handle == *handle);
+                // `pending`: the relay marked it watched and the upload may still be on its way.
+                if !deleted && !matches!(checkin.watch_state.as_str(), "missing" | "pending") {
+                    missing.push(handle.clone());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(missing)
     }
 
     pub fn dirty(&self) -> rusqlite::Result<Vec<(String, WatchState)>> {
@@ -342,5 +374,65 @@ impl Store {
             .lock()
             .execute("DELETE FROM watches WHERE handle = ?1", params![handle])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::Checkin;
+
+    fn checkins(seen: [(&str, u64); 3]) -> SyncAnswer {
+        SyncAnswer {
+            deletions: Vec::new(),
+            checkins: seen
+                .into_iter()
+                .map(|(handle, at)| Checkin {
+                    mailbox_handle: handle.into(),
+                    last_checkin_at: at,
+                    watch_state: "active".into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn check_ins_are_one_transaction_that_writes_only_changed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for handle in ["m1", "m2"] {
+            store
+                .put(&NewRecord {
+                    handle: handle.into(),
+                    device_id: "device-1".into(),
+                    version: 1,
+                    protocol: Protocol::Imap,
+                    naver: false,
+                    now: 10,
+                    secret: SealedRecord {
+                        wrapped_key: vec![1],
+                        sealed: vec![1],
+                    },
+                })
+                .unwrap();
+        }
+        // From here on every write of m2 fails.
+        store
+            .0
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER broken BEFORE UPDATE ON watches WHEN old.handle = 'm2'
+                 BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+            )
+            .unwrap();
+        let last_checkin = |handle: &str| store.load(handle).unwrap().unwrap().last_checkin;
+
+        let both = checkins([("m1", 20), ("m2", 20), ("gone", 20)]);
+        assert!(store.apply(&both).is_err());
+        assert_eq!(last_checkin("m1"), 10, "a failed answer changes nothing");
+
+        let one = checkins([("m1", 20), ("m2", 10), ("gone", 20)]);
+        assert_eq!(store.apply(&one).unwrap(), ["gone"]);
+        assert_eq!(last_checkin("m1"), 20);
     }
 }

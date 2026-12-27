@@ -37,6 +37,7 @@ pub fn run() {
     );
     let mail_protocol = std::sync::Arc::clone(&mail);
     push::attach_app(std::sync::Arc::clone(&mail));
+    mail::arrivals::follow_workers(&mail);
     // Before the app finishes launching; `setup` can run later than that with scenes.
     #[cfg(target_os = "ios")]
     push::ios::register_refresh_task();

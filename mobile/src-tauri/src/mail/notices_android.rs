@@ -2,12 +2,14 @@
 //! (`mobile/android-templates/MailNoticeBridge.kt`): inexact `setAndAllowWhileIdle` alarms.
 
 use jni::objects::{JClass, JObject, JString, JValue};
-use jni::{JNIEnv, JavaVM};
+use jni::JNIEnv;
 
 use super::notices::{tap_link, NoticePlatform, ScheduledNotice, OUTBOX_ID};
 
 pub(super) struct Notices;
 
+/// The attention notice is also posted in a process a push or the periodic job started, where
+/// only `push::android` has the application context.
 fn with_bridge<T>(
     work: impl for<'local> FnOnce(
         &mut JNIEnv<'local>,
@@ -15,34 +17,8 @@ fn with_bridge<T>(
         &JObject<'static>,
     ) -> jni::errors::Result<T>,
 ) -> Result<T, String> {
-    let failed = |error: jni::errors::Error| error.to_string();
-    let android = ndk_context::android_context();
-    // SAFETY: ndk-context hands out the process JavaVM and a global reference to the
-    // application context, both alive for the whole process.
-    let vm = unsafe { JavaVM::from_raw(android.vm().cast()) }.map_err(failed)?;
-    let context = unsafe { JObject::from_raw(android.context().cast()) };
-    let mut guard = vm.attach_current_thread().map_err(failed)?;
-    let env: &mut JNIEnv = &mut guard;
-    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<T> {
-        // A native thread's class loader does not see app classes; the context's does.
-        let loader = env
-            .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-            .l()?;
-        let name = env.new_string("com.ferryx.mobile.MailNoticeBridge")?;
-        let class = env
-            .call_method(
-                &loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&name)],
-            )?
-            .l()?;
-        work(env, &JClass::from(class), &context)
-    });
-    outcome.map_err(|error| {
-        let _ = env.exception_clear();
-        failed(error)
-    })
+    crate::push::android::with_app_class("com.ferryx.mobile.MailNoticeBridge", work)?
+        .ok_or_else(|| "the notice bridge is missing".to_string())
 }
 
 impl NoticePlatform for Notices {

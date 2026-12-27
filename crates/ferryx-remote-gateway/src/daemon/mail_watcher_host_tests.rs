@@ -31,7 +31,27 @@ impl PairedPhones for Phones {
 #[derive(Default)]
 struct Relay {
     requests: Mutex<Vec<(String, HeaderMap, Bytes)>>,
-    revoked: AtomicBool,
+    answer: Mutex<StatusCode>,
+    asked: Notify,
+}
+
+impl Relay {
+    fn answer(&self, status: StatusCode) {
+        *self.answer.lock().unwrap() = status;
+    }
+
+    fn envelopes(&self) -> Vec<crate::remote::push_seal::SealedEnvelope> {
+        let mut envelopes = Vec::new();
+        for (_, _, body) in self.requests.lock().unwrap().iter() {
+            envelopes.push(serde_json::from_slice(body).unwrap());
+        }
+        envelopes
+    }
+}
+
+fn unsealed(envelope: &crate::remote::push_seal::SealedEnvelope) -> serde_json::Value {
+    let plain = crate::remote::push_seal::unseal_push_envelope(&KEY, envelope).unwrap();
+    serde_json::from_slice(&plain).unwrap()
 }
 
 async fn relay() -> (String, Arc<Relay>) {
@@ -40,15 +60,13 @@ async fn relay() -> (String, Arc<Relay>) {
     let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
         let seen = Arc::clone(&seen);
         async move {
+            let answer = *seen.answer.lock().unwrap();
             seen.requests
                 .lock()
                 .unwrap()
                 .push((uri.path().to_string(), headers, body));
-            if seen.revoked.load(Ordering::SeqCst) {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::OK
-            }
+            seen.asked.notify_one();
+            answer
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -147,7 +165,7 @@ fn synced(connected: bool) -> MailEvent {
 
 #[tokio::test]
 async fn check_ins_keep_their_interval_and_stop_without_the_account() {
-    let mut f = fixture().await;
+    let f = fixture().await;
     f.watcher.tick(1_000, &f.accounts).await;
     assert!(paths(&f.relay).is_empty(), "no sync has succeeded yet");
     f.watcher.on_event(synced(true), 1_000).await;
@@ -194,14 +212,14 @@ async fn a_computer_whose_sync_failed_or_stopped_does_not_check_in() {
         },
     ];
     for failure in failures {
-        let mut f = fixture().await;
+        let f = fixture().await;
         f.watcher.on_event(synced(true), 1_000).await;
         f.watcher.on_event(failure, 1_001).await;
         f.watcher.tick(1_002, &f.accounts).await;
         assert!(paths(&f.relay).is_empty());
     }
 
-    let mut f = fixture().await;
+    let f = fixture().await;
     f.watcher.on_event(synced(true), 1_000).await;
     f.watcher
         .tick(1_000 + MAX_SYNC_SILENCE_SECS + 1, &f.accounts)
@@ -217,10 +235,12 @@ async fn a_computer_whose_sync_failed_or_stopped_does_not_check_in() {
 
 #[tokio::test]
 async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
-    let mut f = fixture().await;
+    let f = fixture().await;
     f.watcher.on_event(new_mail("another-account"), 1_000).await;
+    f.watcher.send_due(1_000).await;
     assert!(paths(&f.relay).is_empty());
     f.watcher.on_event(new_mail("host-account"), 1_000).await;
+    f.watcher.send_due(1_000).await;
 
     let requests = f.relay.requests.lock().unwrap();
     let (path, headers, body) = &requests[0];
@@ -238,8 +258,7 @@ async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
         (envelope.grant.as_str(), envelope.kind.as_str()),
         ("device-1", "new-mail")
     );
-    let plain = crate::remote::push_seal::unseal_push_envelope(&KEY, &envelope).unwrap();
-    let plain: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    let plain = unsealed(&envelope);
     assert_eq!(plain["title"], "Kim");
     assert_eq!(plain["category"], "newsletter");
     assert_eq!(plain["account"], "a");
@@ -252,18 +271,106 @@ async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
 }
 
 #[tokio::test]
+async fn an_alert_the_relay_did_not_take_is_sealed_again_after_its_backoff() {
+    let f = fixture().await;
+    f.relay.answer(StatusCode::BAD_GATEWAY);
+    f.watcher.on_event(new_mail("host-account"), 1_000).await;
+    assert!(
+        paths(&f.relay).is_empty(),
+        "receiving events never waits for the relay"
+    );
+    f.watcher.send_due(1_000).await;
+    f.watcher.send_due(1_000 + RETRY_SECS - 1).await;
+    assert_eq!(paths(&f.relay).len(), 1);
+    f.relay.answer(StatusCode::OK);
+    f.watcher.send_due(1_000 + RETRY_SECS).await;
+    f.watcher.send_due(2_000).await;
+
+    let sent = f.relay.envelopes();
+    assert_eq!(sent.len(), 2);
+    // The phone's replay check accepts both, and their `mail_key` announces the message once.
+    assert!(sent[1].seq > sent[0].seq);
+    assert_ne!(sent[1].id, sent[0].id);
+    assert_eq!(
+        unsealed(&sent[1])["mail_key"],
+        unsealed(&sent[0])["mail_key"]
+    );
+}
+
+#[tokio::test]
+async fn the_newest_alerts_wait_and_for_an_hour_at_most() {
+    let f = fixture().await;
+    for n in 0..=MAX_WAITING_ALERTS {
+        let mut mail = new_mail("host-account");
+        if let MailEvent::NewMail { subject, .. } = &mut mail {
+            *subject = n.to_string();
+        }
+        f.watcher.on_event(mail, 1_000).await;
+    }
+    f.watcher.send_due(1_000).await;
+    let sent = f.relay.envelopes();
+    assert_eq!(sent.len(), MAX_WAITING_ALERTS);
+    assert_eq!(unsealed(&sent[0])["body"], "1");
+
+    f.watcher.on_event(new_mail("host-account"), 1_000).await;
+    f.watcher.send_due(1_000 + MAX_ALERT_AGE_SECS).await;
+    assert_eq!(paths(&f.relay).len(), MAX_WAITING_ALERTS);
+}
+
+#[tokio::test]
+async fn a_queued_alert_wakes_the_sender() {
+    let f = fixture().await;
+    let arrival = async {
+        let mail = new_mail("host-account");
+        f.watcher.on_event(mail, unix_now()).await;
+        f.relay.asked.notified().await;
+    };
+    let sent = async {
+        tokio::select! {
+            () = f.watcher.deliver() => {}
+            () = arrival => {}
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), sent)
+        .await
+        .expect("the relay was asked");
+}
+
+#[tokio::test]
+async fn missed_events_stop_the_check_ins_until_the_next_successful_sync() {
+    let f = fixture().await;
+    f.watcher.on_event(synced(true), 1_000).await;
+    let (sender, receiver) = broadcast::channel(1);
+    for connected in [false, true] {
+        assert!(sender.send(synced(connected)).is_ok());
+    }
+    let Err(RecvError::Lagged(missed)) = next_event(&mut Some(receiver)).await else {
+        panic!("an overwritten event is reported");
+    };
+    f.watcher.on_missed_events(missed);
+    f.watcher.tick(1_000, &f.accounts).await;
+    assert!(paths(&f.relay).is_empty(), "it may have failed");
+    f.watcher.on_event(synced(true), 1_001).await;
+    f.watcher.tick(1_001, &f.accounts).await;
+    assert_eq!(paths(&f.relay).len(), 1);
+}
+
+#[tokio::test]
 async fn revocation_and_unpairing_forget_the_selection() {
-    let mut f = fixture().await;
-    f.relay.revoked.store(true, Ordering::SeqCst);
+    let f = fixture().await;
+    f.relay.answer(StatusCode::UNAUTHORIZED);
     f.watcher.on_event(synced(true), 1_000).await;
     f.watcher.tick(1_000, &f.accounts).await;
     assert!(load(&f.path).unwrap().is_empty());
     f.watcher.on_event(new_mail("host-account"), 1_000).await;
+    f.watcher.send_due(1_000).await;
     assert_eq!(paths(&f.relay).len(), 1);
 
-    let mut f = fixture().await;
+    let f = fixture().await;
+    f.watcher.on_event(new_mail("host-account"), 1_000).await;
     f.phones.unpaired.store(true, Ordering::SeqCst);
     f.watcher.on_event(new_mail("host-account"), 1_000).await;
+    f.watcher.send_due(1_000).await;
     f.watcher.tick(1_000, &f.accounts).await;
     assert!(paths(&f.relay).is_empty());
     assert!(load(&f.path).unwrap().is_empty());

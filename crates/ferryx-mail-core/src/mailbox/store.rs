@@ -65,6 +65,51 @@ pub fn save_cursor(
     Ok(())
 }
 
+/// Marks the state of a folder whose first listing is stored only up to `link`.
+const PARTIAL: &str = "partial:";
+
+pub fn partial_state(link: &str) -> String {
+    format!("{PARTIAL}{link}")
+}
+
+/// Where an unfinished first listing resumes.
+pub fn partial_link(state: &str) -> Option<&str> {
+    state.strip_prefix(PARTIAL)
+}
+
+/// Makes the folder's next listing name everything it holds, not only what changed.
+pub fn require_full_listing(
+    conn: &Connection,
+    account_id: &str,
+    folder_path: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "DELETE FROM folder_sync_state
+          WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1 AND path = ?2)",
+        params![account_id, folder_path],
+    )?;
+    Ok(())
+}
+
+/// The folder and UID of a message the server still had there at the last listing.
+pub fn known_place(
+    conn: &Connection,
+    account_id: &str,
+    folder_path: &str,
+    epoch: i64,
+    remote_id: &str,
+) -> Result<Option<(String, u32)>, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT r.folder_id, r.uid FROM remote_uids r JOIN folders f ON f.id = r.folder_id
+              WHERE f.account_id = ?1 AND f.path = ?2 AND f.uid_validity = ?3
+                AND r.remote_id = ?4 AND r.gone = 0",
+            params![account_id, folder_path, epoch, remote_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// Forgets a folder's ids and cursor after its epoch changed.
 pub fn reset_folder(conn: &Connection, folder_id: &str) -> Result<(), AppError> {
     conn.execute("DELETE FROM remote_uids WHERE folder_id = ?1", [folder_id])?;

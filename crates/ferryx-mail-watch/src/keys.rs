@@ -2,9 +2,11 @@
 //! the per-record data keys. Neither lives in the database directory.
 
 use std::collections::HashMap;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -18,6 +20,9 @@ use zeroize::Zeroizing;
 pub type Key = Zeroizing<[u8; 32]>;
 
 const NONCE_LEN: usize = 12;
+/// Well inside the 30 seconds the relay waits for a registration.
+const KEY_COMMAND_DEADLINE: Duration = Duration::from_secs(10);
+const EXIT_POLL: Duration = Duration::from_millis(5);
 
 fn failed(what: &str) -> io::Error {
     io::Error::other(what.to_string())
@@ -72,27 +77,81 @@ impl KeyWrapper for LocalKeyWrapper {
 }
 
 /// A managed key service reached through an operator-provided program: `<program> wrap` and
-/// `<program> unwrap` read the input on stdin and write the result to stdout.
-pub struct CommandKeyWrapper(pub PathBuf);
+/// `<program> unwrap` read the input on stdin and write the result to stdout. A program still
+/// running at the deadline is killed; processes it started itself are not.
+pub struct CommandKeyWrapper {
+    program: PathBuf,
+    deadline: Duration,
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "key command timed out")
+}
+
+fn exchange(
+    mut stdin: ChildStdin,
+    mut stdout: ChildStdout,
+    input: &[u8],
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    stdin.write_all(input)?;
+    drop(stdin);
+    let mut output = Zeroizing::new(Vec::new());
+    stdout.read_to_end(&mut output)?;
+    Ok(output)
+}
+
+/// Waits for a program that already closed its output, which normally ends it at once.
+fn wait_for_exit(child: &mut Child, until: Instant) -> io::Result<()> {
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= until {
+            return Err(timed_out());
+        }
+        std::thread::sleep(EXIT_POLL);
+    }
+    Ok(())
+}
 
 impl CommandKeyWrapper {
+    pub fn new(program: PathBuf) -> Self {
+        Self {
+            program,
+            deadline: KEY_COMMAND_DEADLINE,
+        }
+    }
+
     fn run(&self, verb: &str, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-        let mut child = Command::new(&self.0)
+        let until = Instant::now() + self.deadline;
+        let mut child = Command::new(&self.program)
             .arg(verb)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        child
+        let (stdin, stdout) = child
             .stdin
             .take()
-            .ok_or_else(|| failed("key command has no stdin"))?
-            .write_all(input)?;
-        let output = child.wait_with_output()?;
-        let stdout = Zeroizing::new(output.stdout);
-        if !output.status.success() || stdout.is_empty() {
+            .zip(child.stdout.take())
+            .ok_or_else(|| failed("key command has no pipes"))?;
+        let input = Zeroizing::new(input.to_vec());
+        let (sender, output) = mpsc::channel();
+        // Pipes have no deadline, so they get a thread of their own; killing the program ends it.
+        std::thread::spawn(move || {
+            // Nobody listens any more once the deadline has passed.
+            let _ = sender.send(exchange(stdin, stdout, &input));
+        });
+        let finished = output
+            .recv_timeout(self.deadline)
+            .unwrap_or_else(|_| Err(timed_out()))
+            .and_then(|output| wait_for_exit(&mut child, until).map(|()| output));
+        if finished.is_err() {
+            child.kill()?;
+        }
+        // Also reaps a program that was just killed.
+        let status = child.wait()?;
+        let output = finished?;
+        if !status.success() || output.is_empty() {
             return Err(failed("key command failed"));
         }
-        Ok(stdout)
+        Ok(output)
     }
 }
 
@@ -195,5 +254,28 @@ impl KeyRing {
             return Err(failed("no transport key found"));
         }
         Ok(ring)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn a_hung_key_command_is_killed_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("keys");
+        let script = "#!/bin/sh\n[ \"$1\" = wrap ] && exec cat\nexec sleep 600\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut keys = CommandKeyWrapper::new(program);
+        keys.deadline = Duration::from_secs(60);
+        assert_eq!(keys.wrap(&[7; 32]).unwrap(), [7; 32]);
+        // Returns only after the program was killed and reaped.
+        keys.deadline = Duration::from_millis(50);
+        let error = keys.unwrap(&[7; 32]).err().map(|error| error.kind());
+        assert_eq!(error, Some(io::ErrorKind::TimedOut));
     }
 }

@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import * as api from "../../api";
-import { getMailTransport } from "../../../shellTransport";
+import { reconnectMailAccount } from "../../reconnect";
 import type { AccountSummary, AuthError } from "../../types";
 import { getErrorMessage } from "../../lib/utils";
 import { useToast } from "../ui/Toast";
@@ -30,7 +29,7 @@ export function AuthExpiredBanner({ authErrors, accounts }: AuthExpiredBannerPro
     return t(`auth.reasons.${reason}`);
   }
 
-  async function handleReconnect({ account_id: accountId, provider }: AuthError) {
+  async function handleReconnect({ account_id: accountId }: AuthError) {
     setReconnectingIds((prev) => {
       const next = new Set(prev);
       next.add(accountId);
@@ -38,14 +37,7 @@ export function AuthExpiredBanner({ authErrors, accounts }: AuthExpiredBannerPro
     });
 
     try {
-      // The phone signs in again with the provider; reconnecting would reuse the refused grant.
-      if (getMailTransport().kind === "mobile" && (provider === "gmail" || provider === "outlook")) {
-        // An account moved to Graph consents to Graph again, not to IMAP and SMTP.
-        const graph = provider === "outlook" && (await api.getAccount(accountId)).protocol === "graph";
-        await api.startOAuth2(graph ? "outlook_graph" : provider, accountId);
-      } else {
-        await api.reconnectAccount(accountId);
-      }
+      await reconnectMailAccount(accountId);
     } catch (error) {
       toast("error", getErrorMessage(error, t("auth.reconnectFailed")));
     } finally {

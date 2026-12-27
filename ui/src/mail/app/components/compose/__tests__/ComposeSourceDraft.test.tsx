@@ -1,5 +1,6 @@
 import {act, fireEvent, render, screen} from "@testing-library/react";
 import {expect, it, vi} from "vitest";
+import * as api from "../../../api";
 import {setMailTransport, getMailTransport, type MailTransport} from "../../../../shellTransport";
 import {ComposeForm} from "../ComposeForm";
 import {TestProviders, createMockAccount} from "../../../test/mocks";
@@ -12,6 +13,7 @@ vi.mock("../../../api", () => ({
   searchContacts: vi.fn(async () => []),
   searchContactGroups: vi.fn(async () => []),
   getAppSetting: vi.fn(async () => null),
+  saveDraft: vi.fn(async () => "draft-1"),
 }));
 vi.mock("../../../hooks/usePopoutWindow", () => ({emitMailUpdated: vi.fn(async () => undefined)}));
 
@@ -65,4 +67,23 @@ it("keeps an open composition under its source after the view unmounts", async (
   view.unmount();
   expect(takeStashedDraft("local")).toMatchObject({accountId: account.id, to: "a@example.com", subject: "Kept"});
   expect(takeStashedDraft("paired:a")).toBeNull();
+});
+
+it("saves a restored composition as a draft when it is closed untouched", async () => {
+  const account = createMockAccount();
+  let close!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    close = resolve;
+  });
+  await act(async () => {
+    render(
+      <ComposeForm onClose={close} accountId={account.id} accounts={[account]} initialTo="a@example.com" initialSubject="Restored" initialBody="Hello" initialBodyIsComplete initialRestored />,
+      {wrapper: TestProviders},
+    );
+  });
+  await act(async () => {
+    fireEvent.keyDown(screen.getByDisplayValue("Restored"), {key: "Escape"});
+    await closed;
+  });
+  expect(api.saveDraft).toHaveBeenCalledWith(expect.objectContaining({account_id: account.id, subject: "Restored"}));
 });

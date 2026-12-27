@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
@@ -201,6 +202,20 @@ pub fn verify_signed_request(
 /// Distinct keys one bucket map holds before expired entries are swept and new keys refused.
 const MAX_TRACKED_KEYS: usize = 10_000;
 
+/// What a per-address limit counts: an IPv4 address, or the /64 an IPv6 client is assigned, whose
+/// addresses would otherwise each get a budget of their own and fill the table.
+pub fn client_network(ip: &str) -> String {
+    match ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V6(ip)) => {
+            let [a, b, c, d, ..] = ip.segments();
+            format!("{}/64", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        Ok(IpAddr::V4(ip)) => ip.to_string(),
+        // `requester_ip` answers `unknown` without a peer address.
+        Err(_) => ip.to_string(),
+    }
+}
+
 type Hits = Mutex<HashMap<String, Vec<Instant>>>;
 
 pub struct RateLimiter {
@@ -222,8 +237,10 @@ impl RateLimiter {
         }
     }
 
-    pub fn check_ip(&self, ip: &str) -> Result<(), ApiError> {
-        self.check(&self.ip_hits, ip, self.max_per_ip)
+    /// `scope` separates the budgets of different kinds of callers behind one address.
+    pub fn check_ip(&self, scope: &str, ip: &str) -> Result<(), ApiError> {
+        let key = format!("{scope}:{}", client_network(ip));
+        self.check(&self.ip_hits, &key, self.max_per_ip)
     }
 
     pub fn check_device(&self, device_id: &str) -> Result<(), ApiError> {

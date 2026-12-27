@@ -29,7 +29,7 @@ function harness(initial: string[] = []) {
     unlisten,
     state,
     deliver,
-    start: (canDrain?: () => boolean) => startInboundUrlDelivery({ take, on, canDrain, open: (url) => opened.push(url) }),
+    start: () => startInboundUrlDelivery({ take, on, open: (url) => opened.push(url) }),
   };
 }
 
@@ -84,31 +84,31 @@ describe("startInboundUrlDelivery", () => {
     delivery.dispose();
   });
 
-  it("does not take queued URLs while draining is disabled", () => {
-    const test = harness([INBOUND]);
-    const delivery = test.start(() => false);
-    test.deliver("https://example.test/remote");
-
-    expect(test.take).not.toHaveBeenCalled();
-    expect(test.queue).toEqual([INBOUND, "https://example.test/remote"]);
-    expect(test.opened).toEqual([]);
-    delivery.dispose();
-  });
-
-  it("drains the retained URLs when enabled and triggered without another event", async () => {
-    const test = harness([INBOUND]);
-    let canDrain = false;
-    const delivery = test.start(() => canDrain);
-    test.deliver("https://example.test/remote");
-    expect(test.take).not.toHaveBeenCalled();
-
-    canDrain = true;
-    delivery.trigger();
+  it("opens mail links at once and each held web link once, in order, after the remote host closes", async () => {
+    const test = harness([INBOUND, "mailto:a@example.test"]);
+    const mailed: string[] = [];
+    let remoteHostOpen = true;
+    const delivery = startInboundUrlDelivery({
+      take: test.take,
+      on: test.on,
+      canOpenWeb: () => !remoteHostOpen,
+      open: (url) => test.opened.push(url),
+      openMailto: (url) => mailed.push(url),
+    });
     await test.take.mock.results[0].value;
+    test.deliver("https://example.test/remote");
+    await test.take.mock.results[1].value;
+    expect(mailed).toEqual(["mailto:a@example.test"]);
+    expect(test.opened).toEqual([]);
 
-    expect(test.take).toHaveBeenCalledTimes(1);
-    expect(test.queue).toEqual([]);
+    remoteHostOpen = false;
+    delivery.trigger();
+    await test.take.mock.results[2].value;
+    delivery.trigger();
+    await test.take.mock.results[3].value;
+
     expect(test.opened).toEqual([INBOUND, "https://example.test/remote"]);
+    expect(mailed).toEqual(["mailto:a@example.test"]);
     delivery.dispose();
   });
 

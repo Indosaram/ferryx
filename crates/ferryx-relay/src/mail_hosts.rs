@@ -146,10 +146,10 @@ async fn seen(
     handle: &str,
 ) -> Result<(), ApiError> {
     require_registry(&hosts.account)?;
-    // A bucket of its own, so a computer's alerts never spend the phone's signed requests.
+    // A budget of its own, so a computer's alerts never spend the phone's signed requests.
     let ip = requester_ip(headers, peer, hosts.account.proxy_headers);
     let limiter = &hosts.account.mail_alerts.rate_limiter;
-    limiter.check_ip(&format!("host:{ip}"))?;
+    limiter.check_ip("host", &ip)?;
     let capability = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

@@ -399,3 +399,47 @@ fn search_applies_read_state_and_limit() {
     assert_eq!(found[0].remote_id.as_deref(), Some("unread"));
     assert!(requests(&backend)[0].url.contains("search="));
 }
+
+#[test]
+fn a_first_listing_stops_after_some_pages_and_resumes_there() {
+    let page = |index: usize| {
+        ok(json!({
+            "value": [entry(&format!("m{index}"), "2026-01-01T00:00:00Z")],
+            "@odata.nextLink": delta_link(&format!("page{index}")),
+        }))
+    };
+    let mut answers: Vec<_> = (1..=FIRST_LISTING_PAGES).map(page).collect();
+    answers.push(ok(json!({
+        "value": [entry("last", "2026-01-01T00:00:00Z")],
+        "@odata.deltaLink": delta_link("done"),
+    })));
+    let mut backend = backend("parts", answers);
+
+    let first = backend
+        .list_messages("INBOX", ListRequest::range(ListRange::After(0)))
+        .unwrap();
+    let state = first.sync_state.unwrap();
+    let known: Vec<String> = first
+        .messages
+        .into_iter()
+        .filter_map(|envelope| envelope.remote_id)
+        .collect();
+    let resume = delta_link(&format!("page{FIRST_LISTING_PAGES}"));
+    assert_eq!(known.len(), FIRST_LISTING_PAGES);
+    assert_eq!(store::partial_link(&state), Some(resume.as_str()));
+
+    let rest = backend
+        .list_messages(
+            "INBOX",
+            ListRequest {
+                range: ListRange::After(0),
+                sync_state: Some(&state),
+                known_remote_ids: &known,
+            },
+        )
+        .unwrap();
+    assert_eq!(rest.messages.len(), 1);
+    assert_eq!(rest.sync_state, Some(delta_link("done")));
+    assert!(rest.removed.is_empty(), "earlier parts are not gone");
+    assert_eq!(requests(&backend).last().unwrap().url, resume);
+}

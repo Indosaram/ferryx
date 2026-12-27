@@ -243,6 +243,35 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
             .map(Option::flatten)
         })
     }
+
+    /// The stored row of `folder` whose `column` is `value`, numbered in that folder.
+    fn moved_row(
+        &self,
+        folder: &str,
+        column: &str,
+        value: &str,
+    ) -> Result<Option<MessageRef>, AppError> {
+        let conn = self.pool.get().map_err(database)?;
+        let found: Option<(String, String)> = conn
+            .query_row(
+                &format!(
+                    "SELECT f.id, e.remote_id FROM emails e JOIN folders f ON f.id = e.folder_id
+                     WHERE e.account_id = ?1 AND f.path = ?2 AND e.{column} = ?3
+                       AND e.remote_id IS NOT NULL LIMIT 1"
+                ),
+                params![self.account_id, folder, value],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        found
+            .map(|(folder_id, remote_id)| {
+                Ok(MessageRef {
+                    uid: store::assign_uid(&conn, &folder_id, &remote_id)?,
+                    remote_id: Some(remote_id),
+                })
+            })
+            .transpose()
+    }
 }
 
 impl<S: Pop3Server> MailboxBackend for Pop3Mailbox<S> {
@@ -377,24 +406,20 @@ impl<S: Pop3Server> MailboxBackend for Pop3Mailbox<S> {
         folder: &str,
         message_id: &str,
     ) -> Result<Option<MessageRef>, AppError> {
-        let conn = self.pool.get().map_err(database)?;
-        let found: Option<(String, String)> = conn
-            .query_row(
-                "SELECT f.id, e.remote_id FROM emails e JOIN folders f ON f.id = e.folder_id
-                 WHERE e.account_id = ?1 AND f.path = ?2 AND e.message_id = ?3
-                   AND e.remote_id IS NOT NULL LIMIT 1",
-                params![self.account_id, folder, message_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        found
-            .map(|(folder_id, remote_id)| {
-                Ok(MessageRef {
-                    uid: store::assign_uid(&conn, &folder_id, &remote_id)?,
-                    remote_id: Some(remote_id),
-                })
-            })
-            .transpose()
+        self.moved_row(folder, "message_id", message_id)
+    }
+
+    /// A local move keeps the unique id, which copies of one message do not share.
+    fn find_moved(
+        &mut self,
+        folder: &str,
+        message_id: &str,
+        remote_id: Option<&str>,
+    ) -> Result<Option<MessageRef>, AppError> {
+        match remote_id {
+            Some(uidl) => self.moved_row(folder, "remote_id", uidl),
+            None => self.find_by_message_id(folder, message_id),
+        }
     }
 
     fn wait_for_changes(&mut self, folder: &str, timeout: Duration) -> Result<bool, AppError> {

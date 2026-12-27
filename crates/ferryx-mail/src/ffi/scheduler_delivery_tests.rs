@@ -868,3 +868,36 @@ fn a_request_without_a_mode_is_sent_by_the_scheduler() {
     assert_eq!(request(""), SendMode::Auto);
     assert_eq!(request(r#","mode":"confirm""#), SendMode::Confirm);
 }
+
+#[test]
+fn a_scheduled_mail_without_attachments_can_be_read_back() {
+    let f = Fixture::new();
+    let conn = f.ctx().pool.get().unwrap();
+    let plain = serde_json::from_value(serde_json::json!({
+        "account_id": "acc1",
+        "to": ["to@example.test"],
+        "subject": "plain",
+        "scheduled_at": NOW,
+    }))
+    .unwrap();
+    let id = super::super::insert_scheduled(&conn, &plain, true)
+        .unwrap()
+        .id;
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT attachments_json FROM send_later WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, None);
+    assert!(request(&conn, &id).unwrap().attachments.is_none());
+
+    // What earlier versions stored.
+    conn.execute(
+        "UPDATE send_later SET attachments_json='null' WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    assert!(request(&conn, &id).unwrap().attachments.is_none());
+}

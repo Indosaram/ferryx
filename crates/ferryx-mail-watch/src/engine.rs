@@ -22,11 +22,13 @@ use crate::policy::{
     NAVER_GIVE_UP_SECS, UNREACHABLE_AFTER_SECS,
 };
 use crate::providers::{classify, Access};
-use crate::relay::{Relay, SignalOutcome};
+use crate::relay::{Relay, SignalOutcome, SyncAnswer};
 use crate::store::{NewRecord, Record, Store, WatchState};
 
 const HEARTBEAT: Duration = Duration::from_secs(60);
 const REPORT_RETRY: Duration = Duration::from_secs(30);
+/// Deletions one call acknowledges: about 18 KB of the 64 KiB body the relay accepts.
+const ACKS_PER_CALL: usize = 500;
 const SIGNAL_RETRY: Duration = Duration::from_secs(5);
 const SIGNAL_MAX_RETRY: Duration = Duration::from_secs(5 * 60);
 /// A whole check, so a server that drips or floods replies cannot hold a task forever.
@@ -339,59 +341,66 @@ impl Engine {
             return Err(Reject::Address);
         }
 
+        // Sealed before the lock as well: a slow key service must not hold up deletions, heartbeats
+        // or the global switch.
+        let protocol = credentials.protocol;
+        let wrapper = self.wrapper.clone();
+        let sealed_handle = handle.clone();
+        let secret = blocking(move || {
+            seal_record(wrapper.as_ref(), &sealed_handle, &credentials).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(internal)?;
+        let new = NewRecord {
+            handle,
+            device_id: upload.device_id,
+            version,
+            protocol,
+            naver: verdict.naver,
+            now,
+            secret,
+        };
+        // A task of its own, because the relay may stop waiting: a record stored without starting
+        // its watch would stay unwatched.
+        let stored = self.clone().store_upload(new, upload.client_ip);
+        tokio::spawn(stored)
+            .await
+            .map_err(|error| internal(error.to_string()))?
+    }
+
+    /// The last step of a registration. The version is checked in the lock that stores it, so an
+    /// older upload never replaces a newer one, whichever was sealed first. The running watch ends
+    /// only once its successor is stored.
+    async fn store_upload(
+        self: Arc<Self>,
+        new: NewRecord,
+        client_ip: String,
+    ) -> Result<(), Reject> {
         let _changes = self.changes.lock().await;
         if self.disabled.load(Ordering::SeqCst) {
             return Err(Reject::Disabled);
         }
-        let looked_up = handle.clone();
-        let (highest, existing, count) = self
+        let max_mailboxes = self.settings.max_mailboxes;
+        let record = self
             .db(move |store| {
-                Ok((
-                    store.highest_version(&looked_up)?,
-                    store.load(&looked_up)?.is_some(),
-                    store.count()?,
-                ))
+                if new.version <= store.highest_version(&new.handle)?
+                    || new.version > i64::MAX as u64
+                {
+                    return Ok(Err(Reject::StaleVersion));
+                }
+                if store.load(&new.handle)?.is_none() && store.count()? >= max_mailboxes {
+                    return Ok(Err(Reject::Full));
+                }
+                store.put(&new).map(Ok)
             })
             .await
-            .map_err(internal)?;
-        if version <= highest || version > i64::MAX as u64 {
-            return Err(Reject::StaleVersion);
-        }
-        if !existing && count >= self.settings.max_mailboxes {
-            return Err(Reject::Full);
-        }
-        let protocol = credentials.protocol;
-        let device_id = upload.device_id.clone();
-        let wrapper = self.wrapper.clone();
-        let store = self.store.clone();
-        self.stop_task(&handle);
-        let stored_handle = handle.clone();
-        blocking(move || {
-            let secret = seal_record(wrapper.as_ref(), &stored_handle, &credentials)
-                .map_err(|e| e.to_string())?;
-            store
-                .put(NewRecord {
-                    handle: &stored_handle,
-                    device_id: &device_id,
-                    version,
-                    protocol,
-                    naver: verdict.naver,
-                    now,
-                    secret: &secret,
-                })
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(internal)?;
-        self.clients.lock().insert(handle.clone(), upload.client_ip);
-        self.missing.lock().remove(&handle);
-        if let Some(record) = self
-            .db(move |store| store.load(&handle))
-            .await
-            .map_err(internal)?
-        {
-            self.spawn(record);
-        }
+            .map_err(|error| {
+                tracing::warn!("mail watch registration: {error}");
+                Reject::Internal
+            })??;
+        self.clients.lock().insert(record.handle.clone(), client_ip);
+        self.missing.lock().remove(&record.handle);
+        self.spawn(record);
         Ok(())
     }
 
@@ -403,49 +412,44 @@ impl Engine {
     }
 
     /// One heartbeat: acknowledge, delete what the relay deleted, take over its check-ins and
-    /// notice where its view of a mailbox differs.
+    /// notice where its view of a mailbox differs. Repeated until every deletion is done and
+    /// acknowledged, because one call carries only a part of a long list.
     pub async fn sync_once(&self) -> Result<(), String> {
-        let sent = self.acks.lock().clone();
-        let answer = self.relay.sync(&sent).await.map_err(|e| e.to_string())?;
-        self.acks.lock().retain(|id| !sent.contains(id));
-        {
-            let _changes = self.changes.lock().await;
-            let mut deleted = HashSet::new();
-            for deletion in &answer.deletions {
-                self.forget(&deletion.mailbox_handle).await?;
-                self.missing.lock().remove(&deletion.mailbox_handle);
-                deleted.insert(deletion.mailbox_handle.clone());
-                self.acks.lock().push(deletion.deletion_id.clone());
-            }
-            for checkin in answer.checkins {
-                if deleted.contains(&checkin.mailbox_handle) {
-                    continue;
-                }
-                let handle = checkin.mailbox_handle.clone();
-                let relay_state = checkin.watch_state.clone();
-                let known = self
-                    .db(move |store| {
-                        let Some(record) = store.load(&handle)? else {
-                            return Ok(false);
-                        };
-                        store.checked_in(&handle, checkin.last_checkin_at)?;
-                        if record.state.as_str() != relay_state {
-                            store.mark_dirty(&handle)?;
-                        }
-                        Ok(true)
-                    })
-                    .await?;
-                // `pending`: the relay marked it watched and the upload may still be on its way.
-                if !known && !matches!(checkin.watch_state.as_str(), "missing" | "pending") {
-                    self.missing.lock().insert(checkin.mailbox_handle);
-                }
+        let mut seen = HashSet::new();
+        loop {
+            let sent: Vec<String> = self
+                .acks
+                .lock()
+                .iter()
+                .take(ACKS_PER_CALL)
+                .cloned()
+                .collect();
+            let mut answer = self.relay.sync(&sent).await.map_err(|e| e.to_string())?;
+            self.acks.lock().retain(|id| !sent.contains(id));
+            // One listed again is done already: its acknowledgement is still due, or was lost and
+            // is repeated by the next heartbeat.
+            answer
+                .deletions
+                .retain(|deletion| seen.insert(deletion.deletion_id.clone()));
+            self.apply(answer).await?;
+            if self.acks.lock().is_empty() {
+                return Ok(());
             }
         }
-        // Acknowledged at once; if this is lost the relay sends the deletion again.
-        let acks = self.acks.lock().clone();
-        if !acks.is_empty() && self.relay.sync(&acks).await.is_ok() {
-            self.acks.lock().retain(|id| !acks.contains(id));
+    }
+
+    async fn apply(&self, answer: SyncAnswer) -> Result<(), String> {
+        let _changes = self.changes.lock().await;
+        let mut done = Vec::new();
+        for deletion in &answer.deletions {
+            self.stop_task(&deletion.mailbox_handle);
+            self.clients.lock().remove(&deletion.mailbox_handle);
+            self.missing.lock().remove(&deletion.mailbox_handle);
+            done.push(deletion.deletion_id.clone());
         }
+        let missing = self.db(move |store| store.apply(&answer)).await?;
+        self.missing.lock().extend(missing);
+        self.acks.lock().extend(done);
         self.dirty.notify_one();
         Ok(())
     }

@@ -29,6 +29,7 @@ import { useTranslation } from "react-i18next";
 import type { AccountSummary, AuthError, Folder, FolderType, SavedSearch } from "../../types";
 import { useAccountCapabilities } from "../../hooks/useAccountCapabilities";
 import * as api from "../../api";
+import { reconnectMailAccount } from "../../reconnect";
 import { pinMailApi } from "../../../shellTransport";
 import { Avatar } from "../ui/Avatar";
 import { DropTargetFolder } from "../common/DragDrop";
@@ -701,7 +702,7 @@ export function Sidebar({
   const handleReconnectAccount = useCallback(async (accountId: string) => {
     setReconnectingAccountId(accountId);
     try {
-      await api.reconnectAccount(accountId);
+      await reconnectMailAccount(accountId);
     } catch (error) {
       toast("error", getErrorMessage(error, t("auth.reconnectFailed")));
     } finally {

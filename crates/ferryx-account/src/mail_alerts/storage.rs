@@ -763,6 +763,10 @@ pub fn prune_expired_devices(dir: &Path, now: u64) -> Result<usize, ApiError> {
     })
 }
 
+/// Deletions one answer lists. The watcher gets the next ones by acknowledging these.
+const MAX_LISTED_DELETIONS: i64 = 500;
+
+/// The oldest deletions the watcher has not acknowledged yet.
 pub fn list_pending_watcher_deletions(dir: &Path) -> Result<Vec<PendingWatcherDeletion>, ApiError> {
     lease_read(dir, |conn| {
         if !tables_ready(conn)? {
@@ -773,13 +777,14 @@ pub fn list_pending_watcher_deletions(dir: &Path) -> Result<Vec<PendingWatcherDe
                 r#"
                 SELECT deletion_id, mailbox_handle, watcher_capability_hash, created_at
                 FROM mail_alert_pending_watcher_deletions
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, deletion_id ASC
+                LIMIT ?1
                 "#,
             )
             .map_err(sql_err("failed to prepare pending watcher deletions query"))?;
 
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![MAX_LISTED_DELETIONS], |r| {
                 let hash_bytes: Vec<u8> = r.get(2)?;
                 let mut hex = String::with_capacity(hash_bytes.len() * 2);
                 for b in hash_bytes {

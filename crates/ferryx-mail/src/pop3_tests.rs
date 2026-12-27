@@ -215,3 +215,13 @@ fn an_id_listed_twice_is_never_deleted() {
     sync(&mut fixture.mailbox, &["same"]).unwrap();
     assert!(fixture.mailbox.server.deleted.is_empty());
 }
+
+#[test]
+fn an_empty_message_does_not_block_the_folder() {
+    let mut fixture = fixture(false, &["one"]);
+    fixture
+        .mailbox
+        .store("empty", POP3_INBOX, b"", true)
+        .unwrap();
+    assert_eq!(sync(&mut fixture.mailbox, &[]).unwrap(), ["empty", "one"]);
+}

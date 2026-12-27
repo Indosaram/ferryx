@@ -129,7 +129,13 @@ fn request(conn: &rusqlite::Connection, id: &str) -> Result<ComposeEmailRequest>
         body_text: value.5,
         body_html: value.6,
         read_receipt: value.7,
-        attachments: value.8.as_deref().map(serde_json::from_str).transpose()?,
+        // Rows of earlier versions hold the text `null` when nothing is attached.
+        attachments: value
+            .8
+            .as_deref()
+            .map(serde_json::from_str::<Option<_>>)
+            .transpose()?
+            .flatten(),
         in_reply_to: value.9,
         references: value.10,
     })

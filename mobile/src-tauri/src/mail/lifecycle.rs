@@ -99,9 +99,15 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Whether started workers have not been stopped yet, in the foreground or its grace period.
-    pub fn workers_running(&self) -> bool {
-        self.lock().running
+    pub fn in_front(&self) -> bool {
+        self.lock().foreground
+    }
+
+    /// Whether the workers run with the app in front, so a hook can leave the sync to them. In
+    /// the grace period they may be stopped before they reach the mail the hook is about.
+    pub fn workers_in_front(&self) -> bool {
+        let state = self.lock();
+        state.running && state.foreground
     }
 
     fn transition(&self) -> MutexGuard<'_, ()> {
@@ -206,12 +212,17 @@ mod tests {
         assert!(lifecycle.expire(generation));
         lifecycle.start_if_foreground().unwrap();
         assert_eq!(*log.lock().unwrap(), ["stop"], "no start in the background");
-        assert!(!lifecycle.workers_running());
+        assert!(!lifecycle.workers_in_front());
         assert!(lifecycle.foreground());
         lifecycle.start_if_foreground().unwrap();
         assert!(
-            lifecycle.workers_running(),
+            lifecycle.workers_in_front(),
             "a background hook leaves the sync to them"
+        );
+        lifecycle.background();
+        assert!(
+            !lifecycle.workers_in_front(),
+            "a hook in the grace period syncs by itself"
         );
         assert_eq!(*log.lock().unwrap(), ["stop", "start"]);
     }

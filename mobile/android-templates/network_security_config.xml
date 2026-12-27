@@ -13,4 +13,16 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
     </domain-config>
+    <!-- Ferryx accounts and relays, and the sign-in and mail APIs of Google and Microsoft: system
+         CAs only, so a user-installed one cannot read the tokens sent there. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">ferryx.dev</domain>
+        <domain includeSubdomains="true">accounts.google.com</domain>
+        <domain includeSubdomains="true">googleapis.com</domain>
+        <domain includeSubdomains="true">graph.microsoft.com</domain>
+        <domain includeSubdomains="true">login.microsoftonline.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>

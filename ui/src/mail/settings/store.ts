@@ -3,7 +3,8 @@
 // calls on the mail service; each one here is that call through `callMail`.
 
 import { callMail, onMailEvent } from "../app/mojo_client";
-import type { MailErrorInfo } from "../app/mail_errors";
+import { MailCallError, type MailErrorInfo } from "../app/mail_errors";
+import { reconnectMailAccount } from "../app/reconnect";
 import {
   MailBehaviorUpdateStatus,
   MailNotificationPermission,
@@ -98,7 +99,15 @@ export const mailSettingsHandler = {
   mailListAccounts: (): Promise<Result> => callMail("ListAccounts", []),
   mailAddAccount: (requestJson: string): Promise<Result> => callMail("AddAccount", [requestJson]),
   mailDeleteAccount: (accountId: string): Promise<Result> => callMail("DeleteAccount", [accountId]),
-  mailReconnectAccount: (accountId: string): Promise<Result> => callMail("ReconnectAccount", [accountId]),
+  mailReconnectAccount: async (accountId: string): Promise<Result> => {
+    try {
+      await reconnectMailAccount(accountId);
+      return { ok: true, resultJson: "null" };
+    } catch (error) {
+      if (error instanceof MailCallError) return { ok: false, resultJson: error.message, error };
+      throw error;
+    }
+  },
   mailTestConnection: (paramsJson: string): Promise<Result> => callMail("TestConnection", [paramsJson]),
   mailProbeServerCertificate: (paramsJson: string): Promise<Result> => callMail("ProbeServerCertificate", [paramsJson]),
   /** Starts the loopback OAuth flow; the transport opens the consent page in the system browser. */

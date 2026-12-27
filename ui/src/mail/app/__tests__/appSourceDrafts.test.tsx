@@ -29,8 +29,8 @@ vi.mock('../hooks/useNotificationSound', () => ({useNotificationSound: () => ({p
 vi.mock('../hooks/useNotifications', () => ({useNotifications: () => ({notify: vi.fn()})}));
 vi.mock('../hooks/useSettings', () => ({useSettings: () => ({syncInterval: 0, sidebarWidth: 240, emailListWidth: 350})}));
 vi.mock('../components/compose/ComposeModal', () => ({
-  ComposeModal: (p: {isOpen: boolean; initialTo?: string; initialSubject?: string; onClose: () => void}) =>
-    p.isOpen ? <button data-testid="mail-compose" onClick={p.onClose}>{`${p.initialTo}|${p.initialSubject}`}</button> : null,
+  ComposeModal: (p: {isOpen: boolean; initialTo?: string; initialSubject?: string; initialRestored?: boolean; onClose: () => void}) =>
+    p.isOpen ? <button data-testid="mail-compose" data-restored={p.initialRestored} onClick={p.onClose}>{`${p.initialTo}|${p.initialSubject}`}</button> : null,
 }));
 vi.mock('../components/account/AddAccountModal', () => ({AddAccountModal: () => null}));
 vi.mock('../components/common/OnboardingTour', () => ({OnboardingTour: () => null}));
@@ -57,6 +57,7 @@ describe('drafts keyed by mail source', () => {
     await mount('local');
 
     expect(screen.getByTestId('mail-compose').textContent).toBe('local@example.com|Local');
+    expect(screen.getByTestId('mail-compose').getAttribute('data-restored')).toBe('true');
     expect(hasStashedDraft('paired:a')).toBe(true);
     fireEvent.click(screen.getByTestId('mail-compose'));
     expect(hasStashedDraft('local')).toBe(false);

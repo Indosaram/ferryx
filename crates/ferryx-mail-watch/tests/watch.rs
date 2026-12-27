@@ -308,6 +308,65 @@ async fn deletions_are_applied_and_acknowledged_again_after_a_lost_acknowledgeme
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_long_list_of_deletions_is_acknowledged_in_calls_the_relay_accepts() {
+    let h = Harness::new().await;
+    h.register("m1", imap("mail.example.com"), 1).await.unwrap();
+    // One call with every ID would be over the relay's body limit.
+    for n in 0..2_500 {
+        h.relay.delete(Deletion {
+            deletion_id: format!("{n:032x}"),
+            mailbox_handle: format!("m{n}"),
+        });
+    }
+    h.engine.sync_once().await.unwrap();
+    assert!(!h.has_record("m1"));
+    assert_eq!(h.relay.pending(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_that_was_not_stored_leaves_the_running_watch() {
+    let mut h = Harness::new().await;
+    let creds = || imap("mail.example.com");
+    h.register("m1", creds(), 1).await.unwrap();
+    h.server.wait_idle().await;
+    h.key_service.fail(true);
+    assert_eq!(h.register("m1", creds(), 2).await, Err(Reject::Internal));
+    h.key_service.fail(false);
+    rusqlite::Connection::open(h.data_dir().join("mail-watch.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER broken BEFORE UPDATE OF sealed ON watches
+             BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        )
+        .unwrap();
+    assert_eq!(h.register("m1", creds(), 3).await, Err(Reject::Internal));
+    h.server.deliver();
+    assert_eq!(h.signal().await, "m1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_key_service_holds_up_neither_deletions_nor_a_newer_upload() {
+    let h = Harness::new().await;
+    let creds = || imap("mail.example.com");
+    h.register("m1", creds(), 1).await.unwrap();
+    let (mut started, release) = h.key_service.hold();
+    let engine = h.engine.clone();
+    let older = h.upload("m2", creds(), 1, "k1");
+    let older = tokio::spawn(async move { engine.register(older).await });
+    started.recv().await.unwrap();
+    h.relay.delete(Deletion {
+        deletion_id: "d1".into(),
+        mailbox_handle: "m1".into(),
+    });
+    h.engine.sync_once().await.unwrap();
+    assert!(!h.has_record("m1"));
+    assert_eq!(h.register("m2", creds(), 2).await, Ok(()));
+    // Sealed first, stored last: the version decides.
+    release.send(()).unwrap();
+    assert_eq!(older.await.unwrap(), Err(Reject::StaleVersion));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_record_expires_without_a_forwarded_check_in() {
     let h = Harness::new().await;
     h.register("m1", imap("mail.example.com"), 1).await.unwrap();

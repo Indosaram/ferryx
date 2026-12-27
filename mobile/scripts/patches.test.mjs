@@ -265,22 +265,36 @@ describe("android patches", () => {
       expect(shipped).toBe(template);
       expect(shipped).toMatch(/<base-config cleartextTrafficPermitted="false">\s*<trust-anchors>\s*<certificates src="system" \/>\s*<certificates src="user" \/>/);
       expect(shipped).toMatch(/<domain-config cleartextTrafficPermitted="true">\s*<domain includeSubdomains="false">127\.0\.0\.1<\/domain>\s*<\/domain-config>/);
-      expect([...shipped.matchAll(/<domain[\s>]/g)]).toHaveLength(1);
-      expect(readFileSync(debug, "utf8")).toMatch(/<base-config cleartextTrafficPermitted="true">\s*<trust-anchors>/);
+      expect([...shipped.matchAll(/cleartextTrafficPermitted="true"/g)]).toHaveLength(1);
+      const developed = readFileSync(debug, "utf8");
+      expect(developed).toMatch(/<base-config cleartextTrafficPermitted="true">\s*<trust-anchors>/);
+      // Tokens go to these hosts, so a user-installed CA must not be able to read the traffic.
+      for (const policy of [shipped, developed]) {
+        const pinned = policy.match(/<domain-config cleartextTrafficPermitted="false">[\s\S]*?<\/domain-config>/)[0];
+        for (const host of ["ferryx.dev", "accounts.google.com", "googleapis.com", "graph.microsoft.com", "login.microsoftonline.com"]) {
+          expect(pinned).toContain(`<domain includeSubdomains="true">${host}</domain>`);
+        }
+        expect([...pinned.matchAll(/<certificates src="(\w+)"/g)].map(match => match[1])).toEqual(["system"]);
+      }
     } finally {
       rmSync(genRoot, { recursive: true, force: true });
     }
   });
 
-  test("a network policy template that allows more than loopback fails loudly", () => {
+  test("a network policy template that allows more than loopback or a user CA for a listed host fails loudly", () => {
     const mobileRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-template-"));
     try {
       mkdirSync(path.join(mobileRoot, path.dirname(NETWORK_SECURITY_TEMPLATE)), { recursive: true });
-      writeFileSync(
-        path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE),
-        `<network-security-config><base-config cleartextTrafficPermitted="false"><trust-anchors><certificates src="system" /><certificates src="user" /></trust-anchors></base-config><domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain><domain>example.com</domain></domain-config></network-security-config>`,
-      );
-      expect(() => installNetworkSecurityConfig(mobileRoot, mobileRoot)).toThrow(/loopback-only/);
+      const base = `<base-config cleartextTrafficPermitted="false"><trust-anchors><certificates src="system" /><certificates src="user" /></trust-anchors></base-config>`;
+      const loopback = `<domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain></domain-config>`;
+      const listed = anchors => `<domain-config cleartextTrafficPermitted="false"><domain>example.com</domain><trust-anchors>${anchors}</trust-anchors></domain-config>`;
+      const install = body => {
+        writeFileSync(path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE), `<network-security-config>${base}${body}</network-security-config>`);
+        return () => installNetworkSecurityConfig(mobileRoot, mobileRoot);
+      };
+      expect(install(`${loopback}${listed('<certificates src="system" />')}`)).not.toThrow();
+      expect(install(loopback.replace("</domain>", "</domain><domain>example.com</domain>"))).toThrow(/loopback-only/);
+      expect(install(`${loopback}${listed('<certificates src="system" /><certificates src="user" />')}`)).toThrow(/loopback-only/);
     } finally {
       rmSync(mobileRoot, { recursive: true, force: true });
     }

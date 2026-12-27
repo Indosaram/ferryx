@@ -3,8 +3,9 @@
 //! - `FERRYX_MAIL_WATCH_DATA_DIR`: the database. Exclude it from every backup.
 //! - `FERRYX_MAIL_WATCH_TRANSPORT_KEY_DIR`: `<key id>.key` files (base64, mode 0600), outside the
 //!   data directory.
-//! - `FERRYX_MAIL_WATCH_KEY_COMMAND`: the managed key service program (`wrap`/`unwrap`). For tests
-//!   only: `FERRYX_MAIL_WATCH_LOCAL_KEY_FILE` with `FERRYX_MAIL_WATCH_ALLOW_LOCAL_KEY=1`.
+//! - `FERRYX_MAIL_WATCH_KEY_COMMAND`: the managed key service program (`wrap`/`unwrap`), killed
+//!   when it takes longer than 10 seconds. For tests only: `FERRYX_MAIL_WATCH_LOCAL_KEY_FILE` with
+//!   `FERRYX_MAIL_WATCH_ALLOW_LOCAL_KEY=1`.
 //! - `FERRYX_MAIL_WATCH_RELAY_ORIGIN`, `FERRYX_MAIL_WATCH_TOKEN_FILE`: the internal channel.
 //! - `FERRYX_MAIL_WATCH_LISTEN`: loopback address the TLS proxy forwards to (127.0.0.1:8790).
 //! - `FERRYX_MAIL_WATCH_DISABLE_FILE`: while it exists nothing is watched.
@@ -37,7 +38,7 @@ fn required(name: &str) -> Result<String, String> {
 
 fn wrapper() -> Result<Arc<dyn KeyWrapper>, String> {
     if let Some(command) = env("FERRYX_MAIL_WATCH_KEY_COMMAND") {
-        return Ok(Arc::new(CommandKeyWrapper(PathBuf::from(command))));
+        return Ok(Arc::new(CommandKeyWrapper::new(PathBuf::from(command))));
     }
     if env("FERRYX_MAIL_WATCH_ALLOW_LOCAL_KEY").as_deref() != Some("1") {
         return Err("FERRYX_MAIL_WATCH_KEY_COMMAND is not set".into());

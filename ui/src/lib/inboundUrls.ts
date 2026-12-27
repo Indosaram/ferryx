@@ -28,8 +28,8 @@ export type InboundUrlDelivery = {
   take?: () => Promise<string[]>;
   /** Subscribes to the "URLs are queued" event; resolves to its unlisten. Defaults to Tauri. */
   on?: (listener: () => void) => Promise<() => void>;
-  /** Leaves URLs queued while this window cannot open local browser tabs. */
-  canDrain?: () => boolean;
+  /** Holds web links while this window cannot open local browser tabs; mail links never wait. */
+  canOpenWeb?: () => boolean;
   /** Opens one URL in a new browser tab. */
   open: (url: string) => void;
   /** Opens one `mailto:` URL in a mail compose draft. */
@@ -50,11 +50,17 @@ export type InboundUrlDelivery = {
  * a drain is in flight is coalesced into that drain rather than dropped. After the disposer runs,
  * nothing opens: a take/listen that resolves late is ignored, and its listener is released.
  */
-export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInboundUrls, canDrain, open, openMailto }: InboundUrlDelivery): { dispose: () => void; trigger: () => void } {
+export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInboundUrls, canOpenWeb, open, openMailto }: InboundUrlDelivery): { dispose: () => void; trigger: () => void } {
   let disposed = false;
   let draining = false;
   let queuedWhileDraining = false;
   let unlisten: (() => void) | undefined;
+  /** Web links already taken from the backend queue, oldest first, until this window can open them. */
+  const held: string[] = [];
+
+  const openHeld = (): void => {
+    while (held.length > 0 && (!canOpenWeb || canOpenWeb())) open(held.shift()!);
+  };
 
   const drain = async (): Promise<void> => {
     if (disposed) return;
@@ -66,14 +72,14 @@ export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInbound
     try {
       do {
         queuedWhileDraining = false;
-        if (canDrain && !canDrain()) return;
         const raw = await take();
         const urls = webUrls(raw);
         const mailtos = openMailto ? mailtoUrls(raw) : [];
         // Unmounted while the take was in flight: those URLs were drained, and opening tabs for a
         // window that is gone would put them nowhere the user can see.
         if (disposed) return;
-        for (const url of urls) open(url);
+        held.push(...urls);
+        openHeld();
         for (const url of mailtos) openMailto?.(url);
       } while (queuedWhileDraining && !disposed);
     } catch {
@@ -101,7 +107,9 @@ export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInbound
       unlisten = undefined;
     },
     trigger: () => {
-      if (!disposed) void drain();
+      if (disposed) return;
+      openHeld();
+      void drain();
     },
   };
 }

@@ -15,6 +15,8 @@ struct Inner {
     sinks: BTreeMap<u64, Sink>,
     /// The last reachability of each account: a screen opened while offline missed the event.
     connections: BTreeMap<String, bool>,
+    /// Hears every new message natively, whichever page is loaded.
+    new_mail: Option<Box<dyn Fn(&MailEvent) + Send>>,
 }
 
 #[derive(Default)]
@@ -49,6 +51,11 @@ impl EventHub {
         self.lock().sinks.remove(&id);
     }
 
+    /// Hands every new message to `tap` too. It must not block, and [`Self::clear`] keeps it.
+    pub fn tap_new_mail(&self, tap: impl Fn(&MailEvent) + Send + 'static) {
+        self.lock().new_mail = Some(Box::new(tap));
+    }
+
     /// Drops every subscription: the page that made them is gone.
     pub fn clear(&self) {
         self.lock().sinks.clear();
@@ -62,6 +69,9 @@ impl EventHub {
         } = event
         {
             inner.connections.insert(account_id.clone(), *connected);
+        }
+        if let (MailEvent::NewMail { .. }, Some(tap)) = (event, &inner.new_mail) {
+            tap(event);
         }
         inner.sinks.retain(|_, sink| sink(event));
     }

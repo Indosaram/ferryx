@@ -6,12 +6,13 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferryx_mail_seal::{public_key, seal, Credentials, PinnedKey, Protocol};
 use ferryx_mail_watch::engine::{Clock, Engine, Reject, Settings, Upload};
-use ferryx_mail_watch::keys::{KeyRing, LocalKeyWrapper};
+use ferryx_mail_watch::keys::{Key, KeyRing, KeyWrapper, LocalKeyWrapper};
 use ferryx_mail_watch::net::{BoxStream, Net};
 use ferryx_mail_watch::relay::{Checkin, Deletion, Relay, RelayError, SignalOutcome, SyncAnswer};
 use ferryx_mail_watch::store::Store;
@@ -27,6 +28,8 @@ pub const USERNAME: &str = "fixture-user@example.com";
 pub const PASSWORD: &str = "fixture-password-value";
 /// Far longer than any wait in the watcher; paused time skips it.
 const PATIENCE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The largest body the relay's watcher routes accept.
+const RELAY_BODY_LIMIT: usize = 64 * 1024;
 
 pub fn imap(host: &str) -> Credentials {
     credentials(Protocol::Imap, host, 993)
@@ -463,6 +466,10 @@ impl FakeRelay {
 
 impl Relay for FakeRelay {
     fn sync<'a>(&'a self, acked: &'a [String]) -> BoxFuture<'a, Result<SyncAnswer, RelayError>> {
+        let body = serde_json::json!({ "ackedDeletions": acked }).to_string();
+        if body.len() > RELAY_BODY_LIMIT {
+            return async { Err(RelayError) }.boxed();
+        }
         let mut state = self.state.lock();
         if !state.lose_acks {
             state.deletions.retain(|d| !acked.contains(&d.deletion_id));
@@ -492,11 +499,57 @@ impl Relay for FakeRelay {
     }
 }
 
+/// Tells that the held call started, and waits to be released.
+type Hold = (mpsc::UnboundedSender<()>, std::sync::mpsc::Receiver<()>);
+
+/// The managed key service, which a test can make fail or hang.
+pub struct FakeKeyService {
+    key: LocalKeyWrapper,
+    failing: AtomicBool,
+    held: Mutex<Option<Hold>>,
+}
+
+impl FakeKeyService {
+    pub fn fail(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// Holds the next wrap: the receiver tells that it started, the sender lets it finish.
+    pub fn hold(&self) -> (mpsc::UnboundedReceiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.held.lock() = Some((started_tx, released));
+        (started, release)
+    }
+}
+
+impl KeyWrapper for FakeKeyService {
+    fn wrap(&self, data_key: &[u8; 32]) -> io::Result<Vec<u8>> {
+        let held = self.held.lock().take();
+        if let Some((started, released)) = held {
+            let _ = started.send(());
+            // Bounded, so that a deadlock fails the test instead of hanging it.
+            released
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(io::Error::other)?;
+        }
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the key service is down"));
+        }
+        self.key.wrap(data_key)
+    }
+
+    fn unwrap(&self, wrapped: &[u8]) -> io::Result<Key> {
+        self.key.unwrap(wrapped)
+    }
+}
+
 pub struct Harness {
     dir: tempfile::TempDir,
     pub server: ServerHandle,
     pub net: Arc<FakeNet>,
     pub relay: Arc<FakeRelay>,
+    pub key_service: Arc<FakeKeyService>,
     pub engine: Arc<Engine>,
     clock: Clock,
     signals: mpsc::UnboundedReceiver<String>,
@@ -511,6 +564,7 @@ fn engine(
     dir: &Path,
     net: Arc<FakeNet>,
     relay: Arc<FakeRelay>,
+    key_service: Arc<FakeKeyService>,
     clock: Clock,
     max_mailboxes: u64,
 ) -> Arc<Engine> {
@@ -525,7 +579,7 @@ fn engine(
         net,
         relay,
         keys,
-        Arc::new(LocalKeyWrapper(Zeroizing::new([9; 32]))),
+        key_service,
         clock,
         Settings {
             max_mailboxes,
@@ -561,12 +615,18 @@ impl Harness {
             signals: signals_tx,
             reports: reports_tx,
         });
+        let key_service = Arc::new(FakeKeyService {
+            key: LocalKeyWrapper(Zeroizing::new([9; 32])),
+            failing: AtomicBool::new(false),
+            held: Mutex::default(),
+        });
         let start = Instant::now();
         let clock: Clock = Arc::new(move || 1_000_000 + start.elapsed().as_secs());
         let engine = engine(
             dir.path(),
             net.clone(),
             relay.clone(),
+            key_service.clone(),
             clock.clone(),
             max_mailboxes,
         );
@@ -577,6 +637,7 @@ impl Harness {
             server,
             net,
             relay,
+            key_service,
             engine,
             clock,
             signals,
@@ -592,6 +653,7 @@ impl Harness {
             self.dir.path(),
             self.net.clone(),
             self.relay.clone(),
+            self.key_service.clone(),
             self.clock.clone(),
             self.max_mailboxes,
         );

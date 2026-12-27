@@ -2,10 +2,10 @@
 //! Graph change and lifecycle notifications. A webhook turns into content-free signals; the
 //! address, history ID and resource it carries are dropped here and never logged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -30,6 +30,9 @@ use crate::mail_push::MailSignals;
 
 /// Changes of one mailbox within this window reach the phone as one signal.
 const COALESCE_WINDOW: Duration = Duration::from_secs(10);
+/// How long one signal is retried while APNs or FCM is unreachable. After that the phone finds the
+/// change with its own sync, or a later change signals again.
+const SIGNAL_RETRY_SECS: u64 = 60 * 60;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_VALIDATION_TOKEN_BYTES: usize = 2048;
 
@@ -58,7 +61,9 @@ impl SignalSink for MailSignals {
     fn signal(&self, mailbox: String, signal: MailSignal) -> BoxFuture {
         let signals = self.clone();
         Box::pin(async move {
-            if let Err(error) = signals.send_to_mailbox(&mailbox, &signal, None).await {
+            let deadline = now_secs().saturating_add(SIGNAL_RETRY_SECS);
+            let sent = signals.send_to_mailbox(&mailbox, &signal, Some(deadline));
+            if let Err(error) = sent.await {
                 tracing::warn!("mail signal was not delivered: {error:?}");
             }
         })
@@ -90,13 +95,20 @@ impl PubsubConfig {
     }
 }
 
+/// The signals from their first change until their send ended, by mailbox and signal. `true`: it
+/// changed again since the send began.
+type Scheduled = Mutex<HashMap<String, bool>>;
+
+fn lock(scheduled: &Scheduled) -> MutexGuard<'_, HashMap<String, bool>> {
+    scheduled.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub struct Webhooks {
     account: Arc<AccountState>,
     sink: Option<Arc<dyn SignalSink>>,
     clock: Arc<dyn CoalesceClock>,
     pubsub: Option<PubsubConfig>,
-    /// Signals waiting for their window to end, by mailbox and signal.
-    pending: Arc<Mutex<HashSet<String>>>,
+    scheduled: Arc<Scheduled>,
 }
 
 impl Webhooks {
@@ -111,31 +123,42 @@ impl Webhooks {
             sink,
             clock,
             pubsub,
-            pending: Arc::default(),
+            scheduled: Arc::default(),
         }
     }
 
-    /// Sends `signal` when the window that the first such change opened ends.
+    /// Sends `signal` when the window that the first such change opened ends. A send can take as
+    /// long as a provider outage, so there is one at a time: whatever changes during it is one
+    /// more signal after it.
     fn schedule(&self, sink: &Arc<dyn SignalSink>, mailbox: String, signal: MailSignal) {
         let key = format!("{mailbox} {signal:?}");
-        let pending = Arc::clone(&self.pending);
-        if !pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone())
         {
-            return;
+            let mut scheduled = lock(&self.scheduled);
+            if let Some(changed_again) = scheduled.get_mut(&key) {
+                *changed_again = true;
+                return;
+            }
+            scheduled.insert(key.clone(), false);
         }
-        let window = self.clock.wait(COALESCE_WINDOW);
+        let clock = Arc::clone(&self.clock);
+        let scheduled = Arc::clone(&self.scheduled);
         let sink = Arc::clone(sink);
+        let mut window = clock.wait(COALESCE_WINDOW);
         ferryx_foundation::task::spawn(async move {
-            window.await;
-            // Removed first: a change that arrives while sending opens a new window.
-            pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&key);
-            sink.signal(mailbox, signal).await;
+            loop {
+                window.await;
+                // This send covers every change so far.
+                lock(&scheduled).insert(key.clone(), false);
+                sink.signal(mailbox.clone(), signal.clone()).await;
+                {
+                    let mut scheduled = lock(&scheduled);
+                    if scheduled.get(&key) != Some(&true) {
+                        scheduled.remove(&key);
+                        return;
+                    }
+                }
+                window = clock.wait(COALESCE_WINDOW);
+            }
         });
     }
 

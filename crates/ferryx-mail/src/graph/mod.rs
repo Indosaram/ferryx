@@ -16,7 +16,7 @@ use ferryx_mail_core::imap_client::{
     BodyFetchWithMdn, ImapAttachmentMeta, ImapEnvelope, ImapSearchCriteria, UidFlagsSnapshot,
 };
 use ferryx_mail_core::mailbox::{
-    Capabilities, ListRequest, MailProtocol, MailboxAuth, MailboxBackend, MailboxConfig,
+    store, Capabilities, ListRequest, MailProtocol, MailboxAuth, MailboxBackend, MailboxConfig,
     MessageFlag, MessageList, MessageRef, OutgoingMessage,
 };
 use serde::Deserialize;
@@ -31,6 +31,8 @@ const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Message ids never change within a mailbox, so there is one epoch.
 const EPOCH: u32 = 1;
 const INBOX: &str = "INBOX";
+/// How many pages of a first listing are stored at a time.
+const FIRST_LISTING_PAGES: usize = 5;
 const PREFER: &str = "IdType=\"ImmutableId\", odata.maxpagesize=100";
 const SELECT: &str = "internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,flag,hasAttachments";
 /// PidTagInReplyToId.
@@ -64,6 +66,7 @@ struct Folder {
 }
 
 enum DeltaRound {
+    /// `link` is the delta link, or a `partial_state` when the round stopped early.
     Done {
         /// The latest entry of each id; `None` when it left the folder.
         changes: Vec<(String, Option<Value>)>,
@@ -326,10 +329,12 @@ impl<T: GraphTransport> GraphBackend<T> {
             .ok_or_else(|| AppError::NotFound(format!("mail folder {path}")))
     }
 
-    fn delta_round(&self, first: String) -> Result<DeltaRound, AppError> {
+    /// Follows the pages from `first` to the delta link, or at most `max_pages` of them.
+    fn delta_round(&self, first: String, max_pages: usize) -> Result<DeltaRound, AppError> {
         let mut order = Vec::new();
         let mut entries: HashMap<String, Option<Value>> = HashMap::new();
         let mut link = first;
+        let mut pages = 0;
         loop {
             graph_link(&link)?;
             let response = self
@@ -357,27 +362,28 @@ impl<T: GraphTransport> GraphBackend<T> {
                     order.push(id);
                 }
             }
-            match (page.next, page.delta) {
-                (Some(next), _) => link = next,
-                (None, Some(delta)) => {
-                    let changes = order
-                        .into_iter()
-                        .map(|id| {
-                            let entry = entries.remove(&id).flatten();
-                            (id, entry)
-                        })
-                        .collect();
-                    return Ok(DeltaRound::Done {
-                        changes,
-                        link: delta,
-                    });
+            pages += 1;
+            let link = match (page.next, page.delta) {
+                (Some(next), _) if pages < max_pages => {
+                    link = next;
+                    continue;
                 }
+                (Some(next), _) => store::partial_state(&next),
+                (None, Some(delta)) => delta,
                 (None, None) => {
                     return Err(AppError::Validation(
                         "Microsoft Graph ended a listing without a delta link".into(),
                     ))
                 }
-            }
+            };
+            let changes = order
+                .into_iter()
+                .map(|id| {
+                    let entry = entries.remove(&id).flatten();
+                    (id, entry)
+                })
+                .collect();
+            return Ok(DeltaRound::Done { changes, link });
         }
     }
 
@@ -496,13 +502,21 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
             &[("$select", SELECT), ("$expand", EXPAND)],
         )?;
         let mut full = request.sync_state.is_none();
-        let start = request
-            .sync_state
+        let resumed = request.sync_state.and_then(store::partial_link);
+        // Only a folder with nothing stored is listed in parts: a full listing of known
+        // messages has to name them all before it can tell which are gone.
+        let max_pages = if resumed.is_some() || (full && request.known_remote_ids.is_empty()) {
+            FIRST_LISTING_PAGES
+        } else {
+            usize::MAX
+        };
+        let start = resumed
+            .or(request.sync_state)
             .map_or_else(|| initial.clone(), str::to_string);
-        let mut round = self.delta_round(start)?;
+        let mut round = self.delta_round(start, max_pages)?;
         if matches!(round, DeltaRound::Expired) && !full {
             full = true;
-            round = self.delta_round(initial)?;
+            round = self.delta_round(initial, usize::MAX)?;
         }
         let DeltaRound::Done { changes, link } = round else {
             return Err(AppError::Network(

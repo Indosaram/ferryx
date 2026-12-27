@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { NDK_VERSION } from "./android-patches.mjs";
 import { scanBuildOutputs } from "./check-release-secrets.mjs";
+import { mailSettingsWarning } from "./mail-settings.mjs";
 import { nativeBuildEnv } from "./native-env.mjs";
 
 // Resolve the Tauri CLI without assuming a repo-root node_modules: prefer the
@@ -27,6 +28,9 @@ const env = nativeBuildEnv(process.env, process.argv[2], {
   exists: existsSync,
 });
 
+const warning = mailSettingsWarning(process.argv.slice(2), env);
+if (warning) console.warn(warning);
+
 const result = spawnSync(process.execPath, [cli, ...process.argv.slice(2)], {
   env,
   cwd: fileURLToPath(new URL("..", import.meta.url)),
@@ -45,4 +49,6 @@ if (result.status === 0 && process.argv[2] === "android" && process.argv[3] === 
   }
   console.log(`release scan: no Google client secret in ${scanned.length} Android artifact(s)`);
 }
+// Again after the build output, where it is read.
+if (warning) console.warn(warning);
 process.exit(result.status ?? 1);

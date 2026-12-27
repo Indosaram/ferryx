@@ -1,15 +1,22 @@
 //! The local notification of each new message, shared by every path that finds mail: the
-//! background sync behind a signal, the periodic job, and the iOS notification extension
+//! background sync behind a signal, the periodic job, the workers of an app that is no longer in
+//! front, and the iOS notification extension
 //! (`ios-templates/extensions/shared/MailAlert.swift`), which computes the same key. A key that
 //! was announced once is never announced again.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ferryx_mail::alert_policy::{self, AlertRule};
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(target_os = "android")]
 use ferryx_mail::host::AccountRunStatus;
-use ferryx_mail::host::{NewMailArrival, RunOnceReport};
+use ferryx_mail::host::{MailEvent, NewMailArrival, RunOnceReport};
 use sha2::{Digest, Sha256};
+
+use super::alerts::{Alerts, Relay};
+use super::commands::MailHost;
+use super::events::EventHub;
 
 /// Keys kept in the announced list; `MailAlert.ledgerLimit` in the extension.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -183,37 +190,13 @@ pub fn announce_slot(
 
 /// Announces what a background pass stored. `slots` are the fast-alert accounts.
 pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>) {
-    #[cfg(target_os = "ios")]
-    let sink = super::arrivals_ios::Sink;
-    #[cfg(target_os = "android")]
-    let sink = super::arrivals_android::Sink;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
     for account in &report.accounts {
-        let (rule, new_mail) = setting(&account.account_id);
+        // A pass that did not get through the Inbox keeps the extension's record.
         #[cfg(target_os = "ios")]
-        if let Some(slot) = slots.get(&account.account_id) {
-            // A pass that did not get through the Inbox keeps the extension's record.
-            if account.folders_synced > 0 {
-                if let Err(error) = announce_slot(
-                    &sink,
-                    &account.account_id,
-                    slot,
-                    rule,
-                    &new_mail,
-                    &account.arrivals,
-                ) {
-                    eprintln!("a new mail notification was not shown: {error}");
-                }
-            }
+        if account.folders_synced == 0 && slots.contains_key(&account.account_id) {
             continue;
         }
-        announce(
-            &sink,
-            &account.account_id,
-            rule,
-            &new_mail,
-            &account.arrivals,
-        );
+        announce_account(&account.account_id, slots, &account.arrivals);
         // A later sync with nothing new removes the generic alert only when nothing it may
         // have stood for is still unannounced.
         #[cfg(target_os = "android")]
@@ -223,10 +206,146 @@ pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>) {
             }
         }
     }
+}
+
+/// Shows one account's new messages as its setting and the platform want them.
+fn announce_account(account_id: &str, slots: &BTreeMap<String, Slot>, arrivals: &[NewMailArrival]) {
+    #[cfg(target_os = "ios")]
+    let sink = super::arrivals_ios::Sink;
+    #[cfg(target_os = "android")]
+    let sink = super::arrivals_android::Sink;
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let (rule, new_mail) = setting(account_id);
+        #[cfg(target_os = "ios")]
+        if let Some(slot) = slots.get(account_id) {
+            if let Err(error) = announce_slot(&sink, account_id, slot, rule, &new_mail, arrivals) {
+                eprintln!("a new mail notification was not shown: {error}");
+            }
+            return;
+        }
+        announce(&sink, account_id, rule, &new_mail, arrivals);
+    }
     #[cfg(not(target_os = "ios"))]
     let _ = slots;
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let _ = report;
+    let _ = (account_id, arrivals);
+}
+
+/// The accounts whose alerts share one notification. Unreadable, every message gets its own.
+pub(crate) fn slots(alerts: &Alerts) -> BTreeMap<String, Slot> {
+    alerts.slots().unwrap_or_else(|error| {
+        eprintln!("the fast alert slots were not read: {error}");
+        BTreeMap::new()
+    })
+}
+
+/// Held by a background pass from its sync to its last notification, and by each batch of
+/// [`follow_workers`]: the pass's messages come through the event channel too, and are found in
+/// the announced list once the pass is done.
+pub(crate) fn announcing() -> MutexGuard<'static, ()> {
+    static ANNOUNCING: Mutex<()> = Mutex::new(());
+    ANNOUNCING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Announces what the app's own workers store while the app is not in front. Such a message is
+/// in the store by then, so no later background pass finds it new.
+pub fn follow_workers(mail: &Arc<MailHost>) {
+    let app = Arc::clone(mail);
+    let host = Arc::clone(mail);
+    follow(
+        &mail.events,
+        move || app.lifecycle.in_front(),
+        move |events| announce_stored(&host, events),
+    );
+}
+
+/// `announce` runs on a thread of its own, since the event channel must not wait for it, and
+/// gets the messages that gathered meanwhile in one batch.
+fn follow(
+    events: &EventHub,
+    in_front: impl Fn() -> bool + Send + 'static,
+    announce: impl Fn(Vec<MailEvent>) + Send + 'static,
+) {
+    let (sender, receiver) = channel::<MailEvent>();
+    let spawned = std::thread::Builder::new()
+        .name("ferryx-mail-arrivals".into())
+        .spawn(move || {
+            while let Ok(first) = receiver.recv() {
+                announce(std::iter::once(first).chain(receiver.try_iter()).collect());
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("mail the app stores in the background is not announced: {error}");
+        return;
+    }
+    events.tap_new_mail(move |event| {
+        if !in_front() {
+            // The thread ends only with this sender.
+            let _ = sender.send(event.clone());
+        }
+    });
+}
+
+fn announce_stored(mail: &MailHost, events: Vec<MailEvent>) {
+    let _announcing = announcing();
+    let slots = match mail.platform() {
+        Ok(platform) => slots(&Alerts::new(platform.as_ref(), Relay::from_build())),
+        Err(error) => {
+            eprintln!("the keystore is unavailable: {error}");
+            BTreeMap::new()
+        }
+    };
+    for (account_id, arrivals) in by_account(events) {
+        announce_account(&account_id, &slots, &audible(&account_id, arrivals));
+    }
+}
+
+/// The new messages of `events` by account. An event does not say when its message arrived, so
+/// now is assumed: after an alert of the iOS extension that sounds once more, never less.
+fn by_account(events: Vec<MailEvent>) -> BTreeMap<String, Vec<NewMailArrival>> {
+    let arrived_at_ms = chrono::Utc::now().timestamp_millis();
+    let mut accounts: BTreeMap<String, Vec<NewMailArrival>> = BTreeMap::new();
+    for event in events {
+        if let MailEvent::NewMail {
+            account_id,
+            email_id,
+            message_id,
+            sender,
+            subject,
+            category,
+            cursor,
+            epoch,
+        } = event
+        {
+            accounts
+                .entry(account_id)
+                .or_default()
+                .push(NewMailArrival {
+                    email_id,
+                    message_id,
+                    sender,
+                    subject,
+                    category,
+                    cursor,
+                    epoch,
+                    arrived_at_ms,
+                });
+        }
+    }
+    accounts
+}
+
+/// `arrivals` without the messages of muted threads, which a pass leaves out of its report. An
+/// unreadable mute list keeps them all.
+fn audible(account_id: &str, mut arrivals: Vec<NewMailArrival>) -> Vec<NewMailArrival> {
+    let muted = ferryx_mail::state::ctx()
+        .and_then(|ctx| ctx.with_db(|conn| ferryx_mail::sync::muted_message_ids(conn, account_id)));
+    match muted {
+        Ok(muted) => arrivals.retain(|arrival| !muted.contains(&arrival.message_id)),
+        Err(error) => eprintln!("the muted threads were not read: {error}"),
+    }
+    arrivals
 }
 
 /// Hands the accounts' alert settings (`alerts/rules.rs`) to the native alert code.
@@ -258,7 +377,8 @@ fn setting(account_id: &str) -> (AlertRule, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct Fake(Mutex<Vec<(String, String)>>, Mutex<Vec<String>>);
@@ -288,6 +408,38 @@ mod tests {
             epoch: 1,
             arrived_at_ms: 0,
         }
+    }
+
+    #[test]
+    fn mail_the_workers_store_behind_the_app_is_announced_even_after_a_page_reload() {
+        let events = EventHub::default();
+        let front = Arc::new(AtomicBool::new(true));
+        let in_front = Arc::clone(&front);
+        let (sender, announced) = channel();
+        follow(
+            &events,
+            move || in_front.load(Ordering::SeqCst),
+            move |new| sender.send(by_account(new)).expect("receiver"),
+        );
+        let stored = |message_id: &str| MailEvent::NewMail {
+            account_id: "a".into(),
+            email_id: "e".into(),
+            message_id: message_id.into(),
+            sender: "Sender".into(),
+            subject: "Hi".into(),
+            category: "personal".into(),
+            cursor: 1,
+            epoch: 1,
+        };
+        events.publish(&stored("<in-front@x>"));
+        front.store(false, Ordering::SeqCst);
+        events.clear();
+        events.publish(&stored("<behind@x>"));
+        let new = announced
+            .recv_timeout(Duration::from_secs(10))
+            .expect("announced");
+        let ids: Vec<&str> = new["a"].iter().map(|a| a.message_id.as_str()).collect();
+        assert_eq!(ids, ["<behind@x>"]);
     }
 
     #[test]

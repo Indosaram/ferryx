@@ -207,17 +207,31 @@ pub fn suspended() {
 
 /// Where `MailAuthRedirectActivity` leaves the redirect, which may arrive in a new process.
 fn take_redirect(data_dir: &std::path::Path) -> Option<String> {
-    // Resume and focus arrive together: only one of them may claim the redirect.
-    static CLAIM: Mutex<()> = Mutex::new(());
-    let _claim = CLAIM
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = data_dir.join(REDIRECT_FILE);
     let redirect = std::fs::read_to_string(&path).ok()?;
     if let Err(error) = std::fs::remove_file(&path) {
         eprintln!("the sign-in redirect file was not removed: {error}");
     }
     Some(redirect.trim().to_string())
+}
+
+/// Hands the redirect to the waiting command, or returns it when none waits. Without a redirect
+/// it ends the wait of a command whose user has come back.
+fn claim_redirect(data_dir: &std::path::Path) -> Option<String> {
+    // Resume and focus arrive together. The claim lasts until the redirect is delivered, or the
+    // one that finds no file would cancel the wait the other is about to answer.
+    static CLAIM: Mutex<()> = Mutex::new(());
+    let _claim = CLAIM
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(redirect) = take_redirect(data_dir) else {
+        let abandoned = waiting().take_if(|waiter| waiter.left);
+        if let Some(waiter) = abandoned {
+            let _ = waiter.redirect.send(Err(cancelled()));
+        }
+        return None;
+    };
+    (!deliver(Ok(redirect.clone()))).then_some(redirect)
 }
 
 /// Keeps `code` for the UI. A redirect that belongs to no pending sign-in is not the user's
@@ -258,21 +272,15 @@ pub fn resume<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             Ok(data_dir) => data_dir,
             Err(error) => return eprintln!("sign-in redirect not read: {}", error.code),
         };
-        let Some(redirect) = take_redirect(&data_dir) else {
-            let abandoned = waiting().as_ref().is_some_and(|waiter| waiter.left);
-            if abandoned {
-                deliver(Err(cancelled()));
-            }
+        let Some(redirect) = claim_redirect(&data_dir) else {
             return;
         };
-        if !deliver(Ok(redirect.clone())) {
-            if let Err(error) = finish(&host, &redirect) {
-                eprintln!("sign-in did not finish after a restart: {}", error.code);
-                record_failure(&data_dir, &error.code);
-            }
-            if let Err(error) = app.emit(SIGN_IN_EVENT, ()) {
-                eprintln!("the sign-in result was not announced: {error}");
-            }
+        if let Err(error) = finish(&host, &redirect) {
+            eprintln!("sign-in did not finish after a restart: {}", error.code);
+            record_failure(&data_dir, &error.code);
+        }
+        if let Err(error) = app.emit(SIGN_IN_EVENT, ()) {
+            eprintln!("the sign-in result was not announced: {error}");
         }
     });
 }
@@ -645,5 +653,30 @@ mod tests {
             Some("msauth://x?code=1")
         );
         assert_eq!(take_redirect(dir.path()), None);
+
+        // Resume and focus look for it at once: whichever comes second must not cancel the wait.
+        for _ in 0..64 {
+            let mut waiter = wait();
+            suspended();
+            std::fs::write(dir.path().join(REDIRECT_FILE), "msauth://x?code=1").unwrap();
+            let together = std::sync::Barrier::new(2);
+            let resume = || {
+                together.wait();
+                claim_redirect(dir.path())
+            };
+            let unclaimed = std::thread::scope(|scope| {
+                let (one, other) = (scope.spawn(resume), scope.spawn(resume));
+                [one.join().unwrap(), other.join().unwrap()]
+            });
+            assert_eq!(unclaimed, [None, None]);
+            assert_eq!(waiter.try_recv().unwrap().unwrap(), "msauth://x?code=1");
+        }
+        let mut abandoned = wait();
+        suspended();
+        assert_eq!(claim_redirect(dir.path()), None);
+        assert_eq!(
+            abandoned.try_recv().unwrap().unwrap_err().code,
+            "OAUTH_CANCELLED"
+        );
     }
 }

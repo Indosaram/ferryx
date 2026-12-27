@@ -2139,7 +2139,11 @@ fn insert_scheduled(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    let attachments_json = serde_json::to_string(&request.attachments)?;
+    let attachments_json = request
+        .attachments
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let read_receipt: Option<i64> = request.read_receipt.map(i64::from);
     tx.execute(
         "INSERT INTO send_later (id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, attachments_json, read_receipt, in_reply_to, email_references, mode)

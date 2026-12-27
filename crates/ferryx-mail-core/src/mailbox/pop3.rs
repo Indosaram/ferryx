@@ -149,9 +149,15 @@ pub fn envelope(uidl: &str, raw: &[u8]) -> Result<ImapEnvelope, AppError> {
     })
 }
 
+/// Stands in for a message without a single header, such as an empty one. Refusing it would
+/// refuse the whole folder with it.
+const UNREADABLE: &[u8] = b"Subject: \r\nMIME-Version: 1.0\r\n\r\n";
+
 fn parse(raw: &[u8]) -> Result<Message<'_>, AppError> {
-    mail_parser::MessageParser::default()
+    let parser = mail_parser::MessageParser::default();
+    parser
         .parse(raw)
+        .or_else(|| parser.parse(UNREADABLE))
         .ok_or_else(|| AppError::Internal("Failed to parse email".to_string()))
 }
 

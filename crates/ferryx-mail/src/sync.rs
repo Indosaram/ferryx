@@ -927,16 +927,54 @@ async fn sync_account_receive_only_pass(
 async fn sync_folder(
     ctx: Arc<AppCtx>,
     resolved: AccountAuth,
-    folder: FolderSyncTarget,
+    mut folder: FolderSyncTarget,
 ) -> Result<(FolderSyncTarget, usize, Vec<NewMailArrival>)> {
-    let connect_ctx = Arc::clone(&ctx);
-    sync_folder_with_connector(ctx, resolved, folder, move |auth| {
-        let mut auth_copy = auth.clone();
-        connect_mailbox_with_retry_pooled(
-            &connect_ctx.pool,
-            &connect_ctx.credential_key,
-            &mut auth_copy,
-        )
+    let mut inserted = 0;
+    // A first listing arrives in parts, each stored before the next is asked for.
+    loop {
+        let connect_ctx = Arc::clone(&ctx);
+        let (synced, added, arrivals) =
+            sync_folder_with_connector(Arc::clone(&ctx), resolved.clone(), folder, move |auth| {
+                let mut auth_copy = auth.clone();
+                connect_mailbox_with_retry_pooled(
+                    &connect_ctx.pool,
+                    &connect_ctx.credential_key,
+                    &mut auth_copy,
+                )
+            })
+            .await?;
+        inserted += added;
+        match unfinished_listing(Arc::clone(&ctx), synced.clone()).await? {
+            Some(next) => folder = next,
+            None => return Ok((synced, inserted, arrivals)),
+        }
+    }
+}
+
+/// The folder to list again when only a part of its first listing is stored.
+async fn unfinished_listing(
+    ctx: Arc<AppCtx>,
+    folder: FolderSyncTarget,
+) -> Result<Option<FolderSyncTarget>> {
+    spawn_blocking_result("listing progress", move || {
+        let conn = ctx
+            .pool
+            .get()
+            .map_err(|error| MailFfiError::Pool(error.to_string()))?;
+        let state = store::load_cursor(&conn, &folder.id)?.state;
+        if state.as_deref().and_then(store::partial_link).is_none() {
+            return Ok(None);
+        }
+        let (uid_validity, last_synced_uid) = conn.query_row(
+            "SELECT uid_validity, last_synced_uid FROM folders WHERE id = ?1",
+            [&folder.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(Some(FolderSyncTarget {
+            uid_validity,
+            last_synced_uid,
+            ..folder
+        }))
     })
     .await
 }
@@ -1222,7 +1260,11 @@ fn sync_envelopes_with_cursor(
     cursor: Option<&CursorUpdate>,
 ) -> Result<(usize, Vec<NewMailArrival>)> {
     let rebuilding_baseline = folder.uid_validity == 0
-        || (server_uid_validity != 0 && server_uid_validity != folder.uid_validity);
+        || (server_uid_validity != 0 && server_uid_validity != folder.uid_validity)
+        // A later part of the first listing is still history.
+        || cursor
+            .and_then(|cursor| cursor.from.as_deref())
+            .is_some_and(|from| store::partial_link(from).is_some());
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A fetch owns the epoch it started from, not whichever epoch is current
     // when its blocking network operation eventually finishes.
@@ -1552,9 +1594,11 @@ fn insert_envelopes_with_arrivals_inner(
 
         if is_new_incoming {
             // Explicit user mail rules always evaluate before Gatekeeper screening.
-            let rule_trashed = crate::ffi::organize_api::evaluate_rules_for_email_in_tx(
-                conn, account_id, &email_id,
-            )?;
+            // They act on arriving mail, not on the history a first listing brings.
+            let rule_trashed = !(rebuilding_baseline || reset_required)
+                && crate::ffi::organize_api::evaluate_rules_for_email_in_tx(
+                    conn, account_id, &email_id,
+                )?;
             // A delete rule's mail is never announced, including a copy that
             // another device already moved to Trash.
             if rule_trashed {

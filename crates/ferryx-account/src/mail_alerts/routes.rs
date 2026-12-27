@@ -42,7 +42,7 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, ApiError> 
 
 fn limit_ip(state: &AccountState, headers: &HeaderMap, peer: Peer) -> Result<(), ApiError> {
     let ip = requester_ip(headers, peer, state.proxy_headers);
-    state.mail_alerts.rate_limiter.check_ip(&ip)
+    state.mail_alerts.rate_limiter.check_ip("phone", &ip)
 }
 
 /// Rate limits and signature check shared by every signed route.

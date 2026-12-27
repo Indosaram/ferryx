@@ -539,6 +539,27 @@ fn rate_limiter_enforces_device_limit() {
     assert!(limiter.check_device("d2").is_ok());
 }
 
+#[test]
+fn an_ipv6_network_has_one_budget_and_cannot_fill_the_table() {
+    let limiter = RateLimiter::new(Duration::from_secs(60), 2, 2);
+    let address = |n: u32| format!("2001:db8:0:1::{n:x}");
+    let refused = (0..20_000)
+        .filter(|n| limiter.check_ip("phone", &address(*n)).is_err())
+        .count();
+    assert_eq!(refused, 19_998);
+    for (scope, ip) in [
+        ("host", "2001:db8:0:1::1"),
+        ("phone", "2001:db8:0:2::1"),
+        ("phone", "198.51.100.7"),
+        // How a dual-stack socket names IPv4 clients: the same one again, then another one.
+        ("phone", "::ffff:198.51.100.7"),
+        ("phone", "::ffff:203.0.113.9"),
+    ] {
+        assert!(limiter.check_ip(scope, ip).is_ok(), "{scope} {ip}");
+    }
+    assert!(limiter.check_ip("phone", "198.51.100.7").is_err());
+}
+
 #[tokio::test]
 async fn gmail_registration_checks_the_google_token() {
     ferryx_remote_core::install_crypto_provider();

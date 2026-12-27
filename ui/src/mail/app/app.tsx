@@ -28,6 +28,7 @@ import { localizedOAuthError } from "./utils/oauthErrors";
 import { storedDraftAttachments } from "./utils/attachmentPolicy";
 import { isMailAuthError, isMailNoTrash, isMailRsvpReplyQueued } from './mail_errors';
 import { deleteOrConfirmPermanent, discardDraft } from './delete_flow';
+import { reconnectMailAccount } from './reconnect';
 import { queueUndoableSend, undoQueuedSend, type UndoOutcome } from './undo_send';
 import type { UseSettingsReturn } from "./hooks/useSettings";
 
@@ -216,6 +217,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const [composeDraftBody, setComposeDraftBody] = useState<string | undefined>();
   const [composeDraftBodyHtml, setComposeDraftBodyHtml] = useState<string | undefined>();
   const [composeBodyIsComplete, setComposeBodyIsComplete] = useState(false);
+  const [composeRestored, setComposeRestored] = useState(false);
   const [composeAttachments, setComposeAttachments] = useState<ComposeAttachment[]>([]);
   const [composeAccountId, setComposeAccountId] = useState<string | undefined>();
   const [composeInitialTo, setComposeInitialTo] = useState<string | undefined>();
@@ -621,6 +623,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     setComposeReadReceipt(false);
     setComposeSecurity({});
     setComposeBodyIsComplete(false);
+    setComposeRestored(false);
     setComposeInReplyTo(undefined);
     setComposeReferences(undefined);
   };
@@ -647,7 +650,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       setShowAddAccount(true);
       return;
     }
-    void api.reconnectAccount(accountId).catch(() => {
+    void reconnectMailAccount(accountId).catch(() => {
       setShowAddAccount(true);
     });
   };
@@ -1139,6 +1142,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     composition?: ComposeStateSnapshot;
   }) => {
     setComposeBodyIsComplete(true);
+    setComposeRestored(true);
     if (item.composition) {
       setComposeReplyTo(item.composition.replyTo);
       setComposeForward(item.composition.forwardFrom);
@@ -2236,6 +2240,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         initialBody={composeDraftBody}
         initialBodyHtml={composeDraftBodyHtml}
         initialBodyIsComplete={composeBodyIsComplete}
+        initialRestored={composeRestored}
         initialAttachments={composeAttachments}
         initialTo={composeInitialTo}
         initialDraftId={composeInitialDraftId ?? undefined}

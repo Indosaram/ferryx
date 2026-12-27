@@ -3,23 +3,26 @@
 //! The phone selects it with a delivery capability over the paired encrypted route
 //! (`PUT /api/v1/mail/watcher`). For every new message of the watched account the daemon seals
 //! sender, subject and Smart Inbox class with the phone's `push_seal` key and hands the envelope to the relay,
-//! which holds the APNs and FCM credentials; this computer needs none. It checks in every 15
-//! minutes while the account's mail sync is succeeding, so the relay reports it lost when the
-//! computer cannot sign in, cannot reach the server or its sync stopped.
+//! which holds the APNs and FCM credentials; this computer needs none. An alert the relay did not
+//! take is sent again for up to an hour. It checks in every 15 minutes while the account's mail
+//! sync is succeeding, so the relay reports it lost when the computer cannot sign in, cannot reach
+//! the server or its sync stopped.
 //!
 //! The selections live in one owner-only file beside the device store, so they survive a daemon
 //! restart. A capability the relay refuses, or an unpaired phone, removes its selection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_mail_proto::MailEvent;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch, Notify};
 
 use crate::mail_service::mail_gateway_service;
 use crate::remote::state::RemoteGatewayState;
@@ -35,6 +38,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SENDER_CHARS: usize = 100;
 const MAX_SUBJECT_CHARS: usize = 250;
 const MAX_WATCHES: usize = 100;
+/// Alerts waiting for the relay. The oldest make room for new ones.
+const MAX_WAITING_ALERTS: usize = 100;
+/// After this the phone's own syncs have found the mail.
+const MAX_ALERT_AGE_SECS: u64 = 60 * 60;
+const RETRY_SECS: u64 = 5;
+const MAX_RETRY_SECS: u64 = 5 * 60;
 
 /// What the phone hands this computer.
 #[derive(Clone, Deserialize)]
@@ -199,32 +208,30 @@ fn notification_key(account_id: &str, message_id: &str) -> String {
 }
 
 fn seal(
-    watch: &HostWatch,
+    alert: &Alert,
     key_b64: &str,
     seq: u64,
-    message_id: &str,
-    sender: &str,
-    subject: &str,
-    category: &str,
 ) -> Result<crate::remote::push_seal::SealedEnvelope, String> {
+    let watch = &alert.watch;
     let key = crate::remote::push_seal::decode_key_b64(key_b64).map_err(|e| e.to_string())?;
-    let mail_key = notification_key(&watch.phone_account_id, message_id);
+    let mail_key = notification_key(&watch.phone_account_id, &alert.message_id);
     let clip = |text: &str, max: usize| text.chars().take(max).collect::<String>();
     let plaintext = serde_json::json!({
         "agent_id": "",
         "state": "new-mail",
-        "title": clip(sender, MAX_SENDER_CHARS),
-        "body": clip(subject, MAX_SUBJECT_CHARS),
+        "title": clip(&alert.sender, MAX_SENDER_CHARS),
+        "body": clip(&alert.subject, MAX_SUBJECT_CHARS),
         "url": "/?panel=mail",
         "mail_key": mail_key,
         // The phone applies the account's alert setting with these.
         "account": watch.phone_account_id,
-        "category": category,
+        "category": alert.category,
     })
     .to_string();
     let id = uuid::Uuid::new_v4().to_string();
     // One per message, so an alert never replaces another; it says nothing about the mail.
-    let structural = crate::remote::push_seal::structural_key("mail", &watch.mailbox_handle, &id);
+    let structural =
+        crate::remote::push_seal::structural_key("mail", &watch.mailbox_handle, &alert.id);
     crate::remote::push_seal::seal_push_envelope(
         &key,
         &watch.device_id,
@@ -237,15 +244,44 @@ fn seal(
     .map_err(|e| e.to_string())
 }
 
+/// A new message whose alert the relay has not accepted yet. It is sealed for each attempt,
+/// because the phone refuses an envelope it has seen and a sequence number below its last one,
+/// and its other pushes take numbers in the meantime. When an attempt arrived and only its answer
+/// was lost, the phone knows the message by its `mail_key`.
+#[derive(Clone)]
+struct Alert {
+    id: String,
+    watch: HostWatch,
+    message_id: String,
+    sender: String,
+    subject: String,
+    category: String,
+    queued_at: u64,
+    next_attempt: u64,
+    retry_secs: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Posted {
+    Accepted,
+    /// Asking again cannot help.
+    Refused,
+    /// The relay was not reached, or could not take or deliver it now.
+    Retry,
+}
+
 pub struct Watcher {
     path: PathBuf,
     phones: Arc<dyn PairedPhones>,
     http: reqwest::Client,
     /// By mailbox handle.
-    checked_in: HashMap<String, u64>,
+    checked_in: Mutex<HashMap<String, u64>>,
     /// When each account last synced successfully. Absent until a pass succeeds, and again
     /// after one fails, so this computer never claims to watch mail it does not fetch.
-    synced: HashMap<String, u64>,
+    synced: Mutex<HashMap<String, u64>>,
+    /// Oldest first.
+    alerts: Mutex<VecDeque<Alert>>,
+    queued: Notify,
 }
 
 impl Watcher {
@@ -257,8 +293,10 @@ impl Watcher {
                 .timeout(REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            checked_in: HashMap::new(),
-            synced: HashMap::new(),
+            checked_in: Mutex::default(),
+            synced: Mutex::default(),
+            alerts: Mutex::default(),
+            queued: Notify::new(),
         })
     }
 
@@ -274,8 +312,8 @@ impl Watcher {
         })
     }
 
-    async fn forget(&mut self, watch: &HostWatch) {
-        self.checked_in.remove(&watch.mailbox_handle);
+    async fn forget(&self, watch: &HostWatch) {
+        self.checked_in.lock().remove(&watch.mailbox_handle);
         let (path, gone) = (self.path.clone(), watch.clone());
         let removed = ferryx_foundation::blocking::run_blocking(move || {
             // Only this capability: the phone may have selected this computer again.
@@ -288,8 +326,8 @@ impl Watcher {
         }
     }
 
-    /// Whether the relay accepted. A refused capability forgets the selection.
-    async fn post(&mut self, watch: &HostWatch, route: &str, body: Option<String>) -> bool {
+    /// A refused capability forgets the selection.
+    async fn post(&self, watch: &HostWatch, route: &str, body: Option<String>) -> Posted {
         let url = format!(
             "{}/api/mail/v1/host-watch/{}/{route}",
             watch.relay_url, watch.mailbox_handle
@@ -299,24 +337,29 @@ impl Watcher {
             request = request.body(body);
         }
         match request.send().await {
-            Ok(response) if response.status().is_success() => true,
+            Ok(response) if response.status().is_success() => Posted::Accepted,
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
                 self.forget(watch).await;
-                false
+                Posted::Refused
             }
             Ok(response) => {
-                tracing::warn!(status = %response.status(), "the relay refused a mail watcher request");
-                false
+                let status = response.status();
+                tracing::warn!(%status, "the relay refused a mail watcher request");
+                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    Posted::Retry
+                } else {
+                    Posted::Refused
+                }
             }
             Err(error) => {
                 tracing::warn!("the relay was not reached: {}", error.without_url());
-                false
+                Posted::Retry
             }
         }
     }
 
     /// Checks in every selection that is due at `now` and whose account is among `accounts`.
-    pub async fn tick(&mut self, now: u64, accounts: &HashSet<String>) {
+    pub async fn tick(&self, now: u64, accounts: &HashSet<String>) {
         for watch in self.watches().await {
             if !self.phones.paired(&watch.device_id) {
                 self.forget(&watch).await;
@@ -324,35 +367,38 @@ impl Watcher {
             }
             let due = self
                 .checked_in
+                .lock()
                 .get(&watch.mailbox_handle)
                 .is_none_or(|last| now.saturating_sub(*last) >= CHECKIN_INTERVAL_SECS);
             let able = accounts.contains(&watch.account_id)
                 && self
                     .synced
+                    .lock()
                     .get(&watch.account_id)
                     .is_some_and(|last| now.saturating_sub(*last) <= MAX_SYNC_SILENCE_SECS);
-            if due && able && self.post(&watch, "checkin", None).await {
-                self.checked_in.insert(watch.mailbox_handle.clone(), now);
+            if due && able && self.post(&watch, "checkin", None).await == Posted::Accepted {
+                self.checked_in.lock().insert(watch.mailbox_handle, now);
             }
         }
     }
 
-    pub async fn on_event(&mut self, event: MailEvent, now: u64) {
+    /// Takes in one event without waiting for the relay: an alert is only queued here.
+    pub async fn on_event(&self, event: MailEvent, now: u64) {
         match event {
             MailEvent::Connection {
                 account_id,
                 connected: true,
             } => {
-                self.synced.insert(account_id, now);
+                self.synced.lock().insert(account_id, now);
             }
             MailEvent::Connection { account_id, .. }
             | MailEvent::AuthRequired { account_id, .. } => {
-                self.synced.remove(&account_id);
+                self.synced.lock().remove(&account_id);
             }
             MailEvent::Sync {
                 account_id, state, ..
             } if state == "error" => {
-                self.synced.remove(&account_id);
+                self.synced.lock().remove(&account_id);
             }
             MailEvent::NewMail {
                 account_id,
@@ -366,47 +412,126 @@ impl Watcher {
                     if watch.account_id != account_id || !self.phones.paired(&watch.device_id) {
                         continue;
                     }
-                    let (phones, sealed) = (Arc::clone(&self.phones), watch.clone());
-                    let (message, sender, subject, category) = (
-                        message_id.clone(),
-                        sender.clone(),
-                        subject.clone(),
-                        category.clone(),
-                    );
-                    let envelope = ferryx_foundation::blocking::run_blocking(move || {
-                        let Some((key, seq)) = phones.seal_key(&sealed.device_id) else {
-                            return Err(IpcError::internal("the phone has no seal key"));
-                        };
-                        seal(&sealed, &key, seq, &message, &sender, &subject, &category)
-                            .and_then(|e| serde_json::to_string(&e).map_err(|e| e.to_string()))
-                            .map_err(IpcError::internal)
-                    })
-                    .await;
-                    match envelope {
-                        Ok(envelope) => {
-                            self.post(&watch, "signal", Some(envelope)).await;
-                        }
-                        Err(error) => {
-                            tracing::warn!("a mail alert was not sealed: {}", error.message)
-                        }
-                    }
+                    self.queue(Alert {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        watch,
+                        message_id: message_id.clone(),
+                        sender: sender.clone(),
+                        subject: subject.clone(),
+                        category: category.clone(),
+                        queued_at: now,
+                        next_attempt: now,
+                        retry_secs: RETRY_SECS,
+                    });
                 }
             }
             _ => {}
         }
     }
+
+    /// `missed` events were overwritten before they were read. One may have been a failed sync, so
+    /// no account counts as synced until its next successful pass. A missed message reaches the
+    /// phone with its own next sync.
+    fn on_missed_events(&self, missed: u64) {
+        tracing::warn!(missed, "mail events were missed");
+        self.synced.lock().clear();
+    }
+
+    fn queue(&self, alert: Alert) {
+        let mut alerts = self.alerts.lock();
+        if alerts.len() >= MAX_WAITING_ALERTS {
+            tracing::warn!("a mail alert was dropped: too many wait for the relay");
+            alerts.pop_front();
+        }
+        alerts.push_back(alert);
+        self.queued.notify_one();
+    }
+
+    /// Sends the queued alerts, again until the relay accepts them. Never ends.
+    async fn deliver(&self) {
+        loop {
+            self.send_due(unix_now()).await;
+            let next = self.alerts.lock().iter().map(|a| a.next_attempt).min();
+            let due = async {
+                match next {
+                    Some(at) => {
+                        let wait = Duration::from_secs(at.saturating_sub(unix_now()));
+                        tokio::time::sleep(wait).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = due => {}
+                () = self.queued.notified() => {}
+            }
+        }
+    }
+
+    /// One attempt at every alert that is due at `now`, oldest first.
+    async fn send_due(&self, now: u64) {
+        self.alerts
+            .lock()
+            .retain(|alert| now.saturating_sub(alert.queued_at) < MAX_ALERT_AGE_SECS);
+        while let Some(alert) = self.next_due(now) {
+            let posted = self.send(&alert).await;
+            self.settle(&alert.id, posted, now);
+        }
+    }
+
+    fn next_due(&self, now: u64) -> Option<Alert> {
+        let alerts = self.alerts.lock();
+        alerts.iter().find(|a| a.next_attempt <= now).cloned()
+    }
+
+    async fn send(&self, alert: &Alert) -> Posted {
+        // The phone may have revoked this computer while the alert waited.
+        if !self.phones.paired(&alert.watch.device_id)
+            || !self.watches().await.contains(&alert.watch)
+        {
+            return Posted::Refused;
+        }
+        let (phones, sealed) = (Arc::clone(&self.phones), alert.clone());
+        let envelope = ferryx_foundation::blocking::run_blocking(move || {
+            let Some((key, seq)) = phones.seal_key(&sealed.watch.device_id) else {
+                return Err(IpcError::internal("the phone has no seal key"));
+            };
+            seal(&sealed, &key, seq)
+                .and_then(|e| serde_json::to_string(&e).map_err(|e| e.to_string()))
+                .map_err(IpcError::internal)
+        })
+        .await;
+        match envelope {
+            Ok(envelope) => self.post(&alert.watch, "signal", Some(envelope)).await,
+            Err(error) => {
+                tracing::warn!("a mail alert was not sealed: {}", error.message);
+                Posted::Refused
+            }
+        }
+    }
+
+    fn settle(&self, id: &str, posted: Posted, now: u64) {
+        let mut alerts = self.alerts.lock();
+        // Gone when newer alerts took its place during the attempt.
+        let Some(index) = alerts.iter().position(|alert| alert.id == id) else {
+            return;
+        };
+        if posted == Posted::Retry {
+            let alert = &mut alerts[index];
+            alert.next_attempt = now + alert.retry_secs;
+            alert.retry_secs = (alert.retry_secs * 2).min(MAX_RETRY_SECS);
+        } else {
+            alerts.remove(index);
+        }
+    }
 }
 
-async fn next_event(events: &mut Option<broadcast::Receiver<MailEvent>>) -> Option<MailEvent> {
-    let Some(receiver) = events else {
-        return std::future::pending().await;
-    };
-    loop {
-        match receiver.recv().await {
-            Ok(event) => return Some(event),
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return None,
-        }
+async fn next_event(
+    events: &mut Option<broadcast::Receiver<MailEvent>>,
+) -> Result<MailEvent, RecvError> {
+    match events {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -416,12 +541,56 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Runs for the life of the gateway. The mail store is opened only once a phone selected this
-/// computer.
+/// Reads the mail events and, every minute and after a change of the selections, hands this
+/// computer's accounts to the check-ins. Ends with the gateway. The mail store is opened only
+/// once a phone selected this computer.
+async fn follow(
+    state: &Weak<RemoteGatewayState>,
+    watcher: &Watcher,
+    accounts: &watch::Sender<HashSet<String>>,
+) {
+    let mut events = None;
+    let mut ticker = tokio::time::interval(TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while state.strong_count() > 0 {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = changed().notified() => {}
+            event = next_event(&mut events) => {
+                match event {
+                    Ok(event) => watcher.on_event(event, unix_now()).await,
+                    Err(RecvError::Lagged(missed)) => watcher.on_missed_events(missed),
+                    Err(RecvError::Closed) => events = None,
+                }
+                continue;
+            }
+        }
+        if watcher.watches().await.is_empty() {
+            continue;
+        }
+        match mail_gateway_service().accounts().await {
+            Ok(found) => {
+                if events.is_none() {
+                    events = mail_gateway_service()
+                        .ensure_open()
+                        .await
+                        .ok()
+                        .map(|sender| sender.subscribe());
+                }
+                accounts.send_replace(found.into_iter().map(|(id, _)| id).collect());
+            }
+            Err(error) => {
+                tracing::warn!(code = ?error.code, "mail watching waits for the mail store")
+            }
+        }
+    }
+}
+
+/// Runs for the life of the gateway.
 pub fn spawn(state: &Arc<RemoteGatewayState>) -> Option<tokio::task::JoinHandle<()>> {
     let path = store_path(state)?;
     let phones = Arc::new(Gateway(Arc::downgrade(state)));
-    let mut watcher = match Watcher::new(path, phones) {
+    let watcher = match Watcher::new(path, phones) {
         Ok(watcher) => watcher,
         Err(error) => {
             tracing::warn!("mail watching is unavailable: {error}");
@@ -430,40 +599,18 @@ pub fn spawn(state: &Arc<RemoteGatewayState>) -> Option<tokio::task::JoinHandle<
     };
     let state = Arc::downgrade(state);
     Some(ferryx_foundation::task::spawn(async move {
-        let mut events = None;
-        let mut ticker = tokio::time::interval(TICK);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while state.strong_count() > 0 {
-            tokio::select! {
-                _ = ticker.tick() => {}
-                _ = changed().notified() => {}
-                event = next_event(&mut events) => {
-                    match event {
-                        Some(event) => watcher.on_event(event, unix_now()).await,
-                        None => events = None,
-                    }
-                    continue;
-                }
+        let (accounts, mut due) = watch::channel(HashSet::new());
+        let check_ins = async {
+            while due.changed().await.is_ok() {
+                let accounts = due.borrow_and_update().clone();
+                watcher.tick(unix_now(), &accounts).await;
             }
-            if watcher.watches().await.is_empty() {
-                continue;
-            }
-            match mail_gateway_service().accounts().await {
-                Ok(accounts) => {
-                    if events.is_none() {
-                        events = mail_gateway_service()
-                            .ensure_open()
-                            .await
-                            .ok()
-                            .map(|sender| sender.subscribe());
-                    }
-                    let ids = accounts.into_iter().map(|(id, _)| id).collect();
-                    watcher.tick(unix_now(), &ids).await;
-                }
-                Err(error) => {
-                    tracing::warn!(code = ?error.code, "mail watching waits for the mail store")
-                }
-            }
+        };
+        // Side by side, so a slow or unreachable relay never holds up the event receiver.
+        tokio::select! {
+            () = follow(&state, &watcher, &accounts) => {}
+            () = check_ins => {}
+            () = watcher.deliver() => {}
         }
     }))
 }

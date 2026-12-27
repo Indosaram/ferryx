@@ -470,15 +470,21 @@ export function installMailAttachmentBridge(mobileRoot, genRoot) {
 
 /**
  * Writes the release network policy (cleartext only to 127.0.0.1) and a debug override that keeps
- * the cleartext dev server reachable. Throws when the template stops being loopback-only.
+ * the cleartext dev server reachable. Throws when the template stops being loopback-only, or lets
+ * a user-installed CA into a domain it lists.
  */
 export function installNetworkSecurityConfig(mobileRoot, genRoot) {
   const source = readFileSync(path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE), "utf8");
-  const domains = [...source.matchAll(/<domain(?:\s[^>]*)?>([^<]*)<\/domain>/g)].map(match => match[1].trim());
+  const domains = [...source.matchAll(/<domain-config([^>]*)>([\s\S]*?)<\/domain-config>/g)].map(([, attributes, body]) => ({
+    pinned: attributes.includes('cleartextTrafficPermitted="false"')
+      && /<trust-anchors>\s*<certificates src="system"\s*\/>\s*<\/trust-anchors>/.test(body),
+    names: [...body.matchAll(/<domain(?:\s[^>]*)?>([^<]*)<\/domain>/g)].map(match => match[1].trim()),
+  }));
+  const loopback = domains.filter(({ pinned }) => !pinned).flatMap(({ names }) => names);
   if (
     !/<base-config cleartextTrafficPermitted="false">\s*<trust-anchors>\s*<certificates src="system"\s*\/>\s*<certificates src="user"\s*\/>\s*<\/trust-anchors>\s*<\/base-config>/.test(source)
-    || domains.length !== 1
-    || domains[0] !== "127.0.0.1"
+    || loopback.length !== 1
+    || loopback[0] !== "127.0.0.1"
   ) {
     throw new Error("android patch anchor missing: loopback-only network_security_config template");
   }
