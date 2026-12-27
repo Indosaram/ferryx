@@ -3,7 +3,7 @@
 //! When the user clicks a delivered OS notification, the platform callback runs
 //! on an arbitrary thread (a background GCD queue on macOS, a dedicated waiter
 //! thread/task on Windows/Linux). That thread cannot touch the WebView, so it
-//! validates the canonical [`ferryx_notify::NavigationTarget`] and hands it to
+//! validates the canonical [`crate::NavigationTarget`] and hands it to
 //! [`NotificationActivations`], which forwards immediately to the installed wake
 //! sink (`DesktopNotificationActor::handle_os_click`) or buffers early clicks
 //! until the sink is installed at app setup.
@@ -182,7 +182,7 @@ pub fn route_activation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_notify::SystemNoticeKind;
+    use crate::SystemNoticeKind;
 
     fn session_target(session: &str) -> NavigationTarget {
         NavigationTarget::Session {
