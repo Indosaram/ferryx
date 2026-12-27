@@ -6973,10 +6973,9 @@ mod tests {
             let made = std::process::Command::new("mkfifo").arg(path).status();
             assert!(made.unwrap().success());
         }
-        let mut started = tokio::net::unix::pipe::OpenOptions::new()
-            .read_write(true)
-            .open_receiver(&up)
-            .unwrap();
+        // Opened for both directions, so neither side waits for the other to open it.
+        let both = std::fs::OpenOptions::new().read(true).write(true).open(&up);
+        let mut started = tokio::net::unix::pipe::Receiver::from_file(both.unwrap()).unwrap();
         let (up, never) = (up.display(), never.display());
         let script = format!("echo up > '{up}'; read line < '{never}'");
         let payload = serde_json::json!({"command": script, "no_agent": true});

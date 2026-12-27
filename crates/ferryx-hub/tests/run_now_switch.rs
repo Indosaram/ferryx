@@ -20,10 +20,11 @@ fn fifo(path: &Path) {
 }
 
 /// Opened for both directions, so neither side waits for the other to open it.
-fn open_fifo(path: &Path) -> tokio::net::unix::pipe::Receiver {
-    tokio::net::unix::pipe::OpenOptions::new()
-        .read_write(true)
-        .open_receiver(path)
+fn open_fifo(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
         .unwrap()
 }
 
@@ -65,7 +66,9 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
     });
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let mut started = BufReader::new(open_fifo(&started));
+        let mut started = BufReader::new(
+            tokio::net::unix::pipe::Receiver::from_file(open_fifo(&started)).unwrap(),
+        );
         set_active_bot(bots[0].clone());
         let pool = ferryx_hub::storage::memory().await.unwrap();
         sqlx::query(
@@ -110,10 +113,7 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         schedule::settle_ended_runs(&pool).await.unwrap();
         set_active_bot(bots[1].clone());
         // A script that is still there goes on to the model step now.
-        let mut release = tokio::net::unix::pipe::OpenOptions::new()
-            .read_write(true)
-            .open_sender(&go)
-            .unwrap();
+        let mut release = tokio::net::unix::pipe::Sender::from_file(open_fifo(&go)).unwrap();
         release.write_all(b"go\n").await.unwrap();
 
         let mut answer = String::new();
