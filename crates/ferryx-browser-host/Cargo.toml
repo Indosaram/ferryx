@@ -97,3 +97,7 @@ ferryx-vault = { path = "../ferryx-vault", features = ["test-support"] }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1.53", features = ["test-util"] }
+
+[[test]]
+name = "vault_browser_fill_proxy"
+required-features = ["test-support"]

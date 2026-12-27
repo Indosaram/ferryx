@@ -153,6 +153,7 @@ ferryx-browser = { path = "../ferryx-browser", features = ["test-support"] }
 ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-support"] }
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+ferryx-hub = { path = "../ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
 ferryx-hub-runtime = { path = "../ferryx-hub-runtime", features = ["test-support"] }
 ferryx-native-vt = { path = "../ferryx-native-vt", features = ["test-support"] }
 ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
@@ -181,3 +182,13 @@ regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1.53", features = ["test-util"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[[test]]
+name = "hub_runtime_daemon"
+path = "tests/hub_runtime_daemon/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "paired_and_agent_daemon"
+path = "tests/paired_and_agent_daemon/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]

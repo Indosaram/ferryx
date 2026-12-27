@@ -7,6 +7,3 @@ pub use ferryx_remote_core::origin;
 pub use ferryx_remote_core::peer_record;
 pub use ferryx_remote_core::relay_routes;
 pub use ferryx_remote_core::supervisor_lease;
-
-#[cfg(test)]
-mod onboarding_client_tests;

@@ -22,7 +22,3 @@ use {
     std::sync::Arc,
     std::time::Duration,
 };
-
-#[cfg(test)]
-#[path = "chat_tokens_tests.rs"]
-pub(crate) mod tests;

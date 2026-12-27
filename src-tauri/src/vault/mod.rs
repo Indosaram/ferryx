@@ -5,8 +5,6 @@
 //! handler, the `ipc::browser_cli`-backed `GuiBrowserFillProxy` adapter, the process-local test
 //! guard `broker_starts_in_this_process`, and the `DaemonServer`/`remote::server` integration tests.
 
-#[cfg(all(test, unix))]
-mod broker_handover_tests;
 #[cfg(feature = "desktop")]
 pub mod browser_fill_handler;
 pub mod browser_fill_proxy;

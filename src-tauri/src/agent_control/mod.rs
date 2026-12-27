@@ -28,5 +28,3 @@ pub mod fence;
 pub use ferryx_remote_gateway::agent_control::outcome;
 pub mod pending_input;
 
-#[cfg(test)]
-mod status_projection_invariants_tests;

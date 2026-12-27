@@ -13,11 +13,3 @@ use {
     std::time::Duration,
     tokio::net::{UnixListener, UnixStream},
 };
-
-#[cfg(all(test, unix))]
-#[path = "../paired_host/process_tests.rs"]
-mod paired_host_process_tests;
-
-#[cfg(all(test, unix))]
-#[path = "../paired_host/native_operation_tests.rs"]
-mod paired_host_operation_tests;

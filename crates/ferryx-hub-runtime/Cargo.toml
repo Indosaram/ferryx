@@ -103,6 +103,7 @@ zip = { version = "4.6", default-features = false, features = ["deflate"] }
 libc = "0.2"
 
 [dev-dependencies]
+ferryx-account = { path = "../ferryx-account", features = ["test-support"] }
 ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
 ferryx-browser = { path = "../ferryx-browser", features = ["test-support"] }
 ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-support"] }
@@ -126,3 +127,7 @@ blake2 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
 tokio = { version = "1.53", features = ["test-util"] }
+
+[[test]]
+name = "hub_runtime_core_suites"
+required-features = ["test-support"]
