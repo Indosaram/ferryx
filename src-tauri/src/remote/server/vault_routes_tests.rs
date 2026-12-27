@@ -415,7 +415,8 @@ async fn vault_use_run_reply_carries_only_sealed_value_never_plain() {
         "method": "use.run",
         "params": {
             "item": item_id,
-            "program": std::env::current_exe().unwrap(),
+            // The real client sends a canonical path, which the lease signer requires.
+            "program": std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
             "program_sha256": vec![7u8; 32],
             "args": ["ok"],
             "env": "TEST_SECRET"
