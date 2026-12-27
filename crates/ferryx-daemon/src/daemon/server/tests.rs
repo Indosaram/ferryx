@@ -2048,6 +2048,25 @@ async fn daemon_delta_emits_turn_duration_stale_ack_preserves_push_and_legacy_fo
         &ack_sid,
     )
     .to_string();
+    // Both transitions relay a panel frame that takes the session out of the decision gate. The
+    // relay emits the frame and then applies it under the session's frame order, so replaying
+    // each one returns only once the relay is done with the gate.
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut buf = String::new();
+                let n = reader.read_line(&mut buf).await.unwrap();
+                assert!(n > 0, "stream closed unexpectedly");
+                let ev: DaemonRemoteEvent = serde_json::from_str(buf.trim()).unwrap();
+                if ev.payload["type"] == "panel.session" && ev.payload["sessionRef"] == local_ref {
+                    return ev.payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the panel frame");
+        server.remote_state.handle_panel_frame(&frame).await;
+    }
     let t0 = std::time::Instant::now();
     // First admit opens the 30s batch window; second admit holds `local_ref`.
     server
