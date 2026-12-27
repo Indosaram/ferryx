@@ -43,7 +43,7 @@
             .await
             .unwrap();
         assert!(shown.contains("\"awayEnabled\": false"), "{shown}");
-        assert!(!ferryx_hub_engine::secretary::store::settings(&pool).await.away_enabled);
+        assert!(!ferryx_hub_engine::secretary::settings(&pool).await.away_enabled);
         assert_eq!(
             run(&pool, Command::Jobs { all: false }, no_calendar)
                 .await

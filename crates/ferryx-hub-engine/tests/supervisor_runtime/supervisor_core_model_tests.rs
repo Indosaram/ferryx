@@ -1,5 +1,6 @@
     use std::sync::Mutex;
 
+    use ferryx_hub_core::error::Result;
     use ferryx_hub_engine::supervisor::core_agent::{CoreStatus, TurnReply, TurnRequest};
     use ferryx_hub_engine::supervisor::scope::ConversationScope;
     use ferryx_hub_engine::supervisor::core_model::*;

@@ -1243,7 +1243,6 @@ async fn ssh_reconnect_safety_web_raw_gap_order() {
     server.stop().await;
 }
 
-#[cfg(feature = "native-terminal")]
 #[tokio::test]
 async fn ssh_reconnect_safety_web_grid_gap_order() {
     let backend = SocketBackend::new(None);
@@ -1418,7 +1417,6 @@ async fn ssh_reconnect_safety_web_raw_status_input_probe() {
     ssh_input_probe("/api/v1/terminal/session").await;
 }
 
-#[cfg(feature = "native-terminal")]
 #[tokio::test]
 async fn ssh_reconnect_safety_web_grid_status_input_probe() {
     ssh_input_probe("/api/v1/terminal/session?render=grid").await;
@@ -1846,7 +1844,6 @@ async fn a_new_prompt_on_the_agent_bus_pushes_one_prompt_changed_frame() {
 async fn revoke_closes_all_raw_sockets_only_for_that_device() {
     revocation_closes_device_sockets("/api/v1/terminal/session").await;
 }
-#[cfg(feature = "native-terminal")]
 #[tokio::test]
 async fn revoke_closes_all_grid_sockets_only_for_that_device() {
     revocation_closes_device_sockets("/api/v1/terminal/session?render=grid").await;
@@ -1883,7 +1880,6 @@ async fn revocation_cancels_pending_input(path: &str) {
 async fn revoke_cancels_pending_raw_input() {
     revocation_cancels_pending_input("/api/v1/terminal/session").await;
 }
-#[cfg(feature = "native-terminal")]
 #[tokio::test]
 async fn revoke_cancels_pending_grid_input() {
     revocation_cancels_pending_input("/api/v1/terminal/session?render=grid").await;
@@ -1921,7 +1917,6 @@ async fn revocation_during_attachment(path: &str) {
 async fn revoke_during_raw_attachment_prevents_upgrade() {
     revocation_during_attachment("/api/v1/terminal/session").await;
 }
-#[cfg(feature = "native-terminal")]
 #[tokio::test]
 async fn revoke_during_grid_attachment_prevents_upgrade() {
     revocation_during_attachment("/api/v1/terminal/session?render=grid").await;
@@ -1975,7 +1970,6 @@ async fn revoke_before_event_upgrade_is_not_lost() {
 async fn revoke_before_raw_upgrade_is_not_lost() {
     revocation_before_upgrade_callback("/api/v1/terminal/session").await;
 }
-#[cfg(feature = "native-terminal")]
 #[tokio::test]
 async fn revoke_before_grid_upgrade_is_not_lost() {
     revocation_before_upgrade_callback("/api/v1/terminal/session?render=grid").await;
@@ -2061,7 +2055,6 @@ async fn raw_socket_outcome_acknowledgement_requires_control() {
     );
 }
 
-#[cfg(feature = "native-terminal")]
 #[tokio::test]
 async fn grid_socket_outcome_acknowledgement_requires_control() {
     let path = "/api/v1/terminal/session?render=grid";

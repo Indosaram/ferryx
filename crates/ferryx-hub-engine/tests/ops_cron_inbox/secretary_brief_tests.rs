@@ -1,3 +1,4 @@
+    use ferryx_hub_core::error::Result;
     use ferryx_hub_engine::secretary::brief::*;
     use chrono::DateTime;
     use chrono::TimeDelta;

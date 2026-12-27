@@ -373,10 +373,7 @@ async fn closing_a_tab_the_headless_browser_does_not_own_is_not_found() {
 /// (`headless_osr`, which `cef_engine::read_events` feeds from each `osr-buffer` and `osr-frame`
 /// line), and a viewer subscribed on the tab's browser socket receives that page as a
 /// screencast frame. A frame that never reaches the socket fails here.
-#[cfg(all(
-    feature = "desktop",
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn an_off_screen_frame_reaches_a_subscribed_viewer_socket() {
     use crate::browser::cef_engine::headless_osr;

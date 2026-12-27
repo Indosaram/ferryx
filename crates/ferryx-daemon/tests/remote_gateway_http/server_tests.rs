@@ -160,9 +160,6 @@ async fn r3_http_boundary_contract() {
         std::panic::resume_unwind(panic);
     }
 }
-#[cfg(not(feature = "native-terminal"))]
-use std::time::Duration;
-
 #[test]
 fn a03_forged_exchange_fields_cannot_upgrade_mirror_authority() {
     let auth = crate::remote::auth::AuthManager::new();

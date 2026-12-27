@@ -97,6 +97,7 @@ impl AgentHost for FakeHost {
 }
 
 struct Fixture {
+    runtime: Arc<SupervisorRuntime>,
     pool: SqlitePool,
     host: Arc<FakeHost>,
     queue: RunQueue,
@@ -132,7 +133,7 @@ async fn fixture() -> Fixture {
     queue.ended = Some(ended_tx);
     let dispatcher = Dispatcher::new(
         pool.clone(),
-        runtime,
+        Arc::clone(&runtime),
         Arc::new(RecordingControl::observing()),
         Arc::new(FixedLauncher::new("never-launched")),
         LOCAL_HOST_ID,
@@ -140,6 +141,7 @@ async fn fixture() -> Fixture {
     .with_run_queue(queue.clone());
     Fixture {
         pool,
+        runtime,
         host,
         queue,
         dispatcher,
@@ -151,7 +153,7 @@ async fn fixture() -> Fixture {
 
 /// Drains one goal into a run that reported `thread`, once the queue recorded the start.
 async fn start(f: &mut Fixture, thread: &str) -> (RunRequest, mpsc::Sender<RunEvent>) {
-    let mut changes = f.queue.runtime.changes().subscribe();
+    let mut changes = f.runtime.changes().subscribe();
     f.dispatcher.drain().await;
     let (request, events) = next(&mut f.runs).await;
     events
@@ -191,7 +193,7 @@ async fn until(
 async fn correct(f: &Fixture, goal: &str) {
     let revision = goal_of(&f.pool, goal).await.unwrap().unwrap().revision;
     let mut tx = f.pool.begin_write().await.unwrap();
-    let revised = ferryx_hub_engine::supervisor::revise_goal_in(&mut tx, &f.queue.runtime, goal, revision)
+    let revised = ferryx_hub_engine::supervisor::revise_goal_in(&mut tx, &f.runtime, goal, revision)
         .await
         .unwrap();
     sqlx::query(
@@ -207,7 +209,7 @@ async fn correct(f: &Fixture, goal: &str) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    f.queue.runtime.changes().announce(goal);
+    f.runtime.changes().announce(goal);
 }
 
 async fn admit(pool: &SqlitePool, message_id: &str) -> String {
@@ -411,7 +413,7 @@ async fn a_restart_stops_the_live_run_before_queueing_the_goal_again() {
     let goal = admit(&f.pool, "m-1").await;
     f.dispatcher.drain().await;
     let (_, events) = next(&mut f.runs).await;
-    let mut changes = f.queue.runtime.changes().subscribe();
+    let mut changes = f.runtime.changes().subscribe();
     events
         .send(RunEvent::Started {
             thread: "thread-1".into(),
@@ -479,7 +481,7 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
 }
 
 async fn ask(f: &mut Fixture, goal: &str, events: &mpsc::Sender<RunEvent>) -> String {
-    let mut changes = f.queue.runtime.changes().subscribe();
+    let mut changes = f.runtime.changes().subscribe();
     events
         .send(RunEvent::NeedsAnswer {
             request_id: "q-1".into(),
@@ -534,7 +536,7 @@ async fn a_command_of_a_run_waits_for_the_owner_and_is_refused_when_the_run_ends
         tokio::spawn(async move { queue.ask_command(&goal, &run, "git push origin x").await })
     };
 
-    let mut changes = f.queue.runtime.changes().subscribe();
+    let mut changes = f.runtime.changes().subscribe();
     let asked = ask(f.queue.clone());
     until(&f.pool, &mut changes, asking, &goal).await;
     let code: String = sqlx::query_scalar(

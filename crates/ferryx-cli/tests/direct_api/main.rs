@@ -93,8 +93,9 @@ pub mod worktree {
 }
 pub mod paired_host {
     pub use ferryx_paired_host::{
-        direct, direct_connect, direct_metrics, direct_route, direct_trust, direct_wire,
+        direct, direct_connect, direct_metrics, direct_route, direct_wire,
     };
+    pub use ferryx_paired_host_runtime::direct_trust;
 }
 
 use crate::paired_host::direct::{generate_ephemeral_cert, DirectConnectionAnswer, NatClass};

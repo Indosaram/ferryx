@@ -3,6 +3,7 @@
 //! (`PanelPublisher`) are recorded fakes; nothing here waits on time.
 use std::sync::Mutex;
 
+use ferryx_hub_core::error::Result;
 use ferryx_hub_engine::supervisor::autonomy::*;
 use ferryx_hub_engine::supervisor::panel_contract::ActionEntry;
 use ferryx_hub_engine::supervisor::panel_contract::ActionKind;

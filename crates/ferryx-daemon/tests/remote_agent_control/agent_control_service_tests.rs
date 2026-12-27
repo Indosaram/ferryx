@@ -12,7 +12,7 @@ use crate::remote::reference_chat::types::ReferencePromptAnswer;
 fn a_multi_select_card_has_no_desktop_view_and_a_single_choice_card_does() {
     let multi = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question-tabs-multiselect.screen"),
+            include_str!("../../../ferryx-remote-chat/src/fixtures/claude/prompt/question-tabs-multiselect.screen"),
         )
         .expect("the multi-select fixture is a card");
     assert!(multi.multi_select);
@@ -21,7 +21,7 @@ fn a_multi_select_card_has_no_desktop_view_and_a_single_choice_card_does() {
     let single = reference_prompts::detect_reference_prompt(
         "claude",
         include_str!(
-            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+            "../../../ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
         ),
     )
     .expect("the question fixture is a card");
@@ -1704,7 +1704,7 @@ fn golden_screens() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
             (
                 $name,
                 include_str!(concat!(
-                    "../../../crates/ferryx-agent-detect/src/fixtures/screens/",
+                    "../../../ferryx-agent-detect/src/fixtures/screens/",
                     $name,
                     ".screen"
                 )),
@@ -1827,7 +1827,7 @@ fn reason_screen_line_matches_the_reviewed_line_of_every_agent_fixture() {
     let golden = golden_screens();
     let on_disk = std::fs::read_dir(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../crates/ferryx-agent-detect/src/fixtures/screens"
+        "/../ferryx-agent-detect/src/fixtures/screens"
     ))
     .expect("the fixture directory")
     .flat_map(|agent| std::fs::read_dir(agent.expect("an agent dir").path()).expect("its screens"))
@@ -2032,7 +2032,7 @@ async fn a_mutation_path_observation_never_reads_the_history_store() {
 }
 
 const CLAUDE_APPROVAL: &str = include_str!(
-    "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    "../../../ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
 );
 /// A finished Claude turn that fits the 100x30 test pane whole: user echo, reply, timing line,
 /// input box and footer.
@@ -3561,7 +3561,7 @@ async fn events_and_wait_replay_a_gap_and_a_matching_reading() {
 }
 
 const CODEX_APPROVAL: &str =
-    include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/approval-command.txt");
+    include_str!("../../../ferryx-remote-chat/src/fixtures/codex/approval-command.txt");
 
 /// A Slack approval click answers the card that is on the pane. The click carries the
 /// prompt id and the screen revision the owner saw, and the answer goes through the
@@ -3613,7 +3613,7 @@ async fn a_slack_approval_answers_a_claude_card_and_a_codex_card() {
 }
 
 const CODEX_MENU: &str =
-    include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
+    include_str!("../../../ferryx-remote-chat/src/fixtures/codex/menu.txt");
 
 async fn desktop_prompt(
     state: &Arc<RemoteGatewayState>,
@@ -4274,7 +4274,7 @@ async fn agent_prompt_answer_with_the_current_revision_writes_the_option_key() {
 }
 
 const CLAUDE_QUESTION: &str =
-    include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen");
+    include_str!("../../../ferryx-remote-chat/src/fixtures/claude/prompt/question.screen");
 
 /// Answer the claude question card, which takes typed text on its "Type something." row,
 /// with `text`. Each call is its own pane, so the single-use ledger never decides it.

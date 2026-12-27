@@ -1,181 +1,242 @@
+//! Crate-root names the moved tests resolve through `crate::`, mirroring the facades `ferryx_lib`
+//! gave them when they were inline. Every `remote_*` target uses its own subset.
 #![allow(unused_imports, dead_code)]
 
-pub mod hermetic_home {
-    use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
+/// Every test runs under a throwaway home and, on macOS, a raised descriptor limit.
+#[path = "../support/hermetic_home.rs"]
+pub mod hermetic_home;
 
-    pub const ISOLATED_HOME_ENV: &str = "FERRYX_TEST_HOME";
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-
-    extern "C" fn isolate_home() {
-        if std::env::var_os(ISOLATED_HOME_ENV).is_some() {
-            return;
-        }
-        let started = std::time::UNIX_EPOCH
-            .elapsed()
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let home = std::env::temp_dir().join(format!(
-            "ferryx-daemon-remote-test-home-{}-{started}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir(&home);
-        let real = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-        for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
-            if let (None, Some(real)) = (std::env::var_os(key), real.as_ref()) {
-                std::env::set_var(key, PathBuf::from(real).join(dir));
-            }
-        }
-        for key in [
-            "FERRYX_DATA_DIR",
-            "FERRYX_SESSION_DIR",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-        ] {
-            std::env::remove_var(key);
-        }
-        let value = OsString::from(&home);
-        std::env::set_var("HOME", &value);
-        if cfg!(windows) {
-            for key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
-                std::env::set_var(key, &value);
-            }
-            for dir in ["Roaming", "Local"] {
-                let _ = std::fs::create_dir_all(home.join("AppData").join(dir));
-            }
-        }
-        std::env::set_var(ISOLATED_HOME_ENV, &value);
-        let _ = HOME.set(home);
-        unsafe { libc::atexit(remove_home) };
-    }
-
-    extern "C" fn remove_home() {
-        if let Some(home) = HOME.get() {
-            let _ = std::fs::remove_dir_all(home);
-        }
-    }
-
-    #[used]
-    #[cfg_attr(target_os = "linux", link_section = ".init_array")]
-    #[cfg_attr(
-        target_os = "macos",
-        link_section = "__DATA,__mod_init_func,mod_init_funcs"
-    )]
-    #[cfg_attr(windows, link_section = ".CRT$XCU")]
-    static ISOLATE_HOME: extern "C" fn() = isolate_home;
-}
-
-#[cfg(target_os = "macos")]
-pub mod test_descriptor_limit {
-    extern "C" fn raise_on_start() {
-        ferryx_foundation::fd_limit::raise_file_descriptor_limit();
-    }
-
-    #[used]
-    #[link_section = "__DATA,__mod_init_func,mod_init_funcs"]
-    static RAISE_ON_START: extern "C" fn() = raise_on_start;
-}
-
-#[path = "../../../src-tauri/tests/support/machine_input_fixture.rs"]
+#[path = "../../../../src-tauri/tests/support/machine_input_fixture.rs"]
 pub mod machine_input_fixture;
+
+#[path = "../../../../src-tauri/src/paired_host/test_e2e_relay.rs"]
+pub mod test_e2e_relay;
+// `test_e2e_relay` reaches its `paired_host` siblings through `super::`.
+use ferryx_paired_host_runtime::{inventory, secure_http, service};
 
 pub mod test_support {
     #[cfg(unix)]
-    pub fn stale_unix_socket(path: &std::path::Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    pub use ferryx_foundation::private_file::file_modes_are_enforced;
+
+    /// A menu as an agent's TUI redraws it while arrow keys move its highlight: entry `k` is `screen`
+    /// with its `marker` moved `k + 1` rows down `rows`, the drawn labels of its options in order.
+    /// `screen` must draw the marker, one column wide, on `rows[0]`.
+    pub fn highlight_moved_down(screen: &str, marker: char, rows: &[&str]) -> Vec<String> {
+        let blank = "  ";
+        let mut frame = screen.to_string();
+        rows.windows(2)
+            .map(|pair| {
+                let (from, to) = (pair[0], pair[1]);
+                let left = frame.replacen(&format!("{marker} {from}"), &format!("{blank}{from}"), 1);
+                assert_ne!(left, frame, "the highlight is drawn on {from:?}");
+                let landed = left.replacen(&format!("{blank}{to}"), &format!("{marker} {to}"), 1);
+                assert_ne!(landed, left, "the row {to:?} is drawn unhighlighted");
+                frame = landed;
+                frame.clone()
+            })
+            .collect()
+    }
+
+    /// The screen a pane shows once `writes` reached it: each Down moves the highlight one frame on,
+    /// each Up one back, within the frames `moved` draws (see [highlight_moved_down]).
+    pub fn screen_after_moves(screen: &[u8], moved: &[Vec<u8>], writes: &[Vec<u8>]) -> Vec<u8> {
+        let row = writes
+            .iter()
+            .fold(0usize, |row, write| match write.as_slice() {
+                b"\x1b[B" => (row + 1).min(moved.len()),
+                b"\x1b[A" => row.saturating_sub(1),
+                _ => row,
+            });
+        row.checked_sub(1)
+            .map_or_else(|| screen.to_vec(), |index| moved[index].clone())
+    }
+
+    /// The hub sequence a fake pane's history ends at once `writes` reached it. A live pane's output
+    /// advances its sequence every time it redraws for a key, and the reference screen cache trusts an
+    /// unchanged sequence to mean an unchanged screen, so a fake that redraws must advance it too.
+    pub fn pane_end_sequence(writes: &[Vec<u8>]) -> u64 {
+        1 + writes.len() as u64
+    }
+
+    /// Removes a fixture root. A dropped owner's background writers can still add a file while the
+    /// tree is being removed, so a directory found non-empty again is removed again, for up to 10 s.
+    pub fn remove_root(root: tempfile::TempDir) -> std::io::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match std::fs::remove_dir_all(root.path()) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                result => return result,
+            }
         }
-        let _ = std::fs::remove_file(path);
-        let _listener = std::os::unix::net::UnixListener::bind(path).expect("bind unix socket");
-    }
-
-    pub fn remove_root(path: &std::path::Path) {
-        let _ = std::fs::remove_dir_all(path);
-    }
-
-    pub fn file_modes_are_enforced() -> bool {
-        cfg!(unix)
-    }
-
-    pub fn highlight_moved_down(before: &str, after: &str) -> bool {
-        before != after
-    }
-
-    pub fn screen_after_moves(screen: &str) -> &str {
-        screen
-    }
-
-    pub fn pane_end_sequence(seq: &[u8]) -> &[u8] {
-        seq
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct InspectHandshake {
-        pub ok: bool,
     }
 }
 
-pub mod daemon {
-    pub use ferryx_daemon::daemon::*;
+pub use ferryx_foundation::{scoped_contracts, util};
+pub use ferryx_remote_core::install_crypto_provider;
+pub use {ferryx_agent_detect as agent_detect, ferryx_dag as dag, ferryx_vault as vault};
+pub use ferryx_browser_host::browser;
+pub use ferryx_daemon::{daemon, terminal};
+pub use ferryx_hub_runtime::{hub_runtime, supervisor_checkpoint};
+pub use ferryx_reference_chat::agent_transcript;
+pub use ferryx_worktree as worktree;
+
+pub mod cli {
+    pub use ferryx_daemon::DAEMON_WORKER_STACK_BYTES;
 }
 
-pub mod remote {
-    pub use ferryx_daemon::remote::*;
-    pub use ferryx_remote_core::{attach_crypto, attach_identity, auth};
-    pub use ferryx_remote_direct as direct_api;
-    pub use ferryx_remote_direct::lease as direct_lease;
-    pub use ferryx_remote_push as push;
-    pub use ferryx_remote_relay_client as relay_client;
-    pub use ferryx_browser_host::backend as browser_backend;
-    pub use ferryx_reference_chat as reference_chat;
-}
-
-pub mod hub_runtime {
-    pub use ferryx_hub_runtime::*;
-}
-
-pub mod paired_host {
-    pub use ferryx_paired_host::*;
-    pub use ferryx_paired_host_runtime::*;
+pub mod account {
+    pub use ferryx_remote_core::{enroll_client, offer_sink};
 }
 
 pub mod agent_control {
     pub use ferryx_agent_control::*;
+    pub use ferryx_remote_gateway::agent_control::{outcome, pending_input};
+
+    pub mod delivery {
+        pub use ferryx_hub_runtime::agent_control_fence::supervisor_fence;
+        pub use ferryx_remote_gateway::agent_control::delivery::*;
+    }
+
+    pub mod fence {
+        pub use ferryx_agent_control::fence::*;
+        pub use ferryx_hub_runtime::agent_control_fence::{
+            admit_stamped, dispatcher_fence_gate, DaemonFencePush,
+        };
+    }
 }
 
-pub mod terminal {
-    pub use ferryx_terminal::*;
-    pub use ferryx_terminal_runtime::*;
-}
-
-pub mod worktree {
-    pub use ferryx_worktree::*;
+pub mod paired_host {
+    pub use super::test_e2e_relay;
+    pub use ferryx_paired_host::{
+        direct, direct_connect, direct_metrics, direct_route, direct_wire, local_route,
+        path_select, relay_mux, resume_link, route_view,
+    };
+    pub use ferryx_paired_host_runtime::{
+        account_reconcile, attach, client, direct_autotrust, direct_client, direct_trust,
+        file_read, file_tree, file_write, fleet_watcher, home_route, inventory, platform_view,
+        projects, reachability, secure_http, service, socket_forward, ssh_config, ssh_forward,
+        upload,
+    };
 }
 
 pub mod ssh {
-    pub use ferryx_ssh::*;
-}
-
-pub mod vault {
-    pub use ferryx_vault::*;
-}
-
-pub mod account {
-    pub use ferryx_account::*;
-}
-
-pub mod cli {
-    pub use ferryx_cli::*;
+    pub use ferryx_paired_host_runtime::daemon_route;
+    pub use ferryx_scope::ssh as helper_runtime;
+    #[cfg(windows)]
+    pub use ferryx_ssh::transport_windows;
+    pub use ferryx_ssh::{
+        bridge, browse, config, daemon_probe, direct, exec, helper_setup, manual, master,
+        mux_client, operations, password, projects, remote_hooks, resources, runtime, state_bridge,
+        tunnel, tunnel_store, worktree, SshAuthMethod, SshHost, SshHostSource,
+    };
+    #[cfg(unix)]
+    pub use ferryx_ssh::{socket_forward, transport_unix};
 }
 
 pub mod ipc {
     pub use ferryx_foundation::blocking::run_blocking;
     pub use ferryx_foundation::file_preview_text;
     pub use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-    pub use ferryx_paired_host_runtime::ssh_install;
     pub use ferryx_remote_gateway::remote_ipc::github_pr_write;
-    pub use ferryx_ssh::ipc_ssh;
-    pub use ferryx_worktree::ipc_worktree;
+
+    pub mod ssh {
+        pub use ferryx_ssh::ipc_ssh::*;
+    }
+
+    pub mod worktree {
+        pub use ferryx_worktree::ipc_worktree::worktree_response;
+    }
 }
 
-pub mod scoped_contracts {
-    pub use ferryx_foundation::scoped_contracts::*;
+pub mod remote {
+    pub use super::machine_input_fixture;
+    pub use super::server;
+    pub use ferryx_daemon::remote::*;
+    pub use ferryx_remote_core::push_seal;
+
+    /// A test WebSocket handshake callback that only inspects the request and accepts it.
+    pub struct InspectHandshake<F>(pub F);
+
+    impl<F> tokio_tungstenite::tungstenite::handshake::server::Callback for InspectHandshake<F>
+    where
+        F: FnOnce(&tokio_tungstenite::tungstenite::handshake::server::Request),
+    {
+        fn on_request(
+            self,
+            request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+            response: tokio_tungstenite::tungstenite::handshake::server::Response,
+        ) -> Result<
+            tokio_tungstenite::tungstenite::handshake::server::Response,
+            tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
+        > {
+            (self.0)(request);
+            Ok(response)
+        }
+    }
+}
+
+/// `remote::server` and the imports its inline test modules saw through `use super::*`.
+pub mod server {
+    pub use super::machine_input_fixture;
+    pub use ferryx_daemon::remote::server::*;
+
+    pub use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
+    pub use crate::remote::backend::{
+        RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend, RemoteSessionDetails,
+    };
+    pub use crate::remote::browser_admission::AdmissionController;
+    pub use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteBrowserError};
+    pub use crate::remote::browser_protocol::ServerMessage;
+    pub use crate::remote::browser_security::sanitize_public_string;
+    pub use crate::remote::browser_ws::BrowserWsSession;
+    pub use crate::remote::mirror::{GridSource, RemoteTerminalMirror, SharedGridMirror};
+    pub use crate::remote::protocol::RemoteGridFrame;
+    pub use crate::remote::protocol::{
+        ClientControlMessage, RemoteActiveDesktopSelection, RemoteCreateWorktreeRequest,
+        RemoteDeleteWorktreeRequest, RemoteEventMessage, RemoteProjectInfo,
+        RemoteSelectWorkspaceRequest, RemoteSelectionRequestPayload, RemoteTerminalSession,
+        RemoteTerminalTabInfo, RemoteWorkspaceState, RemoteWorktreeInfo,
+    };
+    pub use crate::remote::reference_chat::control as reference_control;
+    pub use crate::remote::reference_chat::files as reference_files;
+    pub use crate::remote::reference_chat::history as reference_history;
+    pub use crate::remote::reference_chat::input::{self as reference_input, ReferenceInputClock};
+    pub use crate::remote::reference_chat::payload as reference_payload;
+    pub use crate::remote::reference_chat::prompts as reference_prompts;
+    pub use crate::remote::reference_chat::screen_cache as reference_screen_cache;
+    pub use crate::remote::reference_chat::types as reference_types;
+    pub use crate::remote::reference_chat::watch as reference_watch;
+    pub use crate::remote::state::{
+        RemoteGatewayState, RemoteNetworkMode, REMOTE_ACTIVE_SELECTION_CHANGED_EVENT,
+    };
+    pub use crate::scoped_contracts::{
+        AttachmentReceipt, ScopeError, ScopeErrorCode, ATTACHMENT_MAX_FILE_BYTES,
+    };
+    pub use crate::terminal::{AttachmentSnapshot, OutputChunk, SessionAttachment, TerminalSignal};
+    pub use crate::worktree::{parse_host_scoped_session_id, CreateWorktreeOptions, WorktreeIdentity};
+    pub use axum::{
+        extract::{
+            rejection::QueryRejection,
+            ws::{Message, WebSocket, WebSocketUpgrade},
+            Path as AxumPath, Query, State,
+        },
+        http::{header, HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
+        routing::{delete, get, post},
+        Json, Router,
+    };
+    pub use futures_util::future::BoxFuture;
+    pub use futures_util::{SinkExt, StreamExt};
+    pub use serde::{Deserialize, Serialize};
+    pub use std::net::SocketAddr;
+    pub use std::path::{Path, PathBuf};
+    pub use std::sync::Arc;
+    pub use std::time::{Duration, Instant};
+    pub use tokio::sync::broadcast;
+    pub use tokio::sync::mpsc;
 }

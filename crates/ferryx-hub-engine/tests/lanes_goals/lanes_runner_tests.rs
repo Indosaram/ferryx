@@ -1,3 +1,4 @@
+    use ferryx_hub_core::error::Result;
     use ferryx_hub_engine::lanes::runner::*;
     use ferryx_hub_engine::lanes::guard::{BUILD_LANES_FULL, MAX_BUILD_LANES_KEY};
     use ferryx_hub_core::agent_control::AgentControl;

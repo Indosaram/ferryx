@@ -1,6 +1,6 @@
 //! Herdr reference-chat port. Core modules live in `ferryx-reference-chat` and `ferryx-remote-chat`;
 //! this module re-exports them at their canonical `crate::remote::reference_chat::*` paths and
-//! keeps the `RemoteGatewayState` prompt restart adapter and gateway HTTP `route_tests`.
+//! keeps the `RemoteGatewayState` prompt restart adapter and the desktop IPC route test.
 
 pub use ferryx_reference_chat::reference_chat::{
     control, files, history, history_delta, input, paired_forward, payload, screen, screen_cache,
@@ -19,7 +19,6 @@ pub use ferryx_remote_chat::{
 
 pub use types::*;
 
-/// Route-composition regression source for the reference-chat routes (plan task 13).
+/// The route test that needs the desktop IPC role change.
 #[cfg(test)]
-#[path = "route_tests.rs"]
 mod route_ipc_tests;

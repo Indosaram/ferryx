@@ -145,6 +145,7 @@ hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
 portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
 time = { version = "0.3", features = ["formatting", "macros"] }

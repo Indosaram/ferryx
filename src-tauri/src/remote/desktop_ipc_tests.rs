@@ -1,5 +1,10 @@
 // Extracted from remote/tests.rs: 4 desktop IPC lifecycle tests.
 use super::*;
+use crate::terminal::TerminalService;
+use crate::worktree::WorktreeIdentity;
+use std::sync::Arc;
+#[cfg(feature = "desktop")]
+use std::path::PathBuf;
 
 #[tokio::test]
 async fn test_desktop_ipc_active_selection_lifecycle() {
@@ -168,6 +173,7 @@ async fn test_remote_listener_persistence_and_startup_restoration_lifecycle() {
     );
 }
 
+#[cfg(feature = "desktop")]
 #[tokio::test]
 async fn test_gui_remote_forwarding_and_no_gui_gateway_ownership() {
     use tauri::Manager;
@@ -698,4 +704,94 @@ async fn test_workspace_state_agent_activity_and_worktree_attention_rollup() {
     assert!(!body.contains(dir.path().to_str().expect("utf8")));
 
     handle.stop();
+}
+
+async fn reqwest_like_health(url: &str) -> bool {
+    // simple TCP request
+    let parsed: std::net::SocketAddr = url
+        .trim_start_matches("http://")
+        .trim_end_matches("/api/v1/health")
+        .parse()
+        .unwrap();
+    if let Ok(mut stream) = tokio::net::TcpStream::connect(parsed).await {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let req = b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(req).await;
+        let mut buf = [0u8; 1024];
+        if let Ok(n) = stream.read(&mut buf).await {
+            let res = String::from_utf8_lossy(&buf[..n]);
+            return res.contains("200 OK") && res.contains(r#""status":"ok""#);
+        }
+    }
+    false
+}
+
+async fn http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("tcp connect");
+    let _ = stream.set_nodelay(true);
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        req.push_str("\r\n");
+        req.push_str(b);
+    } else {
+        req.push_str("\r\n");
+    }
+    stream.write_all(req.as_bytes()).await.expect("tcp write");
+    let mut resp_buf = Vec::new();
+    stream.read_to_end(&mut resp_buf).await.expect("tcp read");
+    let resp_str = String::from_utf8_lossy(&resp_buf).into_owned();
+    let status_code = resp_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = resp_str.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status_code, body)
+}
+
+#[cfg(feature = "desktop")]
+async fn setup_test_daemon_with_remote_paths(
+    config_path: Option<PathBuf>,
+    auth_path: Option<PathBuf>,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::daemon::client::DaemonClient>,
+    Arc<crate::daemon::server::DaemonServer>,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
+        config_path,
+        auth_path,
+    ));
+    let server_clone = Arc::clone(&server);
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let s = Arc::clone(&server_clone);
+            tokio::spawn(async move {
+                s.handle_client(stream).await;
+            });
+        }
+    });
+    let client = Arc::new(crate::daemon::client::DaemonClient::new_with_socket(
+        socket_path,
+    ));
+    (dir, client, server, server_task)
 }

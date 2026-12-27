@@ -1011,8 +1011,6 @@ async fn setup_test_daemon_with_remote_paths(
     (dir, client, server, server_task)
 }
 
-#[cfg(feature = "desktop")]
-
 #[tokio::test]
 async fn test_daemon_pairing_and_revocation_authority() {
     let dir = tempfile::TempDir::new().expect("tempdir");
