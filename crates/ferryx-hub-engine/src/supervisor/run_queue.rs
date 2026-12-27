@@ -656,12 +656,9 @@ impl RunQueue {
                 })?
         };
         let cwd = tree.unwrap_or(cwd);
-        let instruction = super::admission::for_send(
-            &self.pool,
-            &run.goal.lane_key,
-            &run.dispatch.instruction,
-        )
-        .await?;
+        let instruction =
+            super::admission::for_send(&self.pool, &run.goal.lane_key, &run.dispatch.instruction)
+                .await?;
         let mut prompt = super::admission::for_hub_run(&instruction);
         prompt.push_str(&self.merge_parts(&run.goal, &cwd).await?);
         if let Some(cause) = &run.cause {
