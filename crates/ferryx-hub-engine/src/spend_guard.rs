@@ -7,8 +7,10 @@
 //! an exhausted quota blocks the lane (or, without one, fences the harness). The owner's
 //! `resume` lifts the harness fences known where he says it, on whichever computer they stand
 //! ([`crate::supervisor::owner_decision`]); a take-over keeps the others ([`carry_fences`]). The
-//! events a standby keeps for the owner go to the holder ([`take_notice`]); what merely waits is
-//! told only where it waits, as long as it does ([`waits`]).
+//! owner is told of what never happens, a skipped run or a message without an answer, as an event,
+//! kept until it is delivered; those a standby keeps go to the holder ([`take_notice`]). What
+//! merely waits the holder tells as long as it does ([`waits`]); a standby hands over the jobs it
+//! holds as events ([`tell_job_held`]).
 //!
 //! Every decision is pure or a small idempotent database write; nothing here calls a model.
 use std::sync::OnceLock;
@@ -718,9 +720,9 @@ const NOTICE_POST_PREFIX: &str = "spend_notice_post:";
 /// Notice key prefix of what waits on this computer ([`waits`]): `wait:<what>:<day>`. Such a line
 /// is no event: it is never kept, only its post and, emptied, that it was told on that day.
 const WAIT_NOTICE: &str = "wait:";
-/// `hub_meta` key of the check that no core could do since the last one that was done: its day and
-/// why, with a space between.
-const MISSED_CHECK_KEY: &str = "spend_missed_check";
+/// `hub_meta` key prefix of a check that no core could do and that is asked for again by itself:
+/// its day and why, with a space between. The id of the task it grades follows, or nothing.
+const HELD_CHECK: &str = "spend_held_check:";
 /// How long a line whose post failed for good, refused or out of time, waits to be posted again:
 /// the owner may have unblocked the bot or connected a messenger since.
 const FAILED_POST_PAUSE: chrono::Duration = chrono::Duration::hours(1);
@@ -1013,31 +1015,87 @@ pub(crate) async fn tell_resume_overruled(
     Ok(())
 }
 
-/// Records that no core could do a check, with why, or with `None` that one did a check since.
+/// What becomes of a check that no core can do now.
+enum MissedCheck {
+    /// The grading of this task, which is asked for again until it is answered.
+    Grading(String),
+    /// Whoever asked for it asks again.
+    Later,
+    /// It is not asked for again.
+    Lost,
+}
+
+/// What becomes of the check the calling task asks for when no core does it. `None` where nothing
+/// is left undone: the owner asked himself and reads the error, or a caller that names neither
+/// purpose nor role goes on without the text it wanted.
+fn missed_check() -> Option<MissedCheck> {
+    use crate::judge::Purpose;
+    let role = crate::usage::current_role();
+    let Some(cause) = crate::usage::current_cause() else {
+        return role.map(|_| MissedCheck::Lost);
+    };
+    match cause.cause.as_str() {
+        "owner_probe" | "owner_assess" => return None,
+        crate::supervisor::owner_memory::DIGEST_CAUSE | crate::lanes::kibitzer::CAUSE => {
+            return Some(MissedCheck::Later);
+        }
+        _ => {}
+    }
+    match cause.purpose.as_deref().and_then(Purpose::parse) {
+        Some(Purpose::GapAssess | Purpose::ConvergenceCheck) => Some(match cause.goal_id {
+            Some(goal) => MissedCheck::Grading(goal),
+            None => MissedCheck::Later,
+        }),
+        Some(Purpose::InboxClass) => Some(MissedCheck::Later),
+        None if role.is_none() => None,
+        _ => Some(MissedCheck::Lost),
+    }
+}
+
+/// Records why no core could do the check the calling task asks for, or with `None` that a core ran
+/// for it, so that nothing holds it now. A check that is not asked for again is an event.
 pub(crate) async fn note_check(pool: &SqlitePool, missed: Option<&str>) -> Result<()> {
     let Some(why) = missed else {
-        sqlx::query("DELETE FROM hub_meta WHERE key = ?")
-            .bind(MISSED_CHECK_KEY)
+        let goal = crate::usage::current_cause().and_then(|cause| cause.goal_id);
+        sqlx::query("DELETE FROM hub_meta WHERE key IN (?1, ?1 || ?2)")
+            .bind(HELD_CHECK)
+            .bind(goal.unwrap_or_default())
             .execute(pool)
             .await?;
         return Ok(());
+    };
+    let goal = match missed_check() {
+        None => return Ok(()),
+        Some(MissedCheck::Lost) => return tell_check_lost(pool, why).await,
+        Some(MissedCheck::Grading(goal)) => goal,
+        Some(MissedCheck::Later) => String::new(),
     };
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )
-    .bind(MISSED_CHECK_KEY)
+    .bind(format!("{HELD_CHECK}{goal}"))
     .bind(format!("{} {why}", chrono::Utc::now().date_naive()))
     .execute(pool)
     .await?;
     Ok(())
 }
 
+/// Forgets why checks were held: the next one finds out.
+async fn forget_held_checks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::query("DELETE FROM main.hub_meta WHERE key LIKE ?")
+        .bind(format!("{HELD_CHECK}%"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// What waits on this computer now because a limit, a fence or a missing agent holds it, as
-/// `(key, line)`: each task that is to run or to be reviewed, each job that runs once, each chat
-/// whose last message got no answer, and the checks. Read again at each pass, so a line is only
-/// posted while it is true. The day in the key is the last one it was held on: it is told once for
-/// that day. Under a stop the owner asked for there is nothing to tell him.
+/// `(key, line)`: each task that is to run, to be reviewed or to be graded, each job that runs
+/// once, and the other checks that are tried again. All of it still happens by itself; what never
+/// does is an event ([`tell_owner`]). Read again at each pass, so a line is only posted while it is
+/// true. It is told once for the day in its key. Under a stop the owner asked for there is nothing
+/// to tell him.
 async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)>> {
     let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
         .fetch_one(&mut *conn)
@@ -1046,7 +1104,7 @@ async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)
         return Ok(Vec::new());
     }
     let today = chrono::Utc::now().date_naive().to_string();
-    // Each one's name, day, reason and line.
+    // Each one's name, reason and line.
     let mut waiting = Vec::new();
     let goals: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT g.goal_id, l.title, substr(l.queued_reason, length(?1) + 1)
@@ -1063,50 +1121,65 @@ async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)
             &format!("\"{title}\" 작업이 기다리는 중입니다: {why}"),
             &format!("The task \"{title}\" is waiting: {why}"),
         );
-        waiting.push((format!("goal:{goal}"), today.clone(), why, line));
+        waiting.push((format!("goal:{goal}"), why, line));
+    }
+    let gradings: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT g.goal_id, l.title, substr(c.value, length(?2) + 2)
+           FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
+           JOIN hub_meta c ON c.key = ?1 || g.goal_id
+          WHERE g.run_state = 'verifying' AND g.verify_judge_retry_at_ms IS NOT NULL
+            AND instr(c.value, ?2) = 1 AND instr(COALESCE(l.queued_reason, ''), ?3) <> 1
+            AND NOT EXISTS (SELECT 1 FROM lane_pauses p
+                             WHERE p.lane_key = l.key AND p.resumed_at IS NULL)",
+    )
+    .bind(HELD_CHECK)
+    .bind(&today)
+    .bind(RUN_HELD)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (goal, title, why) in gradings {
+        let line = crate::locale::text(
+            &format!("\"{title}\" 작업이 확인을 기다리는 중입니다: {why}\n나중에 자동으로 다시 확인합니다."),
+            &format!("The task \"{title}\" is waiting to be checked: {why}\nIt is checked again automatically."),
+        );
+        waiting.push((format!("goal:{goal}"), why, line));
     }
     for (job, why) in crate::schedule::held_once_jobs(conn).await? {
+        // Told as an event today, while another computer held the bot.
+        let told_today: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key = ?)")
+                .bind(format!("{NOTICE_PREFIX}{}", held_job_key(&job, &today)))
+                .fetch_one(&mut *conn)
+                .await?;
+        if told_today {
+            continue;
+        }
         let line = crate::locale::text(
             &format!("예약 작업 {job}을 아직 실행하지 못했습니다: {why}\n나중에 다시 실행합니다."),
             &format!("Scheduled job {job} has not run yet: {why}\nIt is tried again later."),
         );
-        waiting.push((format!("job:{job}"), today.clone(), why, line));
+        waiting.push((format!("job:{job}"), why, line));
     }
-    let chats: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT session_key, platform, channel_id, day, why
-           FROM (SELECT session_key, platform, channel_id,
-                        json_extract(state_json, '$.metadata.unanswered.day') AS day,
-                        json_extract(state_json, '$.metadata.unanswered.why') AS why
-                   FROM sessions WHERE instr(state_json, '\"unanswered\"') > 0)
-          WHERE day IS NOT NULL AND why IS NOT NULL",
+    let checks: Option<String> = sqlx::query_scalar(
+        "SELECT substr(value, length(?2) + 2) FROM hub_meta
+          WHERE key = ?1 AND instr(value, ?2) = 1",
     )
-    .fetch_all(&mut *conn)
+    .bind(HELD_CHECK)
+    .bind(&today)
+    .fetch_optional(&mut *conn)
     .await?;
-    for (session, platform, channel, day, why) in chats {
+    if let Some(why) = checks {
         let line = crate::locale::text(
-            &format!("{platform} 채팅 {channel}의 메시지에 답하지 못했습니다: {why}\n나중에 자동으로 답하지 않습니다."),
-            &format!("A message in the {platform} chat {channel} was not answered: {why}\nIt is not answered later by itself."),
+            &format!("자동 확인 작업이 기다리는 중입니다: {why}\n나중에 자동으로 다시 시도합니다."),
+            &format!("Background checks are waiting: {why}\nThey are tried again automatically."),
         );
-        waiting.push((format!("chat:{session}"), day, why, line));
-    }
-    let check: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(MISSED_CHECK_KEY)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if let Some((day, why)) = check.as_deref().and_then(|check| check.split_once(' ')) {
-        let line = crate::locale::text(
-            &format!(
-                "확인 작업을 끝내지 못했습니다: {why}\n나중에 자동으로 다시 실행하지 않습니다."
-            ),
-            &format!("A check was not completed: {why}\nIt is not queued to run later."),
-        );
-        waiting.push(("check".to_owned(), day.to_owned(), why.to_owned(), line));
+        waiting.push(("checks".to_owned(), why, line));
     }
     // What a stop held that is over now is about to be tried again.
-    waiting.retain(|(_, _, why, _)| !why.contains(STOPPED));
+    waiting.retain(|(_, why, _)| !why.contains(STOPPED));
     Ok(waiting
         .into_iter()
-        .map(|(what, day, _, line)| (format!("{WAIT_NOTICE}{what}:{day}"), line))
+        .map(|(what, _, line)| (format!("{WAIT_NOTICE}{what}:{today}"), line))
         .collect())
 }
 
@@ -1161,28 +1234,107 @@ pub(crate) async fn forget_holds(pool: &SqlitePool) -> Result<()> {
         .bind(RUN_HELD)
         .execute(pool)
         .await?;
-    note_check(pool, None).await
+    forget_held_checks(&mut pool.acquire().await?).await
+}
+
+/// Whether `why` is a stop the owner asked for, or one stands now: that is not reported back.
+async fn owner_stopped(pool: &SqlitePool, why: &str) -> Result<bool> {
+    Ok(why.contains(STOPPED) || crate::supervisor::owner_commands::is_stopped(pool).await?)
+}
+
+/// Tells the owner, once a day, of a check that no core could do and that is not repeated.
+async fn tell_check_lost(pool: &SqlitePool, why: &str) -> Result<()> {
+    if owner_stopped(pool, why).await? {
+        return Ok(());
+    }
+    let computer = owner_decision::this_computer(&mut pool.acquire().await?).await?;
+    let day = chrono::Utc::now().date_naive();
+    tell_owner(
+        pool,
+        &format!("held-check:{computer}:{day}"),
+        &crate::locale::text(
+            &format!("확인 작업을 끝내지 못했습니다: {why}\n이 확인은 나중에 자동으로 다시 실행하지 않습니다. 이런 알림은 하루에 한 번만 보냅니다."),
+            &format!("A check was not completed: {why}\nIt is not queued to run later. You are told of this once a day."),
+        ),
+    )
+    .await
+}
+
+/// Tells the owner, once a day for each chat, of a guest's message in the chat `session` that a
+/// limit or a fence left without an answer: nothing answers it later.
+pub(crate) async fn tell_chat_unanswered(
+    pool: &SqlitePool,
+    session: &crate::chat::session::SessionKey,
+    why: &str,
+) -> Result<()> {
+    if owner_stopped(pool, why).await? {
+        return Ok(());
+    }
+    let (platform, channel) = (&session.platform, &session.channel_id);
+    let day = chrono::Utc::now().date_naive();
+    tell_owner(
+        pool,
+        &format!("held-chat:{}:{day}", session.storage_key()),
+        &crate::locale::text(
+            &format!("{platform} 채팅 {channel}의 메시지에 답하지 못했습니다: {why}\n나중에 자동으로 답하지 않습니다. 이런 알림은 채팅마다 하루에 한 번만 보냅니다."),
+            &format!("A message in the {platform} chat {channel} was not answered: {why}\nIt is not answered later by itself. You are told of this once a day for each chat."),
+        ),
+    )
+    .await
+}
+
+/// Notice key of a run of job `job_id` that was held on `day` and is tried again.
+fn held_job_key(job_id: &str, day: &str) -> String {
+    format!("held-job:{job_id}:{day}")
 }
 
 /// Tells the owner why a run of scheduled job `job_id` was skipped, once a day however often it is
-/// due. `again`: whether the job has a later run. A stop the owner asked for is not reported back.
+/// due. `again`: whether the job is tried again; that it is not is told besides. A stop the owner
+/// asked for is not reported back.
 pub async fn tell_job_held(pool: &SqlitePool, job_id: &str, why: &str, again: bool) -> Result<()> {
-    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+    if owner_stopped(pool, why).await? {
         return Ok(());
     }
-    let day = chrono::Utc::now().date_naive();
-    let mut text = crate::locale::text(
-        &format!("예약 작업 {job_id}을 실행하지 않았습니다: {why}"),
-        &format!("Scheduled job {job_id} did not run: {why}"),
-    );
-    if again {
-        text.push('\n');
-        text.push_str(&crate::locale::text(
+    let why = why
+        .strip_prefix(crate::supervisor::restricted::JOB_HELD)
+        .unwrap_or(why);
+    let day = chrono::Utc::now().date_naive().to_string();
+    let mut key = held_job_key(job_id, &day);
+    let end = if again {
+        if told_as_waiting(pool, job_id, &day).await? {
+            return Ok(());
+        }
+        crate::locale::text(
             "예약은 그대로 있고 나중에 다시 실행합니다.",
-            "It stays scheduled and runs again later.",
-        ));
+            "It stays scheduled and is tried again later.",
+        )
+    } else {
+        key.push_str(":over");
+        crate::locale::text("다시 실행하지 않습니다.", "It is not tried again.")
+    };
+    let text = crate::locale::text(
+        &format!("예약 작업 {job_id}을 실행하지 않았습니다: {why}\n{end}"),
+        &format!("Scheduled job {job_id} did not run: {why}\n{end}"),
+    );
+    tell_owner(pool, &key, &text).await
+}
+
+/// Whether the owner read on `day`, or reads now, that job `job_id` waits here ([`waits`]): this
+/// computer held the bot then.
+async fn told_as_waiting(pool: &SqlitePool, job_id: &str, day: &str) -> Result<bool> {
+    if crate::holder::is_holder_now() {
+        return Ok(false);
     }
-    tell_owner(pool, &format!("held-job:{job_id}:{day}"), &text).await
+    // What is left in the outbox after this is being posted.
+    withdraw_notices(pool).await?;
+    let key = format!("{WAIT_NOTICE}job:{job_id}:{day}");
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key IN (?, ?))")
+            .bind(format!("{NOTICE_PREFIX}{key}"))
+            .bind(format!("{NOTICE_POST_PREFIX}{key}"))
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 /// Tells the owner why run `run_id` of scheduled job `job_id` failed after it may have done part
@@ -1452,8 +1604,8 @@ async fn queue_line(
 
 /// Queues the lines that are not in the outbox, about events and about what waits here now, and
 /// empties those whose message is delivered. Returns how many it queued. Only the holder's outbox
-/// is posted, so a standby keeps its events until the holder takes them ([`take_notice`]); what
-/// waits on a standby is not told.
+/// is posted, so a standby keeps its events until the holder takes them ([`take_notice`]). A job
+/// that waits on a standby is one of those ([`tell_job_held`]); nothing else runs there.
 pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usize> {
     if !crate::holder::is_holder_now() {
         return Ok(0);
@@ -1714,6 +1866,9 @@ pub(crate) async fn lift_fences(
             .await?;
             lifted = true;
         }
+    }
+    if lifted {
+        forget_held_checks(conn).await?;
     }
     drop_lifted_lines(conn, decision).await?;
     Ok(lifted)
@@ -2202,7 +2357,8 @@ mod tests {
     async fn a_waiting_task_is_told_only_while_it_waits() {
         for over in [
             "UPDATE supervisor_goals SET run_state = 'running'",
-            "UPDATE supervisor_goals SET run_state = 'completed'",
+            "UPDATE lanes SET status = 'closed';
+             UPDATE supervisor_goals SET run_state = 'completed'",
             "UPDATE supervisor_goals SET run_state = 'paused'",
             "UPDATE lanes SET queued_reason = NULL",
             "UPDATE lanes SET queued_reason = 'RUN_QUEUED: no slot is free'",
@@ -2259,14 +2415,93 @@ mod tests {
         );
     }
 
-    /// A standby hands over events only. The holder tells what waits on itself; what the database
-    /// it took over says of the other computer is forgotten until it finds out itself.
+    /// Asks for a check as `cause` and `purpose` do; `why` no core could do it, or `None`.
+    async fn ask_check(
+        pool: &SqlitePool,
+        cause: crate::usage::CallCause,
+        purpose: crate::judge::Purpose,
+        why: Option<&str>,
+    ) {
+        let asked = crate::usage::with_purpose(purpose.as_str(), note_check(pool, why));
+        crate::usage::with_cause(cause, asked).await.unwrap();
+    }
+
+    /// The grading of a task is repeated by itself: the line names the task and is true only while
+    /// the grading waits. Nothing is kept as missed.
+    #[tokio::test]
+    async fn a_held_grading_waits_with_its_task() {
+        use crate::judge::Purpose;
+        let pool = crate::storage::memory().await.unwrap();
+        let goal = pinned_goal(&pool, "provider/large").await;
+        let cause = crate::usage::CallCause::new("wake:turn_settled").goal(&goal, None);
+        let held = |why| ask_check(&pool, cause.clone(), Purpose::GapAssess, why);
+        for over in [
+            None,
+            Some("UPDATE supervisor_goals SET verify_judge_retry_at_ms = NULL"),
+            Some("UPDATE supervisor_goals SET run_state = 'running'"),
+        ] {
+            sqlx::raw_sql(
+                "UPDATE supervisor_goals SET run_state = 'verifying';
+                 UPDATE supervisor_goals SET verify_judge_retry_at_ms = 1",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            held(Some("over the limit")).await;
+            let waiting = waiting_here(&pool).await;
+            assert_eq!(waiting.len(), 1, "{waiting:?}");
+            assert!(waiting[0].0.starts_with(&format!("wait:goal:{goal}:")));
+            assert!(waiting[0].1.contains("ledger"), "{waiting:?}");
+            assert!(waiting[0].1.contains("over the limit"), "{waiting:?}");
+            assert!(waiting_notices(&pool).await.unwrap().is_empty());
+            match over {
+                None => held(None).await,
+                Some(over) => {
+                    sqlx::raw_sql(over).execute(&pool).await.unwrap();
+                }
+            }
+            assert!(waiting_here(&pool).await.is_empty(), "{over:?}");
+        }
+    }
+
+    /// A check that nobody repeats is an event even when it was asked for a task. The owner's own
+    /// question is answered with the error.
+    #[tokio::test]
+    async fn only_a_check_that_is_not_repeated_is_kept_as_missed() {
+        use crate::judge::Purpose;
+        use crate::usage::CallCause;
+        let pool = crate::storage::memory().await.unwrap();
+        let goal = pinned_goal(&pool, "provider/large").await;
+        let why = Some("over the limit");
+        for cause in ["owner_assess", "owner_probe"] {
+            let cause = CallCause::new(cause).goal(&goal, None);
+            ask_check(&pool, cause, Purpose::GapAssess, why).await;
+        }
+        assert!(waiting_here(&pool).await.is_empty());
+        let inbox = || CallCause::new("judge:inbox_class");
+        ask_check(&pool, inbox(), Purpose::InboxClass, why).await;
+        assert_eq!(waiting_here(&pool).await.len(), 1);
+        assert!(waiting_notices(&pool).await.unwrap().is_empty());
+        let wake = CallCause::new("wake:turn_settled").goal(&goal, None);
+        ask_check(&pool, wake, Purpose::LessonAuthor, why).await;
+        ask_check(&pool, inbox(), Purpose::InboxClass, None).await;
+        assert!(waiting_here(&pool).await.is_empty());
+        let missed = waiting_notices(&pool).await.unwrap();
+        assert_eq!(missed.len(), 1, "{missed:?}");
+        assert!(missed[0].0.starts_with("held-check:"), "{missed:?}");
+    }
+
+    /// Of tasks and checks a standby hands over events only. The holder tells what waits on
+    /// itself; what the database it took over says of the other computer is forgotten until it
+    /// finds out itself.
     #[tokio::test]
     async fn what_waits_on_a_standby_is_not_told() {
         let pool = crate::storage::memory().await.unwrap();
         pinned_goal(&pool, "provider/large").await;
         goal_waits(&pool, Some("harness omo is not installed")).await;
-        note_check(&pool, Some("signed out")).await.unwrap();
+        let cause = crate::usage::CallCause::new(crate::lanes::kibitzer::CAUSE);
+        let held = note_check(&pool, Some("signed out"));
+        crate::usage::with_cause(cause, held).await.unwrap();
         assert!(waiting_notices(&pool).await.unwrap().is_empty());
         assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 2);
         assert!(!withdraw_notices(&pool).await.unwrap());
@@ -2292,34 +2527,43 @@ mod tests {
         assert!(waiting_here(&pool).await.is_empty());
     }
 
-    /// Each chat whose last message got no answer has a line of its own, on the day of the message.
+    /// Each chat with a message that got no answer has a line of its own, kept until it is
+    /// delivered. What the owner stopped himself is not reported back.
     #[tokio::test]
-    async fn each_unanswered_chat_is_told_until_it_is_answered() {
+    async fn each_unanswered_chat_is_kept_until_it_is_told() {
+        use crate::chat::session::SessionKey;
         let pool = crate::storage::memory().await.unwrap();
+        let chat = |channel| SessionKey::new("slack", Some("T1"), channel, None, "U");
         for channel in ["C1", "C2"] {
-            sqlx::query(
-                "INSERT INTO sessions(session_key, platform, channel_id, user_id, state_json)
-                 VALUES('slack:' || ?1, 'slack', ?1, 'U',
-                        json_object('metadata', json_object('unanswered',
-                            json_object('day', '2026-01-01', 'why', 'limit'))))",
-            )
-            .bind(channel)
-            .execute(&pool)
-            .await
-            .unwrap();
+            tell_chat_unanswered(&pool, &chat(channel), "over the limit")
+                .await
+                .unwrap();
         }
-        let waiting = waiting_here(&pool).await;
-        assert_eq!(waiting.len(), 2, "{waiting:?}");
-        assert!(waiting.iter().all(|(key, _)| key.ends_with(":2026-01-01")));
-        assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 2);
-        sqlx::query("UPDATE sessions SET state_json = '{}' WHERE channel_id = 'C1'")
-            .execute(&pool)
+        tell_chat_unanswered(&pool, &chat("C3"), STOPPED)
             .await
             .unwrap();
-        send_notices(&pool, "slack:C:U").await.unwrap();
+        assert!(waiting_here(&pool).await.is_empty());
+        assert_eq!(waiting_notices(&pool).await.unwrap().len(), 2);
+        assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 2);
+        drop_ended_waits(&pool).await.unwrap();
         let posts = unposted(&pool).await;
-        assert_eq!(posts.len(), 1, "{posts:?}");
-        assert!(posts[0].contains("C2"), "{posts:?}");
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts[0].contains("C1") && posts[1].contains("C2"));
+    }
+
+    /// The day's end of a job that was to be tried again is told besides, not taken for the same.
+    #[tokio::test]
+    async fn that_a_held_job_is_over_is_told_after_that_it_waits() {
+        let pool = crate::storage::memory().await.unwrap();
+        for again in [true, true, false] {
+            tell_job_held(&pool, "digest", "over the limit", again)
+                .await
+                .unwrap();
+        }
+        let lines = waiting_notices(&pool).await.unwrap();
+        let over = |key: &str| key.ends_with(":over");
+        assert_eq!(lines.iter().filter(|(key, _)| over(key)).count(), 1);
+        assert!(lines.iter().any(|(key, _)| !over(key)), "{lines:?}");
     }
 
     /// The skipped runs of a recurring job are events: each is kept and sent, however late.

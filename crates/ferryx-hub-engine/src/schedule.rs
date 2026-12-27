@@ -2461,7 +2461,9 @@ async fn roll_back_claim(
 /// and reschedules `scheduled_jobs.next_run_at` to the next future occurrence without
 /// incrementing `consecutive_failures`. A job that runs once has no later occurrence and never
 /// started, so it stays due: it is tried again after [`SKIPPED_ONCE_RETRY`], unless it expires
-/// before that.
+/// before that. The owner is told: of a job that waits by the computer that holds the bot, as long
+/// as it does ([`held_once_jobs`]); of a run that is lost, and from a computer that has only events
+/// to hand over, by a line kept here.
 pub async fn settle_busy_skipped_run(
     pool: &SqlitePool,
     job_id: &str,
@@ -2469,6 +2471,11 @@ pub async fn settle_busy_skipped_run(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    let after = after_hold(pool, job_id, now).await?;
+    if after != AfterHold::Waits || !crate::holder::is_holder_now() {
+        let again = after != AfterHold::Over;
+        crate::spend_guard::tell_job_held(pool, job_id, reason, again).await?;
+    }
     let now_text = now.to_rfc3339();
     let mut tx = pool.begin_write().await?;
     let changed = sqlx::query(
@@ -2664,7 +2671,7 @@ async fn after_hold(pool: &SqlitePool, job_id: &str, now: DateTime<Utc>) -> Resu
     )
 }
 
-/// The jobs this computer runs once whose run was held and is to be tried again, each with why.
+/// The jobs this computer runs once whose run was skipped and is to be tried again, each with why.
 pub(crate) async fn held_once_jobs(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Vec<(String, String)>> {
@@ -2672,17 +2679,17 @@ pub(crate) async fn held_once_jobs(
     let jobs: Vec<(String, String, String)> = sqlx::query_as(&format!(
         "SELECT id, expression, payload_json FROM scheduled_jobs
           WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}
-            AND instr(payload_json, ?) > 0"
+            AND instr(payload_json, '\"skipped\"') > 0"
     ))
     .bind(crate::cron_pin::current().machine)
-    .bind(JOB_HELD)
     .fetch_all(conn)
     .await?;
     Ok(jobs
         .into_iter()
         .filter_map(|(id, expression, payload)| {
             let payload: Value = serde_json::from_str(&payload).ok()?;
-            let why = payload["last_error"].as_str()?.strip_prefix(JOB_HELD)?;
+            let why = payload["last_error"].as_str()?;
+            let why = why.strip_prefix(JOB_HELD).unwrap_or(why);
             let held = payload["last_status"] == "skipped"
                 && runs_once(&job_expression(&expression, &payload), &payload);
             held.then(|| (id, why.to_owned()))
@@ -2755,12 +2762,6 @@ pub async fn finish_run(
     if let Some(why) =
         error.filter(|error| error.starts_with(crate::supervisor::restricted::JOB_HELD))
     {
-        // One that is tried again waits, which is told as long as it does ([`held_once_jobs`]).
-        let after = after_hold(pool, job_id, now).await?;
-        if after != AfterHold::Waits {
-            let again = after == AfterHold::Skipped;
-            crate::spend_guard::tell_job_held(pool, job_id, why, again).await?;
-        }
         settle_busy_skipped_run(pool, job_id, run_id, why, now).await?;
         return Ok(false);
     }
@@ -3568,14 +3569,9 @@ pub async fn note_run_health(
         }
         _ => None,
     };
-    // A held run is not an outage of the job (a run-now reaches here; `finish_run` skips it).
+    // No rerun or repair: it may have done part of its work, and the limit that ended it is the
+    // owner's to lift. A held run never gets here ([`finish_run`]).
     if let Some(("failed", detail)) = &problem {
-        if detail.starts_with(crate::supervisor::restricted::JOB_HELD) {
-            let again = after_hold(pool, job_id, Utc::now()).await? != AfterHold::Over;
-            return crate::spend_guard::tell_job_held(pool, job_id, detail, again).await;
-        }
-        // No rerun or repair either: it may have done part of its work, and the limit that
-        // ended it is the owner's to lift.
         if let Some(why) = detail.strip_prefix(crate::supervisor::restricted::JOB_CUT) {
             return crate::spend_guard::tell_job_cut_short(pool, job_id, run_id, why).await;
         }
@@ -7598,6 +7594,10 @@ mod tests {
         assert_eq!(parsed["last_status"], serde_json::json!("skipped"));
         assert!(parsed.get(BUSY_RETRY_CLAIMED_AT_KEY).is_none());
         assert!(parsed.get(BUSY_RETRY_ATTEMPTS_KEY).is_none());
+        // The run is lost, whatever kept it from starting.
+        let told = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].0.starts_with("held-job:busy-job:"), "{told:?}");
     }
 
     async fn insert_payload(pool: &SqlitePool, id: &str, payload: Value, due: DateTime<Utc>) {
@@ -7950,6 +7950,58 @@ mod tests {
         assert_eq!(enabled, 0);
         let mut conn = pool.acquire().await.unwrap();
         assert!(held_once_jobs(&mut conn).await.unwrap().is_empty());
+    }
+
+    /// Each computer runs its own jobs, also a standby, whose waits nobody else sees: it hands over
+    /// one event a day. Whichever computer holds the bot in between, the owner reads it once.
+    #[tokio::test]
+    async fn a_one_time_job_held_on_a_standby_is_told_once() {
+        use crate::spend_guard::{notice_sent, send_notices, waiting_notices};
+        for told_as_holder in [false, true] {
+            let pool = crate::storage::memory().await.unwrap();
+            sqlx::query(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at)
+                 VALUES('once', 'once:2026-12-08T00:00:00Z', '{}', 1, '2026-12-08T00:00:00+00:00')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let held = format!("{}limit", crate::supervisor::restricted::JOB_HELD);
+            let pinning = crate::cron_pin::Pinning::default();
+            let hold = async |holder: bool, tries: i32| {
+                let at = Utc::now() + SKIPPED_ONCE_RETRY * tries + TimeDelta::minutes(tries.into());
+                let due = claim_due_as(&pool, at, std::process::id(), &pinning).await;
+                let job = due.unwrap().remove(0);
+                let ended = finish_run(&pool, &job.id, &job.run_id, false, Some(&held), "", None);
+                crate::holder::scope(std::sync::Arc::new(move || holder), ended)
+                    .await
+                    .unwrap();
+            };
+            let day = Utc::now().date_naive();
+            hold(told_as_holder, 0).await;
+            let events = waiting_notices(&pool).await.unwrap();
+            assert_eq!(events.len(), usize::from(!told_as_holder), "{events:?}");
+            if told_as_holder {
+                assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 1);
+                sqlx::query("UPDATE chat_outbox SET delivered_at = 'x'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                notice_sent(&pool, &events[0].0).await.unwrap();
+            }
+            hold(false, 1).await;
+            // This computer holds the bot again, and the job still waits.
+            let again = waiting_notices(&pool).await.unwrap();
+            let sent = send_notices(&pool, "slack:C:U").await.unwrap();
+            // Midnight may fall in between.
+            if Utc::now().date_naive() == day {
+                assert!(again.is_empty(), "{again:?}");
+                assert_eq!(sent, 0, "{told_as_holder}");
+            }
+            let mut conn = pool.acquire().await.unwrap();
+            assert_eq!(held_once_jobs(&mut conn).await.unwrap().len(), 1);
+        }
     }
 
     /// A recurring job does not wait: its skipped run is an event, which stays after a later run.

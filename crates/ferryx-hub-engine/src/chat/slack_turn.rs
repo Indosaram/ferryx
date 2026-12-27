@@ -1352,14 +1352,11 @@ pub async fn run_session_turn(
             json!({"plan": plan_key, "thread": outcome.thread_id}),
         );
     }
-    // The owner is told of a chat whose last message a limit or a fence left without an answer.
-    match &outcome.held {
-        Some(why) => state.metadata.insert(
-            "unanswered".into(),
-            json!({"day": chrono::Utc::now().date_naive().to_string(), "why": why}),
-        ),
-        None => state.metadata.remove("unanswered"),
-    };
+    if let Some(why) = &outcome.held {
+        if let Err(error) = crate::spend_guard::tell_chat_unanswered(pool, &turn.key, why).await {
+            tracing::warn!(%error, "the owner is not told of an unanswered message");
+        }
+    }
     if let Err(error) = save_state(pool, &turn.key, &state).await {
         tracing::warn!(%error, "session state was not saved");
     }
@@ -4536,6 +4533,31 @@ mod tests {
         .await;
         let again = release_guest_resumes(&config, &pool, due).await.unwrap();
         assert!(again.is_empty());
+    }
+
+    /// Nothing answers a held message later, so the owner's line about it outlives the next answer.
+    #[tokio::test]
+    async fn an_unanswered_message_is_told_although_the_next_one_is_answered() {
+        use crate::supervisor::usage_limits::{set_limit, use_up_today, Scope};
+        let pool = crate::storage::memory().await.unwrap();
+        let core = guest_core(&pool).await;
+        core.1.reply("deploy it", "done");
+        let (base, _calls) =
+            super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        super::super::slack::with_test_api(base, "xoxb-test".into(), async {
+            use_up_today(&pool).await;
+            guest_turn(&core, &pool, ladder_turn("900.1")).await;
+            assert!(core.1.runs().is_empty());
+            set_limit(&pool, Scope::Day, None).await.unwrap();
+            guest_turn(&core, &pool, ladder_turn("900.2")).await;
+            assert_eq!(core.1.runs().len(), 1);
+        })
+        .await;
+        let lines = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+        let chats = lines
+            .iter()
+            .filter(|(key, _)| key.starts_with("held-chat:"));
+        assert_eq!(chats.count(), 1, "{lines:?}");
     }
 
     #[tokio::test]

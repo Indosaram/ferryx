@@ -188,7 +188,7 @@ pub(crate) async fn read_unrecorded_other(conn: &mut SqliteConnection) -> Result
 
 /// The name this computer counts its decisions under. It is random and kept with the database, so
 /// one that lost its database does not count from the start again under a name others know.
-async fn this_computer(conn: &mut SqliteConnection) -> Result<String> {
+pub(crate) async fn this_computer(conn: &mut SqliteConnection) -> Result<String> {
     sqlx::query("INSERT OR IGNORE INTO main.supervisor_computer(id, computer) VALUES(1, ?)")
         .bind(uuid::Uuid::new_v4().to_string())
         .execute(&mut *conn)

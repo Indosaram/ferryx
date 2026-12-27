@@ -672,7 +672,7 @@ impl AgentCore {
         crate::spend_guard::model_for(&self.pool, goal, harness, &listed).await
     }
 
-    /// Keeps why no core could do a check, or with `None` that one did it.
+    /// Keeps why no core could do a check, or with `None` that one ran for it.
     async fn note_check(&self, missed: Option<&str>) {
         if let Err(error) = crate::spend_guard::note_check(&self.pool, missed).await {
             tracing::warn!(%error, "whether a check was done was not kept");
@@ -1345,10 +1345,8 @@ impl SupervisorCore for AgentCore {
             }
         }
         let why = reasons.join("; ");
-        if refused {
-            // A judgment has no reply to carry the reason to the owner.
-            self.note_check(Some(&why)).await;
-        }
+        // A judgment has no reply to carry the reason to the owner.
+        self.note_check(refused.then_some(why.as_str())).await;
         Err(HubError::Agent {
             code,
             message: format!("the supervisor core cannot run: {why}"),
@@ -2009,7 +2007,7 @@ mod tests {
     }
 
     /// A check that the fallback did was completed; the owner is told only of one that no core did,
-    /// and no more once one is done.
+    /// also after a later one is done: nothing repeats the first.
     #[tokio::test]
     async fn a_check_is_missed_only_when_no_core_answered() {
         let settings = CoreSettings {
@@ -2017,30 +2015,31 @@ mod tests {
             fallback: Some(choice("up")),
         };
         let (core, _, _data) = agent(settings).await;
-        let check = async || core.decide("judge", Duration::from_secs(5)).await.is_ok();
-        let missed = async || {
-            crate::spend_guard::send_notices(&core.pool, "slack:C:U")
+        let check = async || {
+            let learned = core.decide("learn", Duration::from_secs(5));
+            crate::usage::with_role("owner_ingest", learned)
                 .await
-                .unwrap();
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice_post:wait:check:%'",
-            )
-            .fetch_one(&core.pool)
-            .await
-            .unwrap()
+                .is_ok()
+        };
+        let missed = async || {
+            let events = crate::spend_guard::waiting_notices(&core.pool).await;
+            let checks = events.unwrap().into_iter();
+            checks
+                .filter(|(key, _)| key.starts_with("held-check:"))
+                .count()
         };
         for (session, done) in [("harness:other", true), ("harness:up", false)] {
             crate::spend_guard::fence_overage(&core.pool, session, "overage", 1)
                 .await
                 .unwrap();
             assert_eq!(check().await, done);
-            assert_eq!(missed().await, i64::from(!done), "{session}");
+            assert_eq!(missed().await, usize::from(!done), "{session}");
         }
         crate::supervisor::owner_commands::resume(&core.pool)
             .await
             .unwrap();
         assert!(check().await);
-        assert_eq!(missed().await, 0);
+        assert_eq!(missed().await, 1);
     }
 
     #[tokio::test]
