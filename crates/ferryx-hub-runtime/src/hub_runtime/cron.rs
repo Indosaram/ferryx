@@ -1061,7 +1061,7 @@ mod notice_tests {
 
     async fn offers_its_line_until_the_holder_delivered_it(queued: bool) {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::spend_guard::tell_job_held(&pool, "digest", "over the limit")
+        ferryx_hub::spend_guard::tell_job_held(&pool, "digest", "over the limit", true)
             .await
             .unwrap();
         if queued {

@@ -21,7 +21,7 @@ use sqlx::SqlitePool;
 
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::plan_parts::{parts_of, PartStatus};
-use super::run_queue::cannot_work;
+use super::run_queue::{cannot_work, RUN_HELD};
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
 use crate::lanes::worktree::{git, git_raw, is_agent_cache};
 use crate::storage::now_rfc3339;
@@ -657,15 +657,13 @@ impl Finisher {
                 .await
                 .map_err(storage)?,
         };
-        let model = match pinned {
-            Ok(model) => model,
-            Err(reason) => {
-                crate::spend_guard::tell_held(&self.pool, &harness, goal_id, &reason)
-                    .await
-                    .map_err(storage)?;
-                // Asked again on a later pass, like a stop.
-                return Ok(Review::Pending);
-            }
+        let held = pinned.as_ref().err().map(|why| format!("{RUN_HELD}{why}"));
+        crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, held.as_deref())
+            .await
+            .map_err(storage)?;
+        // A held review is asked for again on a later pass, like a stop.
+        let Ok(model) = pinned else {
+            return Ok(Review::Pending);
         };
         let range = match (target, base) {
             (Some(target), _) => format!("{target}...{head}"),

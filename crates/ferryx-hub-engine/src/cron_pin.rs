@@ -393,6 +393,7 @@ pub async fn settle_opened(
         let carried = merge_database(pool, previous, pinning, Authority::RunState, None).await?;
         tracing::info!(carried, previous = %previous.display(), "this machine's cron jobs were kept across the imported database");
     }
+    crate::spend_guard::forget_holds(pool).await?;
     Ok(())
 }
 

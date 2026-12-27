@@ -766,6 +766,7 @@ pub async fn drain(
 ) -> Result<u64> {
     let now = chrono::Utc::now();
     expire(pool, max_age, now).await?;
+    crate::spend_guard::drop_ended_waits(pool).await?;
     Ok(post_rows(pool, due(pool, platform, settle, now).await?).await)
 }
 

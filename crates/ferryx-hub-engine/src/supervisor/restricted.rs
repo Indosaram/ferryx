@@ -27,8 +27,6 @@ pub const JOB_HELD: &str = "job held: ";
 /// Leads the error of a job that a limit or a fence ended after it may have done part of its
 /// work: it failed and is not tried again.
 pub const JOB_CUT: &str = "job cut short: ";
-/// `TurnOutcome::turn_id` of a guest turn that did not run: its text only says so.
-pub const HELD_TURN: &str = "held";
 /// Cron turns use a tighter whole-turn ceiling (default 600s).
 pub const CRON_TURN_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -166,7 +164,7 @@ fn may_have_started(error: &str) -> bool {
 pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<TurnOutcome> {
     let pinned = match core.guarded(&plan.harness).await? {
         Ok(model) => model,
-        Err(why) => return held(core, plan, &turn, why, false).await,
+        Err(why) => return held(plan, &turn, why, false),
     };
     let host = core.host();
     let resumable = host
@@ -227,7 +225,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             let reason = error.to_string();
             core.observe_failed(&plan.harness, &reason).await;
             return match core.guarded(&plan.harness).await? {
-                Err(why) => held(core, plan, &turn, why, may_have_started(&reason)).await,
+                Err(why) => held(plan, &turn, why, may_have_started(&reason)),
                 Ok(_) => Err(error),
             };
         }
@@ -368,12 +366,12 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
     }
     if let Some((outcome, error)) = failure {
         if let Some(refusal) = offered {
-            return held(core, plan, &turn, refusal.message().to_owned(), acted).await;
+            return held(plan, &turn, refusal.message().to_owned(), acted);
         }
         // A failure that left the harness held is the owner's to read, not the guest's.
         if outcome == "failed" {
             if let Err(why) = core.guarded(&plan.harness).await? {
-                return held(core, plan, &turn, why, acted).await;
+                return held(plan, &turn, why, acted);
             }
         }
         return Err(HubError::message(error));
@@ -385,6 +383,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
         thread_id: if resumable { thread } else { String::new() },
         resumed,
         turn_id: String::new(),
+        held: None,
         text: response,
         approvals_allowed: 0,
         approvals_denied: u32::try_from(refused.len()).unwrap_or(u32::MAX),
@@ -395,19 +394,12 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
 
 /// A turn that may not run, or may not go on after it may have `acted`. A job's error carries the
 /// reason for the scheduler to report; a guest only learns that the bot cannot answer now, and
-/// the owner is told why.
-async fn held(
-    core: &AgentCore,
-    plan: &Plan,
-    turn: &RestrictedTurn,
-    why: String,
-    acted: bool,
-) -> Result<TurnOutcome> {
+/// [`TurnOutcome::held`] says why, for the owner.
+fn held(plan: &Plan, turn: &RestrictedTurn, why: String, acted: bool) -> Result<TurnOutcome> {
     if plan.who == Unattendee::Job {
         let lead = if acted { JOB_CUT } else { JOB_HELD };
         return Err(HubError::message(format!("{lead}{why}")));
     }
-    crate::spend_guard::tell_held(&core.pool, &plan.harness, None, &why).await?;
     let text = match turn.language {
         OwnerLanguage::Korean => "지금은 답변할 수 없어요.",
         OwnerLanguage::English => "I cannot answer right now.",
@@ -415,7 +407,8 @@ async fn held(
     Ok(TurnOutcome {
         thread_id: turn.thread.clone().unwrap_or_default(),
         resumed: turn.thread.is_some(),
-        turn_id: HELD_TURN.to_owned(),
+        turn_id: String::new(),
+        held: Some(why),
         text: text.to_owned(),
         approvals_allowed: 0,
         approvals_denied: 0,
@@ -623,15 +616,9 @@ mod tests {
         let plan = plan(&core, Unattendee::Guest, &[]).await.unwrap();
         let outcome = run(&core, &plan, turn("hello")).await.unwrap();
         assert!(host.runs().is_empty());
-        assert_eq!(outcome.turn_id, HELD_TURN);
         assert_eq!(outcome.text, "I cannot answer right now.");
-        let notice: String =
-            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:%'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert!(notice.contains("usage limit"), "{notice}");
-        assert!(!notice.contains("\"-\""), "no goal waits: {notice}");
+        let why = outcome.held.expect("the reason");
+        assert!(why.contains("usage limit"), "{why}");
     }
 
     #[tokio::test]
@@ -651,7 +638,7 @@ mod tests {
         let today = || chrono::Utc::now().date_naive();
         let first_day = today();
         for _ in 0..2 {
-            crate::spend_guard::tell_job_held(&pool, "digest", &error)
+            crate::spend_guard::tell_job_held(&pool, "digest", &error, true)
                 .await
                 .unwrap();
         }

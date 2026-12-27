@@ -1324,7 +1324,7 @@ pub async fn run_native_job(
     })
 }
 
-/// Why a job did not run or was ended by the owner's "stop everything".
+/// Why a job was ended by the owner's "stop everything".
 const OWNER_STOP: &str = "the owner stopped everything";
 
 /// Whether `error` is that of a run the owner's stop ended.
@@ -1345,9 +1345,10 @@ async fn until_stopped<T>(
 ) -> Result<T> {
     use crate::supervisor::owner_commands::{is_stopped, stop_changes};
     use crate::supervisor::restricted::{JOB_CUT, JOB_HELD};
+    use crate::supervisor::usage_limits::STOPPED;
     let mut changes = stop_changes();
     if is_stopped(pool).await? {
-        return Err(HubError::message(format!("{JOB_HELD}{OWNER_STOP}")));
+        return Err(HubError::message(format!("{JOB_HELD}{STOPPED}")));
     }
     // Polled beside the work, which may hold the connection the read waits for.
     let stopped = async {
@@ -2512,8 +2513,7 @@ pub async fn settle_busy_skipped_run(
         let next = if enabled != 1 {
             None
         } else if runs_once(&expression, &payload) {
-            let retry = now + SKIPPED_ONCE_RETRY;
-            (!expired_by(&payload, retry)).then_some(retry)
+            once_retry(&payload, now)
         } else {
             next_run_tz(&expression, now, tz.as_deref())
                 .ok()
@@ -2609,7 +2609,7 @@ async fn record_missed(
     Ok(())
 }
 
-pub(crate) fn job_expression(column: &str, payload: &Value) -> String {
+fn job_expression(column: &str, payload: &Value) -> String {
     let column = column.trim();
     if !column.is_empty() {
         return column.to_owned();
@@ -2626,8 +2626,72 @@ pub(crate) fn job_expression(column: &str, payload: &Value) -> String {
 /// How long after a job that runs once was skipped it is tried again.
 const SKIPPED_ONCE_RETRY: TimeDelta = TimeDelta::minutes(10);
 
+/// When a job that runs once and was skipped at `now` is tried again: never when it expires first.
+fn once_retry(payload: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let retry = now + SKIPPED_ONCE_RETRY;
+    (!expired_by(payload, retry)).then_some(retry)
+}
+
+/// How a run that was held at `now` leaves its job.
+#[derive(Clone, Copy, PartialEq)]
+enum AfterHold {
+    /// It has no later run.
+    Over,
+    /// The run is skipped and the job has a later one.
+    Skipped,
+    /// The job runs once, and that run is tried again.
+    Waits,
+}
+
+async fn after_hold(pool: &SqlitePool, job_id: &str, now: DateTime<Utc>) -> Result<AfterHold> {
+    let job: Option<(String, String, bool)> =
+        sqlx::query_as("SELECT expression, payload_json, enabled FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((expression, payload, true)) = job else {
+        return Ok(AfterHold::Over);
+    };
+    let payload = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    Ok(
+        if !runs_once(&job_expression(&expression, &payload), &payload) {
+            AfterHold::Skipped
+        } else if once_retry(&payload, now).is_some() {
+            AfterHold::Waits
+        } else {
+            AfterHold::Over
+        },
+    )
+}
+
+/// The jobs this computer runs once whose run was held and is to be tried again, each with why.
+pub(crate) async fn held_once_jobs(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<Vec<(String, String)>> {
+    use crate::supervisor::restricted::JOB_HELD;
+    let jobs: Vec<(String, String, String)> = sqlx::query_as(&format!(
+        "SELECT id, expression, payload_json FROM scheduled_jobs
+          WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}
+            AND instr(payload_json, ?) > 0"
+    ))
+    .bind(crate::cron_pin::current().machine)
+    .bind(JOB_HELD)
+    .fetch_all(conn)
+    .await?;
+    Ok(jobs
+        .into_iter()
+        .filter_map(|(id, expression, payload)| {
+            let payload: Value = serde_json::from_str(&payload).ok()?;
+            let why = payload["last_error"].as_str()?.strip_prefix(JOB_HELD)?;
+            let held = payload["last_status"] == "skipped"
+                && runs_once(&job_expression(&expression, &payload), &payload);
+            held.then(|| (id, why.to_owned()))
+        })
+        .collect())
+}
+
 /// Whether the job ends with its first run.
-pub(crate) fn runs_once(expression: &str, payload: &Value) -> bool {
+fn runs_once(expression: &str, payload: &Value) -> bool {
     expression.starts_with("once:")
         || payload.get("one_shot").and_then(Value::as_bool) == Some(true)
 }
@@ -2691,7 +2755,12 @@ pub async fn finish_run(
     if let Some(why) =
         error.filter(|error| error.starts_with(crate::supervisor::restricted::JOB_HELD))
     {
-        crate::spend_guard::tell_job_held(pool, job_id, why).await?;
+        // One that is tried again waits, which is told as long as it does ([`held_once_jobs`]).
+        let after = after_hold(pool, job_id, now).await?;
+        if after != AfterHold::Waits {
+            let again = after == AfterHold::Skipped;
+            crate::spend_guard::tell_job_held(pool, job_id, why, again).await?;
+        }
         settle_busy_skipped_run(pool, job_id, run_id, why, now).await?;
         return Ok(false);
     }
@@ -3502,7 +3571,8 @@ pub async fn note_run_health(
     // A held run is not an outage of the job (a run-now reaches here; `finish_run` skips it).
     if let Some(("failed", detail)) = &problem {
         if detail.starts_with(crate::supervisor::restricted::JOB_HELD) {
-            return crate::spend_guard::tell_job_held(pool, job_id, detail).await;
+            let again = after_hold(pool, job_id, Utc::now()).await? != AfterHold::Over;
+            return crate::spend_guard::tell_job_held(pool, job_id, detail, again).await;
         }
         // No rerun or repair either: it may have done part of its work, and the limit that
         // ended it is the owner's to lift.
@@ -7851,6 +7921,16 @@ mod tests {
                 .unwrap();
         assert_eq!((left[0].1, left[0].2.as_deref()), (0, None), "expired");
         assert!(left[1..].iter().all(|job| job.1 == 1 && job.2.is_some()));
+        // The two that are tried again wait; that the third has no run any more is an event.
+        let events = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].0.starts_with("held-job:expiring:"), "{events:?}");
+        let mut conn = pool.acquire().await.unwrap();
+        let mut waiting = held_once_jobs(&mut conn).await.unwrap();
+        waiting.sort_unstable();
+        let expected = ["once", "shot"].map(|id| (id.to_owned(), "limit".to_owned()));
+        assert_eq!(waiting, expected);
+        drop(conn);
 
         let later = Utc::now() + SKIPPED_ONCE_RETRY + TimeDelta::seconds(1);
         let again = claim_due_as(&pool, later, std::process::id(), &pinning)
@@ -7868,5 +7948,37 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(enabled, 0);
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(held_once_jobs(&mut conn).await.unwrap().is_empty());
+    }
+
+    /// A recurring job does not wait: its skipped run is an event, which stays after a later run.
+    #[tokio::test]
+    async fn a_skipped_run_of_a_recurring_job_stays_an_event() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at)
+             VALUES('digest', 'every 10m', '{}', 1, '2026-12-08T00:00:00+00:00')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let held = format!("{}limit", crate::supervisor::restricted::JOB_HELD);
+        let pinning = crate::cron_pin::Pinning::default();
+        for (after, error) in [(0, Some(held.as_str())), (11, None)] {
+            let at = Utc::now() + TimeDelta::minutes(after);
+            let job = claim_due_as(&pool, at, std::process::id(), &pinning)
+                .await
+                .unwrap()
+                .remove(0);
+            let ok = error.is_none();
+            finish_run(&pool, &job.id, &job.run_id, ok, error, "", None)
+                .await
+                .unwrap();
+            let events = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            let mut conn = pool.acquire().await.unwrap();
+            assert!(held_once_jobs(&mut conn).await.unwrap().is_empty());
+        }
     }
 }

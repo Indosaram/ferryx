@@ -672,6 +672,13 @@ impl AgentCore {
         crate::spend_guard::model_for(&self.pool, goal, harness, &listed).await
     }
 
+    /// Keeps why no core could do a check, or with `None` that one did it.
+    async fn note_check(&self, missed: Option<&str>) {
+        if let Err(error) = crate::spend_guard::note_check(&self.pool, missed).await {
+            tracing::warn!(%error, "whether a check was done was not kept");
+        }
+    }
+
     /// Reads a failed run on `harness` for a spend signal.
     pub async fn observe_failed(&self, harness: &str, message: &str) {
         let goal = current_goal();
@@ -1271,6 +1278,7 @@ impl SupervisorCore for AgentCore {
         let settings = self.settings().await?;
         let deadline = tokio::time::Instant::now() + deadline;
         let mut reasons = Vec::new();
+        let mut refused = false;
         let mut code = CORE_STOPPED;
         for choice in std::iter::once(&settings.core).chain(settings.fallback.as_ref()) {
             let key = format!("decide:{}", uuid::Uuid::new_v4());
@@ -1305,17 +1313,7 @@ impl SupervisorCore for AgentCore {
                     }
                 }
                 Err(failed) => {
-                    // A judgment has no reply to carry the reason to the owner.
-                    let goal = current_goal();
-                    let kept = crate::spend_guard::tell_held(
-                        &self.pool,
-                        &choice.harness,
-                        goal.as_deref(),
-                        &failed.reason,
-                    );
-                    if let Err(error) = kept.await {
-                        tracing::warn!(%error, "why a judgment did not start was not kept");
-                    }
+                    refused = true;
                     Err(failed)
                 }
             };
@@ -1329,6 +1327,7 @@ impl SupervisorCore for AgentCore {
                 Ok(reply) => {
                     self.close(&reply.thread).await;
                     if reply.question.is_none() {
+                        self.note_check(None).await;
                         return Ok(reply.text);
                     }
                     reasons.push(format!(
@@ -1345,9 +1344,14 @@ impl SupervisorCore for AgentCore {
                 }
             }
         }
+        let why = reasons.join("; ");
+        if refused {
+            // A judgment has no reply to carry the reason to the owner.
+            self.note_check(Some(&why)).await;
+        }
         Err(HubError::Agent {
             code,
-            message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
+            message: format!("the supervisor core cannot run: {why}"),
         })
     }
 
@@ -2002,6 +2006,41 @@ mod tests {
         let old = core_tools::hub().dispatch(&submit(&held[0])).await;
         assert_eq!(old.expect_err("revoked").code, "UNAUTHORIZED");
         core_tools::end_turn(4);
+    }
+
+    /// A check that the fallback did was completed; the owner is told only of one that no core did,
+    /// and no more once one is done.
+    #[tokio::test]
+    async fn a_check_is_missed_only_when_no_core_answered() {
+        let settings = CoreSettings {
+            core: choice("other"),
+            fallback: Some(choice("up")),
+        };
+        let (core, _, _data) = agent(settings).await;
+        let check = async || core.decide("judge", Duration::from_secs(5)).await.is_ok();
+        let missed = async || {
+            crate::spend_guard::send_notices(&core.pool, "slack:C:U")
+                .await
+                .unwrap();
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice_post:wait:check:%'",
+            )
+            .fetch_one(&core.pool)
+            .await
+            .unwrap()
+        };
+        for (session, done) in [("harness:other", true), ("harness:up", false)] {
+            crate::spend_guard::fence_overage(&core.pool, session, "overage", 1)
+                .await
+                .unwrap();
+            assert_eq!(check().await, done);
+            assert_eq!(missed().await, i64::from(!done), "{session}");
+        }
+        crate::supervisor::owner_commands::resume(&core.pool)
+            .await
+            .unwrap();
+        assert!(check().await);
+        assert_eq!(missed().await, 0);
     }
 
     #[tokio::test]

@@ -1334,10 +1334,7 @@ pub async fn run_session_turn(
         return None;
     };
     // A turn that was held never read the briefings; they wait for the next one.
-    if let Some(briefings) = briefings
-        .as_ref()
-        .filter(|_| outcome.turn_id != restricted::HELD_TURN)
-    {
+    if let Some(briefings) = briefings.as_ref().filter(|_| outcome.held.is_none()) {
         if let Err(error) =
             crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
         {
@@ -1355,6 +1352,14 @@ pub async fn run_session_turn(
             json!({"plan": plan_key, "thread": outcome.thread_id}),
         );
     }
+    // The owner is told of a chat whose last message a limit or a fence left without an answer.
+    match &outcome.held {
+        Some(why) => state.metadata.insert(
+            "unanswered".into(),
+            json!({"day": chrono::Utc::now().date_naive().to_string(), "why": why}),
+        ),
+        None => state.metadata.remove("unanswered"),
+    };
     if let Err(error) = save_state(pool, &turn.key, &state).await {
         tracing::warn!(%error, "session state was not saved");
     }
@@ -3715,6 +3720,7 @@ mod tests {
             thread_id: "t".into(),
             resumed: false,
             turn_id: "u".into(),
+            held: None,
             text: "done".into(),
             approvals_allowed: 0,
             approvals_denied: 0,

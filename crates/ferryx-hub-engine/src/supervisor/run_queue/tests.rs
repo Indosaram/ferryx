@@ -827,12 +827,22 @@ async fn a_run_signs_in_as_the_account_it_names_and_waits_when_there_is_none() {
         .env
         .contains(&("AGENT_HOME".into(), "/homes/work".into())));
     assert!(f.runs.try_recv().is_err(), "the other waits");
-    let notice: String =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:alpha:%'")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert!(notice.contains("no account gone"), "{notice}");
+    crate::spend_guard::send_notices(&f.pool, "slack:C:U")
+        .await
+        .unwrap();
+    let told = told(&f.pool).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("no account gone"), "{told:?}");
+}
+
+/// The messages for the owner about `gone` that were not taken back.
+async fn told(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT text FROM chat_outbox WHERE cancelled_at IS NULL AND instr(text, 'gone') > 0",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -847,19 +857,14 @@ async fn the_owner_is_told_when_the_agent_he_named_cannot_start() {
     .execute(&f.pool)
     .await
     .unwrap();
-    let today = || chrono::Utc::now().date_naive();
-    let first_day = today();
-    f.dispatcher.drain().await;
-    f.dispatcher.drain().await;
-    let days = (today() - first_day).num_days() + 1;
-    let notices: Vec<String> =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:gone:%'")
-            .fetch_all(&f.pool)
+    for _ in 0..2 {
+        f.dispatcher.drain().await;
+        crate::spend_guard::send_notices(&f.pool, "slack:C:U")
             .await
             .unwrap();
-    // He is told once a day, and midnight may fall between the two passes.
-    assert!((1..=days).contains(&(notices.len() as i64)), "{notices:?}");
-    assert!(notices[0].contains("gone"), "{notices:?}");
+    }
+    let told = told(&f.pool).await;
+    assert_eq!(told.len(), 1, "{told:?}");
 }
 
 #[tokio::test]
