@@ -89,6 +89,12 @@ test("ferryx-daemon shards fan out across runners and pack isolates pure-rust fr
   expect(picked.map(j => j.id)).toEqual(["ferryx-hub-core", "ferryx-account"]);
 });
 
+test("crates whose names start with ferryx-hub- share a runner like any other crate", () => {
+  const jobs = list({ crates: ["crates/ferryx-hub-proto/Cargo.toml", "crates/ferryx-hub-runtime/Cargo.toml"] }).filter(j => j.group === "crates");
+  const gha = { cls: "gha", name: "g1" };
+  expect(ids(claim(gha, jobs, [gha], { seconds: SECONDS }))).toEqual(["ferryx-hub-proto", "ferryx-hub-runtime"]);
+});
+
 test("check and bins gate commands do not pass the removed server feature", () => {
   const jobs = list();
   expect(jobs.find(j => j.id === "check").cmd).toBe("cargo check --locked --manifest-path src-tauri/Cargo.toml");

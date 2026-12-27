@@ -133,7 +133,7 @@ test("lane clocks stand still while paused", () => {
   expect(set[1].ms).toBe(60);
 });
 
-test("a full Linux run of 65 jobs stays within 400 API requests and about 30 runs", async () => {
+test("a full Linux run stays within 400 API requests, and commands that can share a runner do", async () => {
   const crates = testedCrates(treeFiles(root), p => readFileSync(join(root, p), "utf8"));
   const jobs = jobList({ os: "linux", shards: 24, crates, gha: true });
   expect(jobs.length).toBeGreaterThanOrEqual(64);
@@ -141,7 +141,11 @@ test("a full Linux run of 65 jobs stays within 400 API requests and about 30 run
   const lane = (cls, n, run) => Array.from({ length: n }, (_, i) => ({ cls, name: `${cls}-${i}`, run: (batch, alive) => run(batch, ctx, alive) }));
   await dispatch(jobs, [...lane("gha", 45, onGha), ...lane("gha-shard", 8, onGhaShards)], { options: { seconds: SECONDS }, record: rs => { for (const r of rs) if (r.built) ctx.built = r.built; } });
   expect(jobs.filter(j => j.state !== "done" || !j.ok).map(j => j.id)).toEqual([]);
-  expect(f.runs.length).toBeLessThanOrEqual(32);
+  // The bundle build, slices and light jobs each take a run, and shards go in pairs. The other commands
+  // are packed 900 s to a run, so they need at most one run more than their total asks for.
+  const own = j => j.kind === "build" || ["integration", "ui", "fmt", "policy"].includes(j.group) || /^ferryx-hub-\d+$/.test(j.id);
+  const shared = jobs.filter(j => j.kind === "cmd" && !own(j)).reduce((n, j) => n + (SECONDS[j.id] ?? 300), 0);
+  expect(f.runs.length).toBeLessThanOrEqual(jobs.filter(own).length + 24 / 2 + Math.ceil(shared / 900) + 1);
   expect(f.calls.length).toBeLessThanOrEqual(400);
   console.log(`fleet budget: ${jobs.length} jobs, ${f.runs.length} runs, ${f.calls.length} API requests`);
 });

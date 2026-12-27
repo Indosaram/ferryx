@@ -209,13 +209,13 @@ export const SECONDS = {
 };
 const PACK_SECONDS = 900;
 
-// The command jobs one runner takes at once. Retries, integration slices, sharded crates, and
-// lightweight non-Rust jobs run alone so shards fan out in parallel and non-Rust jobs stay on the
-// fast-boot path in farm-test.yml. Packed crate jobs share the exact same runner setup mode
-// (`pure-rust`, `vt-rust`, or `full`) so a pure-Rust batch never pulls WebKit/FFmpeg/Zig/swap.
+// The command jobs one runner takes at once. Retries, integration slices, and lightweight
+// non-Rust jobs (fmt, policy, ui-build, ui-test-*) run alone, as do the ferryx-hub shards (not the
+// ferryx-hub-* crates), so shards fan out in parallel and non-Rust jobs stay on the fast-boot path
+// in farm-test.yml.
 function pack(queue, seconds) {
   const [head] = queue;
-  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-engine-") || j.id.startsWith("ferryx-daemon-");
+  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || /^ferryx-hub-\d+$/.test(j.id);
   if (!head || !seconds || alone(head)) return queue.slice(0, 1);
   const headMode = jobMode(head);
   const cost = j => seconds[j.id] ?? 300;
