@@ -4244,6 +4244,7 @@ dependencies = [
  "ferryx-hub-proto",
  "hmac 0.12.1",
  "libc",
+ "libsqlite3-sys",
  "plist",
  "regex",
  "reqwest 0.12.28",

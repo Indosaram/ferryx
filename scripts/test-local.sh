@@ -63,6 +63,19 @@ if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null 2>&1 && command -v m
   esac
 fi
 
+# On Linux dev/test runs, link system libssl-dev when installed instead of compiling vendored
+# OpenSSL 3.6.3 from source (~3m44s uncached per target dir).
+if [ "$(uname -s)" = Linux ] && [ -z "${OPENSSL_NO_VENDOR:-}" ] && [ -z "${OPENSSL_DIR:-}" ] && [ -f /usr/include/openssl/ssl.h ]; then
+  for _ossl_lib in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib; do
+    if [ -f "$_ossl_lib/libssl.so" ] || [ -f "$_ossl_lib/libssl.a" ]; then
+      export OPENSSL_NO_VENDOR=1
+      export OPENSSL_INCLUDE_DIR=/usr/include
+      export OPENSSL_LIB_DIR="$_ossl_lib"
+      break
+    fi
+  done
+fi
+
 want() {
   case ",$ONLY," in
     *,all,*|*,"$1",*) return 0 ;;

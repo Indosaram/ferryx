@@ -309,7 +309,10 @@ async fn ensure_template_file(
     if let Err(error) = std::fs::rename(&vacuumed_db, &template_path) {
         if !template_path.is_file() {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(format!("install template {}: {error}", template_path.display()));
+            return Err(format!(
+                "install template {}: {error}",
+                template_path.display()
+            ));
         }
     }
     let _ = std::fs::remove_dir_all(&staging);
@@ -353,9 +356,8 @@ fn restore_from_template(
         | libsqlite3_sys::SQLITE_OPEN_NOMUTEX;
     // SAFETY: `uri` is NUL-terminated; `src` receives a freshly opened read-only connection
     // that is closed unconditionally before returning.
-    let open_rc = unsafe {
-        libsqlite3_sys::sqlite3_open_v2(uri.as_ptr(), &mut src, flags, std::ptr::null())
-    };
+    let open_rc =
+        unsafe { libsqlite3_sys::sqlite3_open_v2(uri.as_ptr(), &mut src, flags, std::ptr::null()) };
     if open_rc != libsqlite3_sys::SQLITE_OK || src.is_null() {
         if !src.is_null() {
             // SAFETY: `src` was initialized by `sqlite3_open_v2`.

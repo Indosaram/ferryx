@@ -84,6 +84,58 @@ if [ "$bf_mode" = full ] && [ -n "${GITHUB_ACTIONS:-}" ] && [ "$(os)" = linux ] 
   as_root fallocate -l 18G /bf-swap && as_root chmod 600 /bf-swap \
     && as_root mkswap /bf-swap >/dev/null && as_root swapon /bf-swap || echo "swap: setup failed" >&2
 fi
+# Share one cross-run prebuilt libghostty-vt cache directory across all OSes (cached by
+# actions/cache in farm-test.yml) so `zig build -Demit-lib-vt -Doptimize=ReleaseFast` (~4.5-5m)
+# runs only once per Ghostty SHA bump instead of on every vt-rust/full runner.
+ghostty_cache_dir_native() {
+  local dir="$HOME/.build-farm/ghostty-vt-cache"
+  mkdir -p "$dir"
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$dir"; else printf '%s' "$dir"; fi
+}
+
+# Prints the Unix path of a verified prebuilt libghostty-vt cache entry (`.complete` present)
+# matching `src-tauri/native_terminal/build_ghostty.rs`, or returns 1 on cache miss.
+ghostty_vt_cached_entry() {
+  local bg="src-tauri/native_terminal/build_ghostty.rs"
+  [ -f "$bg" ] || return 1
+  local sha zig_ver schema zig_target entry
+  sha=$(sed -nE 's/^pub const EXPECTED_GHOSTTY_SHA: &str = "([^"]+)".*/\1/p' "$bg" | head -n 1)
+  zig_ver=$(sed -nE 's/^pub const REQUIRED_ZIG_VERSION: &str = "([^"]+)".*/\1/p' "$bg" | head -n 1)
+  schema=$(sed -nE 's/^const ARTIFACT_CACHE_SCHEMA: &str = "([^"]+)".*/\1/p' "$bg" | head -n 1)
+  [ -n "$sha" ] && [ -n "$zig_ver" ] && [ -n "$schema" ] || return 1
+  case "$(os)-$(uname -m)" in
+    linux-x86_64) zig_target=x86_64-linux-gnu ;;
+    linux-aarch64) zig_target=aarch64-linux-gnu ;;
+    macos-*) zig_target=aarch64-macos ;;
+    windows-*) zig_target=x86_64-windows-msvc ;;
+    *) return 1 ;;
+  esac
+  entry="$HOME/.build-farm/ghostty-vt-cache/${sha}-zig${zig_ver}-${zig_target}-ReleaseFast-${schema}"
+  [ -f "$entry/.complete" ] || return 1
+  printf '%s' "$entry"
+}
+
+# On Linux dev/test runs, link system libssl-dev instead of compiling vendored OpenSSL 3.6.3
+# from source (~3m44s uncached per runner). Release builds always keep vendored OpenSSL.
+enable_linux_system_openssl_for_dev() {
+  [ "$(os)" = linux ] || return 0
+  [ "${BUILD_PROFILE:-dev}" != release ] || return 0
+  [ -z "${OPENSSL_NO_VENDOR:-}" ] && [ -z "${OPENSSL_DIR:-}" ] || return 0
+  [ -f /usr/include/openssl/ssl.h ] || return 0
+  local libdir=""
+  for cand in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib; do
+    if [ -f "$cand/libssl.so" ] || [ -f "$cand/libssl.a" ]; then
+      libdir="$cand"
+      break
+    fi
+  done
+  [ -n "$libdir" ] || return 0
+  export OPENSSL_NO_VENDOR=1
+  export OPENSSL_INCLUDE_DIR=/usr/include
+  export OPENSSL_LIB_DIR="$libdir"
+  echo "== farm-test openssl=system ($libdir)"
+}
+
 diag start
 echo "== farm-test mode=$bf_mode"
 
@@ -117,6 +169,7 @@ elif [ "$bf_mode" = pure-rust ] || [ "$bf_mode" = vt-rust ]; then
   ensure_bun
   ensure_fast_linux_linker
   ensure_nextest
+  enable_linux_system_openssl_for_dev
   if [ "$(os)" = linux ]; then
     command -v cmake >/dev/null 2>&1 || apt_install cmake
   fi
@@ -124,9 +177,20 @@ elif [ "$bf_mode" = pure-rust ] || [ "$bf_mode" = vt-rust ]; then
     export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
   fi
   if [ "$bf_mode" = vt-rust ]; then
-    ensure_zig 0.17.0
-    [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
-    bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+    export FERRYX_GHOSTTY_CACHE_DIR="$(ghostty_cache_dir_native)"
+    if _ghostty_entry=$(ghostty_vt_cached_entry); then
+      if command -v cygpath >/dev/null 2>&1; then
+        export FERRYX_GHOSTTY_VT_PREFIX="$(cygpath -w "$_ghostty_entry")"
+      else
+        export FERRYX_GHOSTTY_VT_PREFIX="$_ghostty_entry"
+      fi
+      echo "== farm-test ghostty-vt=cached ($FERRYX_GHOSTTY_VT_PREFIX)"
+    else
+      echo "== farm-test ghostty-vt=miss (building via Zig 0.17.0)"
+      ensure_zig 0.17.0
+      [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
+      bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+    fi
   fi
 else
   if [ "$(os)" = windows ]; then
@@ -148,6 +212,8 @@ else
   ensure_all_linux_deps
   ensure_fast_linux_linker
   ensure_nextest
+  enable_linux_system_openssl_for_dev
+  export FERRYX_GHOSTTY_CACHE_DIR="$(ghostty_cache_dir_native)"
   # Only commands that build voice-processing (src-tauri's default features do) get the voice tools,
   # so every other farm run keeps its environment as it was.
   case "$BF_CMD" in *voice-processing* | *ferryx-rd-viewer* | *src-tauri* | *test-fleet/shard.mjs*) ensure_voice_build_tools ;; esac
@@ -157,8 +223,13 @@ else
     export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
   fi
   [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
-  # zig's own package fetch fails some of the time on hosted runners; curl with retries does not.
-  bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+  if _ghostty_entry=$(ghostty_vt_cached_entry); then
+    echo "== farm-test ghostty-vt=cached-dir ($_ghostty_entry)"
+  else
+    echo "== farm-test ghostty-vt=miss (prefetching + building via Zig 0.17.0)"
+    # zig's own package fetch fails some of the time on hosted runners; curl with retries does not.
+    bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+  fi
   if [ "$(os)" = linux ] || [ "$(os)" = windows ]; then
     # Multi-GB staticlib/cdylib outputs overflow the runner disk; tests need only the rlib.
     [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml

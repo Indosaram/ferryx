@@ -98,6 +98,16 @@ jobs:
           shared-key: macos-15-tests-no-debuginfo-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Cache prebuilt libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
+      - name: Configure prebuilt libghostty-vt cache path
+        shell: bash
+        run: echo "FERRYX_GHOSTTY_CACHE_DIR=$HOME/.build-farm/ghostty-vt-cache" >> "$GITHUB_ENV"
+
       # Every Ferryx build compiles through sccache (AGENTS.md): the shared Cloudflare R2 bucket when
       # it answers, a local disk cache otherwise (fork PRs, endpoint down).
       - name: Configure sccache
@@ -304,7 +314,7 @@ jobs:
         run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
 
       - name: Test hub MCP declaration and dispatch contracts
-        run: cargo test --manifest-path crates/ferryx-hub/Cargo.toml --lib 'mcp::'
+        run: cargo test -p ferryx-hub-http -p ferryx-hub --lib 'mcp::'
 
       - name: Test remote-desktop MCP dispatch contracts
         # Report both suites even when the hub contract fails; either failure keeps the job red.
@@ -348,6 +358,19 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
+      - name: Cache Cargo registry and farm tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.build-farm/nextest-0.9.154
+            ~/.build-farm/sccache-0.21.0
+          key: hub-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            hub-ci-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Configure sccache
         uses: ./.github/actions/configure-sccache
         with:
@@ -357,11 +380,17 @@ jobs:
 
       # Every feature the app ships. The two left out, telegram-stub-api and test-env-isolation, are
       # test seams for the app crate; test-env-isolation hides the hub env file that the integration
-      # tests here write and read.
+      # tests here write and read. Run all 8 hub workspace crates in one unified nextest pass.
       - name: Test the supervisor hub
-        run: >-
-          cargo test --manifest-path crates/ferryx-hub/Cargo.toml --no-fail-fast --lib --tests
-          --features hub-slack,hub-discord,hub-voice,hub-telegram,hub-mcp-client
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/farm-test/lib.sh
+          ensure_nextest
+          bash scripts/lib/cargo-test-run.sh --locked \
+            -p ferryx-hub-core -p ferryx-hub-voice -p ferryx-hub-sync -p ferryx-hub-engine \
+            -p ferryx-hub-checkpoint -p ferryx-hub-agent -p ferryx-hub-http -p ferryx-hub \
+            --features ferryx-hub/hub-slack,ferryx-hub/hub-discord,ferryx-hub/hub-voice,ferryx-hub/hub-telegram,ferryx-hub/hub-mcp-client
 
   # =========================================================================
   # LEGACY MATRIX: MANUAL DISPATCH ONLY
@@ -627,6 +656,25 @@ jobs:
         with:
           workspaces: '. -> target'
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache prebuilt libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
+      - name: Configure prebuilt libghostty-vt cache and Linux system OpenSSL
+        shell: bash
+        run: |
+          dir="$HOME/.build-farm/ghostty-vt-cache"
+          mkdir -p "$dir"
+          if command -v cygpath >/dev/null 2>&1; then dir="$(cygpath -w "$dir")"; fi
+          echo "FERRYX_GHOSTTY_CACHE_DIR=$dir" >> "$GITHUB_ENV"
+          if [ "${{ matrix.os_name }}" = linux ] && [ -f /usr/include/openssl/ssl.h ] && [ -f /usr/lib/x86_64-linux-gnu/libssl.so ]; then
+            echo "OPENSSL_NO_VENDOR=1" >> "$GITHUB_ENV"
+            echo "OPENSSL_INCLUDE_DIR=/usr/include" >> "$GITHUB_ENV"
+            echo "OPENSSL_LIB_DIR=/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          fi
 
       # Every Ferryx build compiles through sccache (AGENTS.md): the shared Cloudflare R2 bucket when
       # it answers, a local disk cache otherwise (fork PRs, endpoint down).

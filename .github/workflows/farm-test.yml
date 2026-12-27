@@ -102,7 +102,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          submodules: ${{ (inputs.mode == 'pure-rust' || inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) && 'false' || 'recursive' }}
+          submodules: ${{ (inputs.mode == 'pure-rust' || inputs.mode == 'vt-rust' || inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) && 'false' || 'recursive' }}
           persist-credentials: false
 
       # configure-sccache asks rustup for the pinned rustc, so it has to be installed first.
@@ -150,6 +150,13 @@ jobs:
           key: farm-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
           restore-keys: |
             farm-tools-v2-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache prebuilt libghostty-vt
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.mode == 'pure-rust' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
 
       - name: Configure sccache
         if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
@@ -241,6 +248,13 @@ jobs:
         with:
           path: src-tauri/vendor/ghostty/zig-pkg
           key: farm-zig-pkg-v1-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
+
+      - name: Cache prebuilt libghostty-vt
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.mode == 'pure-rust' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
 
       - name: Run farm-test
         shell: bash
