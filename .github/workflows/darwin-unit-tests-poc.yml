@@ -1,4 +1,4 @@
-name: Darwin Unit Tests PoC (iDroid on ARM Linux)
+name: Darwin Full Build PoC (macos-cross-action on ARM Linux)
 
 on:
   workflow_dispatch:
@@ -7,66 +7,86 @@ on:
       - feat/darwin-unit-test-poc
 
 jobs:
-  darwin-unit-test-poc:
-    name: macOS ARM64 unit tests on ubuntu-24.04-arm
+  darwin-full-build-poc:
+    name: Full src-tauri macOS ARM64 build on ubuntu-24.04-arm
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
-      - name: Checkout
+      - name: Checkout repository (submodules: recursive)
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Setup Rust toolchain + aarch64-apple-darwin target
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: llvm-tools
+          targets: aarch64-apple-darwin
+
+      - name: Install Linux native build tools (meson, ninja, cmake, pkg-config)
         run: |
-          rustup show active-toolchain
-          rustup target add aarch64-apple-darwin
-          rustc --version
-          cargo --version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq meson ninja-build cmake pkg-config perl
+          meson --version
+          ninja --version
+          cmake --version
+
+      - name: Cache prebuilt libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-cross-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
+      - name: Configure prebuilt libghostty-vt cache path
+        run: echo "FERRYX_GHOSTTY_CACHE_DIR=$HOME/.build-farm/ghostty-vt-cache" >> "$GITHUB_ENV"
+
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+
+      - name: Install Frontend dependencies & Build UI
+        run: |
+          bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+          bun run --cwd ui build
+
+      - name: Fetch FFmpeg SDK (aarch64-apple-darwin)
+        run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
 
       - name: Setup macOS cross-compilation toolchain
         uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
 
-      - name: Build aarch64-apple-darwin unit test binaries
-        id: build
+      - name: Full cargo build (src-tauri -> aarch64-apple-darwin)
         run: |
           set -euo pipefail
-          FOUNDATION_BIN=$(
-            cargo test --lib -p ferryx-foundation --target aarch64-apple-darwin --no-run --message-format=json \
-              | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and (.executable != null)) | .executable' \
-              | tail -n 1
-          )
-          POWER_BIN=$(
-            cargo test --lib -p ferryx-power --target aarch64-apple-darwin --no-run --message-format=json \
-              | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and (.executable != null)) | .executable' \
-              | tail -n 1
-          )
-          echo "foundation_bin=${FOUNDATION_BIN}" >> "$GITHUB_OUTPUT"
-          echo "power_bin=${POWER_BIN}" >> "$GITHUB_OUTPUT"
-          file "${FOUNDATION_BIN}" "${POWER_BIN}"
+          START_TS=$(date +%s)
+          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
+          END_TS=$(date +%s)
+          echo "FULL_BUILD_SECONDS=$((END_TS - START_TS))"
+          ls -lh target/aarch64-apple-darwin/debug/ferryx target/aarch64-apple-darwin/debug/ferryx-cli
+          file target/aarch64-apple-darwin/debug/ferryx target/aarch64-apple-darwin/debug/ferryx-cli
 
-      - name: Run ferryx-foundation unit tests in headless iDroid (macOS)
-        id: test-foundation
-        uses: ShintoKosei/xcode-linux-arm-action/actions/test-binary@v1
-        with:
-          accept-apple-license: "true"
-          system: "macos"
-          binary-path: ${{ steps.build.outputs.foundation_bin }}
-          binary-args: "--test-threads=1"
-
-      - name: Run ferryx-power unit tests in headless iDroid (macOS + CoreFoundation)
-        id: test-power
-        continue-on-error: true
-        uses: ShintoKosei/xcode-linux-arm-action/actions/test-binary@v1
-        with:
-          accept-apple-license: "true"
-          system: "macos"
-          binary-path: ${{ steps.build.outputs.power_bin }}
-          binary-args: "--test-threads=1"
-          free-disk-space: "false"
-
-      - name: Report test summary
+      - name: Show sccache stats
         if: always()
-        run: |
-          echo "ferryx-foundation exit_code=${{ steps.test-foundation.outputs.exit-code }}"
-          echo "ferryx-power exit_code=${{ steps.test-power.outputs.exit-code }}"
+        run: sccache --show-stats || true
