@@ -1,4 +1,4 @@
-# Unified root Cargo workspace for Ferryx (src-tauri + all 57 core crates under crates/).
+# Unified root Cargo workspace for Ferryx (src-tauri + all 64 core crates under crates/).
 # Single Cargo.lock, unified dependency resolution, single profile truth, and full cross-crate
 # compile/test pipelining for both distributed farm runs and single-machine runs.
 #
@@ -33,8 +33,15 @@ members = [
     "crates/ferryx-desktop-notify",
     "crates/ferryx-file-preview",
     "crates/ferryx-foundation",
+    "crates/ferryx-hub-agent",
+    "crates/ferryx-hub-checkpoint",
+    "crates/ferryx-hub-core",
+    "crates/ferryx-hub-engine",
+    "crates/ferryx-hub-http",
     "crates/ferryx-hub-proto",
     "crates/ferryx-hub-runtime",
+    "crates/ferryx-hub-sync",
+    "crates/ferryx-hub-voice",
     "crates/ferryx-hub",
     "crates/ferryx-mail-core",
     "crates/ferryx-mail-proto",
@@ -262,6 +269,27 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-remote-gateway]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-core]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-voice]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-sync]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-engine]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-checkpoint]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-agent]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-http]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-hub-runtime]

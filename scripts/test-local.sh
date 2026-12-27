@@ -120,11 +120,26 @@ fi
 if want crates; then
   run_stage crates bash -c '
     set -euo pipefail
-    # 1. Single parallel workspace build + nextest across all 58 non-app/non-hub workspace crates.
-    bash scripts/lib/cargo-test-run.sh --locked --workspace --exclude ferryx --exclude ferryx-hub
-    # 2. ferryx-hub with all production chat connectors enabled (kept separate from ferryx dev-deps).
-    hub_f=$(bun scripts/lib/crate-features.mjs crates/ferryx-hub/Cargo.toml)
-    bash scripts/lib/cargo-test-run.sh --locked --manifest-path crates/ferryx-hub/Cargo.toml $hub_f
+    # 1. Single parallel workspace build + nextest across all non-app/non-feature-hub crates.
+    bash scripts/lib/cargo-test-run.sh --locked --workspace \
+      --exclude ferryx \
+      --exclude ferryx-hub \
+      --exclude ferryx-hub-core \
+      --exclude ferryx-hub-voice \
+      --exclude ferryx-hub-engine \
+      --exclude ferryx-hub-agent \
+      --exclude ferryx-hub-http
+    # 2. Feature-bearing hub crates with all production chat connectors enabled (unified target dir).
+    while read -r m f; do
+      [ -n "$m" ] || continue
+      bash scripts/lib/cargo-test-run.sh --locked --manifest-path "$m" $f
+    done < <(bun scripts/lib/crate-features.mjs --batch \
+      crates/ferryx-hub-core/Cargo.toml \
+      crates/ferryx-hub-voice/Cargo.toml \
+      crates/ferryx-hub-engine/Cargo.toml \
+      crates/ferryx-hub-agent/Cargo.toml \
+      crates/ferryx-hub-http/Cargo.toml \
+      crates/ferryx-hub/Cargo.toml)
     # 3. Excluded sub-workspaces (ferryx-rd under PipeWire, plus standalone prototype/engine crates).
     if command -v wireplumber >/dev/null 2>&1; then
       bash crates/ferryx-rd/ferryx-rd-host/tests/support/with-pipewire.sh \
