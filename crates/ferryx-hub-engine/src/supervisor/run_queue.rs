@@ -31,6 +31,10 @@ use crate::storage::{now_rfc3339, WriteTx};
 
 /// The goal is waiting for a run slot; the reason follows the code.
 pub const RUN_QUEUED: &str = "RUN_QUEUED";
+/// Leads the lane's queued reason while a limit, a fence, a pin or a missing agent holds the goal's
+/// run or review: the owner is told of it as long as it stands
+/// ([`crate::spend_guard::send_notices`]).
+pub const RUN_HELD: &str = "RUN_HELD: ";
 /// A run failed; the cause follows the code.
 pub const RUN_FAILED: &str = "RUN_FAILED";
 /// The harness is waiting for an answer ([`RunQueue::answer`]).
@@ -122,6 +126,11 @@ pub(super) async fn is_run_thread(
         .fetch_one(pool)
         .await?,
     )
+}
+
+/// The goal waits for something its owner is told of.
+fn held(why: &str) -> Result<RunAdmission, SupervisorError> {
+    Ok(RunAdmission::Waiting(format!("{RUN_HELD}{why}")))
 }
 
 fn guard_error(error: crate::error::HubError) -> SupervisorError {
@@ -358,16 +367,14 @@ impl RunQueue {
             }
         };
         let Some(harness) = harnesses.into_iter().find(|info| info.id == harness_id) else {
-            let why = format!("harness {harness_id} is not registered");
-            return self.agent_missing(goal, &harness_id, &why).await;
+            return held(&format!("harness {harness_id} is not registered"));
         };
         if !harness.available {
             let why = harness
                 .unavailable_reason
                 .as_deref()
                 .unwrap_or("no reason given");
-            let why = format!("harness {harness_id} is unavailable: {why}");
-            return self.agent_missing(goal, &harness_id, &why).await;
+            return held(&format!("harness {harness_id} is unavailable: {why}"));
         }
         crate::spend_guard::harness_available(&self.pool)
             .await
@@ -378,13 +385,12 @@ impl RunQueue {
             match self.host.account_env(&harness_id, &account).await {
                 Ok(env) => env,
                 Err(error) => {
-                    let why = error.to_string();
-                    return self.agent_missing(goal, &harness_id, &why).await;
+                    return held(&format!("harness {harness_id} cannot sign in: {error}"));
                 }
             }
         };
         let goal_id = Some(goal.goal_id.as_str());
-        let held = match crate::spend_guard::hold(&self.pool, &harness_id, goal_id)
+        let reason = match crate::spend_guard::hold(&self.pool, &harness_id, goal_id)
             .await
             .map_err(guard_error)?
         {
@@ -396,11 +402,8 @@ impl RunQueue {
                     .err()
             }
         };
-        if let Some(reason) = held {
-            crate::spend_guard::tell_held(&self.pool, &harness_id, goal_id, &reason)
-                .await
-                .map_err(guard_error)?;
-            return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
+        if let Some(reason) = reason {
+            return held(&reason);
         }
         if let Some(reason) = self.slot_hold(&harness_id, &account).await? {
             return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
@@ -533,19 +536,6 @@ impl RunQueue {
                 })
                 .ok_or_else(|| "no other harness is available".to_owned()),
         }
-    }
-
-    /// The goal waits for an agent this machine cannot start, and its owner is told why.
-    async fn agent_missing(
-        &self,
-        goal: &SupervisorGoal,
-        harness_id: &str,
-        why: &str,
-    ) -> Result<RunAdmission, SupervisorError> {
-        crate::spend_guard::tell_held(&self.pool, harness_id, Some(&goal.goal_id), why)
-            .await
-            .map_err(guard_error)?;
-        Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {why}")))
     }
 
     async fn slot_hold(
@@ -813,6 +803,14 @@ impl RunQueue {
                     }
                     Some(RunEvent::Text(_) | RunEvent::Tool { .. }) => {}
                     Some(RunEvent::Ended(RunEnd::Succeeded { response })) if thread.is_some() => {
+                        let observed = crate::spend_guard::observe_success(
+                            &self.pool,
+                            &run.goal.goal_id,
+                            false,
+                        );
+                        if let Err(error) = observed.await {
+                            tracing::warn!(%error, run_id = %run.run_id, "the quota block of a lane was not lifted");
+                        }
                         return Some(Outcome::Succeeded(response))
                     }
                     Some(RunEvent::Ended(RunEnd::Succeeded { .. })) => {

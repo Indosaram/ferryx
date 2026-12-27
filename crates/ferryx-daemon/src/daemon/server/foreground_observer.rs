@@ -1,6 +1,7 @@
 //! Foreground process observation and program status relay.
 
 use super::*;
+use crate::remote::state::PaneAgent;
 
 /// Takes the full process listing the foreground observer classifies sessions against.
 pub(super) type ProcessSnapshotCapture =
@@ -153,6 +154,21 @@ impl crate::terminal::program_status_ingest::ProgramStatusPublisher for ProgramS
 }
 
 impl DaemonServer {
+    /// Where a pane's transitions start at its first listing: with the agent whose conversation
+    /// the daemon before this one handed over, so an exit neither daemon saw is still released
+    /// once the shell is in front.
+    fn first_transition(&self, id: &str) -> crate::terminal::foreground::ProcessTransition {
+        self.agent_states
+            .retained_state(id)
+            .filter(|state| {
+                state.origin == crate::daemon::protocol::AgentStateOrigin::ProcessObserved
+                    && state.provider_session.is_some()
+            })
+            .and_then(|state| state.agent)
+            .map(|agent| crate::terminal::foreground::ProcessTransition::handed_over(&agent))
+            .unwrap_or_default()
+    }
+
     pub(super) fn spawn_foreground_observer(self: &Arc<Self>) {
         self.spawn_foreground_observer_with(Arc::new(
             crate::terminal::foreground::capture_process_snapshot,
@@ -260,6 +276,9 @@ impl DaemonServer {
                     sampled_markers.retain(|id, _| live_ids.contains(id.as_str()));
                     markers.retain(|id, _| live_ids.contains(id.as_str()));
                     server.protocol_reporters.retain(|id| live_ids.contains(id));
+                    server
+                        .remote_state
+                        .retain_pane_agents(|id| live_ids.contains(id));
                 }
                 while let Ok((id, agent_pid, finished)) = probe_done.try_recv() {
                     if let Some(probe) = probes.get_mut(&id).filter(|p| p.agent_pid == agent_pid) {
@@ -388,7 +407,7 @@ impl DaemonServer {
                                         .and_then(|_| requested_revisions.get(&id).copied());
                                     let edge = transitions
                                         .entry(id.clone())
-                                        .or_default()
+                                        .or_insert_with(|| server.first_transition(&id))
                                         .observe(observation);
                                     // A program that took the terminal may have enabled the kitty
                                     // keyboard protocol or modifyOtherKeys and been killed before it
@@ -502,6 +521,16 @@ impl DaemonServer {
                                         }
                                         None => {}
                                     }
+                                        let agent =
+                                            if server.session_service.session_agent_released(&id) {
+                                                Some(PaneAgent::Left)
+                                            } else {
+                                                transitions
+                                                    .get(&id)
+                                                    .filter(|transition| transition.holds_agent())
+                                                    .map(|_| PaneAgent::Listed)
+                                            };
+                                        server.remote_state.note_pane_agent(&id, agent);
                                     }
                                 }
                                 Err(error) => {

@@ -155,6 +155,11 @@ impl WorkToolRejection {
 #[async_trait]
 pub trait WorkToolHandler: Send + Sync {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection>;
+
+    /// The engine ran the turn `turn` of `scope` to its end while the turn is still registered:
+    /// finishes what the owner's message settled and no tool call finished. A turn that runs again
+    /// after a failure is finished also when it failed, a streamed one only when it completed.
+    async fn finish_turn(&self, _scope: &ConversationScope, _turn: u64) {}
 }
 
 /// Rejects every call until the supervisor service installs its handler.

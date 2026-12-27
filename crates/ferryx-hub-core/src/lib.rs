@@ -24,6 +24,7 @@ pub mod running_bot;
 pub mod runs;
 pub mod runtime_signals;
 pub mod ssrf;
+pub mod staged_swap;
 pub mod storage;
 pub mod supervisor_home;
 pub mod table_image;

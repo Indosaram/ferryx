@@ -44,6 +44,8 @@ pub struct ProcessTransition {
     agent: Option<&'static str>,
     /// Consecutive listings that showed a non-agent, non-shell foreground while an agent was held.
     other_streak: u8,
+    /// An agent the daemon before this one knew and no listing here has shown yet.
+    handed_over: bool,
 }
 
 /// Whether two process-derived agent names are the same program for tracking purposes.
@@ -74,12 +76,28 @@ pub fn published_agent_id(name: &str) -> String {
 }
 
 impl ProcessTransition {
+    /// A pane whose agent another daemon knew before this one lists the pane for the first time:
+    /// when its shell is in front by then, the exit is still an edge. Another program in front
+    /// says nothing of an agent no listing has shown: it may run inside that program (tmux).
+    pub fn handed_over(agent: &str) -> Self {
+        Self {
+            handed_over: ferryx_agent_detect::registry::resolve(agent).is_some(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a listing showed an agent in the pane and none since then showed that it left.
+    pub fn holds_agent(&self) -> bool {
+        self.agent.is_some()
+    }
+
     pub fn observe(&mut self, current: Option<Foreground>) -> Option<AgentProcessEdge> {
         // Unknown ownership is not evidence in either direction.
         let current = current?;
         match current {
             Foreground::Agent { agent, .. } => {
                 self.other_streak = 0;
+                self.handed_over = false;
                 match self.agent.replace(agent) {
                     None => Some(AgentProcessEdge::Observed),
                     // The same program family still owns the pane (a restarted `claude` from the
@@ -96,9 +114,10 @@ impl ProcessTransition {
             // runs whatever came next in the command line, and only then prompts. Releasing only
             // on an immediate agent -> shell edge therefore misses real exits and pins the pane
             // to its last activity forever. The shell owning the foreground is the evidence.
-            Foreground::Shell if self.agent.is_some() => {
+            Foreground::Shell if self.agent.is_some() || self.handed_over => {
                 self.agent = None;
                 self.other_streak = 0;
+                self.handed_over = false;
                 Some(AgentProcessEdge::Released)
             }
             // A non-agent, non-shell foreground while no agent is a child of the shell nor in the
@@ -1226,6 +1245,27 @@ mod platform {
             assert_eq!(classify(&prompt, 100, 500, pane), None);
         }
 
+        /// A live agent that is not in front (suspended, or its group not in front yet) is still
+        /// the pane's agent, so the shell in front of it is no evidence of its exit.
+        #[test]
+        fn a_live_agent_behind_its_shell_is_not_read_as_the_shell() {
+            let pane = Some(PTS3);
+            let rows = [
+                row(100, 1, 100, pane, "-bash"),
+                row(300, 100, 300, pane, "claude"),
+            ];
+            assert_eq!(
+                classify(&rows, 100, 100, pane),
+                Some(Observation {
+                    foreground: Foreground::Agent {
+                        pid: 300,
+                        agent: "claude",
+                    },
+                    shell_alone: false,
+                })
+            );
+        }
+
         /// Review N2: a writer whose parent exited (reparented to init or a subreaper) in a
         /// background group of its own is neither the shell's child nor in its foreground group,
         /// yet it still has the pane as its controlling terminal and can write to it. Its live
@@ -2213,6 +2253,40 @@ mod tests {
             Some(AgentProcessEdge::Released),
             "an unknown or unrelated foreground must not consume the pending agent exit"
         );
+    }
+
+    #[test]
+    fn an_agent_only_another_daemon_saw_is_released_by_its_shell_alone() {
+        let shell = Some(Foreground::Shell);
+        let claude = Some(Foreground::Agent {
+            pid: 42,
+            agent: "claude",
+        });
+        let mut left = ProcessTransition::handed_over("claude");
+        assert_eq!(left.observe(None), None, "unknown is no evidence");
+        assert_eq!(left.observe(shell), Some(AgentProcessEdge::Released));
+        assert_eq!(left.observe(shell), None);
+        assert_eq!(left.observe(claude), Some(AgentProcessEdge::Observed));
+
+        // The agent runs inside tmux: the listing shows only the tmux client.
+        let mut in_tmux = ProcessTransition::handed_over("claude");
+        for _ in 0..=OTHER_RELEASE_LISTINGS {
+            assert_eq!(in_tmux.observe(Some(Foreground::Other)), None);
+        }
+        assert!(!in_tmux.holds_agent(), "no listing showed it");
+        assert_eq!(in_tmux.observe(shell), Some(AgentProcessEdge::Released));
+
+        // Once a listing here showed the agent, it is followed like any other.
+        let mut running = ProcessTransition::handed_over("claude");
+        assert_eq!(running.observe(claude), Some(AgentProcessEdge::Observed));
+        assert!(running.holds_agent());
+        assert_eq!(running.observe(Some(Foreground::Other)), None);
+        assert_eq!(
+            running.observe(Some(Foreground::Other)),
+            Some(AgentProcessEdge::Released)
+        );
+        assert!(!running.holds_agent());
+        assert_eq!(running.observe(shell), None);
     }
 
     #[test]

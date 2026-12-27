@@ -3,7 +3,9 @@
 //! dedupe store of all messengers), forwards as
 //! quoted text, and a reply to a notice as that pane's answer. The turn itself, question
 //! matching and delivery are [`super::owner_turn`]'s.
-use std::sync::LazyLock;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use sqlx::SqlitePool;
 
@@ -15,6 +17,10 @@ use crate::agent_control::AgentControl;
 const SEEN_DAYS: i64 = 7;
 /// This process, in the record of a message it is still handling.
 static INSTANCE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+/// Taken messages this process gave back ([`release`]), each with the database that records it: the
+/// bots of two hubs in one process may read the same chat.
+static RELEASED: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
 
 /// One inbound message, normalized by its messenger.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,11 +111,19 @@ fn record_id(platform: &str, chat: &str, message_id: &str) -> String {
     }
 }
 
+fn database(pool: &SqlitePool) -> PathBuf {
+    pool.connect_options().get_filename().to_owned()
+}
+
 /// Takes the message for this process; false when it is already kept or being handled here. A
 /// message another process took and never [`keep`]-ed (it crashed) is taken again. When the
 /// record cannot be written the message is taken anyway, so the owner is not left unanswered.
 pub async fn take(pool: &SqlitePool, platform: &str, chat: &str, message_id: &str) -> bool {
     let id = record_id(platform, chat, message_id);
+    let released = RELEASED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(database(pool), id.clone()));
     let now = chrono::Utc::now();
     // `<time>` once kept, `<time> <instance>` while in flight.
     let mine = format!("{} {}", now.to_rfc3339(), *INSTANCE);
@@ -136,12 +150,21 @@ pub async fn take(pool: &SqlitePool, platform: &str, chat: &str, message_id: &st
     }
     .await;
     match written {
-        Ok(result) => result.rows_affected() == 1,
+        Ok(result) => released || result.rows_affected() == 1,
         Err(error) => {
             tracing::warn!(%error, platform, "an inbound message was not recorded as taken");
             true
         }
     }
+}
+
+/// Gives a taken message back, so its next delivery to this process is taken again. This needs no
+/// write: a message is given back when the database takes none.
+pub fn release(pool: &SqlitePool, platform: &str, chat: &str, message_id: &str) {
+    RELEASED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((database(pool), record_id(platform, chat, message_id)));
 }
 
 const PENDING_TABLE: &str = "CREATE TABLE IF NOT EXISTS slack_inbound_pending (

@@ -23,8 +23,8 @@
 //! and a provisional holder may turn out to be a standby, so an edit there would fork from the
 //! holder's copy. [`merge_database`] applies that rule both ways: a
 //! standby merges every checkpoint it pulls from the holder ([`merge_checkpoint`]), and a
-//! promotion that imports the holder's checkpoint puts this machine's run state back from the
-//! database the import replaced ([`settle_opened`]). Definitions are ordered by `defined_at`
+//! promotion that imports the holder's checkpoint takes this machine's run state along from the
+//! database the import replaces ([`settle_opened`]). Definitions are ordered by `defined_at`
 //! (owner writes only; `updated_at` also moves on every run), the owner's enabled setting by
 //! `enabled_at`, and a deletion
 //! (`cron_job_tombstones`) wins over a copy defined no later than it.
@@ -39,6 +39,7 @@ use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
+use crate::supervisor::owner_decision;
 
 /// The pin of a job whose machine is not known: no machine runs it until the owner re-pins it.
 pub const UNKNOWN_MACHINE: &str = "unknown";
@@ -268,6 +269,21 @@ pub fn current() -> Pinning {
         .unwrap_or_default()
 }
 
+/// Whether a stop the owner said to a computer of the bot (and not one left by an older build)
+/// keeps scheduled jobs of this machine from running.
+pub async fn held_by_stop(pool: &SqlitePool, pinning: &Pinning) -> Result<bool> {
+    let last = crate::supervisor::owner_commands::stop_state(pool).await?;
+    if !last.recorded_stop() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE enabled = 1 AND machine_id IS ?)",
+    )
+    .bind(&pinning.machine)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// The machine `job_id` is pinned to: `None` when there is no such job, `Some(None)` for an
 /// unpinned row.
 pub async fn job_machine(pool: &SqlitePool, job_id: &str) -> Result<Option<Option<String>>> {
@@ -363,11 +379,11 @@ pub async fn record_import_source(
     Ok(())
 }
 
-/// What the daemon does once it opened (and migrated) its hub database. When an import
-/// replaced the database, `previous` is the replaced file: this machine's run state, its own
-/// jobs the holder does not know yet and its deletions are put back from it
-/// ([`merge_database`] with the replaced database as the run-state authority). Unpinned rows
-/// stay unpinned: only the lease settles them.
+/// What a staged import gets before it becomes this machine's hub database, once its copy `pool`
+/// is opened and migrated. `previous` is the database it replaces: this machine's run state, its
+/// own jobs the holder does not know yet, its deletions, its lines for the owner and his stop or
+/// resume are taken from it ([`merge_database`] with the replaced database as the run-state
+/// authority). Unpinned rows stay unpinned: only the lease settles them.
 pub async fn settle_opened(
     pool: &SqlitePool,
     previous: Option<&Path>,
@@ -377,6 +393,7 @@ pub async fn settle_opened(
         let carried = merge_database(pool, previous, pinning, Authority::RunState, None).await?;
         tracing::info!(carried, previous = %previous.display(), "this machine's cron jobs were kept across the imported database");
     }
+    crate::spend_guard::forget_holds(pool).await?;
     Ok(())
 }
 
@@ -436,7 +453,11 @@ pub enum Authority {
 /// the defining copy is newer and the owner set `enabled` after this machine's copy did
 /// (`enabled_at`); a newer definition that changed the schedule or pin, or set `enabled`,
 /// takes the defining side's next run. A row `other` leaves
-/// unpinned gets `other_unpinned`. Returns the jobs added, changed or deleted.
+/// unpinned gets `other_unpinned`. The stop or resume that counts of the two databases
+/// ([`owner_decision::merge`]) holds or frees this machine's jobs under either authority, and a
+/// resume of either lifts the harness fences it knew; [`Authority::RunState`] keeps the others.
+/// Returns the jobs added, changed or deleted, one more when the stop changed, a fence was lifted
+/// or a line was left for the owner.
 ///
 /// The merge holds a pooled connection (never a detached one) and the write lock from before it
 /// reads, so a scheduler claim cannot interleave and closing the pool for a staged swap waits
@@ -471,6 +492,10 @@ pub async fn merge_database(
     {
         // Never hand a connection with the other database attached back to the pool.
         conn.close_on_drop();
+    }
+    if authority == Authority::Definitions && merged.as_ref().is_ok_and(|changed| *changed > 0) {
+        // The merge may have brought the owner's stop, which ends the jobs running here.
+        crate::supervisor::owner_commands::announce_stop_change();
     }
     merged
 }
@@ -625,15 +650,46 @@ fn local_payload(local: &str, defining: &str) -> String {
     merged.to_string()
 }
 
+/// The owner's last stop or resume in `other`; none in one older than the stop itself.
+async fn others_decision(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<Option<owner_decision::OwnerDecision>> {
+    if table_exists(conn, "other", "supervisor_stop_decision").await? {
+        return Ok(Some(owner_decision::read(conn, "other").await?));
+    }
+    if table_exists(conn, "other", "supervisor_stop").await? {
+        return Ok(Some(owner_decision::read_unrecorded_other(conn).await?));
+    }
+    Ok(None)
+}
+
 async fn merge_attached(
     conn: &mut sqlx::SqliteConnection,
     pinning: &Pinning,
     authority: Authority,
     other_unpinned: Option<&str>,
 ) -> Result<u64> {
+    let mut changed = 0;
+    let definitions = authority == Authority::Definitions;
+    if !definitions {
+        // Before the decision, which may keep or take back a line.
+        crate::spend_guard::carry_notices(conn).await?;
+        if table_exists(conn, "other", "supervisor_computer").await? {
+            owner_decision::keep_computer(conn).await?;
+        }
+    }
+    let decision = others_decision(conn).await?;
+    if let Some(decision) = &decision {
+        let merged = owner_decision::merge(conn, decision, definitions).await?;
+        changed += u64::from(merged.moved || merged.wake);
+    }
+    if !definitions {
+        let named = shared_table_has(conn, "other", "spend_guard_sessions", "fenced_by").await?;
+        crate::spend_guard::carry_fences(conn, named, decision.as_ref()).await?;
+    }
     let job_columns = shared_columns(conn, "scheduled_jobs").await?;
     if job_columns.is_empty() {
-        return Ok(0);
+        return Ok(changed);
     }
     let machine = pinning.machine.as_deref();
     let others = load_jobs(conn, "other").await?;
@@ -655,9 +711,7 @@ async fn merge_attached(
             .collect::<Vec<_>>(),
     );
     let ids: BTreeSet<&String> = others.keys().chain(mains.keys()).collect();
-    let definitions = authority == Authority::Definitions;
     let mut runs_from_other = Vec::new();
-    let mut changed = 0;
     let tx = &mut *conn;
     for id in ids {
         let (other, main) = (others.get(id), mains.get(id));

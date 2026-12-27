@@ -125,6 +125,27 @@ export function mutex() {
   };
 }
 
+/**
+ * How long a lane waits at a gate another lane opens. Every lane opens its gates when it ends, so
+ * this only ends the wait on a lane that hangs; it exceeds the deadlines a lane passes on the way.
+ */
+export const GATE_DEADLINE_MS = 30 * 60_000;
+
+/** `promise` (a latch), or a failure at the deadline or when the run is interrupted. */
+export async function within(label, promise, { deadlineMs = GATE_DEADLINE_MS, signal } = {}) {
+  let timer; let abort;
+  const ended = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new StepFailed('DEADLINE', `${label} not reached within ${deadlineMs} ms`)), deadlineMs);
+    abort = () => reject(new StepFailed('INTERRUPTED', `the run ended before: ${label}`));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([promise, ended]); } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
 /** A promise plus its resolver, for one lane to hold until another records a fact. */
 export function latch() {
   let open;

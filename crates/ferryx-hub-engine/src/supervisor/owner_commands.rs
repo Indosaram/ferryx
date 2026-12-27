@@ -5,26 +5,71 @@
 //! a command counts, and callers pass only the owner's own words (never forwarded, webhook or
 //! agent text).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::Utc;
 use sqlx::SqlitePool;
+use tokio::sync::watch;
 
+use super::admission::ActorContext;
 use super::autonomy_rules::{self, Action, Decision};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
 use super::orchestration::AgentHost;
+use super::owner_decision::{self, OwnerDecision};
+use super::questions;
 use super::run_queue::{RunQueue, RUN_UNCONFIRMED};
 use super::usage_limits::{self, Scope};
 use super::{RunState, SupervisorRuntime};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
+use crate::chat::turns::CommandReply;
 use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
 
 static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
 static QUEUE: BotSlot<RunQueue> = BotSlot::new();
+
+/// `hub_meta`: when the stop that the last "resume" lifted was said, for the questions the reply to
+/// that "resume" shows ([`questions::shown_to`]).
+pub(super) const STOP_LIFTED_KEY: &str = "owner_stop_lifted";
+
+/// Raised after each change of what the computers of a bot settle between them, of whichever hub in
+/// this process: a stop or a resume, a harness fence, a line for the owner that is delivered. The
+/// holder publishes a checkpoint on it, so a computer that takes over knows it too.
+static STOP_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+
+/// Hears each change of the stop. Subscribe before reading [`is_stopped`], so a stop said after
+/// the read is not missed.
+pub fn stop_changes() -> watch::Receiver<()> {
+    STOP_CHANGES.subscribe()
+}
+
+/// Tells everything that listens on [`stop_changes`] to read the stop again.
+pub fn announce_stop_change() {
+    STOP_CHANGES.send_replace(());
+}
+
+/// How long a stop waits for the turns it ended to be settled before it answers.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// How long the stops of a test wait for the turns they end.
+    pub static SETTLE_WITHIN: std::time::Duration;
+    /// Set for a pass of [`super::obligations::show_reopened`] right before a reply takes the
+    /// questions it shows.
+    pub static PASS_BEFORE_REPLY: ();
+}
+
+/// Waits until `turns` are settled, at most [`SETTLE_WAIT`]; how many are not.
+async fn settled(turns: Vec<crate::chat::turns::StoppedTurn>) -> usize {
+    let within = SETTLE_WAIT;
+    #[cfg(any(test, feature = "test-support"))]
+    let within = SETTLE_WITHIN.try_with(|wait| *wait).unwrap_or(within);
+    crate::chat::turns::settled(turns, within).await
+}
 
 /// Gives "stop everything" the host whose runs it must stop.
 pub fn install_agent_host(host: Arc<dyn AgentHost>) {
@@ -200,6 +245,15 @@ fn parse(text: &str) -> Option<Command> {
     }
 }
 
+/// Whether `text` is "stop everything" (`true`) or "resume" (`false`); `None` for anything else.
+pub(super) fn stop_or_resume(text: &str) -> Option<bool> {
+    match parse(text)? {
+        Command::Stop => Some(true),
+        Command::Resume => Some(false),
+        _ => None,
+    }
+}
+
 pub async fn is_stopped(pool: &SqlitePool) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
@@ -217,6 +271,48 @@ pub async fn stopped_notice(pool: &SqlitePool) -> Option<String> {
             "Everything is stopped, so this message was not handled. Say 'resume', then send it again.",
         )
     })
+}
+
+/// Keeps the questions that the command `text` gives back for the reply to it. Take it before the
+/// command runs and hold it until that reply is stored, then call
+/// [`super::obligations::show_reopened`] for what the reply left out. `None` when `text` is no
+/// command.
+pub fn hold_questions(text: &str) -> Option<CommandReply> {
+    parse(text).map(|_| CommandReply::begin())
+}
+
+/// Whether the hub's own answer to `text` may come between a question and the owner's answer to it:
+/// he stops or resumes everything, or a stop is in force and his answer has to wait for "resume".
+pub async fn hides_question(pool: &SqlitePool, text: &str) -> bool {
+    matches!(parse(text), Some(Command::Stop | Command::Resume))
+        || is_stopped(pool).await.unwrap_or(false)
+}
+
+/// `said`, the hub's own answer to `actor`'s message, with the open question the message was sent
+/// under when `said` would hide it ([`hides_question`]): the number the owner sends after "resume"
+/// still answers it.
+pub async fn with_question(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &questions::Conversation,
+    reference: Option<&questions::Reference>,
+    said: String,
+) -> String {
+    if !hides_question(pool, &actor.source_body).await {
+        return said;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if PASS_BEFORE_REPLY.try_with(|()| ()).is_ok() {
+        Box::pin(super::obligations::show_reopened(pool)).await;
+    }
+    match questions::shown_to(pool, actor, conversation, reference).await {
+        Ok(Some(question)) => format!("{said}\n\n{question}"),
+        Ok(None) => said,
+        Err(error) => {
+            tracing::warn!(%error, "the question before a stop was not shown again");
+            said
+        }
+    }
 }
 
 /// Work that is running now: hub runs and terminal workers with a dispatch in flight.
@@ -238,14 +334,37 @@ pub struct Stopped {
     pub failed: Vec<String>,
 }
 
-/// Blocks every new start until [`resume`], then stops all live runs.
+/// Blocks every new start until [`resume`], then stops all live runs. A question that a turn ended
+/// here gives back is shown to the owner where he was asked.
 pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
-    let now = now_rfc3339();
+    let outcome = stop_work(pool).await?;
+    Box::pin(super::obligations::show_reopened(pool)).await;
+    Ok(outcome)
+}
+
+/// [`stop_all`] for the owner's "stop everything", whose reply shows such a question
+/// ([`with_question`]); whoever posts that reply shows what it left out.
+async fn stop_work(pool: &SqlitePool) -> Result<Stopped> {
     // The block is committed first, so nothing starts while the live runs are being stopped.
-    sqlx::query("INSERT OR IGNORE INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
-        .bind(&now)
-        .execute(pool)
-        .await?;
+    let mut tx = pool.begin_write().await?;
+    owner_decision::say(&mut tx, true).await?;
+    tx.commit().await?;
+    end_live_work(pool).await
+}
+
+/// Ends what runs here once a stop is committed.
+async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
+    let now = now_rfc3339();
+    // Counted before the signal, which ends them.
+    let here = crate::cron_pin::current();
+    let jobs = match crate::schedule::running_jobs(pool, &here).await {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::warn!(%error, "the scheduled jobs a stop ends were not counted");
+            0
+        }
+    };
+    announce_stop_change();
     let runs: Vec<(String, Option<String>)> = sqlx::query_as(
         "UPDATE supervisor_goal_runs SET state = 'stopped', ended_at = ?
           WHERE state = 'running' RETURNING run_id, fap_thread",
@@ -265,9 +384,13 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
     )
     .fetch_all(pool)
     .await?;
-    let mut outcome = Stopped::default();
+    let mut outcome = Stopped {
+        stopped: jobs,
+        ..Stopped::default()
+    };
     // A bot turn already under way is work too.
-    outcome.stopped += crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
+    let turns = crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
+    outcome.stopped += turns.len();
     if let Some(core) = super::core_agent::installed() {
         outcome.failed.extend(core.stop_running_turns().await);
     }
@@ -302,20 +425,114 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
             Err(error) => outcome.failed.push(format!("pane {session_id}: {error}")),
         }
     }
+    // The question a stopped turn was answering is the owner's again once that turn is settled, and
+    // the reply to the stop shows it ([`with_question`]).
+    let unsettled = settled(turns).await;
+    if unsettled > 0 {
+        outcome
+            .failed
+            .push(format!("{unsettled} turn(s) are still ending"));
+    }
     Ok(outcome)
 }
 
-/// Lifts a stop and every harness fence; returns whether there was either.
+/// Lifts a stop, every harness fence known here and the quota block of every lane; returns whether
+/// there was any. It is recorded without a stop too: another computer may still hold an older one
+/// this hub never heard of.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
-    let fenced = crate::spend_guard::release_harness_fences(pool).await?;
-    let stopped = sqlx::query("DELETE FROM supervisor_stop")
-        .execute(pool)
-        .await?
-        .rows_affected()
-        > 0;
+    let mut tx = pool.begin_write().await?;
+    let held = owner_decision::read(&mut tx, "main").await?.fenced()
+        || crate::spend_guard::any_lane_quota_blocked(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) SELECT ?, stopped_at FROM supervisor_stop WHERE true
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(STOP_LIFTED_KEY)
+    .execute(&mut *tx)
+    .await?;
+    let stopped = owner_decision::say(&mut tx, false).await?;
+    tx.commit().await?;
+    announce_stop_change();
     // Cron jobs that fell due under the stop run now.
     crate::schedule::poke_scheduler();
-    Ok(stopped || fenced)
+    Ok(stopped || held)
+}
+
+/// The owner's last decision, as a standby asks this holder for it.
+pub async fn stop_state(pool: &SqlitePool) -> Result<OwnerDecision> {
+    let mut conn = pool.acquire().await?;
+    owner_decision::read(&mut conn, "main").await
+}
+
+/// Settles the decision the holder answered to this standby ([`stop_state`]) with the one known
+/// here. Returns the one that counts when the holder has yet to hear it.
+pub async fn take_holder_stop(
+    pool: &SqlitePool,
+    holders: &OwnerDecision,
+) -> Result<Option<OwnerDecision>> {
+    let mut tx = pool.begin_write().await?;
+    let merged = owner_decision::merge(&mut tx, holders, true).await?;
+    tx.commit().await?;
+    if merged.changed {
+        announce_stop_change();
+    }
+    if merged.moved || merged.wake {
+        crate::schedule::poke_scheduler();
+    }
+    let last = merged.decision;
+    Ok((last != *holders).then_some(last))
+}
+
+/// Settles, on the holder, the decision a standby has for it ([`take_holder_stop`]) with its own.
+/// A stop taken ends what runs here.
+pub async fn take_standby_stop(pool: &SqlitePool, standbys: &OwnerDecision) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    let merged = owner_decision::merge(&mut tx, standbys, false).await?;
+    tx.commit().await?;
+    if merged.changed {
+        announce_stop_change();
+    }
+    if merged.moved || merged.wake {
+        crate::schedule::poke_scheduler();
+    }
+    if !merged.moved || !merged.decision.stopped() {
+        return Ok(());
+    }
+    // Not the standby's to wait for: its request may end before the turns do.
+    let pool = pool.clone();
+    crate::running_bot::spawn(async move {
+        match end_live_work(&pool).await {
+            Ok(outcome) if outcome.failed.is_empty() => {}
+            Ok(outcome) => {
+                let failed = outcome.failed.join("; ");
+                tracing::warn!(%failed, "a stop from another computer left work running");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a stop from another computer did not end the running work");
+            }
+        }
+        // No reply here shows the questions the ended turns gave back.
+        super::obligations::show_reopened(&pool).await;
+    });
+    Ok(())
+}
+
+/// The enabled scheduled jobs that run on the owner's other computers. This hub cannot tell
+/// whether such a computer has heard of a stop: one that is out of reach goes on until it connects.
+pub(super) async fn jobs_elsewhere(
+    pool: &SqlitePool,
+    here: &crate::cron_pin::Pinning,
+) -> Result<Vec<String>> {
+    // Without an account machine id there is no other computer.
+    let Some(machine) = &here.machine else {
+        return Ok(Vec::new());
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM scheduled_jobs WHERE enabled = 1 AND machine_id <> ? ORDER BY id",
+    )
+    .bind(machine)
+    .fetch_all(pool)
+    .await?)
 }
 
 async fn status(pool: &SqlitePool) -> Result<String> {
@@ -602,7 +819,7 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
         Command::ResendGoal { goal_id } => resend_goal(pool, &goal_id).await?,
         Command::CancelGoal { goal_id } => cancel_goal(pool, &goal_id).await?,
         Command::Stop => {
-            let outcome = stop_all(pool).await?;
+            let outcome = stop_work(pool).await?;
             let stopped = outcome.stopped;
             let mut reply = crate::locale::text(
                 &format!("모두 멈췄습니다. 실행 {stopped}건을 중지했고, '다시 시작'이라고 할 때까지 새 작업을 시작하지 않습니다."),
@@ -616,6 +833,15 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
                     &format!("Could not stop: {failed}"),
                 ));
             }
+            let elsewhere = jobs_elsewhere(pool, &crate::cron_pin::current()).await?;
+            if !elsewhere.is_empty() {
+                let jobs = elsewhere.join(", ");
+                reply.push('\n');
+                reply.push_str(&crate::locale::text(
+                    &format!("다른 컴퓨터의 예약 작업: {jobs}. 지금 연결되지 않는 컴퓨터에서는 다시 연결될 때까지 이 작업이 실행될 수 있습니다."),
+                    &format!("Scheduled jobs on your other computers: {jobs}. A computer that cannot be reached now may still run them until it connects again."),
+                ));
+            }
             reply
         }
         // "resume" without a stop in force is ordinary conversation (or a thread's own command).
@@ -623,6 +849,8 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
             if !resume(pool).await? {
                 return Ok(None);
             }
+            // A stopped turn that is still ending is not waited for: it shows the question it gives
+            // back itself (`obligations::show_reopened`).
             crate::locale::text(
                 "다시 시작합니다. 새 작업을 시작할 수 있습니다.",
                 "Resumed. New work can start again.",
@@ -716,6 +944,9 @@ pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
         Some(Command::Resume) => {
             is_stopped(pool).await.unwrap_or(true)
                 || crate::spend_guard::harness_fenced(pool)
+                    .await
+                    .unwrap_or(true)
+                || crate::spend_guard::any_lane_quota_blocked(pool)
                     .await
                     .unwrap_or(true)
         }
@@ -876,6 +1107,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_enabled_jobs_of_another_computer_may_go_on_elsewhere() {
+        let pool = crate::storage::memory().await.unwrap();
+        for (id, machine, enabled) in [
+            ("away", Some("m-b"), 1),
+            ("away-off", Some("m-b"), 0),
+            ("here", Some("m-a"), 1),
+            ("unpinned", None, 1),
+        ] {
+            sqlx::query(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, machine_id)
+                 VALUES(?, 'every 10m', '{}', ?, ?)",
+            )
+            .bind(id)
+            .bind(enabled)
+            .bind(machine)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let elsewhere = async |machine| {
+            let here = crate::cron_pin::Pinning::of(machine);
+            jobs_elsewhere(&pool, &here).await.unwrap()
+        };
+        assert_eq!(elsewhere(Some("m-a")).await, ["away"]);
+        assert!(elsewhere(None).await.is_empty());
+    }
+
+    /// The standby reads the holder's decision and hands it its own, as over the link. Both end
+    /// with the same one, and a second exchange changes nothing. Returns whether they are stopped.
+    async fn exchange(standby: &SqlitePool, holder: &SqlitePool) -> bool {
+        for repeated in [false, true] {
+            let holders = stop_state(holder).await.unwrap();
+            let news = take_holder_stop(standby, &holders).await.unwrap();
+            assert!(!repeated || news.is_none(), "{news:?}");
+            if let Some(news) = news {
+                take_standby_stop(holder, &news).await.unwrap();
+            }
+        }
+        let last = stop_state(holder).await.unwrap();
+        assert_eq!(stop_state(standby).await.unwrap(), last);
+        for pool in [standby, holder] {
+            assert_eq!(is_stopped(pool).await.unwrap(), last.stopped());
+        }
+        last.stopped()
+    }
+
+    /// The lines the computers have for the owner.
+    async fn told<const N: usize>(pools: [&SqlitePool; N]) -> usize {
+        let mut lines = 0;
+        for pool in pools {
+            let waiting = crate::spend_guard::waiting_notices(pool).await.unwrap();
+            lines += waiting.len();
+        }
+        lines
+    }
+
+    /// The holder is stopped while it is offline, and another computer takes the bot over without
+    /// having heard: the stop stays, and reaches the new holder when the first one is back.
+    #[tokio::test]
+    async fn a_stop_said_on_an_offline_holder_reaches_the_holder_after_it() {
+        let former = crate::storage::memory().await.unwrap();
+        let holder = crate::storage::memory().await.unwrap();
+        stop_all(&former).await.unwrap();
+        assert!(exchange(&former, &holder).await);
+        assert_eq!(told([&former, &holder]).await, 0);
+    }
+
+    /// "stop everything", then "resume" said to one computer while it is out of reach, and "stop
+    /// everything" to another one: they stay stopped whichever of the two holds the bot and
+    /// whatever the times of the stops say, the owner is told once, and his "resume" then counts.
+    #[tokio::test]
+    async fn a_stop_wins_over_a_resume_said_out_of_reach_of_it() {
+        for stopped_at in ["2026-01-01T00:00:00+00:00", "2036-01-01T00:00:00+00:00"] {
+            for resumed_holds in [true, false] {
+                let resumed = crate::storage::memory().await.unwrap();
+                let stopped = crate::storage::memory().await.unwrap();
+                stop_all(&resumed).await.unwrap();
+                assert!(resume(&resumed).await.unwrap());
+                stop_all(&stopped).await.unwrap();
+                sqlx::query("UPDATE supervisor_stop SET stopped_at = ?")
+                    .bind(stopped_at)
+                    .execute(&stopped)
+                    .await
+                    .unwrap();
+                let (standby, holder) = if resumed_holds {
+                    (&stopped, &resumed)
+                } else {
+                    (&resumed, &stopped)
+                };
+                assert!(exchange(standby, holder).await);
+                assert_eq!(told([standby, holder]).await, 1);
+                assert!(resume(holder).await.unwrap());
+                assert!(!exchange(standby, holder).await);
+                assert_eq!(told([standby, holder]).await, 0, "the line is taken back");
+            }
+        }
+    }
+
+    /// "resume" on a new holder that knew the stop is the owner's last word for the computer the
+    /// stop was said to, and the old stop offered late changes nothing.
+    #[tokio::test]
+    async fn a_resume_after_a_take_over_wins_over_the_stop_it_knew() {
+        let former = crate::storage::memory().await.unwrap();
+        let holder = crate::storage::memory().await.unwrap();
+        stop_all(&former).await.unwrap();
+        let stop = stop_state(&former).await.unwrap();
+        take_standby_stop(&holder, &stop).await.unwrap();
+        assert!(resume(&holder).await.unwrap());
+        assert!(!exchange(&former, &holder).await);
+        take_standby_stop(&holder, &stop).await.unwrap();
+        assert!(!is_stopped(&holder).await.unwrap());
+        assert_eq!(told([&former, &holder]).await, 0);
+    }
+
+    /// A computer that was off while the owner stopped and resumed another one for years does not
+    /// bring back the stop it still has.
+    #[tokio::test]
+    async fn a_stop_lifted_long_ago_stays_lifted_on_a_computer_that_was_off() {
+        for holder_was_off in [true, false] {
+            let off = crate::storage::memory().await.unwrap();
+            let on = crate::storage::memory().await.unwrap();
+            let mut conn = on.acquire().await.unwrap();
+            owner_decision::say(&mut conn, true).await.unwrap();
+            drop(conn);
+            assert!(exchange(&off, &on).await);
+            let mut conn = on.acquire().await.unwrap();
+            for _ in 0..1000 {
+                assert!(owner_decision::say(&mut conn, false).await.unwrap());
+                assert!(owner_decision::say(&mut conn, true).await.unwrap());
+            }
+            assert!(owner_decision::say(&mut conn, false).await.unwrap());
+            drop(conn);
+            let (standby, holder) = if holder_was_off {
+                (&on, &off)
+            } else {
+                (&off, &on)
+            };
+            assert!(!exchange(standby, holder).await);
+            assert_eq!(told([&off, &on]).await, 0);
+            assert_eq!(stop_state(&off).await.unwrap().known.len(), 1);
+        }
+    }
+
+    /// A harness fenced on either computer starts again there after a "resume" said to either of
+    /// them, once the one it was said to had heard of the fence.
+    #[tokio::test]
+    async fn a_resume_said_to_either_computer_lifts_the_fence_of_the_other() {
+        use crate::spend_guard::{fence_overage, hold};
+        for holder_fenced in [true, false] {
+            for said_to_holder in [true, false] {
+                let holder = crate::storage::memory().await.unwrap();
+                let standby = crate::storage::memory().await.unwrap();
+                let fenced = if holder_fenced { &holder } else { &standby };
+                assert!(fence_overage(fenced, "harness:omo", "overage", 1)
+                    .await
+                    .unwrap());
+                assert!(!exchange(&standby, &holder).await);
+                assert!(hold(fenced, "omo", None).await.unwrap().is_some());
+                let said_to = if said_to_holder { &holder } else { &standby };
+                assert!(resume(said_to).await.unwrap());
+                assert!(!exchange(&standby, &holder).await);
+                assert_eq!(hold(fenced, "omo", None).await.unwrap(), None);
+                assert_eq!(told([&holder, &standby]).await, 0, "the line is taken back");
+            }
+        }
+    }
+
+    /// The quota block of a lane ends with a "resume" said to either computer, wherever it stands.
+    /// Nothing else the two tell each other lifts it.
+    #[tokio::test]
+    async fn a_resume_said_to_either_computer_lifts_the_quota_block_of_a_lane() {
+        use crate::spend_guard::{lane_quota_blocked, mark_quota_blocked};
+        for holder_blocked in [true, false] {
+            for said_to_holder in [true, false] {
+                let holder = crate::storage::memory().await.unwrap();
+                let standby = crate::storage::memory().await.unwrap();
+                let blocked = if holder_blocked { &holder } else { &standby };
+                crate::lanes::state::insert_lane(blocked, "l", "l", "lead", "/tmp", "done")
+                    .await
+                    .unwrap();
+                mark_quota_blocked(blocked, "l", "429", 1).await.unwrap();
+                assert!(is_immediate(blocked, "resume").await);
+                assert!(!exchange(&standby, &holder).await);
+                assert!(lane_quota_blocked(blocked, "l").await);
+                let said_to = if said_to_holder { &holder } else { &standby };
+                let here = said_to_holder == holder_blocked;
+                assert_eq!(resume(said_to).await.unwrap(), here);
+                assert!(!exchange(&standby, &holder).await);
+                assert!(!lane_quota_blocked(blocked, "l").await);
+                assert!(!is_immediate(blocked, "resume").await);
+            }
+        }
+    }
+
+    /// "stop everything" said to two computers out of reach of each other, and a "resume" that knew
+    /// one of the two: whichever meets the third first, it stays stopped and the owner is told once.
+    #[tokio::test]
+    async fn a_resume_that_knew_one_of_two_stops_does_not_lift_the_other() {
+        for resume_first in [true, false] {
+            let holder = crate::storage::memory().await.unwrap();
+            let resumed = crate::storage::memory().await.unwrap();
+            let asleep = crate::storage::memory().await.unwrap();
+            stop_all(&resumed).await.unwrap();
+            assert!(exchange(&asleep, &resumed).await);
+            assert!(resume(&resumed).await.unwrap());
+            stop_all(&holder).await.unwrap();
+            let order = if resume_first {
+                [&resumed, &asleep, &resumed]
+            } else {
+                [&asleep, &resumed, &asleep]
+            };
+            for standby in order {
+                assert!(exchange(standby, &holder).await);
+            }
+            assert_eq!(told([&holder, &resumed, &asleep]).await, 1);
+            assert!(resume(&holder).await.unwrap());
+            for standby in order {
+                assert!(!exchange(standby, &holder).await);
+            }
+            assert_eq!(told([&holder, &resumed, &asleep]).await, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn stop_blocks_starts_and_stops_running_runs_until_resume() {
         let pool = crate::storage::memory().await.unwrap();
         sqlx::query("PRAGMA foreign_keys = OFF")
@@ -901,8 +1356,14 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let _turn = crate::chat::turns::begin("turn-under-way", "C1");
-        let cancelled = crate::chat::turns::cancelled("turn-under-way").unwrap();
+        let turn = crate::chat::turns::begin("turn-under-way", "C1");
+        let cancelled = turn.stop();
+        let mut asked = turn.stop();
+        let ending = tokio::spawn(async move {
+            let heard = asked.wait_for(|stop| *stop).await.is_ok();
+            drop(turn);
+            heard
+        });
         assert!(handle(&pool, "resume").await.is_none());
         assert!(handle(&pool, "stop everything").await.is_some());
         assert!(is_stopped(&pool).await.unwrap());
@@ -912,6 +1373,8 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(*cancelled.borrow());
+        assert!(ending.is_finished(), "the reply waits for the turn");
+        assert!(ending.await.unwrap());
         assert!(crate::control::is_paused(&pool).await.unwrap());
         let now = chrono::Utc::now();
         assert!(crate::schedule::claim_due(&pool, now, 1)

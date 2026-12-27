@@ -2,15 +2,17 @@
 // showing under, or being sent to, another is here: the panel is keyed by the bot and where it is
 // served, so switching unmounts everything read for the previous one (chats, drafts, memory,
 // goals, approvals, live updates), and every command of the new panel names its own bot.
-import { useMemo, useContext, useRef } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
-import { desktopBotDirectory, desktopBotSources } from '../../lib/supervisorDesktopBot';
+import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
+import { desktopBots, desktopBotSources } from '../../lib/supervisorDesktopBot';
 import {
   DEFAULT_BOT_ID,
   botPlace,
   heldElsewhere,
   holderLabel,
+  settledView,
   shownBot,
   useSelectedBot,
   useSupervisorBots,
@@ -18,15 +20,20 @@ import {
   type BotsView,
   type SupervisorBot,
 } from '../../lib/supervisorBots';
-import { chatView, useServing } from '../supervisorChat/composerKeep';
+import { adoptUnlisted, chatView, leaveUnlisted, unlistedBot, useServing } from '../supervisorChat/composerKeep';
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
 const HERE = 'this computer';
+/** How long the first bot list may take before a panel is drawn without it. */
+const LIST_PATIENCE_MS = 2_500;
+/** A list that could not be read is asked for again after this long, doubling up to the maximum. */
+const LIST_RETRY_MS = 5_000;
+const LIST_RETRY_MAX_MS = 60_000;
 
 export type SupervisorBotHostProps = SupervisorPanelHostProps & {
   /** Test seams; the defaults talk to the daemon. */
-  directory?: BotDirectory;
+  directory?: BotDirectory | null;
   sourcesFor?: typeof desktopBotSources;
 };
 
@@ -35,15 +42,48 @@ function servedElsewhere(view: BotsView, bot: SupervisorBot): string | null {
   return !bot.hostedHere && heldElsewhere(view, bot) ? holderLabel(bot) : null;
 }
 
-export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor = desktopBotSources, ...props }: SupervisorBotHostProps) {
-  const { view, loading, reload } = useSupervisorBots(directory);
+/** Whether `waiting` has lasted longer than the patience for the first list. */
+function useOverdue(waiting: boolean): boolean {
+  const [overdue, setOverdue] = useState(false);
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setOverdue(true), LIST_PATIENCE_MS);
+    return () => {
+      clearTimeout(timer);
+      setOverdue(false);
+    };
+  }, [waiting]);
+  return waiting && overdue;
+}
+
+export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desktopBotSources, ...props }: SupervisorBotHostProps) {
+  const { view: listed, loading, failures, reload } = useSupervisorBots(directory);
   const selected = useSelectedBot();
+  const overdue = useOverdue(loading);
+  // A list that takes too long counts as one that cannot be read: the chosen bot is shown as last known.
+  const view = useMemo(() => listed ?? (overdue ? settledView(null, 'The bot list has not been read yet.', selected) : null), [listed, overdue, selected]);
+  useEffect(() => {
+    if (failures === 0) return;
+    const timer = setTimeout(reload, Math.min(LIST_RETRY_MS * 2 ** (failures - 1), LIST_RETRY_MAX_MS));
+    return () => clearTimeout(timer);
+  }, [failures, reload]);
   const shown = view ? shownBot(view, selected) : null;
   const idle = view !== null && shown !== null && (shown.deleted || (!shown.hostedHere && servedElsewhere(view, shown) === null));
-  useServing(shown?.id ?? DEFAULT_BOT_ID, chatView('desktop', props.layout !== 'workspace'), idle ? 'nobody' : null);
-  if (!view || !shown) {
-    // A remembered choice waits for the list: the hosted bot is never shown in its place.
-    return loading && selected !== null ? (
+  // A list that could not be read does not tell that nobody serves the bot.
+  const nobody = idle && (shown?.deleted || !view?.registryError);
+  // Which bot this computer hosts is the list's to say. Until it answers nothing is shown; when it
+  // cannot be read the hosted bot's panel is, and what is written there is kept under a stand-in id.
+  const unlisted = view === null && (overdue || failures > 0);
+  const chat = chatView('desktop', props.layout !== 'workspace');
+  useServing(shown?.id ?? DEFAULT_BOT_ID, chat, nobody ? 'nobody' : null);
+  const hostedBot = view ? view.hostedBot : loading || unlisted ? null : DEFAULT_BOT_ID;
+  // Before the bot's own panel is drawn: its chat picks its thread and reads its draft then.
+  useMemo(() => {
+    if (hostedBot !== null) adoptUnlisted(chat, hostedBot);
+  }, [chat, hostedBot]);
+  if (!view || !shown || !directory) {
+    if (unlisted) return <UnlistedPanel key="unlisted" view={chat} panel={props} />;
+    return loading ? (
       <div data-testid="supervisor-bot-loading" role="status" className="flex-1 p-4 text-xs text-muted-foreground">
         Loading supervisor…
       </div>
@@ -57,7 +97,7 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
   // Hosted here or held by another machine: there is a supervisor to show.
   if (!idle) {
     return (
-      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={bot.holder?.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
+      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={view.registryError || view.settingsError ? undefined : bot.holder?.machineId} hereId={view.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
     );
   }
   return (
@@ -76,11 +116,21 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
   );
 }
 
+/** The panel of the bot this computer hosts, while the list cannot say which one that is. */
+function UnlistedPanel({ view, panel }: { view: string; panel: SupervisorPanelHostProps }) {
+  const id = unlistedBot(view);
+  useEffect(() => () => leaveUnlisted(view), [view]);
+  const given = panel.chatClient;
+  const chatClient = useMemo(() => ({ ...(given ?? createSupervisorChatClient(desktopChatTransport())), botId: id }), [given, id]);
+  return <SupervisorPanelHost {...panel} chatClient={chatClient} />;
+}
+
 function BotPanel({
   botId,
   botName,
   heldBy,
   holderId,
+  hereId,
   sourcesFor,
   switcher,
   panel,
@@ -89,6 +139,7 @@ function BotPanel({
   botName: string;
   heldBy: string | null;
   holderId: string | undefined;
+  hereId: string | null;
   sourcesFor: typeof desktopBotSources;
   switcher: SupervisorPanelHostProps['switcher'];
   panel: SupervisorPanelHostProps;
@@ -97,5 +148,5 @@ function BotPanel({
   const visible = useRef(true);
   visible.current = useContext(SidebarSupervisorVisibilityContext);
   const sources = useMemo(() => sourcesFor(botId, botName, heldBy, () => visible.current), [sourcesFor, botId, botName, heldBy]);
-  return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy, holderId }} switcher={switcher} />;
+  return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy, holderId, hereId }} switcher={switcher} />;
 }

@@ -6,7 +6,7 @@
 #   a) non-slot <worktree-root>/.target* dirs idle for 3 days with no process using them
 #      (environ, cmdline, cwd, root, exe, open fds, lsof; unknown/foreign /proc kept),
 #      re-checked immediately before removal
-#   b) persistent targets (.target, .target-slot-*, src-tauri/target): hold .cargo-lock
+#   b) persistent targets (.target, .target-slot-*, target, src-tauri/target): hold .cargo-lock
 #      of each profile while pruning stale incremental (24h), excess incremental variants
 #      (any age), deps (3d), and build units (>2 newest, 3d),
 #      still requiring the process check because cargo drops .cargo-lock during test runs

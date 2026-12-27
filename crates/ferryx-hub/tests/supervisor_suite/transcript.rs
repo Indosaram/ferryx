@@ -918,3 +918,404 @@ async fn a_no_reply_answer_stores_and_shows_nothing_and_a_retry_runs_no_second_t
         1
     );
 }
+
+/// How a [`SubmittingApp`] turn ends.
+#[derive(Clone, Copy, PartialEq)]
+enum AppTurnEnd {
+    /// With what the hub said to the submit.
+    Answered,
+    Failed,
+    /// It works on until it is stopped.
+    Stopped,
+    /// As [`Self::Stopped`], and it ends only once it may close.
+    StoppedLate,
+}
+
+/// An app turn whose model submits work.
+struct SubmittingApp {
+    tools: ferryx_hub::supervisor::app_work::AppWorkTools,
+    request: ConverseInput,
+    end: AppTurnEnd,
+    submitted: Notify,
+    close: Notify,
+}
+
+#[async_trait]
+impl AppConversation for SubmittingApp {
+    async fn converse(
+        &self,
+        scope: &ConversationScope,
+        _: &str,
+    ) -> Result<String, SupervisorFault> {
+        use ferryx_hub::supervisor::app_work::AppTurnGuard;
+        use ferryx_hub::supervisor::work_call::{
+            WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
+        };
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+        let request_id = self.request.request_id.as_str();
+        let turn = AppTurnGuard::begin(runtime.turns(), request_id, &self.request.text);
+        let submit = WorkToolRequest {
+            engine_corrects: false,
+            request_id: "app-submit".into(),
+            scope: scope.clone(),
+            turn: Some(turn.token()),
+            call: WorkToolCall::Submit {
+                title: "Write notes.txt".into(),
+                requirements: vec![
+                    "notes.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            },
+        };
+        let done = self.tools.handle(submit).await.unwrap();
+        self.submitted.notify_one();
+        if self.end == AppTurnEnd::Answered {
+            return Ok(done["detail"].as_str().unwrap().to_owned());
+        }
+        if matches!(self.end, AppTurnEnd::Stopped | AppTurnEnd::StoppedLate) {
+            let stop = ferryx_hub::chat::turns::cancelled(&format!("app:{request_id}"));
+            let mut stop = stop.expect("the turn is registered");
+            stop.wait_for(|stop| *stop).await.expect("a stop");
+        }
+        if self.end == AppTurnEnd::StoppedLate {
+            self.close.notified().await;
+        }
+        Err(SupervisorFault::provider("the turn was stopped"))
+    }
+}
+
+/// "Stop everything" while the app works on an answer shows the question it was for, open again;
+/// so does the notice in place of a turn that failed before the stop and would have run again.
+/// After "resume" the same number answers it.
+#[tokio::test]
+async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::owner_commands::PASS_BEFORE_REPLY;
+    use ferryx_hub::supervisor::system_work::tests::{open_questions, two_host_pool};
+    for end in [AppTurnEnd::Stopped, AppTurnEnd::Failed] {
+        let stop = end == AppTurnEnd::Stopped;
+        let pool = two_host_pool().await;
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+        let app = |text: &str, request_id: &str, end| SubmittingApp {
+            tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+            request: input(text, request_id),
+            end,
+            submitted: Notify::new(),
+            close: Notify::new(),
+        };
+        let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+        converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+        let question: String = sqlx::query_scalar("SELECT question_id FROM supervisor_questions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let answer = app("1", "req-answer", end);
+        let quiet = FakeEngine::replying("noted");
+        let stopping = input("stop everything", "req-stop");
+        let (ended, stopped) =
+            tokio::join!(converse_at(&pool, &answer, &answer.request, 2), async {
+                answer.submitted.notified().await;
+                if stop {
+                    assert_eq!(open_questions(&pool, "host").await, 1);
+                    // A newer post hides the question until the reply to the stop shows it.
+                    append(&pool, Role::Supervisor, "All quiet.", &[], "report", 2)
+                        .await
+                        .unwrap();
+                    // A pass just before that reply is written leaves it to the reply.
+                    let said = converse_at(&pool, &quiet, &stopping, 3);
+                    let said = PASS_BEFORE_REPLY.scope((), said);
+                    return said.await.unwrap();
+                }
+                Value::Null
+            });
+        ended.unwrap_err();
+        let said = if stop {
+            stopped
+        } else {
+            let elsewhere =
+                ferryx_hub::supervisor::owner_commands::handle(&pool, "stop everything");
+            assert!(elsewhere.await.is_some());
+            converse_at(&pool, &quiet, &answer.request, 3)
+                .await
+                .unwrap()
+        };
+        let said = said["reply"]["text"].as_str().unwrap();
+        assert!(said.contains(&question), "{said}");
+        if stop {
+            let shown: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM supervisor_app_transcript
+                  WHERE role = 'supervisor' AND instr(text, ?) > 0",
+            )
+            .bind(&question)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(shown, 2, "asked, then shown once more");
+        }
+        assert_eq!(open_questions(&pool, "host").await, 0);
+        assert_eq!(open_questions(&pool, "project").await, 1);
+        assert!(quiet.turns().is_empty(), "the hub answered itself");
+
+        converse_at(&pool, &quiet, &input("resume", "req-resume"), 4)
+            .await
+            .unwrap();
+        let again = app("1", "req-again", AppTurnEnd::Answered);
+        converse_at(&pool, &again, &again.request, 5).await.unwrap();
+        assert_eq!(open_questions(&pool, "host").await, 1, "it was answered");
+        assert_eq!(open_questions(&pool, "project").await, 0);
+    }
+}
+
+/// An app turn that is settled only after "stop everything" and "resume" were answered shows the
+/// question it gives back below them, once, and the same number answers it.
+#[tokio::test]
+async fn an_app_turn_settled_after_a_resume_shows_its_question_again() {
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::obligations::show_reopened;
+    use ferryx_hub::supervisor::owner_commands::SETTLE_WITHIN;
+    use ferryx_hub::supervisor::system_work::tests::{open_questions, two_host_pool};
+    let pool = two_host_pool().await;
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    let app = |text: &str, request_id: &str, end| SubmittingApp {
+        tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+        request: input(text, request_id),
+        end,
+        submitted: Notify::new(),
+        close: Notify::new(),
+    };
+    let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+    converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+    let question: String = sqlx::query_scalar("SELECT question_id FROM supervisor_questions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let shown = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM supervisor_app_transcript
+              WHERE role = 'supervisor' AND instr(text, ?) > 0",
+        )
+        .bind(&question)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    let answer = app("1", "req-answer", AppTurnEnd::StoppedLate);
+    let quiet = FakeEngine::replying("noted");
+    let (ended, ()) = tokio::join!(converse_at(&pool, &answer, &answer.request, 2), async {
+        answer.submitted.notified().await;
+        for (at, text) in [(3, "stop everything"), (4, "resume")] {
+            let message = input(text, &format!("req-{at}"));
+            let said = converse_at(&pool, &quiet, &message, at);
+            let said = SETTLE_WITHIN.scope(std::time::Duration::ZERO, said);
+            said.await.unwrap();
+        }
+        assert_eq!(open_questions(&pool, "project").await, 0);
+        assert_eq!(shown().await, 1);
+        answer.close.notify_one();
+    });
+    ended.unwrap_err();
+    assert_eq!(open_questions(&pool, "project").await, 1);
+    assert_eq!(shown().await, 2);
+    show_reopened(&pool).await;
+    assert_eq!(shown().await, 2, "it is shown once");
+
+    let again = app("1", "req-again", AppTurnEnd::Answered);
+    converse_at(&pool, &again, &again.request, 5).await.unwrap();
+    assert_eq!(open_questions(&pool, "host").await, 1, "it was answered");
+}
+
+/// An answer in the app whose turn fails for good, at its last attempt or when the hub gives up on
+/// it, gives its question back below what was said since, once, and the same number answers it.
+#[tokio::test]
+async fn an_app_answer_that_fails_for_good_shows_its_question_again() {
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::obligations::{show_reopened, take_due};
+    use ferryx_hub::supervisor::system_work::tests::{open_questions, two_host_pool};
+    for last_attempt in [true, false] {
+        let pool = two_host_pool().await;
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+        let app = |text: &str, request_id: &str, end| SubmittingApp {
+            tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+            request: input(text, request_id),
+            end,
+            submitted: Notify::new(),
+            close: Notify::new(),
+        };
+        let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+        converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+        let question: String = sqlx::query_scalar("SELECT question_id FROM supervisor_questions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let shown = async || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM supervisor_app_transcript
+                  WHERE role = 'supervisor' AND instr(text, ?) > 0",
+            )
+            .bind(&question)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        let answer = app("1", "req-answer", AppTurnEnd::Failed);
+        converse_at(&pool, &answer, &answer.request, 2)
+            .await
+            .unwrap_err();
+        append(&pool, Role::Supervisor, "a report", &[], "report:other", 3)
+            .await
+            .unwrap();
+        show_reopened(&pool).await;
+        assert_eq!(open_questions(&pool, "project").await, 0, "it runs again");
+        assert_eq!(shown().await, 1);
+        if last_attempt {
+            sqlx::query(
+                "UPDATE owner_answer_obligations SET attempts = 99
+                  WHERE source_message_id = 'req-answer'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            converse_at(&pool, &answer, &answer.request, 4)
+                .await
+                .unwrap_err();
+        } else {
+            let later = chrono::Utc::now() + chrono::Duration::hours(25);
+            assert!(take_due(&pool, later).await.unwrap().is_empty());
+        }
+        assert_eq!(open_questions(&pool, "project").await, 1);
+        assert_eq!(shown().await, 2, "last attempt: {last_attempt}");
+        show_reopened(&pool).await;
+        assert_eq!(shown().await, 2, "it is shown once");
+
+        let again = app("1", "req-again", AppTurnEnd::Answered);
+        converse_at(&pool, &again, &again.request, 5).await.unwrap();
+        assert_eq!(open_questions(&pool, "host").await, 1, "it was answered");
+    }
+}
+
+/// A holding line in the app is not the newest thing said, so it hides no question.
+#[tokio::test]
+async fn a_holding_line_in_the_app_hides_no_question() {
+    use ferryx_hub::supervisor::obligations::{
+        open_obligation, AppTranscriptNotifier, Obligation, ObligationNotifier as _,
+    };
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    append(&pool, Role::Supervisor, "which one?", &[], "reply:ask", 1)
+        .await
+        .unwrap();
+    let id = open_obligation(&pool, "desktop", "app", "req-slow", None, None)
+        .await
+        .unwrap();
+    let request: Obligation = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let notifier = AppTranscriptNotifier(pool.clone());
+    assert!(notifier.send_holding(&request, "thinking").await.unwrap());
+    let newest = ferryx_hub::supervisor::transcript::newest_said(&pool, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(newest.as_deref(), Some("which one?"));
+}
+
+/// An app message whose first run started a goal and then failed is run again under a stop: the
+/// notice names that goal, as sending the message again would start it twice.
+#[tokio::test]
+async fn a_rerun_under_a_stop_names_the_goal_the_message_already_started() {
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::system_work::tests::two_host_pool;
+    let pool = two_host_pool().await;
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    let app = |text: &str, request_id: &str, end| SubmittingApp {
+        tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
+        request: input(text, request_id),
+        end,
+        submitted: Notify::new(),
+        close: Notify::new(),
+    };
+    let ask = app("고쳐줘", "req-ask", AppTurnEnd::Answered);
+    converse_at(&pool, &ask, &ask.request, 1).await.unwrap();
+    // `other` is on one host only, so its number starts the goal.
+    let answer = app("2", "req-answer", AppTurnEnd::Failed);
+    converse_at(&pool, &answer, &answer.request, 2)
+        .await
+        .unwrap_err();
+    let goal: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let stop = ferryx_hub::supervisor::owner_commands::handle(&pool, "stop everything");
+    assert!(stop.await.is_some());
+    let quiet = FakeEngine::replying("noted");
+    let said = converse_at(&pool, &quiet, &answer.request, 3)
+        .await
+        .unwrap();
+    let said = said["reply"]["text"].as_str().unwrap();
+    assert!(said.contains(&goal), "{said}");
+    assert!(quiet.turns().is_empty(), "the hub answered itself");
+}
+
+/// The owner stops everything after a question in the app, sends its number, resumes and sends it
+/// again: the hub asked for it, so it answers, wherever he stopped and resumed.
+#[tokio::test]
+async fn a_number_sent_again_after_resume_answers_the_question_before_the_stop() {
+    use ferryx_hub::supervisor::app_work::{AppTurnGuard, AppWorkTools};
+    use ferryx_hub::supervisor::owner_commands;
+    use ferryx_hub::supervisor::system_work::tests::{goal_targets, two_host_pool};
+    use ferryx_hub::supervisor::work_call::{
+        WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
+    };
+    for elsewhere in [false, true] {
+        let pool = two_host_pool().await;
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+        let app = AppWorkTools::new(pool.clone(), Arc::clone(&runtime));
+        let submit = |turn: &AppTurnGuard| WorkToolRequest {
+            engine_corrects: false,
+            request_id: "app-submit".into(),
+            scope: app_scope(),
+            turn: Some(turn.token()),
+            call: WorkToolCall::Submit {
+                title: "Write notes.txt".into(),
+                requirements: vec![
+                    "notes.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            },
+        };
+        let turn = AppTurnGuard::begin(runtime.turns(), "ask", "고쳐줘");
+        let question = app.handle(submit(&turn)).await.unwrap();
+        drop(turn);
+        let shown = question["detail"].as_str().unwrap();
+        append(&pool, Role::Supervisor, shown, &[], "reply:ask", 1)
+            .await
+            .unwrap();
+
+        let engine = FakeEngine::replying("noted");
+        for (at, text) in [(2, "stop everything"), (3, "2"), (4, "resume")] {
+            if elsewhere && text != "2" {
+                assert!(owner_commands::handle(&pool, text).await.is_some());
+                continue;
+            }
+            let message = input(text, &format!("req-{at}"));
+            converse_at(&pool, &engine, &message, at).await.unwrap();
+        }
+        assert!(engine.turns().is_empty(), "the hub answered each itself");
+        assert!(goal_targets(&pool).await.is_empty());
+
+        let turn = AppTurnGuard::begin(runtime.turns(), "again", "2");
+        app.handle(submit(&turn)).await.unwrap();
+        let other = ("other".to_owned(), "host-a".to_owned());
+        assert_eq!(goal_targets(&pool).await, [other]);
+    }
+}

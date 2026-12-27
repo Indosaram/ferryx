@@ -22,11 +22,13 @@ export const RESUME_SOURCE = join(REPO_ROOT, "ui/src/lib/agentResume.ts");
 
 // Capabilities the manifests cannot express, keyed by manifest id. Sources:
 //   resume       ui/src/lib/agentResume.ts RESUME_BUILDERS
-//   hooks        src-tauri/src/ferryx_scope/ssh/agent_hook_core.rs HOOK_AGENTS
-//                (asserted by src-tauri/src/cli/agent_hook.rs)
-//   history      src-tauri/src/remote/reference_chat/history_*.rs and
-//                ReferenceNativeHistoryKind::from_registry_id (codex reads rollouts in history.rs)
-//   managedChat  src-tauri/src/ferryx_scope/chat/mod.rs (the supervisor binds Codex threads only)
+//   hooks        crates/ferryx-foundation/src/constants.rs HOOK_AGENTS
+//                (asserted by crates/ferryx-cli/src/cli/agent_hook.rs)
+//   history      crates/ferryx-remote-chat/src/history_*.rs and
+//                ReferenceNativeHistoryKind::from_registry_id (codex reads rollouts in
+//                crates/ferryx-reference-chat/src/reference_chat/history.rs)
+//   managedChat  no source left: ferryx_scope/chat was removed in dbfd45c31. The value is what the
+//                site still publishes (Codex only)
 //   detectNote   the manifest's own header comment
 // Every shipped manifest must have an entry, so a new manifest fails here until its row is filled.
 export const CAPABILITIES = {

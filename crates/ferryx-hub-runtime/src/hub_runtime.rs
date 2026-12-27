@@ -318,6 +318,18 @@ pub struct HubInputs {
 }
 
 hub_slot! {
+    /// The pool the running scheduler uses: what a standby merges the holder's pulled job
+    /// definitions into (`merge_pulled_definitions`). Cleared when the hub parks.
+    CRON_POOL: ferryx_hub::goals::SqlitePool
+}
+
+hub_slot! {
+    /// The holder this standby last read, when its release says nothing of the owner's stop: it
+    /// neither takes this machine's stop nor passes a "resume" on ([`holder_events`]).
+    OLDER_HOLDER: holder_link::Holder
+}
+
+hub_slot! {
     /// The daemon whose hub a bot switch replaces, set once `start` made it the hub's owner. Unlike
     /// [`HUB_INPUTS`] it is set even when the hosted bot's config cannot be read.
     HUB_SERVER: Arc<dyn HubDaemonHost>

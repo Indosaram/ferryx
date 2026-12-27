@@ -207,7 +207,7 @@ distinct target app container creates its own record.
 Developer ID signed, identity stable across rebuilds (requirement anchors to
 `identifier + certificate leaf`):
 
-- `/Applications/Ferryx.app` and `src-tauri/target/debug/Ferryx.app` —
+- `/Applications/Ferryx.app` and `target/debug/Ferryx.app` —
   `com.ferryx.app`, `Developer ID Application: Indo Yoon (5DUM8WPB4C)`, hardened runtime.
 
 Ad-hoc / linker-signed, identity bound to the cdhash so every rebuild looks like a new app

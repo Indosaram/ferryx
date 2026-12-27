@@ -1,25 +1,6 @@
 use super::*;
 use crate::supervisor::execution_binding_of;
 
-/// How a turn's message answers an open question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QuestionAnswer {
-    /// The owner named the question (its id, or the app's answer to it): an answer that picks
-    /// none of its options is refused.
-    Named(String),
-    /// A bare option number, bound to the question the chat's last reply asked: one that picks
-    /// none of its options answers nothing, and the turn's submit is the model's own.
-    Bare(String),
-}
-
-impl QuestionAnswer {
-    pub fn id(&self) -> &str {
-        match self {
-            QuestionAnswer::Named(id) | QuestionAnswer::Bare(id) => id,
-        }
-    }
-}
-
 /// What one owner turn did through the typed work tools. The reply is rendered from this
 /// record, never from the model's wording alone ([`crate::chat::owner_reply::render_reply`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,6 +23,9 @@ pub struct TurnRecord {
     /// Choices this turn made for the owner from the model's recommendation, one line each, so
     /// the reply names them and the owner can redirect the work.
     pub picked: Vec<String>,
+    /// The turn's model acted on the message (a correction, an answer to a session), so the hub
+    /// does not read an answer to an open question into it afterwards.
+    pub acted: bool,
     /// The turn stored a backlog item.
     pub queued: bool,
 }
@@ -126,6 +110,11 @@ impl TurnRegistry {
         self.turns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The question the message of the live turn `turn` points at besides its words.
+    pub(super) fn reference(&self, turn: Option<u64>) -> Option<questions::Reference> {
+        self.lock().live.get(&turn?)?.reference.clone()
+    }
+
     /// The sessions the live turn `turn` addressed with @; none without such a turn.
     pub(super) fn mentions(&self, turn: Option<u64>) -> Vec<SessionRef> {
         turn.and_then(|token| {
@@ -137,7 +126,6 @@ impl TurnRegistry {
         .unwrap_or_default()
     }
 
-    /// Records one submit's outcome on the live turn `turn`.
     /// The goals the turn registered so far.
     pub(super) fn admitted(&self, turn: Option<u64>) -> Vec<String> {
         turn.and_then(|token| {
@@ -149,8 +137,33 @@ impl TurnRegistry {
         .unwrap_or_default()
     }
 
+    /// Whether a submit of the live turn `token` ended on a question to the owner.
+    pub fn asked(&self, token: u64) -> bool {
+        self.lock().live.get(&token).is_some_and(|live| {
+            let outcomes = &live.record.outcomes;
+            outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, SubmitOutcome::NeedsChoice { .. }))
+        })
+    }
+
+    /// The token of the one live turn, for a test whose turn is started by the code under test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn only_live(&self) -> u64 {
+        let turns = self.lock();
+        let tokens: Vec<u64> = turns.live.keys().copied().collect();
+        assert_eq!(tokens.len(), 1, "live turns");
+        tokens[0]
+    }
+
+    /// Records one submit's outcome on the live turn `turn`.
     pub(super) fn push_outcome(&self, turn: Option<u64>, outcome: &SubmitOutcome) {
         self.update(turn, |record| record.outcomes.push(outcome.clone()));
+    }
+
+    /// Records that the model acted on the live turn `turn`'s message.
+    pub(super) fn mark_acted(&self, turn: Option<u64>) {
+        self.update(turn, |record| record.acted = true);
     }
 }
 
@@ -167,18 +180,14 @@ impl AppTurnGuard {
         owner_text: &str,
         question_id: &str,
     ) -> Self {
-        Self::register(
+        let reference = questions::Reference::Question(question_id.to_owned());
+        Self::begin_bound(
             turns,
-            AppTurn {
-                channel: APP_TURNS,
-                binding_id: None,
-                request_id: request_id.to_owned(),
-                text: owner_text.to_owned(),
-                question: Some(QuestionAnswer::Named(question_id.to_owned())),
-                mentions: Vec::new(),
-                record: TurnRecord::default(),
-                origin: TurnOrigin::default(),
-            },
+            APP_TURNS,
+            request_id,
+            owner_text,
+            None,
+            Some(reference),
         )
     }
 
@@ -189,19 +198,19 @@ impl AppTurnGuard {
         request_id: &str,
         text: &str,
     ) -> Self {
-        Self::begin_bound_for_question(turns, channel, request_id, text, None, None)
+        Self::begin_bound(turns, channel, request_id, text, None, None)
     }
 
-    /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`, whose turn's
-    /// actor carries `binding_id`, and for a message that answers the open question `question` the
-    /// channel asked earlier: the turn's submit answers it instead of proposing new work.
-    pub fn begin_bound_for_question(
+    /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`: the turn's
+    /// actor carries `binding_id`. `reference` is the question the message points at besides its
+    /// words.
+    pub fn begin_bound(
         turns: &Arc<TurnRegistry>,
         channel: OwnerChannel,
         request_id: &str,
         text: &str,
         binding_id: Option<String>,
-        question: Option<QuestionAnswer>,
+        reference: Option<questions::Reference>,
     ) -> Self {
         Self::register(
             turns,
@@ -210,7 +219,7 @@ impl AppTurnGuard {
                 binding_id,
                 request_id: request_id.to_owned(),
                 text: text.to_owned(),
-                question,
+                reference,
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
@@ -243,7 +252,7 @@ impl AppTurnGuard {
                 binding_id: None,
                 request_id: request_id.to_owned(),
                 text: owner_text.to_owned(),
-                question: None,
+                reference: None,
                 mentions,
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
@@ -276,14 +285,14 @@ impl AppTurnGuard {
             .unwrap_or_default()
     }
 
-    /// [`Self::begin_bound_for_question`] for a conversation with an [`TurnOrigin`].
+    /// [`Self::begin_bound`] for a conversation with a [`TurnOrigin`].
     pub fn begin_from(
         turns: &Arc<TurnRegistry>,
         channel: OwnerChannel,
         request_id: &str,
         text: &str,
         binding_id: Option<String>,
-        question: Option<QuestionAnswer>,
+        reference: Option<questions::Reference>,
         origin: TurnOrigin,
     ) -> Self {
         Self::register(
@@ -293,7 +302,7 @@ impl AppTurnGuard {
                 binding_id,
                 request_id: request_id.to_owned(),
                 text: text.to_owned(),
-                question,
+                reference,
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin,

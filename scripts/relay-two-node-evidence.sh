@@ -58,7 +58,7 @@ suite() {
 # Builds the standalone ferryx-relay binary and exports FERRYX_RELAY_BIN for the suites.
 build_relay() {
   logged relay-build.log cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay || return 1
-  local target_dir=${CARGO_TARGET_DIR:-$root/crates/ferryx-relay/target}
+  local target_dir=${CARGO_TARGET_DIR:-$root/target}
   case "$target_dir" in
     /*) ;;
     *) target_dir=$root/$target_dir ;;

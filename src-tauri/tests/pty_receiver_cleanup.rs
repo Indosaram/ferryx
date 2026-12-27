@@ -92,18 +92,24 @@ async fn run_receiver_drop(inject_failure: bool) {
             while bytes < 65536 {
                 bytes += output.recv().await.unwrap().len();
             }
-            drop(output);
+            // Saturate before the drop: the drop alone makes the manager hang up the writer, which
+            // could then no longer report.
             control.write_all(&[2]).await.unwrap();
             assert_eq!(
                 control.read_u8().await.unwrap(),
                 2,
                 "kernel output saturated"
             );
-            // When the scenario fails after the real receiver-drop/saturation
-            // barrier, unwind through the same teardown used by normal success.
+            drop(output);
+            // When the scenario fails after the real saturation barrier and receiver drop,
+            // unwind through the same teardown used by normal success.
             if inject_failure {
                 std::panic::panic_any(InjectedScenarioFailure);
             }
+            // Nobody has called close: only the manager can end the writer, whose exit closes
+            // its side of the control socket.
+            let ended = control.read(&mut [0]).await.unwrap();
+            assert_eq!(ended, 0, "the receiver drop must end the writer");
         })
         .await
         .expect("receiver-drop close watchdog");

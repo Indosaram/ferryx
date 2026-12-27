@@ -161,7 +161,7 @@ async fn a_standby_forwards_lane_lifecycle_to_the_paired_holder_and_preserves_do
         }
         async fn redeem(
             &self,
-            _request: crate::paired_host::service::RedeemGrantRequest,
+            _grant: holder_link::AccountGrant,
         ) -> Result<crate::paired_host::inventory::HostView, String> {
             Ok(self.host.clone())
         }
@@ -187,7 +187,7 @@ async fn a_standby_forwards_lane_lifecycle_to_the_paired_holder_and_preserves_do
         async fn grant_on(
             &self,
             _holder_machine_id: &str,
-        ) -> Result<crate::paired_host::service::RedeemGrantRequest, String> {
+        ) -> Result<holder_link::AccountGrant, String> {
             Err("should not redeem when already paired".into())
         }
     }

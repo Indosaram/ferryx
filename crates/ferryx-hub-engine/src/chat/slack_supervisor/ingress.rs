@@ -6,8 +6,10 @@ use async_trait::async_trait;
 use crate::chat::owner_turn::{Ended, Exchange, Failure, OwnerMessage, Reply, TurnContext};
 use crate::chat::report_claims::{self, ExtractedClaim};
 use crate::chat::slack_turn::{reply_session, say};
+use crate::chat::turns::CommandReply;
 use crate::supervisor::app_work::{OwnerChannel, TurnOrigin, APP_TURNS};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
+use crate::supervisor::{owner_commands, questions};
 
 /// Swaps the read receipt of the owner's message for how its turn ended.
 async fn close_receipt(channel: &str, ts: &str, done: &str) {
@@ -298,13 +300,15 @@ async fn open_request(admitted: &Admitted, exchange: &Exchange<'_>) -> OpenReque
     request
 }
 
-/// Answers the owner's hub command ([`owner_turn::hub_command`]) in its thread.
+/// Answers the owner's hub command ([`owner_turn::hub_command`]) in its thread. `held` keeps the
+/// questions it gave back for this reply until that is stored.
 async fn answer_command(
     pool: &SqlitePool,
     admitted: &Admitted,
     source_message_id: &str,
     owner_text: &str,
     reply: &str,
+    held: Option<CommandReply>,
 ) {
     let exchange = exchange(pool, admitted, source_message_id, owner_text);
     let request = open_request(admitted, &exchange).await;
@@ -315,7 +319,52 @@ async fn answer_command(
         silent: false,
     });
     exchange.settle(&request, &answer).await;
+    drop(held);
+    Box::pin(obligations::show_reopened(pool)).await;
     close_receipt(&admitted.channel, &admitted.message_ts, "white_check_mark").await;
+}
+
+/// `reply`, the hub's own answer to the owner's message, with the question a stop would hide
+/// ([`owner_commands::with_question`]).
+pub async fn keep_question(
+    pool: &SqlitePool,
+    admitted: &Admitted,
+    owner_text: &str,
+    reply: String,
+) -> String {
+    if !owner_commands::hides_question(pool, owner_text).await {
+        return reply;
+    }
+    let SlackRoute::Supervisor(routed) = route_owner(pool, admitted).await else {
+        return reply;
+    };
+    let (principal, scope) = (&routed.principal, &routed.scope);
+    let thread = scope.channel_key.split(':').nth(4).unwrap_or_default();
+    let conversation = questions::Conversation::threaded(
+        pool,
+        principal,
+        ChannelProvider::SLACK,
+        scope.key(),
+        &admitted.channel,
+        thread,
+    );
+    let conversation = match conversation.await {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            tracing::warn!(%error, "the questions of an owner chat were not read");
+            return reply;
+        }
+    };
+    let channel = OwnerChannel {
+        channel_key: scope.channel_key.clone().into(),
+        adapter: ChannelProvider::SLACK,
+        owner_authored: true,
+    };
+    let mut actor = channel.actor(principal, &admitted.message_ts, owner_text);
+    actor.source_message_id = routed.source_message_id.clone();
+    let reference = super::slack_turn::reply_thread_ts(&admitted.event)
+        .map(|root| questions::Reference::Message(root.to_owned()));
+    owner_commands::with_question(pool, &actor, &conversation, reference.as_ref(), reply).await
 }
 
 /// Answers the owner's message with `failure` instead of a turn, in its own thread.
@@ -471,8 +520,10 @@ pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bo
     let source = format!("{}/{}", admitted.channel, admitted.message_ts);
     // A hub command needs no engine.
     let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
+    let held = owner_commands::hold_questions(&owner_text);
     if let Some(reply) = owner_turn::hub_command(pool, None, None, None, &owner_text).await {
-        answer_command(pool, admitted, &source, &owner_text, &reply).await;
+        let reply = keep_question(pool, admitted, &owner_text, reply).await;
+        answer_command(pool, admitted, &source, &owner_text, &reply, held).await;
         return true;
     }
     refuse(pool, admitted, &source, Failure::unavailable()).await;

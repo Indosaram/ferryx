@@ -293,6 +293,51 @@ async fn a_non_owner_machine_socket_gets_the_panel_transition_without_a_prompt_b
     fixture.stop().await;
 }
 
+/// Neither an agent's exit nor its return moves an idle pane's reading, so each reaches the socket
+/// as a frame of its own.
+#[tokio::test]
+async fn an_agent_leaving_or_coming_back_alone_reaches_a_machine_socket() {
+    let (fixture, token) = fixture(DeviceAccessScope::Machine).await;
+    let state = fixture.owner.remote_state().clone();
+    let mut socket = fixture.events_socket(&token).await;
+    wait_for_boundary(&mut socket).await;
+
+    state.agent_events.publish(draft("machine-session", "p1"));
+    let shown = next_frame_of(&mut socket, "panel.session").await;
+    assert_eq!(shown["agentReleased"], false);
+    let hub = state
+        .machine_services
+        .as_ref()
+        .unwrap()
+        .sessions
+        .agent_state_hub();
+    use crate::daemon::protocol::AgentStateOrigin;
+    use crate::remote::state::PaneAgent;
+    for (origin, agent) in [
+        (AgentStateOrigin::ProcessReleased, PaneAgent::Left),
+        (AgentStateOrigin::ProcessObserved, PaneAgent::Listed),
+    ] {
+        hub.publish_canonical(crate::daemon::agent_state::AgentState {
+            session_id: "machine-session".into(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: None,
+            detail: None,
+            origin,
+            outcome: None,
+            kind: None,
+        });
+        state.note_pane_agent("machine-session", Some(agent));
+        let frame = next_frame_of(&mut socket, "panel.session").await;
+        assert_eq!(frame["sessionRef"], shown["sessionRef"]);
+        assert_eq!(frame["agentReleased"], agent == PaneAgent::Left);
+        assert_eq!(frame["agentPresent"], agent == PaneAgent::Listed);
+    }
+
+    drop(socket);
+    fixture.stop().await;
+}
+
 /// A session closed on the host (a local `close` runs the daemon's removal sink, which removes it
 /// from the agent bus) reaches a peer's machine socket as `panel.sessionRemoved` at once, not at
 /// the next resync. A close publishes no `sessionExited` once the pane's metadata is released.

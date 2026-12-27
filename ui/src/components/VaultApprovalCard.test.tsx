@@ -1,3 +1,4 @@
+import { Profiler } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -252,6 +253,42 @@ describe("VaultApprovalCard", () => {
     fireEvent.click(screen.getByTestId("vault-approval-approve"));
     await vi.waitFor(() => expect(screen.getByTestId("vault-approval-title")).toHaveTextContent("claude-code"));
     expect(screen.queryByTestId("vault-interpreter-confirm")).toBeNull();
+  });
+
+  it("never shows a new request with the previous request's confirmation", async () => {
+    backend([interpreterApproval]);
+    const shown: { program: string | null; confirmed: boolean }[] = [];
+    // Called for each commit after the DOM changed and before its effects run.
+    const record = () => {
+      const confirm = screen.queryByTestId<HTMLInputElement>("vault-interpreter-confirm");
+      if (!confirm) return;
+      shown.push({
+        program: screen.getByTestId("vault-exec-details").textContent,
+        confirmed: confirm.checked,
+      });
+    };
+    render(
+      <Profiler id="card" onRender={record}>
+        <VaultApprovalCard />
+      </Profiler>,
+    );
+    fireEvent.click(await screen.findByTestId("vault-interpreter-confirm"));
+    expect(screen.getByTestId("vault-approval-approve")).toBeEnabled();
+
+    const next = {
+      ...interpreterApproval,
+      id: "ap-6",
+      kind: {
+        ...interpreterApproval.kind,
+        purpose: { kind: "exec", programPath: "/bin/bash", interpreter: true },
+      } as VaultApproval["kind"],
+    };
+    act(() => vault.listener?.([next]));
+
+    const commits = shown.filter((commit) => commit.program?.includes("/bin/bash"));
+    expect(commits.length).toBeGreaterThan(0);
+    expect(commits.every((commit) => !commit.confirmed)).toBe(true);
+    expect(screen.getByTestId("vault-approval-approve")).toBeDisabled();
   });
 
   it("extracts a code and message from only a structured broker error", () => {

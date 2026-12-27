@@ -17,15 +17,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::SqlitePool;
+use tokio::sync::watch;
 
 use super::adapter::{adapter_for, Attachment, ChannelAdapter};
 use super::owner_reply::finish_reply;
 use super::session::SessionKey;
-use crate::supervisor::app_work::{
-    AppTurnGuard, OwnerChannel, QuestionAnswer, TurnOrigin, TurnRecord,
-};
+use crate::supervisor::admission::{ActorContext, AdmissionError, SubmitOutcome};
+use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, TurnOrigin, TurnRecord};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
+use crate::supervisor::owner_commands;
 use crate::supervisor::questions::{self, QuestionDraft, QuestionOption};
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::{ChannelAddress, ChannelProvider};
@@ -121,9 +122,6 @@ impl Conversation for AgentCore {
     }
 }
 
-/// The `missing` of a question record the core itself asked.
-const CORE_QUESTION: &str = "core";
-
 /// Whose turn it is and where in his chats: its questions are asked and answered here.
 #[derive(Clone, Copy)]
 pub struct Place<'a> {
@@ -131,40 +129,32 @@ pub struct Place<'a> {
     pub adapter: ChannelProvider,
     pub conversation_id: &'a str,
     pub channel_id: &'a str,
-    /// The thread its questions belong to, in a chat that has them; else empty.
-    pub thread_id: &'a str,
+    /// The thread the message is in (empty at the top level), in a chat that has threads.
+    pub thread_id: Option<&'a str>,
     /// The thread its answers are posted in.
     pub reply_thread: Option<&'a str>,
 }
 
-/// The owner's words `text` as an answer: the open question they answer, and what the core reads
-/// when it asked that question itself (then the hub has nothing left to match). The core's
-/// questions in `place` are closed: its next turn there answers them, whatever it says.
+/// What the core reads when `actor`'s message answers a question the core itself asked in `place`
+/// ([`core_answer`]). The core's questions there are closed: its next turn answers them, whatever
+/// the message says.
 pub async fn take_answer(
     pool: &SqlitePool,
     place: &Place<'_>,
-    session: &SessionKey,
-    text: &str,
-    reply_to: Option<&str>,
-    thread: Option<&str>,
-) -> (Option<QuestionAnswer>, Option<String>) {
-    let channel = OwnerChannel {
-        channel_key: format!("{}:{}", place.adapter, place.channel_id).into(),
-        adapter: place.adapter,
-        owner_authored: true,
+    actor: &ActorContext,
+    reference: Option<&questions::Reference>,
+    unnamed: bool,
+) -> Option<String> {
+    let conversation = match place.conversation(pool).await {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            tracing::warn!(%error, "the questions of an owner chat were not read");
+            return None;
+        }
     };
-    let question =
-        answered_question(pool, place.owner, &channel, session, text, reply_to, thread).await;
-    let named = question.as_ref().map(QuestionAnswer::id);
-    let answer = match named {
-        Some(id) => core_answer(pool, id, text).await,
-        None => None,
-    };
-    close_core_questions(pool, place, named).await;
-    match answer {
-        Some(answer) => (None, Some(answer)),
-        None => (question, None),
-    }
+    let answer = core_answer(pool, actor, &conversation, reference, unnamed).await;
+    close_core_questions(pool, &conversation, &questions::source_of(actor)).await;
+    answer
 }
 
 /// What the owner reads of a finished turn: the question it ended on is recorded, and its answer
@@ -195,6 +185,49 @@ pub async fn conclude(
     Ok(Reply { text, silent })
 }
 
+/// The answer of a turn that failed with `error` after its message had started or corrected work
+/// (`record`): what it did, so the owner does not send the message again. `None` when it did
+/// nothing.
+pub async fn started_anyway(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    error: &str,
+    record: &TurnRecord,
+) -> Option<String> {
+    let started = record.outcomes.iter().any(|outcome| {
+        matches!(
+            outcome,
+            SubmitOutcome::Admitted(_) | SubmitOutcome::AwaitingOwner(_)
+        )
+    });
+    let shown = started || !record.corrected.is_empty();
+    if !shown && !record.queued {
+        return None;
+    }
+    let failure = super::turn_outcome::owner_failure_text(error);
+    let kept = if shown {
+        crate::locale::text(
+            "그래도 이 메시지로 아래 작업은 이미 등록됐으니 다시 보내지 마세요.",
+            "What this message had already set going is below, so do not send it again.",
+        )
+    } else {
+        crate::locale::text(
+            "그래도 이 메시지의 작업은 이미 백로그에 있으니 다시 보내지 마세요.",
+            "What this message asked for is already in the backlog, so do not send it again.",
+        )
+    };
+    let text = finish_reply(
+        pool,
+        place.owner,
+        &format!("{failure}\n{kept}"),
+        record.clone(),
+        place.adapter,
+        place.thread(),
+    )
+    .await;
+    Some(text)
+}
+
 impl Reply {
     /// The reply as a chat that shows every turn stores it: a silent one says so.
     pub fn stored(self) -> String {
@@ -206,6 +239,29 @@ impl Reply {
 }
 
 impl Place<'_> {
+    /// The conversation whose questions a message here answers.
+    async fn conversation(
+        &self,
+        pool: &SqlitePool,
+    ) -> std::result::Result<questions::Conversation, AdmissionError> {
+        let Some(thread) = self.thread_id else {
+            return Ok(questions::Conversation::channel(
+                self.adapter,
+                self.channel_id,
+            ));
+        };
+        let key = self.conversation_id.to_owned();
+        questions::Conversation::threaded(
+            pool,
+            self.owner,
+            self.adapter,
+            key,
+            self.channel_id,
+            thread,
+        )
+        .await
+    }
+
     fn thread(&self) -> Option<(&str, &str)> {
         self.reply_thread.map(|thread| (self.channel_id, thread))
     }
@@ -251,6 +307,10 @@ async fn record_question(
         .iter()
         .find_map(|key| prompt[*key].as_str())
         .unwrap_or(&reply.text);
+    let conversation = place
+        .conversation(pool)
+        .await
+        .map_err(|error| stored(&error))?;
     let work = serde_json::from_value(serde_json::json!({
         "title": asked, "instruction": "", "requirements": [],
     }))
@@ -264,8 +324,12 @@ async fn record_question(
             adapter: place.adapter,
             conversation_id: place.conversation_id.to_owned(),
             channel_id: place.channel_id.to_owned(),
-            thread_id: place.thread_id.to_owned(),
-            missing: CORE_QUESTION.to_owned(),
+            thread_id: conversation.thread_id().to_owned(),
+            missing: questions::CORE_QUESTION.to_owned(),
+            parts: Vec::new(),
+            // It replaces no question of the work the same turn submitted.
+            asked_by: None,
+            follows: None,
         },
         &options,
     )
@@ -281,54 +345,42 @@ async fn record_question(
     Ok(out)
 }
 
-/// What the core reads when `text` answers its question `question_id`; `None` when that is not a
-/// question of the core.
-pub async fn core_answer(pool: &SqlitePool, question_id: &str, text: &str) -> Option<String> {
-    let (draft, options): (String, String) = sqlx::query_as(
-        "SELECT draft_json, options_json FROM supervisor_questions
-         WHERE question_id = ? AND missing = ?",
-    )
-    .bind(question_id)
-    .bind(CORE_QUESTION)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "a core question was not read"))
-    .ok()??;
-    let draft: QuestionDraft = serde_json::from_str(&draft)
-        .map_err(|error| tracing::warn!(%error, "a core question is unreadable"))
-        .ok()?;
-    let options: Vec<QuestionOption> = serde_json::from_str(&options)
-        .map_err(|error| tracing::warn!(%error, "a core question's options are unreadable"))
-        .ok()?;
-    let answer = text.replace(question_id, "");
-    let answer = answer.trim();
-    let picked = answer
-        .trim_end_matches('.')
-        .parse::<usize>()
-        .ok()
-        .and_then(|number| number.checked_sub(1))
-        .and_then(|index| options.get(index))
-        .map_or(answer, |option| option.name.as_str());
+/// What the core reads when `actor`'s message answers a question of the core
+/// ([`questions::answer_core`]); `None` when it answers none.
+async fn core_answer(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &questions::Conversation,
+    reference: Option<&questions::Reference>,
+    unnamed: bool,
+) -> Option<String> {
+    let (asked, picked) = questions::answer_core(pool, actor, conversation, reference, unnamed)
+        .await
+        .map_err(|error| tracing::warn!(%error, "a core question was not answered"))
+        .ok()??;
     Some(format!(
-        "The owner's answer to your question \"{}\": {picked}",
-        draft.work.title
+        "The owner's answer to your question \"{asked}\": {picked}"
     ))
 }
 
-/// Closes the core's open questions in `place` and the `answered` one: the owner's next message
-/// there reaches the same thread, whatever it says.
-pub async fn close_core_questions(pool: &SqlitePool, place: &Place<'_>, answered: Option<&str>) {
+/// Closes the core's open questions in `conversation`: the owner's next message there, `source`,
+/// reaches the same thread, whatever it says. They open again when its turn is cut off.
+async fn close_core_questions(
+    pool: &SqlitePool,
+    conversation: &questions::Conversation,
+    source: &str,
+) {
     if let Err(error) = sqlx::query(
-        "UPDATE supervisor_questions SET status = 'answered', answered_at = ?
+        "UPDATE supervisor_questions SET status = 'answered', answered_at = ?, answered_by = ?
          WHERE missing = ? AND status = 'open'
-           AND ((adapter = ? AND channel_id = ? AND thread_id = ?) OR question_id = ?)",
+           AND adapter = ? AND channel_id = ? AND thread_id = ?",
     )
     .bind(chrono::Utc::now().to_rfc3339())
-    .bind(CORE_QUESTION)
-    .bind(place.adapter.as_str())
-    .bind(place.channel_id)
-    .bind(place.thread_id)
-    .bind(answered)
+    .bind(source)
+    .bind(questions::CORE_QUESTION)
+    .bind(conversation.adapter().as_str())
+    .bind(conversation.channel_id())
+    .bind(conversation.thread_id())
     .execute(pool)
     .await
     {
@@ -466,6 +518,29 @@ pub struct Outcome {
 /// The error of a turn the owner stopped.
 pub const STOPPED: &str = "supervisor turn stopped by the owner";
 
+/// Runs `turn`, a turn of `engine` in `scope`, until `stop` turns true ([`super::turns`]): then it
+/// ends as [`STOPPED`]. A turn that answered before it was stopped keeps its answer.
+pub async fn until_stopped<T>(
+    engine: &dyn Conversation,
+    scope: &ConversationScope,
+    stop: &mut watch::Receiver<bool>,
+    turn: impl std::future::Future<Output = std::result::Result<T, String>>,
+) -> std::result::Result<T, String> {
+    if !*stop.borrow() {
+        let ended = tokio::select! {
+            biased;
+            ended = turn => Some(ended),
+            Ok(_) = stop.wait_for(|stop| *stop) => None,
+        };
+        match ended {
+            Some(ended) if ended.is_ok() || !*stop.borrow() => return ended,
+            _ => {}
+        }
+    }
+    engine.stop(scope).await;
+    Err(STOPPED.to_owned())
+}
+
 /// What a channel adds around a message's turn; one without it adds nothing.
 #[async_trait]
 pub trait TurnContext: Send + Sync {
@@ -475,7 +550,8 @@ pub trait TurnContext: Send + Sync {
     async fn prompt(&self, engine: &dyn Conversation) -> String;
     /// The engine's words as the channel posts them.
     fn outgoing(&self, text: String) -> String;
-    /// The turn ended, before its answer is posted; a stop is the error [`STOPPED`].
+    /// The turn ended, before its answer is posted; a stop is the error [`STOPPED`] and is settled
+    /// already.
     async fn finished(&self, turn: std::result::Result<(), &str>);
 }
 
@@ -529,7 +605,11 @@ impl Exchange<'_> {
             Ok(reply) => (&reply.text, TurnEnd::Answer(&reply.text)),
             Err(Failure { error, notice }) => (notice, TurnEnd::Failed { error, notice }),
         };
-        self.record("assistant", text).await;
+        // A failure of a message typed in the dashboard is recorded as it is settled, with the
+        // question the owner may answer again.
+        if turn.is_ok() || self.adapter != ChannelProvider::DESKTOP {
+            self.record("assistant", text).await;
+        }
         let posted = request.settle(self.reply.as_ref(), end).await;
         if turn.is_err() {
             return Ended::Failed {
@@ -537,10 +617,7 @@ impl Exchange<'_> {
             };
         }
         if let (Some(session), Some(_)) = (&self.reply, &posted) {
-            upload_tables(session, text).await;
-        }
-        if let (Some(channel), Some(posted)) = (self.channel_id, &posted) {
-            remember_question_messages(self.pool, self.adapter, channel, text, posted).await;
+            upload_tables(self.pool, session, text).await;
         }
         Ended::Answered {
             posted: posted.is_some(),
@@ -578,6 +655,7 @@ impl Exchange<'_> {
         let end = match &turn {
             Ok(reply) if reply.text.trim().is_empty() => TurnEnd::Nothing,
             Ok(reply) => TurnEnd::Answer(&reply.text),
+            Err(Failure { error, .. }) if error == STOPPED => TurnEnd::Stopped,
             Err(Failure { error, notice }) => {
                 tracing::warn!(%error, "lead continuation failed");
                 TurnEnd::Failed { error, notice }
@@ -667,7 +745,10 @@ async fn name_files(
             |name| name.to_string_lossy().into_owned(),
         )
     };
-    let folder = files_dir().join(messenger.id()).join(plain(message_id));
+    let folder = files_dir()
+        .join(messenger.id())
+        // A Telegram id names its bot before a colon, which Windows takes in no file name.
+        .join(plain(&message_id.replace(':', "-")));
     for (index, file) in files.iter().enumerate() {
         let path = folder.join(format!("{index}-{}", plain(&file.name)));
         let saved = match messenger.download(file).await {
@@ -697,8 +778,8 @@ async fn name_files(
 }
 
 /// Sends the tables of a posted reply as images, where its messenger takes files and does not
-/// already attach them itself.
-async fn upload_tables(session: &SessionKey, text: &str) {
+/// already attach them itself. They are part of the reply, so they show the questions it asks.
+async fn upload_tables(pool: &SqlitePool, session: &SessionKey, text: &str) {
     let Some(messenger) = adapter_for(&session.platform)
         .filter(|messenger| messenger.capabilities().upload && !messenger.attaches_tables())
     else {
@@ -706,16 +787,25 @@ async fn upload_tables(session: &SessionKey, text: &str) {
     };
     let redacted = crate::outbound_redact::redact(text);
     let (_, tables) = crate::table_image::transform_markdown_tables(&redacted);
+    if tables.is_empty() {
+        return;
+    }
+    let asks = async {
+        let mut conn = pool.acquire().await?;
+        questions::asked_in(&mut conn, text).await
+    };
+    let asks = asks
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "the questions of a reply were not read"))
+        .ok();
     for table in tables {
-        if let Err(error) = messenger
-            .upload(
-                &session.channel_id,
-                session.thread_id.as_deref(),
-                &table.filename,
-                table.image_bytes,
-            )
-            .await
-        {
+        let upload = messenger.upload(
+            &session.channel_id,
+            session.thread_id.as_deref(),
+            &table.filename,
+            table.image_bytes,
+        );
+        if let Err(error) = super::posts::carrying(pool, asks.clone(), upload).await {
             tracing::warn!(%error, "a table of a reply was not attached");
         }
     }
@@ -837,7 +927,7 @@ impl<'a> OwnerMessage<'a> {
                 .origin
                 .thread
                 .as_ref()
-                .map_or("", |(_, thread)| thread.as_str()),
+                .map(|(_, thread)| thread.as_str()),
             reply_thread: self.exchange.thread_id,
         }
     }
@@ -873,6 +963,7 @@ impl<'a> OwnerMessage<'a> {
             .or(self.reply_to)
             .and_then(|at| Some((self.exchange.channel_id?, at)));
         let principal = self.principal().await;
+        let held = owner_commands::hold_questions(text);
         let reply = hub_command(
             self.exchange.pool,
             runtime.as_deref(),
@@ -881,13 +972,36 @@ impl<'a> OwnerMessage<'a> {
             text,
         )
         .await?;
+        let reply = match &principal {
+            Some(owner) => self.keep_question(owner, reply).await,
+            None => reply,
+        };
         request.started().await;
         self.exchange.record_owner(text).await;
         let reply = Reply {
             text: reply,
             silent: false,
         };
-        Some(self.settle(request, Ok(reply)).await)
+        let outcome = self.settle(request, Ok(reply)).await;
+        drop(held);
+        // A stopped turn may have given a question back while this was on its way.
+        Box::pin(obligations::show_reopened(self.exchange.pool)).await;
+        Some(outcome)
+    }
+
+    /// `reply` to the owner's command, with the question a stop would hide
+    /// ([`owner_commands::with_question`]).
+    async fn keep_question(&self, owner: &str, reply: String) -> String {
+        let pool = self.exchange.pool;
+        let conversation = match self.place(owner).conversation(pool).await {
+            Ok(conversation) => conversation,
+            Err(error) => {
+                tracing::warn!(%error, "the questions of an owner chat were not read");
+                return reply;
+            }
+        };
+        let (actor, reference) = (self.actor(owner), self.reference());
+        owner_commands::with_question(pool, &actor, &conversation, reference.as_ref(), reply).await
     }
 
     async fn settle(
@@ -906,7 +1020,42 @@ impl<'a> OwnerMessage<'a> {
     /// Tells the owner that no ready engine can take the message.
     pub async fn unavailable(&self, request: &OpenRequest) -> Outcome {
         self.exchange.record_owner(self.exchange.text).await;
+        if let Some(owner) = self.principal().await {
+            self.note_answer(&owner).await;
+        }
         self.settle(request, Err(Failure::unavailable())).await
+    }
+
+    fn actor(&self, owner: &str) -> ActorContext {
+        let mut actor = self
+            .channel
+            .actor(owner, self.message_id, self.exchange.text);
+        if let Some(source) = &self.origin.source_message_id {
+            actor.source_message_id = source.clone();
+        }
+        actor
+    }
+
+    fn reference(&self) -> Option<questions::Reference> {
+        self.reply_to
+            .map(|replied| questions::Reference::Message(replied.to_owned()))
+    }
+
+    /// Notes which question the message is for before anything can fail: a notice that asks the
+    /// owner to send it again shows that question again ([`questions::note_answer`]).
+    async fn note_answer(&self, owner: &str) {
+        if !self.channel.owner_authored {
+            return;
+        }
+        let pool = self.exchange.pool;
+        let noted = async {
+            let conversation = self.place(owner).conversation(pool).await?;
+            let (actor, reference) = (self.actor(owner), self.reference());
+            questions::note_answer(pool, &actor, &conversation, reference.as_ref()).await
+        };
+        if let Err(error) = noted.await {
+            tracing::warn!(%error, "the question of an owner message was not noted");
+        }
     }
 
     /// Runs the message's supervisor turn and settles `request` with how it ended.
@@ -927,15 +1076,20 @@ impl<'a> OwnerMessage<'a> {
             };
         };
         let place = self.place(&owner);
+        self.note_answer(&owner).await;
         let _turn = self.exchange.begin(request, self.heard).await;
+        // Held until the request is settled: "stop everything" waits for it before it answers.
+        let registration = super::turns::begin(&self.exchange.transcript, place.channel_id);
+        let mut stop = registration.stop();
+        let reference = self.reference();
         // Only the owner's own words teach, answer a question or close record items he names;
         // quoted text does none of it.
-        let (question, answer) = if self.channel.owner_authored {
+        let answer = if self.channel.owner_authored {
             self.learn(&owner).await;
-            let thread = self.exchange.thread_id.and(self.reply_to);
-            take_answer(pool, &place, &self.session, text, self.reply_to, thread).await
+            let actor = self.actor(&owner);
+            take_answer(pool, &place, &actor, reference.as_ref(), true).await
         } else {
-            (None, None)
+            None
         };
         let prompt = match (answer, self.context) {
             (Some(answer), _) => answer,
@@ -959,25 +1113,30 @@ impl<'a> OwnerMessage<'a> {
             self.message_id,
             text,
             binding,
-            question,
+            reference,
             self.origin.clone(),
         );
         if let Some(context) = self.context {
             context.started();
         }
-        let converse = self.stoppable(engine, guard, &place, &prompt);
+        let converse = self.converse(engine, guard, &place, &prompt, "owner_message", &mut stop);
         let turn = match (messenger, self.exchange.channel_id) {
             (Some(messenger), Some(chat)) => while_typing(messenger, chat, converse).await,
             _ => converse.await,
         };
+        let stopped = matches!(&turn, Err(failure) if failure.error == STOPPED);
+        if stopped {
+            tracing::info!(session = %self.exchange.transcript, "the owner stopped his turn");
+            // Before the channel's own calls, which the answer to the stop need not wait for.
+            request.settle(None, TurnEnd::Stopped).await;
+            drop(registration);
+        }
         if let Some(context) = self.context {
             let ended = turn.as_ref().map(|_| ());
             let ended = ended.map_err(|failure| failure.error.as_str());
             context.finished(ended).await;
         }
-        if matches!(&turn, Err(failure) if failure.error == STOPPED) {
-            tracing::info!(session = %self.exchange.transcript, "the owner stopped his turn");
-            request.settle(None, TurnEnd::Stopped).await;
+        if stopped {
             return Outcome {
                 ended: Ended::Stopped,
                 text: String::new(),
@@ -1006,7 +1165,8 @@ impl<'a> OwnerMessage<'a> {
                     None,
                     origin,
                 );
-                self.converse(engine, guard, &place, &notice, "owner_continuation")
+                let kind = "owner_continuation";
+                self.converse(engine, guard, &place, &notice, kind, &mut stop)
                     .await
             })
             .await;
@@ -1038,37 +1198,9 @@ impl<'a> OwnerMessage<'a> {
         }
     }
 
-    /// The message's turn, registered so the owner can stop or steer it.
-    async fn stoppable(
-        &self,
-        engine: &dyn Conversation,
-        guard: AppTurnGuard,
-        place: &Place<'_>,
-        prompt: &str,
-    ) -> std::result::Result<Reply, Failure> {
-        let key = &self.exchange.transcript;
-        let _registration = super::turns::begin(key, place.channel_id);
-        let cancel = super::turns::cancelled(key);
-        let turn = super::turns::scope(
-            key.clone(),
-            self.converse(engine, guard, place, prompt, "owner_message"),
-        );
-        let Some(mut cancel) = cancel else {
-            return turn.await;
-        };
-        tokio::pin!(turn);
-        tokio::select! {
-            reply = &mut turn => return reply,
-            Ok(_) = cancel.wait_for(|stop| *stop) => {}
-        }
-        engine.stop(&self.scope()).await;
-        Err(Failure {
-            error: STOPPED.to_owned(),
-            notice: String::new(),
-        })
-    }
-
-    /// One engine turn registered as `guard`, with its reply rendered from what it did.
+    /// One engine turn registered as `guard`, with its reply rendered from what it did. The owner
+    /// can steer it, and `stop` ends it while the engine works on it; what follows runs to its end,
+    /// so a question the core ended on is either shown or never recorded.
     async fn converse(
         &self,
         engine: &dyn Conversation,
@@ -1076,6 +1208,7 @@ impl<'a> OwnerMessage<'a> {
         place: &Place<'_>,
         prompt: &str,
         kind: &str,
+        stop: &mut watch::Receiver<bool>,
     ) -> std::result::Result<Reply, Failure> {
         let pool = self.exchange.pool;
         let adapter = self.channel.adapter.as_str();
@@ -1092,7 +1225,15 @@ impl<'a> OwnerMessage<'a> {
             ..TurnRequest::new(prompt)
         };
         let turn = engine.converse_request(&scope, guard.token(), request);
-        let turn = crate::usage::with_cause(cause, turn).await;
+        let turn = crate::usage::with_cause(cause, turn);
+        let turn = super::turns::scope(self.exchange.transcript.clone(), turn);
+        let turn = until_stopped(engine, &scope, stop, turn).await;
+        if turn.as_ref().is_err_and(|error| error == STOPPED) {
+            return Err(Failure {
+                error: STOPPED.to_owned(),
+                notice: String::new(),
+            });
+        }
         let concluded = match turn {
             Ok(reply) => {
                 let outgoing = |text: String| match self.context {
@@ -1107,12 +1248,22 @@ impl<'a> OwnerMessage<'a> {
             Ok(reply) => Ok(reply),
             Err(error) => {
                 tracing::warn!(%error, adapter, "supervisor turn failed");
-                // What the turn did before it failed is still the owner's to read.
+                let mut record = guard.record();
+                if let Some(text) = started_anyway(pool, place, &error, &record).await {
+                    return Ok(Reply {
+                        text,
+                        silent: false,
+                    });
+                }
+                // The questions the turn asked are taken back with it, so none is shown.
+                record
+                    .outcomes
+                    .retain(|outcome| !matches!(outcome, SubmitOutcome::NeedsChoice { .. }));
                 let notice = finish_reply(
                     pool,
                     place.owner,
                     &super::turn_outcome::owner_failure_text(&error),
-                    guard.record(),
+                    record,
                     place.adapter,
                     place.thread(),
                 )
@@ -1174,139 +1325,6 @@ pub async fn bind(pool: &SqlitePool, address: &ChannelAddress) -> Option<String>
         }
     }
     None
-}
-
-/// The open question of the owner that his message in `channel` answers: the one whose message
-/// the owner replied to, the one whose id the text names, the newest one asked in `thread`, or,
-/// for a bare option number, the one the chat's last reply asked. A reply to the message of a
-/// question already answered still names it, so admission refuses it as stale. `Named` answers
-/// that pick no option are refused; `Bare` ones leave the message the request it is. A reply or a
-/// number that fits two open questions answers none.
-pub async fn answered_question(
-    pool: &SqlitePool,
-    owner: &str,
-    channel: &OwnerChannel,
-    session: &SessionKey,
-    text: &str,
-    reply_to: Option<&str>,
-    thread: Option<&str>,
-) -> Option<QuestionAnswer> {
-    // Questions belong to the owner: any channel of his may name one. A posted message id or a
-    // thread only means something in the channel it was in.
-    let questions: Vec<(String, bool, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT question_id, status = 'open',
-                CASE WHEN adapter = ? AND channel_id = ? THEN question_message_ts END,
-                CASE WHEN adapter = ? AND channel_id = ? THEN thread_id END
-         FROM supervisor_questions
-         WHERE owner_principal = ?
-         ORDER BY created_at DESC",
-    )
-    .bind(channel.adapter.as_str())
-    .bind(channel.question_channel_id())
-    .bind(channel.adapter.as_str())
-    .bind(channel.question_channel_id())
-    .bind(owner)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "open questions of an owner chat were not read"))
-    .ok()?;
-    let open: Vec<&(String, bool, Option<String>, Option<String>)> =
-        questions.iter().filter(|row| row.1).collect();
-    if let Some((named, ..)) = open.iter().find(|(id, ..)| text.contains(id.as_str())) {
-        return Some(QuestionAnswer::Named(named.clone()));
-    }
-    if let Some(reply_to) = reply_to {
-        let carried: Vec<&(String, bool, Option<String>, Option<String>)> = questions
-            .iter()
-            .filter(|(_, _, ts, _)| ts.as_deref() == Some(reply_to))
-            .collect();
-        let asking: Vec<&str> = carried
-            .iter()
-            .filter(|row| row.1)
-            .map(|row| row.0.as_str())
-            .collect();
-        match asking.as_slice() {
-            [only] => return Some(QuestionAnswer::Named((*only).to_owned())),
-            // One message may ask several questions; a reply to it then has to name one.
-            [_, _, ..] => return None,
-            [] => {
-                if let Some((id, ..)) = carried.first() {
-                    return Some(QuestionAnswer::Named(id.clone()));
-                }
-            }
-        }
-    }
-    if let Some(thread) = thread {
-        if let Some((id, ..)) = open.iter().find(|(.., at)| at.as_deref() == Some(thread)) {
-            return Some(QuestionAnswer::Bare(id.clone()));
-        }
-    }
-    let number = text.trim().trim_end_matches('.');
-    let bare_number =
-        !number.is_empty() && number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit());
-    if !bare_number || open.is_empty() {
-        return None;
-    }
-    let last_reply: Option<String> = sqlx::query_scalar(
-        "SELECT content FROM messages WHERE session_key = ? AND role = 'assistant'
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(session.storage_key())
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "the last reply of an owner chat was not read"))
-    .ok()?;
-    let last_reply = last_reply?;
-    let mut asked = open
-        .into_iter()
-        .map(|(id, ..)| id)
-        .filter(|id| last_reply.contains(id.as_str()));
-    // A number after a reply that asked two questions names neither.
-    match (asked.next(), asked.next()) {
-        (Some(only), None) => Some(QuestionAnswer::Bare(only.clone())),
-        _ => None,
-    }
-}
-
-/// Remembers which posted message carried each open question of `channel` the reply names, so
-/// the owner's reply to that message answers it.
-async fn remember_question_messages(
-    pool: &SqlitePool,
-    adapter: ChannelProvider,
-    channel: &str,
-    reply: &str,
-    posted: &super::reply::PostedMessage,
-) {
-    let Some(message_id) = posted.ts.as_deref() else {
-        return;
-    };
-    let open: Vec<String> = match sqlx::query_scalar(
-        "SELECT question_id FROM supervisor_questions
-         WHERE adapter = ? AND channel_id = ? AND status = 'open' AND question_message_ts IS NULL",
-    )
-    .bind(adapter.as_str())
-    .bind(channel)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(open) => open,
-        Err(error) => {
-            tracing::warn!(%error, "open questions of an owner chat were not read");
-            return;
-        }
-    };
-    for question_id in open.into_iter().filter(|id| reply.contains(id.as_str())) {
-        if let Err(error) = sqlx::query(
-            "UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = ? AND status = 'open'",
-        )
-        .bind(message_id)
-        .bind(&question_id)
-        .execute(pool)
-        .await
-        {
-            tracing::warn!(%error, "the question message reference was not stored");
-        }
-    }
 }
 
 /// The words that hold or continue the lanes working in a chat thread.
@@ -1384,7 +1402,7 @@ pub async fn hub_command(
             return Some(reply);
         }
     }
-    crate::supervisor::owner_commands::handle(pool, text).await
+    owner_commands::handle(pool, text).await
 }
 
 /// The engine's message for a forwarded `text`: marked as quoted, every line prefixed.
@@ -1396,6 +1414,14 @@ pub fn quote_forwarded(origin: &str, text: &str) -> String {
         quoted.join("\n")
     )
 }
+
+#[cfg(all(
+    test,
+    feature = "hub-telegram",
+    feature = "hub-discord",
+    feature = "hub-slack"
+))]
+mod question_posts;
 
 #[cfg(test)]
 mod tests {
@@ -1433,22 +1459,29 @@ mod tests {
             adapter: app,
             conversation_id: "app",
             channel_id: "app",
-            thread_id: "",
+            thread_id: None,
             reply_thread: None,
         };
-        record_question(&pool, &place, reply).await.unwrap();
-        let id: String = sqlx::query_scalar(
-            "SELECT question_id FROM supervisor_questions WHERE status = 'open'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let answer = core_answer(&pool, &id, "2").await.expect("a core question");
-        assert!(answer.ends_with(": b"), "{answer}");
-        let elsewhere = Place {
-            thread_id: "other",
-            ..place
+        use crate::supervisor::transcript::{append, Role};
+        for id in ["reply:m0", "reply:m00"] {
+            let shown = record_question(&pool, &place, reply.clone()).await.unwrap();
+            append(&pool, Role::Supervisor, &shown, &[], id, 1)
+                .await
+                .unwrap();
+        }
+        let conversation = place.conversation(&pool).await.unwrap();
+        let channel = OwnerChannel {
+            channel_key: "app".into(),
+            adapter: app,
+            owner_authored: true,
         };
+        let actor = channel.actor(owner, "m1", "2");
+        // A run again of the same message gives the same answer, and answers no older question.
+        for _ in 0..2 {
+            let answer = core_answer(&pool, &actor, &conversation, None, true).await;
+            let answer = answer.expect("a core question");
+            assert!(answer.ends_with(": b"), "{answer}");
+        }
         let open = || async {
             sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'",
@@ -1457,10 +1490,123 @@ mod tests {
             .await
             .unwrap()
         };
-        close_core_questions(&pool, &elsewhere, None).await;
-        assert_eq!(open().await, 1, "another thread answers nothing here");
-        close_core_questions(&pool, &place, None).await;
+        assert_eq!(open().await, 1);
+        let elsewhere = questions::Conversation::channel(app, "other");
+        close_core_questions(&pool, &elsewhere, "desktop:app:m1").await;
+        assert_eq!(open().await, 1, "another chat answers nothing here");
+        close_core_questions(&pool, &conversation, "desktop:app:m1").await;
         assert_eq!(open().await, 0);
+        // The core took the answer, so its question stays closed once the turn is done.
+        let mut conn = pool.acquire().await.unwrap();
+        let ended = questions::TurnEnded::Completed;
+        questions::settle_turn(&mut conn, "desktop", "m1", ended)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(open().await, 0);
+    }
+
+    /// A stop shows the question of the core that the turn it ended had closed, whether the owner's
+    /// message picked an option of it or asked back.
+    #[tokio::test]
+    async fn a_stop_shows_the_core_question_its_turn_was_answering() {
+        use crate::supervisor::transcript::{append, Role};
+        for text in ["2", "what do you mean?"] {
+            let pool = crate::storage::memory().await.unwrap();
+            let owner = "slack:C:U";
+            crate::supervisor::provision_identity(&pool, owner)
+                .await
+                .unwrap();
+            let reply = TurnReply {
+                text: "Which?".into(),
+                note: None,
+                question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
+            };
+            let channel = crate::supervisor::app_work::APP_TURNS;
+            let place = Place {
+                owner,
+                adapter: channel.adapter,
+                conversation_id: "app",
+                channel_id: "app",
+                thread_id: None,
+                reply_thread: None,
+            };
+            let shown = record_question(&pool, &place, reply).await.unwrap();
+            append(&pool, Role::Supervisor, &shown, &[], "reply:m0", 1)
+                .await
+                .unwrap();
+            let answering = channel.actor(owner, "m1", text);
+            let answer = take_answer(&pool, &place, &answering, None, true).await;
+            assert_eq!(answer.is_some(), text == "2");
+
+            let stop = channel.actor(owner, "m2", "stop everything");
+            let said = owner_commands::handle(&pool, &stop.source_body).await;
+            let said = said.expect("a command");
+            let mut conn = pool.acquire().await.unwrap();
+            let ended = questions::TurnEnded::Cut;
+            questions::settle_turn(&mut conn, "desktop", "m1", ended)
+                .await
+                .unwrap();
+            drop(conn);
+            let conversation = place.conversation(&pool).await.unwrap();
+            let told = owner_commands::with_question(&pool, &stop, &conversation, None, said).await;
+            assert!(told.ends_with(&shown), "{text}: {told}");
+        }
+    }
+
+    /// "resume" shows a question that a slow turn opened again only after the stop was answered.
+    #[tokio::test]
+    async fn a_resume_shows_the_question_opened_again_since_the_stop() {
+        use crate::supervisor::transcript::{append, Role};
+        let pool = crate::storage::memory().await.unwrap();
+        let owner = "slack:C:U";
+        crate::supervisor::provision_identity(&pool, owner)
+            .await
+            .unwrap();
+        let reply = TurnReply {
+            text: "Which?".into(),
+            note: None,
+            question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
+        };
+        let channel = crate::supervisor::app_work::APP_TURNS;
+        let place = Place {
+            owner,
+            adapter: channel.adapter,
+            conversation_id: "app",
+            channel_id: "app",
+            thread_id: None,
+            reply_thread: None,
+        };
+        let shown = record_question(&pool, &place, reply).await.unwrap();
+        append(&pool, Role::Supervisor, &shown, &[], "reply:m0", 1)
+            .await
+            .unwrap();
+        let answering = channel.actor(owner, "m1", "2");
+        let answer = take_answer(&pool, &place, &answering, None, true).await;
+        assert!(answer.is_some());
+        let conversation = place.conversation(&pool).await.unwrap();
+        let say = async |id: &str, text: &str, at: i64| {
+            let actor = channel.actor(owner, id, text);
+            let said = owner_commands::handle(&pool, text).await;
+            let said = said.expect("a command");
+            let told = owner_commands::with_question(&pool, &actor, &conversation, None, said);
+            let (told, reply) = (told.await, format!("reply:{id}"));
+            append(&pool, Role::Supervisor, &told, &[], &reply, at)
+                .await
+                .unwrap();
+            told
+        };
+
+        let told = say("m2", "stop everything", 2).await;
+        assert!(!told.contains(&shown), "the turn still has it: {told}");
+        let mut conn = pool.acquire().await.unwrap();
+        let ended = questions::TurnEnded::Cut;
+        questions::settle_turn(&mut conn, "desktop", "m1", ended)
+            .await
+            .unwrap();
+        drop(conn);
+        let told = say("m3", "resume", 3).await;
+        assert!(told.ends_with(&shown), "{told}");
     }
 
     #[test]

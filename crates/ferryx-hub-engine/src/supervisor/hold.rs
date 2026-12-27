@@ -192,6 +192,26 @@ pub async fn session_held(pool: &SqlitePool, session: &SessionRef) -> crate::err
     Ok(lane_paused)
 }
 
+/// Whether `session` is the pane of an open lane: the one its goal is bound to, else its own.
+pub async fn session_overseen(
+    pool: &SqlitePool,
+    session: &SessionRef,
+) -> crate::error::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM lanes l
+           LEFT JOIN supervisor_goals g ON g.lane_key = l.key
+           LEFT JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id AND b.kind = 'pty'
+          WHERE l.status IN ('working', 'not_done')
+            AND COALESCE(b.provider_session_id, l.omo_thread_id) = ?
+            AND COALESCE(CASE WHEN b.provider_session_id IS NOT NULL
+                              THEN b.host_id ELSE l.host_id END, 'local') = ?)",
+    )
+    .bind(session.backend_session_id())
+    .bind(session.host_id())
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn lane_held(pool: &SqlitePool, lane: &str) -> crate::error::Result<bool> {
     // `paused` is a scheduling sub-state of the goal; whether the lane is still open at all is
     // the lane's own status.

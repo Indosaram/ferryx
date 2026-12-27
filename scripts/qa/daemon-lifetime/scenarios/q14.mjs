@@ -1,8 +1,8 @@
 // Q14: host reboot recovery, simulated without rebooting (plan ferryx-adoption-objections-remediation
 // todo 14, f1730fa3). Every pre-boot PTY ends with its owner (the QA job's daemon retires), the
 // QA GUI is told the host booted after that owner started (FERRYX_QA_HOST_BOOT_TIME_MS, honored
-// only by a local-split-qa build while FERRYX_QA_RUN_ID is set, src-tauri/src/host_boot.rs), then
-// the job and the GUI restart. The GUI's own saved session is the pane inventory: a pane still
+// only by a local-split-qa build while FERRYX_QA_RUN_ID is set,
+// crates/ferryx-foundation/src/host_boot.rs), then the job and the GUI restart. The GUI's own saved session is the pane inventory: a pane still
 // bound to its pre-boot backend id is a pane stuck on "Reconnecting".
 
 import { hjoin } from '../lib/hostpath.mjs';

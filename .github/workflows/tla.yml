@@ -90,9 +90,9 @@ jobs:
           AttentionLifecycleTrace attention_lifecycle.negative.SessionMatchesModel.ndjson SessionMatchesModel
           PAIRS
 
-  # The app crate needs the Ghostty submodule, Zig and the FFmpeg SDK, which the farm-test recipe sets up.
+  # The daemon crate needs the Ghostty submodule, Zig and the FFmpeg SDK, which the farm-test recipe sets up.
   verify-src-tauri-traces:
-    name: Verify src-tauri Traces (TLA+)
+    name: Verify Daemon Traces (TLA+)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -126,11 +126,15 @@ jobs:
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
-      - name: Export src-tauri NDJSON traces
+      - name: Export daemon NDJSON traces
         env:
           FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
           FERRYX_NO_PREFLIGHT: '1'
-          BF_CMD: cargo test --manifest-path src-tauri/Cargo.toml --lib -- trace_export_agent_state --test-threads=1
+          BF_CMD: >-
+            f=$(bun scripts/lib/crate-features.mjs crates/ferryx-daemon-client/Cargo.toml) &&
+            cargo test --manifest-path crates/ferryx-daemon-client/Cargo.toml $f --lib -- trace_export_agent_state --test-threads=1 &&
+            f=$(bun scripts/lib/crate-features.mjs crates/ferryx-daemon/Cargo.toml) &&
+            cargo test --manifest-path crates/ferryx-daemon/Cargo.toml $f --lib -- trace_export_agent_state --test-threads=1
         run: bash scripts/farm-test/ferryx-test.sh
 
       - name: Validate positive NDJSON traces against TLA+ trace specs

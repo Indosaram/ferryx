@@ -141,10 +141,9 @@ trap 'exit 130' INT TERM HUP
 log "building ferryx-relay and the harness"
 (cd "$REPO" && cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay)
 (cd "$REPO" && cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --example relay_perf)
-relay_target=${CARGO_TARGET_DIR:-$REPO/crates/ferryx-relay/target}
-harness_target=${CARGO_TARGET_DIR:-$REPO/src-tauri/target}
+target_dir=${CARGO_TARGET_DIR:-$REPO/target}
 # Copies, because another build in a shared target directory may replace the originals.
-(cd "$REPO" && cp "$relay_target/release/ferryx-relay" "$harness_target/release/examples/relay_perf" "$state/")
+(cd "$REPO" && cp "$target_dir/release/ferryx-relay" "$target_dir/release/examples/relay_perf" "$state/")
 harness=$state/relay_perf
 
 umask 077

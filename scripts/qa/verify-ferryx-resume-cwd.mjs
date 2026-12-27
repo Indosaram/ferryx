@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 
 export async function main() {
 if (process.platform === "win32") throw new Error("This QA driver uses the Unix daemon socket");
-const binary = resolve(process.argv[2] ?? "src-tauri/target/debug/ferryx");
+const binary = resolve(process.argv[2] ?? "target/debug/ferryx");
 const root = await realpath(await mkdtemp("/tmp/fx-cwd-"));
 const receiver = net.createServer();
 let daemon;

@@ -25,7 +25,7 @@
  *            footprint fail (run14h: 30 of 36 late samples below -5 %, peak 345 MiB vs 2.5 GiB).
  *   Phase 1  `cargo test -p ferryx-terminal --lib scrollback_budget`  the three deterministic pressure cases
  *            (mixed / all-active / floor exhaustion) plus the focused-pane and counter cases.
- *   Phase 2  `cargo test --test daemon_crash_supervisor_acceptance`  four plan cases (supervision
+ *   Phase 2  `cargo test --test integration daemon_crash_supervisor_acceptance::`  four plan cases (supervision
  *            needs no PTY keeper since b33484fd0), AND a real launchd ->
  *            supervisor -> daemon chain on an isolated host. The cargo harness alone CANNOT satisfy
  *            Phase 2: it starts children directly, so it never proves launchd owns the supervisor
@@ -2152,7 +2152,7 @@ async function runSteps(options, context) {
       phase: 2,
       slug: 'pty-supervisor-acceptance',
       labels: [],
-      command: 'cargo test --manifest-path src-tauri/Cargo.toml --test daemon_crash_supervisor_acceptance -- --test-threads=1',
+      command: 'cargo test --manifest-path src-tauri/Cargo.toml --test integration -- --test-threads=1 daemon_crash_supervisor_acceptance::',
     });
     if (remote.blocked) {
       recordStep(blockedStep({ ...remote.blocked, title: 'phase 2: supervisor four-case harness' }));

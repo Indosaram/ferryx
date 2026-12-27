@@ -333,7 +333,7 @@ function signWindows({ dir, thumbprint }) {
 
 /**
  * Where bundle-engine leaves a Linux engine: engine-linux-<arch>/ with ferryx_engine at its root
- * (ENGINE_EXE in src-tauri/src/browser/cef_engine/linux.rs) and engine-linux-<arch>.zip beside
+ * (ENGINE_EXE in crates/ferryx-browser-host/src/browser/cef_engine/linux.rs) and engine-linux-<arch>.zip beside
  * it. <arch> is Rust's ARCH, which is the platform key's suffix.
  */
 export function linuxBundlePaths(bundleDir, platform) {

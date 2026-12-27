@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::daemon::client::ServerLifecycle;
 use crate::daemon::DaemonClient;
@@ -56,6 +56,7 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
         ServerLifecycle,
         _,
         _,
+        _,
     >(
         window,
         session_id,
@@ -65,6 +66,11 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
         attach_tuple,
         remaining_ms,
         |app, sid| crate::window_registry::release_owner(app, sid),
+        |app, sid, descriptor| {
+            if let Some(actor) = app.try_state::<crate::notification::DesktopNotificationActor>() {
+                actor.learn_paired_owner(sid, descriptor);
+            }
+        },
         |app, sid, label| crate::window_registry::record_viewer(app, sid, label),
     )
     .await

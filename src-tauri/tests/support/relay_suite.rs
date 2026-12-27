@@ -14,6 +14,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::time::{timeout, MissedTickBehavior};
 
+pub use super::free_port::free_port;
+
 pub fn relay_bin() -> PathBuf {
     let value = std::env::var_os("FERRYX_RELAY_BIN").unwrap_or_else(|| {
         panic!(
@@ -29,6 +31,7 @@ pub fn relay_bin() -> PathBuf {
     );
     path
 }
+
 /// Bounds one step that should take a moment.
 pub const WAIT: Duration = Duration::from_secs(20);
 /// Bounds the start of a process. A daemon asks the login shell for its PATH first.
@@ -37,11 +40,6 @@ const START: Duration = Duration::from_secs(60);
 pub const DIAL: Duration = Duration::from_secs(10);
 /// Control announces a change within 10 s, and a drain gives each machine 30 s to leave.
 const MOVE: Duration = Duration::from_secs(90);
-
-pub fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 /// A command that sees nothing of the caller's environment but `env`.
 pub fn command(program: impl AsRef<OsStr>, home: &Path, env: &[(&str, &str)]) -> Command {

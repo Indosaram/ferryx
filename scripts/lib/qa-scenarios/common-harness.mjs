@@ -57,7 +57,7 @@ export const WARM_NATIVE_READY_TARGET_MS = 2_000;
 // vocabulary is exactly 'predecessor'/'successor': `targetRole` names the side
 // of a retained-handover transfer a barrier is aimed at, and BOTH ends of the
 // channel enforce it - `prearm()` below and the product's `bind_target_session`
-// (src-tauri/src/ipc/qa_barrier.rs) refuse every other value, including a
+// (crates/ferryx-foundation/src/qa_barrier.rs) refuse every other value, including a
 // session id or a wildcard. `null` therefore means "this barrier carries no
 // targetRole": it is armed, held and released against whatever session the real
 // stage runs on (the runner binds that concrete session itself through

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { measureNavbar } from "../../scripts/navbar-probe.mjs";
+import { measureNavbar, missingNavbarBrowser } from "../../scripts/navbar-probe.mjs";
 
 // Geometry regression for the floating navbar. Every assertion is a measured number from a
 // real Chrome layout, never a string of prose: the navbar previously painted the "Ferryx"
@@ -15,12 +15,20 @@ const DIST = mkdtempSync(path.join(tmpdir(), "ferryx-navbar-test-"));
 const BUILD_TIMEOUT_MS = 300_000;
 const MEASURE_TIMEOUT_MS = 180_000;
 
+// Checked before the site build. A run that names its Playwright, as CI does, must measure; any
+// other machine without the browser reports these tests as skipped, with the reason in their name.
+const missingBrowser = await missingNavbarBrowser();
+if (missingBrowser && process.env.PLAYWRIGHT_MODULE) {
+  throw new Error(`PLAYWRIGHT_MODULE is set, but this suite ${missingBrowser}`);
+}
+
 let report: Awaited<ReturnType<typeof measureNavbar>>;
 
 afterAll(() => rmSync(DIST, { recursive: true, force: true }));
 
-describe("navbar responsive layout", () => {
+describe.skipIf(missingBrowser !== null)(`navbar responsive layout${missingBrowser ? ` (${missingBrowser})` : ""}`, () => {
   beforeAll(async () => {
+    if (missingBrowser) return;
     {
       const proc = Bun.spawn(["bunx", "astro", "build", "--outDir", DIST], {
         cwd: SITE_ROOT,

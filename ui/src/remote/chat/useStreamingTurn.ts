@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { CancelTurnResult, ChatEvent, ChatResult, SupervisorToolCall } from "../../lib/supervisorChatTypes";
+import {
+  isStandalonePost,
+  type CancelTurnResult,
+  type ChatEvent,
+  type ChatResult,
+  type SupervisorToolCall,
+} from "../../lib/supervisorChatTypes";
 import { observeSupervisorChatEvent, resetSupervisorStreaming } from "../../lib/supervisorMoodStore";
 import type { ActivityState } from "./MobileChatComponents";
 
@@ -379,6 +385,11 @@ export function useStreamingTurn({
         if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         recordSettledTurn(entry, event.turnId);
+        // The held turn may not have told its request id yet, so the id cannot tell them apart.
+        if (isStandalonePost(event)) {
+          onReconcileRef.current?.();
+          return { terminal: false };
+        }
         return { terminal: endTurn(entry, [event.turnId], event.requestId, null) };
       }
 

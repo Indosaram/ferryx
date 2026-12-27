@@ -35,6 +35,7 @@ pub struct FakeCoreHost {
     hold: Mutex<Option<String>>,
     held: Mutex<Vec<mpsc::Sender<RunEvent>>>,
     runs: Mutex<Vec<Asked>>,
+    stopped: Mutex<Vec<String>>,
     asked: Notify,
 }
 
@@ -74,9 +75,63 @@ impl FakeCoreHost {
         self.asked.notified().await;
     }
 
+    /// The runs held so far report their thread, `held`.
+    pub fn start_held(&self) {
+        for events in self.held.lock().expect("lock").iter() {
+            events
+                .try_send(RunEvent::Started {
+                    thread: "held".to_owned(),
+                })
+                .expect("the channel holds the start");
+        }
+    }
+
+    /// The runs held so far start a tool call.
+    pub fn work_held(&self) {
+        for events in self.held.lock().expect("lock").iter() {
+            events
+                .try_send(RunEvent::Tool {
+                    id: "1".to_owned(),
+                    name: "bash".to_owned(),
+                    done: false,
+                    failed: false,
+                })
+                .expect("the channel holds the tool call");
+        }
+    }
+
+    /// The threads the core stopped, oldest first.
+    pub fn stopped(&self) -> Vec<String> {
+        self.stopped.lock().expect("lock").clone()
+    }
+
     /// Every later run fails to start.
     pub fn fail_runs(&self) {
         self.failing.store(true, Ordering::SeqCst);
+    }
+
+    /// The runs held so far break off without a result, and every later one fails to start.
+    pub fn fail_held(&self) {
+        self.fail_runs();
+        self.held.lock().expect("lock").clear();
+    }
+
+    /// The runs held so far end with the answer `text`, and no later one is held.
+    pub fn finish_held(&self, text: &str) {
+        *self.hold.lock().expect("lock") = None;
+        for events in self.held.lock().expect("lock").drain(..) {
+            let started = RunEvent::Started {
+                thread: "held".to_owned(),
+            };
+            let ended = RunEvent::Ended(RunEnd::Succeeded {
+                response: text.to_owned(),
+            });
+            for event in [started, ended] {
+                events
+                    .try_send(event)
+                    .expect("the channel holds the whole run");
+            }
+        }
     }
 }
 
@@ -104,7 +159,8 @@ impl AgentHost for FakeCoreHost {
         Ok(())
     }
 
-    async fn stop(&self, _: &str) -> Result<()> {
+    async fn stop(&self, thread: &str) -> Result<()> {
+        self.stopped.lock().expect("lock").push(thread.to_owned());
         Ok(())
     }
 
@@ -114,7 +170,8 @@ impl AgentHost for FakeCoreHost {
 }
 
 impl FakeCoreHost {
-    /// A message holding `DECLINE_ME` has its `bash` call declined before the answer.
+    /// A message holding `DECLINE_ME` has its `bash` call declined before the answer, and one
+    /// holding `OVER_QUOTA` ends on a used-up quota instead of the answer.
     fn script(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
         if self.failing.load(Ordering::SeqCst) {
             return Err(HubError::Message("the harness did not start".to_owned()));
@@ -144,6 +201,7 @@ impl FakeCoreHost {
             .as_ref()
             .is_some_and(|marker| message.contains(marker.as_str()));
         let declined = message.contains("DECLINE_ME");
+        let over_quota = message.contains("OVER_QUOTA");
         self.messages.lock().expect("lock").push(message);
         self.asked.notify_one();
         let (events, receiver) = mpsc::channel(4);
@@ -163,7 +221,14 @@ impl FakeCoreHost {
         if declined {
             script.extend([tool(false), tool(true)]);
         }
-        script.push(RunEvent::Ended(RunEnd::Succeeded { response }));
+        script.push(RunEvent::Ended(if over_quota {
+            RunEnd::Failed {
+                code: "PROVIDER".to_owned(),
+                message: "429 quota exceeded".to_owned(),
+            }
+        } else {
+            RunEnd::Succeeded { response }
+        }));
         for event in script {
             events
                 .try_send(event)

@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::sync::watch;
 
 use super::app_work::AppTurnGuard;
@@ -37,9 +37,12 @@ use super::obligations::{self, TurnEnd};
 use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
+use super::questions::{self, TurnEnded};
 use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
 use crate::chat::owner_turn::{self, Conversation};
+use crate::chat::turns;
+use crate::storage::WriteTx as _;
 use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::scope::ConversationScope;
 
@@ -52,6 +55,10 @@ const FAILED_PREFIX: &str = "failed:";
 /// Prefix of the request id a worker report is stored under (`report:<wake event id>`). Owner
 /// request ids may not start with it, so a client can never occupy a report's row.
 pub const REPORT_PREFIX: &str = "report:";
+/// Prefix of the request id a holding or progress line ([`obligations`]) is stored under.
+pub(super) const HOLDING_PREFIX: &str = "holding:";
+/// Prefix of the request id a question that is open again ([`store_reopened`]) is stored under.
+const REOPENED_PREFIX: &str = "reopened:";
 /// Text of the failure marker.
 const ABANDONED_TEXT: &str = "This request did not finish: the connection was dropped before the supervisor answered. Send it again to retry.";
 /// Shortest retry interval a rule change may set, in seconds.
@@ -119,7 +126,6 @@ pub trait AppConversation: Send + Sync {
 pub struct CoreAppTurn {
     pub core: std::sync::Arc<AgentCore>,
     pub pool: SqlitePool,
-    pub adapter: ChannelProvider,
     pub input: ConverseInput,
 }
 
@@ -140,23 +146,29 @@ impl AppConversation for CoreAppTurn {
         let input = &self.input;
         let text = input.text.trim();
         let runtime = self.core.runtime();
-        let answered = match &input.question_id {
-            Some(question_id) => owner_turn::core_answer(&self.pool, question_id, text).await,
-            None => None,
-        };
+        let mentions = addressed_sessions(message);
+        // Whatever client sent it, the turn and its questions are on the app's channel.
+        let channel = super::app_work::APP_TURNS;
         let owner = owner_turn::owner_principal(&self.pool).await;
         let place = owner.as_deref().map(|owner| owner_turn::Place {
             owner,
-            adapter: self.adapter,
+            adapter: channel.adapter,
             conversation_id: APP_CHANNEL,
             channel_id: APP_CHANNEL,
-            thread_id: "",
+            thread_id: None,
             reply_thread: None,
         });
-        if let Some(place) = &place {
-            let question = input.question_id.as_deref();
-            owner_turn::close_core_questions(&self.pool, place, question).await;
-        }
+        let answered = match &place {
+            Some(place) => {
+                let actor = channel.actor(place.owner, &input.request_id, text);
+                let reference = input.question_id.clone();
+                let reference = reference.map(questions::Reference::Question);
+                let unnamed = mentions.is_empty();
+                owner_turn::take_answer(&self.pool, place, &actor, reference.as_ref(), unnamed)
+                    .await
+            }
+            None => None,
+        };
         let guard = match (&input.question_id, &answered) {
             (Some(question_id), None) => AppTurnGuard::begin_for_question(
                 runtime.turns(),
@@ -168,26 +180,36 @@ impl AppConversation for CoreAppTurn {
                 runtime.turns(),
                 &input.request_id,
                 text,
-                addressed_sessions(message),
+                mentions,
             ),
         };
         let request = TurnRequest {
             request_id: Some(input.request_id.clone()),
             ..TurnRequest::new(answered.as_deref().unwrap_or(message))
         };
-        let reply = self
-            .core
-            .converse_request(scope, guard.token(), request)
-            .await
-            .map_err(failed)?;
+        let core: &dyn Conversation = &*self.core;
+        let turn = core.converse_request(scope, guard.token(), request);
+        // [`converse`] registered it.
+        let turn = match turns::cancelled(&turn_key(&input.request_id)) {
+            Some(mut stop) => owner_turn::until_stopped(core, scope, &mut stop, turn).await,
+            None => turn.await,
+        };
         let Some(place) = place else {
-            return Ok(reply.shown());
+            return turn.map(|reply| reply.shown()).map_err(failed);
         };
         let record = guard.record();
-        let reply = owner_turn::conclude(&self.pool, &place, reply, record, |text| text)
-            .await
-            .map_err(failed)?;
-        Ok(reply.stored())
+        let concluded = match turn {
+            Ok(reply) => {
+                owner_turn::conclude(&self.pool, &place, reply, record.clone(), |text| text).await
+            }
+            Err(error) => Err(error),
+        };
+        match concluded {
+            Ok(reply) => Ok(reply.stored()),
+            Err(error) => owner_turn::started_anyway(&self.pool, &place, &error, &record)
+                .await
+                .ok_or_else(|| failed(error)),
+        }
     }
 }
 
@@ -241,7 +263,9 @@ pub async fn by_request(
 }
 
 /// Appends a message unless `request_id` is already stored. Returns the stored message (the
-/// earlier one on a repeat, unchanged) and whether this call inserted it.
+/// earlier one on a repeat, unchanged) and whether this call inserted it. A stored reply is what
+/// the owner reads, so the questions its turn asked are his to answer from the same transaction on:
+/// a crash before the request settles does not take back one the transcript shows.
 pub async fn append(
     pool: &SqlitePool,
     role: Role,
@@ -250,16 +274,16 @@ pub async fn append(
     request_id: &str,
     now_ms: i64,
 ) -> Result<(TranscriptMessage, bool), RequestFailure> {
-    let mut conn = pool.acquire().await?;
-    let inserted = insert(&mut conn, role, text, evidence, request_id, now_ms).await?;
-    drop(conn);
+    let mut tx = pool.begin_write().await?;
+    let inserted = insert(&mut tx, role, text, evidence, request_id, now_ms).await?;
+    tx.commit().await?;
     let stored = by_request(pool, request_id)
         .await?
         .ok_or_else(|| internal(format!("transcript row {request_id} vanished after insert")))?;
     Ok((stored, inserted))
 }
 
-/// The write of [`append`], for a caller that stores more in the same transaction. Returns
+/// The writes of [`append`], for a caller that stores more in the same transaction. Returns
 /// whether it inserted.
 pub(crate) async fn insert(
     conn: &mut SqliteConnection,
@@ -279,9 +303,50 @@ pub(crate) async fn insert(
     .bind(evidence_json)
     .bind(request_id)
     .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    let adapter = ChannelProvider::DESKTOP.as_str();
+    if let Some(answered) = request_id.strip_prefix(REPLY_PREFIX) {
+        questions::settle_turn(conn, adapter, answered, TurnEnded::Completed).await?;
+    }
+    Ok(done.rows_affected() == 1)
+}
+
+/// The last thing the supervisor had said in the app by `at_ms`. Neither the marker of a dropped
+/// request ([`ABANDONED_TEXT`]) nor a line that he is still at work ([`HOLDING_PREFIX`]) counts.
+pub async fn newest_said(db: impl SqliteExecutor<'_>, at_ms: i64) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT text FROM supervisor_app_transcript
+          WHERE role = 'supervisor' AND created_at <= ?1
+            AND substr(request_id, 1, length(?2)) <> ?2
+            AND substr(request_id, 1, length(?3)) <> ?3
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(at_ms)
+    .bind(FAILED_PREFIX)
+    .bind(HOLDING_PREFIX)
+    .fetch_optional(db)
+    .await
+}
+
+/// Stores `text`, which shows a question that is open again
+/// ([`obligations::show_reopened`]), and returns the request id it is stored under.
+pub(super) async fn store_reopened(
+    conn: &mut SqliteConnection,
+    text: &str,
+) -> sqlx::Result<String> {
+    let request_id = format!("{REOPENED_PREFIX}{}", uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO supervisor_app_transcript (role, text, evidence_json, request_id, created_at)
+         VALUES (?, ?, '[]', ?, ?)",
+    )
+    .bind(Role::Supervisor.as_str())
+    .bind(text)
+    .bind(&request_id)
+    .bind(now_ms())
     .execute(conn)
     .await?;
-    Ok(done.rows_affected() == 1)
+    Ok(request_id)
 }
 
 /// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning), oldest
@@ -700,19 +765,42 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     )
     .await;
     request.started().await;
-    let outcome = run(ctx, request_id, text, &mentions, change.as_ref()).await;
+    let question_id = input.question_id.as_deref();
+    let mut turn = None;
+    let outcome = run(
+        ctx,
+        request_id,
+        text,
+        &mentions,
+        question_id,
+        change.as_ref(),
+        &mut turn,
+    )
+    .await;
+    let stopped = turn.as_ref().is_some_and(|turn| *turn.stop().borrow());
     // The reply is in the transcript the app reads, so it is delivered as it is stored.
     let end = match &outcome {
         Ok(done) if done["reply"].is_null() => TurnEnd::Silence,
         Ok(_) => TurnEnd::Answer(""),
+        // As in a messenger: what the owner stopped does not run again by itself.
+        Err(_) if stopped => TurnEnd::Stopped,
         Err(failure) => TurnEnd::Failed {
             error: &failure.code,
             notice: "",
         },
     };
     request.settle(None, end).await;
+    // The answer just stored may hide a question that a stopped turn gave back meanwhile.
+    Box::pin(obligations::show_reopened(ctx.pool)).await;
+    // "Stop everything" waits for this before it answers.
+    drop(turn);
     lead.finish(&outcome);
     outcome
+}
+
+/// The registration of the turn of the app message `request_id` ([`turns`]).
+fn turn_key(request_id: &str) -> String {
+    format!("app:{request_id}")
 }
 
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
@@ -728,7 +816,6 @@ pub async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
     let engine = CoreAppTurn {
         core,
         pool: pool.clone(),
-        adapter,
         input: input.clone(),
     };
     let ctx = Converse {
@@ -746,12 +833,36 @@ pub async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
     }
 }
 
+/// `said` in place of the turn of the app message `request_id`, with the question a stop would
+/// hide ([`super::owner_commands::with_question`]).
+async fn keep_question(
+    pool: &SqlitePool,
+    request_id: &str,
+    text: &str,
+    question_id: Option<&str>,
+    said: String,
+) -> String {
+    let Some(owner) = owner_turn::owner_principal(pool).await else {
+        return said;
+    };
+    let channel = super::app_work::APP_TURNS;
+    let actor = channel.actor(&owner, request_id, text);
+    let conversation = questions::Conversation::channel(channel.adapter, APP_CHANNEL);
+    let reference = question_id.map(|id| questions::Reference::Question(id.to_owned()));
+    super::owner_commands::with_question(pool, &actor, &conversation, reference.as_ref(), said)
+        .await
+}
+
+/// Answers or runs one request. The turn it runs is left registered in `turn` until the caller has
+/// settled the request.
 async fn run(
     ctx: &Converse<'_>,
     request_id: &str,
     text: &str,
     mentions: &[SessionRef],
+    question_id: Option<&str>,
     change: Option<&RuleChange>,
+    turn: &mut Option<turns::TurnGuard>,
 ) -> Outcome {
     let pool = ctx.pool;
     let (owner, fresh) = append(pool, Role::Owner, text, &[], request_id, (ctx.now)()).await?;
@@ -780,13 +891,37 @@ async fn run(
     }
     // The stored text drives the turn, so a retry with different text cannot fork the request.
     // The owner's direct commands need no engine: "resume" must work while the core is fenced.
+    let held = super::owner_commands::hold_questions(&owner.text);
     let command = match change {
         None if mentions.is_empty() => super::owner_commands::handle(pool, &owner.text).await,
         _ => None,
     };
+    // Until the reply is stored below; a message for a turn holds nothing.
+    let _held = held.filter(|_| command.is_some());
     let command = match command {
-        None if change.is_none() => super::owner_commands::stopped_notice(pool).await,
+        None if change.is_none() => {
+            // Registered before the stop is read, so a stop either is read here or ends this turn.
+            *turn = Some(turns::begin(&turn_key(request_id), APP_CHANNEL));
+            let mut notice = super::owner_commands::stopped_notice(pool).await;
+            if notice.is_some() {
+                // The owner is told to send it again, so no earlier run of it is finished: the
+                // question it answered is his again, and the notice shows it. Work an earlier run
+                // already registered is named instead: sent again, it would start twice.
+                let mut tx = pool.begin_write().await?;
+                let app = ChannelProvider::DESKTOP.as_str();
+                questions::settle_turn(&mut tx, app, request_id, TurnEnded::Cut).await?;
+                let language = obligations::OwnerLanguage::detect(&owner.text).code();
+                let started = obligations::started_line(&mut tx, app, request_id, language).await?;
+                tx.commit().await?;
+                notice = started.or(notice);
+            }
+            notice
+        }
         command => command,
+    };
+    let command = match command {
+        Some(said) => Some(keep_question(pool, request_id, &owner.text, question_id, said).await),
+        None => None,
     };
     let (answer, evidence) = match (change, command) {
         (_, Some(reply)) => (reply, Vec::new()),

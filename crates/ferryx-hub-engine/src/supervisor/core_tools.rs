@@ -293,6 +293,15 @@ pub fn end_turn(turn: u64) {
     HUB.end_turn(turn);
 }
 
+/// Tells the work handler that the core ran the turn `turn` of `scope` to its end
+/// ([`WorkToolHandler::finish_turn`]).
+pub async fn finish_turn(scope: &ConversationScope, turn: u64) {
+    let handler = HUB.state().handler.clone();
+    if let Some(handler) = handler {
+        handler.finish_turn(scope, turn).await;
+    }
+}
+
 /// How `credential` is handed to a harness.
 pub fn tools(credential: &str) -> IssuedTools {
     let env = vec![(CREDENTIAL_ENV.to_owned(), credential.to_owned())];

@@ -38,6 +38,10 @@ pub struct RedeemGrantRequest {
     pub account_session_token: Secret,
 }
 
+/// The account signed out, or another session replaced it, before or while a grant issued to its
+/// session was redeemed.
+pub const ACCOUNT_SESSION_ENDED: &str = "ACCOUNT_SESSION_ENDED";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceError {
@@ -71,6 +75,12 @@ impl ServiceError {
     }
     pub fn invalid() -> Self {
         InventoryError::InvalidInput.into()
+    }
+    pub fn account_session_ended() -> Self {
+        Self::new(
+            ACCOUNT_SESSION_ENDED,
+            "the account session ended or was replaced while this host was being paired",
+        )
     }
 }
 

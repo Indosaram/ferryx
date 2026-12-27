@@ -1489,8 +1489,13 @@ pub enum DaemonRequest {
     PairedHostMigrateLegacy {
         request: crate::paired_host::service::MigrationRequest,
     },
+    #[serde(rename_all = "camelCase")]
     PairedHostRedeemGrant {
         request: crate::paired_host::service::RedeemGrantRequest,
+        /// The grant was issued to the account session this machine has saved: the daemon stores
+        /// nothing once that session has ended. An older daemon ignores the field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        saved_session: bool,
     },
     PairedHostClientAttachKey,
     PairedHostReconcile,
@@ -3933,6 +3938,37 @@ mod tests {
             serde_json::from_str::<DaemonResponse>(&text).unwrap(),
             DaemonResponse::SupervisorRequestV1Ok { receipt } if receipt["revision"] == 4
         ));
+    }
+
+    /// An older daemon ignores `savedSession`, and an older client's request without it is the
+    /// owner's own pairing.
+    #[test]
+    fn a_grant_for_the_saved_session_adds_one_field_to_the_redeem_request() {
+        let redeem = |saved_session| DaemonRequest::PairedHostRedeemGrant {
+            request: crate::paired_host::service::RedeemGrantRequest {
+                relay_origin: "https://relay.test".into(),
+                machine_id: "m".into(),
+                display_label: "Laptop".into(),
+                pairing_token: crate::paired_host::service::Secret("p".into()),
+                machine_attach_public_key: "k".into(),
+                enrollment_epoch: "1".into(),
+                account_session_token: crate::paired_host::service::Secret("s".into()),
+            },
+            saved_session,
+        };
+        for saved in [false, true] {
+            let wire = serde_json::to_value(redeem(saved)).unwrap();
+            assert_eq!(wire["type"], "pairedHostRedeemGrant");
+            assert_eq!(
+                wire.get("savedSession"),
+                saved.then_some(&serde_json::Value::Bool(true))
+            );
+            assert!(wire["request"].get("savedSession").is_none());
+            assert!(matches!(
+                serde_json::from_value::<DaemonRequest>(wire).unwrap(),
+                DaemonRequest::PairedHostRedeemGrant { saved_session, .. } if saved_session == saved
+            ));
+        }
     }
 
     #[test]

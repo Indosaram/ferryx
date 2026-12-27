@@ -7,7 +7,7 @@
 //! (`cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay`), then:
 //!
 //! FERRYX_RELAY_BIN=<target>/debug/ferryx-relay FERRYX_BASE_BIN_DIR=<base target>/debug \
-//!   cargo test --manifest-path src-tauri/Cargo.toml --test relay_resume_matrix -- --ignored --nocapture
+//!   cargo test --manifest-path src-tauri/Cargo.toml --test integration relay_resume_matrix:: -- --ignored --nocapture
 //!
 //! `detached_streams_are_held_until_their_limit_and_then_freed` needs no base set (only
 //! `FERRYX_RELAY_BIN`); run it alone by giving its name as the test filter.
@@ -35,6 +35,7 @@ use ferryx_lib::terminal::paired_daemon::Descriptor;
 
 #[allow(unused_imports)]
 use crate::support::account_grant;
+use crate::support::free_port::free_port;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -487,7 +488,11 @@ async fn pair(account: &AccountHost, client: &DaemonClient, relay_origin: String
         machine_attach_public_key: grant.machine_attach_public_key,
         enrollment_epoch: grant.enrollment_epoch,
     };
-    match ask(client, DaemonRequest::PairedHostRedeemGrant { request }).await {
+    let redeem = DaemonRequest::PairedHostRedeemGrant {
+        request,
+        saved_session: false,
+    };
+    match ask(client, redeem).await {
         DaemonResponse::PairedHostPairOk { host } => host,
         other => panic!("pairing failed: {other:?}"),
     }
@@ -559,10 +564,7 @@ impl Rig {
             .mode(0o700)
             .create(root.path().join("relay"))
             .expect("create a home");
-        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        let port = free_port();
         let relay_process = RelayProcess {
             binary: relay.relay.clone(),
             port,

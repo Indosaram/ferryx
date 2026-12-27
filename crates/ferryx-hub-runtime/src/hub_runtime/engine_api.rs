@@ -422,7 +422,6 @@ pub const SUPERVISOR_CONVERSE_CAPABILITY: &str = "supervisorConverseV1";
 pub fn app_conversation(
     state: &RemoteGatewayState,
     pool: &ferryx_hub::goals::SqlitePool,
-    adapter: ferryx_hub::supervisor::ChannelProvider,
     input: &ferryx_hub::supervisor::transcript::ConverseInput,
 ) -> Option<Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>> {
     #[cfg(any(test, feature = "test-support"))]
@@ -436,7 +435,6 @@ pub fn app_conversation(
             Arc::new(ferryx_hub::supervisor::transcript::CoreAppTurn {
                 core,
                 pool: pool.clone(),
-                adapter,
                 input: input.clone(),
             }) as Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>
         })
@@ -474,7 +472,7 @@ pub async fn supervisor_converse(
             "this installation has no single supervisor owner",
         ));
     };
-    let Some(engine) = app_conversation(state, &pool, caller.adapter(), &input) else {
+    let Some(engine) = app_conversation(state, &pool, &input) else {
         return Err(RequestFailure::new(
             "MHC_NOT_RUNNING",
             "no supervisor core is running in this daemon; nothing was stored",

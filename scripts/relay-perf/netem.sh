@@ -78,7 +78,7 @@ fi
 
 MODE=bench
 LOSS=0
-BIN_DIR=${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}/release
+BIN_DIR=${CARGO_TARGET_DIR:-$ROOT/target}/release
 RELAY_BIN=''
 ARGS=("$@")
 REST=()
@@ -123,13 +123,7 @@ for tool in unshare nsenter ip tc awk git mktemp mount sed; do
 done
 
 if [[ $MODE == bench ]]; then
-  if [[ -z $RELAY_BIN ]]; then
-    if [[ -x $BIN_DIR/ferryx-relay ]]; then
-      RELAY_BIN=$BIN_DIR/ferryx-relay
-    else
-      RELAY_BIN=$ROOT/crates/ferryx-relay/target/release/ferryx-relay
-    fi
-  fi
+  RELAY_BIN=${RELAY_BIN:-$BIN_DIR/ferryx-relay}
   [[ -x $RELAY_BIN && -x $BIN_DIR/examples/relay_path_quality ]] ||
     die "missing $RELAY_BIN or $BIN_DIR/examples/relay_path_quality (see the build command in this script)"
 fi

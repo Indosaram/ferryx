@@ -69,4 +69,10 @@ impl WorkToolHandler for WorkToolRouter {
             )),
         }
     }
+
+    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        if let Some(handler) = WorkScopeKind::of(scope).and_then(|kind| self.handlers.get(&kind)) {
+            handler.finish_turn(scope, turn).await;
+        }
+    }
 }

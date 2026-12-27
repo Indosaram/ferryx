@@ -16,12 +16,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, Notify};
 
+use crate::chat::turns;
 use crate::error::{HubError, Result};
 use crate::harness::{
     self, HarnessTurnRequest, PermissionMode, RuntimeStamp, TurnImage, DEFAULT_TURN_TIMEOUT,
 };
 use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::app_work::OwnerChannel;
+use crate::supervisor::questions::{self, TurnEnded};
 use crate::supervisor::request::RequestFailure;
+use crate::supervisor::{owner_commands, ChannelProvider};
 use crate::sync::{self, MemoryStore, SessionEventInput, SyncedMemory};
 use ops::{hub_failure, TurnStatus};
 
@@ -263,7 +267,7 @@ pub async fn reap_stale_turns(pool: &SqlitePool) -> std::result::Result<u64, Req
         let mut tx = pool.begin_write().await?;
         let live =
             serde_json::to_string(&in_flight_request_ids()).unwrap_or_else(|_| "[]".to_owned());
-        let reaped = sqlx::query(
+        let reaped: Vec<(String, Option<String>)> = sqlx::query_as(
             "UPDATE supervisor_chat_turns
                 SET status = 'error',
                     error = COALESCE(error, ?),
@@ -272,22 +276,37 @@ pub async fn reap_stale_turns(pool: &SqlitePool) -> std::result::Result<u64, Req
                 AND (julianday(?) - julianday(created_at)) * 86400.0
                     > COALESCE(timeout_secs, ?) + ?
                 AND (request_id IS NULL
-                     OR request_id NOT IN (SELECT value FROM json_each(?)))",
+                     OR request_id NOT IN (SELECT value FROM json_each(?)))
+              RETURNING thread_id, request_id",
         )
         .bind(STALE_TURN_ERROR)
         .bind(&now)
         .bind(STALE_TURN_DEFAULT_TIMEOUT_SECS)
         .bind(STALE_TURN_GRACE_SECS)
         .bind(live)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *tx)
+        .await?;
+        settle_cut_turns(&mut tx, &reaped).await?;
         tx.commit().await?;
-        Ok::<u64, sqlx::Error>(reaped)
+        Ok::<u64, sqlx::Error>(reaped.len() as u64)
     };
     sweep
         .await
         .map_err(|error| hub_failure(HubError::from(error)))
+}
+
+/// Takes back what each of the cut-off `turns` (thread and request id) asked and opens the question
+/// it answered without the answer becoming work: no chat turn runs again to finish it.
+async fn settle_cut_turns(
+    conn: &mut sqlx::SqliteConnection,
+    turns: &[(String, Option<String>)],
+) -> sqlx::Result<()> {
+    for (thread_id, request_id) in turns {
+        if let Some(request_id) = request_id {
+            questions::settle_chat_turn(conn, thread_id, request_id, TurnEnded::Stopped).await?;
+        }
+    }
+    Ok(())
 }
 
 type TurnRow = (
@@ -904,10 +923,14 @@ pub(super) async fn send_turn_for_caller(
     // The owner's direct commands are answered here, with no harness. A webhook's text and a
     // delegated child thread's text are not the owner's words.
     if !is_webhook && thread.parent_thread_id.is_none() {
-        if let Some(reply) = crate::supervisor::owner_commands::handle(pool, &prompt).await {
-            return settle_command(pool, user_turn, &request_id, reply).await;
+        let held = owner_commands::hold_questions(&prompt);
+        if let Some(reply) = owner_commands::handle(pool, &prompt).await {
+            let reply = keep_question(pool, &thread.thread_id, &request_id, &prompt, reply).await;
+            return settle_command(pool, user_turn, &request_id, reply, held).await;
         }
     }
+    // Held until the turn is settled: "stop everything" waits for it before it answers.
+    let registration = turns::begin(&format!("chat:{thread_id}:{request_id}"), thread_id);
     // The claimed turn runs in its own task, so a caller that goes away (a dropped HTTP
     // connection, a cancelled IPC call) detaches from it instead of stranding it `running`.
     let pool = pool.clone();
@@ -921,7 +944,8 @@ pub(super) async fn send_turn_for_caller(
     let turn = ops::scope_machine_id(ops::installed_machine_id(), async move {
         let _in_flight = in_flight;
         let user_turn_id = user_turn.turn_id.clone();
-        let outcome = run_claimed_turn(
+        let mut stop = registration.stop();
+        let run = run_claimed_turn(
             &pool,
             &memory,
             &thread,
@@ -935,8 +959,20 @@ pub(super) async fn send_turn_for_caller(
                 tainted: is_webhook,
             },
             &origin_machine_id,
-        )
-        .await;
+        );
+        tokio::pin!(run);
+        let ended = tokio::select! {
+            biased;
+            outcome = &mut run => Some(outcome),
+            Ok(_) = stop.wait_for(|stop| *stop) => None,
+        };
+        let outcome = match ended {
+            Some(outcome) => outcome,
+            None => {
+                cancel::cancel_turn(&thread.thread_id, &request_id);
+                run.await
+            }
+        };
         if let Err(failure) = &outcome {
             if let Err(error) = mark_turn_error(&pool, &user_turn_id, &failure.message).await {
                 tracing::warn!(
@@ -957,6 +993,9 @@ pub(super) async fn send_turn_for_caller(
                 }),
             );
         }
+        // The replies to a stop and a "resume" may be newer than the question this turn gave back.
+        Box::pin(crate::supervisor::obligations::show_reopened(&pool)).await;
+        drop(registration);
         outcome
     });
     let run = crate::running_bot::spawn(crate::holder::carry_scope(turn));
@@ -977,12 +1016,36 @@ pub(super) async fn send_turn_for_caller(
     })
 }
 
-/// Stores the hub's own answer to an owner command as the turn's reply.
+/// `reply` to the owner command `prompt`, with the question a stop would hide
+/// ([`owner_commands::with_question`]).
+async fn keep_question(
+    pool: &SqlitePool,
+    thread_id: &str,
+    request_id: &str,
+    prompt: &str,
+    reply: String,
+) -> String {
+    let Some(owner) = crate::chat::owner_turn::owner_principal(pool).await else {
+        return reply;
+    };
+    let channel = OwnerChannel {
+        channel_key: format!("chat:{thread_id}").into(),
+        adapter: ChannelProvider::DESKTOP,
+        owner_authored: true,
+    };
+    let actor = channel.actor(&owner, request_id, prompt);
+    let conversation = questions::Conversation::channel(channel.adapter, thread_id);
+    owner_commands::with_question(pool, &actor, &conversation, None, reply).await
+}
+
+/// Stores the hub's own answer to an owner command as the turn's reply. `held` keeps the questions
+/// the command gave back for it until then.
 async fn settle_command(
     pool: &SqlitePool,
     mut user_turn: SupervisorTurn,
     request_id: &str,
     reply: String,
+    held: Option<turns::CommandReply>,
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     let assistant = SupervisorTurn {
         turn_id: format!("turn-{}", uuid::Uuid::new_v4()),
@@ -1013,6 +1076,9 @@ async fn settle_command(
         .await
         .map_err(storage_failure)?;
     tx.commit().await.map_err(storage_failure)?;
+    drop(held);
+    // A stopped turn may have given a question back while this was on its way.
+    Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
     user_turn.status = TurnStatus::Completed.as_str().to_owned();
     Ok(SendTurnResult {
         thread_id: assistant.thread_id.clone(),
@@ -1574,6 +1640,9 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
+                questions::settle_chat_turn(&mut tx, thread_id, request_id, TurnEnded::Completed)
+                    .await
+                    .map_err(storage_failure)?;
                 sqlx::query(
                     "UPDATE supervisor_chat_threads SET updated_at = ? WHERE thread_id = ?",
                 )
@@ -1677,7 +1746,7 @@ async fn run_claimed_turn(
             running.handle().mark_cancelled();
             drop(running);
             let assistant_created_at = now_rfc3339();
-            let non_empty_partial = (!partial_reply.trim().is_empty()).then_some(partial_reply);
+            let mut non_empty_partial = (!partial_reply.trim().is_empty()).then_some(partial_reply);
             let has_assistant = non_empty_partial.is_some() || !tool_calls.is_empty();
             let tool_calls_json = if tool_calls.is_empty() {
                 None
@@ -1696,6 +1765,15 @@ async fn run_claimed_turn(
                 .execute(&mut *tx)
                 .await
                 .map_err(storage_failure)?;
+                let partial = non_empty_partial.as_deref().unwrap_or("");
+                let unnamed =
+                    questions::settle_stopped_chat_turn(&mut tx, thread_id, request_id, partial)
+                        .await
+                        .map_err(storage_failure)?;
+                if let (Some(partial), Some(question)) = (&mut non_empty_partial, unnamed) {
+                    partial.push_str("\n\n");
+                    partial.push_str(&question);
+                }
                 if has_assistant {
                     sqlx::query(
                         "INSERT INTO supervisor_chat_turns
@@ -1881,14 +1959,16 @@ async fn finish_with_error(
 /// left as it is.
 async fn mark_turn_error(pool: &SqlitePool, turn_id: &str, error: &str) -> sqlx::Result<()> {
     let mut tx = pool.begin_write().await?;
-    sqlx::query(
+    let ended: Vec<(String, Option<String>)> = sqlx::query_as(
         "UPDATE supervisor_chat_turns SET status = 'error', error = ?, failure_note = 1
-          WHERE turn_id = ? AND status = 'running'",
+          WHERE turn_id = ? AND status = 'running'
+          RETURNING thread_id, request_id",
     )
     .bind(error)
     .bind(turn_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    settle_cut_turns(&mut tx, &ended).await?;
     tx.commit().await
 }
 
@@ -2344,7 +2424,8 @@ mod tests {
             let request_id = format!("req-{}", uuid::Uuid::new_v4());
             let mut bus = chat_bus().subscribe();
             let caller = tokio::spawn({
-                let (pool, memory, request_id) = (pool.clone(), memory.clone(), request_id.clone());
+                let (pool, memory) = (pool.clone(), memory.clone());
+                let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
                 async move {
                     as_holder(send_turn(
                         &pool,
@@ -2359,10 +2440,13 @@ mod tests {
             bus_event(&mut bus, "turn_user", &request_id).await;
             caller.abort();
             assert!(caller.await.unwrap_err().is_cancelled());
+            let question = answered_question(&pool, &thread_id, &request_id).await;
 
             release.open();
             bus_event(&mut bus, "turn_assistant", &request_id).await;
             assert_eq!(user_status(&pool, &request_id).await, "completed");
+            // The turn ended without the answer having become work.
+            assert_eq!(question_status(&pool, &question).await, "open");
         }
 
         /// `cancelTurn` ends the running harness turn instead of answering `not_running` while
@@ -2391,6 +2475,8 @@ mod tests {
                 }
             });
             bus_event(&mut bus, "turn_user", &request_id).await;
+            let question = answered_question(&pool, &thread_id, &request_id).await;
+            let next = follow_up_question(&pool, &question).await;
 
             assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
 
@@ -2403,6 +2489,8 @@ mod tests {
             assert_eq!(stopped.error.as_deref(), Some(TURN_STOPPED));
             assert!(stopped.assistant_turn.is_none());
             assert_eq!(user_status(&pool, &request_id).await, "cancelled");
+            assert_eq!(question_status(&pool, &question).await, "open");
+            assert!(!question_exists(&pool, &next).await, "nobody read it");
             let again = cancel::cancel_turn(&thread_id, &request_id);
             assert!(!again.cancelled);
             assert_eq!(again.status, "cancelled");
@@ -2419,6 +2507,57 @@ mod tests {
             .unwrap();
             assert!(replayed.replayed);
             assert_eq!(replayed.status, TurnStatus::Cancelled);
+        }
+
+        /// "stop everything" ends the turn under way and answers once it is settled: the answer
+        /// shows the question that turn had answered, open again, and the one it asked is gone.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_stop_of_everything_answers_after_the_turn_it_ended_is_settled() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let release = Release::new();
+            let thread_id = thread_running(&pool, gated_cat(&release.0)).await;
+            let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let mut bus = chat_bus().subscribe();
+            let send = tokio::spawn({
+                let (pool, memory) = (pool.clone(), memory.clone());
+                let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
+                async move {
+                    let input = send_input(&request_id);
+                    let sent = send_turn(&pool, &memory, &thread_id, input, "mach-holder");
+                    as_holder(sent).await
+                }
+            });
+            bus_event(&mut bus, "turn_user", &request_id).await;
+            let question = answered_question(&pool, &thread_id, &request_id).await;
+            let next = follow_up_question(&pool, &question).await;
+
+            let stop = SendTurnInput {
+                prompt: "stop everything".to_owned(),
+                ..send_input(&format!("req-{}", uuid::Uuid::new_v4()))
+            };
+            // A pass that shows hidden questions just before the answer leaves them to it.
+            let told = as_holder(send_turn(&pool, &memory, &thread_id, stop, "mach-holder"));
+            let told = owner_commands::PASS_BEFORE_REPLY.scope((), told);
+            let told = told.await.unwrap();
+
+            let shown: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM supervisor_chat_turns
+                  WHERE role = 'assistant' AND instr(content, ?) > 0",
+            )
+            .bind(&question)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(shown, 1, "in the answer alone");
+            assert_eq!(user_status(&pool, &request_id).await, "cancelled");
+            assert_eq!(question_status(&pool, &question).await, "open");
+            assert!(!question_exists(&pool, &next).await, "nobody read it");
+            let told = told.assistant_turn.expect("the hub answers").content;
+            assert!(told.contains(&question), "{told}");
+            let ended = tokio::time::timeout(BUS_WAIT, send).await.unwrap();
+            assert_eq!(ended.unwrap().unwrap().status, TurnStatus::Cancelled);
         }
 
         #[cfg(unix)]
@@ -2733,6 +2872,210 @@ mod tests {
                 .iter()
                 .any(|f| matches!(f.event, ops::ChatEvent::TurnCancelled { .. })));
         }
+
+        /// A harness of its own, for a [`harness::test_support::HoldLatch`].
+        async fn held_harness(pool: &SqlitePool) -> String {
+            let harness_id = format!("hold-question-{}", uuid::Uuid::new_v4());
+            as_holder(harness::upsert_harness(
+                pool,
+                HarnessUpsert {
+                    id: Some(harness_id.clone()),
+                    name: "Hold question".to_owned(),
+                    kind: HarnessKind::Custom,
+                    command: "/bin/sh".to_owned(),
+                    args: Vec::new(),
+                    default_model: None,
+                    byok_provider: None,
+                    byok_env_var: None,
+                    permission_mode: PermissionMode::Supervised,
+                    enabled: true,
+                },
+            ))
+            .await
+            .unwrap();
+            harness_id
+        }
+
+        /// A chat turn stopped after its partial reply showed the host question leaves that
+        /// question to the owner; one stopped before, here or by a stop said elsewhere, opens the
+        /// project question again, and its words do not hide that question from the next number.
+        #[tokio::test]
+        async fn a_stopped_turn_keeps_the_question_its_partial_reply_shows() {
+            for (shown, elsewhere) in [(true, false), (false, false), (false, true)] {
+                let pool = test_pool().await;
+                let memory = test_memory().await;
+                let thread_id = thread_running(&pool, Vec::new()).await;
+                let harness_id = held_harness(&pool).await;
+                let words = match shown {
+                    true => "Which host?\n1. host-a\n2. host-b",
+                    false => "Let me look",
+                };
+                let deltas = vec![words.to_owned()];
+                let latch = harness::test_support::HoldLatch::install(&harness_id, deltas);
+                let request_id = format!("req-stop-{}", uuid::Uuid::new_v4());
+                let input = SendTurnInput {
+                    harness_id: Some(harness_id),
+                    ..send_input(&request_id)
+                };
+                let send = tokio::spawn({
+                    let (pool, thread_id) = (pool.clone(), thread_id.clone());
+                    async move {
+                        let sent = send_turn(&pool, &memory, &thread_id, input, "mach-holder");
+                        as_holder(sent).await
+                    }
+                });
+                latch.wait_entered().await;
+                let project = answered_question(&pool, &thread_id, &request_id).await;
+                let host = follow_up_question(&pool, &project).await;
+                for (question, options) in [
+                    (
+                        &project,
+                        r#"[{"id":"p","name":"ferryx"},{"id":"q","name":"other"}]"#,
+                    ),
+                    (
+                        &host,
+                        r#"[{"id":"a","name":"host-a"},{"id":"b","name":"host-b"}]"#,
+                    ),
+                ] {
+                    sqlx::query(
+                        "UPDATE supervisor_questions SET options_json = ? WHERE question_id = ?",
+                    )
+                    .bind(options)
+                    .bind(question)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "INSERT INTO supervisor_chat_turns
+                        (turn_id, thread_id, role, content, created_at)
+                     VALUES ('turn-asked', ?, 'assistant', ?, '2026-12-16T00:00:30Z')",
+                )
+                .bind(&thread_id)
+                .bind(format!("Which project? {project}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                if elsewhere {
+                    let stop = owner_commands::handle(&pool, "stop everything").await;
+                    assert!(stop.is_some());
+                    assert!(owner_commands::handle(&pool, "resume").await.is_some());
+                } else {
+                    assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
+                }
+                let stopped = tokio::time::timeout(BUS_WAIT, send).await.unwrap();
+                latch.remove();
+                assert_eq!(stopped.unwrap().unwrap().status, TurnStatus::Cancelled);
+                assert_eq!(question_exists(&pool, &host).await, shown);
+                let expected = if shown { "answered" } else { "open" };
+                assert_eq!(question_status(&pool, &project).await, expected);
+
+                // The number the owner sends next answers the question he read last: the host's,
+                // though the model wrote no id, else the project's.
+                let channel = OwnerChannel {
+                    channel_key: format!("chat:{thread_id}").into(),
+                    adapter: ChannelProvider::DESKTOP,
+                    owner_authored: true,
+                };
+                let actor = channel.actor("desktop:owner", "req-next", "2");
+                let conversation = questions::Conversation::channel(channel.adapter, &thread_id);
+                let next = questions::bind(&pool, &actor, &conversation, None, true)
+                    .await
+                    .unwrap();
+                let picked = next.map(|bound| (bound.question_id, bound.exact));
+                let asked = if shown { host } else { project };
+                assert_eq!(picked, Some((asked, true)), "elsewhere: {elsewhere}");
+            }
+        }
+
+        /// A stopped chat turn that settles only after the replies to the stop and to "resume"
+        /// shows the question it gives back below them, once, and the next number answers it.
+        #[tokio::test]
+        async fn a_chat_turn_settled_after_a_resume_shows_its_question_again() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let thread_id = thread_running(&pool, Vec::new()).await;
+            let harness_id = held_harness(&pool).await;
+            let latch = harness::test_support::HoldLatch::install(&harness_id, Vec::new());
+            let closing = latch.hold_close();
+            let request_id = format!("req-late-{}", uuid::Uuid::new_v4());
+            let input = SendTurnInput {
+                harness_id: Some(harness_id),
+                ..send_input(&request_id)
+            };
+            let send = tokio::spawn({
+                let (pool, memory) = (pool.clone(), memory.clone());
+                let thread_id = thread_id.clone();
+                async move {
+                    let sent = send_turn(&pool, &memory, &thread_id, input, "mach-holder");
+                    as_holder(sent).await
+                }
+            });
+            latch.wait_entered().await;
+            let project = answered_question(&pool, &thread_id, &request_id).await;
+            sqlx::query("UPDATE supervisor_questions SET options_json = ? WHERE question_id = ?")
+                .bind(r#"[{"id":"p","name":"ferryx"},{"id":"q","name":"other"}]"#)
+                .bind(&project)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let shown = async || {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM supervisor_chat_turns
+                      WHERE thread_id = ? AND role = 'assistant' AND instr(content, ?) > 0",
+                )
+                .bind(&thread_id)
+                .bind(&project)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+
+            for text in ["stop everything", "resume"] {
+                let input = SendTurnInput {
+                    prompt: text.to_owned(),
+                    ..send_input(&format!("req-{}", uuid::Uuid::new_v4()))
+                };
+                let sent = send_turn(&pool, &memory, &thread_id, input, "mach-holder");
+                let sent = owner_commands::SETTLE_WITHIN.scope(Duration::ZERO, sent);
+                assert!(as_holder(sent).await.unwrap().assistant_turn.is_some());
+            }
+            assert_eq!(question_status(&pool, &project).await, "answered");
+            assert_eq!(shown().await, 0);
+            let mut bus = chat_bus().subscribe();
+            closing.notify_one();
+            let stopped = tokio::time::timeout(BUS_WAIT, send).await.unwrap();
+            latch.remove();
+            assert_eq!(stopped.unwrap().unwrap().status, TurnStatus::Cancelled);
+            assert_eq!(question_status(&pool, &project).await, "open");
+            assert_eq!(shown().await, 1);
+            // A client that streams another reply tells the post from the end of that reply.
+            let post: String = sqlx::query_scalar(
+                "SELECT turn_id FROM supervisor_chat_turns
+                  WHERE thread_id = ? AND role = 'assistant' AND instr(content, ?) > 0",
+            )
+            .bind(&thread_id)
+            .bind(&project)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            bus_event(&mut bus, "turn_assistant", &post).await;
+            crate::supervisor::obligations::show_reopened(&pool).await;
+            assert_eq!(shown().await, 1, "it is shown once");
+
+            let channel = OwnerChannel {
+                channel_key: format!("chat:{thread_id}").into(),
+                adapter: ChannelProvider::DESKTOP,
+                owner_authored: true,
+            };
+            let actor = channel.actor("desktop:owner", "req-next", "2");
+            let conversation = questions::Conversation::channel(channel.adapter, &thread_id);
+            let next = questions::bind(&pool, &actor, &conversation, None, true)
+                .await
+                .unwrap();
+            assert_eq!(next.map(|bound| bound.question_id), Some(project));
+        }
     }
 
     #[test]
@@ -2846,6 +3189,108 @@ mod tests {
             effective_turn_status("completed", "2020-01-01T00:00:00Z", Some(10), now),
             "completed"
         );
+    }
+
+    /// A question that the turn `request_id` of `thread_id` marked answered before it was cut off.
+    async fn answered_question(pool: &SqlitePool, thread_id: &str, request_id: &str) -> String {
+        let owner = "desktop:owner";
+        let identity = crate::supervisor::ensure_identity(pool, owner)
+            .await
+            .unwrap();
+        let question_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+                    conversation_id, channel_id, missing, options_json, draft_json, status,
+                    created_at, answered_at, answered_by)
+             VALUES(?, ?, ?, 'desktop', ?, ?, 'project', '[]', '{}', 'answered',
+                    '2026-12-16T00:00:00Z', '2026-12-16T00:01:00Z', ?)",
+        )
+        .bind(&question_id)
+        .bind(&identity.supervisor_id)
+        .bind(owner)
+        .bind(format!("chat:{thread_id}:earlier-{request_id}"))
+        .bind(thread_id)
+        .bind(format!("desktop:chat:{thread_id}:{request_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        question_id
+    }
+
+    /// The host question the turn that answered `question_id` asked next.
+    async fn follow_up_question(pool: &SqlitePool, question_id: &str) -> String {
+        let next = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+                    conversation_id, channel_id, missing, options_json, draft_json, status,
+                    created_at)
+             SELECT ?1, supervisor_id, owner_principal, adapter, conversation_id, channel_id,
+                    'host', '[]', json_object('asked_by', answered_by, 'follows', question_id),
+                    'open', answered_at
+               FROM supervisor_questions WHERE question_id = ?2",
+        )
+        .bind(&next)
+        .bind(question_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        next
+    }
+
+    async fn question_exists(pool: &SqlitePool, question_id: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_questions WHERE question_id = ?)",
+        )
+        .bind(question_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn question_status(pool: &SqlitePool, question_id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+            .bind(question_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A chat turn never runs again, so however it ends without its answer having become work,
+    /// the question is open again. The question of a turn still in flight stays answered.
+    #[tokio::test]
+    async fn an_answer_left_without_work_is_open_again_when_its_turn_fails() {
+        for ending in ["error", "interrupted", "stale"] {
+            let pool = test_pool().await;
+            let live = format!("req-live-{ending}");
+            let _guard = InFlight::enter(&live);
+            let mut questions = Vec::new();
+            for request_id in ["req-cut", live.as_str()] {
+                sqlx::query(
+                    "INSERT INTO supervisor_chat_turns
+                        (turn_id, thread_id, role, content, status, created_at, request_id)
+                     VALUES (?, 'thr-q', 'user', '1', 'running', '2026-12-16T00:00:00Z', ?)",
+                )
+                .bind(format!("turn-{request_id}"))
+                .bind(request_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                questions.push(answered_question(&pool, "thr-q", request_id).await);
+            }
+            let next = follow_up_question(&pool, &questions[0]).await;
+            match ending {
+                "error" => mark_turn_error(&pool, "turn-req-cut", "failed")
+                    .await
+                    .unwrap(),
+                "interrupted" => {
+                    assert_eq!(ops::fail_interrupted_turns(&pool).await.unwrap(), 1);
+                }
+                _ => assert_eq!(reap_stale_turns(&pool).await.unwrap(), 1),
+            }
+            assert_eq!(question_status(&pool, &questions[0]).await, "open");
+            assert!(!question_exists(&pool, &next).await, "{ending}");
+            assert_eq!(question_status(&pool, &questions[1]).await, "answered");
+        }
     }
 
     #[tokio::test]

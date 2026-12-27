@@ -2,7 +2,7 @@
 // device or daemon: daemon reply checking, the run-owned gateway port, the iPhone page-script
 // channel, and the checks behind the session-row, rules-line and phone-answer steps.
 import { LANES } from './contract.mjs';
-import { StepFailed } from './steps.mjs';
+import { StepFailed, until } from './steps.mjs';
 
 /**
  * The last reply of one daemon exchange, refusing anything the daemon did not accept: a
@@ -173,7 +173,7 @@ export const runLanes = (config) => config?.lanes ?? [...LANES];
  * `tailscale-serve`: public HTTPS port -> loopback relay port), any host serving an operator
  * PEM itself (`tls`), or `loopback`: an all-local run where the control host, the session host
  * and every desktop in the run are one machine (`sshDestination` "local") and the relay is
- * plain HTTP on 127.0.0.1, which only a run without the iPhone may use (iOS push needs HTTPS).
+ * plain HTTP on 127.0.0.1, which only a run without the iPhone may use (the phone needs HTTPS).
  * Its hostId names its machine token, so it must differ from the desktops'.
  */
 export function configProblems(config) {
@@ -196,13 +196,13 @@ export function configProblems(config) {
   const originPort = Number(origin.port || (origin.protocol === 'http:' ? 80 : 443));
   if (front?.kind === 'loopback') {
     if (origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1' || !isPort(originPort) || origin.pathname !== '/') problems.push(`relayOrigin ${config.relayOrigin} must be http://127.0.0.1:<port> for a loopback relay`);
-    if (lanes.includes('iphone')) problems.push('a loopback relay cannot serve the iPhone lane (iOS push needs an HTTPS origin)');
+    if (lanes.includes('iphone')) problems.push('a loopback relay cannot serve the iPhone lane (Safari needs an HTTPS origin)');
     const remote = [['sessionHost', host], ...desktops.map((name) => [`hosts.${name}`, config.hosts[name]])].filter(([, h]) => h.sshDestination !== 'local');
     if (remote.length) problems.push(`a loopback relay needs every host on the control host: ${remote.map(([key]) => `${key}.sshDestination`).join(', ')} must be "local"`);
   } else if (origin.protocol !== 'https:' || /^\d+\.\d+\.\d+\.\d+$/.test(origin.hostname) || origin.hostname === 'localhost') {
-    // iOS Web Push needs a secure context: the phone loads the relay over HTTPS with a name the
-    // certificate covers, never plain HTTP to a tailnet address.
-    problems.push(`relayOrigin ${config.relayOrigin} must be https:// with a DNS name the relay certificate covers (iOS push needs a secure context)`);
+    // Safari gives the client WebCrypto (its attach key) only in a secure context: the phone loads
+    // the relay over HTTPS with a name the certificate covers, never plain HTTP.
+    problems.push(`relayOrigin ${config.relayOrigin} must be https:// with a DNS name the relay certificate covers (Safari needs a secure context)`);
   }
   if (desktops.some((name) => config.hosts[name].hostId === host.hostId)) problems.push(`sessionHost.hostId ${host.hostId} must differ from the desktop hostIds`);
   for (const name of desktops.filter((n) => config.hosts[n].platform === 'win32')) {
@@ -421,9 +421,11 @@ export function inputSourceScript(id) {
 }
 
 /**
- * The mhc engine the isolated desktop daemon runs (FERRYX_HUB_ENV_FILE): the supervisor on, with
- * the loopback stub provider only (no real model or network). `agentDir` gets models.json and
- * mcp.json (built-in remote MCP servers off); the env keys keep the engine offline.
+ * What the isolated desktop daemon's supervisor core runs on: mhc (the shipped core setting) with
+ * the loopback stub provider only (no real model or network). `agentDir` gets models.json,
+ * settings.json (the core's model, since the core setting names none) and mcp.json (built-in
+ * remote MCP servers off); the env file (FERRYX_HUB_ENV_FILE) names the mhc binary and the env
+ * keys keep the engine offline.
  */
 export const ENGINE_PROVIDER = 'qa-stub';
 export const ENGINE_MODEL = 'qa-supervisor-1';
@@ -431,10 +433,56 @@ export function engineFiles({ baseUrl, mhcBin }) {
   return {
     models: { providers: { [ENGINE_PROVIDER]: { api: 'openai-completions', baseUrl, apiKey: 'qa-loopback-fixture',
       models: [{ id: ENGINE_MODEL, contextWindow: 200_000, maxTokens: 8192 }] } } },
+    settings: { defaultProvider: ENGINE_PROVIDER, defaultModel: ENGINE_MODEL },
     mcp: { mcpServers: { context7: { enabled: false }, grep_app: { enabled: false } } },
-    envFile: ['FERRYX_HUB_MHC_SUPERVISOR=1', `FERRYX_HUB_MHC_BIN=${mhcBin}`, `FERRYX_HUB_MHC_PROVIDER=${ENGINE_PROVIDER}`, `FERRYX_HUB_MHC_MODEL=${ENGINE_MODEL}`, ''].join('\n'),
+    envFile: `FERRYX_HUB_MHC_BIN=${mhcBin}\n`,
     offline: { DO_NOT_TRACK: '1', OMO_DISABLE_POSTHOG: '1', MAHO_OFFLINE: '1', MAHO_SKIP_VERSION_CHECK: '1' },
   };
+}
+
+/**
+ * Whether a `supervisorEngine` status reply says the core itself can take a turn. An error reply
+ * (the core has not started yet) and a core that only its fallback could stand in for do not.
+ */
+export const engineReady = (reply) => reply?.type === 'supervisorEngineOk' && reply.snapshot?.engine?.available === true;
+
+/**
+ * The desktop lane that types the owner's prompt: macOS when it is in the run, since the
+ * supervisor core that replies does not run on Windows.
+ */
+export const typingLane = (lanes) => (lanes.includes('macos') ? 'macos' : 'windows');
+
+/** Why a run without the macOS desktop cannot prove a Reply, or null when it can. */
+export const replyBlock = (lanes) => (typingLane(lanes) === 'macos' ? null
+  : { code: 'CORE_UNSUPPORTED_ON_WINDOWS', detail: 'the supervisor core does not run on Windows, so no Reply can exist; the clause needs the macOS lane in the run' });
+
+/**
+ * Turns on the supervisor on one daemon as the app does (its account becomes the one owner,
+ * `repo` its project) and, with `core`, waits until its core can take a turn. A core that stays
+ * unavailable fails with the daemon's last status, which holds its reason.
+ */
+export async function turnOnSupervisor({ exchange, write, repo, core }) {
+  const setup = await exchange('supervisor-setup', [{ type: 'supervisorSetup', request: { action: 'run', importMemory: false, projects: [{ name: 'f3', path: repo }] } }]);
+  write('supervisor', 'setup.json', acceptedReply('supervisor-setup', setup));
+  if (!core) return;
+  const ready = await until('the supervisor engine ready', async () => (await exchange('engine-status', [{ type: 'supervisorEngine', request: { action: 'status' } }])).at(-1),
+    engineReady, { deadlineMs: 180_000, gapMs: 2_000 });
+  write('supervisor', 'engine-status.json', ready);
+}
+
+const transcriptRows = (page) => page?.rows ?? page?.messages ?? page?.items ?? [];
+
+/** The stored row of the owner's `prompt`, or null. */
+export const ownerRowOf = (page, prompt) => transcriptRows(page).find((row) => row.role === 'owner' && row.text === prompt) ?? null;
+
+/** The owner's `prompt` and the supervisor's Reply to it, or null until both are stored. */
+export function pairOf(page, prompt) {
+  const owner = ownerRowOf(page, prompt);
+  if (!owner) return null;
+  const rows = transcriptRows(page);
+  const reply = rows.find((row) => row.role === 'supervisor' && row.requestId === `reply:${owner.requestId}`)
+    ?? rows.find((row) => row.role === 'supervisor' && row.id > owner.id);
+  return reply ? { owner, reply } : null;
 }
 
 /** `text` with middle dots, hyphens and dashes removed and spaces collapsed (OCR reads '·' as '-'). */
@@ -471,14 +519,13 @@ export function scrollDelta(platform, direction, pixels) {
 export const startupDsrObserved = (reply) => reply?.type === 'attachOk' && Buffer.from(reply.history ?? '', 'base64').includes(Buffer.from('\x1b[6n'));
 
 /** Pure input classification with an explicit bounded control buffer carried between chunks. */
-export function classifyFixtureInput({ bytes, controlInput, drawn, mode }) {
+export function classifyFixtureInput({ bytes, controlInput, mode }) {
   if (bytes.includes(0x03)) return { kind: 'stop', controlInput };
   const text = bytes.toString('utf8');
   const buffered = (controlInput + text).slice(-4096);
   const report = /F3-REPORT:([a-z0-9]+)[\r\n]/.exec(buffered);
   if (report) return { kind: `report:${report[1]}`, controlInput: '' };
-  if (!drawn && buffered.includes('F3-DRAW')) return { kind: 'draw', controlInput: '' };
-  if (!drawn || mode === 'upstream' || mode === 'focus') return { kind: 'input', controlInput: buffered };
+  if (mode === 'upstream' || mode === 'focus') return { kind: 'input', controlInput: buffered };
   const digit = /^([1-4])/.exec(text);
   const arrows = text.split('\x1b[B').length - 1;
   const index = digit ? Number(digit[1]) : text.endsWith('\r') ? arrows + 1 : text === '\x1b' ? 4 : null;
@@ -594,6 +641,26 @@ export function guiBundleFiles({ bundleId, bun, agent, specPath, logPath }) {
     `PATH=${shq(`/usr/bin:/bin:/usr/sbin:/sbin:${bunDir}`)}; export PATH`,
     `exec ${shq(bun)} ${shq(agent)} --launch-gui ${shq(specPath)} >> ${shq(logPath)} 2>&1`, ''].join('\n');
   return { 'Contents/Info.plist': plist, 'Contents/MacOS/f3-launch': script };
+}
+
+/**
+ * The option of a decision card that approves or rejects, by its label. A button's text is its
+ * number and its label ("1\nYes"); "Yes, and ..." is another option.
+ */
+export const decisionOption = (buttons, kind) =>
+  buttons.find((b) => (kind === 'approve' ? /^(?:\d+\s+)?yes$/i : /^(?:\d+\s+)?no\b/i).test(b.text));
+
+/**
+ * How far (points, positive = content moves down) one drag inside `pane` moves a control that is
+ * not wholly in it; 0 when it is. At most 0.8 of the pane, so it starts and ends inside, and at least
+ * 24 pt, so it is never taken for a tap.
+ */
+export function dragInto(rect, pane) {
+  const over = rect.bottom - pane.bottom;
+  const under = pane.y - rect.y;
+  if (over <= 1 && under <= 1) return 0;
+  const size = Math.max(24, Math.min(Math.max(over, under), pane.h * 0.8));
+  return over > under ? -size : size;
 }
 
 /** The Safari web area's frame in the accessibility tree (points), or null. */

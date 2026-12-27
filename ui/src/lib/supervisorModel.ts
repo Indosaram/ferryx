@@ -192,6 +192,8 @@ export type SupervisorHubState = {
   takeoverProblem?: string;
   /** The backend's words for each chat token the bot may not use now. */
   chatProblems?: { code: string; message: string }[];
+  /** Why "resume" cannot start this standby's scheduled jobs again, and what to do. */
+  jobsStopped?: string;
   /** Machines the holder could not push its fence to; their sessions wait. */
   unreachableHosts?: string[];
   /** Account machines whose daemon does not speak the supervisor lease (each would run its own supervisor). */
@@ -240,6 +242,7 @@ export type LeaseNotice = {
     | "promotion-blocked"
     | "takeover-problem"
     | "chat-token"
+    | "jobs-stopped"
     | "machines-without-lease"
     | "telegram-no-owner"
     | "telegram-conflict"
@@ -303,6 +306,9 @@ export function leaseNotices(hub: SupervisorHubState, here: string, nameHost: Ho
   }
   for (const problem of hub.chatProblems ?? []) {
     notices.push({ kind: "chat-token", text: problem.message });
+  }
+  if (hub.jobsStopped) {
+    notices.push({ kind: "jobs-stopped", text: `${here} keeps its scheduled jobs stopped: ${hub.jobsStopped}` });
   }
   // Generic "N unpaired machine(s)" comes from subtracting online lease contacts from every
   // historically enrolled account machine; offline/retired VMs should not warn on every open.
@@ -409,6 +415,8 @@ function leaseStatus(raw: Record<string, unknown>): Partial<SupervisorHubState> 
     ? raw.chatProblems.map(botTrouble).filter((trouble) => trouble !== null)
     : [];
   if (chatProblems.length > 0) status.chatProblems = chatProblems;
+  const jobsStopped = optionalText(raw.jobsStopped);
+  if (jobsStopped) status.jobsStopped = jobsStopped;
   const unreachableHosts = hostList(raw.unreachableHosts);
   if (unreachableHosts) status.unreachableHosts = unreachableHosts;
   const machinesWithoutLease = Array.isArray(raw.machinesWithoutLease)

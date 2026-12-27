@@ -46,7 +46,7 @@ export async function runPool(items, concurrency, fn) {
 // FERRYX_RUNTIME_DIR so parallel shards/targets never collide on sockets or temp repos.
 // The folder name stays short and carries no target name: tests bind Unix sockets several levels
 // below it, and a socket path holds at most 107 bytes on Linux and 103 on macOS.
-async function withIsolatedTemp(baseEnv, fn) {
+export async function withIsolatedTemp(baseEnv, fn) {
   const root = mkdtempSync(join(baseEnv.TMPDIR || tmpdir(), "fx-"));
   const runtimeDir = join(root, "rt");
   mkdirSync(runtimeDir, { recursive: true });

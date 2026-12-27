@@ -2396,6 +2396,7 @@ export async function bindIosDevice({ serial, driverEndpoint, model = null, osVe
     page: IOS,
     hierarchy: fetchHierarchy,
     tap: pointerTap,
+    drag: pointerDrag,
     pageTapPoint: resolvePageTap,
     rectExpr,
     screenshot,

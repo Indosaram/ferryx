@@ -3880,6 +3880,9 @@ pub struct HostServer {
     refuse_input_injection: std::sync::atomic::AtomicBool,
     display_modes: Arc<DisplayModeRegistry>,
     mic_hub: Arc<MicMixerHub>,
+    /// Keeps a headless host's own X server for as long as this host or a session of it runs.
+    #[cfg(target_os = "linux")]
+    _display_lease: crate::capture_linux_x11::DisplayLease,
 }
 
 #[cfg(test)]
@@ -4531,6 +4534,8 @@ impl HostServer {
             refuse_input_injection: std::sync::atomic::AtomicBool::new(false),
             display_modes,
             mic_hub: Arc::new(MicMixerHub::system()),
+            #[cfg(target_os = "linux")]
+            _display_lease: crate::capture_linux_x11::lease_managed_display(),
         })
     }
 

@@ -72,14 +72,14 @@ where
 
 fn checkpoint_source(source: &Path, sqlcipher_key: &str) -> Result<(), AppError> {
     let conn = Connection::open(source)?;
-    conn.pragma_update(None, "key", sqlcipher_key)?;
+    crate::db::set_store_key(&conn, sqlcipher_key)?;
     conn.execute_batch("PRAGMA wal_checkpoint(FULL);")?;
     Ok(())
 }
 
 fn verify_sqlcipher_db(path: &Path, sqlcipher_key: &str) -> Result<(), AppError> {
     let conn = Connection::open(path)?;
-    conn.pragma_update(None, "key", sqlcipher_key)?;
+    crate::db::set_store_key(&conn, sqlcipher_key)?;
     conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
         row.get::<_, i64>(0)
     })?;

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { testedCrates, treeFiles } from "../crate-policy.mjs";
-import { dispatch, jobList, onGha, onGhaShards, SECONDS } from "./fleet.mjs";
+import { dispatch, jobList, jobMode, onGha, onGhaShards, SECONDS } from "./fleet.mjs";
 import { github, pausableClock, runWatcher } from "./github.mjs";
 
 const yieldNow = () => new Promise(r => setImmediate(r));
@@ -133,7 +133,7 @@ test("lane clocks stand still while paused", () => {
   expect(set[1].ms).toBe(60);
 });
 
-test("a full Linux run of 65 jobs stays within 400 API requests and about 30 runs", async () => {
+test("a full Linux run stays within 400 API requests, and commands that can share a runner do", async () => {
   const crates = testedCrates(treeFiles(root), p => readFileSync(join(root, p), "utf8"));
   const jobs = jobList({ os: "linux", shards: 24, crates, gha: true });
   expect(jobs.length).toBeGreaterThanOrEqual(64);
@@ -141,7 +141,14 @@ test("a full Linux run of 65 jobs stays within 400 API requests and about 30 run
   const lane = (cls, n, run) => Array.from({ length: n }, (_, i) => ({ cls, name: `${cls}-${i}`, run: (batch, alive) => run(batch, ctx, alive) }));
   await dispatch(jobs, [...lane("gha", 45, onGha), ...lane("gha-shard", 8, onGhaShards)], { options: { seconds: SECONDS }, record: rs => { for (const r of rs) if (r.built) ctx.built = r.built; } });
   expect(jobs.filter(j => j.state !== "done" || !j.ok).map(j => j.id)).toEqual([]);
-  expect(f.runs.length).toBeLessThanOrEqual(32);
+  // The bundle build, slices, light jobs and crate shards each take a run, and library shards go in pairs.
+  // The other commands are packed 900 s to a run with those of their setup mode, so each mode needs at
+  // most one run more than its total asks for.
+  const own = j => j.kind === "build" || ["integration", "ui", "fmt", "policy"].includes(j.group) || (j.group === "crates" && /-\d+$/.test(j.id));
+  const shared = {};
+  for (const j of jobs.filter(j => j.kind === "cmd" && !own(j))) shared[jobMode(j)] = (shared[jobMode(j)] ?? 0) + (SECONDS[j.id] ?? 300);
+  const packed = Object.values(shared).reduce((n, seconds) => n + Math.ceil(seconds / 900) + 1, 0);
+  expect(f.runs.length).toBeLessThanOrEqual(jobs.filter(own).length + 24 / 2 + packed);
   expect(f.calls.length).toBeLessThanOrEqual(400);
   console.log(`fleet budget: ${jobs.length} jobs, ${f.runs.length} runs, ${f.calls.length} API requests`);
 });

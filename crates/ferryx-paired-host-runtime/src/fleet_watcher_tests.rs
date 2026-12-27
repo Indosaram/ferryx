@@ -1483,24 +1483,60 @@ fn a_slim_frame_carries_the_signs_of_a_running_turn() {
     working["agentReportedAtMs"] = json!(1);
     working["outputAtMs"] = json!(1);
     working["screenWorking"] = json!(true);
+    working["agentReleased"] = json!(false);
+    working["agentPresent"] = json!(true);
     let mut row = rows_of(&watched, vec![working]).remove(0);
     let signs = |row: &FleetSession| {
         (
             row.agent_reported_at_ms,
             row.output_at_ms,
             row.screen_working,
+            row.agent_released,
+            row.agent_present,
         )
     };
-    assert_eq!(signs(&row), (Some(1), Some(1), Some(true)));
+    assert_eq!(
+        signs(&row),
+        (Some(1), Some(1), Some(true), Some(false), Some(true))
+    );
     let mut frame = slim(HOST, "s1", "working", None);
     frame["agentReportedAtMs"] = json!(2);
     frame["outputAtMs"] = json!(3);
     frame["screenWorking"] = json!(false);
+    frame["agentReleased"] = json!(true);
+    frame["agentPresent"] = json!(false);
     apply_slim(&mut row, &frame);
-    assert_eq!(signs(&row), (Some(2), Some(3), Some(false)));
+    assert_eq!(
+        signs(&row),
+        (Some(2), Some(3), Some(false), Some(true), Some(false))
+    );
     // An older host's frame says nothing of them: what an earlier read said is not current.
     apply_slim(&mut row, &slim(HOST, "s1", "working", None));
-    assert_eq!(signs(&row), (None, None, None));
+    assert_eq!(signs(&row), (None, None, None, None, None));
+}
+
+#[test]
+fn the_failed_turn_of_an_agent_that_left_is_no_fault_of_its_pane() {
+    let watched = WatchedHost {
+        host_id: HOST.into(),
+        label: LABEL.into(),
+        online: true,
+    };
+    let mut frame = slim(HOST, "s1", "idle", None);
+    frame["agentReleased"] = json!(true);
+    let row_with = |health: Value| {
+        let mut failed = entry("s1", "idle", None);
+        failed["health"] = health;
+        failed["faultId"] = json!("f1");
+        rows_of(&watched, vec![failed]).remove(0)
+    };
+    let mut fault = row_with(json!({"type": "upstreamError", "status": 503}));
+    apply_slim(&mut fault, &frame);
+    assert_eq!((fault.health, fault.fault_id), (None, None));
+    // That the agent died in the middle of a turn stays.
+    let mut died = row_with(json!({"type": "failed", "reason": "exit"}));
+    apply_slim(&mut died, &frame);
+    assert!(matches!(died.health, Some(HealthKind::Failed { .. })));
 }
 
 #[test]

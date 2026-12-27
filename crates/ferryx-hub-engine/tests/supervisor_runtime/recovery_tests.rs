@@ -17,7 +17,8 @@ use ferryx_hub_engine::supervisor::panel_contract::RuleStore;
 use ferryx_hub_engine::supervisor::panel_contract::SessionControl;
 use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
 use ferryx_hub_engine::supervisor::panel_contract::{
-    default_rules, ActionEntry, ActionKind, FleetSession, HealthKind, RuleKind, StandingRule,
+    default_rules, ActionEntry, ActionKind, EvidenceRef, FleetSession, HealthKind, RuleKind,
+    StandingRule,
 };
 use ferryx_hub_engine::supervisor::recovery::*;
 use ferryx_hub_engine::supervisor::session_tools::FleetSource;
@@ -70,6 +71,11 @@ impl PauseGate for PersistedPause {
                 .insert(session.session_ref.clone());
         }
         first
+    }
+    async fn overseen(&self, session: &SessionRef) -> bool {
+        ferryx_hub_engine::supervisor::hold::session_overseen(&self.pool, session)
+            .await
+            .unwrap()
     }
 }
 
@@ -188,6 +194,10 @@ struct World {
     unreadable: Mutex<HashSet<SessionRef>>,
     /// While set, `send` fails (nothing typed).
     fail_send: AtomicBool,
+    /// Sessions nothing can be sent to.
+    refuses: Mutex<HashSet<SessionRef>>,
+    /// Sessions whose provider stays down although `up` is set.
+    down: Mutex<HashSet<SessionRef>>,
     up: AtomicBool,
     /// While set, a send produces no typed event at all.
     mute: AtomicBool,
@@ -272,7 +282,7 @@ impl SessionControl for World {
         Ok(())
     }
     async fn send(&self, session: &SessionRef, text: &str) -> Result<()> {
-        if self.fail_send.load(Ordering::SeqCst) {
+        if self.fail_send.load(Ordering::SeqCst) || self.refuses.lock().unwrap().contains(session) {
             return Err(HubError::message("send failed"));
         }
         let n = {
@@ -283,7 +293,8 @@ impl SessionControl for World {
         if self.mute.load(Ordering::SeqCst) || self.spinner.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let report = if self.up.load(Ordering::SeqCst) {
+        let down = self.down.lock().unwrap().contains(session);
+        let report = if self.up.load(Ordering::SeqCst) && !down {
             format!("continuing the work ({n})")
         } else {
             format!("{} ({n})", self.error.lock().unwrap())
@@ -335,7 +346,10 @@ fn session(
         event_sequence: None,
         fault_id: None,
         fault_at_ms: None,
+        conversation_id: None,
         agent_reported_at_ms: None,
+        agent_released: Some(false),
+        agent_present: Some(true),
         output_at_ms: Some(changed),
         screen_working: Some(state == "working"),
         state_since_ms: Some(changed),
@@ -1334,6 +1348,810 @@ async fn restart_closes_stale_live_rows_and_never_reuses_incident_keys() {
         !old.live,
         "an interrupted incident is not shown as handled: {old:?}"
     );
+}
+
+const LIMIT_WITHOUT_RESET: &str = "API Error: 429 Too Many Requests";
+
+/// A pane of each agent as it is listed at its limit: Codex reports no failed turn.
+fn panes_at_their_limit() -> Vec<FleetSession> {
+    [("claude", "idle"), ("codex", "working"), ("mhc", "idle")]
+        .into_iter()
+        .map(|(agent, state)| FleetSession {
+            screen_working: Some(false),
+            ..session("mac-2", agent, agent, state, "provider", T0)
+        })
+        .collect()
+}
+
+/// A limit that names no reset is resumed although the hub restarted during the wait, and once:
+/// a further restart after the resume sends nothing.
+#[tokio::test]
+async fn a_limit_without_a_reset_is_resumed_once_after_a_restart() {
+    let first = rig(panes_at_their_limit(), "");
+    first.sched.tick().await;
+    first.outbreak(LIMIT_WITHOUT_RESET);
+    first.step(MIN).await;
+    assert_eq!(first.rows().iter().filter(|r| r.live).count(), 3);
+    let restarted = |sessions| {
+        rig_with(
+            sessions,
+            LIMIT_WITHOUT_RESET,
+            first.log.clone(),
+            first.clock.clone(),
+        )
+    };
+    // The host of the panes does not answer the first restarted hub at all.
+    let blind = restarted(panes_at_their_limit());
+    set_stale(&blind, true);
+    blind.sched.tick().await;
+    assert_eq!(blind.rows().iter().filter(|r| r.live).count(), 3);
+
+    let again = restarted(panes_at_their_limit());
+    again.world.up.store(true, Ordering::SeqCst);
+    again.sched.tick().await;
+    assert!(again.world.ops().is_empty(), "the wait starts over");
+    again.step(10 * MIN).await;
+    for r in &again.refs {
+        assert_eq!(again.world.sends_to(r), 1, "{r}");
+    }
+    again.step(2 * MIN).await;
+    assert!(again.rows().iter().all(|r| !r.live), "{:?}", again.rows());
+
+    let last = restarted(panes_at_their_limit());
+    for _ in 0..15 {
+        last.step(MIN).await;
+    }
+    assert!(last.world.ops().is_empty(), "{:?}", last.world.ops());
+}
+
+/// The first run's panes as a daemon that replaced its own lists them: the screen, no report of
+/// the agent, and the failure its transcript ends in, if `line` names one.
+fn after_update(first: &Rig, panes: Vec<FleetSession>, line: &str) -> Rig {
+    let panes = panes
+        .into_iter()
+        .map(|pane| FleetSession {
+            state_source: "screen".into(),
+            ..pane
+        })
+        .collect();
+    let rig = rig_with(panes, line, first.log.clone(), first.clock.clone());
+    for r in &rig.refs {
+        rig.world.unreadable.lock().unwrap().insert(r.clone());
+        if !line.is_empty() {
+            rig.world.name_fault(r, Some("turn-1"), None);
+        }
+    }
+    rig
+}
+
+/// A run that waits with two idle panes for the fault `line` names.
+async fn waiting_run(line: &str) -> Rig {
+    let first = rig(two_idle_panes(), "");
+    first.sched.tick().await;
+    first.outbreak(line);
+    first.sched.tick().await;
+    assert!(first.rows().iter().any(|r| r.live));
+    first
+}
+
+/// An update during the wait does not end it: each pane is resumed once, when it is due.
+#[tokio::test]
+async fn a_wait_goes_on_after_an_update_and_ends_in_one_resume() {
+    for (line, wait) in [
+        (LIMIT_WITHOUT_RESET, 10),
+        ("API Error: 429. Try again in 5 minutes", 5),
+        (BAD_GATEWAY, 1),
+    ] {
+        let first = waiting_run(line).await;
+        let next = after_update(&first, two_idle_panes(), line);
+        next.world.up.store(true, Ordering::SeqCst);
+        next.sched.tick().await;
+        next.step((wait - 1) * MIN).await;
+        assert!(next.world.ops().is_empty(), "{line}: too early");
+        assert!(next.rows().iter().any(|r| r.live), "{line}: still waited");
+        for _ in 0..15 {
+            next.step(MIN).await;
+        }
+        for r in &next.refs {
+            assert_eq!(next.world.sends_to(r), 1, "{line}: {r}");
+        }
+        assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+        assert!(next.opened().is_empty(), "{line}");
+
+        let last = after_update(&first, two_idle_panes(), line);
+        for _ in 0..15 {
+            last.step(MIN).await;
+        }
+        assert!(last.world.ops().is_empty(), "{line}");
+        assert!(last.opened().is_empty(), "{line}");
+    }
+}
+
+/// A pane a new daemon cannot resume, as nothing says what it waits for or nothing can be sent,
+/// is brought to the owner once, and no row claims it any more.
+#[tokio::test]
+async fn a_pane_that_cannot_be_resumed_after_an_update_is_told_once() {
+    for line in ["", BAD_GATEWAY] {
+        let first = waiting_run(BAD_GATEWAY).await;
+        let next = after_update(&first, two_idle_panes(), line);
+        next.world.fail_send.store(true, Ordering::SeqCst);
+        next.sched.tick().await;
+        assert!(next.opened().is_empty(), "not at first sight");
+        for _ in 0..20 {
+            next.step(MIN).await;
+        }
+        assert_eq!(next.opened().len(), 2, "{line}: one card for each pane");
+        assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+
+        let last = after_update(&first, two_idle_panes(), line);
+        for _ in 0..20 {
+            last.step(MIN).await;
+        }
+        assert!(last.opened().is_empty(), "{line}: told already");
+        assert!(last.world.ops().is_empty(), "{line}");
+    }
+}
+
+/// After an update nothing is typed into a pane that works or asks something, whatever failure
+/// is still listed for it, and neither is claimed any longer.
+#[tokio::test]
+async fn an_update_never_resumes_a_pane_that_works_or_asks() {
+    let first = waiting_run(BAD_GATEWAY).await;
+    let mut panes = two_idle_panes();
+    panes[0].state = "working".into();
+    panes[0].screen_working = Some(true);
+    panes[1].state = "blocked".into();
+    let next = after_update(&first, panes, BAD_GATEWAY);
+    next.sched.tick().await;
+    let row = next.rows().remove(0);
+    assert_eq!(named(&row), [next.refs[1].to_string()]);
+    assert_eq!(row.session_ref.as_ref(), Some(&next.refs[1]));
+    for _ in 0..15 {
+        next.step(MIN).await;
+    }
+    assert!(next.world.ops().is_empty(), "{:?}", next.world.ops());
+    assert!(next.opened().is_empty(), "the pane shows its question");
+    assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+}
+
+/// Lists every pane of a running rig as a daemon that replaced its own does.
+fn update_their_computer(rig: &Rig, state: &str) {
+    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+        s.state_source = "screen".into();
+        s.state = state.into();
+        s.screen_working = Some(state == "working");
+        let mut unreadable = rig.world.unreadable.lock().unwrap();
+        unreadable.insert(s.session_ref.clone());
+    }
+}
+
+/// Only the computer of the panes is updated and this hub runs on: each waiting pane is resumed
+/// once all the same, and the row of its incident ends.
+#[tokio::test]
+async fn a_wait_goes_on_when_only_the_computer_of_the_panes_is_updated() {
+    for line in [
+        LIMIT_WITHOUT_RESET,
+        "API Error: 429. Try again in 5 minutes",
+        BAD_GATEWAY,
+    ] {
+        let rig = waiting_run(line).await;
+        update_their_computer(&rig, "idle");
+        rig.world.up.store(true, Ordering::SeqCst);
+        for _ in 0..20 {
+            rig.step(MIN).await;
+        }
+        for r in &rig.refs {
+            assert_eq!(rig.world.sends_to(r), 1, "{line}: {r}");
+        }
+        for row in rig.rows() {
+            assert!(!row.live, "{line}: {row:?}");
+            assert_eq!(row.kind, ActionKind::Resumed, "{line}: {row:?}");
+        }
+        assert!(rig.opened().is_empty(), "{line}");
+    }
+}
+
+/// An outage that outlasts the update: the resume that failed is tried again.
+#[tokio::test]
+async fn a_resume_that_fails_after_an_update_is_tried_again() {
+    let first = waiting_run(BAD_GATEWAY).await;
+    let next = after_update(&first, two_idle_panes(), BAD_GATEWAY);
+    next.sched.tick().await;
+    next.step(MIN).await;
+    next.world.up.store(true, Ordering::SeqCst);
+    for _ in 0..15 {
+        next.step(MIN).await;
+    }
+    for r in &next.refs {
+        assert_eq!(next.world.sends_to(r), 2, "{r}");
+    }
+    assert!(next.opened().is_empty());
+    assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+}
+
+/// Nothing is typed into a pane whose agent has left it, also after a restart of the hub. Its row
+/// ends without a card.
+#[tokio::test]
+async fn a_pane_whose_agent_left_is_never_resumed() {
+    for line in [LIMIT_WITHOUT_RESET, BAD_GATEWAY] {
+        for restarted in [false, true] {
+            let first = waiting_run(line).await;
+            let rig = if restarted {
+                after_update(&first, two_idle_panes(), line)
+            } else {
+                first
+            };
+            for s in rig.fleet.0.lock().unwrap().iter_mut() {
+                s.agent_released = Some(true);
+            }
+            for _ in 0..30 {
+                rig.step(MIN).await;
+            }
+            assert!(rig.world.ops().is_empty(), "{line}: {:?}", rig.world.ops());
+            assert!(rig.opened().is_empty(), "{line}");
+            assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+        }
+    }
+}
+
+/// A pane whose agent left leaves the open outage of the others.
+#[tokio::test]
+async fn an_open_outage_does_not_name_a_pane_whose_agent_left() {
+    let rig = waiting_run(BAD_GATEWAY).await;
+    *rig.world.error.lock().unwrap() = BAD_GATEWAY.to_owned();
+    rig.fleet.0.lock().unwrap()[0].agent_released = Some(true);
+    for _ in 0..3 {
+        rig.step(MIN).await;
+    }
+    let row = rig.rows().remove(0);
+    assert!(row.live);
+    assert_eq!(named(&row), [rig.refs[1].to_string()]);
+    assert_eq!(rig.world.sends_to(&rig.refs[0]), 0);
+}
+
+fn set_released(rig: &Rig, released: bool) {
+    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+        s.agent_released = Some(released);
+        s.agent_present = Some(!released);
+    }
+}
+
+/// An agent that left its pane for longer than the confirmation window and is opened again at the
+/// same fault is resumed once, also when the hub restarted before or its daemon only has the
+/// screen.
+#[tokio::test]
+async fn an_agent_opened_again_at_the_same_fault_is_resumed_once() {
+    for line in [
+        LIMIT_WITHOUT_RESET,
+        "API Error: 429. Try again in 5 minutes",
+        BAD_GATEWAY,
+    ] {
+        for restarted in [false, true] {
+            for reports in [false, true] {
+                let case = format!("{line}: restarted {restarted}, reports {reports}");
+                let first = waiting_run(line).await;
+                let rig = if restarted {
+                    after_update(&first, two_idle_panes(), line)
+                } else {
+                    first
+                };
+                set_released(&rig, true);
+                for _ in 0..3 {
+                    rig.step(MIN).await;
+                }
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+                if reports {
+                    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+                        s.state_source = "provider".into();
+                    }
+                    rig.world.unreadable.lock().unwrap().clear();
+                } else {
+                    update_their_computer(&rig, "idle");
+                }
+                set_released(&rig, false);
+                rig.world.up.store(true, Ordering::SeqCst);
+                for _ in 0..20 {
+                    rig.step(MIN).await;
+                }
+                for r in &rig.refs {
+                    assert_eq!(rig.world.sends_to(r), 1, "{case}: {r}");
+                }
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+                assert!(rig.opened().is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// Another conversation opened in the pane, which ended in an older failure, is left alone.
+#[tokio::test]
+async fn another_conversation_opened_in_a_waiting_pane_is_not_resumed() {
+    let rig = waiting_run(LIMIT_WITHOUT_RESET).await;
+    set_released(&rig, true);
+    for _ in 0..3 {
+        rig.step(MIN).await;
+    }
+    for r in &rig.refs {
+        rig.world.name_fault(r, Some("older-turn"), Some(T0 - MIN));
+    }
+    set_released(&rig, false);
+    for _ in 0..20 {
+        rig.step(MIN).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+}
+
+/// So is one the hub finds in the pane after a restart, whether it was opened before the hub ran
+/// again or while it watched, and whether it reports by itself or only shows on the screen.
+#[tokio::test]
+async fn another_conversation_opened_across_a_hub_restart_is_not_resumed() {
+    for line in [LIMIT_WITHOUT_RESET, BAD_GATEWAY] {
+        for watched in [false, true] {
+            for reports in [false, true] {
+                let case = format!("{line}: watched {watched}, reports {reports}");
+                let first = waiting_run(line).await;
+                let rig = after_update(&first, two_idle_panes(), line);
+                if watched {
+                    set_released(&rig, true);
+                    for _ in 0..3 {
+                        rig.step(MIN).await;
+                    }
+                    set_released(&rig, false);
+                }
+                for s in rig.fleet.0.lock().unwrap().iter_mut() {
+                    s.conversation_id = Some("another".into());
+                    if reports {
+                        s.state_source = "provider".into();
+                    }
+                }
+                if reports {
+                    rig.world.unreadable.lock().unwrap().clear();
+                }
+                for r in &rig.refs {
+                    rig.world.name_fault(r, Some("older-turn"), None);
+                }
+                for _ in 0..20 {
+                    rig.step(MIN).await;
+                }
+                assert!(rig.world.ops().is_empty(), "{case}: {:?}", rig.world.ops());
+                assert!(rig.opened().is_empty(), "{case}");
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+            }
+        }
+    }
+}
+
+/// An agent may leave its pane while its computer is updated, and nobody sees it. When a resume is
+/// due and nothing shows the agent there, nothing is typed and the owner is asked once.
+#[tokio::test]
+async fn a_pane_whose_agent_is_not_seen_after_an_update_gets_one_card() {
+    for line in [LIMIT_WITHOUT_RESET, BAD_GATEWAY] {
+        for restarted in [false, true] {
+            // An older computer does not say whether it sees the agent.
+            for present in [Some(false), None] {
+                let case = format!("{line}: restarted {restarted}, present {present:?}");
+                let unseen = |rig: &Rig| {
+                    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+                        s.agent_present = present;
+                    }
+                };
+                let first = waiting_run(line).await;
+                let rig = if restarted {
+                    after_update(&first, two_idle_panes(), line)
+                } else {
+                    first
+                };
+                update_their_computer(&rig, "idle");
+                unseen(&rig);
+                for _ in 0..30 {
+                    rig.step(MIN).await;
+                }
+                assert!(rig.world.ops().is_empty(), "{case}: {:?}", rig.world.ops());
+                assert_eq!(rig.opened().len(), 2, "{case}: one card for each pane");
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+
+                let last = after_update(&rig, two_idle_panes(), line);
+                unseen(&last);
+                for _ in 0..30 {
+                    last.step(MIN).await;
+                }
+                assert!(last.world.ops().is_empty(), "{case}");
+                assert!(last.opened().is_empty(), "{case}: told already");
+            }
+        }
+    }
+}
+
+/// The owner's "stop" also holds for a member whose agent had left and is opened again.
+#[tokio::test]
+async fn an_agent_opened_again_after_the_owner_said_stop_is_left_alone() {
+    let rig = waiting_run(BAD_GATEWAY).await;
+    *rig.world.error.lock().unwrap() = BAD_GATEWAY.to_owned();
+    rig.fleet.0.lock().unwrap()[0].agent_released = Some(true);
+    for _ in 0..60 {
+        if !rig.opened().is_empty() {
+            break;
+        }
+        rig.step(MIN).await;
+    }
+    let card = rig.opened().remove(0).prompt.prompt_id;
+    rig.sched.answer_card(&card, 1).await.unwrap();
+    set_released(&rig, false);
+    rig.world.up.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        rig.step(MIN).await;
+    }
+    assert_eq!(rig.world.sends_to(&rig.refs[0]), 0);
+    assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+}
+
+/// "Keep retrying" gives the panes an update left without a report a fresh set of resumes.
+#[tokio::test]
+async fn keep_retrying_goes_on_with_panes_whose_computer_was_updated() {
+    let rig = waiting_run(BAD_GATEWAY).await;
+    *rig.world.error.lock().unwrap() = BAD_GATEWAY.to_owned();
+    for _ in 0..60 {
+        if !rig.opened().is_empty() {
+            break;
+        }
+        rig.step(MIN).await;
+    }
+    let card = rig.opened().remove(0).prompt.prompt_id;
+    let asked: Vec<usize> = rig.refs.iter().map(|r| rig.world.sends_to(r)).collect();
+    update_their_computer(&rig, "idle");
+    for _ in 0..25 {
+        rig.step(MIN).await;
+    }
+    let before: Vec<usize> = rig.refs.iter().map(|r| rig.world.sends_to(r)).collect();
+    for (asked, before) in asked.iter().zip(&before) {
+        assert!(before - asked >= 3, "{asked} then {before}");
+    }
+    rig.sched.answer_card(&card, 0).await.unwrap();
+    rig.world.up.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        rig.step(MIN).await;
+    }
+    for (r, before) in rig.refs.iter().zip(before) {
+        assert_eq!(rig.world.sends_to(r), before + 1, "{r}");
+    }
+    assert_eq!(rig.opened().len(), 1, "{:?}", rig.opened());
+    assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+}
+
+/// The row of an incident whose panes were brought to the owner says so, and not that they
+/// recovered.
+#[tokio::test]
+async fn an_incident_whose_panes_were_given_up_ends_as_asked() {
+    for line in [LIMIT_WITHOUT_RESET, BAD_GATEWAY] {
+        let rig = waiting_run(line).await;
+        *rig.world.error.lock().unwrap() = line.to_owned();
+        update_their_computer(&rig, "idle");
+        for _ in 0..60 {
+            rig.step(MIN).await;
+        }
+        assert_eq!(rig.opened().len(), 2, "{line}: one card for each pane");
+        for row in rig.rows() {
+            assert!(!row.live, "{line}: {row:?}");
+            assert_eq!(row.kind, ActionKind::Escalated, "{line}: {row:?}");
+        }
+    }
+}
+
+/// A turn that was seen running after an update and then fails is resumed, although nothing
+/// reports the failure: also when recovery had the pane before, and settled it as working.
+#[tokio::test]
+async fn a_turn_that_fails_unreported_after_an_update_is_resumed() {
+    for waited in [true, false] {
+        let rig = if waited {
+            let first = waiting_run(BAD_GATEWAY).await;
+            after_update(&first, two_idle_panes(), BAD_GATEWAY)
+        } else {
+            let rig = rig(two_idle_panes(), "");
+            rig.sched.tick().await;
+            rig
+        };
+        update_their_computer(&rig, "working");
+        for _ in 0..3 {
+            rig.step(MIN).await;
+        }
+        assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+        assert!(rig.world.ops().is_empty());
+
+        rig.outbreak(BAD_GATEWAY);
+        update_their_computer(&rig, "idle");
+        rig.world.up.store(true, Ordering::SeqCst);
+        rig.step(1_000).await;
+        assert!(rig.rows().iter().any(|r| r.live), "waited: {waited}");
+        for _ in 0..10 {
+            rig.step(MIN).await;
+        }
+        for r in &rig.refs {
+            assert_eq!(rig.world.sends_to(r), 1, "waited: {waited}: {r}");
+        }
+        assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+        assert!(rig.opened().is_empty(), "waited: {waited}");
+    }
+}
+
+/// A resumed turn that ended well during an update needs nothing of its owner, whether this hub
+/// was updated with it or not.
+#[tokio::test]
+async fn a_resumed_turn_that_ended_during_an_update_opens_no_card() {
+    for restarted in [false, true] {
+        let limit = waiting_run(LIMIT_WITHOUT_RESET).await;
+        limit.world.up.store(true, Ordering::SeqCst);
+        limit.step(10 * MIN).await;
+        assert_eq!(limit.world.ops().len(), 2);
+        let stalled = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
+        quiet_until_stalled(&stalled).await;
+        assert_eq!(stalled.world.ops().len(), 2, "one stop, one resume");
+        for first in [limit, stalled] {
+            assert!(first.rows().iter().any(|r| r.live));
+            let before = first.world.ops().len();
+            let (next, sent) = if restarted {
+                let mut panes = first.fleet.0.lock().unwrap().clone();
+                for pane in &mut panes {
+                    pane.state = "idle".into();
+                    pane.screen_working = Some(false);
+                }
+                (after_update(&first, panes, ""), 0)
+            } else {
+                update_their_computer(&first, "idle");
+                (first, before)
+            };
+            for _ in 0..20 {
+                next.step(MIN).await;
+            }
+            assert!(next.opened().is_empty(), "restarted: {restarted}");
+            assert_eq!(next.world.ops().len(), sent, "restarted: {restarted}");
+            assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+        }
+    }
+}
+
+/// The pane an outage would try next works again while the other one shows a question: neither
+/// gets anything typed. The other one is resumed once its question is gone.
+#[tokio::test]
+async fn a_working_probe_is_not_resumed_while_another_pane_asks() {
+    let rig = waiting_run(BAD_GATEWAY).await;
+    let (s1, s2) = (rig.refs[0].clone(), rig.refs[1].clone());
+    rig.world.push(&s1, "carrying on with the task");
+    let asking = ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+        origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
+        replace_key: None,
+        blocking: false,
+        secret_meta: None,
+        prompt_id: "p-ask".to_owned(),
+        kind: "permission".to_owned(),
+        question: "Do you want to proceed?".to_owned(),
+        command: None,
+        options: vec!["Yes".to_owned(), "No".to_owned()],
+        screen_revision: Some("rev-1".to_owned()),
+    };
+    rig.fleet.0.lock().unwrap()[1].pending_prompt = Some(asking);
+    rig.world.up.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        rig.step(MIN).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    rig.fleet.0.lock().unwrap()[1].pending_prompt = None;
+    for _ in 0..15 {
+        rig.step(MIN).await;
+    }
+    assert_eq!(rig.world.sends_to(&s1), 0);
+    assert_eq!(rig.world.sends_to(&s2), 1);
+}
+
+/// A limit met while no hub ran is taken up for the pane of an open lane, unless an earlier run
+/// closed an incident of the session after the fault, as when the owner said to leave it.
+#[tokio::test]
+async fn a_limit_met_while_no_hub_ran_is_taken_up_for_an_open_lane() {
+    for settled in [false, true] {
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
+        ferryx_hub_engine::lanes::state::insert_lane(
+            &pool, "ledger", "Ledger", "lead", "/tmp", "done",
+        )
+        .await
+        .unwrap();
+        ferryx_hub_engine::lanes::state::transition(
+            &pool,
+            "ledger",
+            ferryx_hub_engine::lanes::state::LaneStatus::Working,
+            Some("started"),
+        )
+        .await
+        .unwrap();
+        ferryx_hub_engine::lanes::state::set_pane(&pool, "ledger", "w1")
+            .await
+            .unwrap();
+        let rig = rig(
+            vec![
+                session("local", "w1", "claude", "idle", "provider", T0),
+                session("local", "w2", "claude", "idle", "provider", T0),
+            ],
+            LIMIT_WITHOUT_RESET,
+        );
+        if settled {
+            rig.log.rows.lock().unwrap().push(ActionEntry {
+                id: 1,
+                incident_key: "recovery:quota:local:w1:g0".into(),
+                session_ref: Some(rig.refs[0].clone()),
+                kind: ActionKind::Finished,
+                summary: "Left it alone".into(),
+                basis: String::new(),
+                evidence: vec![EvidenceRef {
+                    kind: "session".into(),
+                    id: rig.refs[0].to_string(),
+                }],
+                undo: None,
+                live: false,
+                created_at_ms: T0,
+                updated_at_ms: T0,
+            });
+        }
+        let scheduler = RecoveryScheduler::new(RecoveryDeps {
+            fleet: rig.fleet.clone(),
+            control: rig.world.clone(),
+            rules: rig.rules.clone(),
+            log: rig.log.clone(),
+            classifier: Arc::new(SessionHealthClassifier),
+            clock: rig.clock.clone(),
+            pause: Arc::new(PersistedPause {
+                pool: pool.clone(),
+                alerts: Mutex::new(HashSet::new()),
+            }),
+            escalations: rig.cards.clone(),
+        });
+        rig.world.up.store(true, Ordering::SeqCst);
+        scheduler.tick().await;
+        rig.clock.0.fetch_add(10 * MIN, Ordering::SeqCst);
+        scheduler.tick().await;
+        let sent = usize::from(!settled);
+        assert_eq!(rig.world.sends_to(&rig.refs[0]), sent, "{settled}");
+        assert_eq!(rig.world.sends_to(&rig.refs[1]), 0, "no lane has it");
+    }
+}
+
+/// A resume that can never be sent after a limit reaches the owner, once.
+#[tokio::test]
+async fn a_limit_whose_resume_cannot_be_sent_asks_the_owner_once() {
+    let rig = rig(
+        vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
+        "",
+    );
+    rig.sched.tick().await;
+    rig.outbreak(LIMIT_WITHOUT_RESET);
+    rig.world.fail_send.store(true, Ordering::SeqCst);
+    rig.sched.tick().await;
+    for _ in 0..2 {
+        rig.step(10 * MIN).await;
+    }
+    assert!(rig.opened().is_empty());
+    for _ in 0..4 {
+        rig.step(10 * MIN).await;
+    }
+    assert_eq!(rig.opened().len(), 1);
+}
+
+/// While an outage lasts for one session, its row names only the sessions still in it.
+#[tokio::test]
+async fn an_open_outage_does_not_name_a_session_that_works_again() {
+    let rig = rig(four_claude_sessions(), "");
+    rig.sched.tick().await;
+    rig.outbreak(BAD_GATEWAY);
+    rig.sched.tick().await;
+    assert_eq!(rig.rows()[0].evidence.len(), 4);
+    // The probe works again, and nothing can be sent to the others.
+    rig.world.up.store(true, Ordering::SeqCst);
+    rig.step(MIN).await;
+    let sent: Vec<SessionRef> = rig
+        .refs
+        .iter()
+        .filter(|r| rig.world.sends_to(r) == 1)
+        .cloned()
+        .collect();
+    assert_eq!(sent.len(), 1, "one probe");
+    rig.world.fail_send.store(true, Ordering::SeqCst);
+    rig.step(MIN).await;
+    let rows = rig.rows();
+    assert!(rows[0].live);
+    assert_eq!(rows[0].evidence.len(), 3);
+    assert!(rows[0].evidence.iter().all(|e| e.id != sent[0].as_str()));
+}
+
+/// Two idle panes of one computer, as after a turn that ended in an error.
+fn two_idle_panes() -> Vec<FleetSession> {
+    ["s1", "s2"]
+        .into_iter()
+        .map(|id| FleetSession {
+            conversation_id: Some(format!("conversation-{id}")),
+            ..session("mac-2", id, "claude", "idle", "provider", T0)
+        })
+        .collect()
+}
+
+fn named(row: &ActionEntry) -> Vec<String> {
+    let sessions = row.evidence.iter().filter(|e| e.kind == "session");
+    sessions.map(|e| e.id.clone()).collect()
+}
+
+/// A pane that works again without a resume from recovery leaves the open outage at once, also
+/// when the incident was opened for it. It is a member again when it fails again, and the
+/// owner's "stop" does not reach it while it works.
+#[tokio::test]
+async fn a_pane_continued_by_the_owner_leaves_an_open_outage_at_once() {
+    let rig = rig(two_idle_panes(), BAD_GATEWAY);
+    rig.sched.tick().await;
+    rig.outbreak(BAD_GATEWAY);
+    rig.sched.tick().await;
+    let (s1, s2) = (rig.refs[0].clone(), rig.refs[1].clone());
+    assert_eq!(named(&rig.rows()[0]), [s1.to_string(), s2.to_string()]);
+    assert_eq!(rig.rows()[0].session_ref.as_ref(), Some(&s1));
+
+    rig.world.push(&s1, "carrying on with the task");
+    rig.step(1_000).await;
+    let row = rig.rows().remove(0);
+    assert!(row.live);
+    assert_eq!(named(&row), [s2.to_string()]);
+    assert_eq!(row.session_ref.as_ref(), Some(&s2));
+
+    // It stays out while it asks a question.
+    rig.world.unreadable.lock().unwrap().insert(s1.clone());
+    rig.step(1_000).await;
+    assert_eq!(named(&rig.rows()[0]), [s2.to_string()]);
+    rig.world.unreadable.lock().unwrap().clear();
+
+    rig.world.push(&s1, BAD_GATEWAY);
+    rig.step(1_000).await;
+    assert_eq!(rig.rows().len(), 1);
+    assert_eq!(named(&rig.rows()[0]), [s1.to_string(), s2.to_string()]);
+
+    rig.world.push(&s1, "carrying on with the task");
+    for _ in 0..120 {
+        if !rig.opened().is_empty() {
+            break;
+        }
+        rig.step(30_000).await;
+    }
+    let card = rig.opened().remove(0);
+    rig.sched
+        .answer_card(&card.prompt.prompt_id, 1)
+        .await
+        .unwrap();
+    let ops = rig.world.ops();
+    let stops: Vec<&String> = ops.iter().filter(|op| op.starts_with("stop ")).collect();
+    assert_eq!(stops, [&format!("stop {s2}")]);
+}
+
+/// A pane that cannot be resumed, because nothing can be sent to it or its provider stays down,
+/// keeps no other pane of the outage waiting.
+#[tokio::test]
+async fn a_probe_that_always_fails_does_not_block_the_other_panes() {
+    for sendable in [false, true] {
+        let rig = rig(two_idle_panes(), BAD_GATEWAY);
+        rig.sched.tick().await;
+        rig.outbreak(BAD_GATEWAY);
+        rig.sched.tick().await;
+        let (s1, s2) = (rig.refs[0].clone(), rig.refs[1].clone());
+        let failing = if sendable {
+            &rig.world.down
+        } else {
+            &rig.world.refuses
+        };
+        failing.lock().unwrap().insert(s1.clone());
+        rig.world.up.store(true, Ordering::SeqCst);
+        rig.step(MIN).await;
+        assert_eq!(rig.world.sends_to(&s1), usize::from(sendable));
+        assert_eq!(rig.world.sends_to(&s2), 0, "one probe at a time");
+        rig.step(1_000).await;
+        rig.step(2 * MIN).await;
+        assert_eq!(rig.world.sends_to(&s2), 1, "sendable: {sendable}");
+        rig.step(MIN).await;
+        let row = rig.rows().remove(0);
+        assert!(row.live, "sendable: {sendable}");
+        assert_eq!(named(&row), [s1.to_string()], "sendable: {sendable}");
+    }
 }
 
 /// A legacy goal lane an earlier version deferred until the supervisor's usage limit reset is

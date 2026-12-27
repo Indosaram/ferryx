@@ -1,5 +1,5 @@
 // The supervisor chat contract as the UI sees it: TypeScript mirrors of
-// crates/ferryx-hub/src/supervisor_chat/ops.rs (ChatOp, answers, outbox entry, chat events) and
+// crates/ferryx-hub-agent/src/supervisor_chat/ops.rs (ChatOp, answers, outbox entry, chat events) and
 // the hub types those answers carry. Frozen by plan task 1 (goat-supervisor-lease-chat-ui rev 4):
 // a change here is a contract amendment through the integrator, never a lane edit.
 
@@ -586,6 +586,14 @@ export function parseChatEvent(value: unknown): ChatEvent | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const kind = (value as { kind?: unknown }).kind;
   return typeof kind === "string" && CHAT_EVENT_KINDS.has(kind) ? (value as ChatEvent) : null;
+}
+
+/**
+ * Whether the event is a post of its own, such as a question shown again, that ends no turn. The
+ * host gives only such a post its own id as its request id.
+ */
+export function isStandalonePost(event: ChatEvent): boolean {
+  return event.kind === "turnAssistant" && event.requestId === event.turnId;
 }
 
 /** Whether an event may change what `threadId` shows: its own turn, a child folded under it, or

@@ -5,7 +5,7 @@
 //! passes its path in FERRYX_QA_BUMPED_DAEMON:
 //!   cargo build --manifest-path src-tauri/Cargo.toml --features qa-protocol-bump --target-dir <dir>
 //!   FERRYX_QA_BUMPED_DAEMON=<dir>/debug/ferryx[.exe] cargo test --manifest-path src-tauri/Cargo.toml \
-//!     --test daemon_update_pending_contract -- --ignored --test-threads=1
+//!     --test integration daemon_update_pending_contract:: -- --ignored --test-threads=1
 //! Without the variable the test is ignored, never silently passed.
 
 #[allow(unused_imports)]

@@ -15,7 +15,7 @@
 set -euo pipefail
 MODE="${1:-}"; [[ "$MODE" == mock || "$MODE" == real ]] || { sed -n 2,15p "$0"; exit 2; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CLI="${CLI:-/workspace/ferryx/src-tauri/target/debug/ferryx-cli}"
+CLI="${CLI:-/workspace/ferryx/target/debug/ferryx-cli}"
 ROOT="${ROOT:-/tmp/ferryx-slk}"
 PY="${PY:-/tmp/slackmock-venv/bin/python}"
 MOCK_PORT="${MOCK_PORT:-9801}"
