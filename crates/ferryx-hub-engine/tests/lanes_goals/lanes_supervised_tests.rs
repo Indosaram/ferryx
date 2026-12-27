@@ -2,7 +2,6 @@ use ferryx_hub_engine::goals::types::GoalMode;
 use ferryx_hub_engine::lanes::pause::pause;
 use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use ferryx_hub_engine::lanes::supervised::*;
-use serde_json::json;
 
 #[tokio::test]
 async fn live_lanes_carry_their_pane_goal_and_pause() {

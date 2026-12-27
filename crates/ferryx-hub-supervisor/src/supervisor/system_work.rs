@@ -432,7 +432,6 @@ pub async fn serve(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: St
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
-    use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     pub const OWNER: &str = "desktop:owner";
@@ -559,10 +558,10 @@ pub mod tests {
 
         use serde_json::json;
 
-        use super::super::*;
         use super::*;
         use crate::supervisor::admission::OperationClass;
         use crate::supervisor::fake_core_host;
+        use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
 
         /// The home channel routine events are reported to.
         fn home() -> String {

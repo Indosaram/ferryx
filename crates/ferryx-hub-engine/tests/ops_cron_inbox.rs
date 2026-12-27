@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_imports)]
-
 mod common;
 
 #[path = "ops_cron_inbox/control_tests.rs"]

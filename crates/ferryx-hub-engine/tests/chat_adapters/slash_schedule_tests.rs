@@ -1,16 +1,7 @@
+use ferryx_hub_engine::agent_control::AgentOp;
 use ferryx_hub_engine::agent_control::RecordingControl;
-use ferryx_hub_engine::agent_control::{AgentControl, AgentOp};
-use ferryx_hub_engine::chat::commands::{
-    help_text, parse_command, session_key, HuddleAction, ListAction, SessionsCommand, SlackCommand,
-    SlashInvocation,
-};
-use ferryx_hub_engine::chat::session::SessionKey;
+use ferryx_hub_engine::chat::commands::{HuddleAction, SlashInvocation};
 use ferryx_hub_engine::chat::slash::*;
-use ferryx_hub_engine::error::Result;
-use ferryx_hub_engine::lanes::kibitzer::ModelTurn;
-use ferryx_hub_engine::storage::now_rfc3339;
-use serde_json::Value;
-use sqlx::SqlitePool;
 
 fn invocation(command: &str, text: &str) -> SlashInvocation {
     SlashInvocation {

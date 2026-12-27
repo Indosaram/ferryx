@@ -29,7 +29,6 @@ use ferryx_hub_engine::supervisor::SupervisorRuntime;
 use ferryx_hub_engine::supervisor::{
     backlog, backlog_start, provision_owner, transition_goal, ChannelProvider,
 };
-use serde_json::json;
 
 const OWNER: &str = "qa-owner";
 /// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.

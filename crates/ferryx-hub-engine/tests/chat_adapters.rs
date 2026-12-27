@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_imports)]
-
 mod common;
 
 #[path = "chat_adapters/adapter_contract_tests.rs"]

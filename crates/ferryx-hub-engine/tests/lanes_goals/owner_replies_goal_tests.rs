@@ -1,8 +1,5 @@
 use ferryx_hub_engine::agent_control::RecordingControl;
-use ferryx_hub_engine::agent_control::{AgentControl, AgentOp};
-use ferryx_hub_engine::error::Result;
 use ferryx_hub_engine::lanes::owner_replies::*;
-use ferryx_hub_engine::lanes::state::reopen_unless_supervised;
 use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use ferryx_hub_engine::storage::now_rfc3339;
 use sqlx::SqlitePool;

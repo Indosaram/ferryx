@@ -7,7 +7,6 @@ use ferryx_hub_engine::judge::Judge;
 use ferryx_hub_engine::report_feedback::*;
 use ferryx_hub_engine::report_rules;
 use ferryx_hub_engine::report_rules::Effect;
-use serde_json::json;
 use sqlx::SqlitePool;
 
 const DM: &str = "D0OWNER";

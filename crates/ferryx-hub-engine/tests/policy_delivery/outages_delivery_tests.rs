@@ -1,8 +1,6 @@
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use ferryx_hub_engine::error::Result;
+use chrono::{DateTime, Duration, Utc};
 use ferryx_hub_engine::outages::*;
-use ferryx_hub_engine::storage::WriteTx;
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 /// The caller's side of an outage, as schedule.rs announces a cron outage: each notice is

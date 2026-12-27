@@ -275,11 +275,6 @@ async fn overlapping_timers_post_one_holding_line() {
     second.abort();
 }
 
-#[cfg(feature = "hub-slack")]
-fn thread() -> crate::chat::session::SessionKey {
-    crate::chat::session::SessionKey::new("slack", None::<String>, "C1", Some("T1"), "owner")
-}
-
 /// A turn of request `source` that can run again. Tests share the process-wide list of running
 /// requests, so each one names its own.
 async fn resumable(pool: &SqlitePool, source: &str) -> OpenRequest {

@@ -1,10 +1,8 @@
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::supervisor::activity::*;
 use ferryx_hub_engine::supervisor::panel_contract::ActionEntry;
 use ferryx_hub_engine::supervisor::panel_contract::ActionLog as _;
 use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
 use ferryx_hub_engine::supervisor::panel_contract::{ActionKind, EvidenceRef, UndoHandle};
-use serde_json::json;
 use sqlx::SqlitePool;
 
 fn entry(summary: &str, live: bool, at_ms: i64) -> ActionEntry {

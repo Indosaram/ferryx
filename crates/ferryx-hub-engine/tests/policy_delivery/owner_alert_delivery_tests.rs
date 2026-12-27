@@ -1,8 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
-use ferryx_hub_engine::chat::adapter::{adapter_for, adapters, default_home, imported_home};
-use ferryx_hub_engine::error::Result;
 use ferryx_hub_engine::owner_alert::*;
-use ferryx_hub_engine::storage::WriteTx;
 use sqlx::SqlitePool;
 
 /// A direct-chat KakaoTalk owner item decided at `at`, which arrived one hold earlier.
@@ -233,17 +230,4 @@ async fn a_retried_owner_alert_is_remembered_when_the_retry_posts_it() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "UOWNER");
     assert_eq!(rows[0].2, format!("{OBLIGATION_PREFIX}im-r"));
-}
-
-fn kakao(room_type: Option<&str>, snippet: &str) -> PendingAlert {
-    PendingAlert {
-        item_id: "kakao:3991252053365784577".into(),
-        source: "kakao".into(),
-        source_ref: "3991252053365784577".into(),
-        author: Some("Ada".into()),
-        title: Some("Room".into()),
-        snippet: snippet.into(),
-        room_type: room_type.map(str::to_owned),
-        ..Default::default()
-    }
 }

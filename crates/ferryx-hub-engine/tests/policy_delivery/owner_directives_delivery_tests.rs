@@ -1,14 +1,5 @@
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
-use ferryx_hub_engine::error::{HubError, Result};
-use ferryx_hub_engine::judge::{scrub_text, Judge, Purpose};
 use ferryx_hub_engine::owner_directives::*;
-use ferryx_hub_engine::storage::WriteTx;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::PathBuf;
 
 // The real 2026-10-29 agreement and the 2026-10-30 correction from the lead bot's memory.
 const AGREEMENTS: &str = "# Agreements\n\
@@ -37,15 +28,6 @@ async fn cron_prompt_contains_projection() {
     assert!(!prompt.contains("올리거나 보내지 마세요"));
     assert!(prompt.contains(ferryx_hub_engine::cron_exec::CRON_HINT));
     assert!(prompt.find(HEADER) < prompt.find("daily digest"));
-}
-
-fn directive(text: &str, date: NaiveDate) -> Directive {
-    Directive {
-        kind: DirectiveKind::Agreement,
-        date,
-        text: text.into(),
-        id: format!("agreement:{}", short_hash(text)),
-    }
 }
 
 /// A fresh directory for one test's login config, never the owner's real one.

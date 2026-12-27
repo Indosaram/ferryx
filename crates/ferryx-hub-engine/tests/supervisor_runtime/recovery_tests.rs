@@ -12,7 +12,6 @@ use ferryx_hub_core::error::{HubError, Result};
 use ferryx_hub_engine::supervisor::health::SessionHealthClassifier;
 use ferryx_hub_engine::supervisor::panel_contract::ActionLog;
 use ferryx_hub_engine::supervisor::panel_contract::Escalation;
-use ferryx_hub_engine::supervisor::panel_contract::HealthClassifier as _;
 use ferryx_hub_engine::supervisor::panel_contract::RuleStore;
 use ferryx_hub_engine::supervisor::panel_contract::SessionControl;
 use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
@@ -22,7 +21,6 @@ use ferryx_hub_engine::supervisor::panel_contract::{
 };
 use ferryx_hub_engine::supervisor::recovery::*;
 use ferryx_hub_engine::supervisor::session_tools::FleetSource;
-use serde_json::json;
 use std::sync::Arc;
 
 const T0: i64 = 1_800_000_000_000;

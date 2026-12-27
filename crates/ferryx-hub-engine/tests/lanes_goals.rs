@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_imports)]
-
 mod common;
 
 #[path = "lanes_goals/actions_contract_tests.rs"]

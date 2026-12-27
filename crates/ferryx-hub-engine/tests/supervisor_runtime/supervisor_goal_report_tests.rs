@@ -1,7 +1,6 @@
 use sqlx::SqlitePool;
 
 use ferryx_hub_core::storage::now_rfc3339;
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::goals::contract::RequirementSpec;
 use ferryx_hub_engine::goals::types::GoalMode;
 use ferryx_hub_engine::supervisor::admission::OperationClass;
@@ -12,8 +11,6 @@ use ferryx_hub_engine::supervisor::{
     admit_request_bound, bind_channel, bind_project_host, create_project, ensure_identity,
     transition_goal, AdmitRequest, AdmitTerms, ChannelAddress, ExecutionKind, ExecutionTarget,
 };
-use serde_json::json;
-use std::str::FromStr as _;
 
 const OWNER: &str = "slack:T1:U-owner";
 const HOST: &str = "host-a";

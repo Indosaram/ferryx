@@ -1,19 +1,7 @@
-use chrono::Utc;
-use ferryx_hub_engine::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
-use ferryx_hub_engine::error::{HubError, Result};
-use ferryx_hub_engine::running_bot::BotSlot;
-use ferryx_hub_engine::storage::now_rfc3339;
-use ferryx_hub_engine::supervisor::autonomy_rules::{self, Action, Decision};
-use ferryx_hub_engine::supervisor::delivery_report;
-use ferryx_hub_engine::supervisor::goal_delivery::{self, Mode};
-use ferryx_hub_engine::supervisor::orchestration::AgentHost;
 use ferryx_hub_engine::supervisor::owner_commands::*;
 use ferryx_hub_engine::supervisor::owner_decision;
-use ferryx_hub_engine::supervisor::run_queue::{RunQueue, RUN_UNCONFIRMED};
-use ferryx_hub_engine::supervisor::usage_limits::{self, Scope};
-use ferryx_hub_engine::supervisor::{RunState, SupervisorRuntime};
+use ferryx_hub_engine::supervisor::usage_limits::{self};
 use sqlx::SqlitePool;
-use std::sync::Arc;
 
 #[tokio::test]
 async fn stop_blocks_starts_and_stops_running_runs_until_resume() {

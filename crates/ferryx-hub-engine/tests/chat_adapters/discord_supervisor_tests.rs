@@ -1,6 +1,5 @@
 //! The Discord owner conversation: routing, the reply obligation on every path, and question
 //! binding by reply reference.
-use ferryx_hub_engine::supervisor::ChannelProvider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +9,6 @@ use sqlx::SqlitePool;
 
 use ferryx_hub_core::agent_control::{AgentOp, RecordingControl};
 use ferryx_hub_engine::chat::discord_supervisor::*;
-use ferryx_hub_engine::chat::owner_turn;
 use ferryx_hub_engine::chat::owner_turn::Conversation;
 use ferryx_hub_engine::chat::owner_turn::Engine;
 use ferryx_hub_engine::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION};

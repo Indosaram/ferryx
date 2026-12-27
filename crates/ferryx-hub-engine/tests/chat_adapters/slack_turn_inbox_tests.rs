@@ -1,17 +1,5 @@
-use ferryx_hub_engine::chat::intake::{intake, Incoming, Intake};
-use ferryx_hub_engine::chat::session::{SessionKey, SessionState};
+use ferryx_hub_engine::chat::session::SessionKey;
 use ferryx_hub_engine::chat::slack_turn::*;
-use ferryx_hub_engine::chat::turn_outcome::{self, TurnRequest};
-use ferryx_hub_engine::error::Result;
-use ferryx_hub_engine::running_bot::BotSlot;
-use ferryx_hub_engine::supervisor::core_agent::{self, AgentCore};
-use ferryx_hub_engine::supervisor::fake_core_host::{core_on, DataDir, FakeCoreHost};
-use ferryx_hub_engine::supervisor::obligations::OwnerLanguage;
-use ferryx_hub_engine::supervisor::restricted::{self, RestrictedTurn};
-use ferryx_hub_proto::harness::Unattendee;
-use serde_json::{json, Value};
-use sqlx::SqlitePool;
-use std::sync::{Arc, Mutex, OnceLock};
 
 #[tokio::test]
 async fn commitment_scope_and_event_identity_survive_the_ledger() {

@@ -1,10 +1,5 @@
-use ferryx_hub_engine::chat::adapter::{adapter_for, adapters, default_home};
-use ferryx_hub_engine::chat::router::ProfileRoute;
 use ferryx_hub_engine::config::*;
-use ferryx_hub_engine::error::{HubError, Result};
-use serde::Deserialize;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[test]
 fn slack_home_channel_takes_the_first_id_and_a_blank_override_keeps_the_file() {

@@ -1,15 +1,10 @@
 //! An owner request stays open until its answer is delivered on Slack.
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use ferryx_hub_engine::supervisor::obligations::*;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
-#[cfg(feature = "hub-slack")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{sleep_until, Instant};
 
 /// An in-memory pool whose acquire timeout cannot trip under load.
 async fn memory_pool_long_timeout() -> SqlitePool {

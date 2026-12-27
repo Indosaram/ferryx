@@ -1,7 +1,5 @@
 use ferryx_hub_engine::supervisor::setup::*;
-use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::Write as _;
 
 #[test]
 fn find_secret_field_rejects_secret_keys_and_allows_clean_state() {

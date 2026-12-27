@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_imports)]
-
 mod common;
 
 #[path = "supervisor_runtime/app_work_channel_tests.rs"]

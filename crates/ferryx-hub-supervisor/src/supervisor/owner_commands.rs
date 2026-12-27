@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use sqlx::SqlitePool;
-use tokio::sync::watch;
 
 use super::admission::ActorContext;
 use super::autonomy_rules::{self, Action, Decision};

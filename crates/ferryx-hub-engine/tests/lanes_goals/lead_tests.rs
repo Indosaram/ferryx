@@ -1,8 +1,5 @@
-use ferryx_hub_engine::chat::adapter::{adapter_for, default_home, ChannelAdapter};
-use ferryx_hub_engine::chat::session::SessionKey;
+use ferryx_hub_engine::chat::adapter::{adapter_for, default_home};
 use ferryx_hub_engine::lanes::lead::*;
-use ferryx_hub_engine::running_bot::BotSlot;
-use sqlx::SqlitePool;
 
 #[test]
 fn a_configured_lead_wins_and_an_owner_chat_leads_without_a_lookup() {

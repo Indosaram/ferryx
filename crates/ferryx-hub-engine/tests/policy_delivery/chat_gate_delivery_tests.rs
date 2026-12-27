@@ -1,14 +1,8 @@
 use ferryx_hub_engine::archive::sha256_hex;
-use ferryx_hub_engine::chat::adapter::{adapters, Secret};
 use ferryx_hub_engine::chat_gate::*;
 use ferryx_hub_engine::supervisor_home::SupervisorId;
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
-use tokio::sync::watch;
 
 struct TempHome(PathBuf);
 

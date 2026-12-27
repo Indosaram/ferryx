@@ -188,7 +188,7 @@ export const SECONDS = {
   "ferryx-hub": 110,
   "ferryx-hub-core": 45, "ferryx-hub-voice": 25, "ferryx-hub-sync": 25,
   "ferryx-hub-engine": 210, "ferryx-hub-engine-0": 90, "ferryx-hub-engine-1": 90, "ferryx-hub-engine-2": 90, "ferryx-hub-engine-3": 90,
-  "ferryx-hub-policy": 150, "ferryx-hub-lanes": 150, "ferryx-hub-supervisor": 200, "ferryx-hub-chat": 200, "ferryx-hub-ops": 150,
+  "ferryx-hub-policy": 15, "ferryx-hub-lanes": 25, "ferryx-hub-supervisor": 105, "ferryx-hub-chat": 120, "ferryx-hub-ops": 65,
   "ferryx-hub-checkpoint": 45, "ferryx-hub-agent": 75, "ferryx-hub-http": 50,
   "ferryx-rd": 320, "ferryx-core": 18, "fmt": 14, "policy": 10,
   "browser-engine-protocol": 9, "ferryx-agent-control-proto": 134, "ferryx-agent-detect": 32,

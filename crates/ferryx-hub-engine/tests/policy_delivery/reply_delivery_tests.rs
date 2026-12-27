@@ -1,10 +1,7 @@
 use ferryx_hub_engine::chat::reply::*;
-use ferryx_hub_engine::chat::router::{Outbound, PlatformRouter};
 use ferryx_hub_engine::chat::session::SessionKey;
-use ferryx_hub_engine::error::{PermanentRefusal, Result};
 use ferryx_hub_engine::storage::now_rfc3339;
 use sqlx::SqlitePool;
-use std::sync::Arc;
 
 /// A stand-in Slack Web API whose `chat.postMessage` reports its arrival, then waits for
 /// the test to release it, and answers ok or a failure.

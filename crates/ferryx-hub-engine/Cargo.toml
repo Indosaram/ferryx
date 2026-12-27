@@ -15,7 +15,7 @@ hub-voice = ["ferryx-hub-chat/hub-voice", "ferryx-hub-ops/hub-voice"]
 hub-telegram = ["ferryx-hub-chat/hub-telegram", "ferryx-hub-ops/hub-telegram"]
 hub-mcp-client = ["ferryx-hub-chat/hub-mcp-client", "ferryx-hub-ops/hub-mcp-client"]
 telegram-stub-api = ["ferryx-hub-chat/telegram-stub-api"]
-test-env-isolation = ["ferryx-hub-chat/test-env-isolation", "ferryx-hub-ops/test-env-isolation"]
+test-env-isolation = ["dep:ctor", "ferryx-hub-chat/test-env-isolation", "ferryx-hub-ops/test-env-isolation"]
 test-support = ["dep:ctor", "ferryx-hub-chat/test-support", "ferryx-hub-ops/test-support"]
 
 [dependencies]

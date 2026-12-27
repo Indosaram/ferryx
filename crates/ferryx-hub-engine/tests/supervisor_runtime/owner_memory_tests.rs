@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::supervisor::fault::SupervisorFault;
 use ferryx_hub_engine::supervisor::memory::IngestOutcome;
 use ferryx_hub_engine::supervisor::memory::MemoryRequestError;

@@ -1,7 +1,6 @@
 use ferryx_hub_engine::secretary::cli::*;
 use ferryx_hub_engine::secretary::store;
 use ferryx_hub_engine::secretary::tools;
-use serde_json::json;
 
 fn words(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_owned).collect()

@@ -3,7 +3,6 @@ use ferryx_hub_engine::goals::types::*;
 use ferryx_hub_proto::supervisor::OperationClass;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::json;
 use std::str::FromStr;
 
 fn assert_round_trip<T>(all: &[T], as_str: fn(T) -> &'static str)

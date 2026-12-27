@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_imports)]
-
 #[path = "policy_delivery/autonomy_delivery_tests.rs"]
 mod autonomy_delivery_tests;
 #[path = "policy_delivery/chat_gate_delivery_tests.rs"]

@@ -1,4 +1,3 @@
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::goals::contract::*;
 use ferryx_hub_engine::goals::types::GoalError;
 use ferryx_hub_engine::goals::types::GoalMode;

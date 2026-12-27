@@ -1,31 +1,11 @@
-use async_trait::async_trait;
-use ferryx_hub_engine::error::Result as HubResult;
-use ferryx_hub_engine::goals::contract::RequirementSpec;
-use ferryx_hub_engine::lanes::signals::DoneSignal;
-use ferryx_hub_engine::supervisor::admission::{
-    self, ActorContext, AdmissionError, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
-};
 use ferryx_hub_engine::supervisor::app_work::*;
-use ferryx_hub_engine::supervisor::discovery;
-use ferryx_hub_engine::supervisor::orchestration::PlanPart;
-use ferryx_hub_engine::supervisor::panel_contract::{
-    FleetSession, PendingPrompt, SessionControl, SessionRef,
-};
-use ferryx_hub_engine::supervisor::plan_parts::{self, PlanError};
+use ferryx_hub_engine::supervisor::goal_of;
 use ferryx_hub_engine::supervisor::scope::ConversationScope;
-use ferryx_hub_engine::supervisor::session_tools::FleetSource;
-use ferryx_hub_engine::supervisor::session_tools::SessionTools;
 use ferryx_hub_engine::supervisor::work_call::{
-    WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest, WorkerPreference,
+    WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
 };
 use ferryx_hub_engine::supervisor::{bind_project_host, create_project, ensure_identity};
-use ferryx_hub_engine::supervisor::{
-    goal_of, handover, identity_of, ownership, questions, request, AdmitRequest, BoundSession,
-    ChannelProvider, ExecutionKind, ExecutionTarget, SupervisorRuntime,
-};
-use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// A forwarded (quoted) Telegram message is someone else's words: it can not correct a goal.

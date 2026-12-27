@@ -1,12 +1,7 @@
-use chrono::{DateTime, Duration, Utc};
 use ferryx_hub_engine::error::Result as HubResult;
-use ferryx_hub_engine::judge::{parse_json_loose, Judge, Purpose};
-use ferryx_hub_engine::storage::WriteTx;
+use ferryx_hub_engine::judge::{Judge, Purpose};
 use ferryx_hub_engine::supervisor::lessons::*;
-use serde::Serialize;
-use sqlx::sqlite::SqliteRow;
-use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
-use uuid::Uuid;
+use sqlx::SqlitePool;
 
 const PROJECT: &str = "project-a";
 

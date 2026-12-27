@@ -28,7 +28,7 @@ pub fn install() {
 }
 
 /// A test binary has no `main` of its own to call [`install`], so linking this crate does it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-env-isolation"))]
 #[ctor::ctor]
 fn install_for_tests() {
     install();

@@ -9,7 +9,7 @@ use ferryx_hub_engine::supervisor::BoundSession;
 use ferryx_hub_engine::supervisor::RunState;
 use ferryx_hub_engine::supervisor::{
     bind_project_host, create_project, ensure_identity, execution_binding_of, goal_of,
-    transition_goal, ChannelProvider, ExecutionKind, ExecutionTarget,
+    transition_goal, ExecutionKind, ExecutionTarget,
 };
 
 const OWNER: &str = "slack:T1:U-owner";

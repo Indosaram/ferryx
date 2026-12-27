@@ -1,9 +1,5 @@
-use chrono::{DateTime, Utc};
-use ferryx_hub_engine::error::Result;
 use ferryx_hub_engine::storage;
-use ferryx_hub_engine::storage::now_rfc3339;
 use ferryx_hub_engine::supervisor::measurements::*;
-use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 
 async fn pool() -> SqlitePool {
