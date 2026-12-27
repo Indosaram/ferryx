@@ -1081,7 +1081,7 @@ impl Telegram {
                 if queued.request.recorded() {
                     Ok(Accepted::Turn(queued))
                 } else {
-                    super::intake::release(PLATFORM, &queued.message.chat, &id);
+                    super::intake::release(&self.pool, PLATFORM, &queued.message.chat, &id);
                     Ok(Accepted::Unstored)
                 }
             }
