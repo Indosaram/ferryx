@@ -155,8 +155,7 @@ fn a_network_error_without_a_session_is_unreachable() {
     let refused = AppError::Validation("denied".into());
     for (protocol, unreachable) in [("pop3", true), ("imap", false)] {
         let ctx = seeded(protocol);
-        let resolved =
-            resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, "acc1").unwrap();
+        let resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, "acc1").unwrap();
         let backend =
             crate::account::open_backend(crate::account::mailbox_config(&resolved)).unwrap();
         assert_eq!(is_unreachable(backend.as_ref(), &network), unreachable);
