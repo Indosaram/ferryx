@@ -1,4 +1,10 @@
     use ferryx_hub_engine::secretary::brief::*;
+    use chrono::DateTime;
+    use chrono::TimeDelta;
+    use chrono::Utc;
+    use async_trait::async_trait;
+    use chrono::TimeZone as _;
+    use ferryx_hub_engine::secretary::watch::Probe as _;
     use ferryx_hub_engine::secretary::watch::tests::FakeProbe;
 
     fn now() -> DateTime<Utc> {
@@ -57,7 +63,7 @@
             chrono_tz::Asia::Seoul,
         );
         assert!(none.contains("연결된 캘린더 없음"), "{none}");
-        let english = ferryx_hub_engine::locale::with(ferryx_hub_engine::locale::OwnerLocale::english_utc(), || {
+        let english = ferryx_hub_core::locale::with(ferryx_hub_core::locale::OwnerLocale::english_utc(), || {
             render(
                 BriefKind::Away {
                     since: now() - TimeDelta::minutes(200),
@@ -75,7 +81,7 @@
 
     #[tokio::test]
     async fn gathering_reads_goals_questions_cron_mail_and_prs() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let probe = FakeProbe::default();
         probe
             .reviews
@@ -131,7 +137,7 @@
         #[async_trait]
         impl ferryx_hub_engine::lanes::kibitzer::ModelTurn for Model {
             async fn complete(&self, _prompt: &str) -> Result<String> {
-                self.0.clone().map_err(ferryx_hub_engine::error::HubError::message)
+                self.0.clone().map_err(ferryx_hub_core::error::HubError::message)
             }
         }
         let phrase = |answer: std::result::Result<String, String>| async move {
@@ -150,7 +156,7 @@
 
     #[tokio::test]
     async fn the_brief_lists_todays_calendar_events() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let probe = FakeProbe::default();
         let registry = ferryx_hub_engine::secretary::tests_support::ics_registry(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:standup\r\nSUMMARY:Standup\r\nDTSTART:20261210T000000Z\r\nDTEND:20261210T003000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:tomorrow\r\nSUMMARY:Tomorrow\r\nDTSTART:20261211T000000Z\r\nDTEND:20261211T003000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",

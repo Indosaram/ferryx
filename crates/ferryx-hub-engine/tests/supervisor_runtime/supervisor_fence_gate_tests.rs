@@ -1,4 +1,10 @@
     use ferryx_hub_engine::supervisor::fence_gate::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use async_trait::async_trait;
 
     /// Answers pushes from a script keyed by host; counts them.
     struct Scripted {

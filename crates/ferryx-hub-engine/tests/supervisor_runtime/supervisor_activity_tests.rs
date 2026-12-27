@@ -1,4 +1,10 @@
     use ferryx_hub_engine::supervisor::activity::*;
+    use ferryx_hub_engine::supervisor::panel_contract::ActionEntry;
+    use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
+    use sqlx::SqlitePool;
+    use serde_json::json;
+    use ferryx_hub_engine::supervisor::panel_contract::ActionLog as _;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::supervisor::panel_contract::{ActionKind, EvidenceRef, UndoHandle};
 
     fn entry(summary: &str, live: bool, at_ms: i64) -> ActionEntry {
@@ -24,7 +30,7 @@
     }
 
     async fn log() -> (SqliteActionLog, SqlitePool) {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         (SqliteActionLog::new(pool.clone()), pool)
     }
 

@@ -942,6 +942,9 @@ impl WorkToolHandler for SupervisorChatWorkTools {
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 mod supervisor_chat_work_tools_tests {
     use std::borrow::Cow;
 

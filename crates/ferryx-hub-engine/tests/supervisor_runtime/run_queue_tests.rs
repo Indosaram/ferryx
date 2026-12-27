@@ -9,7 +9,18 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use ferryx_hub_engine::supervisor::run_queue::*;
-use ferryx_hub_engine::agent_control::{FixedLauncher, RecordingControl, LOCAL_HOST_ID};
+use ferryx_hub_engine::supervisor::orchestration::AgentHost;
+use ferryx_hub_engine::supervisor::changes::Change;
+use ferryx_hub_engine::supervisor::orchestration::HarnessInfo;
+use ferryx_hub_engine::supervisor::orchestration::RunEnd;
+use ferryx_hub_engine::supervisor::orchestration::RunEvent;
+use ferryx_hub_engine::supervisor::orchestration::RunRequest;
+use ferryx_hub_engine::supervisor::RunState;
+use ferryx_hub_engine::supervisor::SupervisorRuntime;
+use ferryx_hub_engine::supervisor::goal_of;
+use serde_json::json;
+use ferryx_hub_core::storage::WriteTx as _;
+use ferryx_hub_core::agent_control::{FixedLauncher, RecordingControl, LOCAL_HOST_ID};
 use ferryx_hub_engine::goals::contract::RequirementSpec;
 use ferryx_hub_engine::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
@@ -33,7 +44,7 @@ struct FakeHost {
 
 #[async_trait]
 impl AgentHost for FakeHost {
-    async fn harnesses(&self) -> ferryx_hub_engine::error::Result<Vec<HarnessInfo>> {
+    async fn harnesses(&self) -> ferryx_hub_core::error::Result<Vec<HarnessInfo>> {
         Ok(["alpha", "beta"]
             .into_iter()
             .map(|id| HarnessInfo {
@@ -45,12 +56,12 @@ impl AgentHost for FakeHost {
             })
             .collect())
     }
-    async fn run(&self, request: RunRequest) -> ferryx_hub_engine::error::Result<mpsc::Receiver<RunEvent>> {
+    async fn run(&self, request: RunRequest) -> ferryx_hub_core::error::Result<mpsc::Receiver<RunEvent>> {
         let (events, receiver) = mpsc::channel(8);
         let _ = self.runs.send((request, events));
         Ok(receiver)
     }
-    async fn steer(&self, _thread: &str, text: &str) -> ferryx_hub_engine::error::Result<()> {
+    async fn steer(&self, _thread: &str, text: &str) -> ferryx_hub_core::error::Result<()> {
         let _ = self.calls.send(format!("steer {text}"));
         Ok(())
     }
@@ -59,26 +70,26 @@ impl AgentHost for FakeHost {
         _thread: &str,
         _request_id: &str,
         answer: Value,
-    ) -> ferryx_hub_engine::error::Result<()> {
+    ) -> ferryx_hub_core::error::Result<()> {
         let _ = self.calls.send(format!("answer {answer}"));
         Ok(())
     }
-    async fn stop(&self, thread: &str) -> ferryx_hub_engine::error::Result<()> {
+    async fn stop(&self, thread: &str) -> ferryx_hub_core::error::Result<()> {
         self.stopped.lock().unwrap().push(thread.to_owned());
         let _ = self.calls.send(format!("stop {thread}"));
         Ok(())
     }
-    async fn close(&self, _thread: &str) -> ferryx_hub_engine::error::Result<()> {
+    async fn close(&self, _thread: &str) -> ferryx_hub_core::error::Result<()> {
         Ok(())
     }
     async fn account_env(
         &self,
         _harness: &str,
         account: &str,
-    ) -> ferryx_hub_engine::error::Result<Vec<(String, String)>> {
+    ) -> ferryx_hub_core::error::Result<Vec<(String, String)>> {
         match account {
             "work" => Ok(vec![("AGENT_HOME".into(), "/homes/work".into())]),
-            other => Err(ferryx_hub_engine::error::HubError::config(format!(
+            other => Err(ferryx_hub_core::error::HubError::config(format!(
                 "no account {other}"
             ))),
         }
@@ -96,7 +107,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     provision_owner(
         &pool,
         OWNER,
@@ -589,21 +600,21 @@ async fn a_correction_restarts_a_run_that_cannot_be_steered() {
 struct PairedLauncher(tokio::sync::Barrier);
 
 #[async_trait]
-impl ferryx_hub_engine::agent_control::TaskLauncher for PairedLauncher {
-    async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> ferryx_hub_engine::error::Result<String> {
+impl ferryx_hub_core::agent_control::TaskLauncher for PairedLauncher {
+    async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> ferryx_hub_core::error::Result<String> {
         unreachable!("a supervisor goal launches an agent pane")
     }
 
     async fn launch_agent_pane(
         &self,
         _cwd: &str,
-    ) -> ferryx_hub_engine::error::Result<ferryx_hub_engine::agent_control::LaunchedAgent> {
+    ) -> ferryx_hub_core::error::Result<ferryx_hub_core::agent_control::LaunchedAgent> {
         let session = if self.0.wait().await.is_leader() {
             "pane-a"
         } else {
             "pane-b"
         };
-        Ok(ferryx_hub_engine::agent_control::LaunchedAgent {
+        Ok(ferryx_hub_core::agent_control::LaunchedAgent {
             agent: "fixed".into(),
             session_id: session.into(),
             hold: None,
@@ -716,17 +727,4 @@ async fn stopping_everything_never_treats_a_run_thread_as_a_pane() {
         matches!(outcome.failed.as_slice(), [why] if why.starts_with("run ")),
         "{outcome:?}"
     );
-}
-
-#[test]
-fn write_scopes_overlap_by_path_prefix() {
-    let scope = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
-    assert!(scopes_overlap(&scope(&["src/"]), &scope(&["./src/a.rs"])));
-    assert!(scopes_overlap(
-        &scope(&["ui/src/**"]),
-        &scope(&["ui\\src\\lib"])
-    ));
-    assert!(scopes_overlap(&scope(&["."]), &scope(&["docs"])));
-    assert!(!scopes_overlap(&scope(&["src/a"]), &scope(&["src/ab"])));
-    assert!(!scopes_overlap(&scope(&[]), &scope(&["src"])));
 }

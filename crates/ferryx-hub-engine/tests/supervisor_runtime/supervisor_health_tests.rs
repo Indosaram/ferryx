@@ -1,5 +1,12 @@
-    use ferryx_hub_engine::supervisor::health::ferryx_hub_engine::supervisor::health::panel_contract::{default_rules, PendingPrompt, PromptOrigin, SessionRef};
+    use ferryx_hub_engine::supervisor::panel_contract::{default_rules, PendingPrompt, PromptOrigin, SessionRef};
     use ferryx_hub_engine::supervisor::health::*;
+    use ferryx_hub_engine::supervisor::panel_contract::FleetSession;
+    use ferryx_hub_engine::supervisor::panel_contract::HealthKind;
+    use ferryx_hub_engine::supervisor::panel_contract::RuleKind;
+    use ferryx_hub_engine::supervisor::panel_contract::TypedReading;
+    use ferryx_hub_engine::supervisor::panel_contract::Unsupervised;
+    use serde_json::json;
+    use ferryx_hub_engine::supervisor::panel_contract::HealthClassifier as _;
 
     /// 2023-11-14 22:13:20 UTC.
     const NOW: i64 = 1_700_000_000_000;

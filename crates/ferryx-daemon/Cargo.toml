@@ -239,8 +239,3 @@ required-features = ["test-support"]
 name = "daemon_paired_supervisor"
 path = "tests/daemon_paired_supervisor/main.rs"
 required-features = ["test-support"]
-
-[[test]]
-name = "daemon_server_session"
-path = "tests/daemon_server_session/main.rs"
-required-features = ["test-support"]

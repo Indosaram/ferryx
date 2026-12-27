@@ -20,7 +20,7 @@
 
     #[tokio::test]
     async fn a_status_post_is_stored_once_and_can_be_marked_sent() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert!(enqueue(
             &pool,
             "gate",

@@ -1,5 +1,9 @@
     use ferryx_hub_engine::supervisor::adapters::*;
-    use ferryx_hub_engine::agent_control::RecordingControl;
+    use ferryx_hub_core::agent_control::AgentOp;
+    use std::sync::Arc;
+    use sqlx::SqlitePool;
+    use ferryx_hub_core::agent_control::AgentControl as _;
+    use ferryx_hub_core::agent_control::RecordingControl;
     use serde_json::json;
 
     use ferryx_hub_engine::supervisor::panel_contract::{SessionControl, SessionRef};
@@ -10,7 +14,7 @@
     }
 
     async fn owned_pool() -> SqlitePool {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         ferryx_hub_engine::supervisor::provision_owner(
             &pool,
             "slack:T1:U-owner",
@@ -68,7 +72,7 @@
 
     #[tokio::test]
     async fn without_a_single_supervisor_owner_nothing_is_sent() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let recording = Arc::new(RecordingControl::default());
         let guarded = SupervisorAgentControl::new(recording.clone(), Vec::new(), pool.clone());
         assert!(guarded.execute(None, AgentOp::List).await.is_err());

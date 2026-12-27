@@ -1,7 +1,6 @@
 //! The backend's terminal layer. Core PTY/hub logic lives in `ferryx-terminal`, runtime orchestration
 //! in `ferryx-terminal-runtime`, and the daemon-coupled `TerminalService` wrapper / QA liveness
-//! harness in `ferryx-daemon`. This module re-exports the complete `terminal::*` surface and keeps
-//! the staying `remote_status_key` and `screen_mirror_grid_tests` suites.
+//! harness in `ferryx-daemon`. This module re-exports the complete `terminal::*` surface.
 
 #[cfg(feature = "local-split-qa")]
 pub use ferryx_daemon::terminal::{qa_liveness, run_exact_pid_probe};

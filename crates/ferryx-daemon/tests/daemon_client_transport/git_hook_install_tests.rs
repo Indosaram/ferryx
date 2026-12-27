@@ -1,4 +1,7 @@
-#[cfg(test)]
+use std::path::{Path, PathBuf};
+use ferryx_daemon::daemon::git_hook_install::*;
+use ferryx_scope::ssh::git_hook_stage;
+
 mod tests {
     use super::git_hook_stage::{
         is_ferryx_hook, quote_executable_for, CLIENT_HOOKS, SCRIPT_MARKER,
@@ -88,7 +91,7 @@ mod tests {
 }
 
 /// End-to-end checks against real temporary repositories and the system `git` and `/bin/sh`.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 mod repo_tests {
     use super::*;
     use std::io::Write as _;

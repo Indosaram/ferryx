@@ -71,6 +71,8 @@ pub mod sidebar_snapshot;
 pub mod split_journal;
 pub mod supervisor;
 pub mod tunnel_dispatch;
+#[cfg(all(test, unix))]
+mod tunnel_dispatch_tests;
 #[cfg(feature = "hub")]
 pub use ferryx_hub_runtime::daemon::supervisor_lease_role;
 #[cfg(feature = "hub")]
@@ -80,8 +82,12 @@ pub mod supervisor_linux;
 pub mod supervisor_windows;
 pub mod update_pending;
 pub use ferryx_remote_gateway::daemon::workspace_service;
+#[cfg(test)]
+pub mod recovery_consistency_tests;
 pub mod supervisor_peer;
 pub mod supervisor_peer_win;
+#[cfg(all(test, unix))]
+pub mod tunnel_forwarding;
 
 pub use ferryx_remote_gateway::machine_backend::MachineServices;
 

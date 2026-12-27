@@ -1,4 +1,5 @@
-use super::*;
+use std::collections::BTreeMap;
+use ferryx_daemon::daemon::handover_transaction::*;
 
 fn sample_transaction(client_id: &str, fingerprint: &str) -> HandoverTransaction {
     let pty_session = SessionInventoryEntry::pty("pty-sess-1");

@@ -72,6 +72,19 @@ mod test_descriptor_limit {
     static RAISE_ON_START: extern "C" fn() = raise_on_start;
 }
 
+// The names the suites resolve through `super::*`, `super::screen_mirror` and `crate::`.
+use ferryx_remote_gateway::agent_control::pending_input::*;
+
+mod scoped_contracts {
+    pub use ferryx_foundation::scoped_contracts::*;
+}
+mod screen_mirror {
+    pub use ferryx_terminal::screen_mirror::ScreenMirror;
+}
+mod remote {
+    pub use ferryx_reference_chat::{mirror, protocol};
+}
+
 #[path = "agent_pending_input/pending_input_tests.rs"]
 mod pending_input_tests;
 #[path = "agent_pending_input/screen_mirror_grid_tests.rs"]

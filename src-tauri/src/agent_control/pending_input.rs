@@ -1,4 +1,3 @@
-//! Re-export of [`ferryx_remote_gateway::agent_control::pending_input`] plus the durable
-//! `MachineOperationJournal` integration test suite.
+//! Re-export of [`ferryx_remote_gateway::agent_control::pending_input`].
 
 pub use ferryx_remote_gateway::agent_control::pending_input::*;

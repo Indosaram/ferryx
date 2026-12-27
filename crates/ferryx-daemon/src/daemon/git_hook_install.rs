@@ -21,4 +21,3 @@ pub fn git_hooks_dir(data_dir: &Path) -> PathBuf {
 pub fn install_git_hooks(dir: &Path, exe: &Path) -> std::io::Result<usize> {
     git_hook_stage::stage_git_hooks(dir, &exe.to_string_lossy(), cfg!(windows))
 }
-

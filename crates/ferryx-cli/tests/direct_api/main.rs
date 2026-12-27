@@ -14,7 +14,7 @@ mod hermetic_home {
             .elapsed()
             .map_or(0, |elapsed| elapsed.as_nanos());
         let home = std::env::temp_dir().join(format!(
-            "ferryx-test-home-{}-{started}",
+            "ferryx-cli-test-home-{}-{started}",
             std::process::id()
         ));
         let _ = std::fs::create_dir(&home);
@@ -74,28 +74,48 @@ mod test_descriptor_limit {
     static RAISE_ON_START: extern "C" fn() = raise_on_start;
 }
 
+// The crate-root names the suites resolve through `crate::` and `super::*`.
 pub mod remote {
-    pub use ferryx_remote_direct as direct_api;
-    pub use ferryx_remote_direct::lease as direct_lease;
-    pub use ferryx_remote_direct::autotrust as direct_autotrust;
-    pub use ferryx_remote_core::{attach_crypto, attach_identity, auth};
-    pub use ferryx_remote_gateway::*;
+    pub use ferryx_daemon::remote::*;
 }
 pub mod account {
-    pub use ferryx_account::*;
+    pub use ferryx_account::peer_record;
+    pub use ferryx_remote_core::{billing, enroll_client};
+}
+pub mod cli {
+    pub use ferryx_cli::cli::direct;
 }
 pub mod terminal {
-    pub use ferryx_terminal::*;
-    pub use ferryx_terminal_runtime::*;
+    pub use ferryx_daemon::terminal::service::TerminalService;
 }
 pub mod worktree {
-    pub use ferryx_worktree::*;
+    pub use ferryx_worktree::WorkspaceRegistry;
 }
 pub mod paired_host {
-    pub use ferryx_paired_host::*;
+    pub use ferryx_paired_host::{
+        direct, direct_connect, direct_metrics, direct_route, direct_trust, direct_wire,
+    };
 }
-pub use ferryx_remote_direct::*;
+
+use crate::paired_host::direct::{generate_ephemeral_cert, DirectConnectionAnswer, NatClass};
+use crate::paired_host::direct_connect::{DIRECT_CAPACITY_CODE, DIRECT_SYMMETRIC_NAT_CODE};
+use crate::paired_host::direct_metrics::{DirectFailureReason, DirectSide};
+use crate::paired_host::direct_trust::{trusted_key, DirectTrustStore};
+use crate::paired_host::direct_wire::{
+    DirectAnswerEnvelope, DirectAnswerEnvelopeV2, DirectAnswerV2, DirectOfferEnvelope,
+    DirectOfferEnvelopeV2, DIRECT_NAT_CLASS_CAPABILITY, DIRECT_OFFER_V2_CAPABILITY,
+    MAX_DIRECT_BODY_BYTES,
+};
+use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+use crate::remote::direct_api::*;
+use crate::remote::server::machine_error;
+use crate::remote::state::RemoteGatewayState;
+use axum::http::{header, HeaderMap, StatusCode};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use ferryx_remote_core::direct_lease::{HostLeaseState, HostLeaseWiring};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 mod direct_api_tests;
-mod direct_lease_tests;
-mod direct_autotrust_tests;

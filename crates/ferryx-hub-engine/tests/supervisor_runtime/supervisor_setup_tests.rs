@@ -1,4 +1,7 @@
     use ferryx_hub_engine::supervisor::setup::*;
+    use std::collections::BTreeMap;
+    use serde_json::json;
+    use std::io::Write as _;
 
     #[test]
     fn find_secret_field_rejects_secret_keys_and_allows_clean_state() {
@@ -136,7 +139,7 @@
             STOP_AFTER_ENV_KEY.to_owned(),
             "configure_channel".to_owned(),
         )]);
-        ferryx_hub_engine::hub_env::with_fallback(env, async {
+        ferryx_hub_core::hub_env::with_fallback(env, async {
             assert!(stop_after_hook_matches("configure_channel"));
             assert!(!stop_after_hook_matches("provision_db"));
             assert!(!stop_after_hook_matches(""));

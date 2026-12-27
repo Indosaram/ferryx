@@ -8,8 +8,6 @@ mod adapter_contract_tests;
 mod discord_supervisor_tests;
 #[path = "chat_adapters/id_literal_tests.rs"]
 mod id_literal_tests;
-#[path = "chat_adapters/slack_supervisor_tests.rs"]
-mod slack_supervisor_tests;
 #[path = "chat_adapters/chat_adapter_tests.rs"]
 mod chat_adapter_tests;
 #[path = "chat_adapters/chat_approval_tests.rs"]

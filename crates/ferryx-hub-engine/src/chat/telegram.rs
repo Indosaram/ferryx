@@ -1319,11 +1319,11 @@ impl Api {
         }
         // A test of this crate talks to its own stand-in or to nothing: never to Telegram with
         // a token the machine happens to have.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             None
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             Some(Self {
                 base: "https://api.telegram.org".to_owned(),

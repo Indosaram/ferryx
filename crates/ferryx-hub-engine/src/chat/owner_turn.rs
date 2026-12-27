@@ -643,7 +643,7 @@ async fn keep_typing(messenger: &dyn ChannelAdapter, chat: &str) -> Infallible {
 /// Where the files of owner messages are saved: `attachments` in the running bot's workspace.
 fn files_dir() -> PathBuf {
     // Tests keep out of the user's workspace.
-    let root = if cfg!(test) {
+    let root = if cfg!(any(test, feature = "test-support")) {
         None
     } else {
         crate::hub_env::workspace_root()

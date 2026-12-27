@@ -92,7 +92,7 @@
 
     #[tokio::test]
     async fn purging_an_account_removes_its_items_and_decisions_only() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let now = Utc::now().to_rfc3339();
         for (id, source, source_ref) in [
             ("mail:a:1", "mail", "a:1"),
@@ -163,7 +163,7 @@
     /// for triage, which applies his rule.
     #[tokio::test]
     async fn collected_security_mail_is_an_owner_item_and_a_newsletter_is_fyi() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let rules = ferryx_hub_engine::inbox_prefilter::PrefilterRules::default();
         let notification = Some("notification");
         let muted = "Muted Vendor <billing@vendor.example>";
@@ -223,8 +223,8 @@
     /// transport delivered it.
     #[tokio::test]
     async fn a_vendor_reply_is_recorded_surfaced_only_after_its_alert_was_delivered() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
-        let now = ferryx_hub_engine::storage::now_rfc3339();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
+        let now = ferryx_hub_core::storage::now_rfc3339();
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, raw_hash, collected_at)
              VALUES('mail:acc:v1', 'mail', 'acc:v1', 'Vendor <sales@vendor.example>', 'Re: purchase order', 'we can ship', ?, 'h', ?)",

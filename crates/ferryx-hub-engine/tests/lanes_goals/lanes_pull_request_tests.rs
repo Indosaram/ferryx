@@ -1,4 +1,6 @@
     use ferryx_hub_engine::lanes::pull_request::*;
+    use std::collections::HashMap;
+    use sqlx::SqlitePool;
     use ferryx_hub_engine::lanes::state::insert_lane;
 
     fn pr(lane_key: &str, state: &str) -> LanePullRequest {
@@ -24,14 +26,14 @@
 
     #[tokio::test]
     async fn a_lane_without_a_link_has_none() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "ledger").await;
         assert_eq!(for_lane(&pool, "ledger").await.unwrap(), None);
     }
 
     #[tokio::test]
     async fn a_recorded_pull_request_reads_back() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "ledger").await;
         record(&pool, &pr("ledger", "open")).await.unwrap();
         let linked = for_lane(&pool, "ledger").await.unwrap().unwrap();
@@ -43,7 +45,7 @@
     /// The done-when for T7: a merge performed outside Ferryx flips the link on one record.
     #[tokio::test]
     async fn one_record_flips_a_merged_pull_request() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "ledger").await;
         record(&pool, &pr("ledger", "open")).await.unwrap();
         record(&pool, &pr("ledger", "merged")).await.unwrap();
@@ -54,7 +56,7 @@
 
     #[tokio::test]
     async fn an_unknown_state_and_a_bad_key_are_refused() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "ledger").await;
         assert!(record(&pool, &pr("ledger", "draft")).await.is_err());
         assert!(record(&pool, &pr("Ledger!", "open")).await.is_err());
@@ -67,7 +69,7 @@
     /// answers `true`, the third re-stamps `observed_at`, and both assertions below break.
     #[tokio::test]
     async fn re_recording_identical_state_writes_nothing() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "ledger").await;
         let first = pr("ledger", "open");
         assert!(
@@ -101,7 +103,7 @@
     /// A push or a CI result is stored and reported as a change, but is not a new PR state.
     #[tokio::test]
     async fn a_new_head_or_check_state_is_stored_without_restamping_the_state() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "ledger").await;
         let first = pr("ledger", "open");
         record(&pool, &first).await.unwrap();
@@ -127,7 +129,7 @@
     /// `linked_by_row` would both answer `None` for rows that do carry a linked PR.
     #[tokio::test]
     async fn a_row_finds_its_lanes_pull_request_by_slug_and_by_path() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(
             &pool,
             "ledger",

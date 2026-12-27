@@ -1,4 +1,10 @@
     use ferryx_hub_engine::lanes::ask::*;
+    use ferryx_hub_engine::lanes::evidence::RemoteVerifier;
+    use ferryx_hub_engine::lanes::evidence::ReportError;
+    use ferryx_hub_engine::lanes::evidence::ReportInput;
+    use ferryx_hub_engine::lanes::evidence::ReportKind;
+    use ferryx_hub_engine::lanes::evidence::Reporter;
+    use ferryx_hub_engine::lanes::evidence;
     use ferryx_hub_engine::lanes::evidence::Receipt;
     use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 
@@ -19,7 +25,7 @@
 
     #[tokio::test]
     async fn a_typed_ask_is_open_until_the_next_report() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "l1", "L1", "lead", "/tmp", "done")
             .await
             .unwrap();
@@ -65,7 +71,7 @@
 
     #[tokio::test]
     async fn only_the_lane_worker_can_ask() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "l1", "L1", "lead", "/tmp", "done")
             .await
             .unwrap();

@@ -1,4 +1,6 @@
     use ferryx_hub_engine::report_rules::*;
+    use sqlx::SqlitePool;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::inbox::{classify_pending, Class};
     use chrono::{DateTime, TimeDelta, Utc};
 
@@ -53,7 +55,7 @@
 
     #[tokio::test]
     async fn a_mute_rule_skips_the_judge() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let scope = scope_from_alert("mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None);
         let rule = record(&pool, &scope, Effect::Mute, "이건 이제 그만 보내", None)
             .await
@@ -76,7 +78,7 @@
 
     #[tokio::test]
     async fn send_kind_supersedes_mute() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let scope = scope_from_alert("mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None);
         let mute = record(&pool, &scope, Effect::Mute, "그만 보내", Some("m1"))
             .await
@@ -104,13 +106,13 @@
         let muted = confirmation_ko(&mute, None);
         assert!(muted.contains("보내지 않습니다. 다시 받으시려면 '이건 다시 보내'라고 해 주세요."));
         assert!(!muted.contains("이전 규칙"));
-        ferryx_hub_engine::locale::with(ferryx_hub_engine::locale::OwnerLocale::english_utc(), || {
+        ferryx_hub_core::locale::with(ferryx_hub_core::locale::OwnerLocale::english_utc(), || {
             let text = confirmation_ko(&send, Some(&closed[0]));
             assert!(text.starts_with("From now on I'll send mail alerts from gitlab@mg.gitlab.com matching 'gitlab.com sign-in from new location' right away."), "{text}");
             assert!(text.contains("This replaces the earlier rule for mail alerts"));
             let muted = confirmation_ko(&mute, None);
             assert!(muted.starts_with("I won't send mail alerts"), "{muted}");
-            assert!(!muted.chars().any(ferryx_hub_engine::locale::is_hangul));
+            assert!(!muted.chars().any(ferryx_hub_core::locale::is_hangul));
         });
         assert!(close(&pool, &send.id).await.unwrap());
         assert!(!close(&pool, &send.id).await.unwrap());
@@ -120,7 +122,7 @@
     #[tokio::test]
     async fn distinct_subject_rules_survive_and_latest_matching_scope_wins() {
         use ferryx_hub_engine::report_gate::{queue, Decision, Report, Salience};
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let login = scope_from_alert("mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None);
         let expiry = scope_from_alert("mail", Some(GITLAB), Some("Token expires"), None);
         record(&pool, &login, Effect::Mute, "stop login", None)
@@ -216,7 +218,7 @@
 
     #[tokio::test]
     async fn once_objection_stores_no_rule() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert!(is_task_only("이번만: 그만 보내"));
         assert!(is_task_only("once: stop sending this"));
         assert!(!is_task_only("이건 이제 그만 보내"));
@@ -249,7 +251,7 @@
 
     #[tokio::test]
     async fn incident_2026_10_30() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let judge = ferryx_hub_engine::judge::Judge::forced("owner_must_act");
         let at = Utc::now() - TimeDelta::minutes(10);
         let google = ("Google <no-reply@accounts.google.com>", "Security alert");

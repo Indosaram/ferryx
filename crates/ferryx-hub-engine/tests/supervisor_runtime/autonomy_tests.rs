@@ -4,6 +4,26 @@
 use std::sync::Mutex;
 
 use ferryx_hub_engine::supervisor::autonomy::*;
+use ferryx_hub_engine::supervisor::panel_contract::ActionEntry;
+use ferryx_hub_engine::supervisor::panel_contract::ActionKind;
+use ferryx_hub_engine::supervisor::answer_history::AnswerHistory;
+use std::sync::Arc;
+use ferryx_hub_engine::supervisor::panel_contract::Escalation;
+use ferryx_hub_engine::supervisor::panel_contract::EvidenceRef;
+use ferryx_hub_engine::supervisor::panel_contract::FleetSession;
+use ferryx_hub_engine::supervisor::panel_contract::PendingPrompt;
+use ferryx_hub_engine::supervisor::recovery::RecoveryEscalations;
+use ferryx_hub_engine::supervisor::panel_contract::SessionControl;
+use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
+use sqlx::SqlitePool;
+use ferryx_hub_engine::supervisor::panel_contract::StandingRule;
+use ferryx_hub_engine::supervisor::undo::UndoError;
+use async_trait::async_trait;
+use ferryx_hub_engine::supervisor::panel_contract::ActionLog as _;
+use ferryx_hub_engine::supervisor::panel_contract::RuleStore as _;
+use ferryx_hub_engine::supervisor::undo::ActionUndo as _;
+use ferryx_hub_engine::fleet::EscalationSource as _;
+use ferryx_hub_engine::supervisor::session_tools::AnswerGate as _;
 use ferryx_hub_engine::supervisor::prompt_judge::{JudgeVerdict, PromptJudge};
 use ferryx_hub_engine::supervisor::session_tools::{FleetSource, SessionTools};
 use ferryx_hub_engine::supervisor::work_call::{parse_work_call, WorkToolCall};
@@ -48,7 +68,7 @@ impl SessionControl for Control {
         option_index: usize,
     ) -> Result<Option<String>> {
         if *self.fail.lock().unwrap() {
-            return Err(ferryx_hub_engine::error::HubError::message("the pane moved"));
+            return Err(ferryx_hub_core::error::HubError::message("the pane moved"));
         }
         self.calls
             .lock()
@@ -169,7 +189,7 @@ impl PromptJudge for FakeJudge {
         self.asked.lock().unwrap().push(prompt.to_owned());
         match &*self.reply.lock().unwrap() {
             Ok(verdict) => Ok(verdict.clone()),
-            Err(message) => Err(ferryx_hub_engine::error::HubError::message(message.clone())),
+            Err(message) => Err(ferryx_hub_core::error::HubError::message(message.clone())),
         }
     }
 }
@@ -198,7 +218,7 @@ impl Health {
 }
 
 async fn fixture() -> Fixture {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let control = Arc::new(Control::default());
     let frames = Arc::new(Frames::default());
     let autonomy = Autonomy::open(pool.clone(), control.clone(), frames.clone())
@@ -214,7 +234,7 @@ async fn fixture() -> Fixture {
 
 /// A fixture whose gate has the fake engine behind it, at the health `health` says.
 async fn judged(judge: Arc<FakeJudge>, health: Arc<Health>) -> Fixture {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let control = Arc::new(Control::default());
     let frames = Arc::new(Frames::default());
     let autonomy = Autonomy::open_with_health(

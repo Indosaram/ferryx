@@ -1,4 +1,6 @@
     use ferryx_hub_engine::supervisor::project_memory::*;
+    use sqlx::SqlitePool;
+    use serde_json::json;
     use ferryx_hub_engine::supervisor::{create_project, ensure_identity};
 
     const OWNER: &str = "desktop:owner";
@@ -13,7 +15,7 @@
     }
 
     async fn fixture() -> Fixture {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
         let x = create_project(&pool, &identity.supervisor_id, "x", REPO_X)
             .await

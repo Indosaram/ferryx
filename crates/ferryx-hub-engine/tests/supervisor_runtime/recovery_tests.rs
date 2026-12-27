@@ -8,7 +8,17 @@ use std::sync::Mutex;
 use sqlx::SqlitePool;
 
 use ferryx_hub_engine::supervisor::recovery::*;
-use ferryx_hub_engine::error::{HubError, Result};
+use ferryx_hub_engine::supervisor::panel_contract::ActionLog;
+use std::sync::Arc;
+use ferryx_hub_engine::supervisor::panel_contract::Escalation;
+use ferryx_hub_engine::supervisor::session_tools::FleetSource;
+use ferryx_hub_engine::supervisor::panel_contract::RuleStore;
+use ferryx_hub_engine::supervisor::panel_contract::SessionControl;
+use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
+use serde_json::json;
+use async_trait::async_trait;
+use ferryx_hub_engine::supervisor::panel_contract::HealthClassifier as _;
+use ferryx_hub_core::error::{HubError, Result};
 use ferryx_hub_engine::supervisor::health::SessionHealthClassifier;
 use ferryx_hub_engine::supervisor::panel_contract::{
     default_rules, ActionEntry, ActionKind, FleetSession, HealthKind, RuleKind, StandingRule,
@@ -1381,7 +1391,7 @@ async fn a_vanished_session_is_never_reported_as_resumed() {
 
 #[tokio::test]
 async fn recovery_and_wakes_never_continue_a_held_lane() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     ferryx_hub_engine::lanes::state::insert_lane(&pool, "held-lane", "Held", "lead-a", "/tmp", "done")
         .await
         .unwrap();

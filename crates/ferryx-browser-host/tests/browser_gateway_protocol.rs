@@ -74,5 +74,7 @@ mod test_descriptor_limit {
     static RAISE_ON_START: extern "C" fn() = raise_on_start;
 }
 
+#[path = "browser_gateway_protocol/browser_protocol_tests.rs"]
 mod browser_protocol_tests;
+#[path = "browser_gateway_protocol/browser_security_tests.rs"]
 mod browser_security_tests;

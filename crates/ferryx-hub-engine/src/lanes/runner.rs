@@ -8,8 +8,6 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 use super::guard::{GuardThresholds, HostLoad};
-#[cfg(test)]
-use super::guard::{BUILD_LANES_FULL, MAX_BUILD_LANES_KEY};
 use super::settle::{SettleTarget, Settler};
 use super::settle_stop::AgentControlStopper;
 use super::state::{self, set_host, transition, LaneStatus};

@@ -2,13 +2,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ferryx_hub_engine::lanes::*;
+use ferryx_hub_engine::lanes::settle_driver::*;
+use std::sync::Arc;
+use chrono::DateTime;
+use std::time::Duration;
+use tokio::sync::Notify;
+use ferryx_hub_engine::lanes::settle_stop::SessionStopper;
+use sqlx::SqlitePool;
+use chrono::Utc;
+use ferryx_hub_engine::lanes::settle_close::close_intent;
 use ferryx_hub_engine::lanes::settle::{claim_done, ClaimRequest};
 use ferryx_hub_engine::lanes::settle_close::record_close_intent;
 use ferryx_hub_engine::lanes::state::{insert_lane, status_of, transition, LaneStatus};
 
 fn git(root: &Path, args: &[&str]) {
-    let output = ferryx_hub_engine::child_env::std_command("git")
+    let output = ferryx_hub_core::child_env::std_command("git")
         .args([
             "-c",
             "user.name=qa",
@@ -58,7 +66,7 @@ async fn working_lane(pool: &SqlitePool, key: &str, cwd: &Path) {
 #[tokio::test]
 async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     // Given a claimed lane that has no supervisor_goals row, so no wake is ever scheduled for it
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let root = repo();
     working_lane(&pool, "lane-a", &root).await;
     // The driver's clock follows tokio's clock, so the frozen advance below moves both.
@@ -121,7 +129,7 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
 /// bounded rescan still finds it.
 #[tokio::test]
 async fn a_claim_recorded_through_another_runtime_is_found_by_the_rescan() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let root = repo();
     working_lane(&pool, "lane-a", &root).await;
     let start = tokio::time::Instant::now();
@@ -170,7 +178,7 @@ async fn a_claim_recorded_through_another_runtime_is_found_by_the_rescan() {
 #[tokio::test]
 async fn a_crash_after_a_goal_commit_resumes_a_working_lane_to_verified_done() {
     // Given a lane still Working whose close intent was committed (completion.rs crashed)
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let root = repo();
     working_lane(&pool, "lane-a", &root).await;
     record_close_intent(&pool, "lane-a", "goal converged", Utc::now())
@@ -213,7 +221,7 @@ impl SessionStopper for Recorder {
 #[tokio::test]
 async fn closing_stops_the_session_after_the_intent_and_before_the_worktree_goes() {
     // Given a Working lane with a session and a registered, clean worktree
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let root = repo();
     working_lane(&pool, "lane-a", &root).await;
     ferryx_hub_engine::lanes::state::set_pane(&pool, "lane-a", "pane-9")

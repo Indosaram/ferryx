@@ -1,4 +1,7 @@
-use ferryx_hub_engine::lanes::*;
+use ferryx_hub_engine::lanes::dispatch::*;
+use ferryx_hub_engine::chat::session::SessionKey;
+use sqlx::SqlitePool;
+use ferryx_hub_core::storage::WriteTx as _;
 
 struct Fixture {
     pool: SqlitePool,
@@ -9,7 +12,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         Self {
-            pool: ferryx_hub_engine::storage::memory().await.unwrap(),
+            pool: ferryx_hub_core::storage::memory().await.unwrap(),
             lead: SessionKey::new("slack", None::<String>, "DQA", None::<String>, "UOWNER")
                 .with_bot_id("UBOT")
                 .storage_key(),

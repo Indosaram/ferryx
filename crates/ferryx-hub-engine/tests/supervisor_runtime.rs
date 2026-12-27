@@ -2,12 +2,8 @@
 
 mod common;
 
-#[path = "supervisor_runtime/app_work_tests.rs"]
-mod app_work_tests;
 #[path = "supervisor_runtime/autonomy_tests.rs"]
 mod autonomy_tests;
-#[path = "supervisor_runtime/obligations_tests.rs"]
-mod obligations_tests;
 #[path = "supervisor_runtime/owner_memory_tests.rs"]
 mod owner_memory_tests;
 #[path = "supervisor_runtime/plan_parts_tests.rs"]
@@ -39,11 +35,9 @@ mod supervisor_ownership_tests;
 #[path = "supervisor_runtime/supervisor_panel_contract_tests.rs"]
 mod supervisor_panel_contract_tests;
 #[path = "supervisor_runtime/supervisor_project_memory_tests.rs"]
-mod supervisor_project_memory_tests;
+mod project_items_tests;
 #[path = "supervisor_runtime/supervisor_prompt_judge_tests.rs"]
 mod supervisor_prompt_judge_tests;
-#[path = "supervisor_runtime/supervisor_recovery_scheduler_tests.rs"]
-mod supervisor_recovery_scheduler_tests;
 #[path = "supervisor_runtime/supervisor_reference_docs_tests.rs"]
 mod supervisor_reference_docs_tests;
 #[path = "supervisor_runtime/supervisor_role_health_tests.rs"]

@@ -196,7 +196,7 @@ elif [ "$bf_mode" = pure-rust ] || [ "$bf_mode" = vt-rust ]; then
     else
       echo "== farm-test ghostty-vt=checkout (building/checking via Zig 0.17.0)"
       ensure_zig 0.17.0
-      [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --depth 1 src-tauri/vendor/ghostty
+      checkout_ghostty
       if ! ghostty_vt_cached_entry >/dev/null 2>&1; then
         bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
       fi
@@ -242,8 +242,7 @@ else
     echo "== farm-test ghostty-vt=cached ($FERRYX_GHOSTTY_VT_PREFIX)"
   else
     ensure_zig 0.17.0
-    # Checkout ONLY src-tauri/vendor/ghostty (never macOS-only drivers/macos/third_party/libASPL).
-    [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --depth 1 src-tauri/vendor/ghostty
+    checkout_ghostty
     if _ghostty_entry=$(ghostty_vt_cached_entry); then
       echo "== farm-test ghostty-vt=cached-dir ($_ghostty_entry)"
     else

@@ -6,16 +6,12 @@ mod common;
 mod actions_contract_tests;
 #[path = "lanes_goals/dispatch_regressions.rs"]
 mod dispatch_regressions;
-#[path = "lanes_goals/oversight_tests.rs"]
-mod oversight_tests;
 #[path = "lanes_goals/settle_driver_tests.rs"]
 mod settle_driver_tests;
 #[path = "lanes_goals/settle_tests.rs"]
 mod settle_tests;
 #[path = "lanes_goals/worktree_tests.rs"]
 mod worktree_tests;
-#[path = "lanes_goals/sessions_live_tests.rs"]
-mod sessions_live_tests;
 #[path = "lanes_goals/goals_assess_tests.rs"]
 mod goals_assess_tests;
 #[path = "lanes_goals/goals_contract_tests.rs"]

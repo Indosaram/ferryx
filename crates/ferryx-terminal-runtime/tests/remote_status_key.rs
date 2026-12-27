@@ -72,9 +72,9 @@ mod test_descriptor_limit {
     static RAISE_ON_START: extern "C" fn() = raise_on_start;
 }
 
-use ferryx_terminal_types::remote::{
-    RemoteConnectionState, RemoteCursor, RemoteFailure, RemoteFailureKind, RemoteReplayGap,
-    RemoteSessionDetails,
+use ferryx_daemon_client::ssh::bridge::RemoteCursor;
+use ferryx_terminal_runtime::remote::{
+    RemoteConnectionState, RemoteFailure, RemoteFailureKind, RemoteReplayGap, RemoteSessionDetails,
 };
 use ferryx_terminal_types::remote_status_key::{RemoteStatusDedup, RemoteStatusKey};
 

@@ -1,4 +1,5 @@
     use ferryx_hub_engine::supervisor::prompt_judge::*;
+    use ferryx_hub_engine::supervisor::core_agent::SupervisorCore as _;
 
     #[test]
     fn a_verdict_is_one_strict_json_object() {

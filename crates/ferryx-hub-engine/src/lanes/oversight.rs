@@ -24,6 +24,9 @@ pub use tick::{
     PaneEffects,
 };
 
+#[cfg(test)]
+mod tests;
+
 const MINUTE_MS: i64 = 60_000;
 /// Quiet minutes of the first and second reminder.
 pub const REMINDER_MINUTES: [i64; 2] = [10, 20];

@@ -1,4 +1,6 @@
     use ferryx_hub_engine::secretary::cli::*;
+    use ferryx_hub_engine::secretary::store;
+    use serde_json::json;
     use ferryx_hub_engine::secretary::tools;
 
     fn words(text: &str) -> Vec<String> {
@@ -36,12 +38,12 @@
 
     #[tokio::test]
     async fn settings_jobs_cancel_and_decline_run_on_the_store() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let shown = run(&pool, Command::Settings(words("--away off")), no_calendar)
             .await
             .unwrap();
         assert!(shown.contains("\"awayEnabled\": false"), "{shown}");
-        assert!(!ferryx_hub_engine::secretary::cli::ferryx_hub_engine::secretary::cli::settings(&pool).await.away_enabled);
+        assert!(!ferryx_hub_engine::secretary::store::settings(&pool).await.away_enabled);
         assert_eq!(
             run(&pool, Command::Jobs { all: false }, no_calendar)
                 .await

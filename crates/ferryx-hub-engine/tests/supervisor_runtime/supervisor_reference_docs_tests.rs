@@ -20,7 +20,7 @@
 
     #[tokio::test]
     async fn an_unchanged_doc_is_not_rewritten_and_a_changed_one_is() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let first = [
             doc("agents/a1/repo/notes/x.md", "x", "one"),
             doc("agents/a1/repo/notes/y.md", "y", "two"),
@@ -61,7 +61,7 @@
 
     #[tokio::test]
     async fn search_ranks_by_shared_tokens_and_drops_rows_sharing_none() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let docs = [
             doc(
                 "agents/a1/repo/notes/ferryx/build-host.md",

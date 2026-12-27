@@ -1,9 +1,10 @@
     use ferryx_hub_engine::lanes::pause::*;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::lanes::state::{insert_lane, transition, LaneStatus};
 
     #[tokio::test]
     async fn a_paused_lane_keeps_its_status_and_reopen_keeps_the_hold() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let rt = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
         insert_lane(&pool, "ledger", "Ledger", "lead", "/tmp", "file marker")
             .await

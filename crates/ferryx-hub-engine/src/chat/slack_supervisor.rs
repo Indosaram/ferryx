@@ -52,3 +52,5 @@ pub struct LaneMessage {
     language: crate::supervisor::obligations::OwnerLanguage,
 }
 
+#[cfg(test)]
+mod tests;

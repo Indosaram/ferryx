@@ -1,5 +1,12 @@
     use ferryx_hub_engine::supervisor::session_control::*;
-    use ferryx_hub_engine::agent_control::RecordingControl;
+    use ferryx_hub_core::agent_control::AgentOp;
+    use std::sync::Arc;
+    use ferryx_hub_engine::supervisor::panel_contract::SessionRef;
+    use serde_json::json;
+    use async_trait::async_trait;
+    use ferryx_hub_engine::supervisor::panel_contract::SessionControl as _;
+    use ferryx_hub_core::agent_control::AgentControl as _;
+    use ferryx_hub_core::agent_control::RecordingControl;
 
     fn session() -> SessionRef {
         SessionRef::new("mac", "s1")

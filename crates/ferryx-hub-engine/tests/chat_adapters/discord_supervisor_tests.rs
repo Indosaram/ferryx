@@ -8,7 +8,14 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 use ferryx_hub_engine::chat::discord_supervisor::*;
-use ferryx_hub_engine::agent_control::{AgentOp, RecordingControl};
+use ferryx_hub_engine::chat::owner_turn::Conversation;
+use ferryx_hub_engine::supervisor::scope::ConversationScope;
+use ferryx_hub_engine::chat::owner_turn::Engine;
+use ferryx_hub_engine::chat::router::Inbound;
+use ferryx_hub_engine::supervisor::obligations::OwnerLanguage;
+use ferryx_hub_engine::chat::session::SessionKey;
+use ferryx_hub_engine::chat::owner_turn;
+use ferryx_hub_core::agent_control::{AgentOp, RecordingControl};
 use ferryx_hub_engine::chat::owner_turn::ENGINE_UNAVAILABLE_NOTICE;
 use ferryx_hub_engine::chat::router::{Outbound, ProfileRouter};
 use ferryx_hub_engine::supervisor::app_work::QuestionAnswer;
@@ -23,7 +30,7 @@ struct Posted(Mutex<Vec<(String, String)>>);
 
 #[async_trait]
 impl Outbound for Posted {
-    async fn send(&self, session: &SessionKey, text: &str) -> ferryx_hub_engine::error::Result<()> {
+    async fn send(&self, session: &SessionKey, text: &str) -> ferryx_hub_core::error::Result<()> {
         self.0
             .lock()
             .unwrap()

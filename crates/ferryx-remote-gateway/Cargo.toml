@@ -117,6 +117,8 @@ windows-sys = { version = "0.59", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# The test binaries' pre-main home isolation calls libc::atexit on every platform.
+libc = "0.2"
 ferryx-account = { path = "../ferryx-account", features = ["test-support"] }
 ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
 ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-support"] }

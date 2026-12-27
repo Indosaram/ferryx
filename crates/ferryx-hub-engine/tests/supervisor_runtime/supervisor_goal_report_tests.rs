@@ -1,6 +1,12 @@
     use sqlx::SqlitePool;
 
     use ferryx_hub_engine::supervisor::goal_report::*;
+    use ferryx_hub_engine::supervisor::ChannelProvider;
+    use ferryx_hub_engine::supervisor::RunState;
+    use ferryx_hub_core::storage::now_rfc3339;
+    use serde_json::json;
+    use std::str::FromStr as _;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::goals::contract::RequirementSpec;
     use ferryx_hub_engine::goals::types::GoalMode;
     use ferryx_hub_engine::supervisor::admission::OperationClass;
@@ -21,7 +27,7 @@
     }
 
     async fn fixture() -> Fixture {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
         let project = create_project(
             &pool,
@@ -186,7 +192,7 @@
         let goal_id = fx
             .goal(fx.request(ChannelProvider::SLACK, Some(binding.binding_id.clone())))
             .await;
-        let goal = ferryx_hub_engine::supervisor::goal_report::ferryx_hub_engine::supervisor::goal_report::goal_of(&fx.pool, &goal_id)
+        let goal = ferryx_hub_engine::supervisor::goal_of(&fx.pool, &goal_id)
             .await
             .unwrap()
             .unwrap();
@@ -236,7 +242,7 @@
                 &self,
                 session: &ferryx_hub_engine::chat::session::SessionKey,
                 text: &str,
-            ) -> ferryx_hub_engine::error::Result<()> {
+            ) -> ferryx_hub_core::error::Result<()> {
                 self.0
                     .lock()
                     .unwrap()

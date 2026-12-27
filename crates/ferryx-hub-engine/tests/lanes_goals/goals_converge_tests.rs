@@ -5,6 +5,13 @@
     use sqlx::SqlitePool;
 
     use ferryx_hub_engine::goals::converge::*;
+    use ferryx_hub_engine::goals::contract::Contract;
+    use ferryx_hub_engine::goals::evidence::EvidenceBundle;
+    use ferryx_hub_engine::goals::evidence::EvidenceItem;
+    use ferryx_hub_engine::goals::types::EvidenceSource;
+    use ferryx_hub_engine::goals::types::GoalError;
+    use ferryx_hub_engine::judge::Judge;
+    use serde_json::json;
     use ferryx_hub_engine::goals::contract::Requirement;
     use ferryx_hub_engine::goals::evidence::CLAIM_REF;
     use ferryx_hub_engine::goals::types::{GoalMode, RequirementStatus};
@@ -20,14 +27,14 @@
 
     #[async_trait]
     impl ModelTurn for ScriptedModel {
-        async fn complete(&self, prompt: &str) -> ferryx_hub_engine::error::Result<String> {
+        async fn complete(&self, prompt: &str) -> ferryx_hub_core::error::Result<String> {
             self.prompts.lock().unwrap().push(prompt.to_owned());
             self.replies
                 .lock()
                 .unwrap()
                 .pop_front()
                 .flatten()
-                .ok_or_else(|| ferryx_hub_engine::error::HubError::message("offline"))
+                .ok_or_else(|| ferryx_hub_core::error::HubError::message("offline"))
         }
     }
 
@@ -39,7 +46,7 @@
 
     impl Harness {
         async fn new(replies: Vec<Option<String>>) -> Self {
-            let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+            let pool = ferryx_hub_core::storage::memory().await.unwrap();
             let prompts = Arc::new(Mutex::new(Vec::new()));
             let model = ScriptedModel {
                 replies: Mutex::new(replies.into()),

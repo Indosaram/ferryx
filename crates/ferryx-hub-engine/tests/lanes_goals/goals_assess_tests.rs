@@ -5,7 +5,16 @@
     use sqlx::SqlitePool;
 
     use ferryx_hub_engine::goals::assess::*;
-    use ferryx_hub_engine::error::{HubError, Result};
+    use ferryx_hub_engine::goals::types::Assessment;
+    use ferryx_hub_engine::goals::contract::Contract;
+    use ferryx_hub_engine::goals::types::Decision;
+    use ferryx_hub_engine::goals::evidence::EvidenceBundle;
+    use ferryx_hub_engine::goals::types::GoalError;
+    use ferryx_hub_engine::judge::Judge;
+    use ferryx_hub_engine::goals::turns::Turn;
+    use ferryx_hub_engine::goals::prompts::gap_assess_prompt;
+    use ferryx_hub_engine::goals::prompts::retry_prompt;
+    use ferryx_hub_core::error::{HubError, Result};
     use ferryx_hub_engine::goals::contract::Requirement;
     use ferryx_hub_engine::goals::evidence::{EvidenceItem, CLAIM_REF};
     use ferryx_hub_engine::goals::prompts::OWNERSHIP_TAG;
@@ -113,7 +122,7 @@
     const VALID_CONTINUE: &str = r#"{"gaps":[{"id":"g1","kind":"work","requirement_ids":["r2"],"summary":"docs missing"}],"decision":{"decision":"continue","instruction":"update the README flag section","gap_ids":["g1"],"expected_change":"README mentions --long-flag","verification":"git:dirty"}}"#;
 
     async fn judge_with(model: Arc<ScriptedModel>) -> (Judge, SqlitePool) {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let judge = Judge::bare().with_pool(pool.clone()).with_fallback(model);
         (judge, pool)
     }
@@ -203,7 +212,7 @@
 
     #[tokio::test]
     async fn no_fallback_model_is_judge_unavailable() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let judge = Judge::bare().with_pool(pool.clone());
         let result = assess(&judge, &contract(), &evidence(), &turns()).await;
         assert!(matches!(result, Err(GoalError::JudgeUnavailable)));
@@ -213,7 +222,7 @@
     #[tokio::test]
     async fn a_spent_fallback_cap_is_judge_unavailable() {
         let model = ScriptedModel::new(&[VALID_CONTINUE]);
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let judge = Judge::bare()
             .with_pool(pool.clone())
             .with_fallback(model.clone())
@@ -374,7 +383,7 @@
         let (prefix_one, _) = ferryx_hub_engine::usage::split_prompt(&one).unwrap();
         let (prefix_other, _) = ferryx_hub_engine::usage::split_prompt(&other).unwrap();
         assert_eq!(prefix_one, prefix_other);
-        assert_eq!(prefix_one, ferryx_hub_engine::goals::assess::ferryx_hub_engine::goals::assess::prompts::gap_assess_prefix());
+        assert_eq!(prefix_one, ferryx_hub_engine::goals::prompts::gap_assess_prefix());
         assert!(one.starts_with("<ferryx-review-ownership>"));
         // A retry keeps the prefix: it appends to the delta.
         let retry = retry_prompt(&one, "bad json");

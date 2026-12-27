@@ -1,9 +1,14 @@
     use ferryx_hub_engine::supervisor::rules::*;
+    use ferryx_hub_engine::supervisor::panel_contract::StandingRule;
+    use ferryx_hub_engine::supervisor::panel_contract::default_rules;
+    use serde_json::json;
+    use ferryx_hub_engine::supervisor::panel_contract::RuleStore as _;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::supervisor::panel_contract::{RuleKind, RuleScope};
 
     #[tokio::test]
     async fn defaults_are_present_on_an_empty_database_and_seeded_once() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let store = SqliteRuleStore::open(pool.clone(), 5_000).await.unwrap();
         let again = SqliteRuleStore::open(pool, 9_000).await.unwrap();
 
@@ -27,7 +32,7 @@
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("hub.sqlite");
 
-        let pool = ferryx_hub_engine::storage::connect(&path).await.unwrap();
+        let pool = ferryx_hub_core::storage::connect(&path).await.unwrap();
         let store = SqliteRuleStore::open(pool.clone(), 1_000).await.unwrap();
         let added = store
             .upsert(StandingRule {
@@ -47,7 +52,7 @@
         let before = store.list().await.unwrap();
         pool.close().await;
 
-        let reopened = ferryx_hub_engine::storage::connect(&path).await.unwrap();
+        let reopened = ferryx_hub_core::storage::connect(&path).await.unwrap();
         let store = SqliteRuleStore::open(reopened, 3_000).await.unwrap();
         assert_eq!(store.list().await.unwrap(), before);
         assert!(before.contains(&added));
@@ -56,7 +61,7 @@
 
     #[tokio::test]
     async fn upsert_with_an_existing_id_replaces_that_rule() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let store = SqliteRuleStore::open(pool, 1_000).await.unwrap();
         let mut first = store.list().await.unwrap().remove(0);
         first.params = serde_json::json!({"backoffSecs": [30], "thenEverySecs": 30});

@@ -1,4 +1,9 @@
     use ferryx_hub_engine::lanes::view::*;
+    use ferryx_hub_engine::supervisor::ChannelProvider;
+    use ferryx_hub_engine::supervisor::DispatchState;
+    use ferryx_hub_engine::lanes::state::LaneStatus;
+    use ferryx_hub_engine::supervisor::RunState;
+    use sqlx::SqlitePool;
 
     #[test]
     fn the_sql_ended_list_is_the_ended_predicate() {
@@ -78,7 +83,7 @@
 
     #[tokio::test]
     async fn a_view_reads_the_lane_goal_request_and_dispatch_as_one_lifecycle() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let (lane_key, goal_id, request_id) = admitted_lane(&pool).await;
 
         let by_key = view(&pool, &lane_key).await.unwrap().unwrap();
@@ -110,9 +115,9 @@
 
     #[tokio::test]
     async fn the_view_prefers_the_dispatch_in_flight_over_history() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let (lane_key, _goal_id, first) = admitted_lane(&pool).await;
-        let at = ferryx_hub_engine::storage::now_rfc3339();
+        let at = ferryx_hub_core::storage::now_rfc3339();
         sqlx::query(
             "UPDATE supervisor_dispatches
                 SET state = 'started', run_id = 'run-1', provider_session_id = 'session-1',

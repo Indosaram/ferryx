@@ -1,4 +1,8 @@
     use ferryx_hub_engine::supervisor::lane_launch::*;
+    use ferryx_hub_core::agent_control::LaneLaunch;
+    use ferryx_hub_core::agent_control::OwnedWorktree;
+    use std::path::Path;
+    use serde_json::json;
 
     fn lane(path: &str, repo: &str, registered: bool) -> LaneLaunch {
         LaneLaunch {

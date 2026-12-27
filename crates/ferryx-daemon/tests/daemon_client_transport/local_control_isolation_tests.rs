@@ -1,4 +1,11 @@
-use super::*;
+use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonRequest};
+use ferryx_foundation::ipc_error::IpcErrorCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
+use tokio::sync::Mutex;
+use ferryx_daemon::daemon::client::*;
 
 #[cfg(unix)]
 fn stream_pair() -> (DaemonStream, DaemonStream) {
@@ -562,14 +569,14 @@ async fn remote_generation_fence_rejects_unversioned_write_and_preserves_local_s
                 let details = ferryx_daemon::terminal::remote::RemoteSessionDetails {
                     descriptor: ferryx_daemon::terminal::remote::RemoteSessionDescriptor {
                         backend_session_id: id.to_string(),
-                        target: ferryx_daemon::scoped_contracts::TargetRef {
+                        target: ferryx_foundation::scoped_contracts::TargetRef {
                             host_id: "test-host".to_string(),
                             owner_id: "test-owner".to_string(),
-                            epoch: ferryx_daemon::scoped_contracts::Epoch(42),
+                            epoch: ferryx_foundation::scoped_contracts::Epoch(42),
                             backend_session_id: "remote-target-id".to_string(),
                         },
                         config: ferryx_daemon::terminal::remote::RemoteSessionConfig {
-                            host: ferryx_daemon::ssh::SshHost {
+                            host: ferryx_ssh::SshHost {
                                 os: None,
                                 id: "test-host".to_string(),
                                 label: "test-host".to_string(),
@@ -578,21 +585,21 @@ async fn remote_generation_fence_rejects_unversioned_write_and_preserves_local_s
                                 port: None,
                                 identity_file: None,
                                 jump_host: None,
-                                source: ferryx_daemon::ssh::SshHostSource::Config,
-                                auth_method: ferryx_daemon::ssh::SshAuthMethod::Agent,
+                                source: ferryx_ssh::SshHostSource::Config,
+                                auth_method: ferryx_ssh::SshAuthMethod::Agent,
                                 disabled: None,
                                 shell: None,
                             },
-                            environment: ferryx_daemon::ssh::runtime::RemoteEnvironment {
+                            environment: ferryx_ssh::runtime::RemoteEnvironment {
                                 os: None,
-                                platform: ferryx_daemon::ssh::runtime::RemotePlatform::Posix,
-                                executor: ferryx_daemon::ssh::runtime::RemoteExecutor::Sh,
+                                platform: ferryx_ssh::runtime::RemotePlatform::Posix,
+                                executor: ferryx_ssh::runtime::RemoteExecutor::Sh,
                                 version: "test".to_string(),
                                 home: "/home".to_string(),
                                 temp: "/tmp".to_string(),
                                 git: true,
                             },
-                            helper: ferryx_daemon::ssh::helper_setup::HelperLocation {
+                            helper: ferryx_ssh::helper_setup::HelperLocation {
                                 executable: "/bin/helper".to_string(),
                                 root: "/tmp".to_string(),
                             },
@@ -602,7 +609,7 @@ async fn remote_generation_fence_rejects_unversioned_write_and_preserves_local_s
                             agent_identity: None,
                         },
                         client_request_id: "req-123".to_string(),
-                        remote_cursor: ferryx_daemon::ssh::bridge::RemoteCursor(0),
+                        remote_cursor: ferryx_ssh::bridge::RemoteCursor(0),
                         cols: 100,
                         rows: 30,
                     },

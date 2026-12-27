@@ -21,7 +21,7 @@ const OWNER: &str = "slack:T1:U-owner";
 const BODY: &str = "Fix the parser, the docs and the icon.";
 
 async fn owner_pool() -> SqlitePool {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let identity = ensure_identity(&pool, OWNER).await.unwrap();
     let project = create_project(
         &pool,

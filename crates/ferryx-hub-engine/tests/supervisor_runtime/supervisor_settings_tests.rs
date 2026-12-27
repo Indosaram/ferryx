@@ -1,4 +1,5 @@
     use ferryx_hub_engine::supervisor::settings::*;
+    use std::path::Path;
 
     #[test]
     fn omo_home_wins_and_the_fallback_is_dot_omo_under_home() {
@@ -18,7 +19,7 @@
 
     #[tokio::test]
     async fn a_fresh_hub_has_everything_off() {
-        let pool = ferryx_hub_engine::storage::memory().await.expect("hub db");
+        let pool = ferryx_hub_core::storage::memory().await.expect("hub db");
         let settings = load(&pool).await.unwrap();
         assert!(!settings.enabled);
         assert!(!settings.remove_all, "RemoveAll defaults off");
@@ -27,7 +28,7 @@
 
     #[tokio::test]
     async fn enablement_holds_only_for_the_owner_home_that_set_it() {
-        let pool = ferryx_hub_engine::storage::memory().await.expect("hub db");
+        let pool = ferryx_hub_core::storage::memory().await.expect("hub db");
         set_enabled(&pool, true, "/home/a/.omo").await.unwrap();
         assert!(is_enabled(&pool, Some("/home/a/.omo")).await.unwrap());
         assert!(
@@ -44,7 +45,7 @@
 
     #[tokio::test]
     async fn enabling_leaves_remove_all_off_and_the_settings_persist() {
-        let pool = ferryx_hub_engine::storage::memory().await.expect("hub db");
+        let pool = ferryx_hub_core::storage::memory().await.expect("hub db");
         let saved = set_enabled(&pool, true, "/home/a/.omo").await.unwrap();
         assert!(saved.enabled && !saved.remove_all);
         assert_eq!(load(&pool).await.unwrap(), saved);
@@ -58,7 +59,7 @@
 
     #[tokio::test]
     async fn missing_assistant_settings_take_the_defaults() {
-        let pool = ferryx_hub_engine::storage::memory().await.expect("hub db");
+        let pool = ferryx_hub_core::storage::memory().await.expect("hub db");
         let stored = r#"{"enabled":true,"removeAll":false,"ownerHome":"/home/a/.omo"}"#;
         sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?1, ?2)")
             .bind(SETTINGS_KEY)
@@ -95,7 +96,7 @@
 
     #[tokio::test]
     async fn invalid_brief_times_are_refused() {
-        let pool = ferryx_hub_engine::storage::memory().await.expect("hub db");
+        let pool = ferryx_hub_core::storage::memory().await.expect("hub db");
         let with_times = |times: &[&str]| AssistantSettings {
             extra_brief_times: times.iter().map(|time| time.to_string()).collect(),
             ..AssistantSettings::default()

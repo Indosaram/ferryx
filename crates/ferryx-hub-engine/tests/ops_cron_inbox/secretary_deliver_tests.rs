@@ -1,4 +1,10 @@
     use ferryx_hub_engine::secretary::deliver::*;
+    use ferryx_hub_engine::supervisor::ChannelProvider;
+    use chrono::DateTime;
+    use ferryx_hub_engine::secretary::store::Origin;
+    use chrono::Utc;
+    use std::str::FromStr as _;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::supervisor::{bind_channel, ensure_identity, ChannelAddress};
 
     const OWNER: &str = "slack:T1:U-owner";
@@ -9,7 +15,7 @@
 
     #[tokio::test]
     async fn an_app_origin_is_written_to_the_transcript_once() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let origin = Origin {
             principal: OWNER.into(),
             adapter: "desktop".into(),
@@ -36,7 +42,7 @@
 
     #[tokio::test]
     async fn a_bound_slack_origin_is_queued_in_its_thread_once() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
         let address = ChannelAddress {
             provider: ChannelProvider::SLACK,
@@ -90,7 +96,7 @@
 
     #[tokio::test]
     async fn a_chat_origin_without_its_binding_falls_back_to_the_app() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let origin = Origin {
             principal: OWNER.into(),
             adapter: "telegram".into(),

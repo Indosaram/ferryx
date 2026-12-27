@@ -288,6 +288,24 @@ ensure_fast_linux_linker() {
   esac
 }
 
+# Checks out the ghostty submodule only (never macOS-only drivers/macos/third_party/libASPL). The
+# workflow restores the cached zig-pkg into its directory first, and git refuses to clone into a
+# directory with files in it, so the packages step aside for the clone.
+checkout_ghostty() {
+  local dir=src-tauri/vendor/ghostty kept=
+  [ ! -f "$dir/build.zig" ] || return 0
+  if [ -d "$dir/zig-pkg" ]; then
+    kept=$(mktemp -d "$PWD/target-zig-pkg.XXXXXX")
+    mv "$dir/zig-pkg" "$kept/zig-pkg"
+  fi
+  git submodule update --init --depth 1 "$dir"
+  if [ -n "$kept" ]; then
+    rm -rf "$dir/zig-pkg"
+    mv "$kept/zig-pkg" "$dir/zig-pkg"
+    rmdir "$kept"
+  fi
+}
+
 ensure_all_linux_deps() {
   [ "$(os)" = linux ] || return 0
   if [ "${FERRYX_CI_IMAGE:-0}" = "1" ]; then

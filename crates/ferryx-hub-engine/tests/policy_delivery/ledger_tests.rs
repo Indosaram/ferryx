@@ -1,8 +1,9 @@
     use ferryx_hub_engine::ledger::*;
+    use sqlx::SqlitePool;
 
     #[tokio::test]
     async fn allowlist_and_yolo_skip_the_owner_and_taint_does_not() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         allow(&pool, "git status").await.unwrap();
         let allowed = propose(&pool, "loop", "s", "git status", "read", false)
             .await
@@ -54,7 +55,7 @@
 
     #[tokio::test]
     async fn destructive_signatures_are_never_stored_listed_or_yolo_allowed() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let logout = "unknown:gh:/repo|gh auth logout --hostname github.com";
         let error = allow(&pool, logout).await.unwrap_err();
         assert!(error.to_string().contains("logout"), "{error}");
@@ -96,7 +97,7 @@
 
     #[tokio::test]
     async fn migration_disables_stored_destructive_allows() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let disabled: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('approval_allowlist') WHERE name = 'disabled_at'",
         )
@@ -104,7 +105,7 @@
         .await
         .unwrap();
         assert_eq!(disabled, 1);
-        let migration = ferryx_hub_engine::storage::migrator()
+        let migration = ferryx_hub_core::storage::migrator()
             .iter()
             .find(|m| m.description == "disable destructive allows")
             .expect("the migration is embedded")

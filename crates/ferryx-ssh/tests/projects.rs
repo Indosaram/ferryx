@@ -265,9 +265,9 @@ async fn connection_failure_does_not_register_or_fall_back_to_existing_local_dir
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     host.port = Some(socket.local_addr().unwrap().port());
     write_hosts(&path, vec![host.clone()]);
-    let error = crate::ipc::project_remote::register_remote_project(
+    let error = ferryx_ssh::project_remote::register_remote_project(
         path.clone(),
-        crate::ipc::project_remote::RegisterRemoteProjectRequest {
+        ferryx_ssh::project_remote::RegisterRemoteProjectRequest {
             workspace_id: "project".into(),
             host_id: host.id,
             repo_path: dir.path().to_str().unwrap().into(),

@@ -30,7 +30,10 @@ fn ac09_preferences_redact_paths_when_authenticated() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "remote::server::preference_http_tests::ac09_private_http_child",
+            &format!(
+                "{}::ac09_private_http_child",
+                module_path!().split_once("::").expect("test module path").1
+            ),
             "--nocapture",
         ])
         .env("FERRYX_AC09_CHILD", "1")

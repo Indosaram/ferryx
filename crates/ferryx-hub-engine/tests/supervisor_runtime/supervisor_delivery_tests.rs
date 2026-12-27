@@ -1,4 +1,5 @@
     use ferryx_hub_engine::supervisor::delivery::*;
+    use std::sync::Arc;
 
     #[test]
     fn the_one_shot_fence_refuses_only_before_the_first_byte() {

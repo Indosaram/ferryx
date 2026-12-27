@@ -54,6 +54,8 @@ use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
+#[cfg(test)]
+mod prompt_changed_event_tests;
 
 #[cfg(test)]
 mod pane_reader_rollback_tests;
@@ -219,18 +221,35 @@ pub struct DaemonServer {
 #[cfg(test)]
 mod agent_state_transport_tests;
 
+#[cfg(all(test, unix))]
+mod agent_integration_tests;
 
+#[cfg(test)]
+mod a05_compatibility_tests;
 
+#[cfg(all(test, feature = "hub"))]
+#[path = "paired_fleet_standby_tests.rs"]
+mod paired_fleet_standby_tests;
 
 #[cfg(test)]
 mod paired_inventory_capability_tests;
 
+#[cfg(all(test, unix))]
+mod paired_host_native_tests;
 
+#[cfg(all(test, unix))]
+#[path = "a03_gateway_fixture.rs"]
+mod a03_gateway_fixture;
 
 /// Todo 11: live identity of a paired session across a client disconnect/reconnect (the
 /// daemon-side equivalent of GUI quit/relaunch), and the uncertain-write fixture proving an
 /// unacknowledged write is applied exactly once and never resent.
+#[cfg(all(test, unix))]
+mod live_inventory_paired_tests;
 
+#[cfg(all(test, unix))]
+#[path = "a04_shared_services_tests.rs"]
+mod a04_shared_services_tests;
 
 impl std::ops::Deref for DaemonServer {
     type Target = DaemonSessionService;
@@ -255,14 +274,30 @@ mod transfer_done_tests;
 #[cfg(test)]
 mod long_poll_ask_tests;
 
+#[cfg(all(test, unix))]
+#[path = "ssh_survival_tests.rs"]
+mod ssh_survival_tests;
 
+#[cfg(all(test, unix))]
+#[path = "handover_accounting_tests.rs"]
+mod handover_accounting_tests;
 
+#[cfg(all(test, unix))]
+#[path = "remote_ssh_tests.rs"]
+mod remote_ssh_tests;
 
+#[cfg(all(test, unix))]
+mod protocol_release_tests;
 
 #[cfg(all(test, unix))]
 mod idle_cost_tests;
 
+#[cfg(test)]
+#[path = "gateway_switch_tests.rs"]
+mod gateway_switch_tests;
 
+#[cfg(test)]
+mod live_relay_apply_tests;
 
 #[cfg(all(test, unix))]
 fn remote_spawn_relative_path(repo_root: &str, root: &str) -> String {
@@ -297,7 +332,11 @@ fn remote_spawn_relative_path(repo_root: &str, root: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(test)]
+mod instance_lock_deadline_tests;
 
 #[cfg(test)]
 mod identity_admission_tests;
 
+#[cfg(test)]
+mod ssh_grant_gateway_tests;

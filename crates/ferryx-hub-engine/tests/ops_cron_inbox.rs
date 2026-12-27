@@ -2,8 +2,6 @@
 
 mod common;
 
-#[path = "ops_cron_inbox/cron_remediate_tests.rs"]
-mod cron_remediate_tests;
 #[path = "ops_cron_inbox/control_tests.rs"]
 mod control_tests;
 #[path = "ops_cron_inbox/cron_tests.rs"]

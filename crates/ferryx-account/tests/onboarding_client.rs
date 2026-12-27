@@ -183,7 +183,7 @@ fn seed_machine(fx: &Fixture, owner: &str, machine_id: &str, public_key: &str) {
 /// owner, is still enrolled.
 #[tokio::test]
 async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
-    use crate::account::enroll_client::{
+    use ferryx_account::enroll_client::{
         finish_login_at, AccountEnrollmentRecord, DeviceAuthApproval, ACCOUNT_ENROLLMENT_FILE,
         ACCOUNT_SESSION_FILE,
     };
@@ -219,7 +219,7 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
     // Already enrolled to the approving owner: kept byte for byte, session saved.
     let dir = tempfile::tempdir().unwrap();
     let record_path = dir.path().join(ACCOUNT_ENROLLMENT_FILE);
-    crate::remote::auth::write_private_json(&record_path, &enrolled).unwrap();
+    ferryx_remote_core::auth::write_private_json(&record_path, &enrolled).unwrap();
     let before = std::fs::read(&record_path).unwrap();
     let login = finish_login_at(
         dir.path(),
@@ -238,7 +238,7 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
     );
     assert_eq!(login.record.enrollment_epoch, "1", "the epoch is unchanged");
     assert!(matches!(login.session_saved, Some(Ok(()))));
-    let saved = crate::account::enroll_client::load_account_session_at(
+    let saved = ferryx_account::enroll_client::load_account_session_at(
         &dir.path().join(ACCOUNT_SESSION_FILE),
     )
     .unwrap();
@@ -292,7 +292,7 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
         account_origin: "https://other.test".into(),
         ..enrolled.clone()
     };
-    crate::remote::auth::write_private_json(
+    ferryx_remote_core::auth::write_private_json(
         &elsewhere.path().join(ACCOUNT_ENROLLMENT_FILE),
         &other_origin,
     )

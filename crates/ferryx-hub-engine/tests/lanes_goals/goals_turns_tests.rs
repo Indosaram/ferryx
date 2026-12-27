@@ -1,8 +1,10 @@
     use ferryx_hub_engine::goals::turns::*;
+    use sqlx::SqlitePool;
+    use ferryx_hub_engine::goals::types::TurnOrigin;
     use ferryx_hub_engine::lanes::state::{insert_lane, set_pane};
 
     async fn lane_pool() -> SqlitePool {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "ledger", "Ledger", "lead", "/tmp", "file marker")
             .await
             .unwrap();

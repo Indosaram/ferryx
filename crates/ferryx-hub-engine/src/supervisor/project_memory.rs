@@ -338,5 +338,3 @@ pub async fn agent_memory_block(
     }
     Ok(memory_block(&project_items(pool, repo_identity).await?))
 }
-
-/// Named so `cargo test project_items` selects every test of this module.

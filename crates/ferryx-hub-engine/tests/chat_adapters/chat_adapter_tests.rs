@@ -1,4 +1,5 @@
     use ferryx_hub_engine::chat::adapter::*;
+    use ferryx_hub_core::agent_control::AgentControl as _;
 
     #[test]
     fn text_is_split_at_the_limit_in_the_messengers_unit() {

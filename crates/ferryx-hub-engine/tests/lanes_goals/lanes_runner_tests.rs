@@ -1,5 +1,16 @@
     use ferryx_hub_engine::lanes::runner::*;
-    use ferryx_hub_engine::agent_control::{FixedLauncher, RecordingControl};
+    use ferryx_hub_engine::lanes::guard::{BUILD_LANES_FULL, MAX_BUILD_LANES_KEY};
+    use ferryx_hub_core::agent_control::AgentControl;
+    use ferryx_hub_core::agent_control::AgentOp;
+    use ferryx_hub_engine::lanes::guard::GuardThresholds;
+    use ferryx_hub_engine::lanes::guard::HostLoad;
+    use ferryx_hub_core::error::HubError;
+    use ferryx_hub_engine::lanes::state::LaneStatus;
+    use sqlx::SqlitePool;
+    use ferryx_hub_core::agent_control::TaskLauncher;
+    use ferryx_hub_engine::lanes::state;
+    use ferryx_hub_engine::lanes::state::transition;
+    use ferryx_hub_core::agent_control::{FixedLauncher, RecordingControl};
     use ferryx_hub_engine::lanes::settle::{settle_claim, SettleTarget};
     use ferryx_hub_engine::lanes::state::set_claim;
     use serde_json::json;
@@ -31,7 +42,7 @@
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("marker"), "ok").unwrap();
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         state::insert_lane(
             &pool,
             "lane-g4",
@@ -125,7 +136,7 @@
             ),
             ("recheck-empty", "file marker", None, LaneStatus::NotDone),
         ] {
-            let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+            let pool = ferryx_hub_core::storage::memory().await.unwrap();
             state::insert_lane(&pool, key, "check", "lead", dir.to_str().unwrap(), signals)
                 .await
                 .unwrap();
@@ -188,12 +199,12 @@
             host_id: &str,
             _cwd: &str,
             lane_key: &str,
-        ) -> Result<ferryx_hub_engine::agent_control::RemotePane> {
+        ) -> Result<ferryx_hub_core::agent_control::RemotePane> {
             self.remote
                 .lock()
                 .unwrap()
                 .push((host_id.into(), lane_key.into()));
-            Ok(ferryx_hub_engine::agent_control::RemotePane {
+            Ok(ferryx_hub_core::agent_control::RemotePane {
                 session_id: "remote-pane".into(),
                 cwd: "/remote/lane".into(),
             })
@@ -228,7 +239,7 @@
 
     #[tokio::test]
     async fn a_refused_lane_runs_on_a_paired_host_and_is_driven_there() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         state::insert_lane(
             &pool,
             "lane-r",
@@ -282,7 +293,7 @@
             "placement read the host's resources: {ops:?}"
         );
         assert_eq!(
-            ferryx_hub_engine::lanes::runner::ferryx_hub_engine::lanes::runner::placement::seat_ledger().reserved("linux"),
+            ferryx_hub_engine::lanes::placement::seat_ledger().reserved("linux"),
             0,
             "the seat is given back"
         );
@@ -291,7 +302,7 @@
 
     #[tokio::test]
     async fn a_lane_with_local_signals_is_refused_instead_of_moved() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         state::insert_lane(&pool, "lane-f", "write it", "lead", "/repo", "file marker")
             .await
             .unwrap();
@@ -312,7 +323,7 @@
     async fn lanes_under_a_legacy_goal_are_history_and_never_driven() {
         use ferryx_hub_engine::goals::contract::{set_contract, RequirementSpec};
         use ferryx_hub_engine::goals::types::GoalMode;
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         for key in ["lane-goal", "lane-cron"] {
             state::insert_lane(&pool, key, "work", "lead", "/repo", "merged acme/app#1")
                 .await
@@ -375,7 +386,7 @@
     /// created after the conversion runs.
     #[tokio::test]
     async fn a_legacy_origin_lane_without_a_goal_is_history_and_a_later_lane_runs() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         state::insert_lane(
             &pool,
             "lane-old",
@@ -389,7 +400,7 @@
         sqlx::query(
             "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'upgrade', ?)",
         )
-        .bind(ferryx_hub_engine::storage::now_rfc3339())
+        .bind(ferryx_hub_core::storage::now_rfc3339())
         .execute(&pool)
         .await
         .unwrap();
@@ -443,7 +454,7 @@
     /// builds nothing still launches, and a build lane leaving `working` frees its seat.
     #[tokio::test]
     async fn a_third_build_lane_stays_queued_with_a_visible_reason() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         for (key, title) in [
             ("build-a", "cargo build --release"),
             ("build-b", "run cargo test -p ferryx-hub"),
@@ -538,7 +549,7 @@
     /// Two concurrent drives of build lanes with one free slot launch exactly one.
     #[tokio::test]
     async fn concurrent_build_drives_never_exceed_the_limit() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         for key in ["race-a", "race-b"] {
             state::insert_lane(
                 &pool,
@@ -597,7 +608,7 @@
         std::fs::create_dir_all(&dir).unwrap();
         let brief = dir.join("brief.md");
         std::fs::write(&brief, "fix the cron job").unwrap();
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         state::insert_lane(
             &pool,
             "lane-b",
@@ -837,9 +848,9 @@
             let is_send = matches!(&op, AgentOp::Send { .. });
             let result = self.0.execute(host, op).await;
             if is_send {
-                return Err(ferryx_hub_engine::error::HubError::message(format!(
+                return Err(ferryx_hub_core::error::HubError::message(format!(
                     "{} the writer did not answer",
-                    ferryx_hub_engine::agent_control::OPERATION_OUTCOME_UNKNOWN
+                    ferryx_hub_core::agent_control::OPERATION_OUTCOME_UNKNOWN
                 )));
             }
             result

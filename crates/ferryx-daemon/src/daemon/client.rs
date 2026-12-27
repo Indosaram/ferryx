@@ -4,22 +4,12 @@
 use crate::daemon::owner_admission;
 use crate::daemon::protocol::DaemonResponse;
 #[cfg(test)]
-use crate::daemon::protocol::{
-    DaemonRequest, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1,
-    LIST_SESSION_SUMMARIES_CAPABILITY,
-};
-#[cfg(test)]
-use crate::daemon::protocol::{
-    LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery, SplitIdentity, SplitOperationResult,
-    LOCAL_SPLIT_LIFECYCLE_CAPABILITY,
-};
+use crate::daemon::protocol::{DaemonRequest, DAEMON_PROTOCOL_VERSION};
 #[cfg(test)]
 use crate::daemon::protocol::{
     TunnelForgetHostRequest, TunnelInvalidateHostRequest, TunnelSpecsSaveRequest,
     TunnelStartRequest, TunnelStopRequest,
 };
-#[cfg(test)]
-use crate::remote::auth::DevicePermission;
 #[cfg(test)]
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 #[cfg(test)]
@@ -41,8 +31,6 @@ use std::time::Duration;
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-#[cfg(test)]
-use tokio::sync::mpsc;
 #[cfg(test)]
 use tokio::sync::Mutex;
 
@@ -4237,4 +4225,3 @@ mod tests {
             .unwrap();
     }
 }
-

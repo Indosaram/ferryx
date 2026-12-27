@@ -11,7 +11,7 @@
 
     #[tokio::test]
     async fn a_binding_and_a_thread_ref_are_stored() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         sqlx::query(
             "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals, last_activity_at) VALUES('gate','Gate','meta','/tmp','meta','queued','[]','2026-10-21T00:00:00Z')",
         )

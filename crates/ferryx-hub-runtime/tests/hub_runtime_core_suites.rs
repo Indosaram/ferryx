@@ -72,9 +72,32 @@ mod test_descriptor_limit {
     static RAISE_ON_START: extern "C" fn() = raise_on_start;
 }
 
-#[path = "hub_runtime_core_suites/supervisor_checkpoint_tests.rs"]
-mod supervisor_checkpoint_tests;
-#[path = "hub_runtime_core_suites/delivery_tests.rs"]
-mod delivery_tests;
-#[path = "hub_runtime_core_suites/chat_tokens_tests.rs"]
-mod chat_tokens_tests;
+// The crate-root names the suites resolve through `crate::`.
+mod agent_control {
+    pub use ferryx_agent_control::*;
+}
+mod daemon {
+    pub use ferryx_hub_runtime::daemon::*;
+}
+mod remote {
+    pub use ferryx_remote_gateway::remote::*;
+}
+mod scoped_contracts {
+    pub use ferryx_foundation::scoped_contracts::*;
+}
+mod supervisor_takeover {
+    pub use ferryx_hub_runtime::supervisor_takeover::*;
+}
+mod terminal {
+    pub use ferryx_terminal_runtime::*;
+}
+mod worktree {
+    pub use ferryx_worktree::*;
+}
+
+#[path = "hub_runtime_core_suites/chat_tokens.rs"]
+mod chat_tokens;
+#[path = "hub_runtime_core_suites/delivery.rs"]
+mod delivery;
+#[path = "hub_runtime_core_suites/supervisor_checkpoint.rs"]
+mod supervisor_checkpoint;

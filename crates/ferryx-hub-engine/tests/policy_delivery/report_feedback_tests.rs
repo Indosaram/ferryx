@@ -1,6 +1,14 @@
     use ferryx_hub_engine::report_feedback::*;
+    use chrono::DateTime;
+    use chrono::Duration;
+    use ferryx_hub_engine::report_rules::Effect;
+    use ferryx_hub_engine::judge::Judge;
+    use sqlx::SqlitePool;
+    use chrono::Utc;
+    use ferryx_hub_engine::report_rules;
+    use serde_json::json;
     use ferryx_hub_engine::inbox::{classify_pending, Class};
-    use ferryx_hub_engine::storage::WriteTx;
+    use ferryx_hub_core::storage::WriteTx;
 
     const DM: &str = "D0OWNER";
     const GITLAB: &str = "GitLab <gitlab@mg.gitlab.com>";
@@ -68,7 +76,7 @@
 
     #[tokio::test]
     async fn owner_reply_to_alert_stores_a_mute_rule_and_confirms_in_korean() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
         let alert = alert_for_thread(&pool, "slack", DM, "100.1")
             .await
@@ -99,7 +107,7 @@
     #[tokio::test]
     async fn topic_feedback_survives_changed_wording_without_muting_other_topics() {
         use ferryx_hub_engine::report_gate::{queue, Decision, Report, Salience};
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let first = Report::new(
             "first",
             "producer",
@@ -175,7 +183,7 @@
 
     #[tokio::test]
     async fn send_kind_reply_restores() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
         let mute = handle_owner_message(
             &pool,
@@ -211,7 +219,7 @@
     /// collectors' login.json before any engine turn, and the reply says what changed.
     #[tokio::test]
     async fn an_owner_dm_login_directive_writes_the_login_config() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let path = std::env::temp_dir()
             .join(format!("feedback-login-{}", uuid::Uuid::new_v4().simple()))
             .join("outsourcing-autopilot/login.json");
@@ -256,7 +264,7 @@
     #[tokio::test]
     async fn an_owner_dm_digest_directive_sets_the_digest_policy() {
         use ferryx_hub_engine::report_gate::{queue, Decision, Report, Salience};
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let reply = handle_owner_message(
             &pool,
             &Judge::forced("not_an_option"),
@@ -303,7 +311,7 @@
 
     #[tokio::test]
     async fn not_feedback_passes_through() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
         let judge = Judge::forced("not_feedback");
         let reply = handle_owner_message(
@@ -329,7 +337,7 @@
 
     #[tokio::test]
     async fn once_reply_stores_nothing() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
         ferryx_hub_engine::inbox::decide(&pool, "r2", Class::Owner, "owner_must_act", None)
             .await
@@ -352,7 +360,7 @@
 
     #[tokio::test]
     async fn feedback_without_alert_asks_once_and_stores_nothing() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let judge = Judge::forced("mute_kind");
         let empty = handle_owner_message(
             &pool,
@@ -397,9 +405,9 @@
 
     #[tokio::test]
     async fn an_english_owner_gets_feedback_replies_in_english() {
-        use ferryx_hub_engine::locale::{scope, OwnerLocale};
+        use ferryx_hub_core::locale::{scope, OwnerLocale};
         scope(OwnerLocale::english_utc(), async {
-            let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+            let pool = ferryx_hub_core::storage::memory().await.unwrap();
             let judge = Judge::forced("mute_kind");
             let empty = handle_owner_message(&pool, &judge, "slack", DM, None, "stop sending useless mail alerts")
                 .await.unwrap().unwrap();
@@ -418,7 +426,7 @@
 
     #[tokio::test]
     async fn a_no_bell_reaction_mutes_the_alert_kind() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
         assert!(handle_reaction(
             &pool,
@@ -462,7 +470,7 @@
     #[tokio::test]
     async fn lessons_report_hurt_on_mute() {
         use ferryx_hub_engine::supervisor::lessons::{self, LessonDomain, LessonDraft};
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
         let lesson = lessons::record(
             &pool,
@@ -525,7 +533,7 @@
         use ferryx_hub_engine::owner_alert::{alert_report, PendingAlert};
         use ferryx_hub_engine::report_gate::{queue, Decision};
         for source in ["mail", "kakao", "imessage"] {
-            let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+            let pool = ferryx_hub_core::storage::memory().await.unwrap();
             let alert = PendingAlert {
                 item_id: "first".into(),
                 source: source.into(),
@@ -642,7 +650,7 @@
     #[tokio::test]
     async fn a_watch_notice_binds_its_pane_to_the_message_that_carried_it() {
         use ferryx_hub_engine::report_gate::{queue, Decision};
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let notice = watch_notice("question", "❓ local · pane: Proceed?");
         let report = ferryx_hub_engine::report_gate::notice_report(&notice);
         let (decision, id) = queue(&pool, "owner", &report, false).await.unwrap();
@@ -698,7 +706,7 @@
     #[tokio::test]
     async fn a_message_that_carried_two_notices_names_none_of_them() {
         use ferryx_hub_engine::report_gate::queue;
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let mut queued = Vec::new();
         for kind in ["question", "blocked"] {
             let notice = watch_notice(kind, "waiting");
@@ -736,7 +744,7 @@
 
     #[tokio::test]
     async fn incident_2026_10_30_feedback_loop() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         // The GitLab sign-in alert was delivered to the owner as Slack message 100.1.
         delivered_gitlab(&pool).await;
         // The owner replies in its thread.

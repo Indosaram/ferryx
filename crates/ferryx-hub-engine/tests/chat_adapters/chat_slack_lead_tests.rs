@@ -1,8 +1,9 @@
     use ferryx_hub_engine::chat::slack_lead::*;
+    use ferryx_hub_engine::chat::session::SessionKey;
 
     #[tokio::test]
     async fn the_lead_is_the_owner_dm_omo_keeps() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let dm = SessionKey::new("slack", None::<String>, "D0DM", None::<String>, "U0OWNER")
             .with_bot_id("U0BOT")
             .storage_key();

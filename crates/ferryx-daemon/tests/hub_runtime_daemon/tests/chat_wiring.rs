@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
-use crate::hub_runtime::chat_tokens::tests::Relay;
+use crate::chat_relay::Relay;
 use crate::hub_runtime::chat_tokens::{Saved, TEST_TRANSPORT, WIRING_CHILD};
 use ferryx_hub::control::ControlOp;
 use ferryx_hub::supervisor_home::SupervisorId;
@@ -30,7 +30,10 @@ fn in_child_with(name: &str, vars: &[(&str, &str)]) -> bool {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args([
-            &format!("{}::{name}", module_path!()),
+            &format!(
+                "{}::{name}",
+                module_path!().split_once("::").expect("test module path").1
+            ),
             "--exact",
             "--nocapture",
         ])

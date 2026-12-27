@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
-use ferryx_hub_engine::lanes::*;
+use ferryx_hub_engine::lanes::settle::*;
+use ferryx_hub_engine::lanes::settle_close::CLAIM_EVENT;
+use ferryx_hub_engine::lanes::state::LaneStatus;
+use ferryx_hub_engine::lanes::settle_close::OBJECTION_EVENT;
+use ferryx_hub_engine::lanes::settle_stop::SessionStopper as _;
 use ferryx_hub_engine::lanes::state::{insert_lane, status_of, transition};
 
 fn at(text: &str) -> DateTime<Utc> {
@@ -27,7 +31,7 @@ impl Drop for Repo {
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = ferryx_hub_engine::child_env::std_command("git")
+    let output = ferryx_hub_core::child_env::std_command("git")
         .args([
             "-c",
             "user.name=qa",
@@ -99,7 +103,7 @@ async fn lane(pool: &sqlx::SqlitePool, key: &'static str, repo: &Repo, signals: 
 
 #[tokio::test]
 async fn a_claim_closes_only_after_the_window_and_live_checks() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
 
@@ -151,7 +155,7 @@ async fn a_claim_closes_only_after_the_window_and_live_checks() {
 
 #[tokio::test]
 async fn unsent_commits_turn_a_claim_into_an_objection() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
@@ -191,7 +195,7 @@ async fn unsent_commits_turn_a_claim_into_an_objection() {
 
 #[tokio::test]
 async fn a_failing_check_at_settle_rejects_the_claim_with_reasons() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file absent-marker").await;
     claim_done(
@@ -228,7 +232,7 @@ async fn a_failing_check_at_settle_rejects_the_claim_with_reasons() {
 
 #[tokio::test]
 async fn a_lead_objection_in_the_window_returns_not_done() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
@@ -278,7 +282,7 @@ async fn a_lead_objection_in_the_window_returns_not_done() {
 
 #[tokio::test]
 async fn a_crash_after_close_intent_resumes_the_same_close() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
@@ -321,7 +325,7 @@ async fn a_crash_after_close_intent_resumes_the_same_close() {
 
 #[tokio::test]
 async fn a_settled_claim_is_announced_once_and_records_its_deadline() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
@@ -372,7 +376,7 @@ async fn a_settled_claim_is_announced_once_and_records_its_deadline() {
 
 #[tokio::test]
 async fn an_undelivered_message_objection_names_the_message() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     sqlx::query(

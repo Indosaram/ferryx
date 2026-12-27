@@ -1,4 +1,10 @@
 use ferryx_hub_engine::lanes::worktree::*;
+use ferryx_hub_engine::lanes::state::LaneStatus;
+use std::path::Path;
+use std::path::PathBuf;
+use sqlx::SqlitePool;
+use ferryx_hub_engine::lanes::state::transition;
+use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::lanes::state::insert_lane;
 
 fn repo(name: &str) -> PathBuf {
@@ -22,7 +28,7 @@ fn repo(name: &str) -> PathBuf {
 }
 
 fn run(dir: &Path, args: &[&str]) -> String {
-    let output = ferryx_hub_engine::child_env::std_command("git")
+    let output = ferryx_hub_core::child_env::std_command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -58,7 +64,7 @@ async fn events(pool: &SqlitePool, key: &str) -> Vec<(String, String)> {
 async fn a_lane_at_a_repo_root_gets_its_own_worktree_and_close_keeps_the_branch() {
     let root = repo("close");
     let cwd = root.to_string_lossy().into_owned();
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     insert_lane(&pool, "ledger", "Ledger", "lead", &cwd, "file a.txt")
         .await
         .unwrap();
@@ -112,7 +118,7 @@ async fn a_lane_at_a_repo_root_gets_its_own_worktree_and_close_keeps_the_branch(
 async fn a_dirty_worktree_refuses_to_close_and_the_lead_is_told() {
     let root = repo("dirty");
     let cwd = root.to_string_lossy().into_owned();
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     insert_lane(&pool, "gate", "Gate", "lead", &cwd, "file a.txt")
         .await
         .unwrap();
@@ -146,7 +152,7 @@ async fn a_dirty_worktree_refuses_to_close_and_the_lead_is_told() {
 async fn a_subdirectory_or_a_plain_directory_keeps_its_cwd() {
     let root = repo("skip");
     std::fs::create_dir_all(root.join("sub")).unwrap();
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let sub = root.join("sub").to_string_lossy().into_owned();
     assert_eq!(create(&pool, "sub-lane", &sub).await.unwrap(), None);
     let plain = std::env::temp_dir().join(format!("ferryx-wt-plain-{}", std::process::id()));
@@ -164,7 +170,7 @@ async fn a_subdirectory_or_a_plain_directory_keeps_its_cwd() {
 #[tokio::test]
 async fn a_missing_directory_keeps_its_cwd_without_reading_git_messages() {
     isolate_test_env();
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let missing = std::env::temp_dir()
         .join(format!("ferryx-wt-missing-{}", std::process::id()))
         .join("nowhere");
@@ -180,7 +186,7 @@ async fn a_missing_directory_keeps_its_cwd_without_reading_git_messages() {
 async fn a_worktree_that_cannot_be_recorded_is_removed_so_a_retry_succeeds() {
     let root = repo("unrecorded");
     let cwd = root.to_string_lossy().into_owned();
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     insert_lane(&pool, "ledger", "Ledger", "lead", &cwd, "file a.txt")
         .await
         .unwrap();

@@ -1,9 +1,11 @@
     use ferryx_hub_engine::usage::*;
+    use chrono::Utc;
+    use serde_json::json;
     use chrono::TimeZone;
 
     #[tokio::test]
     async fn yesterday_is_the_owners_local_day_and_the_line_is_in_their_language() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         // 20:00Z on Oct 22 is Oct 22 in UTC but already Oct 23 05:00 in Seoul.
         sqlx::query("INSERT INTO judge_calls(id, purpose, kind, ms, outcome, used_fallback, created_at) VALUES('late', 'inbox_class', 'choice', 1, 'hold', 0, '2026-10-22T20:00:00+00:00')")
             .execute(&pool)
@@ -13,7 +15,7 @@
         let now = Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap();
         assert_eq!(yesterday(&pool, now).await.unwrap().judge_calls, 0);
         let (calls, line) =
-            ferryx_hub_engine::locale::scope(ferryx_hub_engine::locale::OwnerLocale::english_utc(), async {
+            ferryx_hub_core::locale::scope(ferryx_hub_core::locale::OwnerLocale::english_utc(), async {
                 let report = yesterday(&pool, now).await.unwrap();
                 (report.judge_calls, report.digest_line())
             })
@@ -27,7 +29,7 @@
 
     #[tokio::test]
     async fn yesterdays_judge_and_inbox_counts_make_omos_digest_line() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         // 2026-10-23 09:00 KST; yesterday is 2026-10-22 KST (2026-10-21T15:00Z..2026-10-22T15:00Z).
         let now = Utc.with_ymd_and_hms(2026, 10, 23, 0, 0, 0).unwrap();
         for (outcome, fallback, at) in [
@@ -73,7 +75,7 @@
 
     #[tokio::test]
     async fn supervisor_engine_rows_are_judge_calls_but_not_omo_fallbacks() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         for (kind, fallback) in [
             ("choice", 0),
             ("choice", 1),
@@ -99,7 +101,7 @@
 
     #[tokio::test]
     async fn engine_calls_keep_cause_and_unknown_usage_stays_unknown() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let cause = CallCause::new("wake:dependency_ready")
             .goal("g-1", Some(3))
             .events(["goal:c-1:done".to_owned(), "goal:c-2:done".to_owned()]);

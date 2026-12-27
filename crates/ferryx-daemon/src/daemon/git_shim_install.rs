@@ -258,4 +258,3 @@ pub async fn check_login_shell_path_order(
         reason: ProbeFailure::Spawn,
     })
 }
-

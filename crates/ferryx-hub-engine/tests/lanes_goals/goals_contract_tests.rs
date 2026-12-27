@@ -1,4 +1,11 @@
     use ferryx_hub_engine::goals::contract::*;
+    use ferryx_hub_engine::goals::types::GoalError;
+    use ferryx_hub_engine::goals::types::GoalMode;
+    use ferryx_hub_engine::goals::types::ProposalState;
+    use ferryx_hub_engine::goals::types::RequirementStatus;
+    use sqlx::SqlitePool;
+    use ferryx_hub_engine::goals::types::StopReason;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::lanes::state::insert_lane;
 
     fn spec(id: &str) -> RequirementSpec {
@@ -10,7 +17,7 @@
     }
 
     async fn lane_pool() -> SqlitePool {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "lane-a", "A", "lead", "/tmp", "file marker")
             .await
             .unwrap();

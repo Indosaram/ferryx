@@ -1,4 +1,8 @@
     use ferryx_hub_engine::secretary::store::*;
+    use chrono::DateTime;
+    use chrono::Utc;
+    use ferryx_hub_engine::secretary::tools::unstamp;
+    use ferryx_hub_core::storage::WriteTx as _;
     use ferryx_hub_engine::secretary::tools::{parse, plan};
     use serde_json::json;
 
@@ -17,7 +21,7 @@
 
     #[tokio::test]
     async fn a_replayed_job_is_stored_once_and_cancel_is_owner_scoped() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let call = parse("remind", json!({"text": "x", "inSeconds": 600})).unwrap();
         let job = plan(&call, "C1/1.2", now(), chrono_tz::Asia::Seoul)
             .unwrap()
@@ -52,7 +56,7 @@
 
     #[tokio::test]
     async fn an_occurrence_is_claimed_once() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert!(claim(
             &pool,
             "rem-1",

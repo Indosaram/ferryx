@@ -1,4 +1,5 @@
     use ferryx_hub_engine::control::*;
+    use serde_json::json;
 
     /// The CLI's model edit travels to the daemon as one line and back unchanged.
     #[test]
@@ -55,7 +56,7 @@
 
     #[tokio::test]
     async fn external_reports_are_queued_once_and_stale_cards_are_not_queued() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let input = json!({"op":"report", "source":"autopilot", "topic":"card:42",
             "salience":"action", "body":"새 공고를 확인해 주세요.", "state":"eligible"});
         let ControlOp::Report(mut request) = parse_control(&input.to_string()).unwrap() else {
@@ -115,7 +116,7 @@
     #[tokio::test]
     async fn card_persistence_failure_rolls_back_admission() {
         // Given a valid external card and a storage failure saving its blocks.
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         sqlx::query("CREATE TRIGGER reject_blocks BEFORE UPDATE OF blocks_json ON chat_outbox BEGIN SELECT RAISE(ABORT, 'test failure'); END")
             .execute(&pool).await.unwrap();
         let input = json!({"op":"report", "source":"autopilot", "topic":"card:42",
@@ -151,7 +152,7 @@
     #[tokio::test]
     async fn external_card_retry_preserves_buttons_and_thread() {
         // Given a durably admitted card, without an initial transport attempt.
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let owner = ferryx_hub_engine::chat::session::SessionKey::new(
             "slack",
             None::<String>,
@@ -281,7 +282,7 @@
 
     #[tokio::test]
     async fn queued_and_cancelled_reports_never_claim_a_delivery_receipt() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let input = json!({"op":"report", "source":"autopilot", "topic":"card:42",
             "salience":"decision", "body":"지원 여부를 선택해 주세요.", "state":"eligible"});
         let ControlOp::Report(request) = parse_control(&input.to_string()).unwrap() else {
@@ -294,7 +295,7 @@
         assert!(pending["channel"].is_null());
         assert!(pending["ts"].is_null());
         sqlx::query("UPDATE chat_outbox SET cancelled_at = ? WHERE id = ?")
-            .bind(ferryx_hub_engine::storage::now_rfc3339())
+            .bind(ferryx_hub_core::storage::now_rfc3339())
             .bind(id)
             .execute(&pool)
             .await
@@ -334,7 +335,7 @@
 
     #[tokio::test]
     async fn status_names_each_reason_the_hub_is_not_healthy() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('a','every 1m','{}',1),('b','every 1m','{}',0)")
             .execute(&pool)
             .await
@@ -412,7 +413,7 @@
     /// error and since when, as a warning: `healthy` stays, `supervisorHealthy` does not.
     #[tokio::test]
     async fn status_lists_a_failing_supervisor_role_with_its_last_error_and_since_when() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let live = LiveHub {
             running: true,
             http_addr: "127.0.0.1:9119".into(),
@@ -473,7 +474,7 @@
 
     #[tokio::test]
     async fn a_core_that_cannot_run_is_a_problem_only_once_an_owner_exists() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         clear_stopped(&pool).await.unwrap();
         let live = LiveHub {
             running: true,
@@ -502,7 +503,7 @@
 
     #[tokio::test]
     async fn failing_core_calls_are_named_beside_the_hub_health_not_inside_it() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         clear_stopped(&pool).await.unwrap();
         let live = LiveHub {
             running: true,
@@ -520,7 +521,7 @@
                 "INSERT INTO supervisor_model_calls(cause, role, prompt_bytes, outcome, ms, created_at)
                  VALUES('qa','decision',12,'MHC_ENGINE_EXITED',1,?)",
             )
-            .bind(ferryx_hub_engine::storage::now_rfc3339())
+            .bind(ferryx_hub_core::storage::now_rfc3339())
             .execute(&pool)
             .await
             .unwrap();
@@ -539,7 +540,7 @@
         use ferryx_hub_engine::supervisor::admission::{
             submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
         };
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         clear_stopped(&pool).await.unwrap();
         let live = LiveHub {
             running: true,
@@ -631,7 +632,7 @@
 
     #[tokio::test]
     async fn a_stop_stays_stopped_until_start_clears_it() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert!(
             is_stopped(&pool).await.unwrap(),
             "a fresh hub stays down until an explicit start"
@@ -657,7 +658,7 @@
 
     #[tokio::test]
     async fn a_standby_with_a_known_holder_is_healthy_and_names_it() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let live = LiveHub {
             http_addr: "127.0.0.1:9119".into(),
             lease: Some(standby_lease()),
@@ -693,7 +694,7 @@
 
     #[tokio::test]
     async fn a_standby_without_a_holder_past_the_ttl_is_unhealthy() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let live = LiveHub {
             lease: Some(LiveLease {
                 holder_machine_id: None,
@@ -719,7 +720,7 @@
     /// none leaves the field off the wire.
     #[tokio::test]
     async fn machines_without_lease_support_are_a_warning_that_keeps_status_healthy() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let live = LiveHub {
             lease: Some(LiveLease {
                 machines_without_lease: vec!["Desk".into(), "1 unpaired machine".into()],
@@ -768,7 +769,7 @@
     /// instead of reporting zero jobs.
     #[tokio::test]
     async fn a_standby_status_reply_names_the_holder_instead_of_zero_jobs() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let live = LiveHub {
             lease: Some(standby_lease()),
             ..LiveHub::default()
@@ -797,7 +798,7 @@
 
     #[tokio::test]
     async fn a_stop_records_the_job_count_the_next_start_compares_with() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         mark_stopped(&pool).await.unwrap();
         let empty: Option<String> =
             sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
@@ -819,7 +820,7 @@
 
     #[tokio::test]
     async fn an_enrolled_machine_without_relay_mode_reports_the_lease_unavailable() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let live = LiveHub {
             lease: Some(LiveLease {
                 holder_machine_id: None,
@@ -848,7 +849,7 @@
 
     #[tokio::test]
     async fn a_holder_reports_its_lease_and_no_hint() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let live = LiveHub {
             lease: Some(LiveLease {
                 role: LeaseRole::Holder,
@@ -883,7 +884,7 @@
 
     #[tokio::test]
     async fn unmapped_hosts_lists_each_unscoped_host_once() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         sqlx::query("INSERT INTO fleet_inventory_cache(host_id, sessions, updated_at) VALUES('unmapped:stranger','[]','t'),('machine:mach-a','[]','t')")
             .execute(&pool)
             .await
@@ -923,7 +924,7 @@
 
     #[tokio::test]
     async fn the_pause_flag_defaults_off_and_persists_each_change() {
-        let pool = ferryx_hub_engine::storage::memory().await.expect("hub db");
+        let pool = ferryx_hub_core::storage::memory().await.expect("hub db");
         assert!(
             !is_paused(&pool).await.unwrap(),
             "a fresh hub is not paused"

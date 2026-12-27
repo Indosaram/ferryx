@@ -1,8 +1,18 @@
     use std::sync::Mutex;
 
-    use ferryx_hub_engine::supervisor::core_model::ferryx_hub_engine::supervisor::core_model::core_agent::{CoreStatus, TurnReply, TurnRequest};
-    use ferryx_hub_engine::supervisor::core_model::ferryx_hub_engine::supervisor::core_model::scope::ConversationScope;
+    use ferryx_hub_engine::supervisor::core_agent::{CoreStatus, TurnReply, TurnRequest};
+    use ferryx_hub_engine::supervisor::scope::ConversationScope;
     use ferryx_hub_engine::supervisor::core_model::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ferryx_hub_core::error::HubError;
+    use ferryx_hub_engine::supervisor::core_agent::SupervisorCore;
+    use ferryx_hub_engine::supervisor::core_agent::TURN_TIMED_OUT;
+    use ferryx_hub_engine::supervisor::fault::TurnContext;
+    use ferryx_hub_engine::supervisor::fault::TurnFault;
+    use ferryx_hub_engine::supervisor::core_agent;
+    use async_trait::async_trait;
+    use ferryx_hub_engine::lanes::kibitzer::ModelTurn as _;
 
     /// Fails every judgment with `code` and keeps the deadline it was given.
     struct Failing {

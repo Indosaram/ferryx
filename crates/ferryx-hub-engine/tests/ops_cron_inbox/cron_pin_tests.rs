@@ -1,4 +1,8 @@
     use ferryx_hub_engine::cron_pin::*;
+    use std::time::Duration;
+    use std::path::Path;
+    use sqlx::SqlitePool;
+    use serde_json::Value;
     use std::path::PathBuf;
 
     struct ScratchDir(PathBuf);
@@ -24,7 +28,7 @@
 
     async fn file_db(dir: &Path, name: &str) -> (SqlitePool, PathBuf) {
         let path = dir.join(name);
-        (ferryx_hub_engine::storage::connect(&path).await.unwrap(), path)
+        (ferryx_hub_core::storage::connect(&path).await.unwrap(), path)
     }
 
     async fn job(pool: &SqlitePool, id: &str, machine: Option<&str>, defined: &str, next: &str) {
@@ -137,7 +141,7 @@
             enabled(&previous, id, true, Some(T0)).await;
             enabled(&previous, id, false, None).await;
         }
-        ferryx_hub_engine::storage::close_fully(&previous).await;
+        ferryx_hub_core::storage::close_fully(&previous).await;
         let (imported, _) = file_db(&dir.0, "hub.sqlite").await;
         job(&imported, "tripped", Some("m-a"), T0, T0).await;
         enabled(&imported, "tripped", true, Some(T0)).await;
@@ -152,7 +156,7 @@
         assert!(is_enabled(&imported, "owner-resumed").await);
         assert_eq!(next(&imported, "owner-resumed").await.as_deref(), Some(T2));
         assert!(claimed(&imported, &here).await == ["owner-resumed"]);
-        ferryx_hub_engine::storage::close_fully(&imported).await;
+        ferryx_hub_core::storage::close_fully(&imported).await;
 
         // A standby's pull: the holder's model edit of its stale copy, and an owner pause.
         let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
@@ -169,7 +173,7 @@
             .execute(&holder)
             .await
             .unwrap();
-        ferryx_hub_engine::storage::close_fully(&holder).await;
+        ferryx_hub_core::storage::close_fully(&holder).await;
         let (local, _) = file_db(&dir.0, "local.sqlite").await;
         for id in ["retired", "paused-there", "untouched"] {
             job(&local, id, Some("m-s"), T0, T1).await;
@@ -200,13 +204,13 @@
             "the owner's pause applies"
         );
         assert!(claimed(&local, &standby).await.is_empty());
-        ferryx_hub_engine::storage::close_fully(&local).await;
+        ferryx_hub_core::storage::close_fully(&local).await;
     }
 
     /// The relay's lease answer survives a restart of the daemon (it is in the database).
     #[tokio::test]
     async fn the_relay_lease_answer_is_kept_for_the_next_boot() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert_eq!(relay_lease_answer(&pool).await.unwrap(), None);
         remember_relay_lease(&pool, false).await.unwrap();
         assert_eq!(relay_lease_answer(&pool).await.unwrap(), Some(false));
@@ -262,8 +266,8 @@
         assert_eq!(pin(&pro, "only-here").await.as_deref(), Some("m-y"));
         assert_eq!(claimed(&pro, &here).await.len(), 26);
         assert!(claimed(&y, &Pinning::of(Some("m-y"))).await.is_empty());
-        ferryx_hub_engine::storage::close_fully(&y).await;
-        ferryx_hub_engine::storage::close_fully(&pro).await;
+        ferryx_hub_core::storage::close_fully(&y).await;
+        ferryx_hub_core::storage::close_fully(&pro).await;
     }
 
     /// A merge that starts while a scheduler claim holds the write lock waits for it and then
@@ -271,12 +275,12 @@
     /// definition it takes keeps this machine's `next_run_at`.
     #[tokio::test]
     async fn a_merge_does_not_undo_an_interleaved_claim() {
-        use ferryx_hub_engine::storage::WriteTx;
+        use ferryx_hub_core::storage::WriteTx;
         let dir = ScratchDir::new();
         let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
         job(&holder, "same", Some("m-s"), T0, T0).await;
         job(&holder, "edited", Some("m-s"), T1, T0).await;
-        ferryx_hub_engine::storage::close_fully(&holder).await;
+        ferryx_hub_core::storage::close_fully(&holder).await;
         let (local, _) = file_db(&dir.0, "hub.sqlite").await;
         job(&local, "same", Some("m-s"), T0, T0).await;
         job(&local, "edited", Some("m-s"), T0, T0).await;
@@ -302,7 +306,7 @@
             None,
             "the claimed run is not replayed"
         );
-        ferryx_hub_engine::storage::close_fully(&local).await;
+        ferryx_hub_core::storage::close_fully(&local).await;
     }
 
     /// Closing the pool for a staged swap waits for a merge in flight: the merge holds a pooled
@@ -314,7 +318,7 @@
         for index in 0..50 {
             job(&holder, &format!("job-{index}"), Some("m-s"), T1, T1).await;
         }
-        ferryx_hub_engine::storage::close_fully(&holder).await;
+        ferryx_hub_core::storage::close_fully(&holder).await;
         let (local, _) = file_db(&dir.0, "hub.sqlite").await;
         let merge = tokio::spawn({
             let local = local.clone();
@@ -324,7 +328,7 @@
             }
         });
         tokio::task::yield_now().await;
-        ferryx_hub_engine::storage::close_fully(&local).await;
+        ferryx_hub_core::storage::close_fully(&local).await;
         assert_eq!(local.size(), 0);
         assert!(merge.is_finished(), "the close waited for the merge");
         match merge.await.unwrap() {
@@ -370,7 +374,7 @@
         assert!(!has_unpinned(&pool).await.unwrap());
         assert!(claimed(&pool, &former).await.is_empty());
         assert_eq!(claimed(&pool, &Pinning::of(Some("m-pro"))).await.len(), 26);
-        ferryx_hub_engine::storage::close_fully(&pool).await;
+        ferryx_hub_core::storage::close_fully(&pool).await;
     }
 
     /// A promotion imported the holder's copy. This machine's run state, its job the holder
@@ -389,7 +393,7 @@
             .execute(&previous)
             .await
             .unwrap();
-        ferryx_hub_engine::storage::close_fully(&previous).await;
+        ferryx_hub_core::storage::close_fully(&previous).await;
 
         let (imported, _) = file_db(&dir.0, "hub.sqlite").await;
         job(&imported, "mine", Some("m-a"), T0, "2026-02-01T09:00:00Z").await;
@@ -422,7 +426,7 @@
                 .await
                 .unwrap();
         assert_eq!(attached, 0, "no pooled connection keeps it attached");
-        ferryx_hub_engine::storage::close_fully(&imported).await;
+        ferryx_hub_core::storage::close_fully(&imported).await;
     }
 
     /// This machine's deletion wins over a copy defined before it, never over one recreated
@@ -433,7 +437,7 @@
         let (previous, previous_path) = file_db(&dir.0, "hub.sqlite.pre-move-1").await;
         tombstone(&previous, "gone", T1).await;
         tombstone(&previous, "recreated", T1).await;
-        ferryx_hub_engine::storage::close_fully(&previous).await;
+        ferryx_hub_core::storage::close_fully(&previous).await;
         let (imported, _) = file_db(&dir.0, "hub.sqlite").await;
         job(&imported, "gone", Some("m-s"), T0, T0).await;
         job(&imported, "recreated", Some("m-s"), T2, T2).await;
@@ -443,7 +447,7 @@
             .unwrap();
         assert!(row(&imported, "gone").await.is_none());
         assert!(row(&imported, "recreated").await.is_some());
-        ferryx_hub_engine::storage::close_fully(&imported).await;
+        ferryx_hub_core::storage::close_fully(&imported).await;
     }
 
     /// A standby merging the holder's checkpoint: a job created or re-pinned for it arrives,
@@ -466,7 +470,7 @@
         .await
         .unwrap();
         tombstone(&holder, "deleted-there", T1).await;
-        ferryx_hub_engine::storage::close_fully(&holder).await;
+        ferryx_hub_core::storage::close_fully(&holder).await;
 
         let (local, _) = file_db(&dir.0, "hub.sqlite").await;
         job(&local, "re-pinned-to-me", Some("m-h"), T0, T0).await;
@@ -525,5 +529,5 @@
             claimed(&local, &standby).await,
             ["created-for-me", "edited", "re-pinned-to-me", "stale-there"]
         );
-        ferryx_hub_engine::storage::close_fully(&local).await;
+        ferryx_hub_core::storage::close_fully(&local).await;
     }

@@ -1,4 +1,6 @@
     use ferryx_hub_engine::lanes::signals::*;
+    use std::path::Path;
+    use serde_json::json;
 
     #[test]
     fn parses_a_file_signal_and_rejects_an_uncheckable_true_command() {

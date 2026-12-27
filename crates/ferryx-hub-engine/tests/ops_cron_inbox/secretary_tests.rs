@@ -1,4 +1,5 @@
     use ferryx_hub_engine::secretary::*;
+    use chrono::NaiveTime;
 
     #[test]
     fn settings_flags_edit_and_validate() {
@@ -32,7 +33,7 @@
 
     #[tokio::test]
     async fn settings_round_trip_through_the_store() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert_eq!(settings(&pool).await, Settings::default());
         let changed = Settings {
             away_enabled: false,

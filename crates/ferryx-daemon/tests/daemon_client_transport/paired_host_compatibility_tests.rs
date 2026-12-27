@@ -1,4 +1,11 @@
-use super::*;
+use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonRequest, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY, LOCAL_SPLIT_LIFECYCLE_CAPABILITY};
+use ferryx_foundation::ipc_error::IpcErrorCode;
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
+use ferryx_daemon::daemon::client::*;
 
 #[tokio::test]
 async fn session_summaries_use_one_request_and_follow_connection_capabilities() {
@@ -101,9 +108,9 @@ async fn paired_host_lists_negotiate_once_on_the_request_connection() {
                 let socket = root.path().join("paired-lists.sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let required = match kind {
-                    0 => ferryx_daemon::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY,
-                    1 => ferryx_daemon::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY,
-                    2 => ferryx_daemon::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY,
+                    0 => ferryx_paired_host_runtime::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY,
+                    1 => ferryx_paired_host_runtime::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY,
+                    2 => ferryx_paired_host_runtime::route_view::PAIRED_HOST_ROUTE_CAPABILITY,
                     _ => "pairedHostInventoryV1",
                 };
                 let mut capabilities = vec!["pairedHostInventoryV1".to_string()];
@@ -373,7 +380,7 @@ async fn legacy_partial_handshake_capabilities_fall_back_to_get_capabilities() {
             let caps = DaemonResponse::CapabilitiesOk {
                 capabilities: vec![
                     "pairedHostInventoryV1".into(),
-                    ferryx_daemon::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY
+                    ferryx_paired_host_runtime::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY
                         .into(),
                 ],
             };
@@ -904,14 +911,14 @@ async fn old_daemon_unknown_capability_never_receives_upgrade_or_secret() {
     };
     let client = DaemonClient::new_with_socket(socket);
     let action =
-        client.paired_host_redeem_grant(ferryx_daemon::paired_host::service::RedeemGrantRequest {
+        client.paired_host_redeem_grant(ferryx_paired_host_runtime::service::RedeemGrantRequest {
             relay_origin: "https://relay.example".into(),
             machine_id: "machine".into(),
             display_label: "host".into(),
-            pairing_token: ferryx_daemon::paired_host::service::Secret("private-grant".into()),
+            pairing_token: ferryx_paired_host_runtime::service::Secret("private-grant".into()),
             machine_attach_public_key: "key".into(),
             enrollment_epoch: String::new(),
-            account_session_token: ferryx_daemon::paired_host::service::Secret(
+            account_session_token: ferryx_paired_host_runtime::service::Secret(
                 "private-session".into(),
             ),
         });
@@ -1011,10 +1018,10 @@ async fn update_desktop_presence_uses_new_request_and_falls_back_on_legacy_daemo
 
 #[tokio::test]
 async fn paired_host_operation_transfers_full_32kib_paste_upload_chunk_over_uds() {
-    use ferryx_daemon::paired_host::client::{
+    use ferryx_paired_host_runtime::client::{
         Operation, OperationRequest, OperationResponse, OperationResult,
     };
-    use ferryx_daemon::paired_host::upload::UPLOAD_CHUNK_BYTES;
+    use ferryx_paired_host_runtime::upload::UPLOAD_CHUNK_BYTES;
     use ferryx_daemon::remote::machine_protocol as m;
     use base64::Engine as _;
 
@@ -1085,7 +1092,7 @@ async fn paired_host_operation_transfers_full_32kib_paste_upload_chunk_over_uds(
     let client = DaemonClient::new_with_socket(socket);
     let action = client.paired_host_operation(OperationRequest {
         host_id: "https://relay.example/host/m1".into(),
-        generation: ferryx_daemon::scoped_contracts::Epoch(1),
+        generation: ferryx_foundation::scoped_contracts::Epoch(1),
         operation: Operation::PasteUploadChunk {
             request: m::PasteUploadChunkRequest {
                 request_id: "00000000-0000-4000-8000-000000000002".into(),
@@ -1116,7 +1123,7 @@ async fn paired_host_operation_transfers_full_32kib_paste_upload_chunk_over_uds(
 
 #[tokio::test]
 async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
-    use ferryx_daemon::paired_host::client::{
+    use ferryx_paired_host_runtime::client::{
         Operation, OperationRequest, OperationResponse, OperationResult,
     };
 
@@ -1156,7 +1163,7 @@ async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
             let reply = DaemonResponse::PairedHostOperationOk {
                 response: OperationResponse {
                     host_id: "https://relay.example/host/m1".into(),
-                    generation: ferryx_daemon::scoped_contracts::Epoch(1),
+                    generation: ferryx_foundation::scoped_contracts::Epoch(1),
                     result: OperationResult::Supervisor(
                         serde_json::json!({ "blob": big_payload }),
                     ),
@@ -1173,7 +1180,7 @@ async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
     let client = DaemonClient::new_with_socket(socket);
     let action = client.paired_host_operation(OperationRequest {
         host_id: "https://relay.example/host/m1".into(),
-        generation: ferryx_daemon::scoped_contracts::Epoch(1),
+        generation: ferryx_foundation::scoped_contracts::Epoch(1),
         operation: Operation::SupervisorPeerMemorySync {
             exchange: serde_json::json!({ "page": 1 }),
         },
@@ -1196,8 +1203,8 @@ async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
 
 #[tokio::test]
 async fn paired_host_operation_oversized_request_returns_non_ambiguous_payload_too_large() {
-    use ferryx_daemon::paired_host::client::{Operation, OperationRequest};
-    use ferryx_daemon::paired_host::upload::is_retryable_client_error;
+    use ferryx_paired_host_runtime::client::{Operation, OperationRequest};
+    use ferryx_paired_host_runtime::upload::is_retryable_client_error;
     use ferryx_daemon::remote::machine_protocol as m;
 
     let root = tempfile::tempdir().unwrap();
@@ -1237,7 +1244,7 @@ async fn paired_host_operation_oversized_request_returns_non_ambiguous_payload_t
     let oversized = "A".repeat(DaemonClient::PAIRED_HOST_REQUEST_LIMIT + 1024);
     let action = client.paired_host_operation(OperationRequest {
         host_id: "https://relay.example/host/m1".into(),
-        generation: ferryx_daemon::scoped_contracts::Epoch(1),
+        generation: ferryx_foundation::scoped_contracts::Epoch(1),
         operation: Operation::PasteUploadChunk {
             request: m::PasteUploadChunkRequest {
                 request_id: "00000000-0000-4000-8000-000000000003".into(),
@@ -1265,5 +1272,4 @@ async fn paired_host_operation_oversized_request_returns_non_ambiguous_payload_t
         !is_retryable_client_error(&err),
         "unsent oversized payload must not be retried"
     );
-}
 }

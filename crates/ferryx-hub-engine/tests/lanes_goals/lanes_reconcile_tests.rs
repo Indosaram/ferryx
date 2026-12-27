@@ -1,4 +1,15 @@
     use ferryx_hub_engine::lanes::reconcile::*;
+    use std::sync::Arc;
+    use ferryx_hub_core::error::HubError;
+    use std::sync::Mutex;
+    use std::sync::PoisonError;
+    use ferryx_hub_engine::lanes::settle_stop::SessionStopper;
+    use sqlx::SqlitePool;
+    use ferryx_hub_engine::lanes::pause;
+    use ferryx_hub_engine::lanes::state;
+    use serde_json::json;
+    use async_trait::async_trait;
+    use ferryx_hub_core::agent_control::AgentControl as _;
 
     #[derive(Default)]
     struct FakeProbe {
@@ -88,7 +99,7 @@
 
     #[tokio::test]
     async fn an_alive_session_is_reattached_and_keeps_its_status() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-a", "working", Some("s1"), "/work/a").await;
         let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s1"]), None)
             .await
@@ -107,7 +118,7 @@
 
     #[tokio::test]
     async fn a_gone_session_fails_once_with_the_transcript_tail() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let dir =
             std::env::temp_dir().join(format!("ferryx-reconcile-lost-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -152,7 +163,7 @@
 
     #[tokio::test]
     async fn a_queued_lane_without_a_kickoff_fails_without_retry() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-q", "queued", None, "/work/q").await;
         let report = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
             .await
@@ -173,7 +184,7 @@
 
     #[tokio::test]
     async fn a_recorded_close_intent_is_finished() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-close", "working", Some("s1"), "/work/close").await;
         sqlx::query("UPDATE lanes SET close_intent_json = ? WHERE key = 'w-close'")
             .bind(intent())
@@ -195,7 +206,7 @@
 
     #[tokio::test]
     async fn a_paused_lane_is_left_parked() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-pause", "working", Some("s1"), "/work/pause").await;
         pause::pause(
             &pool,
@@ -216,7 +227,7 @@
 
     #[tokio::test]
     async fn an_unknown_identity_leaves_the_lane_alone() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-unknown", "working", Some("s1"), "/work/u").await;
         let report = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
             .await
@@ -229,7 +240,7 @@
 
     #[tokio::test]
     async fn a_done_claim_is_left_to_the_settlement_driver() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-claim", "done_claimed", Some("s1"), "/work/c").await;
         let report = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
             .await
@@ -242,7 +253,7 @@
     /// is gone is cleared; an alive pane, or one the probe cannot answer for, is kept.
     #[tokio::test]
     async fn a_blocked_lane_keeps_its_status_and_loses_only_a_dead_pane_id() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-stale", "blocked", Some("s-gone"), "/work/stale").await;
         lane(&pool, "w-live", "blocked", Some("s-live"), "/work/live").await;
         let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s-live"]), None)
@@ -285,7 +296,7 @@
 
     #[tokio::test]
     async fn the_summary_is_capped_on_a_utf8_boundary() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let title = "é".repeat(300);
         for index in 0..60 {
             state::insert_lane(
@@ -309,7 +320,7 @@
 
     #[tokio::test]
     async fn the_summary_lists_open_lanes_and_damaged_records() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         lane(&pool, "w-open", "working", Some("s1"), "/work/open").await;
         sqlx::query("UPDATE lanes SET close_intent_json = '{not json' WHERE key = 'w-open'")
             .execute(&pool)
@@ -324,7 +335,7 @@
 
     #[tokio::test]
     async fn the_summary_round_trips_through_hub_meta() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert_eq!(load_lead_recovery_summary(&pool).await.unwrap(), None);
         persist_lead_recovery_summary(&pool, "first").await.unwrap();
         persist_lead_recovery_summary(&pool, "second")

@@ -1,4 +1,7 @@
     use ferryx_hub_engine::spend_guard::*;
+    use sqlx::SqlitePool;
+    use serde_json::json;
+    use ferryx_hub_core::storage::WriteTx as _;
 
     fn offer(id: &str, message: &str) -> serde_json::Value {
         serde_json::json!({"type": "extension_ui_request", "id": id,
@@ -73,7 +76,7 @@
 
     #[tokio::test]
     async fn recorded_offers_fence_only_at_the_third_distinct_offer() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let t = 1_000_000i64;
         let dialog = |id: &str| offer(id, "Buy credit to keep working");
         for (id, expected) in [("1", false), ("2", false), ("3", true)] {
@@ -115,7 +118,7 @@
 
     #[tokio::test]
     async fn overage_fences_before_the_next_request_and_is_idempotent() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert!(guard_request(&pool, "s").await.allow());
         fence_overage(&pool, "s", "overage", 10).await.unwrap();
         fence_overage(&pool, "s", "overage", 20).await.unwrap();
@@ -138,7 +141,7 @@
 
     #[tokio::test]
     async fn quota_block_emits_one_lead_notice_and_marks_the_lane() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         ferryx_hub_engine::lanes::state::insert_lane(&pool, "ledger", "ledger", "lead", "/tmp", "done")
             .await
             .unwrap();
@@ -191,7 +194,7 @@
 
     #[tokio::test]
     async fn a_pinned_lane_requests_its_model_or_does_not_run() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         const PIN: &str = "provider/large";
         assert_eq!(model_for(&pool, None, "h", &[]).await.unwrap(), Ok(None));
         let goal = pinned_goal(&pool, PIN).await;
@@ -206,7 +209,7 @@
 
     #[tokio::test]
     async fn a_lane_pin_is_persisted_and_read_back() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         ferryx_hub_engine::lanes::state::insert_lane(&pool, "ledger", "ledger", "lead", "/tmp", "done")
             .await
             .unwrap();
@@ -256,7 +259,7 @@
 
     #[tokio::test]
     async fn summary_and_account_migrations_upgrade_from_0074() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         for table in [
             "session_summaries",
             "summary_spend_ledger",
@@ -275,7 +278,7 @@
             .execute(&pool)
             .await
             .unwrap();
-        ferryx_hub_engine::storage::migrator().run(&pool).await.unwrap();
+        ferryx_hub_core::storage::migrator().run(&pool).await.unwrap();
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (75,76)")
                 .fetch_one(&pool)
@@ -302,7 +305,7 @@
 
     #[tokio::test]
     async fn concurrent_summary_reservations_cannot_exceed_daily_cap() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let (a, b) = tokio::join!(
             reserve_summary_budget(&pool, "a", "2026-12-10", "s", 600_000, 0, None),
             reserve_summary_budget(&pool, "b", "2026-12-10", "s", 600_000, 0, None),
@@ -322,7 +325,7 @@
 
     #[tokio::test]
     async fn summary_judge_cap_counts_outstanding_reservations() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         reserve_summary_budget(&pool, "a", "day", "s", 300_000, 0, Some(500_000))
             .await
             .unwrap();
@@ -358,7 +361,7 @@
 
     #[tokio::test]
     async fn unknown_summary_pricing_leaves_no_reservation() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let dispatch = async {
             let estimate = estimate_summary_cost_microusd("unknown/model", 10, 10)?;
             reserve_summary_budget(&pool, "unknown", "day", "s", estimate, 0, None).await
@@ -389,7 +392,7 @@
 
     #[tokio::test]
     async fn the_hub_wide_model_is_kept_from_a_harness_that_does_not_take_it() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let listed = ["gemini-4-neon-high".to_owned()];
         let model = |name: &str| Some(name.to_owned());
         for _ in 0..2 {
@@ -412,7 +415,7 @@
 
     #[tokio::test]
     async fn failed_reservation_rolls_back_and_releases_connection() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         reserve_summary_budget(&pool, "a", "day", "s", 1, 0, None)
             .await
             .unwrap();

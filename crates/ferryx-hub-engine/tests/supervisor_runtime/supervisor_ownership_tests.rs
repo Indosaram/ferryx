@@ -9,7 +9,7 @@
 
     #[tokio::test]
     async fn the_pause_key_is_written_and_cleared() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let read = || async {
             sqlx::query_scalar::<_, String>("SELECT value FROM hub_meta WHERE key = ?")
                 .bind(format!("{PAUSE_KEY_PREFIX}g-1"))

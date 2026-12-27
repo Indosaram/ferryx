@@ -1,11 +1,12 @@
     use ferryx_hub_engine::lanes::supervised::*;
+    use serde_json::json;
     use ferryx_hub_engine::goals::types::GoalMode;
     use ferryx_hub_engine::lanes::pause::pause;
     use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 
     #[tokio::test]
     async fn live_lanes_carry_their_pane_goal_and_pause() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let rt = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
         insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
             .await
@@ -77,7 +78,7 @@
     #[tokio::test]
     async fn a_lane_with_a_contract_carries_its_goal_view() {
         use ferryx_hub_engine::goals::contract::{set_contract, RequirementSpec};
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "goal", "Goal", "lead", "/repo", "file marker")
             .await
             .unwrap();
@@ -119,7 +120,7 @@
 
     #[tokio::test]
     async fn a_lane_without_history_has_no_last_reason() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "fresh", "Fresh", "lead", "/repo", "file marker")
             .await
             .unwrap();

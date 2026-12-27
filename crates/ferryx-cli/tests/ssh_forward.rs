@@ -1,4 +1,4 @@
-//! Integration test joining `crate::cli::ssh_grant_line` with `paired_host::ssh_forward`.
+//! Integration test joining `ferryx_cli::cli::ssh_grant_line` with `paired_host::ssh_forward`.
 //! Pure unit tests live in `ferryx-paired-host-runtime`.
 
 mod hermetic_home {
@@ -246,7 +246,7 @@ fn identity(machine_id: &str, key: &str) -> SshDaemonIdentity {
 async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_epochs() {
     for (n, epoch) in ["7", ""].into_iter().enumerate() {
         let machine_id = format!("machine-ssh-join-{n}");
-        let line = crate::cli::ssh_grant_line(&crate::remote::auth::SshLoginGrant {
+        let line = ferryx_cli::cli::ssh_grant_line(&ferryx_remote_core::auth::SshLoginGrant {
             pairing_token: "grant-token".into(),
             machine_id: machine_id.clone(),
             machine_attach_public_key: KEY_A.into(),
@@ -290,7 +290,7 @@ async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_e
         .await
         .expect("the grant pairs the host");
 
-        let reloaded = crate::paired_host::inventory::Inventory::open_test_loopback(&data)
+        let reloaded = ferryx_paired_host_runtime::inventory::Inventory::open_test_loopback(&data)
             .expect("the paired row reloads");
         assert_eq!(
             reloaded

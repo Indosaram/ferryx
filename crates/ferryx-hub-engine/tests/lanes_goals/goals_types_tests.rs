@@ -1,4 +1,10 @@
     use ferryx_hub_engine::goals::types::*;
+    use serde::Deserialize;
+    use std::str::FromStr;
+    use ferryx_hub_core::error::HubError;
+    use ferryx_hub_proto::supervisor::OperationClass;
+    use serde::Serialize;
+    use serde_json::json;
 
     fn assert_round_trip<T>(all: &[T], as_str: fn(T) -> &'static str)
     where

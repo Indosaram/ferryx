@@ -1,7 +1,7 @@
 //! Security unit tests covering URL allowlist, permissions, path redaction, eval truncation, and deduplication
 //! Authoritative Spec: docs/plans/REMOTE_BROWSER_SCREENCAST_PLAN_2026-09-17.md (§6.1, §6.3, §6.4, §7.1, Phase 7A)
 
-use ferryx_browser_host::browser_security::*;
+use ferryx_remote_core::browser_security::*;
 use ferryx_remote_core::auth::DevicePermission;
 use std::time::{Duration, Instant};
 
@@ -165,7 +165,7 @@ fn test_local_filesystem_path_redaction() {
 
 #[test]
 fn test_r5_json_sanitization_preserves_urls_and_redacts_keys_and_paths() {
-    use crate::remote::browser_ws::sanitize_json_value;
+    use ferryx_browser_host::remote::browser_ws::sanitize_json_value;
 
     let input = serde_json::json!({
         "/Users/indo/config.json": "safe value",

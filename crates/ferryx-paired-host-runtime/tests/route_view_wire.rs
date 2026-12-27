@@ -80,7 +80,7 @@ use serde_json::json;
 
 #[test]
 fn route_list_request_and_response_round_trip() {
-    use ferryx_daemon_protocol::{DaemonRequest, DaemonResponse};
+    use ferryx_daemon_client::daemon::protocol::{DaemonRequest, DaemonResponse};
     assert_eq!(
         serde_json::to_value(DaemonRequest::PairedHostRouteList).unwrap(),
         json!({"type": "pairedHostRouteList"})

@@ -1,4 +1,6 @@
     use ferryx_hub_engine::supervisor::role_health::*;
+    use ferryx_hub_engine::supervisor::obligations::STOPPED;
+    use sqlx::SqlitePool;
 
     async fn call(pool: &SqlitePool, role: &str, outcome: &str, at: &str) {
         sqlx::query(
@@ -15,7 +17,7 @@
 
     #[tokio::test]
     async fn a_role_fails_after_three_failures_since_its_last_success_and_recovers_on_one() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let idle = role(&pool, "decision").await.unwrap();
         assert_eq!((idle.state, idle.code), ("idle", None));
 
@@ -76,7 +78,7 @@
 
     #[tokio::test]
     async fn a_role_that_never_answered_is_failing_from_its_first_failure() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         for at in [
             "2026-12-09T09:00:00+00:00",
             "2026-12-09T09:05:00+00:00",
@@ -160,7 +162,7 @@
     #[tokio::test]
     async fn the_owner_is_told_once_when_a_role_fails_and_once_when_it_recovers() {
         const OWNER_DM: &str = "owner-dm";
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         call(&pool, "decision", "ok", "2026-12-09T08:00:00+00:00").await;
         call(
             &pool,
@@ -243,7 +245,7 @@
     #[tokio::test]
     async fn a_flapping_role_is_told_once_and_recovers_only_after_it_settles() {
         const OWNER_DM: &str = "owner-dm";
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let minute = |m: i64| at("2026-12-09T09:00:00+00:00") + chrono::Duration::seconds(m * 60);
         let pass =
             |m: i64| alert_owner_at(&pool, OWNER_DM, minute(m) + chrono::Duration::seconds(30));
@@ -324,7 +326,7 @@
     #[tokio::test]
     async fn supervisor_role_alert_three_faults_raise_one_action_alert_and_one_recovery() {
         const OWNER_DM: &str = "owner-dm";
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let pass = |minutes: i64| alert_owner_at(&pool, OWNER_DM, t(minutes));
         call_at(&pool, "decision", "ok", 0).await;
         call_at(&pool, "decision", "MHC_PROVIDER", 28).await;
@@ -360,7 +362,7 @@
     /// are not.
     #[tokio::test]
     async fn supervisor_role_alert_the_third_fault_wakes_the_alert_loop() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let observations = RoleObservations::default();
         call_at(&pool, "owner_ingest", "ok", 0).await;
         assert_eq!(observe(&pool, &observations, "owner_ingest").await, None);
@@ -386,7 +388,7 @@
     async fn supervisor_role_alert_an_owner_request_past_its_sla_is_told_once() {
         use ferryx_hub_engine::supervisor::obligations::{mark_answered, open_obligation, update_status};
         const OWNER_DM: &str = "owner-dm";
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let open = |id: &'static str| open_obligation(&pool, "slack", "c", id, None, None);
         open("m-1").await.unwrap();
         open("m-2").await.unwrap();

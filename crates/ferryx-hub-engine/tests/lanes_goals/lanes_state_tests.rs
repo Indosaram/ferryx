@@ -1,4 +1,5 @@
     use ferryx_hub_engine::lanes::state::*;
+    use ferryx_hub_core::storage::WriteTx as _;
 
     #[test]
     fn every_status_pair_matches_the_ported_table() {
@@ -64,7 +65,7 @@
 
     #[tokio::test]
     async fn not_done_can_claim_again_but_cannot_block() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "retry", "retry", "lead", "/tmp", "file marker")
             .await
             .unwrap();
@@ -105,7 +106,7 @@
 
     #[tokio::test]
     async fn verified_done_is_refused_until_the_lane_is_done_claimed() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         insert_lane(&pool, "lane-a", "A", "lead", "/tmp", "file marker")
             .await
             .unwrap();
@@ -133,7 +134,7 @@
 
     #[tokio::test]
     async fn only_one_remediation_lane_can_be_live_at_a_time() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert!(insert_lane_sole_live(
             &pool,
             "cron-fix-a-0001",

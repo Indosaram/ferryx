@@ -70,7 +70,10 @@ async fn with_process<T>(
         .env("RUSTUP_HOME", "/Users/indo/.rustup")
         .args([
             "--exact",
-            concat!(module_path!(), "::paired_host_process_child"),
+            &format!(
+                "{}::paired_host_process_child",
+                module_path!().split_once("::").expect("test module path").1
+            ),
             "--nocapture",
         ])
         .env("A13_PROCESS_ROOT", root)

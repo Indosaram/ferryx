@@ -1,8 +1,10 @@
     use ferryx_hub_engine::chat::intake::*;
+    use ferryx_hub_engine::chat::adapter::ChannelAdapter as _;
+    use ferryx_hub_core::agent_control::AgentControl as _;
 
     #[tokio::test]
     async fn a_held_slack_message_is_abandoned_only_by_a_process_that_is_gone() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         hold_pending(&pool, "C1", "1.000001", "first").await;
         assert!(abandoned(&pool).await.unwrap().is_empty());
         sqlx::query("UPDATE slack_inbound_pending SET instance = 'dead-process'")
@@ -16,7 +18,7 @@
 
     #[tokio::test]
     async fn a_message_is_taken_once_until_the_process_that_never_kept_it_is_gone() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         assert!(take(&pool, "slack", "C1", "1.000001").await);
         assert!(!take(&pool, "slack", "C1", "1.000001").await);
         assert!(take(&pool, "slack", "C2", "1.000001").await);

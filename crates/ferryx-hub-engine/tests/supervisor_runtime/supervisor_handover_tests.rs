@@ -1,6 +1,9 @@
     use sqlx::SqlitePool;
 
     use ferryx_hub_engine::supervisor::handover::*;
+    use ferryx_hub_engine::supervisor::AdmitRequest;
+    use ferryx_hub_engine::supervisor::BoundSession;
+    use ferryx_hub_engine::supervisor::RunState;
     use ferryx_hub_engine::goals::contract::RequirementSpec;
     use ferryx_hub_engine::goals::types::GoalMode;
     use ferryx_hub_engine::supervisor::admission::OperationClass;
@@ -24,7 +27,7 @@
     }
 
     async fn fixture() -> Fixture {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
         let project = create_project(
             &pool,

@@ -1057,7 +1057,7 @@ fn guest_cwd(route: Option<String>, core_folder: String) -> std::io::Result<Stri
         return Ok(folder);
     }
     // Tests keep to the fake core's folder.
-    let root = if cfg!(test) {
+    let root = if cfg!(any(test, feature = "test-support")) {
         None
     } else {
         crate::hub_env::workspace_root()

@@ -1,4 +1,11 @@
     use ferryx_hub_engine::inbox_cards::approval::*;
+    use chrono::DateTime;
+    use sqlx::SqlitePool;
+    use chrono::Utc;
+    use serde_json::Value;
+    use ferryx_hub_core::storage::now_rfc3339;
+    use serde_json::json;
+    use ferryx_hub_core::storage::WriteTx as _;
 
     const LEAD: &str = "lead-session";
 
@@ -78,7 +85,7 @@
 
     #[tokio::test]
     async fn an_owner_approval_hands_the_item_to_the_lead_once() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let id = seed(
             &pool,
             "item-a",
@@ -144,7 +151,7 @@
 
     #[tokio::test]
     async fn a_stranger_click_changes_nothing() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let id = seed(
             &pool,
             "item-b",
@@ -162,7 +169,7 @@
         .unwrap()
         .unwrap();
         assert_eq!(reply.ephemeral.as_deref(), Some(NOT_AUTHORIZED.0));
-        let english = ferryx_hub_engine::locale::scope(ferryx_hub_engine::locale::OwnerLocale::english_utc(), async {
+        let english = ferryx_hub_core::locale::scope(ferryx_hub_core::locale::OwnerLocale::english_utc(), async {
             handle_click(
                 &pool,
                 &click("USTRANGER", &button_value(id, Choice::Once)),
@@ -187,7 +194,7 @@
 
     #[tokio::test]
     async fn always_is_refused_for_a_tainted_outward_send_and_recorded_for_a_draft() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let send = seed(
             &pool,
             "item-send",
@@ -233,7 +240,7 @@
 
     #[tokio::test]
     async fn deny_declines_and_a_closed_item_expires() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let denied = seed(
             &pool,
             "item-deny",
@@ -304,7 +311,7 @@
 
     #[tokio::test]
     async fn age_expiry_cutoff_is_thirty_days_inclusive() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let day = chrono::Duration::days(1);
         let young = seed(
             &pool,
@@ -342,7 +349,7 @@
 
     #[tokio::test]
     async fn a_young_closed_item_still_expires_through_the_click_path() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let closed = seed(
             &pool,
             "age-closed",
@@ -366,7 +373,7 @@
 
     #[tokio::test]
     async fn the_age_sweep_skips_other_origins_and_settled_rows_and_is_idempotent() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let old = chrono::Duration::days(40);
         let aged = seed(
             &pool,
@@ -444,7 +451,7 @@
     async fn a_click_and_the_sweep_at_the_cutoff_agree_in_either_order() {
         let cutoff = chrono::Duration::days(AGE_EXPIRY_DAYS);
         for choice in [Choice::Once, Choice::Always, Choice::Deny] {
-            let click_first = ferryx_hub_engine::storage::memory().await.unwrap();
+            let click_first = ferryx_hub_core::storage::memory().await.unwrap();
             let a = seed(
                 &click_first,
                 "age-x",
@@ -467,7 +474,7 @@
                 0
             );
 
-            let sweep_first = ferryx_hub_engine::storage::memory().await.unwrap();
+            let sweep_first = ferryx_hub_core::storage::memory().await.unwrap();
             let b = seed(
                 &sweep_first,
                 "age-x",
@@ -511,7 +518,7 @@
     async fn a_click_after_a_restart_is_resolved_from_the_database() {
         let path = std::env::temp_dir().join(format!("inbox-approval-{}.db", uuid::Uuid::new_v4()));
         let id = {
-            let pool = ferryx_hub_engine::storage::connect(&path).await.unwrap();
+            let pool = ferryx_hub_core::storage::connect(&path).await.unwrap();
             let id = seed(
                 &pool,
                 "item-r",
@@ -523,7 +530,7 @@
             pool.close().await;
             id
         };
-        let pool = ferryx_hub_engine::storage::connect(&path).await.unwrap();
+        let pool = ferryx_hub_core::storage::connect(&path).await.unwrap();
         let reply = handle_click(
             &pool,
             &click("UOWNER", &button_value(id, Choice::Once)),

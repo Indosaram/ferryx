@@ -1,5 +1,8 @@
     use ferryx_hub_engine::chat::router::*;
-    use ferryx_hub_engine::agent_control::RecordingControl;
+    use ferryx_hub_core::agent_control::AgentOp;
+    use sha2::Digest as _;
+    use ferryx_hub_core::agent_control::AgentControl as _;
+    use ferryx_hub_core::agent_control::RecordingControl;
 
     #[test]
     fn a_thread_route_beats_a_channel_route_and_a_negative_id_is_rejected() {

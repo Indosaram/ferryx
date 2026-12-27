@@ -1,4 +1,7 @@
     use ferryx_hub_engine::mirror::*;
+    use ferryx_hub_engine::chat::session::SessionKey;
+    use sqlx::SqlitePool;
+    use ferryx_hub_core::storage::WriteTx as _;
 
     async fn session(pool: &SqlitePool, key: &str, channel: &str, thread: Option<&str>) {
         sqlx::query(
@@ -14,7 +17,7 @@
 
     #[tokio::test]
     async fn a_cron_delivery_is_mirrored_and_handed_to_the_next_turn_exactly_once() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let key =
             SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
         session(&pool, &key, "C1", None).await;
@@ -74,7 +77,7 @@
 
     #[tokio::test]
     async fn a_backlog_keeps_the_newest_deliveries_and_leaves_the_rest_pending() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         session(&pool, "k", "C1", Some("1.1")).await;
         for n in 0..5 {
             let body = format!("delivery {n} {}", "x".repeat(2000));
@@ -122,7 +125,7 @@
 
     #[tokio::test]
     async fn hub_delivery_to_resolved_dm_channel_reaches_supervisor_briefings() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let dm_key = "5:slack|-|11:D0C9HNVUK5M|-|11:U04M1JNJM8T|11:U0C9ST69M8B";
         sqlx::query(
             "INSERT INTO sessions (session_key, platform, channel_id, thread_id, user_id, state_json) VALUES (?, 'slack', 'D0C9HNVUK5M', NULL, 'U04M1JNJM8T', '{}')",

@@ -3,6 +3,13 @@
     use serde_json::json;
 
     use ferryx_hub_engine::supervisor::work_router::*;
+    use std::sync::Arc;
+    use ferryx_hub_engine::supervisor::scope::ConversationScope;
+    use serde_json::Value;
+    use ferryx_hub_engine::supervisor::work_call::WorkToolHandler;
+    use ferryx_hub_engine::supervisor::work_call::WorkToolRejection;
+    use ferryx_hub_engine::supervisor::work_call::WorkToolRequest;
+    use async_trait::async_trait;
     use ferryx_hub_engine::supervisor::work_call::WorkToolCall;
 
     #[derive(Default)]
@@ -122,7 +129,7 @@
 
     #[tokio::test]
     async fn app_and_system_work_without_slack_registration() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         ferryx_hub_engine::supervisor::ensure_identity(&pool, "desktop:router-test")
             .await
             .unwrap();

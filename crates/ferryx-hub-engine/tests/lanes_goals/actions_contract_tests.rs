@@ -3,7 +3,7 @@ use ferryx_hub_engine::lanes::actions::*;
 #[tokio::test]
 async fn a_file_only_signal_list_is_refused_at_open() {
     // Given an isolated hub and an owner brief with its source thread.
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     // When a lane offers only a worker-writable marker as proof.
     let result = open_lane(
         &pool,
@@ -22,7 +22,7 @@ async fn a_file_only_signal_list_is_refused_at_open() {
 #[tokio::test]
 async fn a_command_check_that_already_passes_at_open_is_refused() {
     // Given an isolated hub and a command that passes before any work.
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     // When that command is offered as the done check.
     let result = open_lane(
         &pool,
@@ -44,7 +44,7 @@ async fn a_command_check_that_already_passes_at_open_is_refused() {
 #[tokio::test]
 async fn a_file_check_next_to_a_command_check_is_refused() {
     // Given a contract whose command fails before work starts.
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     // When a worker-writable marker accompanies a meaningful command.
     let result = open_lane(
         &pool,
@@ -67,7 +67,7 @@ async fn a_file_check_next_to_a_command_check_is_refused() {
 #[tokio::test]
 async fn lane_open_posts_a_kickoff_with_its_checks() {
     // Given an isolated hub.
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     // When a lane opens with a failing check.
     let key = open_lane(
         &pool,
@@ -95,7 +95,7 @@ async fn lane_open_posts_a_kickoff_with_its_checks() {
 
 #[tokio::test]
 async fn an_open_legacy_file_only_lane_is_blocked_at_start() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     ferryx_hub_engine::lanes::state::insert_lane(&pool, "old-file", "Old", "lead", "/tmp", "file marker")
         .await
         .unwrap();
@@ -114,7 +114,7 @@ async fn an_open_legacy_file_only_lane_is_blocked_at_start() {
 
 #[tokio::test]
 async fn a_cron_fix_lane_keeps_its_rerun_settlement() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     ferryx_hub_engine::lanes::state::insert_lane(
         &pool,
         "cron-fix-task",
@@ -140,7 +140,7 @@ async fn a_cron_fix_lane_keeps_its_rerun_settlement() {
 #[tokio::test]
 async fn lane_open_without_brief_or_thread_is_refused() {
     // Given an isolated hub.
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     // When a caller omits the owner's brief and source thread.
     let result = open_lane(
         &pool,
@@ -158,7 +158,7 @@ async fn lane_open_without_brief_or_thread_is_refused() {
 
 #[tokio::test]
 async fn qa_happy_lane_open_with_failing_test_succeeds_and_posts_kickoff() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let dir = std::env::temp_dir().join(format!("ferryx-qa-happy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -195,7 +195,7 @@ async fn qa_happy_lane_open_with_failing_test_succeeds_and_posts_kickoff() {
 
 #[tokio::test]
 async fn qa_failure_file_only_and_true_command_refused_at_open() {
-    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let dir = std::env::temp_dir().join(format!("ferryx-qa-fail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

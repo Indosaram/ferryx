@@ -1308,3 +1308,21 @@ async fn release_dispatch(
 }
 
 mod question;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_scopes_overlap_by_path_prefix() {
+        let scope = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+        assert!(scopes_overlap(&scope(&["src/"]), &scope(&["./src/a.rs"])));
+        assert!(scopes_overlap(
+            &scope(&["ui/src/**"]),
+            &scope(&["ui\\src\\lib"])
+        ));
+        assert!(scopes_overlap(&scope(&["."]), &scope(&["docs"])));
+        assert!(!scopes_overlap(&scope(&["src/a"]), &scope(&["src/ab"])));
+        assert!(!scopes_overlap(&scope(&[]), &scope(&["src"])));
+    }
+}

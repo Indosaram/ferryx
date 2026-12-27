@@ -87,7 +87,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
-use ferryx_browser_host::vault_browser_fill_proxy::GuiBrowserFillProxy;
+use ferryx_browser_host::browser_cli::GuiBrowserFillProxy;
 
 const ORIGIN: &str = "https://example.test";
 const SECRET: &str = "KFX-browser-fill-canary";

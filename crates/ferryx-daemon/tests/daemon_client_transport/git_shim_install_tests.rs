@@ -1,4 +1,10 @@
-#[cfg(test)]
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use ferryx_daemon::terminal::spawn_env::PaneEnvInputs;
+use ferryx_daemon::daemon::git_shim_install::*;
+use ferryx_scope::ssh::git_shim_stage;
+
 mod tests {
     use super::git_shim_stage::{
         is_ferryx_shim, render_windows_cmd_shim, render_windows_ps1_shim,
@@ -178,10 +184,17 @@ mod tests {
 }
 
 /// End-to-end checks that run the staged POSIX shim against real temporary repositories.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 mod repo_tests {
     use super::*;
     use std::process::{Command, Output};
+
+    fn same_dir(left: &Path, right: &Path) -> bool {
+        match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => left == right,
+        }
+    }
 
     const DOTFILES: [&str; 6] = [
         ".zshenv",

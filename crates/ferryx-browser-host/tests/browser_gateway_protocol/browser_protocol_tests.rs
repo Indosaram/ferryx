@@ -1,8 +1,8 @@
 //! Unit and roundtrip tests for Remote Browser Screencast protocol codec and DTOs
 //! Authoritative Spec: docs/plans/REMOTE_BROWSER_SCREENCAST_PLAN_2026-09-17.md (§4.1, §4.2, §7.1, Phase 7A)
 
-use ferryx_browser_host::browser_protocol::*;
-use ferryx_browser_host::browser_ws::BrowserWsSession;
+use ferryx_browser::remote::browser_protocol::*;
+use ferryx_browser_host::remote::browser_ws::BrowserWsSession;
 use ferryx_remote_core::auth::DevicePermission;
 use std::time::Instant;
 

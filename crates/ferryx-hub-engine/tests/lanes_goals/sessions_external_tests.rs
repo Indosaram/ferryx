@@ -9,7 +9,7 @@
 
     #[tokio::test]
     async fn adopting_a_pane_with_a_claim_line_on_screen_claims_nothing() {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let lead =
             SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
         let baseline = PaneSnapshot {

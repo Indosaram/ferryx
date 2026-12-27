@@ -100,6 +100,9 @@ fn ssh_transport_is_live(state: Option<crate::terminal::remote::RemoteConnection
 }
 
 #[cfg(test)]
+#[path = "layout_store_tests.rs"]
+mod layout_store_tests;
+#[cfg(test)]
 #[path = "session_service_machine_tests.rs"]
 mod machine_tests;
 

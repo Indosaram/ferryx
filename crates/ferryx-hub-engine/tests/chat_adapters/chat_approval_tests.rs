@@ -1,4 +1,5 @@
     use ferryx_hub_engine::chat::approval::*;
+    use ferryx_hub_core::agent_control::AgentOp;
     use serde_json::json;
 
     #[test]

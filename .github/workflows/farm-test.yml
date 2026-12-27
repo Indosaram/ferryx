@@ -233,6 +233,8 @@ jobs:
           fi
           rustc --version
 
+      # actions/cache stores paths relative to the workspace, and the container's home is elsewhere, so
+      # these keys must never be shared with the jobs that run directly on the runner.
       - name: Cache Cargo registry and git index
         if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         uses: actions/cache@v4
@@ -241,18 +243,18 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/ferryx-rd/Cargo.lock') }}
+          key: ctr-cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/ferryx-rd/Cargo.lock') }}
           restore-keys: |
-            cargo-reg-v1-${{ runner.os }}-
+            ctr-cargo-reg-v1-${{ runner.os }}-
 
       - name: Cache Bun packages
         if: ${{ inputs.mode == 'js' || inputs.mode == 'full' || inputs.mode == 'auto' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || startsWith(inputs.job, 'ui-test-') }}
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-cache-v1-${{ runner.os }}-${{ hashFiles('bun.lock', 'ui/bun.lock') }}
+          key: ctr-bun-cache-v1-${{ runner.os }}-${{ hashFiles('bun.lock', 'ui/bun.lock') }}
           restore-keys: |
-            bun-cache-v1-${{ runner.os }}-
+            ctr-bun-cache-v1-${{ runner.os }}-
 
       - name: Configure sccache
         if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
@@ -273,14 +275,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: src-tauri/vendor/ghostty/zig-pkg
-          key: farm-zig-pkg-v1-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
+          key: ctr-farm-zig-pkg-v1-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
 
       - name: Cache prebuilt libghostty-vt
         if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.mode == 'pure-rust' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
         uses: actions/cache@v4
         with:
           path: ~/.build-farm/ghostty-vt-cache
-          key: ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+          key: ctr-ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
 
       - name: Run farm-test
         shell: bash
