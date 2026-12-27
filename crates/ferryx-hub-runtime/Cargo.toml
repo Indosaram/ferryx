@@ -131,3 +131,7 @@ tokio = { version = "1.53", features = ["test-util"] }
 [[test]]
 name = "hub_runtime_core_suites"
 required-features = ["test-support"]
+
+[[test]]
+name = "remote_push"
+required-features = ["test-support"]

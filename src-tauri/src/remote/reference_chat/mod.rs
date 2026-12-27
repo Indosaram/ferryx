@@ -22,4 +22,4 @@ pub use types::*;
 /// Route-composition regression source for the reference-chat routes (plan task 13).
 #[cfg(test)]
 #[path = "route_tests.rs"]
-mod route_tests;
+mod route_ipc_tests;

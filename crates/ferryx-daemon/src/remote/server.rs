@@ -13,7 +13,10 @@ pub(crate) mod machine_input_fixture;
 #[path = "machine_owner_socket.rs"]
 pub mod machine_owner_socket;
 #[cfg(feature = "hub")]
-pub use ferryx_hub_runtime::remote::server::supervisor_api;
+pub use ferryx_hub_runtime::remote::server::{
+    live_voice_api, supervisor_api, supervisor_chat_api, supervisor_chat_peer_api,
+    supervisor_memory_peer_api, voice_api,
+};
 pub use ferryx_remote_gateway::remote::server::*;
 
 pub fn create_remote_router(state: Arc<crate::remote::state::RemoteGatewayState>) -> Router {

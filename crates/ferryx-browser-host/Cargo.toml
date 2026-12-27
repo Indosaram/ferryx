@@ -101,3 +101,7 @@ tokio = { version = "1.53", features = ["test-util"] }
 [[test]]
 name = "vault_browser_fill_proxy"
 required-features = ["test-support"]
+
+[[test]]
+name = "browser_gateway_protocol"
+required-features = ["test-support"]
