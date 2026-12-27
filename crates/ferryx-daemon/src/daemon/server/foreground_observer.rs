@@ -153,6 +153,20 @@ impl crate::terminal::program_status_ingest::ProgramStatusPublisher for ProgramS
 }
 
 impl DaemonServer {
+    /// Where a pane's transitions start at its first listing: with the agent whose conversation
+    /// the daemon before this one handed over, so an exit neither daemon saw is still released.
+    fn first_transition(&self, session_id: &str) -> crate::terminal::foreground::ProcessTransition {
+        self.agent_states
+            .retained_state(session_id)
+            .filter(|state| {
+                state.origin == crate::daemon::protocol::AgentStateOrigin::ProcessObserved
+                    && state.provider_session.is_some()
+            })
+            .and_then(|state| state.agent)
+            .map(|agent| crate::terminal::foreground::ProcessTransition::holding(&agent))
+            .unwrap_or_default()
+    }
+
     pub(super) fn spawn_foreground_observer(self: &Arc<Self>) {
         self.spawn_foreground_observer_with(Arc::new(
             crate::terminal::foreground::capture_process_snapshot,
@@ -388,7 +402,7 @@ impl DaemonServer {
                                         .and_then(|_| requested_revisions.get(&id).copied());
                                     let edge = transitions
                                         .entry(id.clone())
-                                        .or_default()
+                                        .or_insert_with(|| server.first_transition(&id))
                                         .observe(observation);
                                     // A program that took the terminal may have enabled the kitty
                                     // keyboard protocol or modifyOtherKeys and been killed before it

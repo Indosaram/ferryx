@@ -74,6 +74,15 @@ pub fn published_agent_id(name: &str) -> String {
 }
 
 impl ProcessTransition {
+    /// A pane whose agent another daemon saw before this one lists the pane for the first time:
+    /// when the agent is gone by then, its exit is still an edge.
+    pub fn holding(agent: &str) -> Self {
+        Self {
+            agent: ferryx_agent_detect::registry::resolve(agent).map(|spec| spec.id),
+            other_streak: 0,
+        }
+    }
+
     pub fn observe(&mut self, current: Option<Foreground>) -> Option<AgentProcessEdge> {
         // Unknown ownership is not evidence in either direction.
         let current = current?;
@@ -1226,6 +1235,27 @@ mod platform {
             assert_eq!(classify(&prompt, 100, 500, pane), None);
         }
 
+        /// A live agent that is not in front (suspended, or its group not in front yet) is still
+        /// the pane's agent, so the shell in front of it is no evidence of its exit.
+        #[test]
+        fn a_live_agent_behind_its_shell_is_not_read_as_the_shell() {
+            let pane = Some(PTS3);
+            let rows = [
+                row(100, 1, 100, pane, "-bash"),
+                row(300, 100, 300, pane, "claude"),
+            ];
+            assert_eq!(
+                classify(&rows, 100, 100, pane),
+                Some(Observation {
+                    foreground: Foreground::Agent {
+                        pid: 300,
+                        agent: "claude",
+                    },
+                    shell_alone: false,
+                })
+            );
+        }
+
         /// Review N2: a writer whose parent exited (reparented to init or a subreaper) in a
         /// background group of its own is neither the shell's child nor in its foreground group,
         /// yet it still has the pane as its controlling terminal and can write to it. Its live
@@ -2213,6 +2243,31 @@ mod tests {
             Some(AgentProcessEdge::Released),
             "an unknown or unrelated foreground must not consume the pending agent exit"
         );
+    }
+
+    #[test]
+    fn an_agent_seen_by_another_daemon_is_released_once_it_is_gone() {
+        let shell = Some(Foreground::Shell);
+        let claude = Some(Foreground::Agent {
+            pid: 42,
+            agent: "claude",
+        });
+        let mut left = ProcessTransition::holding("claude");
+        assert_eq!(left.observe(None), None, "unknown is no evidence");
+        assert_eq!(left.observe(shell), Some(AgentProcessEdge::Released));
+        assert_eq!(left.observe(shell), None);
+        assert_eq!(left.observe(claude), Some(AgentProcessEdge::Observed));
+
+        let mut replaced = ProcessTransition::holding("claude");
+        assert_eq!(replaced.observe(Some(Foreground::Other)), None);
+        assert_eq!(
+            replaced.observe(Some(Foreground::Other)),
+            Some(AgentProcessEdge::Released)
+        );
+
+        let mut running = ProcessTransition::holding("claude");
+        assert_eq!(running.observe(claude), None);
+        assert_eq!(running.observe(shell), Some(AgentProcessEdge::Released));
     }
 
     #[test]
