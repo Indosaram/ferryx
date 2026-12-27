@@ -3,7 +3,7 @@ use crate::daemon::manifest::{HandoverManifest, HandoverRoute};
 use crate::terminal::TerminalService;
 pub use ferryx_daemon_client::daemon::handover::SupervisorLeaseHandover;
 pub(crate) use ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
-pub(crate) use ferryx_daemon_client::daemon::handover::HANDOVER_BUSY;
+pub use ferryx_daemon_client::daemon::handover::HANDOVER_BUSY;
 use ferryx_foundation::runtime_paths::get_runtime_dir;
 use parking_lot::{Mutex, RwLock};
 use std::fs;
@@ -14,26 +14,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
 
-#[cfg(any(not(unix), test))]
+#[cfg(any(not(unix), feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UpgradeAction {
+pub enum UpgradeAction {
     /// Session-preserving handover or an idle re-exec may proceed.
     Proceed,
     /// The platform cannot upgrade without ending live sessions.
     Refuse { live_sessions: usize },
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 impl UpgradeAction {
-    pub(crate) fn is_proceed(self) -> bool {
+    pub fn is_proceed(self) -> bool {
         matches!(self, Self::Proceed)
     }
 }
 
 /// Opt-in gate for the non-unix idle restart. Default OFF: without it the platform keeps the
 /// refusal-only behavior, so a defect in the Windows-only restart wiring cannot cost a daemon.
-#[cfg(any(not(unix), test))]
-pub(crate) fn idle_upgrade_enabled(value: Option<&str>) -> bool {
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn idle_upgrade_enabled(value: Option<&str>) -> bool {
     matches!(value, Some(v) if v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn idle_upgrade_requested() -> bool {
 
 /// A successor inherits the wait window so it can outlast the predecessor's instance lock
 /// instead of failing fast and leaving the machine without a daemon.
-pub(crate) fn successor_lock_wait(value: Option<&str>) -> Option<std::time::Duration> {
+pub fn successor_lock_wait(value: Option<&str>) -> Option<std::time::Duration> {
     if matches!(value, Some(v) if v == "1" || v.eq_ignore_ascii_case("true")) {
         Some(std::time::Duration::from_secs(15))
     } else {
@@ -62,11 +62,8 @@ pub(crate) fn successor_wait_from_env() -> Option<std::time::Duration> {
 /// without session transfer must never upgrade while sessions are live, because the only
 /// alternative is terminating them. Deliberately pure so the invariant is testable without a
 /// daemon, a socket, or a PTY.
-#[cfg(any(not(unix), test))]
-pub(crate) fn upgrade_action(
-    live_sessions: usize,
-    session_transfer_supported: bool,
-) -> UpgradeAction {
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn upgrade_action(live_sessions: usize, session_transfer_supported: bool) -> UpgradeAction {
     if session_transfer_supported || live_sessions == 0 {
         UpgradeAction::Proceed
     } else {
@@ -76,7 +73,7 @@ pub(crate) fn upgrade_action(
 
 /// Answer of a committed predecessor to a request for a local session it transferred to its
 /// successor (todo 8): the successor is that session's only owner.
-pub(crate) const SESSION_NOT_OWNED: &str = "SESSION_NOT_OWNED";
+pub const SESSION_NOT_OWNED: &str = "SESSION_NOT_OWNED";
 
 /// Typed event name of the warning a decision record emits when its successor identity or its
 /// session inventory is unpopulated (plan Phase 4). The absence is deliberate (see
@@ -86,7 +83,7 @@ pub(crate) const DECISION_ACCOUNTING_UNPOPULATED: &str = "handover.decision_acco
 
 /// True when `message` is the retryable spawn-gate refusal. Only this module produces the
 /// token, so the check cannot misclassify another handover failure.
-pub(crate) fn is_spawn_gate_busy(message: &str) -> bool {
+pub fn is_spawn_gate_busy(message: &str) -> bool {
     message.starts_with(HANDOVER_BUSY)
 }
 
@@ -126,17 +123,17 @@ pub(crate) const COMMIT_REPLY_DEADLINE: std::time::Duration = std::time::Duratio
 /// How a candidate resolves its CommitHandover exchange: a confirmed reply, or (when the reply
 /// was lost or failed) the predecessor's durable decision record, is the only proof of
 /// ownership.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitResolution {
+pub enum CommitResolution {
     /// The predecessor's decision is Retired: this candidate is the owner and serves.
     Owner,
     /// Anything else: relinquish, AbortHandover, close the received fds, exit 0.
     Abort,
 }
 
-#[cfg(any(unix, test))]
-pub(crate) fn resolve_commit(
+#[cfg(any(unix, feature = "test-support"))]
+pub fn resolve_commit(
     reply_confirmed: bool,
     recorded: Option<super::handover_transaction::HandoverState>,
 ) -> CommitResolution {
@@ -149,129 +146,13 @@ pub(crate) fn resolve_commit(
 
 /// Faults a test or the QA channel can inject into the predecessor's commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitFault {
+pub enum CommitFault {
     /// The durable decision write fails.
     DecisionWrite,
     /// The CommitHandoverOk reply is dropped before the decision is recorded.
     DropReplyBeforeRecord,
     /// The CommitHandoverOk reply is dropped after the decision is recorded.
     DropReplyAfterRecord,
-}
-
-#[cfg(test)]
-mod upgrade_action_tests {
-    #[cfg(unix)]
-    use super::is_v5_ownership_transfer_enabled;
-    use super::{idle_upgrade_enabled, successor_lock_wait, upgrade_action, UpgradeAction};
-
-    #[test]
-    fn platform_without_session_transfer_must_refuse_while_sessions_are_live() {
-        let decision = upgrade_action(3, false);
-        assert_eq!(decision, UpgradeAction::Refuse { live_sessions: 3 });
-        assert!(!decision.is_proceed());
-        assert_eq!(
-            upgrade_action(1, false),
-            UpgradeAction::Refuse { live_sessions: 1 }
-        );
-    }
-
-    #[test]
-    fn platform_without_session_transfer_may_proceed_when_no_session_is_live() {
-        assert!(upgrade_action(0, false).is_proceed());
-    }
-
-    #[test]
-    fn unix_session_transfer_keeps_proceeding_with_live_sessions() {
-        assert!(upgrade_action(7, true).is_proceed());
-        assert!(upgrade_action(0, true).is_proceed());
-    }
-
-    #[test]
-    fn idle_restart_is_opt_in_only() {
-        assert!(idle_upgrade_enabled(Some("1")));
-        assert!(idle_upgrade_enabled(Some("true")));
-        assert!(idle_upgrade_enabled(Some("TRUE")));
-        assert!(!idle_upgrade_enabled(None));
-        assert!(!idle_upgrade_enabled(Some("0")));
-        assert!(!idle_upgrade_enabled(Some("yes")));
-    }
-
-    #[test]
-    fn only_declared_successors_wait_for_the_instance_lock() {
-        assert_eq!(
-            successor_lock_wait(Some("1")),
-            Some(std::time::Duration::from_secs(15))
-        );
-        assert_eq!(
-            successor_lock_wait(Some("true")),
-            Some(std::time::Duration::from_secs(15))
-        );
-        assert_eq!(successor_lock_wait(None), None);
-        assert_eq!(successor_lock_wait(Some("no")), None);
-    }
-
-    /// Serializes every test that mutates `FERRYX_HANDOVER_V5`; the process environment is
-    /// global, so parallel mutation would make the gate unobservable.
-    #[cfg(unix)]
-    static V5_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Restores the previous flag value on drop, including while unwinding from a panic.
-    #[cfg(unix)]
-    struct V5EnvGuard {
-        _serialized: std::sync::MutexGuard<'static, ()>,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(unix)]
-    impl V5EnvGuard {
-        fn set(value: Option<&str>) -> Self {
-            let serialized = V5_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os("FERRYX_HANDOVER_V5");
-            match value {
-                Some(value) => std::env::set_var("FERRYX_HANDOVER_V5", value),
-                None => std::env::remove_var("FERRYX_HANDOVER_V5"),
-            }
-            Self {
-                _serialized: serialized,
-                previous,
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for V5EnvGuard {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(previous) => std::env::set_var("FERRYX_HANDOVER_V5", previous),
-                None => std::env::remove_var("FERRYX_HANDOVER_V5"),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn explicit_zero_or_false_opts_out_to_legacy_routing() {
-        {
-            let _env = V5EnvGuard::set(None);
-            assert!(is_v5_ownership_transfer_enabled());
-        }
-        for opt_out in ["0", "false", "FALSE", "no", ""] {
-            let _env = V5EnvGuard::set(Some(opt_out));
-            assert!(
-                !is_v5_ownership_transfer_enabled(),
-                "{opt_out:?} must opt out of v5 ownership transfer"
-            );
-        }
-        for opt_in in ["1", "true", "TRUE", "True"] {
-            let _env = V5EnvGuard::set(Some(opt_in));
-            assert!(
-                is_v5_ownership_transfer_enabled(),
-                "{opt_in:?} must enable v5 ownership transfer"
-            );
-        }
-    }
 }
 
 /// Whether a handover transfers PTY ownership (v5) instead of only routing through a draining
@@ -313,193 +194,13 @@ pub struct HandoverV5Metrics {
     pub writer_pid: u32,
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn cancelled_gateway_retains_close_operation_until_it_drains() {
-        // Given: the connection and its independently owned close task each retain retirement.
-        let root = tempfile::tempdir().expect("private fixture");
-        let manager = Arc::new(HandoverManager::new(root.path().join("daemon.sock")));
-        let terminals = Arc::new(TerminalService::default());
-        let connection = manager
-            .retain_request(terminals.clone())
-            .expect("connection guard");
-        let operation = manager
-            .retain_request(terminals.clone())
-            .expect("operation guard");
-        let (finish, finished) = tokio::sync::oneshot::channel();
-        let operation_task = tokio::spawn(async move {
-            finished.await.expect("release operation");
-            drop(operation);
-        });
-        // When: the HTTP connection is cancelled while durable close work is still live.
-        drop(connection);
-        manager.check_retirement_if_empty(&terminals);
-        // Then: cancellation leaves the independently owned operation retained.
-        assert_eq!(*manager.in_flight.lock(), 1);
-        finish.send(()).expect("finish operation");
-        operation_task.await.expect("operation joined");
-        assert_eq!(*manager.in_flight.lock(), 0);
-    }
-
-    #[test]
-    fn handover_commit_does_not_unlink_the_replacement_listener() {
-        // Given: the blocking pool cannot run deferred socket cleanup yet.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .expect("isolated runtime");
-        let dir = tempfile::tempdir().expect("isolated runtime directory");
-        let path = dir.path().join("daemon.sock");
-        let old_listener = UnixListener::bind(&path).expect("old canonical listener");
-        let manager = HandoverManager::new(path.clone());
-        let service = Arc::new(TerminalService::default());
-        let (occupied_tx, occupied_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let worker = runtime.spawn_blocking(move || {
-            occupied_tx.send(()).expect("notify occupied worker");
-            release_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("release occupied worker");
-        });
-        occupied_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("worker occupied");
-
-        // When: handover commits and the new owner replaces the canonical socket.
-        let _runtime_guard = runtime.enter();
-        manager
-            .commit_handover_v4(&service)
-            .expect("commit handover");
-        drop(old_listener);
-        if path.exists() {
-            fs::remove_file(&path).expect("new owner's stale socket cleanup");
-        }
-        let replacement = UnixListener::bind(&path).expect("replacement listener");
-        release_tx.send(()).expect("release worker");
-        runtime.block_on(async {
-            worker.await.expect("occupied worker exited");
-            tokio::task::spawn_blocking(|| {})
-                .await
-                .expect("all queued cleanup completed");
-        });
-
-        // Then: delayed old-owner work cannot remove the new listener's address.
-        assert!(
-            UnixStream::connect(&path).is_ok(),
-            "old handover cleanup unlinked the replacement canonical listener"
-        );
-        drop(replacement);
-    }
-
-    #[test]
-    fn handover_commit_persists_legacy_route_before_releasing_ownership() {
-        let dir = tempfile::tempdir().expect("isolated runtime directory");
-        let canonical = dir.path().join("daemon.sock");
-        let legacy = dir.path().join("legacy.sock");
-        let _canonical_listener = UnixListener::bind(&canonical).expect("canonical listener");
-        let _legacy_listener = UnixListener::bind(&legacy).expect("legacy listener");
-        let manager = HandoverManager::new(canonical.clone());
-        *manager.status.write() = HandoverStatus::Prepared;
-        *manager.legacy_socket_path.write() = Some(legacy.clone());
-        let manifest_path = dir.path().join("handover_routes.json");
-        let mut committed = manager.subscribe_client_abort();
-
-        manager
-            .commit_handover_v4(&Arc::new(TerminalService::default()))
-            .expect("commit with persisted route");
-
-        committed.try_recv().expect("clients may reconnect");
-        assert!(!canonical.exists());
-        assert_eq!(
-            HandoverManifest::load_from_path(&manifest_path).routes,
-            vec![HandoverRoute {
-                legacy_socket_path: legacy,
-                sessions: Vec::new(),
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn handover_v5_commit_retires_immediately_without_routes_or_socket_unlink() {
-        let dir = tempfile::tempdir().expect("isolated runtime directory");
-        let canonical = dir.path().join("daemon.sock");
-        let legacy = dir.path().join("legacy.sock");
-        let _canonical_listener = UnixListener::bind(&canonical).expect("canonical listener");
-        let _legacy_listener = UnixListener::bind(&legacy).expect("legacy listener");
-        let manager = HandoverManager::new(canonical.clone());
-        *manager.status.write() = HandoverStatus::Prepared;
-        *manager.legacy_socket_path.write() = Some(legacy.clone());
-        let manifest_path = dir.path().join("handover_routes.json");
-
-        let (retired_tx, retired_rx) = tokio::sync::oneshot::channel();
-        let retired_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(retired_tx)));
-        manager.set_retirement_action(move || {
-            if let Some(tx) = retired_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-        });
-
-        manager
-            .commit_handover_v5(&Arc::new(TerminalService::default()))
-            .expect("commit v5");
-
-        assert_eq!(manager.status(), HandoverStatus::Retired);
-        assert!(!manager.is_draining());
-        assert!(canonical.exists());
-        assert!(!manifest_path.exists());
-
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), retired_rx)
-            .await
-            .expect("timeout waiting for immediate retirement action");
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn handover_commit_preserves_ownership_when_route_persistence_fails() {
-        let dir = tempfile::tempdir().expect("isolated runtime directory");
-        let canonical = dir.path().join("daemon.sock");
-        let _listener = UnixListener::bind(&canonical).expect("canonical listener");
-        let manager = HandoverManager::new(canonical.clone());
-        *manager.status.write() = HandoverStatus::Prepared;
-        *manager.legacy_socket_path.write() = Some(dir.path().join("legacy.sock"));
-        let lock_path = dir.path().join("daemon.lock");
-        manager.set_lock_files(
-            crate::daemon::server::acquire_daemon_locks(None, &lock_path)
-                .expect("canonical ownership"),
-        );
-        fs::write(dir.path().join("handover_routes.json"), b"{broken")
-            .expect("corrupt route fixture");
-        let mut disconnected = manager.subscribe_client_abort();
-
-        assert!(manager
-            .commit_handover_v4(&Arc::new(TerminalService::default()))
-            .is_err());
-
-        assert_eq!(manager.status(), HandoverStatus::Prepared);
-        assert!(!manager.is_draining());
-        assert!(UnixStream::connect(&canonical).is_ok());
-        assert!(crate::daemon::server::acquire_daemon_locks(None, &lock_path).is_err());
-        assert!(matches!(
-            disconnected.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
-    }
-}
-
 /// Live sessions counted by the control channel, split by kind: local PTYs, ssh (remote)
 /// sessions and paired sessions, by todo 11's live definition (the same fields
 /// TerminalService::describe_live_sessions reports): a local PTY whose reader is still open, an
 /// ssh or paired session that is connected. Q12: an exited or disconnected entry never counts.
 /// No I/O: the process start time describe_live_sessions also reads is not needed for a count,
 /// so this stays safe for the synchronous decisions taken under the status lock.
-pub(crate) fn live_session_counts(terminals: &Arc<TerminalService>) -> (u32, u32, u32) {
+pub fn live_session_counts(terminals: &Arc<TerminalService>) -> (u32, u32, u32) {
     use crate::daemon::protocol::{LiveSessionInfo, LiveSessionKind};
     use crate::terminal::{local_live_info, remote_live_info};
     let pty = terminals.pty_manager();
@@ -550,13 +251,13 @@ pub(crate) fn live_session_counts(terminals: &Arc<TerminalService>) -> (u32, u32
 }
 
 /// Total live sessions of every kind; Shutdown's confirmation and the retirement predicate use it.
-pub(crate) fn live_session_count(terminals: &Arc<TerminalService>) -> u32 {
+pub fn live_session_count(terminals: &Arc<TerminalService>) -> u32 {
     let (local, remote, paired) = live_session_counts(terminals);
     local + remote + paired
 }
 
 /// Counts (local, ssh, paired) entries by todo 11's live definition.
-fn count_live(sessions: &[crate::daemon::protocol::LiveSessionInfo]) -> (u32, u32, u32) {
+pub fn count_live(sessions: &[crate::daemon::protocol::LiveSessionInfo]) -> (u32, u32, u32) {
     use crate::daemon::protocol::LiveSessionKind;
     let mut counts = (0, 0, 0);
     for session in sessions {
@@ -568,63 +269,6 @@ fn count_live(sessions: &[crate::daemon::protocol::LiveSessionInfo]) -> (u32, u3
         }
     }
     counts
-}
-
-#[cfg(test)]
-mod live_count_tests {
-    use super::*;
-    use crate::daemon::protocol::{LiveSessionInfo, LiveSessionKind};
-    use crate::ssh::bridge::RemotePid;
-    use crate::terminal::remote::RemoteConnectionState;
-    use crate::terminal::{local_live_info, remote_live_info};
-
-    /// Q12: an exited local PTY (reader finished) and a disconnected or reconnecting ssh/paired
-    /// entry never count as live; open local readers and connected remotes do.
-    #[test]
-    fn exited_and_disconnected_entries_are_not_counted_live() {
-        let sessions = vec![
-            local_live_info("open".into(), Some(1), None, false),
-            local_live_info("exited".into(), Some(2), None, true),
-            remote_live_info(
-                "ssh-up".into(),
-                RemoteConnectionState::Connected,
-                Some(RemotePid(3)),
-            ),
-            remote_live_info(
-                "ssh-down".into(),
-                RemoteConnectionState::Disconnected,
-                Some(RemotePid(4)),
-            ),
-            remote_live_info(
-                "ssh-retry".into(),
-                RemoteConnectionState::Reconnecting,
-                None,
-            ),
-            LiveSessionInfo::remote(
-                LiveSessionKind::Paired,
-                "paired-up".into(),
-                None,
-                true,
-                true,
-            ),
-            LiveSessionInfo::remote(
-                LiveSessionKind::Paired,
-                "paired-down".into(),
-                None,
-                true,
-                false,
-            ),
-        ];
-        assert_eq!(count_live(&sessions), (1, 1, 1));
-    }
-
-    #[test]
-    fn an_empty_service_has_no_live_sessions() {
-        assert_eq!(
-            live_session_counts(&Arc::new(TerminalService::default())),
-            (0, 0, 0)
-        );
-    }
 }
 
 pub struct RetirementGuard {
@@ -680,7 +324,7 @@ impl Drop for RetirementGuard {
     }
 }
 
-pub(crate) struct SpawnOwnerGuard {
+pub struct SpawnOwnerGuard {
     manager: Arc<HandoverManager>,
 }
 
@@ -701,710 +345,10 @@ impl Drop for SpawnOwnerGuard {
     }
 }
 
-#[cfg(test)]
-mod spawn_owner_tests {
-    use super::*;
-
-    /// run-int1 Q08b: a predecessor that committed (here with nothing retained) stops accepting
-    /// for good, and its accept loops are told to close their listener copies instead of parking
-    /// on a gate that never reopens with the socket still connectable.
-    #[tokio::test]
-    async fn committed_handover_ends_every_gated_accept_loop() {
-        let (_root, manager, terminals, _legacy) = committing_fixture();
-        let parked = {
-            let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.gated_accept(std::future::pending::<()>).await })
-        };
-        tokio::task::yield_now().await;
-        assert!(!parked.is_finished(), "an open gate keeps accepting");
-        let commit = Arc::clone(&manager);
-        tokio::task::spawn_blocking(move || commit.commit_handover_v5(&terminals))
-            .await
-            .unwrap()
-            .unwrap();
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
-            .await
-            .expect("the accept loop must end once the listeners are handed over")
-            .unwrap();
-        assert_eq!(ended, None);
-        assert_eq!(manager.gated_accept(std::future::pending::<()>).await, None);
-    }
-
-    fn committing_fixture() -> (
-        tempfile::TempDir,
-        Arc<HandoverManager>,
-        Arc<TerminalService>,
-        PathBuf,
-    ) {
-        let root = tempfile::tempdir().unwrap();
-        let manager = Arc::new(HandoverManager::new(root.path().join("daemon.sock")));
-        let legacy = root.path().join("legacy.sock");
-        manager.force_prepared_for_test(legacy.clone());
-        manager.set_retirement_action(|| {});
-        (root, manager, Arc::new(TerminalService::default()), legacy)
-    }
-
-    /// A request admitted just before the commit and parked inside its handler keeps the
-    /// decision unwritten until it finishes; new requests are refused HANDOVER_BUSY meanwhile.
-    #[test]
-    fn commit_waits_for_a_barrier_parked_request_before_writing_the_decision() {
-        let (_root, manager, terminals, legacy) = committing_fixture();
-        let transaction = legacy.with_extension("transaction");
-        let parked = Arc::new(std::sync::Barrier::new(2));
-        let request = {
-            let guard = manager
-                .retain_request(terminals.clone())
-                .expect("admitted before commit");
-            let parked = parked.clone();
-            std::thread::spawn(move || {
-                parked.wait(); // handler is running
-                parked.wait(); // released by the test
-                drop(guard);
-            })
-        };
-        parked.wait();
-        let (committing_tx, committing) = std::sync::mpsc::channel();
-        manager.notify_when_committing(committing_tx);
-        let commit = {
-            let manager = manager.clone();
-            let terminals = terminals.clone();
-            std::thread::spawn(move || manager.commit_handover_v5(&terminals))
-        };
-        committing.recv().expect("gate closed");
-        assert_eq!(manager.status(), HandoverStatus::Committing);
-        assert!(
-            !manager.accept_gate_open(),
-            "public accepts must stop while committing"
-        );
-        assert!(
-            !transaction.exists(),
-            "decision written while a request was parked"
-        );
-        let refusal = manager
-            .retain_request(terminals.clone())
-            .err()
-            .expect("new request refused");
-        assert!(is_spawn_gate_busy(&refusal), "{refusal}");
-        assert!(manager.retain_spawn_owner().is_err());
-
-        parked.wait();
-        request.join().unwrap();
-        commit
-            .join()
-            .unwrap()
-            .expect("commit after the parked request finished");
-        assert!(
-            transaction.exists(),
-            "decision missing after the parked request finished"
-        );
-        assert_eq!(manager.status(), HandoverStatus::Retired);
-        assert!(!manager.accept_gate_open());
-    }
-
-    #[test]
-    fn decision_write_failure_reopens_the_gate_and_keeps_serving() {
-        let (_root, manager, terminals, legacy) = committing_fixture();
-        manager.inject_commit_fault(Some(CommitFault::DecisionWrite));
-        let error = manager.commit_handover_v5(&terminals).unwrap_err();
-        assert!(error.contains("decision write failed"), "{error}");
-        assert_eq!(manager.status(), HandoverStatus::Prepared);
-        assert!(
-            manager.accept_gate_open(),
-            "accepts must resume after a failed commit"
-        );
-        assert!(!legacy.with_extension("transaction").exists());
-        // The predecessor serves new requests again and the candidate can still abort cleanly.
-        drop(
-            manager
-                .retain_request(terminals.clone())
-                .expect("serves new requests"),
-        );
-        manager.abort_handover().expect("candidate abort accepted");
-        assert_eq!(manager.status(), HandoverStatus::Active);
-        assert_eq!(
-            HandoverManager::recorded_decision(&legacy).unwrap(),
-            Some(super::super::handover_transaction::HandoverState::Active),
-            "the only durable decision is the abort, never Retired"
-        );
-    }
-
-    /// Lease client double: hands over `fence` and records freezes and thaws.
-    struct LeaseDouble {
-        fence: Option<u64>,
-        frozen: AtomicBool,
-        thawed: AtomicBool,
-    }
-
-    impl SupervisorLeaseHandover for LeaseDouble {
-        fn freeze_for_handover(
-            &self,
-        ) -> Option<super::super::handover_transaction::SupervisorLeaseTransfer> {
-            self.frozen.store(true, Ordering::SeqCst);
-            self.fence.map(
-                |fence| super::super::handover_transaction::SupervisorLeaseTransfer {
-                    machine_id: "rec-a".into(),
-                    fence,
-                    deadline_unix_ms: 1_800_000_105_000,
-                    supervisor_id: "default".into(),
-                },
-            )
-        }
-
-        fn thaw_after_failed_handover(&self) {
-            self.thawed.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn lease_double(fence: Option<u64>) -> Arc<LeaseDouble> {
-        Arc::new(LeaseDouble {
-            fence,
-            frozen: AtomicBool::new(false),
-            thawed: AtomicBool::new(false),
-        })
-    }
-
-    /// Plan todo 9: the commit decision freezes the lease client and carries its lease to the
-    /// successor, which reads it back from the same record.
-    #[test]
-    fn the_commit_decision_hands_the_supervisor_lease_to_the_successor() {
-        let (_root, manager, terminals, legacy) = committing_fixture();
-        let lease = lease_double(Some(7));
-        manager.set_supervisor_lease(Some(lease.clone()));
-        manager.commit_handover_v5(&terminals).expect("commit");
-        assert!(
-            lease.frozen.load(Ordering::SeqCst),
-            "the predecessor stops renewing at commit"
-        );
-        assert!(!lease.thawed.load(Ordering::SeqCst));
-        let handed =
-            HandoverManager::recorded_supervisor_lease(&legacy).expect("lease in the record");
-        assert_eq!((handed.machine_id.as_str(), handed.fence), ("rec-a", 7));
-
-        let successor = HandoverManager::new(legacy.with_file_name("successor.sock"));
-        successor.adopt_recorded_supervisor_lease(&legacy);
-        assert_eq!(successor.take_handed_supervisor_lease(), Some(handed));
-        assert_eq!(successor.take_handed_supervisor_lease(), None, "taken once");
-    }
-
-    /// The conversations travel in the commit record only, and neither a record without them nor
-    /// an entry this build cannot read changes the decision.
-    #[test]
-    fn the_commit_decision_hands_the_learned_conversations_to_the_successor() {
-        use super::super::handover_transaction::HandoverState;
-        use crate::daemon::agent_state::{AgentState, AgentStateHub};
-        use crate::daemon::protocol::{
-            AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
-        };
-
-        let states = Arc::new(AgentStateHub::default());
-        states.publish_canonical(AgentState {
-            session_id: "s1".into(),
-            state: "idle".into(),
-            agent: Some("claude".into()),
-            provider_session: Some(AgentProviderSession {
-                key: AgentProviderSessionKey::SessionId,
-                id: "switched".into(),
-                transcript_path: None,
-                launcher: None,
-            }),
-            detail: None,
-            origin: AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
-        let learned = states.learned_conversations();
-        assert_eq!(learned.len(), 1);
-
-        let recorded = HandoverManager::recorded_agent_conversations;
-        let (_root, manager, _terminals, legacy) = committing_fixture();
-        manager.set_agent_states(Arc::clone(&states));
-        manager.abort_handover().expect("abort");
-        assert!(recorded(&legacy).is_empty());
-
-        let (_root, manager, terminals, legacy) = committing_fixture();
-        manager.set_agent_states(states);
-        manager.commit_handover_v5(&terminals).expect("commit");
-        assert_eq!(recorded(&legacy), learned);
-
-        let record = legacy.with_extension("transaction");
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-        let entries = json["agentConversations"].as_array_mut().unwrap();
-        entries.push(serde_json::json!({"sessionId": "s2", "providerSession": "unknown"}));
-        std::fs::write(&record, json.to_string()).unwrap();
-        assert_eq!(recorded(&legacy), learned);
-        json.as_object_mut().unwrap().remove("agentConversations");
-        std::fs::write(&record, json.to_string()).unwrap();
-        assert!(recorded(&legacy).is_empty());
-        assert_eq!(
-            HandoverManager::recorded_decision(&legacy).unwrap(),
-            Some(HandoverState::Retired)
-        );
-    }
-
-    #[test]
-    fn a_failed_decision_write_resumes_renewing_and_an_abort_hands_nothing_over() {
-        let (_root, manager, terminals, legacy) = committing_fixture();
-        let lease = lease_double(Some(7));
-        manager.set_supervisor_lease(Some(lease.clone()));
-        // The decision cannot be written: its pending file is already taken.
-        std::fs::write(legacy.with_extension("transaction.pending"), b"").unwrap();
-        manager.commit_handover_v5(&terminals).unwrap_err();
-        assert!(lease.frozen.load(Ordering::SeqCst));
-        assert!(
-            lease.thawed.load(Ordering::SeqCst),
-            "no decision on disk: the predecessor keeps the lease"
-        );
-
-        std::fs::remove_file(legacy.with_extension("transaction.pending")).unwrap();
-        manager.abort_handover().expect("abort");
-        assert_eq!(
-            HandoverManager::recorded_supervisor_lease(&legacy),
-            None,
-            "an abort record carries no lease"
-        );
-    }
-
-    /// A decision write that fails after taking its pending file removes it again, so the next
-    /// decision for the same handover can still be written.
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_decision_write_leaves_no_pending_file_behind() {
-        let (_root, manager, terminals, legacy) = committing_fixture();
-        // A directory at the decision path makes the rename fail after the pending file exists.
-        std::fs::create_dir(legacy.with_extension("transaction")).unwrap();
-        manager.commit_handover_v5(&terminals).unwrap_err();
-        assert!(
-            !legacy.with_extension("transaction.pending").exists(),
-            "the pending file must not survive"
-        );
-        assert_eq!(manager.status(), HandoverStatus::Prepared);
-
-        std::fs::remove_dir(legacy.with_extension("transaction")).unwrap();
-        manager
-            .abort_handover()
-            .expect("a later decision is still writable");
-    }
-
-    /// Only a prepared handover commits: an Active daemon has no legacy socket and no decision
-    /// record, so a commit there would retire the only owner of every session.
-    #[test]
-    fn an_unprepared_daemon_refuses_to_commit() {
-        let root = tempfile::tempdir().unwrap();
-        let manager = Arc::new(HandoverManager::new(root.path().join("daemon.sock")));
-        manager.set_retirement_action(|| panic!("an unprepared daemon must not retire"));
-        let error = manager
-            .commit_handover_v5(&Arc::new(TerminalService::default()))
-            .unwrap_err();
-        assert!(error.contains("Active"), "{error}");
-        assert_eq!(manager.status(), HandoverStatus::Active);
-        assert!(manager.accept_gate_open());
-    }
-
-    /// A committed predecessor exits only once the handler answering the commit is done with it.
-    #[tokio::test]
-    async fn a_committed_predecessor_retires_after_the_commit_reply() {
-        let (_root, manager, terminals, _legacy) = committing_fixture();
-        let (retired_tx, mut retired) = tokio::sync::watch::channel(false);
-        manager.set_retirement_action(move || {
-            retired_tx.send_replace(true);
-        });
-        let reply = manager.expect_commit_reply();
-        let commit = Arc::clone(&manager);
-        tokio::task::spawn_blocking(move || commit.commit_handover_v5(&terminals))
-            .await
-            .unwrap()
-            .unwrap();
-        // Held well past the old fixed 100 ms delay: no retirement while the reply is pending.
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                retired.wait_for(|done| *done)
-            )
-            .await
-            .is_err(),
-            "retired before the commit reply was written"
-        );
-        reply.send(()).unwrap();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            retired.wait_for(|done| *done),
-        )
-        .await
-        .expect("retires once the reply is written")
-        .unwrap();
-    }
-
-    /// An abort decision never freezes the lease client: the predecessor keeps the hub and
-    /// keeps renewing, and nothing needs thawing.
-    #[test]
-    fn an_abort_decision_leaves_the_lease_client_renewing() {
-        let (_root, manager, _terminals, legacy) = committing_fixture();
-        let lease = lease_double(Some(7));
-        manager.set_supervisor_lease(Some(lease.clone()));
-        manager.abort_handover().expect("abort");
-        assert_eq!(manager.status(), HandoverStatus::Active);
-        assert_eq!(
-            HandoverManager::recorded_decision(&legacy).unwrap(),
-            Some(super::super::handover_transaction::HandoverState::Active)
-        );
-        assert!(
-            !lease.frozen.load(Ordering::SeqCst),
-            "an abort must not stop renewing"
-        );
-        assert!(!lease.thawed.load(Ordering::SeqCst));
-    }
-
-    /// Only a committed (Retired) record hands a lease over, even when an abort record was
-    /// written carrying one.
-    #[test]
-    fn only_a_retired_record_hands_over_its_supervisor_lease() {
-        use super::super::handover_transaction::{
-            HandoverState, HandoverTransaction, SupervisorLeaseTransfer,
-        };
-        let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join("legacy.sock");
-        let identity = legacy.to_string_lossy().into_owned();
-        let lease = SupervisorLeaseTransfer {
-            machine_id: "rec-a".into(),
-            fence: 7,
-            deadline_unix_ms: 1_800_000_105_000,
-            supervisor_id: "default".into(),
-        };
-        let write = |state: HandoverState, rollback_reason: Option<&str>| {
-            let mut record =
-                HandoverTransaction::new_simple(&identity, &identity, 1, 0, 0, 0, &identity);
-            record.state = state;
-            record.rollback_reason = rollback_reason.map(str::to_owned);
-            record.supervisor_lease = Some(lease.clone());
-            std::fs::write(
-                legacy.with_extension("transaction"),
-                serde_json::to_vec(&record).unwrap(),
-            )
-            .unwrap();
-        };
-
-        write(HandoverState::Active, Some("predecessor abort decision"));
-        assert_eq!(
-            HandoverManager::recorded_decision(&legacy).unwrap(),
-            Some(HandoverState::Active)
-        );
-        assert_eq!(
-            HandoverManager::recorded_supervisor_lease(&legacy),
-            None,
-            "an abort hands nothing over"
-        );
-        let successor = HandoverManager::new(root.path().join("successor.sock"));
-        successor.adopt_recorded_supervisor_lease(&legacy);
-        assert_eq!(successor.take_handed_supervisor_lease(), None);
-
-        write(HandoverState::Retired, None);
-        assert_eq!(
-            HandoverManager::recorded_supervisor_lease(&legacy),
-            Some(lease)
-        );
-    }
-
-    /// A failed decision write thaws the frozen lease client only when no record reached the
-    /// disk; an unreadable or readable record keeps it frozen.
-    #[test]
-    fn only_a_missing_record_after_a_failed_decision_write_resumes_renewing() {
-        use super::super::handover_transaction::HandoverState;
-        assert!(HandoverManager::decision_missing(&Ok(None)));
-        assert!(
-            !HandoverManager::decision_missing(&Err("unreadable record".into())),
-            "it may be the commit"
-        );
-        assert!(
-            !HandoverManager::decision_missing(&Ok(Some(HandoverState::Retired))),
-            "the commit landed"
-        );
-        assert!(!HandoverManager::decision_missing(&Ok(Some(
-            HandoverState::Active
-        ))));
-    }
-
-    fn control_fixture() -> (Arc<HandoverManager>, Arc<TerminalService>) {
-        let root = tempfile::tempdir().unwrap();
-        let manager = Arc::new(HandoverManager::new(root.path().join("control.sock")));
-        (manager, Arc::new(TerminalService::default()))
-    }
-
-    #[test]
-    fn control_shutdown_with_wrong_count_restores_active() {
-        use crate::daemon::control::ShutdownDecision;
-        let (manager, terminals) = control_fixture();
-        let decision = manager.control_shutdown(&terminals, 1);
-        assert_eq!(
-            decision,
-            ShutdownDecision::CountChanged {
-                restore: crate::daemon::control::OwnerStatus::Active,
-                live: 0
-            }
-        );
-        assert_eq!(manager.status(), HandoverStatus::Active);
-        assert!(!manager.retiring_signalled());
-        assert!(manager.retain_spawn_owner().is_ok());
-    }
-
-    #[test]
-    fn control_shutdown_while_a_spawn_is_parked_answers_spawn_in_flight() {
-        use crate::daemon::control::{ShutdownDecision, CODE_SPAWN_IN_FLIGHT};
-        let (manager, terminals) = control_fixture();
-        let parked = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let spawn = {
-            let manager = manager.clone();
-            let parked = parked.clone();
-            std::thread::spawn(move || {
-                let guard = manager.retain_spawn_owner().unwrap();
-                parked.wait();
-                parked.wait();
-                drop(guard);
-            })
-        };
-        parked.wait();
-        assert_eq!(
-            manager.control_shutdown(&terminals, 0),
-            ShutdownDecision::Refuse(CODE_SPAWN_IN_FLIGHT)
-        );
-        assert_eq!(manager.status(), HandoverStatus::Active);
-        parked.wait();
-        spawn.join().unwrap();
-    }
-
-    #[test]
-    fn control_shutdown_first_makes_the_next_spawn_daemon_retiring() {
-        use crate::daemon::control::{ShutdownDecision, CODE_DAEMON_RETIRING};
-        let (manager, terminals) = control_fixture();
-        assert_eq!(
-            manager.control_shutdown(&terminals, 0),
-            ShutdownDecision::Proceed { live: 0 }
-        );
-        assert_eq!(manager.status(), HandoverStatus::Retiring);
-        let refusal = manager.retain_spawn_owner().err().expect("spawn refused");
-        assert!(refusal.starts_with(CODE_DAEMON_RETIRING), "{refusal}");
-    }
-
-    #[test]
-    fn control_shutdown_stale_count_on_retiring_daemon_stays_retiring() {
-        use crate::daemon::control::ShutdownDecision;
-        let (manager, terminals) = control_fixture();
-        manager.control_retire_when_idle(&terminals);
-        assert!(matches!(
-            manager.control_shutdown(&terminals, 5),
-            ShutdownDecision::CountChanged { .. }
-        ));
-        assert_eq!(manager.status(), HandoverStatus::Retiring);
-    }
-
-    #[test]
-    fn control_retire_and_shutdown_on_draining_daemon_change_nothing() {
-        use crate::daemon::control::{ShutdownDecision, CODE_NOT_ACTIVE_OWNER};
-        let (manager, terminals) = control_fixture();
-        *manager.status.write() = HandoverStatus::Draining;
-        assert_eq!(manager.control_retire_when_idle(&terminals), 0);
-        assert_eq!(manager.status(), HandoverStatus::Draining);
-        assert_eq!(
-            manager.control_shutdown(&terminals, 0),
-            ShutdownDecision::Refuse(CODE_NOT_ACTIVE_OWNER)
-        );
-        assert_eq!(manager.status(), HandoverStatus::Draining);
-    }
-
-    #[tokio::test]
-    async fn control_retire_when_idle_waits_for_a_parked_spawn() {
-        use crate::daemon::control::CODE_DAEMON_RETIRING;
-        let (manager, terminals) = control_fixture();
-        let parked = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let spawn = {
-            let manager = manager.clone();
-            let parked = parked.clone();
-            std::thread::spawn(move || {
-                let guard = manager.retain_spawn_owner().unwrap();
-                parked.wait();
-                parked.wait();
-                drop(guard);
-            })
-        };
-        parked.wait();
-        assert_eq!(manager.control_retire_when_idle(&terminals), 0);
-        assert_eq!(manager.status(), HandoverStatus::Retiring);
-        manager.check_retirement_if_empty(&terminals);
-        assert!(
-            !manager.retiring_signalled(),
-            "no exit while a spawn is parked"
-        );
-        let refusal = manager
-            .retain_spawn_owner()
-            .err()
-            .expect("second spawn refused");
-        assert!(refusal.starts_with(CODE_DAEMON_RETIRING), "{refusal}");
-        let ready = manager.retiring_ready();
-        parked.wait();
-        spawn.join().unwrap();
-        // The dropped SpawnOwnerGuard re-checked the predicate; notify_one left a permit.
-        tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
-            .await
-            .expect("retirement signalled after the parked spawn finished");
-        assert!(manager.retiring_signalled());
-    }
-
-    #[test]
-    fn control_retirement_waits_for_in_flight_request() {
-        let (manager, terminals) = control_fixture();
-        let request = manager.retain_request(terminals.clone()).unwrap();
-        manager.control_retire_when_idle(&terminals);
-        manager.check_retirement_if_empty(&terminals);
-        assert!(
-            !manager.retiring_signalled(),
-            "no exit while a response is unflushed"
-        );
-        drop(request);
-        assert!(manager.retiring_signalled());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn local_split_reliability_handover_private_prepare_after_publication() {
-        let root = tempfile::tempdir().unwrap();
-        let canonical = root.path().join("private.sock");
-        let manager = Arc::new(HandoverManager::new(canonical.clone()));
-        let terminals = Arc::new(TerminalService::default());
-        let owner = manager.retain_spawn_owner().unwrap();
-        // F2-1 (`ecf80277`) made every spawn-gate refusal a typed, retryable busy token that
-        // ALSO names the guard, so the bare-token equality this test predates is stale:
-        // assert the token and the guard it names, as the F2 contract states.
-        let refusal = manager.prepare_handover(&terminals).unwrap_err();
-        assert!(is_spawn_gate_busy(&refusal), "{refusal}");
-        assert!(refusal.contains("1 in-flight spawn"), "{refusal}");
-        assert_eq!(manager.status(), HandoverStatus::Active);
-        drop(owner);
-        // `prepare_handover` allocates the legacy socket inside the daemon runtime directory
-        // (`get_runtime_dir()`), never inside this fixture's canonical socket directory, so the
-        // containment target is that runtime directory rather than `root`.
-        let runtime_dir = get_runtime_dir();
-        fs::create_dir_all(&runtime_dir).expect("daemon runtime directory");
-        let (legacy, sessions, listener) = manager.prepare_handover(&terminals).unwrap();
-        assert!(
-            legacy.starts_with(&runtime_dir),
-            "legacy socket {} must live inside the daemon runtime directory {}",
-            legacy.display(),
-            runtime_dir.display()
-        );
-        assert!(legacy
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("legacy-")));
-        assert!(sessions.is_empty());
-        assert!(manager.retain_spawn_owner().is_err());
-        manager.abort_handover().unwrap();
-        drop(listener);
-        assert!(!legacy.exists());
-        assert!(manager.retain_spawn_owner().is_ok());
-    }
-
-    #[test]
-    fn local_split_reliability_handover_prepared_owner_and_abort() {
-        let root = tempfile::tempdir().unwrap();
-        let manager = Arc::new(HandoverManager::new(root.path().join("private.sock")));
-        let owner = manager.retain_spawn_owner().unwrap();
-        let terminals = Arc::new(TerminalService::default());
-        // F2-1 (`ecf80277`): the refusal is the typed, retryable busy token naming the
-        // in-flight spawn, not the bare `HANDOVER_BUSY` this test predates.
-        let refusal = manager.commit_handover_v5(&terminals).unwrap_err();
-        assert!(is_spawn_gate_busy(&refusal), "{refusal}");
-        assert!(refusal.contains("1 in-flight spawn"), "{refusal}");
-        drop(owner);
-        *manager.status.write() = HandoverStatus::Prepared;
-        // The same typed token covers the other guard: a prepared handover refuses a new
-        // spawn, and the refusal names the status it is in. (`SpawnOwnerGuard` is not
-        // `Debug`, so this matches rather than calling `unwrap_err`.)
-        let prepared_refusal = match manager.retain_spawn_owner() {
-            Ok(_) => panic!("a prepared handover must not admit a new spawn owner"),
-            Err(refusal) => refusal,
-        };
-        assert!(is_spawn_gate_busy(&prepared_refusal), "{prepared_refusal}");
-        assert!(prepared_refusal.contains("Prepared"), "{prepared_refusal}");
-        manager.abort_handover().unwrap();
-        assert!(manager.retain_spawn_owner().is_ok());
-    }
-
-    /// F2 retry contract. A handover blocked by an in-flight spawn is a *retryable* busy
-    /// outcome, not a structural failure: while the spawn holds the gate the refusal is the
-    /// typed `HANDOVER_BUSY` outcome naming the guard, and the same handover succeeds once
-    /// that spawn completes.
-    #[cfg(unix)]
-    #[test]
-    fn a_blocked_handover_reports_busy_and_succeeds_on_retry_after_the_spawn_completes() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _runtime_guard = runtime.enter();
-        let root = tempfile::tempdir().unwrap();
-        let manager = Arc::new(HandoverManager::new(root.path().join("private.sock")));
-        let terminals = Arc::new(TerminalService::default());
-
-        // Given: one in-flight spawn holds the gate for its whole lifecycle.
-        let spawn = manager.retain_spawn_owner().expect("spawn claims the gate");
-
-        // When: a handover is prepared while that spawn is still in flight.
-        let refusal = match manager.prepare_handover(&terminals) {
-            Ok(_) => panic!("a handover must not prepare while a spawn is in flight"),
-            Err(refusal) => refusal,
-        };
-
-        // Then: the refusal is the retryable spawn-gate outcome, and it names the guard.
-        assert!(is_spawn_gate_busy(&refusal), "{refusal}");
-        assert!(refusal.contains("1 in-flight spawn"), "{refusal}");
-        assert_eq!(manager.status(), HandoverStatus::Active);
-
-        // When: the spawn completes and the caller retries the same handover.
-        drop(spawn);
-        let runtime_dir = get_runtime_dir();
-        fs::create_dir_all(&runtime_dir).expect("daemon runtime directory");
-        let (legacy, sessions, listener) = manager
-            .prepare_handover(&terminals)
-            .expect("the retry succeeds once the spawn has completed");
-
-        // Then: the retry takes the handover instead of reporting busy again.
-        assert!(sessions.is_empty());
-        assert!(legacy.exists());
-        assert_eq!(manager.status(), HandoverStatus::Prepared);
-        manager.abort_handover().unwrap();
-        drop(listener);
-    }
-
-    #[test]
-    fn generated_legacy_socket_paths_are_unique_and_parseable_for_predecessor_pid() {
-        let pid = std::process::id();
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..100 {
-            let path = HandoverManager::generate_legacy_socket_path();
-            assert!(
-                seen.insert(path.clone()),
-                "legacy path {} generated more than once",
-                path.display()
-            );
-            let file_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("valid legacy socket file name");
-            assert!(file_name.starts_with(&format!("legacy-{pid}-")));
-            #[cfg(feature = "local-split-qa")]
-            {
-                assert_eq!(
-                    crate::daemon::qa_producers::predecessor_pid_from_legacy_path(&path),
-                    Some(pid)
-                );
-            }
-        }
-    }
-}
-
 type CommitCallbacks = Arc<Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>>;
 
 pub struct HandoverManager {
-    status: Arc<RwLock<HandoverStatus>>,
+    pub status: Arc<RwLock<HandoverStatus>>,
     /// Duplicates of this daemon's public listening sockets (canonical data, control,
     /// agent-state), kept so a HandoverCandidate can be sent the same sockets (todo 8). Closing
     /// these never unlinks a path or closes the socket the other copies share.
@@ -1426,25 +370,25 @@ pub struct HandoverManager {
     /// QA channel so a candidate can prove it accepted nothing before commit.
     accept_counts: [std::sync::atomic::AtomicU64; 3],
     spawn_owners: std::sync::atomic::AtomicUsize,
-    legacy_socket_path: Arc<RwLock<Option<PathBuf>>>,
+    pub legacy_socket_path: Arc<RwLock<Option<PathBuf>>>,
     canonical_lock_files: Arc<Mutex<Option<DaemonLockFiles>>>,
     canonical_socket_path: PathBuf,
     is_draining: Arc<AtomicBool>,
-    in_flight: Mutex<usize>,
+    pub in_flight: Mutex<usize>,
     /// Signalled whenever in_flight returns to zero; the Committing gate waits on it.
     in_flight_zero: parking_lot::Condvar,
     commit_fault: Mutex<Option<CommitFault>>,
     /// Local sessions this daemon exported to a candidate. After commit they belong to the
     /// successor and every request for one is answered SESSION_NOT_OWNED here.
     transferred_locals: Mutex<std::collections::HashSet<String>>,
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     committing_hook: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// Set by `force_prepared_for_test`: the fixture's commit takes the v5 path whatever
     /// `FERRYX_HANDOVER_V5` the test process inherited.
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(all(unix, feature = "test-support"))]
     v5_pinned_for_test: AtomicBool,
     /// Test seam: replaces only the OS job start of a RequestUpgrade candidate start.
-    #[cfg(all(test, unix))]
+    #[cfg(all(feature = "test-support", unix))]
     candidate_starter:
         Mutex<Option<Arc<dyn crate::daemon::handover_request::CandidateStarter + Send + Sync>>>,
     retirement_action: RwLock<Arc<dyn Fn() + Send + Sync>>,
@@ -1507,7 +451,7 @@ impl HandoverManager {
     /// The agent conversations a predecessor wrote into its committed decision record beside
     /// `legacy`: none from an older predecessor or for an abort decision. An entry this build
     /// cannot read is skipped. Blocking (one small file read).
-    pub(crate) fn recorded_agent_conversations(
+    pub fn recorded_agent_conversations(
         legacy: &std::path::Path,
     ) -> Vec<super::agent_state::LearnedConversation> {
         let Some(record) = Self::committed_record(legacy) else {
@@ -1542,7 +486,7 @@ impl HandoverManager {
     }
 
     /// Registers where the commit decision reads the learned agent conversations.
-    pub(crate) fn set_agent_states(&self, states: Arc<super::agent_state::AgentStateHub>) {
+    pub fn set_agent_states(&self, states: Arc<super::agent_state::AgentStateHub>) {
         *self.agent_states.write() = Some(states);
     }
 
@@ -1662,7 +606,7 @@ impl HandoverManager {
     /// After a failed decision write: true only when no decision is on disk. An unreadable
     /// record may still be a commit the successor reads, so the lease client stays frozen and
     /// its hub stands down at the lease deadline rather than risk two holders of one fence.
-    fn decision_missing(
+    pub fn decision_missing(
         recorded: &Result<Option<super::handover_transaction::HandoverState>, String>,
     ) -> bool {
         matches!(recorded, Ok(None))
@@ -1671,7 +615,7 @@ impl HandoverManager {
     /// The accounting field a decision record leaves unpopulated by construction, `None` when it
     /// carries every field. This is what the typed warning names, and what keeps "unpopulated"
     /// distinguishable from "not committed".
-    pub(crate) fn unpopulated_accounting(
+    pub fn unpopulated_accounting(
         transaction: &super::handover_transaction::HandoverTransaction,
     ) -> Option<&'static str> {
         if transaction.successor_pid == 0 {
@@ -1688,7 +632,7 @@ impl HandoverManager {
     /// The declaration that truthfully describes this record, derived from the record itself: it
     /// names only the fields that are really absent, and `None` when nothing is. A populated
     /// inventory is therefore never declared unused, and a fully accounted record declares nothing.
-    pub(crate) fn accounting_declaration(
+    pub fn accounting_declaration(
         transaction: &super::handover_transaction::HandoverTransaction,
     ) -> Option<super::handover_transaction::DecisionAccounting> {
         use super::handover_transaction::DecisionAccounting;
@@ -1756,7 +700,7 @@ impl HandoverManager {
         })
     }
 
-    pub(crate) fn retain_spawn_owner(self: &Arc<Self>) -> Result<SpawnOwnerGuard, String> {
+    pub fn retain_spawn_owner(self: &Arc<Self>) -> Result<SpawnOwnerGuard, String> {
         let status = self.status.write();
         if *status == HandoverStatus::Retiring {
             return Err(format!(
@@ -1796,11 +740,11 @@ impl HandoverManager {
             in_flight_zero: parking_lot::Condvar::new(),
             commit_fault: Mutex::new(None),
             transferred_locals: Mutex::new(std::collections::HashSet::new()),
-            #[cfg(test)]
+            #[cfg(feature = "test-support")]
             committing_hook: Mutex::new(None),
-            #[cfg(all(unix, any(test, feature = "test-support")))]
+            #[cfg(all(unix, feature = "test-support"))]
             v5_pinned_for_test: AtomicBool::new(false),
-            #[cfg(all(test, unix))]
+            #[cfg(all(feature = "test-support", unix))]
             candidate_starter: Mutex::new(None),
             retirement_action: RwLock::new(Arc::new(|| std::process::exit(0))),
             retiring_terminals: Mutex::new(None),
@@ -1830,7 +774,7 @@ impl HandoverManager {
     /// A CommitHandover request handler is about to commit and will answer it: a committed v5
     /// predecessor exits only once the returned sender is used or dropped, bounded by
     /// [COMMIT_REPLY_DEADLINE].
-    pub(crate) fn expect_commit_reply(&self) -> oneshot::Sender<()> {
+    pub fn expect_commit_reply(&self) -> oneshot::Sender<()> {
         let (sent, reply) = oneshot::channel();
         *self.commit_reply.lock() = Some(reply);
         sent
@@ -1847,7 +791,7 @@ impl HandoverManager {
         self.commit_callbacks.lock().push(Box::new(callback));
     }
 
-    pub(crate) fn set_lock_files(&self, lock_files: DaemonLockFiles) {
+    pub fn set_lock_files(&self, lock_files: DaemonLockFiles) {
         *self.canonical_lock_files.lock() = Some(lock_files);
     }
 
@@ -1936,18 +880,18 @@ impl HandoverManager {
     }
 
     /// Arms one commit fault (tests, and the QA channel under local-split-qa).
-    #[cfg(any(test, feature = "local-split-qa"))]
-    pub(crate) fn inject_commit_fault(&self, fault: Option<CommitFault>) {
+    #[cfg(any(feature = "test-support", feature = "local-split-qa"))]
+    pub fn inject_commit_fault(&self, fault: Option<CommitFault>) {
         *self.commit_fault.lock() = fault;
     }
 
-    pub(crate) fn commit_fault(&self) -> Option<CommitFault> {
+    pub fn commit_fault(&self) -> Option<CommitFault> {
         *self.commit_fault.lock()
     }
 
     /// Records a local session exported over the handover socket.
     #[cfg(unix)]
-    pub(crate) fn note_transferred_local(&self, session_id: &str) {
+    pub fn note_transferred_local(&self, session_id: &str) {
         self.transferred_locals.lock().insert(session_id.to_owned());
     }
 
@@ -1967,12 +911,12 @@ impl HandoverManager {
         self.transferred_locals.lock().clear();
     }
 
-    pub(crate) fn transferred_locals(&self) -> Vec<String> {
+    pub fn transferred_locals(&self) -> Vec<String> {
         self.transferred_locals.lock().iter().cloned().collect()
     }
 
     /// True once a committed decision handed session_id to the successor.
-    pub(crate) fn session_not_owned(&self, session_id: &str) -> bool {
+    pub fn session_not_owned(&self, session_id: &str) -> bool {
         matches!(
             self.status(),
             HandoverStatus::Draining | HandoverStatus::Retired
@@ -1988,7 +932,7 @@ impl HandoverManager {
     /// Test fixture: a manager that has prepared a handover on legacy. On Unix its commit is the
     /// v5 ownership transfer even when the test process inherited `FERRYX_HANDOVER_V5=0`, e.g.
     /// from a Ferryx pane whose daemon runs with it; v4 tests call `commit_handover_v4` directly.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn force_prepared_for_test(&self, legacy: PathBuf) {
         #[cfg(unix)]
         self.v5_pinned_for_test.store(true, Ordering::SeqCst);
@@ -1997,29 +941,29 @@ impl HandoverManager {
     }
 
     /// Test fixture: a manager whose handover committed, so it drains and refuses new spawns.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn force_draining_for_test(&self) {
         *self.status.write() = HandoverStatus::Draining;
         self.is_draining.store(true, Ordering::SeqCst);
     }
 
     /// Test hook: signalled once the Committing gate is closed.
-    #[cfg(test)]
-    pub(crate) fn notify_when_committing(&self, hook: std::sync::mpsc::Sender<()>) {
+    #[cfg(feature = "test-support")]
+    pub fn notify_when_committing(&self, hook: std::sync::mpsc::Sender<()>) {
         *self.committing_hook.lock() = Some(hook);
     }
 
     /// Test hook: RequestUpgrade starts its candidate through this starter instead of the OS
     /// supervisor; the request write, its authorization and the admission lock stay real.
-    #[cfg(all(test, unix))]
-    pub(crate) fn set_candidate_starter(
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn set_candidate_starter(
         &self,
         starter: Arc<dyn crate::daemon::handover_request::CandidateStarter + Send + Sync>,
     ) {
         *self.candidate_starter.lock() = Some(starter);
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(feature = "test-support", unix))]
     pub(crate) fn candidate_starter(
         &self,
     ) -> Option<Arc<dyn crate::daemon::handover_request::CandidateStarter + Send + Sync>> {
@@ -2057,7 +1001,7 @@ impl HandoverManager {
         *status = HandoverStatus::Committing;
         drop(status);
         self.set_accept_gate(false);
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         if let Some(hook) = self.committing_hook.lock().take() {
             let _ = hook.send(());
         }
@@ -2104,7 +1048,7 @@ impl HandoverManager {
     /// The next accept on a public listener under the accept gate: Some while this daemon may
     /// serve, None once its listeners were handed to a successor (the caller then drops its
     /// listener). While the gate is closed for a commit the call waits for either outcome.
-    pub(crate) async fn gated_accept<T, F>(&self, mut accept: impl FnMut() -> F) -> Option<T>
+    pub async fn gated_accept<T, F>(&self, mut accept: impl FnMut() -> F) -> Option<T>
     where
         F: std::future::Future<Output = T>,
     {
@@ -2150,7 +1094,7 @@ impl HandoverManager {
     /// Control-v1 RetireWhenIdle, decided under the status write lock. Returns the live count.
     /// Active (with or without spawns in flight) becomes Retiring; every other status is left
     /// unchanged. The caller re-checks the exit predicate after its response is flushed.
-    pub(crate) fn control_retire_when_idle(&self, terminals: &Arc<TerminalService>) -> u32 {
+    pub fn control_retire_when_idle(&self, terminals: &Arc<TerminalService>) -> u32 {
         use crate::daemon::control::{decide_retire_when_idle, RetireDecision};
         let mut status = self.status.write();
         if decide_retire_when_idle(status.owner_status()) == RetireDecision::EnterRetiring {
@@ -2163,7 +1107,7 @@ impl HandoverManager {
     /// Control-v1 Shutdown, decided atomically under the status write lock that every session
     /// creation passes through (retain_spawn_owner). On Proceed the status stays Retiring and the
     /// caller writes the marker, shuts down gracefully and exits 0.
-    pub(crate) fn control_shutdown(
+    pub fn control_shutdown(
         &self,
         terminals: &Arc<TerminalService>,
         confirm_live_sessions: u32,
@@ -2192,12 +1136,12 @@ impl HandoverManager {
     }
 
     /// Wakes the control retirement task once a Retiring daemon is empty.
-    pub(crate) fn retiring_ready(&self) -> Arc<tokio::sync::Notify> {
+    pub fn retiring_ready(&self) -> Arc<tokio::sync::Notify> {
         self.retiring_ready.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn retiring_signalled(&self) -> bool {
+    #[cfg(feature = "test-support")]
+    pub fn retiring_signalled(&self) -> bool {
         self.retiring_signalled.load(Ordering::SeqCst)
     }
 
@@ -2289,7 +1233,7 @@ impl HandoverManager {
     }
 
     pub fn commit_handover(&self, terminal_service: &Arc<TerminalService>) -> Result<(), String> {
-        #[cfg(all(unix, any(test, feature = "test-support")))]
+        #[cfg(all(unix, feature = "test-support"))]
         if self.v5_pinned_for_test.load(Ordering::SeqCst) {
             return self.commit_handover_v5(terminal_service);
         }

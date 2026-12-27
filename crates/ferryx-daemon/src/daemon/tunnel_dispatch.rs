@@ -314,8 +314,8 @@ impl TunnelDispatch {
 
     /// Production uses the real spawner; a test drives the scripted one without
     /// reaching into the registry.
-    #[cfg(all(test, unix))]
-    pub(super) fn with_spawner(
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn with_spawner(
         paths: TunnelPaths,
         clock: Arc<dyn Clock>,
         spawner: Arc<dyn crate::ssh::tunnel::registry::TunnelSpawner>,
@@ -417,7 +417,7 @@ impl TunnelDispatch {
         Ok(Arc::clone(&self.runtime()?.records))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn invalidation_drained(&self, host_id: &str) -> Arc<tokio::sync::Notify> {
         self.notify(host_id)
     }

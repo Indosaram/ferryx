@@ -253,7 +253,7 @@ impl DaemonServer {
     }
 
     #[cfg(unix)]
-    pub(super) async fn handle_upgrade_binary(
+    pub async fn handle_upgrade_binary(
         self: &Arc<Self>,
         new_binary_path: Option<String>,
     ) -> DaemonResponse {

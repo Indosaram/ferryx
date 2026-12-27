@@ -24,7 +24,7 @@ pub(super) fn daemon_session_not_found(session_id: &str, source: &'static str) -
 
 /// A blocking `ferryx ask`: it parks its connection until the person answers (minutes to a
 /// day), so it must neither pin a rolling handover nor outlive its caller's connection.
-pub(super) fn is_long_poll_ask(request: &DaemonRequest) -> bool {
+pub fn is_long_poll_ask(request: &DaemonRequest) -> bool {
     matches!(
         request,
         DaemonRequest::AgentControl { request: crate::agent_control::AgentControlOp::Ask(payload), .. }
@@ -87,8 +87,8 @@ pub(super) fn legacy_routed_request_session_id(request: &DaemonRequest) -> Optio
 }
 
 impl DaemonServer {
-    #[cfg(test)]
-    pub(super) async fn handle_spawn(
+    #[cfg(feature = "test-support")]
+    pub async fn handle_spawn(
         &self,
         client_request_id: &str,
         workspace_id: &str,
@@ -171,7 +171,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::CommitHandover { .. })
                             | Ok(DaemonRequest::ReleaseRetainedSession { .. })
                     );
-                    #[cfg(any(test, feature = "test-support"))]
+                    #[cfg(feature = "test-support")]
                     let is_close = matches!(req.as_ref(), Ok(DaemonRequest::Close { .. }));
                     // Every one-shot request holds a RetirementGuard until its response is written,
                     // flushed and the retirement check below has run, so a retiring daemon never
@@ -3819,7 +3819,7 @@ impl DaemonServer {
                 self.handover_manager
                     .check_retirement_if_empty(&self.terminal_service);
             }
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             if is_close {
                 if let Some(park) = self.close_park.get() {
                     park.0.notify_one();

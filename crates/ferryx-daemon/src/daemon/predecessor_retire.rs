@@ -72,31 +72,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
-pub(crate) const PREDECESSOR_NOT_FOUND: &str = "PREDECESSOR_NOT_FOUND";
+pub const PREDECESSOR_NOT_FOUND: &str = "PREDECESSOR_NOT_FOUND";
 #[cfg(unix)]
-pub(crate) const PREDECESSOR_IDENTITY: &str = "PREDECESSOR_IDENTITY";
+pub const PREDECESSOR_IDENTITY: &str = "PREDECESSOR_IDENTITY";
 #[cfg(unix)]
 pub(crate) const PREDECESSOR_UNREACHABLE: &str = "PREDECESSOR_UNREACHABLE";
 #[cfg(unix)]
-pub(crate) const SESSIONS_CHANGED: &str = "SESSIONS_CHANGED";
+pub const SESSIONS_CHANGED: &str = "SESSIONS_CHANGED";
 #[cfg(unix)]
-pub(crate) const PREDECESSOR_SESSION_INHERITED: &str = "PREDECESSOR_SESSION_INHERITED";
+pub const PREDECESSOR_SESSION_INHERITED: &str = "PREDECESSOR_SESSION_INHERITED";
 #[cfg(unix)]
-pub(crate) const PREDECESSOR_SESSION_SHARED: &str = "PREDECESSOR_SESSION_SHARED";
+pub const PREDECESSOR_SESSION_SHARED: &str = "PREDECESSOR_SESSION_SHARED";
 #[cfg(unix)]
-pub(crate) const PREDECESSOR_HAS_LOCAL_SESSIONS: &str = "PREDECESSOR_HAS_LOCAL_SESSIONS";
+pub const PREDECESSOR_HAS_LOCAL_SESSIONS: &str = "PREDECESSOR_HAS_LOCAL_SESSIONS";
 #[cfg(unix)]
-pub(crate) const RETAINED_RECORD_MISSING: &str = "RETAINED_RECORD_MISSING";
+pub const RETAINED_RECORD_MISSING: &str = "RETAINED_RECORD_MISSING";
 #[cfg(unix)]
 pub(crate) const PREDECESSOR_SIGNAL_FAILED: &str = "PREDECESSOR_SIGNAL_FAILED";
 #[cfg(unix)]
-pub(crate) const PREDECESSOR_STILL_ALIVE: &str = "PREDECESSOR_STILL_ALIVE";
+pub const PREDECESSOR_STILL_ALIVE: &str = "PREDECESSOR_STILL_ALIVE";
 #[cfg(unix)]
-pub(crate) const PREDECESSOR_RESPAWNED: &str = "PREDECESSOR_RESPAWNED";
+pub const PREDECESSOR_RESPAWNED: &str = "PREDECESSOR_RESPAWNED";
 #[cfg(unix)]
 pub(crate) const RESTORE_FAILED: &str = "RESTORE_FAILED";
 #[cfg(unix)]
-pub(crate) const HOST_UNAVAILABLE: &str = "HOST_UNAVAILABLE";
+pub const HOST_UNAVAILABLE: &str = "HOST_UNAVAILABLE";
 
 /// How long after start the first pass waits, so a predecessor finishing a cooperative drain exits
 /// on its own (`spawn_post_handover_drain` watches it for 15 s) before anything is signalled.
@@ -110,14 +110,14 @@ pub(crate) const PASS_INTERVAL: Duration = Duration::from_secs(60);
 /// One older daemon generation this daemon routes to.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PredecessorInfo {
-    pub(crate) pid: u32,
+pub struct PredecessorInfo {
+    pub pid: u32,
     /// Process start time as `supervisor_peer::proc_info` reads it; retirement re-checks it.
-    pub(crate) start: u64,
+    pub start: u64,
     /// From the executable path segment `daemon-runtime/<version>-<hash>/`; `None` when unreadable.
-    pub(crate) version: Option<String>,
+    pub version: Option<String>,
     /// The sessions it runs itself (its `DescribeLiveSessions`).
-    pub(crate) session_ids: Vec<String>,
+    pub session_ids: Vec<String>,
     /// Resident memory; `None` when unreadable.
     pub(crate) rss_bytes: Option<u64>,
 }
@@ -126,7 +126,7 @@ pub(crate) struct PredecessorInfo {
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum RetireSessionOutcome {
+pub enum RetireSessionOutcome {
     /// Released by a draining predecessor and adopted here before any signal.
     Drained,
     /// Restored here from its retained record after the predecessor exited.
@@ -138,10 +138,10 @@ pub(crate) enum RetireSessionOutcome {
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RetireSessionResult {
-    pub(crate) session_id: String,
-    pub(crate) outcome: RetireSessionOutcome,
-    pub(crate) code: Option<String>,
+pub struct RetireSessionResult {
+    pub session_id: String,
+    pub outcome: RetireSessionOutcome,
+    pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) details: Option<serde_json::Value>,
 }
@@ -150,16 +150,16 @@ pub(crate) struct RetireSessionResult {
 /// (`PREDECESSOR_STILL_ALIVE`, `PREDECESSOR_RESPAWNED`).
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Refusal {
-    pub(crate) code: &'static str,
+pub struct Refusal {
+    pub code: &'static str,
     pub(crate) message: String,
-    pub(crate) details: Option<serde_json::Value>,
+    pub details: Option<serde_json::Value>,
 }
 
 /// A refused `retain_request`: a committing handover is busy and worth retrying shortly, so it keeps
 /// its own `HANDOVER_BUSY` code; anything else (a retired daemon, no capacity) is unavailable.
 #[cfg(unix)]
-pub(crate) fn retain_refusal(error: String) -> Refusal {
+pub fn retain_refusal(error: String) -> Refusal {
     let code = if crate::daemon::handover::is_spawn_gate_busy(&error) {
         crate::daemon::handover::HANDOVER_BUSY
     } else {
@@ -184,7 +184,7 @@ fn refusal(
 /// The only process-level actions retirement takes. Production uses [`Sigterm`]; tests substitute
 /// an implementation that stops an in-process predecessor instead.
 #[cfg(unix)]
-pub(crate) trait PredecessorSignal: Send + Sync {
+pub trait PredecessorSignal: Send + Sync {
     /// Asks `pid` to shut down gracefully. [`Sigterm`] sends SIGTERM; nothing in this module ever
     /// sends a stronger signal.
     fn terminate(&self, pid: u32) -> std::io::Result<()>;
@@ -225,10 +225,10 @@ impl PredecessorSignal for Sigterm {
 /// How long retirement waits for the predecessor to exit and to stay gone.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RetireTimings {
-    pub(crate) exit_timeout: Duration,
-    pub(crate) poll_interval: Duration,
-    pub(crate) respawn_window: Duration,
+pub struct RetireTimings {
+    pub exit_timeout: Duration,
+    pub poll_interval: Duration,
+    pub respawn_window: Duration,
 }
 
 #[cfg(unix)]
@@ -280,7 +280,7 @@ async fn pids_running_blocking(
 
 /// The generation version from an executable under `daemon-runtime/<version>-<hash>/`.
 #[cfg(unix)]
-pub(crate) fn runtime_version(executable: &Path) -> Option<String> {
+pub fn runtime_version(executable: &Path) -> Option<String> {
     let mut components = executable.components();
     while let Some(component) = components.next() {
         if component.as_os_str() == "daemon-runtime" {
@@ -448,7 +448,7 @@ impl DaemonSessionService {
     /// Every older generation this daemon routes to that is still running and answers for its
     /// sessions, newest first. One that does not answer cannot be retired and is left out (and
     /// logged).
-    pub(crate) async fn list_predecessors(&self) -> Vec<PredecessorInfo> {
+    pub async fn list_predecessors(&self) -> Vec<PredecessorInfo> {
         let mut predecessors = Vec::new();
         for peer in self.session_router.legacy_peers() {
             let Some(pid) = peer.pid().filter(|pid| *pid != std::process::id()) else {
@@ -489,7 +489,7 @@ impl DaemonSessionService {
             .await
     }
 
-    pub(crate) async fn retire_predecessors_with(
+    pub async fn retire_predecessors_with(
         &self,
         paired_hosts: &crate::paired_host::service::PairedHostService,
         signal: Arc<dyn PredecessorSignal>,
@@ -569,7 +569,7 @@ impl DaemonSessionService {
     }
 
     /// Retires one older generation whose `start` and own sessions still match what was listed.
-    pub(crate) async fn retire_predecessor_with(
+    pub async fn retire_predecessor_with(
         &self,
         pid: u32,
         start: u64,

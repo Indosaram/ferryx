@@ -31,7 +31,7 @@ impl DaemonServer {
         Self::new_with_terminal_service(config_path, auth_path, None)
     }
 
-    pub(super) fn new_with_terminal_service(
+    pub fn new_with_terminal_service(
         config_path: Option<PathBuf>,
         auth_path: Option<PathBuf>,
         terminal_service: Option<Arc<TerminalService>>,
@@ -41,7 +41,7 @@ impl DaemonServer {
             auth_path,
             terminal_service,
             WorkspaceBootScan::AtConstruction,
-            cfg!(any(test, feature = "test-support")),
+            cfg!(feature = "test-support"),
         )
     }
 
@@ -55,14 +55,14 @@ impl DaemonServer {
         // No-path unit constructors must never share or inspect owner state.
         // Real daemon boots (`new_for_daemon_boot`) and explicit paths keep their persistent
         // semantics even when `feature = "test-support"` is unified into a test binary.
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let catalog_fixture = (isolate_for_unit_test && config_path.is_none())
             .then(|| tempfile::tempdir().expect("private test catalog"));
         let isolated_dir = config_path
             .as_ref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let isolated_dir =
             isolated_dir.or_else(|| catalog_fixture.as_ref().map(|dir| dir.path().to_owned()));
         let paired_hosts = crate::paired_host::service::PairedHostService::open(
@@ -206,9 +206,9 @@ impl DaemonServer {
             layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_generation: tokio::sync::watch::channel(0).0,
             lineage_generation: tokio::sync::watch::channel(0).0,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             test_shell_command: parking_lot::Mutex::new(None),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             local_spawn_hook: parking_lot::Mutex::new(None),
         });
         handover_manager.set_agent_states(session_service.agent_state_hub());
@@ -293,7 +293,7 @@ impl DaemonServer {
             .with_vault(Arc::clone(&vault));
         // Remote clients get the daemon's own off-screen browser while no desktop app serves one.
         #[cfg(all(
-            not(any(test, feature = "test-support")),
+            not(feature = "test-support"),
             feature = "desktop-host",
             any(target_os = "windows", target_os = "macos", target_os = "linux")
         ))]
@@ -801,11 +801,11 @@ impl DaemonServer {
             #[cfg(not(unix))]
             transport_token: generate_transport_token(),
             published_endpoints: Mutex::new(Vec::new()),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             _catalog_fixture: catalog_fixture,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             close_park: std::sync::OnceLock::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             test_pane_pids: Mutex::new(std::collections::HashSet::new()),
             protocol_reporters,
             vault,
@@ -816,7 +816,7 @@ impl DaemonServer {
     }
 
     /// Parks every later Close handler after its response flush (see close_park).
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(all(unix, feature = "test-support"))]
     pub fn set_close_park_for_test(&self, park: Arc<(tokio::sync::Notify, tokio::sync::Notify)>) {
         assert!(
             self.close_park.set(park).is_ok(),
@@ -826,7 +826,7 @@ impl DaemonServer {
 
     /// Installs a loopback-permitting paired inventory for isolated fixtures.
     /// Production pairing always uses the HTTPS-only policy.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn set_paired_hosts_for_test(
         &mut self,
         service: crate::paired_host::service::PairedHostService,
@@ -852,7 +852,7 @@ impl DaemonServer {
         &self.remote_state
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn set_test_pairing_directory(&mut self, directory: PathBuf) {
         self.paired_hosts = crate::paired_host::service::PairedHostService::open(directory);
     }

@@ -5,7 +5,7 @@ use super::*;
 /// Sends TRANSFER_DONE to the handover candidate. A failure is logged and recorded in failures;
 /// returns whether the frame was sent.
 #[cfg(unix)]
-pub(super) fn send_transfer_done_recorded(
+pub fn send_transfer_done_recorded(
     stream: &std::os::unix::net::UnixStream,
     transfer_id: &str,
     seq: u64,
@@ -28,7 +28,7 @@ pub(super) fn send_transfer_done_recorded(
 /// so it is an error rather than TransferSessionsOk; the candidate then aborts and the
 /// predecessor, which never stopped serving, keeps every session.
 #[cfg(unix)]
-pub(super) fn transfer_sessions_reply(
+pub fn transfer_sessions_reply(
     done: bool,
     count: usize,
     requested: usize,
@@ -107,7 +107,7 @@ pub(super) async fn expiry_abort_reason(handover_socket_path: &Path, reason: &st
 /// dies with the PTY master fd it still owned. Aborting instead leaves the predecessor serving all
 /// of them, which is always the survivable outcome.
 #[cfg(unix)]
-pub(crate) fn handover_delivery_verdict(offered: usize, accepted: usize) -> Result<(), String> {
+pub fn handover_delivery_verdict(offered: usize, accepted: usize) -> Result<(), String> {
     if accepted >= offered {
         return Ok(());
     }
@@ -129,7 +129,7 @@ pub(crate) fn handover_delivery_verdict(offered: usize, accepted: usize) -> Resu
 /// `owned == 0` means the peer is an older daemon that does not send the field; fall back to
 /// the delivery-only check rather than aborting every handover with such a predecessor.
 #[cfg(unix)]
-pub(crate) fn handover_delivery_verdict_owned(
+pub fn handover_delivery_verdict_owned(
     owned: usize,
     offered: usize,
     accepted: usize,
@@ -149,7 +149,7 @@ pub(crate) fn handover_delivery_verdict_owned(
 /// successor restore them after commit. An older predecessor counts these in `owned` even
 /// though only local PTYs travel over the handover socket.
 #[cfg(unix)]
-pub(crate) fn handover_restorable_unexported(
+pub fn handover_restorable_unexported(
     listed: &[String],
     exported: &std::collections::HashSet<String>,
     durable: &std::collections::HashSet<String>,
@@ -169,11 +169,7 @@ pub(crate) fn handover_restorable_unexported(
 /// snapshot are not casualties. A newer predecessor already reports local PTYs only, so nothing
 /// is credited, and crediting it anyway would zero `owned` and disable the owned check.
 #[cfg(unix)]
-pub(crate) fn handover_effective_owned(
-    owned: usize,
-    listed_unique: usize,
-    restorable: usize,
-) -> usize {
+pub fn handover_effective_owned(owned: usize, listed_unique: usize, restorable: usize) -> usize {
     if owned >= listed_unique && listed_unique > 0 {
         owned.saturating_sub(restorable)
     } else {
@@ -294,7 +290,7 @@ impl DaemonServer {
     /// DescribeSession / TransferSessions / CommitHandover / AbortHandover; after commit only
     /// sessions this daemon still owns are served on it.
     #[cfg(unix)]
-    pub(crate) fn serve_legacy_handover_socket(self: Arc<Self>, listener: UnixListener) {
+    pub fn serve_legacy_handover_socket(self: Arc<Self>, listener: UnixListener) {
         ferryx_foundation::task::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let s = Arc::clone(&self);
@@ -514,7 +510,7 @@ impl DaemonServer {
     }
 
     /// Whether this committed daemon exits now: a draining one stays for its last session.
-    pub(super) fn exits_after_commit(&self) -> bool {
+    pub fn exits_after_commit(&self) -> bool {
         use crate::daemon::handover::HandoverStatus;
 
         self.handover_manager.status() != HandoverStatus::Draining

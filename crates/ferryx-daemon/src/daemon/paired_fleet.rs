@@ -20,7 +20,7 @@ use crate::paired_host::fleet_watcher::{FleetChange, PairedFleetWatcher};
 /// again: the screen clock, the event sequence and the read time change without the row looking
 /// any different.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RemoteSessionFingerprint {
+pub struct RemoteSessionFingerprint {
     lease_expires_at_ms: Option<i64>,
     completed_at_ms: Option<i64>,
     last_seen_at_ms: Option<i64>,
@@ -70,7 +70,7 @@ fn remote_fingerprint(session: &FleetSession) -> RemoteSessionFingerprint {
 /// Computes which paired-host sessions appeared or changed since `previous`, updating `previous`
 /// in place so unchanged ticks emit zero frames. A session of a host in `succeeded` that `next`
 /// no longer holds is removed.
-pub(crate) fn diff_remote_fleet_sessions(
+pub fn diff_remote_fleet_sessions(
     previous: &mut HashMap<SessionRef, RemoteSessionFingerprint>,
     next: &[FleetSession],
     succeeded: &HashSet<String>,
@@ -106,7 +106,7 @@ pub(crate) fn diff_remote_fleet_sessions(
 impl DaemonServer {
     /// Starts sending this daemon's paired fleet changes to the desktop. The subscription is
     /// taken before the task starts; rows the watcher held before it are sent from its snapshot.
-    pub(super) fn spawn_paired_fleet_forwarder(&self) {
+    pub fn spawn_paired_fleet_forwarder(&self) {
         let Some(watcher) = self.paired_fleet.get() else {
             return;
         };
@@ -219,7 +219,3 @@ fn send(desktop: &broadcast::Sender<DaemonRemoteEvent>, payload: serde_json::Val
         payload,
     });
 }
-
-#[cfg(test)]
-#[path = "paired_fleet_tests.rs"]
-mod tests;

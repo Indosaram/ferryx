@@ -6,7 +6,7 @@ use super::*;
 /// owner binds a new one), elsewhere the port or token the file carries (a later owner writes
 /// its own).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EndpointIdentity {
+pub enum EndpointIdentity {
     #[cfg(unix)]
     Inode { dev: u64, ino: u64 },
     #[cfg(not(unix))]
@@ -14,12 +14,12 @@ pub(crate) enum EndpointIdentity {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct EndpointArtifact {
+pub struct EndpointArtifact {
     pub path: PathBuf,
     pub identity: EndpointIdentity,
 }
 
-pub(crate) fn endpoint_artifact_identity(path: &Path) -> Option<EndpointIdentity> {
+pub fn endpoint_artifact_identity(path: &Path) -> Option<EndpointIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -39,7 +39,7 @@ pub(crate) fn endpoint_artifact_identity(path: &Path) -> Option<EndpointIdentity
 
 /// Removes each recorded endpoint file that still names this daemon; a file a later owner
 /// replaced is left alone. Returns the removed paths. Blocking.
-pub(crate) fn remove_owned_endpoint_artifacts(artifacts: &[EndpointArtifact]) -> Vec<PathBuf> {
+pub fn remove_owned_endpoint_artifacts(artifacts: &[EndpointArtifact]) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     for artifact in artifacts {
         if endpoint_artifact_identity(&artifact.path).as_ref() != Some(&artifact.identity) {
@@ -89,8 +89,8 @@ pub(super) fn generate_transport_token() -> String {
 /// `on_token_published` observes the instant between the two writes, which is the only instant
 /// that decides the contract; the ordering test in `agent_state_transport_tests` pins it without
 /// a daemon by reading both files there.
-#[cfg(any(not(unix), test))]
-pub(super) fn publish_transport_rendezvous_internal<F: FnMut()>(
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn publish_transport_rendezvous_internal<F: FnMut()>(
     port_path: &Path,
     token_path: &Path,
     port: u16,
@@ -124,8 +124,8 @@ pub(super) fn publish_transport_rendezvous(
 /// Constant-time comparison of a presented token against the expected one. An absent or empty
 /// token never matches, so a client that omits the credential is rejected exactly like one that
 /// guesses wrong. Compiled for the loopback transport and for the tests that pin it.
-#[cfg(any(not(unix), test))]
-pub(super) fn transport_token_matches(expected: &str, presented: Option<&str>) -> bool {
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn transport_token_matches(expected: &str, presented: Option<&str>) -> bool {
     let Some(presented) = presented.filter(|token| !token.is_empty()) else {
         return false;
     };
@@ -144,8 +144,8 @@ pub(super) fn transport_token_matches(expected: &str, presented: Option<&str>) -
 /// Reads the bearer token out of one raw protocol line. The token travels beside the payload as
 /// `token`, the shape the agent extension's TCP mode already writes for remote sessions, so no
 /// wire struct has to carry it.
-#[cfg(any(not(unix), test))]
-pub(super) fn transport_token_from_line(line: &str) -> Option<String> {
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn transport_token_from_line(line: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     value.get("token")?.as_str().map(str::to_owned)
 }

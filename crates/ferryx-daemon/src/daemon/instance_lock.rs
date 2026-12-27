@@ -192,7 +192,7 @@ impl DaemonLockFile {
 }
 
 #[derive(Debug)]
-pub(crate) struct DaemonLockFiles {
+pub struct DaemonLockFiles {
     pub(super) _persistent: Option<DaemonLockFile>,
     pub(super) _legacy: DaemonLockFile,
 }
@@ -228,7 +228,7 @@ impl DaemonLockFiles {
     }
 }
 
-pub(super) fn try_lock_file(file: File) -> Result<DaemonLockFile, String> {
+pub fn try_lock_file(file: File) -> Result<DaemonLockFile, String> {
     DaemonLockFile::try_lock(file)
 }
 
@@ -236,14 +236,14 @@ pub(super) fn try_lock_file(file: File) -> Result<DaemonLockFile, String> {
 /// wait is only ever armed for a declared successor, so ordinary startup keeps failing fast.
 /// The deadline is checked before every attempt, so a closed window can never be reopened by a
 /// lock that happens to free up after it.
-pub(super) fn lock_file_with_optional_wait(
+pub fn lock_file_with_optional_wait(
     path: &Path,
     deadline: Option<std::time::Instant>,
 ) -> Result<DaemonLockFile, String> {
     lock_file_with_optional_wait_internal(path, deadline, || {})
 }
 
-pub(super) fn lock_file_with_optional_wait_internal<F: FnMut()>(
+pub fn lock_file_with_optional_wait_internal<F: FnMut()>(
     path: &Path,
     deadline: Option<std::time::Instant>,
     mut on_pre_attempt: F,
@@ -284,8 +284,8 @@ pub(super) fn lock_file_with_optional_wait_internal<F: FnMut()>(
     }
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn acquire_daemon_locks(
+#[cfg(all(feature = "test-support", unix))]
+pub fn acquire_daemon_locks(
     persistent_path: Option<&Path>,
     legacy_path: &Path,
 ) -> Result<DaemonLockFiles, String> {
@@ -296,7 +296,7 @@ pub(crate) fn acquire_daemon_locks(
 
 /// The daemon's startup lock acquisition, awaited from the serving runtime. A successor's
 /// wait sleeps between attempts, so it runs on the blocking pool instead of the runtime.
-pub(super) async fn acquire_daemon_locks_off_runtime(
+pub async fn acquire_daemon_locks_off_runtime(
     persistent_path: Option<PathBuf>,
     legacy_path: PathBuf,
     deadline: Option<std::time::Instant>,
@@ -308,7 +308,7 @@ pub(super) async fn acquire_daemon_locks_off_runtime(
     .map_err(|error| format!("Daemon lock acquisition task failed: {error}"))?
 }
 
-pub(super) fn acquire_daemon_locks_until(
+pub fn acquire_daemon_locks_until(
     persistent_path: Option<&Path>,
     legacy_path: &Path,
     deadline: Option<std::time::Instant>,
@@ -331,7 +331,7 @@ pub(super) fn acquire_daemon_locks_until(
     })
 }
 
-pub(super) fn remove_stale_socket_after_lock(path: &Path) -> Result<(), String> {
+pub fn remove_stale_socket_after_lock(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(_) => {
             validate_safe_ownership_and_type(path, RuntimeNodeKind::Socket)?;

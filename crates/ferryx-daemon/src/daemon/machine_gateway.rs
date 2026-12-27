@@ -7,15 +7,12 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-#[cfg(test)]
-#[path = "machine_gateway_tests.rs"]
-mod tests;
 
-struct Connection<S> {
-    stream: S,
-    closed: tokio::sync::watch::Sender<bool>,
-    read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+pub struct Connection<S> {
+    pub stream: S,
+    pub closed: tokio::sync::watch::Sender<bool>,
+    pub read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    pub write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 fn progress<T>(
     result: Poll<io::Result<T>>,
@@ -75,8 +72,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
         progress(result, &mut self.write_deadline, cx)
     }
 }
-struct Listener<S> {
-    connection: Option<Connection<S>>,
+pub struct Listener<S> {
+    pub connection: Option<Connection<S>>,
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> axum::serve::Listener for Listener<S> {
     type Io = Connection<S>;
@@ -94,7 +91,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> axum::serve::Listener f
 
 /// Holds the guard `admit` returns for exactly as long as one HTTP request is being served; a
 /// refused admission answers 503 with the refusal code.
-fn guard_each_request<G, F>(router: axum::Router, admit: F) -> axum::Router
+pub fn guard_each_request<G, F>(router: axum::Router, admit: F) -> axum::Router
 where
     G: Send + 'static,
     F: Fn() -> Result<Option<G>, String> + Clone + Send + Sync + 'static,

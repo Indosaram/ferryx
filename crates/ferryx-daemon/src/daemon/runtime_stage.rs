@@ -42,17 +42,17 @@ pub const MACOS_DAEMON_BUNDLE_ID: &str = "com.ferryx.app.daemon";
 /// Executable name inside the helper bundle's `Contents/MacOS`.
 pub const HELPER_EXECUTABLE: &str = "ferryx";
 /// Sibling CLI executable name used to locate the shipping signer beside a CLI daemon bundle.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", feature = "test-support"))]
 const CLI_FILE_NAME: &str = "ferryx-cli";
 /// File inside every generation dir (outside any bundle) recording when it was staged, in unix
 /// milliseconds; garbage collection keeps the newest generations by this value.
 pub const STAGED_AT_FILE: &str = ".staged-at";
 /// Generations that garbage collection always keeps, newest first.
 pub const KEEP_NEWEST: usize = 2;
-const TMP_MARKER: &str = ".tmp-";
+pub const TMP_MARKER: &str = ".tmp-";
 
-pub(crate) const WINDOWS_DAEMON_FILE_NAME: &str = "ferryx-daemon.exe";
-pub(crate) const LEGACY_WINDOWS_DAEMON_FILE_NAME: &str = "ferryx.exe";
+pub const WINDOWS_DAEMON_FILE_NAME: &str = "ferryx-daemon.exe";
+pub const LEGACY_WINDOWS_DAEMON_FILE_NAME: &str = "ferryx.exe";
 #[cfg(windows)]
 pub const DAEMON_FILE_NAME: &str = WINDOWS_DAEMON_FILE_NAME;
 #[cfg(not(windows))]
@@ -113,14 +113,14 @@ impl StageSource {
         matches!(self, Self::Bundle { .. })
     }
 
-    fn hashed_executable(&self) -> &Path {
+    pub fn hashed_executable(&self) -> &Path {
         match self {
             Self::File { executable, .. } | Self::Bundle { executable, .. } => executable,
         }
     }
 
     /// The staged executable's path relative to the generation dir.
-    fn staged_executable_relative(&self) -> PathBuf {
+    pub fn staged_executable_relative(&self) -> PathBuf {
         match self {
             Self::File { file_name, .. } => PathBuf::from(file_name),
             Self::Bundle { bundle, executable } => {
@@ -228,10 +228,7 @@ pub fn platform_source(source_exe: &Path) -> Result<StageSource, RuntimeStageErr
 ///    the signed `.app` and macOS TCC keys grants by bundle id (`com.ferryx.app.daemon`).
 /// 3. A bare CLI without an adjacent wrapper (older tarballs) falls back to staging the single
 ///    executable file, and callers log/report that its TCC identity is path-based.
-pub(crate) fn source_for_target(
-    source_exe: &Path,
-    macos: bool,
-) -> Result<StageSource, RuntimeStageError> {
+pub fn source_for_target(source_exe: &Path, macos: bool) -> Result<StageSource, RuntimeStageError> {
     if macos {
         if inside_app_bundle(source_exe) {
             return macos_helper_source(source_exe);
@@ -522,7 +519,7 @@ fn stage_ffmpeg(generation: &Path, source_exe: &Path, key: &str) {
 }
 
 #[cfg(feature = "remote-desktop")]
-pub(crate) fn stage_ffmpeg_for_os(generation: &Path, executables: &[PathBuf], key: &str, os: &str) {
+pub fn stage_ffmpeg_for_os(generation: &Path, executables: &[PathBuf], key: &str, os: &str) {
     // Also check canonicalized paths so a symlinked CLI (e.g. Homebrew `bin/ferryx-cli` ->
     // `../libexec/ferryx-cli`) finds the `ffmpeg/` directory beside its real executable.
     let mut expanded = Vec::with_capacity(executables.len() * 2);
@@ -732,7 +729,7 @@ pub fn stage_from(
     stage_from_with_signer(root, source, version, None)
 }
 
-fn stage_from_with_signer(
+pub fn stage_from_with_signer(
     root: &Path,
     source: &StageSource,
     version: &str,
@@ -985,9 +982,9 @@ fn verify_signature_with_signer(
 
 /// The team half of [`verify_signature`], with `describe` (`codesign -dvv` in production) injected
 /// so the wiring is testable everywhere.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", feature = "test-support"))]
 #[cfg_attr(not(test), allow(dead_code))]
-fn verify_same_team(
+pub fn verify_same_team(
     bundle: &Path,
     source_bundle: &Path,
     describe: impl Fn(&Path) -> Result<Option<String>, RuntimeStageError>,
@@ -995,8 +992,8 @@ fn verify_same_team(
     verify_same_team_with_signer(bundle, source_bundle, None, describe)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn verify_same_team_with_signer(
+#[cfg(any(target_os = "macos", feature = "test-support"))]
+pub fn verify_same_team_with_signer(
     bundle: &Path,
     source_bundle: &Path,
     invoking_exe: Option<&Path>,
@@ -1028,11 +1025,8 @@ fn verify_same_team_with_signer(
 /// - Bare-CLI layout (`<dir>/Ferryx Daemon.app` beside `ferryx-cli`): the invoking CLI binary (or
 ///   a sibling `<dir>/ferryx-cli`), so a Developer ID CLI only stages a same-team daemon bundle
 ///   and an ad-hoc dev/QA CLI only stages an ad-hoc daemon bundle.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn shipping_signer(
-    source_bundle: &Path,
-    invoking_exe: Option<&Path>,
-) -> Option<PathBuf> {
+#[cfg(any(target_os = "macos", feature = "test-support"))]
+pub fn shipping_signer(source_bundle: &Path, invoking_exe: Option<&Path>) -> Option<PathBuf> {
     if let Some(app) = shipping_app_bundle(source_bundle) {
         return Some(app.to_path_buf());
     }
@@ -1058,8 +1052,8 @@ pub(crate) fn shipping_signer(
 
 /// The app that ships a helper bundle laid out as [`macos_helper_source`] finds it
 /// (`<App>.app/Contents/Helpers/<bundle>`), or `None` for any other layout.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn shipping_app_bundle(source_bundle: &Path) -> Option<&Path> {
+#[cfg(any(target_os = "macos", feature = "test-support"))]
+pub fn shipping_app_bundle(source_bundle: &Path) -> Option<&Path> {
     let helpers = source_bundle.parent()?;
     let contents = helpers.parent()?;
     let app = contents.parent()?;
@@ -1097,8 +1091,8 @@ fn verify_signature_with_signer(
 }
 
 /// The `TeamIdentifier=` value of `codesign -dvv` output; `None` for ad-hoc code (`not set`).
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn team_identifier(display: &str) -> Option<&str> {
+#[cfg(any(target_os = "macos", feature = "test-support"))]
+pub fn team_identifier(display: &str) -> Option<&str> {
     display
         .lines()
         .find_map(|line| line.trim().strip_prefix("TeamIdentifier="))
@@ -1108,8 +1102,8 @@ pub(crate) fn team_identifier(display: &str) -> Option<&str> {
 
 /// A staged runtime must carry the app's team: a Developer ID app never stages an ad-hoc or
 /// foreign-team daemon, and only an ad-hoc (dev) app stages an ad-hoc one.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn check_same_team(app: Option<&str>, staged: Option<&str>) -> Result<(), String> {
+#[cfg(any(target_os = "macos", feature = "test-support"))]
+pub fn check_same_team(app: Option<&str>, staged: Option<&str>) -> Result<(), String> {
     if app == staged {
         return Ok(());
     }
@@ -1134,7 +1128,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<[u8; 32], RuntimeStageError> {
+pub fn sha256_file(path: &Path) -> Result<[u8; 32], RuntimeStageError> {
     use std::io::Read;
     let mut file = fs::File::open(path).map_err(io_error(format!("open {}", path.display())))?;
     let mut hasher = Sha256::new();
@@ -1388,7 +1382,3 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
         "process listing is not implemented on this platform",
     ))
 }
-
-#[cfg(test)]
-#[path = "runtime_stage_tests.rs"]
-mod tests;

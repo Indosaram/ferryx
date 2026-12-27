@@ -9,20 +9,20 @@ use std::time::{Duration, Instant};
 
 /// How long a "still there" (or "could not tell") answer for a predecessor pid is reused.
 /// Absence is final and kept for the life of the process.
-const PRESENT_TTL: Duration = Duration::from_secs(3);
+pub const PRESENT_TTL: Duration = Duration::from_secs(3);
 
 /// The first and the longest pause before a predecessor that failed to list its sessions is asked
 /// again. Every session listing (a GUI or remote client poll) used to dial it, so one unreachable
 /// predecessor cost a socket attempt and a warning per listing.
-const LISTING_RETRY_FIRST: Duration = Duration::from_secs(1);
-const LISTING_RETRY_MAX: Duration = Duration::from_secs(30);
+pub const LISTING_RETRY_FIRST: Duration = Duration::from_secs(1);
+pub const LISTING_RETRY_MAX: Duration = Duration::from_secs(30);
 /// At most one "did not list its sessions" warning per predecessor in this interval; the ones in
 /// between are counted and reported with the next.
-const LISTING_WARN_INTERVAL: Duration = Duration::from_secs(60);
+pub const LISTING_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Whether a predecessor is due to be asked for its sessions, and whether its failure is logged.
 #[derive(Debug, Default)]
-pub(super) struct ListingHealth {
+pub struct ListingHealth {
     failures: u32,
     retry_at: Option<Instant>,
     warned_at: Option<Instant>,
@@ -30,13 +30,13 @@ pub(super) struct ListingHealth {
 }
 
 impl ListingHealth {
-    fn due(&self, now: Instant) -> bool {
+    pub fn due(&self, now: Instant) -> bool {
         self.retry_at.is_none_or(|at| now >= at)
     }
 
     /// Records a failed listing and schedules the next attempt. `Some(suppressed)` when this failure
     /// is to be logged, with the number of failures left unlogged since the previous warning.
-    fn failed(&mut self, now: Instant) -> Option<u64> {
+    pub fn failed(&mut self, now: Instant) -> Option<u64> {
         let exponent = self.failures.min(16);
         self.failures = self.failures.saturating_add(1);
         let delay = LISTING_RETRY_FIRST
@@ -55,7 +55,7 @@ impl ListingHealth {
     }
 
     /// Clears the backoff. True when the predecessor had been failing.
-    fn succeeded(&mut self) -> bool {
+    pub fn succeeded(&mut self) -> bool {
         std::mem::take(self).failures > 0
     }
 }
@@ -73,11 +73,11 @@ impl LegacyPeer {
 
     /// Whether [`Self::confirmed_dead`] has already proven this predecessor gone. Final: a process
     /// that was proven absent does not come back under the same socket.
-    pub(crate) fn is_dead(&self) -> bool {
+    pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
 
-    pub(super) fn listing_due(&self, now: Instant) -> bool {
+    pub fn listing_due(&self, now: Instant) -> bool {
         self.listing.lock().due(now)
     }
 
@@ -89,7 +89,7 @@ impl LegacyPeer {
         self.listing.lock().succeeded()
     }
 
-    pub(crate) async fn confirmed_dead(&self) -> bool {
+    pub async fn confirmed_dead(&self) -> bool {
         if self.is_dead() {
             return true;
         }
@@ -169,7 +169,7 @@ impl LegacyPeer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Liveness {
+pub enum Liveness {
     Present,
     Absent,
     /// The inspection failed; treated exactly like `Present`.
@@ -181,12 +181,12 @@ type Slot = Arc<tokio::sync::Mutex<Option<(Liveness, Instant)>>>;
 /// Per-pid liveness answers shared by every caller. One probe runs per pid at a time: concurrent
 /// callers queue on the pid's slot and take the answer the first one stored.
 #[derive(Default)]
-struct LivenessCache {
+pub struct LivenessCache {
     slots: parking_lot::Mutex<HashMap<u32, Slot>>,
 }
 
 impl LivenessCache {
-    async fn liveness<F, Fut>(&self, pid: u32, now: Instant, probe: F) -> Liveness
+    pub async fn liveness<F, Fut>(&self, pid: u32, now: Instant, probe: F) -> Liveness
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Liveness>,
@@ -216,7 +216,7 @@ async fn probe_process(pid: u32) -> Liveness {
 }
 
 #[cfg(unix)]
-fn signal_zero(pid: u32) -> Liveness {
+pub fn signal_zero(pid: u32) -> Liveness {
     // pid 0 and negative values address process groups, never one predecessor.
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return Liveness::Unknown;
@@ -281,177 +281,5 @@ fn tasklist_liveness(pid: u32) -> Liveness {
         Liveness::Absent
     } else {
         Liveness::Unknown
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[tokio::test]
-    async fn present_answer_is_reused_within_ttl_and_reprobed_after() {
-        let cache = LivenessCache::default();
-        let probes = &AtomicUsize::new(0);
-        let base = Instant::now();
-        let probe = move || async move {
-            probes.fetch_add(1, Ordering::SeqCst);
-            Liveness::Present
-        };
-        assert_eq!(cache.liveness(41, base, probe).await, Liveness::Present);
-        assert_eq!(
-            cache
-                .liveness(41, base + Duration::from_secs(2), probe)
-                .await,
-            Liveness::Present
-        );
-        assert_eq!(
-            probes.load(Ordering::SeqCst),
-            1,
-            "a fresh present answer is reused"
-        );
-        assert_eq!(
-            cache.liveness(41, base + PRESENT_TTL, probe).await,
-            Liveness::Present
-        );
-        assert_eq!(
-            probes.load(Ordering::SeqCst),
-            2,
-            "an expired present answer is re-probed"
-        );
-    }
-
-    #[tokio::test]
-    async fn absence_is_permanent_and_unknown_is_never_absence() {
-        let cache = LivenessCache::default();
-        let base = Instant::now();
-        assert_eq!(
-            cache
-                .liveness(7, base, || async { Liveness::Unknown })
-                .await,
-            Liveness::Unknown
-        );
-        assert_eq!(
-            cache
-                .liveness(7, base + PRESENT_TTL, || async { Liveness::Absent })
-                .await,
-            Liveness::Absent
-        );
-        let probes = &AtomicUsize::new(0);
-        let later = base + Duration::from_secs(3600);
-        let probe = move || async move {
-            probes.fetch_add(1, Ordering::SeqCst);
-            Liveness::Present
-        };
-        assert_eq!(cache.liveness(7, later, probe).await, Liveness::Absent);
-        assert_eq!(
-            probes.load(Ordering::SeqCst),
-            0,
-            "absence is never re-probed"
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_callers_share_one_probe() {
-        let cache = LivenessCache::default();
-        let probes = &AtomicUsize::new(0);
-        let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let now = Instant::now();
-        let first = cache.liveness(9, now, move || async move {
-            probes.fetch_add(1, Ordering::SeqCst);
-            released.await.unwrap();
-            Liveness::Present
-        });
-        let second = cache.liveness(9, now, move || async move {
-            probes.fetch_add(1, Ordering::SeqCst);
-            Liveness::Absent
-        });
-        // `join!` polls in order: the first caller holds the slot inside its probe, the second
-        // queues on the slot, then the release lets the first finish.
-        let (a, b, ()) = tokio::join!(first, second, async move {
-            release.send(()).unwrap();
-        });
-        assert_eq!((a, b), (Liveness::Present, Liveness::Present));
-        assert_eq!(probes.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_failing_listing_backs_off_and_warns_at_most_once_per_interval() {
-        let mut health = ListingHealth::default();
-        let base = Instant::now();
-        assert!(health.due(base));
-        assert_eq!(health.failed(base), Some(0), "the first failure is logged");
-        assert!(
-            !health.due(base),
-            "a failed predecessor is not dialled again at once"
-        );
-
-        let second = base + LISTING_RETRY_FIRST;
-        assert!(health.due(second));
-        assert_eq!(
-            health.failed(second),
-            None,
-            "a repeat inside the interval is counted, not logged"
-        );
-        assert!(
-            !health.due(second + LISTING_RETRY_FIRST),
-            "the pause doubles"
-        );
-        assert!(health.due(second + LISTING_RETRY_FIRST * 2));
-
-        for _ in 0..20 {
-            assert_eq!(health.failed(second), None);
-        }
-        assert!(!health.due(second + LISTING_RETRY_MAX - Duration::from_millis(1)));
-        assert!(
-            health.due(second + LISTING_RETRY_MAX),
-            "the pause is capped"
-        );
-
-        let later = base + LISTING_WARN_INTERVAL;
-        assert_eq!(
-            health.failed(later),
-            Some(21),
-            "the next warning reports what was suppressed"
-        );
-        assert!(health.succeeded(), "a recovery after failures is reported");
-        assert!(health.due(later));
-        assert!(!health.succeeded());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_exited_predecessor_whose_socket_is_gone_is_confirmed_dead() {
-        let dir = tempfile::tempdir().unwrap();
-        // Above every platform's pid limit: `kill(pid, 0)` answers ESRCH.
-        let gone = LegacyPeer::new(dir.path().join("legacy-99999999-1.sock"), Vec::new());
-        assert!(
-            gone.confirmed_dead().await,
-            "a vanished socket of an absent process was not proof"
-        );
-        assert!(gone.is_dead());
-        let alive = LegacyPeer::new(
-            dir.path()
-                .join(format!("legacy-{}-1.sock", std::process::id())),
-            Vec::new(),
-        );
-        assert!(
-            !alive.confirmed_dead().await,
-            "a live process is never confirmed dead"
-        );
-        assert!(!alive.is_dead());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn signal_zero_distinguishes_live_and_reaped_processes() {
-        assert_eq!(signal_zero(std::process::id()), Liveness::Present);
-        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        // A reaped pid may be reused by an unrelated process; it is never reported as unknown.
-        assert_ne!(signal_zero(pid), Liveness::Unknown);
-        assert_eq!(signal_zero(0), Liveness::Unknown);
-        assert_eq!(signal_zero(u32::MAX), Liveness::Unknown);
     }
 }

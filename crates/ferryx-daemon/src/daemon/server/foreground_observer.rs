@@ -32,18 +32,18 @@ pub(super) const FOREGROUND_SAFETY_REFRESH: Duration = Duration::from_secs(30);
 pub(super) const FOREGROUND_SAFETY_WINDOW: Duration = Duration::from_secs(60);
 
 /// What the foreground observer remembers of one pane's activity.
-pub(super) struct ForegroundWatch {
+pub struct ForegroundWatch {
     /// The pane's last input or output, `None` before any.
-    pub(super) last_activity: Option<tokio::time::Instant>,
+    pub last_activity: Option<tokio::time::Instant>,
     /// Activity since the last listing asked for one; when it began.
-    pub(super) wanted_since: Option<tokio::time::Instant>,
-    pub(super) last_listed: Option<tokio::time::Instant>,
+    pub wanted_since: Option<tokio::time::Instant>,
+    pub last_listed: Option<tokio::time::Instant>,
 }
 
 impl ForegroundWatch {
     /// When this pane's activity is owed a listing: once the burst settled (or has run for a
     /// whole interval), and never sooner than an interval after the previous listing.
-    pub(super) fn listing_due_at(&self) -> Option<tokio::time::Instant> {
+    pub fn listing_due_at(&self) -> Option<tokio::time::Instant> {
         let wanted_since = self.wanted_since?;
         let settled = self
             .last_activity
@@ -56,7 +56,7 @@ impl ForegroundWatch {
     }
 
     /// Whether the pane's marker is still worth re-reading at `now`.
-    pub(super) fn trailing(&self, now: tokio::time::Instant) -> bool {
+    pub fn trailing(&self, now: tokio::time::Instant) -> bool {
         self.last_activity
             .is_some_and(|at| now < at + FOREGROUND_ACTIVITY_TRAIL)
     }
@@ -169,7 +169,7 @@ impl DaemonServer {
             .unwrap_or_default()
     }
 
-    pub(super) fn spawn_foreground_observer(self: &Arc<Self>) {
+    pub fn spawn_foreground_observer(self: &Arc<Self>) {
         self.spawn_foreground_observer_with(Arc::new(
             crate::terminal::foreground::capture_process_snapshot,
         ));
@@ -183,10 +183,7 @@ impl DaemonServer {
     /// [`FOREGROUND_ACTIVITY_TRAIL`]; a marker change is listed at once, and the activity itself
     /// asks for one listing once it settles, at most one per [`FOREGROUND_LISTING_INTERVAL`] per
     /// pane (the only listings ConPTY gets). A pane that does nothing costs nothing.
-    pub(super) fn spawn_foreground_observer_with(
-        self: &Arc<Self>,
-        capture: ProcessSnapshotCapture,
-    ) {
+    pub fn spawn_foreground_observer_with(self: &Arc<Self>, capture: ProcessSnapshotCapture) {
         let server = Arc::downgrade(self);
         let mut activity = self.terminal_service.output_hub().subscribe_activity();
         ferryx_foundation::task::spawn(async move {

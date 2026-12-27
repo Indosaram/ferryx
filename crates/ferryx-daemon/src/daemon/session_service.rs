@@ -1,7 +1,7 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{drop_retired_shared_panes, SharedLayout, SharedTab};
 #[path = "predecessor_retire.rs"]
-pub(crate) mod predecessor_retire;
+pub mod predecessor_retire;
 #[path = "retained_recovery.rs"]
 mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
@@ -28,11 +28,11 @@ pub use ferryx_foundation::util::normalize_process_cwd;
 #[path = "machine_owner.rs"]
 mod machine_owner;
 #[path = "session_metadata_events.rs"]
-mod session_metadata_events;
+pub mod session_metadata_events;
 #[path = "session_metadata_forward.rs"]
 mod session_metadata_forward;
 #[path = "session_metadata_provider.rs"]
-mod session_metadata_provider;
+pub mod session_metadata_provider;
 pub use ferryx_daemon_client::daemon::session_service::{
     PaneSpawnOptions, SpawnOptions, WithPaneEnv, WorktreeCustodyCallback,
 };
@@ -63,7 +63,7 @@ fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
 
-pub(super) struct LayoutBucket {
+pub struct LayoutBucket {
     layout: SharedLayout,
     last_access: u64,
 }
@@ -98,13 +98,6 @@ fn ssh_transport_is_live(state: Option<crate::terminal::remote::RemoteConnection
         )
     )
 }
-
-#[cfg(test)]
-#[path = "layout_store_tests.rs"]
-mod layout_store_tests;
-#[cfg(test)]
-#[path = "session_service_machine_tests.rs"]
-mod machine_tests;
 
 /// The managed account home a manual agent launch names (`AgentLaunch.account_id`). The
 /// account must exist and belong to the provider the launch command starts; a launch without
@@ -160,7 +153,7 @@ pub(crate) fn pane_custody_owner() -> String {
 /// reconciled at the next start. A cwd outside every managed checkout is a no-op, and a custody
 /// failure is logged without failing the spawn or the exit. Both hooks block (Git and the
 /// ledger); the spawn path calls them on its blocking worker.
-pub(crate) fn pane_custody_callbacks(
+pub fn pane_custody_callbacks(
     ledger: PathBuf,
     owner: String,
 ) -> (WorktreeCustodyCallback, WorktreeCustodyCallback) {
@@ -187,65 +180,6 @@ pub(crate) fn pane_custody_callbacks(
     (on_spawn, on_exit)
 }
 
-#[cfg(test)]
-mod pane_custody_tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn the_daemon_custody_hooks_hold_a_managed_checkout_from_spawn_to_exit_and_restart_clears_a_crash(
-    ) {
-        let (temp, manager) = crate::worktree::test_support::setup_test_repo();
-        let path = manager.worktree_path_for("ws", "hooked").unwrap();
-        manager
-            .create_worktree(crate::worktree::CreateWorktreeOptions::new(
-                "ws", "hooked", &path,
-            ))
-            .unwrap();
-        let ledger = temp
-            .path()
-            .join("state")
-            .join(crate::worktree::custody::PANE_LEDGER_FILE);
-        let (on_spawn, on_exit) = pane_custody_callbacks(ledger.clone(), "runtime-a".into());
-        let canonical = fs::canonicalize(&path).unwrap();
-        let lock = || {
-            crate::worktree::git_worktree_list(manager.repo_root())
-                .unwrap()
-                .into_iter()
-                .find(|row| row.path == canonical)
-                .unwrap()
-                .locked
-        };
-
-        on_spawn("pane-1", &path);
-        assert_eq!(lock().as_deref(), Some("ferryx:pane-1"));
-        on_exit("pane-1", &path);
-        assert_eq!(lock(), None);
-
-        // The daemon dies with a pane open: its exit hook never runs, and the next start
-        // releases the holder because no live session answers for it.
-        on_spawn("pane-crashed", &path);
-        assert_eq!(lock().as_deref(), Some("ferryx:pane-crashed"));
-        let candidates = crate::worktree::custody::pane_holders(&ledger, "runtime-a").unwrap();
-        assert_eq!(candidates, BTreeSet::from(["pane-crashed".to_string()]));
-        crate::worktree::custody::reconcile_pane_holders(
-            &ledger,
-            &candidates,
-            &BTreeSet::new(),
-            10,
-        )
-        .unwrap();
-        assert_eq!(lock(), None);
-
-        // A pane outside every managed checkout takes no custody and records nothing.
-        on_spawn("pane-primary", manager.repo_root());
-        on_exit("pane-primary", manager.repo_root());
-        assert!(crate::worktree::custody::pane_holders(&ledger, "runtime-a")
-            .unwrap()
-            .is_empty());
-    }
-}
-
 pub(super) struct RemoteSpawnTarget {
     pub project: crate::ssh::projects::RemoteProject,
     pub host: crate::ssh::SshHost,
@@ -264,16 +198,16 @@ tokio::task_local! { pub(crate) static MACHINE_SPAWN: Arc<MachineSpawn>; }
 tokio::task_local! { static LOCAL_SPLIT_SPAWN: tokio::time::Instant; }
 tokio::task_local! { static REQUESTED_SESSION_ID: Option<String>; }
 
-#[cfg(test)]
-pub(super) struct SettlementTestBarrier {
-    pub(super) reached: tokio::sync::mpsc::UnboundedSender<&'static str>,
-    pub(super) proceed: tokio::sync::Semaphore,
+#[cfg(feature = "test-support")]
+pub struct SettlementTestBarrier {
+    pub reached: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    pub proceed: tokio::sync::Semaphore,
 }
 
-#[cfg(test)]
-tokio::task_local! { pub(super) static SETTLEMENT_TEST_BARRIER: Arc<SettlementTestBarrier>; }
+#[cfg(feature = "test-support")]
+tokio::task_local! { pub static SETTLEMENT_TEST_BARRIER: Arc<SettlementTestBarrier>; }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 impl SettlementTestBarrier {
     async fn checkpoint(&self, stage: &'static str) {
         self.reached.send(stage).unwrap();
@@ -289,29 +223,29 @@ pub(super) struct SpawnCacheEntry {
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct StoredSessionMeta {
+pub struct StoredSessionMeta {
     #[serde(default)]
-    pub(super) machine_session: Option<crate::remote::machine_protocol::Session>,
-    pub(super) client_request_id: String,
-    pub(super) workspace_id: String,
-    pub(super) worktree: Option<WorktreeIdentity>,
-    pub(super) cwd: PathBuf,
-    pub(super) provider_claim: Option<ProviderSessionClaimKey>,
-    pub(super) spawn_fingerprint: SpawnRequestFingerprint,
+    pub machine_session: Option<crate::remote::machine_protocol::Session>,
+    pub client_request_id: String,
+    pub workspace_id: String,
+    pub worktree: Option<WorktreeIdentity>,
+    pub cwd: PathBuf,
+    pub provider_claim: Option<ProviderSessionClaimKey>,
+    pub spawn_fingerprint: SpawnRequestFingerprint,
     /// Set when agent control spawned this pane as another pane's child. Older records have none.
     #[serde(default)]
-    pub(super) lineage: Option<ferryx_agent_control_proto::Lineage>,
+    pub lineage: Option<ferryx_agent_control_proto::Lineage>,
     /// The registry agent agent control spawned in this pane, so a retried request id can be
     /// checked against what it first asked for. Older records and other panes have none.
     #[serde(default)]
-    pub(super) spawned_agent: Option<String>,
+    pub spawned_agent: Option<String>,
 }
 
 /// Session ownership records keyed by session id, with an index by `client_request_id` for the
 /// spawn idempotency replay. Reads go through `Deref`; every mutation goes through the methods
 /// below so the index never drifts from the records.
 #[derive(Default)]
-pub(super) struct SessionMetaTable {
+pub struct SessionMetaTable {
     records: HashMap<String, StoredSessionMeta>,
     by_request: HashMap<String, Vec<String>>,
 }
@@ -325,7 +259,7 @@ impl std::ops::Deref for SessionMetaTable {
 }
 
 impl SessionMetaTable {
-    pub(super) fn insert(
+    pub fn insert(
         &mut self,
         session_id: String,
         meta: StoredSessionMeta,
@@ -339,18 +273,18 @@ impl SessionMetaTable {
         previous
     }
 
-    pub(super) fn remove(&mut self, session_id: &str) -> Option<StoredSessionMeta> {
+    pub fn remove(&mut self, session_id: &str) -> Option<StoredSessionMeta> {
         let removed = self.records.remove(session_id)?;
         self.unindex(&removed.client_request_id, session_id);
         Some(removed)
     }
 
     /// `client_request_id` is the index key and must not be changed through this reference.
-    pub(super) fn get_mut(&mut self, session_id: &str) -> Option<&mut StoredSessionMeta> {
+    pub fn get_mut(&mut self, session_id: &str) -> Option<&mut StoredSessionMeta> {
         self.records.get_mut(session_id)
     }
 
-    pub(super) fn sessions_for_request(&self, client_request_id: &str) -> &[String] {
+    pub fn sessions_for_request(&self, client_request_id: &str) -> &[String] {
         self.by_request
             .get(client_request_id)
             .map(Vec::as_slice)
@@ -370,7 +304,7 @@ impl SessionMetaTable {
 /// What a spawn in flight reserves until it has published its session or failed. See
 /// `docs/perf/spawn-lock.md`.
 #[derive(Clone)]
-struct SpawnClaimKeys {
+pub struct SpawnClaimKeys {
     request: String,
     requested_session: Option<String>,
     /// `(agent type, provider session id)` of a resume or continue.
@@ -378,7 +312,7 @@ struct SpawnClaimKeys {
 }
 
 impl SpawnClaimKeys {
-    fn new(
+    pub fn new(
         client_request_id: &str,
         requested_session: Option<String>,
         startup: Option<&TerminalStartup>,
@@ -407,7 +341,7 @@ impl SpawnClaimKeys {
         }
     }
 
-    fn collides(&self, other: &Self) -> bool {
+    pub fn collides(&self, other: &Self) -> bool {
         self.request == other.request
             || (self.requested_session.is_some()
                 && self.requested_session == other.requested_session)
@@ -417,7 +351,7 @@ impl SpawnClaimKeys {
 
 /// Spawns in flight. A claim is taken together with the idempotency replay and released when its
 /// spawn has published its session or failed; `released` ticks on every release.
-pub(super) struct SpawnClaims {
+pub struct SpawnClaims {
     inflight: Mutex<Vec<(u64, SpawnClaimKeys)>>,
     next_id: std::sync::atomic::AtomicU64,
     released: tokio::sync::watch::Sender<u64>,
@@ -432,8 +366,8 @@ impl SpawnClaims {
         })
     }
 
-    #[cfg(all(test, unix))]
-    pub(super) fn in_flight(&self) -> usize {
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn in_flight(&self) -> usize {
         self.inflight.lock().len()
     }
 }
@@ -455,14 +389,17 @@ impl Drop for SpawnClaim {
 /// A spawn waits at most this long for the login-shell PATH resolved at daemon boot.
 const SEARCH_PATHS_WAIT: Duration = Duration::from_secs(2);
 
-#[cfg(any(test, feature = "test-support"))]
-pub(super) type LocalSpawnHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+#[cfg(feature = "test-support")]
+pub type LocalSpawnHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Serves a stored session cwd only when it can be a real local absolute path. A probe that captured
 /// command output planted values like `cwd|rtd info error: No such file or directory` on sessions,
 /// and serving such a value back made panes inherit a cwd they cannot spawn a shell from, so it is
 /// replaced by the worktree path.
-fn serveable_local_cwd(stored: &std::path::Path, worktree_cwd: Option<String>) -> Option<String> {
+pub fn serveable_local_cwd(
+    stored: &std::path::Path,
+    worktree_cwd: Option<String>,
+) -> Option<String> {
     if crate::terminal::paired_startup::is_plausible_absolute_cwd(stored) {
         Some(stored.to_string_lossy().to_string())
     } else {
@@ -471,23 +408,23 @@ fn serveable_local_cwd(stored: &std::path::Path, worktree_cwd: Option<String>) -
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct SpawnRequestFingerprint {
-    pub(super) workspace_id: String,
-    pub(super) worktree: Option<WorktreeIdentity>,
-    pub(super) cwd: Option<String>,
-    pub(super) cols: u16,
-    pub(super) rows: u16,
-    pub(super) shell: Option<String>,
-    pub(super) provider_claim: Option<ProviderSessionClaimKey>,
-    pub(super) startup: Option<TerminalStartup>,
+pub struct SpawnRequestFingerprint {
+    pub workspace_id: String,
+    pub worktree: Option<WorktreeIdentity>,
+    pub cwd: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub shell: Option<String>,
+    pub provider_claim: Option<ProviderSessionClaimKey>,
+    pub startup: Option<TerminalStartup>,
     /// The session id the client asked for, when the spawn carried one. It belongs in the
     /// fingerprint because two spawns differing only here are DIFFERENT requests: the id is what
     /// makes a replayed spawn idempotent instead of a second session.
-    pub(super) requested_session_id: Option<String>,
+    pub requested_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(super) struct ProviderSessionClaimKey {
+pub struct ProviderSessionClaimKey {
     agent_type: String,
     provider_key: AgentProviderSessionKey,
     provider_id: String,
@@ -495,7 +432,7 @@ pub(super) struct ProviderSessionClaimKey {
 }
 
 impl ProviderSessionClaimKey {
-    pub(super) fn from_startup(startup: Option<&TerminalStartup>) -> Option<Self> {
+    pub fn from_startup(startup: Option<&TerminalStartup>) -> Option<Self> {
         let (agent_type, provider_session) = match startup? {
             TerminalStartup::AgentResume {
                 agent_type,
@@ -542,7 +479,7 @@ pub(super) fn published_create_provider_session(
 }
 
 /// `provider_session` written onto the machine createSession journal row.
-pub(super) fn published_create_provider_session_for_startup(
+pub fn published_create_provider_session_for_startup(
     startup: &crate::remote::machine_protocol::Startup,
 ) -> Option<crate::daemon::protocol::AgentProviderSession> {
     match startup {
@@ -573,17 +510,18 @@ fn launched_agent_for_startup(
 }
 
 /// A spawn refused because this daemon is draining after a handover.
-const SPAWN_REFUSED_DRAINING: &str = "Daemon is in draining mode and does not accept new sessions";
+pub const SPAWN_REFUSED_DRAINING: &str =
+    "Daemon is in draining mode and does not accept new sessions";
 /// A spawn refused because a handover is prepared or committing.
-const SPAWN_REFUSED_HANDOVER: &str =
+pub const SPAWN_REFUSED_HANDOVER: &str =
     "Daemon handover is in progress and does not accept new sessions";
 /// The tail of a spawn refused because its client request id already names a different spawn.
-const SPAWN_REQUEST_REUSED: &str = "was reused with a different spawn request";
+pub const SPAWN_REQUEST_REUSED: &str = "was reused with a different spawn request";
 
 /// Why agent control could not open a pane: the scope code, the wire code the caller sees
 /// The typed refusal for one spawn failure, classified like `spawn_machine` classifies them,
 /// so a draining daemon, a handover or a reused request id is never an invalid request.
-fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
+pub fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
     use crate::scoped_contracts::ScopeErrorCode;
     let failure = |code, wire, message: String| SpawnPaneFailure {
         code,
@@ -669,7 +607,7 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
 /// input, it is the project the session actually ran in, so a resume has to land there even when
 /// it is a different checkout from the pane's workspace. That one is admitted on ownership
 /// instead of containment, so a store record cannot hand the pane another user's tree.
-fn resolve_spawn_cwd(
+pub fn resolve_spawn_cwd(
     custom_cwd_str: &str,
     canonical: &Path,
     default_cwd: &Path,
@@ -724,7 +662,7 @@ fn store_cwd_owner_error(canonical: &Path) -> Option<String> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SpawnError {
+pub enum SpawnError {
     #[error(
         "AgentSessionConflict: {agent_type} {provider_key:?} '{provider_id}' is already owned by session '{existing_session_id}'"
     )]
@@ -747,8 +685,8 @@ pub(crate) enum SpawnError {
 }
 
 impl SpawnError {
-    #[cfg(all(test, unix))]
-    pub(super) fn contains(&self, needle: &str) -> bool {
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn contains(&self, needle: &str) -> bool {
         self.to_string().contains(needle)
     }
 }
@@ -760,15 +698,15 @@ impl From<String> for SpawnError {
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct DurableRemoteSession {
-    descriptor: crate::terminal::remote::RemoteSessionDescriptor,
-    metadata: Option<StoredSessionMeta>,
+pub struct DurableRemoteSession {
+    pub descriptor: crate::terminal::remote::RemoteSessionDescriptor,
+    pub metadata: Option<StoredSessionMeta>,
     #[serde(default)]
-    terminal: bool,
+    pub terminal: bool,
 }
 
 impl DurableRemoteSession {
-    fn checkpoint_key(&self) -> Self {
+    pub fn checkpoint_key(&self) -> Self {
         let mut key = self.clone();
         key.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(0);
         key
@@ -778,10 +716,10 @@ impl DurableRemoteSession {
 /// Blocking cross-process guard for durable remote snapshot read-modify-write
 /// cycles. During a drain chain two live daemons share one durable file; the
 /// in-process tokio mutex cannot serialize across processes.
-pub(super) struct RemoteSnapshotFileLock(std::fs::File);
+pub struct RemoteSnapshotFileLock(std::fs::File);
 
 impl RemoteSnapshotFileLock {
-    pub(super) fn acquire(path: &std::path::Path) -> std::io::Result<Self> {
+    pub fn acquire(path: &std::path::Path) -> std::io::Result<Self> {
         let with_path = |error: std::io::Error| {
             std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         };
@@ -884,7 +822,7 @@ impl Drop for RemoteSnapshotFileLock {
 
 /// The size a session returns to when a remote viewer leaves.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DesktopGeometry {
+pub struct DesktopGeometry {
     cols: u16,
     rows: u16,
     /// The size a remote device spawned the session at; no desktop has sized it.
@@ -894,7 +832,7 @@ pub(super) struct DesktopGeometry {
 /// Who sets a session's PTY size when the desktop and a paired remote view it at different sizes.
 /// The side that last typed drives; the other renders at the driver's size.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SizeDriver {
+pub enum SizeDriver {
     Desktop,
     Remote {
         device: String,
@@ -912,7 +850,7 @@ pub(crate) enum SizeDriver {
 /// [`SplitGate`] to drop removes it, so a daemon that spawns in many workspaces does not keep one
 /// mutex per workspace it has ever seen.
 #[derive(Default)]
-pub(crate) struct SplitAdmission {
+pub struct SplitAdmission {
     gates: Arc<Mutex<HashMap<String, SplitGateEntry>>>,
 }
 
@@ -925,7 +863,7 @@ struct SplitGateEntry {
 }
 
 impl SplitAdmission {
-    pub(crate) fn gate(&self, workspace: &str) -> SplitGate {
+    pub fn gate(&self, workspace: &str) -> SplitGate {
         let mut gates = self.gates.lock();
         let entry = gates
             .entry(workspace.into())
@@ -943,15 +881,15 @@ impl SplitAdmission {
         }
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    #[cfg(feature = "test-support")]
+    pub fn len(&self) -> usize {
         self.gates.lock().len()
     }
 }
 
 /// One create's or spawn's handle on its workspace gate, whether it holds the lock, waits for it
 /// or gave up.
-pub(crate) struct SplitGate {
+pub struct SplitGate {
     gates: Arc<Mutex<HashMap<String, SplitGateEntry>>>,
     workspace: String,
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -959,18 +897,18 @@ pub(crate) struct SplitGate {
 
 /// A held workspace gate that can move into a blocking spawn worker. The lock guard is declared
 /// first so the gate is unlocked before its handle can evict it from the map.
-pub(crate) struct OwnedSplitGuard {
+pub struct OwnedSplitGuard {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _gate: SplitGate,
 }
 
 impl SplitGate {
-    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.gate.lock().await
     }
 
     /// Waits for the gate untimed, like the global spawn lock it replaces.
-    pub(crate) async fn lock_owned(self) -> OwnedSplitGuard {
+    pub async fn lock_owned(self) -> OwnedSplitGuard {
         let guard = Arc::clone(&self.gate).lock_owned().await;
         OwnedSplitGuard {
             _guard: guard,
@@ -1043,59 +981,59 @@ impl DesktopPresenceState {
 /// Headless session authority; owns metadata, claims and spawn idempotency.
 /// Holds no server/gateway or AppHandle. Handover is weak to avoid a callback cycle.
 pub struct DaemonSessionService {
-    pub(super) epoch: u64,
+    pub epoch: u64,
     pub(super) machine_identity_dir: Option<PathBuf>,
-    pub(crate) workspace_service: Arc<DaemonWorkspaceService>,
-    pub(super) terminal_service: Arc<TerminalService>,
+    pub workspace_service: Arc<DaemonWorkspaceService>,
+    pub terminal_service: Arc<TerminalService>,
     pub(super) vault: Arc<crate::vault::VaultBrokerSlot>,
     pub(super) session_router: Arc<super::proxy::SessionRouter>,
     pub(super) handover_manager: Weak<super::handover::HandoverManager>,
-    pub(super) remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
+    pub remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     pub(super) spawn_idempotency_cache: Arc<Mutex<HashMap<String, SpawnCacheEntry>>>,
-    pub(super) split_admission: SplitAdmission,
+    pub split_admission: SplitAdmission,
     /// Held by machine and SSH spawns for their whole life and by every other spawn only for
     /// its idempotency replay and claim (`docs/perf/spawn-lock.md`).
-    pub(super) spawn_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(super) spawn_claims: Arc<SpawnClaims>,
+    pub spawn_lock: Arc<tokio::sync::Mutex<()>>,
+    pub spawn_claims: Arc<SpawnClaims>,
     /// Set when a session exits; the next spawn then sweeps dead spawn ownership once.
     pub(super) spawn_prune_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Sole authority shared by socket replacement, input, resize and HTTP close.
     pub machine_controllers: tokio::sync::Mutex<HashMap<String, MachineController>>,
-    pub(super) machine_lifecycles: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>>,
-    pub(super) remote_persistence_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(super) remote_sessions_path: PathBuf,
+    pub machine_lifecycles: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>>,
+    pub remote_persistence_lock: Arc<tokio::sync::Mutex<()>>,
+    pub remote_sessions_path: PathBuf,
     pub(super) ssh_store_path: PathBuf,
     /// The paired-host inventory new SSH panes open their target daemon session through. Set once
     /// the daemon has installed the inventory's event sinks.
     pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
-    pub(super) session_metadata: Arc<RwLock<SessionMetaTable>>,
-    pub(super) provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
-    pub(super) desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
-    pub(super) size_drivers: Arc<Mutex<HashMap<String, SizeDriver>>>,
+    pub session_metadata: Arc<RwLock<SessionMetaTable>>,
+    pub provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
+    pub desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
+    pub size_drivers: Arc<Mutex<HashMap<String, SizeDriver>>>,
     /// Layout documents per workspace and worktree. Nothing is written to disk: the desktop
     /// republishes on start, so a fresh daemon serves every bucket at revision 0 again. LRU
     /// eviction keeps at most MAX_LAYOUT_BUCKETS documents; an evicted bucket also restarts at
     /// revision 0.
-    pub(super) layouts: Arc<Mutex<HashMap<LayoutKey, LayoutBucket>>>,
+    pub layouts: Arc<Mutex<HashMap<LayoutKey, LayoutBucket>>>,
     /// Ticked by every accepted layout write (including eviction); layout long-polls park on this
     /// shared channel, so no per-bucket notifier survives an evicted/forgotten document.
-    pub(super) layout_generation: tokio::sync::watch::Sender<u64>,
+    pub layout_generation: tokio::sync::watch::Sender<u64>,
     /// Ticked whenever a child session with spawn lineage is recorded; `parent_notice` parks on
     /// it while no watched children exist instead of waking every 2s.
     pub(super) lineage_generation: tokio::sync::watch::Sender<u64>,
-    pub(super) agent_states: Arc<AgentStateHub>,
+    pub agent_states: Arc<AgentStateHub>,
     /// Installed once the gateway's observer exists. Sessions spawned before that are caught by
     /// `watch_live` at install time.
     pub(super) agent_watch: Mutex<Option<Arc<crate::daemon::agent_observer::AgentObserverHub>>>,
     /// Explicit pane removal, never an agent exit inside a still-open shell.
     pub(super) session_removed_sink: Mutex<Option<crate::agent_control::events::RemovalSink>>,
     /// Authoritative per-window desktop presence synced via `UpdateDesktopPresence`.
-    pub(crate) desktop_presence: DesktopPresenceState,
-    #[cfg(any(test, feature = "test-support"))]
+    pub desktop_presence: DesktopPresenceState,
+    #[cfg(feature = "test-support")]
     pub(super) test_shell_command: parking_lot::Mutex<Option<portable_pty::CommandBuilder>>,
     /// Runs in the spawn worker of a local spawn right before the PTY fork.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
+    #[cfg(feature = "test-support")]
+    pub local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
 }
 
 /// Thin `Arc<DaemonSessionService>` adapter implementing `ferryx_remote_gateway::machine_backend::MachineDaemonBackend`.
@@ -1630,13 +1568,13 @@ impl DaemonSessionService {
             .with_file_name(crate::worktree::custody::PANE_LEDGER_FILE)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn set_test_shell_command(&self, cmd: portable_pty::CommandBuilder) {
         *self.test_shell_command.lock() = Some(cmd);
     }
 
     /// The workspace's layout document; revision 0 with no tabs before the first publish.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn layout(&self, workspace_id: &str) -> SharedLayout {
         self.layout_for(workspace_id, None)
     }
@@ -1657,7 +1595,7 @@ impl DaemonSessionService {
     /// Stores `tabs` as revision `base_revision + 1` of the workspace-level document. A caller
     /// whose base is stale receives the stored document instead, so it can rebase without a
     /// second read.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn put_layout(
         &self,
         workspace_id: &str,
@@ -1669,7 +1607,7 @@ impl DaemonSessionService {
 
     /// The same compare-and-set on one worktree bucket. Buckets are independent: a write to
     /// `wt:feature-a` never advances the revision `main` reads.
-    pub(crate) fn put_layout_for(
+    pub fn put_layout_for(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
@@ -1717,7 +1655,7 @@ impl DaemonSessionService {
 
     /// Answers at once when the stored revision is already past `after_revision`, else parks
     /// until a write lands or `timeout` elapses and answers with whatever is stored.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub async fn wait_layout(
         &self,
         workspace_id: &str,
@@ -1729,7 +1667,7 @@ impl DaemonSessionService {
     }
 
     /// The same long-poll on one worktree bucket.
-    pub(crate) async fn wait_layout_for(
+    pub async fn wait_layout_for(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
@@ -1758,7 +1696,7 @@ impl DaemonSessionService {
 
     /// Forgets every document of a workspace, all worktree buckets included, when that workspace
     /// is unregistered. Waiters parked on any of them wake and read revision 0 again.
-    pub(super) fn forget_layout(&self, workspace_id: &str) {
+    pub fn forget_layout(&self, workspace_id: &str) {
         let mut layouts = self.layouts.lock();
         let before = layouts.len();
         layouts.retain(|key, _| key.0 != workspace_id);
@@ -1779,10 +1717,7 @@ impl DaemonSessionService {
         Arc::clone(&self.agent_states)
     }
 
-    pub(crate) fn install_agent_watch(
-        &self,
-        hub: Arc<crate::daemon::agent_observer::AgentObserverHub>,
-    ) {
+    pub fn install_agent_watch(&self, hub: Arc<crate::daemon::agent_observer::AgentObserverHub>) {
         let metadata = Arc::clone(&self.session_metadata);
         hub.set_workspace_lookup(Arc::new(move |session_id: &str| {
             metadata
@@ -1967,12 +1902,12 @@ impl DaemonSessionService {
         Ok(operation)
     }
 
-    fn split_root(&self) -> PathBuf {
+    pub fn split_root(&self) -> PathBuf {
         self.remote_sessions_path
             .with_file_name("local-split-operations")
     }
 
-    fn split_key(request: &str, epoch: u64) -> String {
+    pub fn split_key(request: &str, epoch: u64) -> String {
         use sha2::{Digest, Sha256};
         format!("{epoch}-{:x}", Sha256::digest(request.as_bytes()))
     }
@@ -1983,7 +1918,7 @@ impl DaemonSessionService {
             .join(format!("{:x}", Sha256::digest(workspace.as_bytes())))
     }
 
-    pub(crate) async fn create_split(
+    pub async fn create_split(
         &self,
         request_id: &str,
         workspace: &str,
@@ -2252,7 +2187,7 @@ impl DaemonSessionService {
         self.agent_states.subscribe(session_id)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn publish_agent_state_for_test(&self, state: crate::daemon::agent_state::AgentState) {
         self.agent_states.publish_canonical(state);
     }
@@ -2375,17 +2310,16 @@ impl DaemonSessionService {
     /// The same source order teardown restoration uses, so an inventory row can never
     /// advertise a geometry that a later restore would disagree with. The spawn
     /// fingerprint is last and may legitimately be `0x0` for an adopted session.
-    pub(crate) fn projection_geometry(
-        &self,
-        session_id: &str,
-        fingerprint: (u16, u16),
-    ) -> (u16, u16) {
+    pub fn projection_geometry(&self, session_id: &str, fingerprint: (u16, u16)) -> (u16, u16) {
         self.desktop_geometry(session_id)
             .or_else(|| self.terminal_service.output_hub().initial_size(session_id))
             .unwrap_or(fingerprint)
     }
 
-    fn refuse_unsafe_continue(&self, startup: Option<&TerminalStartup>) -> Result<(), SpawnError> {
+    pub fn refuse_unsafe_continue(
+        &self,
+        startup: Option<&TerminalStartup>,
+    ) -> Result<(), SpawnError> {
         let Some(TerminalStartup::AgentContinue {
             agent_type,
             provider_session,
@@ -2708,7 +2642,7 @@ impl DaemonSessionService {
 
     /// The conversation whose first prompt titles this row: the one the row names, else the one
     /// shown for the session. The hub's copy of the row's own conversation may add its transcript.
-    fn thread_title_provider(
+    pub fn thread_title_provider(
         &self,
         session: &crate::remote::machine_protocol::Session,
     ) -> Option<crate::daemon::protocol::AgentProviderSession> {
@@ -2767,20 +2701,20 @@ impl DaemonSessionService {
         &self.remote_sessions_path
     }
 
-    pub(crate) fn max_machine_sessions(&self) -> usize {
+    pub fn max_machine_sessions(&self) -> usize {
         if let Ok(val) = std::env::var("FERRYX_MAX_MACHINE_SESSIONS") {
             if let Ok(parsed) = val.parse::<usize>() {
                 return parsed;
             }
         }
-        if cfg!(any(test, feature = "test-support")) {
+        if cfg!(feature = "test-support") {
             64
         } else {
             256
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn journal_spawn_probe_handles(
         &self,
     ) -> (Arc<tokio::sync::Mutex<()>>, Arc<TerminalService>) {
@@ -2933,7 +2867,7 @@ impl DaemonSessionService {
 
     /// Test-only convenience for the non-takeover admission path; production admission always
     /// states its `takeover` intent through [`Self::acquire_machine_controller_with`].
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn acquire_machine_controller(
         controllers: &mut HashMap<String, MachineController>,
         id: &str,
@@ -2969,7 +2903,7 @@ impl DaemonSessionService {
         acquire_machine_controller_with(controllers, id, device, takeover)
     }
 
-    pub(crate) fn project_desktop_gui_session(
+    pub fn project_desktop_gui_session(
         &self,
         session_id: &str,
         epoch: crate::scoped_contracts::Epoch,
@@ -3252,7 +3186,7 @@ impl DaemonSessionService {
         }
     }
 
-    pub(crate) fn machine_only(&self, id: &str) -> bool {
+    pub fn machine_only(&self, id: &str) -> bool {
         self.workspace_service.journal.owns_session(id)
     }
 
@@ -3443,7 +3377,7 @@ impl DaemonSessionService {
         Ok(())
     }
 
-    pub(crate) async fn spawn_machine(
+    pub async fn spawn_machine(
         &self,
         request: crate::remote::machine_protocol::CreateSessionRequest,
         device: String,
@@ -3611,7 +3545,7 @@ impl DaemonSessionService {
     /// Detail for a session owned by the machine journal only (never falls back to
     /// `desktop_gui_detail`). Agent-state ingress uses this to tell machine-owned panes from local
     /// desktop GUI panes so local panes still walk their own PTY to prove `mhc` ownership.
-    pub(crate) fn machine_journal_detail(
+    pub fn machine_journal_detail(
         &self,
         id: &str,
     ) -> Result<crate::remote::machine_protocol::SessionDetail, String> {
@@ -3621,7 +3555,7 @@ impl DaemonSessionService {
         self.resolve_machine_journal_detail(id, record)
     }
 
-    pub(crate) fn machine_detail(
+    pub fn machine_detail(
         &self,
         id: &str,
         epoch: crate::scoped_contracts::Epoch,
@@ -3694,7 +3628,7 @@ impl DaemonSessionService {
         })
     }
 
-    pub(crate) async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
+    pub async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
         use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
         let MachineClose {
             device,
@@ -3868,12 +3802,7 @@ impl DaemonSessionService {
             .map_err(ferryx_foundation::ipc_error::IpcError::from)
     }
 
-    pub(crate) async fn resize_session(
-        &self,
-        id: &str,
-        cols: u16,
-        rows: u16,
-    ) -> Result<(), String> {
+    pub async fn resize_session(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
         self.validate_session_ssh_target(id)
             .await
             .map_err(|e| e.to_string())?;
@@ -3890,7 +3819,7 @@ impl DaemonSessionService {
             .map_err(|e| e.to_string())
     }
 
-    pub(super) async fn persist_remote_sessions_at(&self, path: PathBuf) -> Result<(), String> {
+    pub async fn persist_remote_sessions_at(&self, path: PathBuf) -> Result<(), String> {
         Self::checkpoint_remote_sessions(
             path,
             Arc::clone(&self.remote_persistence_lock),
@@ -4039,7 +3968,7 @@ impl DaemonSessionService {
     /// Removal carries positive evidence that this exact session ended, so it
     /// deletes exactly one record and never rewrites predecessor/successor
     /// entries it knows nothing about.
-    pub(super) async fn remove_persisted_remote_record(
+    pub async fn remove_persisted_remote_record(
         path: PathBuf,
         lock: Arc<tokio::sync::Mutex<()>>,
         session_id: String,
@@ -4084,7 +4013,7 @@ impl DaemonSessionService {
         .map_err(|error| error.to_string())
     }
 
-    pub(super) async fn restore_remote_sessions_at(&self, path: PathBuf) -> Result<(), String> {
+    pub async fn restore_remote_sessions_at(&self, path: PathBuf) -> Result<(), String> {
         let _recovery = self.session_router.recovery_lock.lock().await;
         self.ensure_agent_sink();
         self.migrate_legacy_remote_persistence(&path).await?;
@@ -4209,7 +4138,7 @@ impl DaemonSessionService {
         // Test builds run against isolated fixtures: never pull the developer's live
         // /tmp runtime state into them. The migration test points FERRYX_RUNTIME_DIR at
         // its own fake runtime directory, which is exactly this opt-in.
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if std::env::var_os("FERRYX_RUNTIME_DIR").is_none() {
             return Ok(());
         }
@@ -4294,7 +4223,7 @@ impl DaemonSessionService {
         .map_err(|error| error.to_string())
     }
 
-    pub(super) fn watch_remote_session_with_baseline(
+    pub fn watch_remote_session_with_baseline(
         &self,
         id: &str,
         initial_checkpointed: Option<DurableRemoteSession>,
@@ -4315,7 +4244,7 @@ impl DaemonSessionService {
         let claims = self.provider_session_claims.clone();
         let spawn_cache = self.spawn_idempotency_cache.clone();
         let epoch = self.epoch.to_string();
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         let barrier = SETTLEMENT_TEST_BARRIER.try_with(Arc::clone).ok();
         let mut record_removable = false;
         let mut released_locally = false;
@@ -4346,7 +4275,7 @@ impl DaemonSessionService {
                         else {
                             break;
                         };
-                        #[cfg(test)]
+                        #[cfg(feature = "test-support")]
                         if let Some(barrier) = &barrier {
                             barrier.checkpoint("before_terminal").await;
                         }
@@ -4383,7 +4312,7 @@ impl DaemonSessionService {
                                 Ok(()) => break,
                                 Err(error) => {
                                     tracing::error!(%error, "Remote terminal evidence commit failed; retaining owner");
-                                    #[cfg(test)]
+                                    #[cfg(feature = "test-support")]
                                     if let Some(barrier) = &barrier {
                                         barrier.checkpoint("terminal_failed").await;
                                         continue;
@@ -4392,7 +4321,7 @@ impl DaemonSessionService {
                                 }
                             }
                         }
-                        #[cfg(test)]
+                        #[cfg(feature = "test-support")]
                         if let Some(barrier) = &barrier {
                             barrier.checkpoint("terminal_committed").await;
                         }
@@ -4412,7 +4341,7 @@ impl DaemonSessionService {
                             event: "terminal_lifecycle".into(),
                             payload: serde_json::json!({"sessionId":cleanup_session_id,"state":"exited","exitCode":null,"reason":details.failure.as_ref().map(|failure| failure.message.as_str()).unwrap_or("Remote session ended"),"incarnation":details.descriptor.client_request_id,"daemonEpoch":epoch}),
                         });
-                        #[cfg(test)]
+                        #[cfg(feature = "test-support")]
                         if let Some(barrier) = &barrier {
                             barrier.checkpoint("exit_published").await;
                         }
@@ -4427,7 +4356,7 @@ impl DaemonSessionService {
                                 Ok(()) => break,
                                 Err(error) => {
                                     tracing::error!(%error, "Remote terminal cleanup pending; retaining owner");
-                                    #[cfg(test)]
+                                    #[cfg(feature = "test-support")]
                                     if let Some(barrier) = &barrier {
                                         barrier.checkpoint("cleanup_failed").await;
                                         continue;
@@ -4502,7 +4431,7 @@ impl DaemonSessionService {
                     {
                         manager.check_retirement_if_empty(&terminals);
                     }
-                    #[cfg(test)]
+                    #[cfg(feature = "test-support")]
                     if let Some(barrier) = &barrier {
                         barrier.checkpoint("disconnected_checked").await;
                     }
@@ -4910,7 +4839,7 @@ impl DaemonSessionService {
         first_error.map_or(Ok(()), Err)
     }
 
-    pub(super) async fn handle_spawn_requested(
+    pub async fn handle_spawn_requested(
         &self,
         client_request_id: &str,
         workspace_id: &str,
@@ -4939,7 +4868,7 @@ impl DaemonSessionService {
             .await
     }
 
-    pub(super) async fn handle_spawn(
+    pub async fn handle_spawn(
         &self,
         client_request_id: &str,
         workspace_id: &str,
@@ -5038,7 +4967,7 @@ impl DaemonSessionService {
             }
             (false, _) => None,
         };
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if machine.is_some() {
             let probe = self.workspace_service.transaction_probe.read().clone();
             if let Some(probe) = probe {
@@ -5321,9 +5250,9 @@ impl DaemonSessionService {
         let split_deadline = LOCAL_SPLIT_SPAWN
             .try_with(|deadline| (*deadline).into_std())
             .ok();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let test_shell_command = self.test_shell_command.lock().clone();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let local_spawn_hook = self.local_spawn_hook.lock().clone();
         let spawn_prune_pending = Arc::clone(&self.spawn_prune_pending);
         let uncommitted = Arc::new(parking_lot::Mutex::new(None::<String>));
@@ -5717,7 +5646,7 @@ impl DaemonSessionService {
                     }
                     Err(err) => return Err(SpawnError::InvalidAgentResume(err.to_string())),
                 };
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(feature = "test-support")]
                 if spawn_startup.is_none() {
                     if let Some(test_cmd) = test_shell_command {
                         cmd = test_cmd;
@@ -5802,7 +5731,7 @@ impl DaemonSessionService {
                 } else {
                     spawn_session_id
                 };
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(feature = "test-support")]
                 if machine.is_some() {
                     let probe = workspace_service.transaction_probe.read().clone();
                     if let Some(probe) = probe {
@@ -5814,7 +5743,7 @@ impl DaemonSessionService {
                 // `spawn_worktree` already carries the managed workspace id and `default_cwd` is
                 // the canonical worktree path, so the PTY layer must not re-resolve either
                 // through git (that costs two subprocesses per spawn).
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(feature = "test-support")]
                 if machine.is_none() {
                     if let Some(hook) = &local_spawn_hook {
                         hook(&client_request_id).map_err(SpawnError::Other)?;
@@ -5851,7 +5780,7 @@ impl DaemonSessionService {
                     callback(&session_id, path);
                 }
                 let on_worktree_exit = pane_options.on_worktree_exit;
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(feature = "test-support")]
                 if machine.is_some() {
                     let probe = workspace_service.transaction_probe.read().clone();
                     if let Some(probe) = probe {
@@ -6022,7 +5951,7 @@ impl DaemonSessionService {
                         Ok(())
                     }
                 };
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(feature = "test-support")]
                 if machine.is_some() && persisted.is_ok() {
                     let probe = workspace_service.transaction_probe.read().clone();
                     if let Some(probe) = probe {
@@ -6217,10 +6146,7 @@ impl DaemonSessionService {
         Ok(())
     }
 
-    pub(super) async fn handle_close(
-        &self,
-        session_id: &str,
-    ) -> Result<(), crate::terminal::PtyError> {
+    pub async fn handle_close(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
         let remote = self.terminal_service.remote().contains(session_id);
         // A pane on an SSH target's own daemon is a paired proxy. Closing it must end the PTY
         // on the target too, whatever asked for the close (pane close, Remove Project, split
@@ -6348,7 +6274,7 @@ impl DaemonSessionService {
         self.terminal_service.resume_session(session_id).await
     }
 
-    pub(super) fn session_is_live(&self, session_id: &str) -> bool {
+    pub fn session_is_live(&self, session_id: &str) -> bool {
         if let Some(details) = self.terminal_service.remote().details(session_id) {
             return details.state != crate::terminal::remote::RemoteConnectionState::Expired
                 || details.failure.as_ref().is_some_and(|failure| {
@@ -6374,7 +6300,7 @@ impl DaemonSessionService {
         self.terminal_service.keeper_serves(session_id)
     }
 
-    pub(super) fn release_session_ownership(&self, session_id: &str) {
+    pub fn release_session_ownership(&self, session_id: &str) {
         self.session_router.remove_workspace(session_id);
         self.desktop_geometries.lock().remove(session_id);
         self.size_drivers.lock().remove(session_id);
@@ -6522,7 +6448,7 @@ impl DaemonSessionService {
             .retain(|_, session_id| self.session_is_live(session_id));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn retain_paired_metadata_for_test(&self, source: &str, id: &str) {
         let mut metadata = self.session_metadata.write();
         let mut meta = metadata
@@ -6538,7 +6464,7 @@ impl DaemonSessionService {
 
     /// Records `id` as a pane of the SSH project `workspace_id`, the records `spawn_remote`
     /// writes (in memory and on disk) for a pane it opened on the target's daemon.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn record_ssh_paired_pane_for_test(&self, id: &str, workspace_id: &str) {
         super::paired_ssh_panes::insert(&self.paired_ssh_panes_path(), id, workspace_id)
             .expect("record the SSH pane on disk");
@@ -6570,36 +6496,36 @@ impl DaemonSessionService {
     }
 
     /// Replaces the SSH pane record file with bytes that do not parse, and returns its path.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn corrupt_ssh_pane_records_for_test(&self) -> PathBuf {
         let path = self.paired_ssh_panes_path();
         std::fs::write(&path, b"{not json").expect("corrupt the SSH pane records");
         path
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub async fn close_for_test(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
         self.handle_close(session_id).await
     }
 
     /// What a daemon restart leaves of a pane: its durable records, but no in-memory one.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn forget_in_memory_ownership_for_test(&self, id: &str) {
         self.release_session_ownership(id);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn durable_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
         super::paired_ssh_panes::load(&self.paired_ssh_panes_path()).expect("durable SSH panes")
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn prune_paired_metadata_for_test(&self) {
         self.prune_dead_spawn_ownership(Instant::now());
     }
 
-    #[cfg(all(test, unix))]
-    pub(super) fn expire_spawn_request_for_test(&self, client_request_id: &str) {
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn expire_spawn_request_for_test(&self, client_request_id: &str) {
         if let Some(entry) = self
             .spawn_idempotency_cache
             .lock()
@@ -6609,18 +6535,18 @@ impl DaemonSessionService {
         }
     }
 
-    #[cfg(all(test, unix))]
-    pub(super) fn spawn_cache_len_for_test(&self) -> usize {
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn spawn_cache_len_for_test(&self) -> usize {
         self.spawn_idempotency_cache.lock().len()
     }
 
-    #[cfg(all(test, unix))]
-    pub(super) fn provider_claim_len_for_test(&self) -> usize {
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn provider_claim_len_for_test(&self) -> usize {
         self.provider_session_claims.lock().len()
     }
 
-    #[cfg(all(test, unix))]
-    pub(super) fn reserve_provider_claim_for_test(
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn reserve_provider_claim_for_test(
         &self,
         client_request_id: &str,
         session_id: &str,
@@ -6665,7 +6591,7 @@ impl DaemonSessionService {
         Ok(session_id.to_string())
     }
 
-    pub(super) fn handle_describe_session(&self, session_id: &str) -> DaemonResponse {
+    pub fn handle_describe_session(&self, session_id: &str) -> DaemonResponse {
         if let Some(details) = self.terminal_service.remote().details(session_id) {
             let d = details.descriptor;
             let meta = self.session_metadata.read().get(session_id).cloned();
@@ -6985,875 +6911,18 @@ fn keeper_describe_ok(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Held, contended, timed-out and abandoned gates all leave the map empty once their creates
-    /// are done; a gate another create still waits on survives the holder's release.
-    #[tokio::test]
-    async fn split_admission_evicts_each_gate_after_its_last_create() {
-        let admission = SplitAdmission::default();
-        for cycle in 0..1_000 {
-            let workspace = format!("ws-{}", cycle % 3);
-            let holder = admission.gate(&workspace);
-            let waiter = admission.gate(&workspace);
-            let held = holder.lock().await;
-            assert!(
-                tokio::time::timeout(Duration::ZERO, waiter.lock())
-                    .await
-                    .is_err(),
-                "the gate admits one create at a time"
-            );
-            if cycle % 2 == 0 {
-                drop(waiter);
-                drop(held);
-                drop(holder);
-            } else {
-                drop(held);
-                drop(holder);
-                assert_eq!(admission.len(), 1, "a waiting create keeps its gate");
-                drop(waiter.lock().await);
-                drop(waiter);
-            }
-            assert_eq!(admission.len(), 0);
-        }
-        drop(admission.gate("never-locked"));
-        assert_eq!(admission.len(), 0);
-    }
-
-    /// The last two handles of a gate dropped on two threads at once, one of them under a held
-    /// owned guard, still evict the entry: neither may read the other as alive once both are gone.
-    #[tokio::test]
-    async fn split_admission_evicts_when_last_handles_drop_concurrently() {
-        let admission = SplitAdmission::default();
-        for cycle in 0..2_000 {
-            let owned = admission.gate("ws");
-            let plain = admission.gate("ws");
-            let (owned, held) = if cycle % 2 == 0 {
-                (None, Some(owned.lock_owned().await))
-            } else {
-                (Some(owned), None)
-            };
-            let barrier = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    barrier.wait();
-                    drop(held);
-                    drop(owned);
-                });
-                scope.spawn(|| {
-                    barrier.wait();
-                    drop(plain);
-                });
-            });
-            assert_eq!(
-                admission.len(),
-                0,
-                "cycle {cycle} left an empty gate behind"
-            );
-        }
-    }
-
-    #[test]
-    fn remote_snapshot_lock_creates_missing_parents_and_names_failed_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing/nested/remote.lock");
-        let lock = RemoteSnapshotFileLock::acquire(&path).unwrap();
-        assert!(path.is_file());
-        drop(lock);
-        let blocked = dir.path().join("file");
-        std::fs::write(&blocked, b"not a directory").unwrap();
-        let path = blocked.join("remote.lock");
-        let error = match RemoteSnapshotFileLock::acquire(&path) {
-            Ok(_) => panic!("a file cannot be a parent directory"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains(&path.display().to_string()));
-    }
-
-    #[tokio::test]
-    async fn paired_metadata_retention_ends_on_real_close_and_never_retains_an_unbacked_id() {
-        use crate::remote::server::machine_input_fixture::Fixture;
-        use futures_util::FutureExt;
-        let fixture = Fixture::new().await;
-        let result = std::panic::AssertUnwindSafe(async {
-            let source = fixture.create().await;
-            let service = fixture.owner.session_service();
-            let terminal = fixture.owner.terminal_service();
-            let mut proxy = Proxy::new(
-                Descriptor {
-                    host_id: "https://metadata.invalid".into(),
-                    generation: Epoch(1),
-                    target: RemoteTerminalTarget {
-                        machine_id: "metadata".into(),
-                        daemon_epoch: Epoch(1),
-                        session_id: uuid::Uuid::new_v4().to_string(),
-                    },
-                    after_sequence: None,
-                },
-                terminal.output_hub().clone(),
-            )
-            .unwrap();
-            proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
-                "PERMISSION_DENIED",
-            ));
-            let id = terminal.paired().install(proxy).unwrap();
-            let source_id = source["target"]["sessionId"].as_str().unwrap();
-            service.retain_paired_metadata_for_test(source_id, &id);
-            service.record_desktop_geometry(&id, 80, 24);
-            assert!(service.session_metadata.read().contains_key(&id));
-            let unbacked = "daemon-session:unbacked";
-            service.retain_paired_metadata_for_test(source_id, unbacked);
-            assert!(!service.session_metadata.read().contains_key(unbacked));
-            service.handle_close(&id).await.unwrap();
-            assert!(terminal.paired().recovery_outcome(&id).is_none());
-            assert!(!service.session_metadata.read().contains_key(&id));
-            assert!(service.desktop_geometry(&id).is_none());
-        })
-        .catch_unwind()
-        .await;
-        fixture.cleanup().await;
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    #[test]
-    fn spawn_failures_are_classified_not_all_invalid() {
-        use crate::scoped_contracts::ScopeErrorCode;
-        let wire = |error| classify_spawn_failure(error);
-        let draining = wire(SpawnError::Other(SPAWN_REFUSED_DRAINING.into()));
-        assert_eq!(
-            (draining.code, draining.wire),
-            (ScopeErrorCode::InventoryIncomplete, "DAEMON_DRAINING")
-        );
-        let handover = wire(SpawnError::Other(SPAWN_REFUSED_HANDOVER.into()));
-        assert_eq!(handover.wire, "HANDOVER_BUSY");
-        let reused = wire(SpawnError::Other(format!(
-            "clientRequestId 'r' {SPAWN_REQUEST_REUSED}"
-        )));
-        assert_eq!(
-            (reused.code, reused.wire),
-            (ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT")
-        );
-        assert_eq!(
-            wire(SpawnError::Other("REQUEST_CONFLICT".into())).wire,
-            "REQUEST_CONFLICT"
-        );
-        let retiring = wire(SpawnError::Structured(
-            ferryx_foundation::ipc_error::IpcError::new(
-                ferryx_foundation::ipc_error::IpcErrorCode::DaemonRetiring,
-                "retiring",
-            ),
-        ));
-        assert_eq!(retiring.wire, "DAEMON_RETIRING");
-        assert_eq!(
-            wire(SpawnError::Other("TIMEOUT".into())).code,
-            ScopeErrorCode::Timeout
-        );
-        assert_eq!(
-            wire(SpawnError::Other("CWD does not exist: /x".into())).wire,
-            "INVALID_REQUEST"
-        );
-        assert_eq!(
-            wire(SpawnError::Other("the pty would not open".into())).wire,
-            "SPAWN_FAILED"
-        );
-    }
-    use crate::daemon::server::DaemonServer;
-    use crate::remote::machine_protocol::RemoteTerminalTarget;
-    use crate::scoped_contracts::Epoch;
-    use crate::terminal::output_hub::TerminalOutputHub;
-    use crate::terminal::paired_daemon::{Descriptor, Proxy};
-
-    #[tokio::test]
-    async fn local_split_reliability_conflicting_fingerprint_reuse_is_rejected_without_creating_a_session(
-    ) {
-        let server = DaemonServer::new();
-        let service = server.session_service();
-        let request_id = "conflict-fingerprint-request";
-        let epoch = 7u64;
-
-        let requests_dir = service.split_root().join("requests");
-        let key = DaemonSessionService::split_key(request_id, epoch);
-        let seeded = crate::daemon::split_journal::SplitJournalEntry {
-            request_id: key.clone(),
-            fingerprint: "fingerprint-from-a-different-parameter-set".to_string(),
-            expires_at_unix_ms: 0,
-            session_id: None,
-            cancel_requested: false,
-            tombstone: false,
-            outcome: None,
-        };
-        crate::daemon::split_journal::SplitJournal::open(&requests_dir)
-            .expect("open the requests journal")
-            .upsert(&seeded)
-            .expect("seed the conflicting record");
-
-        let envelope = crate::daemon::protocol::LocalSplitEnvelope {
-            origin_epoch: epoch,
-            expires_at_unix_ms: 0,
-            remaining_ms: 5_000,
-        };
-        let error = service
-            .create_split(
-                request_id,
-                "ws-conflict-fingerprint",
-                SpawnOptions {
-                    worktree: None,
-                    cwd: None,
-                    cols: 80,
-                    rows: 24,
-                    shell: None,
-                },
-                envelope,
-                epoch,
-            )
-            .await
-            .expect_err("a reused request identity with different parameters must be rejected");
-
-        assert_eq!(
-            error.code,
-            ferryx_foundation::ipc_error::IpcErrorCode::SpawnRequestConflict
-        );
-        assert_eq!(
-            service.split_admission.len(),
-            0,
-            "a finished create must release its gate"
-        );
-    }
-
-    /// The paired describe branch must report the proxy actor's own incarnation, because the
-    /// attach fence in `ipc/terminal.rs` proves identity by comparing exactly that value with the
-    /// binding's. Reporting `None` (the previous behaviour) made remote/paired attach impossible:
-    /// every attach was rejected with `Attach binding incarnation cannot be proven`.
-    #[tokio::test]
-    async fn paired_describe_reports_the_incarnation_the_attach_fence_proves() {
-        let server = DaemonServer::new();
-        let descriptor = Descriptor {
-            host_id: "https://relay.example.com".into(),
-            generation: Epoch(1),
-            target: RemoteTerminalTarget {
-                machine_id: "describe-incarnation-machine".into(),
-                daemon_epoch: Epoch(10),
-                session_id: "describe-incarnation-session".into(),
-            },
-            after_sequence: None,
-        };
-        let proxy = Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32)))
-            .expect("proxy construction");
-        let session_id = server
-            .terminal_service()
-            .paired()
-            .install(proxy)
-            .expect("install paired proxy");
-
-        let describe =
-            |session_id: &str| match server.session_service().handle_describe_session(session_id) {
-                DaemonResponse::DescribeSessionOk { session, .. } => session,
-                other => panic!("a paired session must describe: {other:?}"),
-            };
-
-        let first = describe(&session_id);
-        let incarnation = first
-            .incarnation
-            .clone()
-            .expect("a paired describe must report an incarnation");
-        assert!(
-            !incarnation.is_empty(),
-            "an incarnation must be a real value"
-        );
-        assert_eq!(
-            first.target_epoch.as_deref(),
-            Some("10"),
-            "a paired describe names the epoch its pane binding must carry"
-        );
-        assert_eq!(
-            Some(incarnation.clone()),
-            server
-                .terminal_service()
-                .paired()
-                .session_incarnation(&session_id),
-            "the reported incarnation must be the proxy actor's own identity"
-        );
-
-        // Stable for the session's lifetime: a second describe answers the same identity, so the
-        // binding the frontend persisted from the attach response keeps proving identity.
-        assert_eq!(
-            describe(&session_id).incarnation,
-            Some(incarnation),
-            "the incarnation must not change while the actor owns the session"
-        );
-
-        // Once the actor is gone the branch reports no incarnation, so a stale binding cannot pass
-        // the fence and the caller must reattach and re-bind.
-        server
-            .terminal_service()
-            .paired()
-            .force_reap_owner(&session_id);
-        assert_eq!(
-            describe(&session_id).incarnation,
-            None,
-            "a session with no live proxy actor must not report an incarnation"
-        );
-    }
-
-    #[tokio::test]
-    async fn regression_local_pty_create_2_subdirectory_spawn_preserves_worktree_root() {
-        let server = Arc::new(crate::daemon::server::DaemonServer::new());
-        let repo = tempfile::tempdir().unwrap();
-        let _ = std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(repo.path())
-            .output();
-        let sub = repo.path().join("sub");
-        std::fs::create_dir(&sub).unwrap();
-        server
-            .handle_register_workspace("default", repo.path().to_str().unwrap())
-            .unwrap();
-        let session_id = server
-            .handle_spawn(
-                "req-sub-cwd",
-                "default",
-                crate::daemon::session_service::SpawnOptions {
-                    worktree: None,
-                    cwd: Some(sub.to_str().unwrap().to_string()),
-                    cols: 80,
-                    rows: 24,
-                    shell: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let session = server.terminal_service.get_session(&session_id).unwrap();
-        let canonical_repo = std::fs::canonicalize(repo.path()).unwrap();
-        assert_eq!(
-            session.worktree_path(),
-            Some(canonical_repo),
-            "session worktree_path must be the workspace root, not the subdirectory"
-        );
-        let _ = server.handle_close(&session_id).await;
-    }
-
-    #[test]
-    fn durable_remote_session_checkpoint_key_ignores_remote_cursor_advances() {
-        let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(serde_json::json!({
-            "backendSessionId": "s1",
-            "target": {"hostId": "h", "ownerId": "o", "epoch": "1", "backendSessionId": "t1"},
-            "config": {
-                "host": {"id": "h", "label": "h", "hostname": "127.0.0.1", "port": 22, "source": "manual", "authMethod": "agent"},
-                "environment": {"platform": "posix", "executor": "sh", "version": "1", "home": "/tmp", "temp": "/tmp", "git": true},
-                "helper": {"executable": "/bin/true", "root": "/tmp"},
-                "projectId": "ssh:1",
-                "projectPath": "/tmp",
-                "worktree": null,
-                "agentIdentity": null
-            },
-            "clientRequestId": "req-1",
-            "remoteCursor": "10",
-            "cols": 80,
-            "rows": 24
-        })).unwrap();
-        let a = DurableRemoteSession {
-            descriptor: descriptor.clone(),
-            metadata: None,
-            terminal: false,
-        };
-        let mut moved_cursor = a.clone();
-        moved_cursor.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(999_999);
-        assert!(a.checkpoint_key() == moved_cursor.checkpoint_key());
-        let mut resized = a.clone();
-        resized.descriptor.cols = 120;
-        assert!(a.checkpoint_key() != resized.checkpoint_key());
-    }
-
-    /// A server with `workspaces` registered workspaces whose panes idle in `sleep`, and whose
-    /// local spawns run `hook` in the spawn worker right before the PTY fork.
-    #[cfg(unix)]
-    async fn spawn_admission_server(
-        workspaces: usize,
-        hook: LocalSpawnHook,
-    ) -> (
-        Arc<crate::daemon::server::DaemonServer>,
-        Vec<tempfile::TempDir>,
-    ) {
-        let server = Arc::new(crate::daemon::server::DaemonServer::new());
-        let mut repos = Vec::new();
-        for index in 0..workspaces {
-            let repo = tempfile::tempdir().unwrap();
-            let _ = std::process::Command::new("git")
-                .arg("init")
-                .current_dir(repo.path())
-                .output();
-            server
-                .handle_register_workspace(
-                    &format!("admission-{index}"),
-                    repo.path().to_str().unwrap(),
-                )
-                .unwrap();
-            repos.push(repo);
-        }
-        let mut command = portable_pty::CommandBuilder::new("/bin/sleep");
-        command.arg("60");
-        server.set_test_shell_command(command);
-        *server.local_spawn_hook.lock() = Some(hook);
-        // The login PATH is a one-time cost the daemon pays at boot, not part of a spawn.
-        ferryx_foundation::blocking::run_blocking(|| {
-            Ok(ferryx_scope::agent_discovery::search_paths().len())
-        })
-        .await
-        .unwrap();
-        (server, repos)
-    }
-
-    #[cfg(unix)]
-    fn shell_options() -> SpawnOptions {
-        SpawnOptions {
-            worktree: None,
-            cwd: None,
-            cols: 80,
-            rows: 24,
-            shell: None,
-        }
-    }
-
-    #[cfg(unix)]
-    async fn close_all(server: &crate::daemon::server::DaemonServer, sessions: &[String]) {
-        for session_id in sessions {
-            server
-                .handle_close(session_id)
-                .await
-                .map_err(|error| error.to_string())
-                .unwrap();
-        }
-    }
-
-    // Spawns into different workspaces fork in parallel; spawns into one workspace stay ordered.
-    // Proven by state, not wall-clock time: every fork waits until all four workspaces have a
-    // fork in flight, which only per-workspace admission can satisfy (the old global spawn lock
-    // admits one fork at a time, so the rendezvous times out), and no workspace ever has two.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spawns_across_workspaces_are_admitted_per_workspace() {
-        #[derive(Default)]
-        struct Forks {
-            in_flight: [usize; 4],
-            entered: std::collections::HashSet<usize>,
-            overlapped_in_workspace: bool,
-            rendezvous_timed_out: bool,
-        }
-        let forks = Arc::new((
-            parking_lot::Mutex::new(Forks::default()),
-            parking_lot::Condvar::new(),
-        ));
-        let observed = Arc::clone(&forks);
-        let hook: LocalSpawnHook = Arc::new(move |request: &str| {
-            let index: usize = request
-                .trim_start_matches("admission-request-")
-                .parse()
-                .unwrap();
-            let workspace = index % 4;
-            let (state, entered_all) = &*observed;
-            let mut forks = state.lock();
-            forks.in_flight[workspace] += 1;
-            forks.overlapped_in_workspace |= forks.in_flight[workspace] > 1;
-            forks.entered.insert(workspace);
-            entered_all.notify_all();
-            let waited = entered_all.wait_while_for(
-                &mut forks,
-                |forks| forks.entered.len() < 4,
-                Duration::from_secs(10),
-            );
-            forks.rendezvous_timed_out |= waited.timed_out();
-            forks.in_flight[workspace] -= 1;
-            Ok(())
-        });
-        let (server, _repos) = spawn_admission_server(4, hook).await;
-        let spawns: Vec<_> = (0..20)
-            .map(|index| {
-                let server = Arc::clone(&server);
-                tokio::spawn(async move {
-                    server
-                        .handle_spawn(
-                            &format!("admission-request-{index}"),
-                            &format!("admission-{}", index % 4),
-                            shell_options(),
-                            None,
-                        )
-                        .await
-                })
-            })
-            .collect();
-        let mut sessions = Vec::new();
-        for spawn in spawns {
-            sessions.push(spawn.await.unwrap().expect("spawn succeeds"));
-        }
-        let distinct: std::collections::HashSet<_> = sessions.iter().collect();
-        assert_eq!(distinct.len(), 20, "every request gets its own session");
-        assert_eq!(
-            server.spawn_claims.in_flight(),
-            0,
-            "every claim is released"
-        );
-        let forks = forks.0.lock();
-        assert!(
-            !forks.rendezvous_timed_out,
-            "forks in different workspaces never ran at the same time"
-        );
-        assert!(
-            !forks.overlapped_in_workspace,
-            "one fork in flight per workspace at most"
-        );
-        close_all(&server, &sessions).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_duplicate_requests_yield_exactly_one_session() {
-        let forks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&forks);
-        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(50));
-            Ok(())
-        });
-        let (server, _repos) = spawn_admission_server(1, hook).await;
-        let spawns: Vec<_> = (0..50)
-            .map(|_| {
-                let server = Arc::clone(&server);
-                tokio::spawn(async move {
-                    server
-                        .handle_spawn("admission-duplicate", "admission-0", shell_options(), None)
-                        .await
-                })
-            })
-            .collect();
-        let mut sessions = Vec::new();
-        for spawn in spawns {
-            sessions.push(
-                spawn
-                    .await
-                    .unwrap()
-                    .expect("a duplicate replays the first session"),
-            );
-        }
-        sessions.dedup();
-        assert_eq!(sessions.len(), 1, "50 duplicates must share one session");
-        assert_eq!(
-            forks.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "only one PTY is forked"
-        );
-        assert_eq!(server.terminal_service.list_sessions().len(), 1);
-        assert_eq!(
-            server
-                .session_metadata
-                .read()
-                .sessions_for_request("admission-duplicate")
-                .len(),
-            1
-        );
-        assert_eq!(server.spawn_claims.in_flight(), 0);
-        close_all(&server, &sessions).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_failed_spawn_releases_its_claim_and_a_retry_succeeds() {
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fail_once = Arc::clone(&failed);
-        let hook: LocalSpawnHook = Arc::new(move |request: &str| {
-            if request == "admission-retry"
-                && !fail_once.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err("injected spawn failure".into());
-            }
-            Ok(())
-        });
-        let (server, _repos) = spawn_admission_server(1, hook).await;
-        let error = server
-            .handle_spawn("admission-retry", "admission-0", shell_options(), None)
-            .await
-            .expect_err("the injected failure surfaces");
-        assert!(
-            error.to_string().contains("injected spawn failure"),
-            "{error}"
-        );
-        assert_eq!(
-            server.spawn_claims.in_flight(),
-            0,
-            "the failed spawn released its claim"
-        );
-        assert!(server
-            .session_metadata
-            .read()
-            .sessions_for_request("admission-retry")
-            .is_empty());
-        let retried = server
-            .handle_spawn("admission-retry", "admission-0", shell_options(), None)
-            .await
-            .expect("a retry after the failure succeeds");
-        assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(
-            server.terminal_service.list_sessions(),
-            vec![retried.clone()]
-        );
-        close_all(&server, &[retried]).await;
-    }
-
-    /// Counts forks and makes each one take `delay`.
-    #[cfg(unix)]
-    fn counting_hook(delay: Duration) -> (LocalSpawnHook, Arc<std::sync::atomic::AtomicUsize>) {
-        let forks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&forks);
-        let hook: LocalSpawnHook = Arc::new(move |_: &str| {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(delay);
-            Ok(())
-        });
-        (hook, forks)
-    }
-
-    // A restore into one workspace queues on its admission gate for as long as the queue takes;
-    // 48 forks of 250 ms are 12 s, past every per-spawn budget, and none of them may time out.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_long_restore_into_one_workspace_queues_without_timing_out() {
-        let (hook, forks) = counting_hook(Duration::from_millis(250));
-        let (server, _repos) = spawn_admission_server(1, hook).await;
-        let spawns: Vec<_> = (0..48)
-            .map(|index| {
-                let server = Arc::clone(&server);
-                tokio::spawn(async move {
-                    server
-                        .handle_spawn(
-                            &format!("restore-{index}"),
-                            "admission-0",
-                            shell_options(),
-                            None,
-                        )
-                        .await
-                })
-            })
-            .collect();
-        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
-        for spawn in spawns {
-            match spawn.await.unwrap() {
-                Ok(session_id) => sessions.push(session_id),
-                Err(error) => errors.push(error.to_string()),
-            }
-        }
-        close_all(&server, &sessions).await;
-        assert!(
-            errors.is_empty(),
-            "{} of 48 spawns failed: {:?}",
-            errors.len(),
-            errors.first()
-        );
-        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 48);
-        assert_eq!(server.spawn_claims.in_flight(), 0);
-    }
-
-    // The same request id sent into four workspaces at once: the claim makes the three late ones
-    // wait for the first to publish, so they are refused as a reused id instead of forking.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_request_in_flight_in_another_workspace_is_never_forked_twice() {
-        let (hook, forks) = counting_hook(Duration::from_millis(200));
-        let (server, _repos) = spawn_admission_server(4, hook).await;
-        let spawns: Vec<_> = (0..4)
-            .map(|index| {
-                let server = Arc::clone(&server);
-                tokio::spawn(async move {
-                    server
-                        .handle_spawn(
-                            "cross-workspace",
-                            &format!("admission-{index}"),
-                            shell_options(),
-                            None,
-                        )
-                        .await
-                })
-            })
-            .collect();
-        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
-        for spawn in spawns {
-            match spawn.await.unwrap() {
-                Ok(session_id) => sessions.push(session_id),
-                Err(error) => errors.push(error.to_string()),
-            }
-        }
-        close_all(&server, &sessions).await;
-        assert_eq!(
-            sessions.len(),
-            1,
-            "exactly one workspace gets the request: {errors:?}"
-        );
-        assert_eq!(errors.len(), 3);
-        assert!(
-            errors
-                .iter()
-                .all(|error| error.contains(SPAWN_REQUEST_REUSED)),
-            "{errors:?}"
-        );
-        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(server.spawn_claims.in_flight(), 0);
-    }
-
-    // Different requests asking for one session id, in four workspaces at once: one owns it, the
-    // others wait for its claim and are then refused, and only one PTY is forked.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_requested_session_id_in_flight_is_owned_by_one_spawn() {
-        let (hook, forks) = counting_hook(Duration::from_millis(200));
-        let (server, _repos) = spawn_admission_server(4, hook).await;
-        let requested = uuid::Uuid::new_v4().to_string();
-        let spawns: Vec<_> = (0..8)
-            .map(|index| {
-                let server = Arc::clone(&server);
-                let requested = requested.clone();
-                tokio::spawn(async move {
-                    server
-                        .handle_spawn_requested(
-                            &format!("requested-{index}"),
-                            &format!("admission-{}", index % 4),
-                            shell_options(),
-                            None,
-                            Some(requested),
-                        )
-                        .await
-                })
-            })
-            .collect();
-        let (mut sessions, mut errors) = (Vec::new(), Vec::new());
-        for spawn in spawns {
-            match spawn.await.unwrap() {
-                Ok(session_id) => sessions.push(session_id),
-                Err(error) => errors.push(error),
-            }
-        }
-        close_all(&server, &sessions).await;
-        assert_eq!(sessions, vec![requested.clone()]);
-        assert_eq!(errors.len(), 7);
-        assert!(
-            errors.iter().all(|error| matches!(
-                error,
-                SpawnError::Structured(error) if error.code == ferryx_foundation::ipc_error::IpcErrorCode::SessionIdConflict
-            )),
-            "{errors:?}"
-        );
-        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(server.spawn_claims.in_flight(), 0);
-    }
-
-    #[test]
-    fn spawn_claims_collide_on_request_requested_id_and_conversation() {
-        let conversation =
-            |agent: &str, id: &str, mode: Option<crate::daemon::protocol::ContinueMode>| {
-                let provider_session = crate::daemon::protocol::AgentProviderSession {
-                    launcher: None,
-                    key: AgentProviderSessionKey::SessionId,
-                    id: id.into(),
-                    transcript_path: None,
-                };
-                match mode {
-                    None => TerminalStartup::AgentResume {
-                        agent_type: agent.into(),
-                        provider_session,
-                    },
-                    Some(mode) => TerminalStartup::AgentContinue {
-                        agent_type: agent.into(),
-                        provider_session,
-                        mode,
-                    },
-                }
-            };
-        let keys = |request: &str, requested: Option<&str>, startup: Option<TerminalStartup>| {
-            SpawnClaimKeys::new(request, requested.map(str::to_string), startup.as_ref())
-        };
-        let plain = keys("r1", None, None);
-        assert!(plain.collides(&keys("r1", None, None)));
-        assert!(
-            !plain.collides(&keys("r2", None, None)),
-            "no requested id or conversation in common"
-        );
-        assert!(keys("r1", Some("s"), None).collides(&keys("r2", Some("s"), None)));
-        assert!(!keys("r1", Some("s"), None).collides(&keys("r2", Some("t"), None)));
-        let resume = keys("r1", None, Some(conversation("Claude", " c1 ", None)));
-        // A resume and a continue of one conversation reserve the same conversation.
-        assert!(resume.collides(&keys(
-            "r2",
-            None,
-            Some(conversation(
-                "claude",
-                "c1",
-                Some(crate::daemon::protocol::ContinueMode::Fork)
-            ))
-        )));
-        assert!(!resume.collides(&keys("r2", None, Some(conversation("claude", "c2", None)))));
-        assert!(!resume.collides(&keys("r2", None, Some(conversation("codex", "c1", None)))));
-    }
-
-    #[test]
-    fn session_meta_table_indexes_sessions_by_request() {
-        let meta = |request: &str| StoredSessionMeta {
-            lineage: None,
-            spawned_agent: None,
-            machine_session: None,
-            client_request_id: request.into(),
-            workspace_id: "ws".into(),
-            worktree: None,
-            cwd: PathBuf::from("/repo"),
-            provider_claim: None,
-            spawn_fingerprint: SpawnRequestFingerprint {
-                workspace_id: "ws".into(),
-                worktree: None,
-                cwd: None,
-                cols: 80,
-                rows: 24,
-                shell: None,
-                provider_claim: None,
-                startup: None,
-                requested_session_id: None,
-            },
-        };
-        let mut table = SessionMetaTable::default();
-        table.insert("a".into(), meta("r1"));
-        table.insert("b".into(), meta("r1"));
-        assert_eq!(
-            table.sessions_for_request("r1").to_vec(),
-            vec!["a".to_string(), "b".to_string()]
-        );
-        // Replacing a record moves it to its new request id.
-        table.insert("a".into(), meta("r2"));
-        assert_eq!(
-            table.sessions_for_request("r1").to_vec(),
-            vec!["b".to_string()]
-        );
-        assert_eq!(
-            table.sessions_for_request("r2").to_vec(),
-            vec!["a".to_string()]
-        );
-        table.remove("b");
-        assert!(table.sessions_for_request("r1").is_empty());
-        assert_eq!(table.len(), 1);
-    }
-}
-
 /// How long a remote spawn's request marker (`remote-request-<sha256>.json`) is kept. The marker
 /// only refuses a retry of the same client request id while that spawn's outcome is uncertain;
 /// nothing else reads it, and it is never removed on success, so without a sweep they accumulate
 /// (one file plus one `.json.lock` per remote spawn, ever).
-const REMOTE_REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+pub const REMOTE_REQUEST_TTL: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Removes request markers in `dir` (and their lock files) whose last write is older than `ttl`,
 /// plus lock files older than `ttl` whose marker is already gone. A marker whose lock someone
 /// holds right now is skipped. Blocking: call through `ferryx_foundation::blocking::run_blocking`. Returns how many
 /// files were removed.
-fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: SystemTime) -> usize {
+pub fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -7916,116 +6985,4 @@ fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: System
         }
     }
     removed
-}
-
-#[cfg(test)]
-mod remote_request_sweep_tests {
-    use super::*;
-
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-
-    fn touch(path: &Path, modified: SystemTime) {
-        let file = std::fs::File::create(path).unwrap();
-        file.set_modified(modified).unwrap();
-    }
-
-    #[test]
-    fn old_markers_and_orphan_locks_go_while_young_and_held_ones_stay() {
-        let dir = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let old = now - 8 * DAY;
-        let young = now - DAY;
-        let at = |name: &str| dir.path().join(name);
-        touch(&at("remote-request-old.json"), old);
-        touch(&at("remote-request-old.json.lock"), old);
-        touch(&at("remote-request-young.json"), young);
-        touch(&at("remote-request-young.json.lock"), young);
-        touch(&at("remote-request-held.json"), old);
-        touch(&at("remote-request-held.json.lock"), old);
-        touch(&at("remote-request-orphan.json.lock"), old);
-        touch(&at("remote-sessions.json"), old);
-        let holder = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(at("remote-request-held.json.lock"))
-            .unwrap();
-        holder.lock().unwrap();
-
-        let removed = sweep_stale_remote_requests(dir.path(), REMOTE_REQUEST_TTL, now);
-
-        assert_eq!(removed, 3);
-        assert!(!at("remote-request-old.json").exists());
-        assert!(!at("remote-request-old.json.lock").exists());
-        assert!(!at("remote-request-orphan.json.lock").exists());
-        assert!(at("remote-request-young.json").exists());
-        assert!(at("remote-request-young.json.lock").exists());
-        assert!(
-            at("remote-request-held.json").exists(),
-            "a held lock protects its marker"
-        );
-        assert!(at("remote-request-held.json.lock").exists());
-        assert!(
-            at("remote-sessions.json").exists(),
-            "other files are never touched"
-        );
-        drop(holder);
-    }
-
-    /// The resume of a session that ran in another checkout must land in that checkout: the store
-    /// record, not the pane's workspace, names the project. Pinned because the jail that guards a
-    /// caller-typed cwd used to reject the store-derived one too.
-    #[test]
-    fn a_session_store_cwd_outside_the_worktree_root_is_admitted_when_this_user_owns_it() {
-        let root_dir = tempfile::tempdir().unwrap();
-        let outside_dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(root_dir.path()).unwrap();
-        let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
-        let manager = crate::worktree::WorktreeManager::for_test_root(root.clone());
-        let resolved = resolve_spawn_cwd(
-            outside.to_str().unwrap(),
-            &outside,
-            &root,
-            &manager,
-            true,
-            false,
-        )
-        .expect("a store cwd outside the worktree root is where the session ran");
-        assert_eq!(resolved, outside);
-    }
-
-    /// The same path stays refused when the caller typed it: widening the store case must not
-    /// widen the workspace jail.
-    #[test]
-    fn a_caller_supplied_cwd_outside_the_worktree_root_is_still_refused() {
-        let root_dir = tempfile::tempdir().unwrap();
-        let outside_dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(root_dir.path()).unwrap();
-        let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
-        let manager = crate::worktree::WorktreeManager::for_test_root(root.clone());
-        let error = resolve_spawn_cwd(
-            outside.to_str().unwrap(),
-            &outside,
-            &root,
-            &manager,
-            false,
-            false,
-        )
-        .expect_err("a cwd the caller typed must stay inside the pane's workspace root");
-        assert!(error.starts_with("CWD "), "{error}");
-        assert!(error.contains("outside workspace"), "{error}");
-    }
-
-    /// A store record that names a path this process cannot even stat is refused instead of being
-    /// resumed: ownership cannot be established, so the pane must not be handed the path.
-    #[test]
-    fn a_session_store_cwd_that_cannot_be_read_is_refused() {
-        let root_dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(root_dir.path()).unwrap();
-        let manager = crate::worktree::WorktreeManager::for_test_root(root.clone());
-        let gone = root.join("checkout-that-is-gone");
-        let error = resolve_spawn_cwd(gone.to_str().unwrap(), &gone, &root, &manager, true, false)
-            .expect_err("an unreadable store cwd cannot be proven to belong to this user");
-        assert!(error.starts_with("CWD "), "{error}");
-        assert!(error.contains("cannot be read"), "{error}");
-    }
 }

@@ -15,6 +15,7 @@ pub mod test_e2e_relay;
 use ferryx_paired_host_runtime::{inventory, secure_http, service};
 
 pub mod test_support {
+    pub use super::hermetic_home;
     #[cfg(unix)]
     pub use ferryx_foundation::private_file::file_modes_are_enforced;
 
@@ -75,19 +76,100 @@ pub mod test_support {
             }
         }
     }
+
+    /// Leaves a socket node at `path` that nobody listens on, as an exited daemon leaves behind.
+    #[cfg(unix)]
+    pub fn stale_unix_socket(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: `sockaddr_un` is plain old data; all-zero bytes are a valid (empty) address.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = path.as_os_str().as_bytes();
+        assert!(
+            bytes.len() < address.sun_path.len(),
+            "socket path too long: {}",
+            path.display()
+        );
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+            *slot = *byte as libc::c_char;
+        }
+        // SAFETY: a plain syscall with constant arguments; the result is checked before use.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        // SAFETY: `address` is a valid, NUL-terminated `sockaddr_un` that outlives the call, and the
+        // length passed is its size.
+        let bound = unsafe {
+            libc::bind(
+                fd,
+                std::ptr::addr_of!(address).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        let error = std::io::Error::last_os_error();
+        // SAFETY: `fd` is the descriptor `socket` returned above and nothing else owns it.
+        unsafe { libc::close(fd) };
+        assert_eq!(bound, 0, "bind {}: {error}", path.display());
+    }
+
+    /// A pane program that runs as `mhc`: `cat` under that name prints a marker, then idles on the PTY.
+    #[cfg(unix)]
+    pub fn mhc_command(bin: &std::path::Path) -> portable_pty::CommandBuilder {
+        let marker = bin.join("running");
+        std::fs::write(&marker, MHC_RUNNING).unwrap();
+        let mhc = bin.join("mhc");
+        std::os::unix::fs::symlink("/bin/cat", &mhc).unwrap();
+        let mut command = portable_pty::CommandBuilder::new(&mhc);
+        command.arg(&marker);
+        command.arg("-");
+        command
+    }
+
+    #[cfg(unix)]
+    const MHC_RUNNING: &str = "mhc-pane-running";
+
+    #[cfg(unix)]
+    pub async fn await_mhc_running(server: &crate::daemon::DaemonServer, session_id: &str) {
+        let (mut output, mut live) = server
+            .terminal_service()
+            .output_hub()
+            .observe_for_test(session_id)
+            .expect("the pane publishes output");
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !output
+                .windows(MHC_RUNNING.len())
+                .any(|window| window == MHC_RUNNING.as_bytes())
+            {
+                let chunk = live.recv().await.expect("the pane stays open");
+                output.extend_from_slice(&chunk.bytes);
+            }
+        })
+        .await
+        .expect("the pane runs mhc");
+    }
 }
 
 pub use ferryx_browser_host::browser;
-pub use ferryx_daemon::{daemon, terminal};
-pub use ferryx_foundation::{scoped_contracts, util};
-pub use ferryx_hub_runtime::{hub_runtime, supervisor_checkpoint};
+pub use ferryx_daemon::{daemon, terminal, DAEMON_WORKER_STACK_BYTES};
+pub use ferryx_foundation::paste_storage as clipboard_image;
+pub use ferryx_foundation::{host_boot, scoped_contracts, util};
+pub use ferryx_hub_runtime::{hub_runtime, supervisor_checkpoint, supervisor_move};
+pub use ferryx_notify as notification;
+pub use ferryx_notify::permissions;
 pub use ferryx_reference_chat::agent_transcript;
 pub use ferryx_remote_core::install_crypto_provider;
 pub use ferryx_worktree as worktree;
+pub use ferryx_worktree::attribution;
+pub use {
+    ferryx_agent_accounts as agent_accounts, ferryx_session as session, ferryx_theme as theme,
+};
 pub use {ferryx_agent_detect as agent_detect, ferryx_dag as dag, ferryx_vault as vault};
 
 pub mod cli {
     pub use ferryx_daemon::DAEMON_WORKER_STACK_BYTES;
+}
+
+pub mod agent_history {
+    pub use ferryx_scope::history;
 }
 
 pub mod account {

@@ -14,7 +14,7 @@ pub(super) type AgentStateIngressReport = (
 /// Agents whose built-in herdr reporter Ferryx accepts on the agent-state socket. Every pane gets
 /// `HERDR_ENV`, so any herdr-aware agent may report there; only an agent named here, and measured
 /// to send the `pane.report_agent` envelope, is turned into state. crush: `internal/herdr/client.go`.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, feature = "test-support"))]
 pub(super) const HERDR_REPORTING_AGENTS: &[&str] = &["crush"];
 
 /// Translates one herdr `pane.report_agent` request into Ferryx's agent-state report.
@@ -23,7 +23,7 @@ pub(super) const HERDR_REPORTING_AGENTS: &[&str] = &["crush"];
 /// non-empty `agent_session_id` is the provider session the agent resumes with. `pane.release_agent`
 /// carries no state and is not translated: publishing `idle` on release would replace the retained
 /// provider session, and the foreground watcher already releases a pane whose agent exited.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, feature = "test-support"))]
 pub(super) fn translate_herdr_report(line: &str) -> Option<AgentStateReport> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     if value.get("method")?.as_str()? != "pane.report_agent" {
@@ -69,7 +69,7 @@ pub(super) fn translate_herdr_report(line: &str) -> Option<AgentStateReport> {
 /// On the loopback TCP ingress (Windows) the line also carries this boot's `token`, checked
 /// before this parser runs.
 /// (`sessionId`, `eventId`, `body`), or `None` for any other line.
-pub(super) fn supervisor_report_line(line: &str) -> Option<(String, String, String)> {
+pub fn supervisor_report_line(line: &str) -> Option<(String, String, String)> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Wire {
@@ -88,8 +88,8 @@ pub(super) fn supervisor_report_line(line: &str) -> Option<(String, String, Stri
 /// The reply line a herdr client reads, and discards, after each request it sends. Any `pane.*`
 /// request is answered, including ones Ferryx does not translate, so the client never waits out
 /// its timeout. Lines without a `method` are Ferryx's own reports, which expect no reply.
-#[cfg(any(unix, test))]
-pub(super) fn herdr_response_line(line: &str) -> Option<String> {
+#[cfg(any(unix, feature = "test-support"))]
+pub fn herdr_response_line(line: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     if !value.get("method")?.as_str()?.starts_with("pane.") {
         return None;
@@ -102,7 +102,7 @@ pub(super) fn herdr_response_line(line: &str) -> Option<String> {
 
 /// How the ingress must present one report's provider identity to admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IngressAdmissionIdentity {
+pub enum IngressAdmissionIdentity {
     /// Admit the claim exactly as the report carried it.
     AsReported,
     /// Admit the claim without its pinned path: this family resolves its store from the id alone.
@@ -113,7 +113,7 @@ pub(crate) enum IngressAdmissionIdentity {
 
 /// What the ingress did with one report, which decides what the hub may publish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IngressOutcome {
+pub enum IngressOutcome {
     /// The session is not machine-owned, so the local consumer owns its metadata.
     Local,
     /// Admission accepted the identity.
@@ -136,15 +136,12 @@ pub(crate) enum IngressOutcome {
 /// (0/45 lsof samples on the TUI and hub pids) and carries no `--id` in argv.
 /// crush (re-explore-7 G2): every session lives in one shared `.crush/crush.db`, so no open file
 /// names one session, and a fresh launch has no `--session` in argv.
-pub(crate) fn agent_has_no_process_bound_session(agent: &str) -> bool {
+pub fn agent_has_no_process_bound_session(agent: &str) -> bool {
     // Which agents leave no process-bound session is their registry entry, not a list here.
     crate::agent_detect::registry::no_process_bound_session(agent)
 }
 
-pub(crate) fn provider_has_no_process_bound_session(
-    agent: &str,
-    provider: &AgentProviderSession,
-) -> bool {
+pub fn provider_has_no_process_bound_session(agent: &str, provider: &AgentProviderSession) -> bool {
     // Native mhc opens its JSONL only for each append (maho-core/session_manager.rs),
     // so an idle or fresh session has no persistent transcript handle to discover.
     // That only follows for an agent the launcher can host: a provider whose registry entry
@@ -158,7 +155,7 @@ pub(crate) fn provider_has_no_process_bound_session(
 /// session, an id read only from the launch argv is dropped: after `/clear`, `/new` or an in-TUI
 /// `/resume` the agent writes a new session while its argv still names the old one (measured on
 /// claude 2.1.309, re-explore-6 §4). The report is then proven by its own store file instead.
-pub(crate) fn binding_discovery(
+pub fn binding_discovery(
     agent: &str,
     found: String,
     source: ferryx_scope::agent_discovery::DiscoverySource,
@@ -174,7 +171,7 @@ pub(crate) fn binding_discovery(
 /// Whether an agent process started after this daemon did. Its launch arguments then name the
 /// conversation it was just started with, so a relaunch in the pane is a new conversation. One
 /// that outlived an earlier daemon may have switched since. Start times share one unit per OS.
-pub(super) fn launched_under_daemon(agent: Option<u64>, daemon: Option<u64>) -> bool {
+pub fn launched_under_daemon(agent: Option<u64>, daemon: Option<u64>) -> bool {
     matches!((agent, daemon), (Some(agent), Some(daemon)) if agent >= daemon)
 }
 
@@ -188,7 +185,7 @@ pub(super) enum Correction {
 }
 
 /// What a wire report resolves to once this daemon's own process walk is applied.
-pub(crate) struct EffectiveReport {
+pub struct EffectiveReport {
     pub agent: String,
     /// For `omo` and `maho`, `launcher = Mhc` here is this daemon's own finding rather than a
     /// witness carried in from elsewhere: it is set only when a process walk proved `mhc` owns the
@@ -210,7 +207,7 @@ pub(crate) struct EffectiveReport {
 /// built into `mhc` sends, and omo's own extension never sends a launcher. The name moves, the
 /// unproven launcher is dropped exactly as for an unproven `maho` claim, and a walk that proved a
 /// different owner (a genuine `omo` parent) keeps the report's `omo`.
-pub(crate) fn effective_report(
+pub fn effective_report(
     reported_agent: &str,
     provider: Option<AgentProviderSession>,
     owner: OwnerProof,
@@ -262,7 +259,7 @@ pub(super) fn without_launcher(mut provider: AgentProviderSession) -> AgentProvi
 /// a `Refused` there must not destroy the provider. Every verdict the ingress can already answer
 /// keeps its answer, so no other agent's route changes - which is what makes the fix one agent's
 /// repair rather than six agents' regression.
-pub(super) fn ingress_provider_for_admission(
+pub fn ingress_provider_for_admission(
     provider: &AgentProviderSession,
     decision: Result<IngressAdmissionIdentity, ferryx_foundation::ipc_error::IpcError>,
     machine_owned: bool,
@@ -288,7 +285,7 @@ pub(super) fn ingress_provider_for_admission(
 /// resumes from the id alone (`terminal/shell.rs` `resolve_agent_resume_plan`; omp falls back to the
 /// id when no path is given), so a verified path carries nothing the machine needs. A family outside
 /// that list keeps its claim exactly as it arrived, so the existing pinned-path rule still decides it.
-pub(super) fn ingress_admission_identity(
+pub fn ingress_admission_identity(
     agent: &str,
     id: &str,
     has_path: bool,
@@ -320,7 +317,7 @@ pub(super) fn ingress_admission_identity(
 /// cannot pass by spelling, and the agent's own path reader (the one discovery uses) must read
 /// exactly `id` from it. crush keeps every session in one shared database, so no file proves one
 /// session and its claim is never accepted here; crush reports carry no path anyway.
-pub(super) fn ingress_path_is_agent_store(
+pub fn ingress_path_is_agent_store(
     agent: &str,
     id: &str,
     claimed: &Path,
@@ -354,7 +351,7 @@ pub(super) fn ingress_path_is_agent_store(
 }
 
 /// The identity the hub may publish for one report.
-pub(super) fn ingress_publish_identity(
+pub fn ingress_publish_identity(
     outcome: IngressOutcome,
     reported: Option<AgentProviderSession>,
     admitted: Option<AgentProviderSession>,
@@ -368,27 +365,27 @@ pub(super) fn ingress_publish_identity(
     }
 }
 
-pub(super) const MACHINE_IDENTITY_PROBE_FLOOR: Duration = Duration::from_secs(2);
+pub const MACHINE_IDENTITY_PROBE_FLOOR: Duration = Duration::from_secs(2);
 
 /// Longest wait between probes. kimi and gjc create their session file only after the first
 /// persisted message, so a pane can sit at a fresh prompt for a while before discovery can work.
-pub(super) const MACHINE_IDENTITY_PROBE_CEILING: Duration = Duration::from_secs(60);
+pub const MACHINE_IDENTITY_PROBE_CEILING: Duration = Duration::from_secs(60);
 
 /// Probes per agent process before the observer gives up on it; a new agent process re-arms it.
-pub(super) const MACHINE_IDENTITY_PROBE_ATTEMPTS: u32 = 40;
+pub const MACHINE_IDENTITY_PROBE_ATTEMPTS: u32 = 40;
 
 /// Should the foreground observer try process discovery for this pane's agent? Only a family the
 /// machine publishes (`MACHINE_RESUME_AGENTS`), and never while the pane already holds an identity
 /// discovery must not replace (`agent_state::holds_live_provider`). Local panes are included: a
 /// daemon started by handover knows no conversation until the agent next reports, and without one
 /// an idle pane has no chat history and no name on a remote client.
-pub(super) fn machine_identity_probe_wanted(agent: &str, holds_provider: bool) -> bool {
+pub fn machine_identity_probe_wanted(agent: &str, holds_provider: bool) -> bool {
     crate::terminal::resume_cwd::machine_admits_agent(agent) && !holds_provider
 }
 
 /// Wait before probe number `attempts` (0-based), or `None` once the budget is spent. Doubles
 /// from the floor up to the ceiling.
-pub(super) fn machine_identity_probe_delay(attempts: u32) -> Option<Duration> {
+pub fn machine_identity_probe_delay(attempts: u32) -> Option<Duration> {
     if attempts >= MACHINE_IDENTITY_PROBE_ATTEMPTS {
         return None;
     }
@@ -399,7 +396,7 @@ pub(super) fn machine_identity_probe_delay(attempts: u32) -> Option<Duration> {
 /// The report a machine owner validates for one ingress report: the resolved identity, plus the
 /// files, last action and degraded-policy reason of the agent's own report (`observed`), clamped
 /// to their wire bounds. A synthesized report has no `observed` and carries none of them.
-pub(super) fn machine_report_hint(
+pub fn machine_report_hint(
     session_id: &str,
     state: &str,
     agent: Option<String>,
@@ -426,7 +423,7 @@ pub(super) fn machine_report_hint(
 /// word is the retained one, since discovery observes no activity (`idle` when nothing is
 /// retained), and the claim carries no path: every `MACHINE_RESUME_AGENTS` member resumes from
 /// the id alone, and `admit_agent_report` refuses a pinned path.
-pub(super) fn discovered_machine_report(
+pub fn discovered_machine_report(
     session_id: &str,
     agent: &str,
     provider_id: &str,
@@ -451,14 +448,14 @@ pub(super) fn discovered_machine_report(
 }
 
 /// The observer's probe bookkeeping for one pane's current agent process.
-pub(super) struct MachineIdentityProbe {
+pub struct MachineIdentityProbe {
     pub(super) agent_pid: u32,
     pub(super) agent: &'static str,
     /// Provider session retained when this agent process was first seen.
     pub(super) baseline: Option<AgentProviderSession>,
     /// Whether this agent process never held the pane before. One that did (suspended, then
     /// `fg`) may have switched conversations since it started.
-    pub(super) first_sight: bool,
+    pub first_sight: bool,
     pub(super) attempts: u32,
     pub(super) next_at: tokio::time::Instant,
     pub(super) in_flight: bool,
@@ -466,8 +463,8 @@ pub(super) struct MachineIdentityProbe {
 }
 
 pub use ferryx_terminal::pty::get_agent_state_rendezvous_path;
-#[cfg(any(not(unix), test))]
-pub(super) use ferryx_terminal::pty::AGENT_STATE_RENDEZVOUS_FILE;
+#[cfg(any(not(unix), feature = "test-support"))]
+pub use ferryx_terminal::pty::AGENT_STATE_RENDEZVOUS_FILE;
 
 /// Publishes the ingress endpoint as one record renamed into place: a reader can never observe
 /// this boot's port beside a previous boot's token, or the reverse.
@@ -477,8 +474,8 @@ pub(super) use ferryx_terminal::pty::AGENT_STATE_RENDEZVOUS_FILE;
 /// matching the `std::fs::rename` documentation's "replacing the original file if `to` already
 /// exists". A Windows reader does not block the replace: std opens files with a default share
 /// mode of `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
-#[cfg(any(not(unix), test))]
-pub(super) fn publish_agent_state_rendezvous(
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn publish_agent_state_rendezvous(
     runtime_dir: &Path,
     port: u16,
     token: &str,
@@ -492,8 +489,8 @@ pub(super) fn publish_agent_state_rendezvous(
 /// endpoint is observable exactly when a pane can discover the pair from disk. A publish that
 /// fails leaves the endpoint untouched rather than reporting a pair that was never made
 /// discoverable.
-#[cfg(any(not(unix), test))]
-pub(super) fn publish_agent_state_endpoint(
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn publish_agent_state_endpoint(
     endpoint: &Mutex<Option<(u16, String)>>,
     runtime_dir: &Path,
     port: u16,
@@ -506,8 +503,8 @@ pub(super) fn publish_agent_state_endpoint(
 
 /// Drops a previous boot's rendezvous record, including the two-file pair older builds published.
 /// A listener that fails to bind or publish must not leave a stale pair looking valid.
-#[cfg(any(not(unix), test))]
-pub(super) fn clear_stale_agent_state_rendezvous(runtime_dir: &Path) {
+#[cfg(any(not(unix), feature = "test-support"))]
+pub fn clear_stale_agent_state_rendezvous(runtime_dir: &Path) {
     let staged = format!("{AGENT_STATE_RENDEZVOUS_FILE}.tmp");
     for name in [
         AGENT_STATE_RENDEZVOUS_FILE,
@@ -538,7 +535,7 @@ impl DaemonServer {
     /// Bearer token every connection must present before a request is dispatched on
     /// loopback transports (Windows). Returns None on Unix where filesystem permissions
     /// enforce ownership.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn transport_token(&self) -> Option<&str> {
         #[cfg(not(unix))]
         {
@@ -565,7 +562,7 @@ impl DaemonServer {
     /// A missing ingress is recorded and warned about, never fatal. Terminals are the product and
     /// must keep working; agent-state reporting is only an observability ingress, so the
     /// degradation has to be visible and reportable rather than turned into a refused boot.
-    pub(super) fn settle_agent_state_ingress<S: FnOnce()>(
+    pub fn settle_agent_state_ingress<S: FnOnce()>(
         &self,
         ingress: Option<tokio::task::JoinHandle<()>>,
         signal_ready: S,
@@ -586,7 +583,7 @@ impl DaemonServer {
 
     /// Parses one newline-delimited extension report, rejecting states the UI cannot render. The
     /// whole line travels along so its files, last action and guard decision are not dropped.
-    pub(super) fn parse_agent_state_line(
+    pub fn parse_agent_state_line(
         line: &str,
     ) -> Option<(AgentStateIngressReport, AgentStateReportLine)> {
         let line = serde_json::from_str::<AgentStateReportLine>(line.trim()).ok()?;
@@ -604,21 +601,19 @@ impl DaemonServer {
         Some((admitted, line))
     }
 
-    #[cfg(test)]
-    pub(super) fn parse_agent_state_report(line: &str) -> Option<AgentStateIngressReport> {
+    #[cfg(feature = "test-support")]
+    pub fn parse_agent_state_report(line: &str) -> Option<AgentStateIngressReport> {
         Self::parse_agent_state_line(line).map(|(report, _)| report)
     }
 
     /// Parses one herdr `pane.report_agent` line from a known herdr-reporting agent.
-    #[cfg(any(unix, test))]
-    pub(super) fn parse_herdr_report(line: &str) -> Option<AgentStateIngressReport> {
+    #[cfg(any(unix, feature = "test-support"))]
+    pub fn parse_herdr_report(line: &str) -> Option<AgentStateIngressReport> {
         translate_herdr_report(line).and_then(Self::admit_agent_state_report)
     }
 
     /// Rejects states the UI cannot render and drops a provider session the agent cannot resume.
-    pub(super) fn admit_agent_state_report(
-        report: AgentStateReport,
-    ) -> Option<AgentStateIngressReport> {
+    pub fn admit_agent_state_report(report: AgentStateReport) -> Option<AgentStateIngressReport> {
         ferryx_core::protocol_kernels::AgentStateWord::admit(&report.state)?;
         let provider_session = report.provider_session.filter(|provider| {
             report.agent.as_deref().is_some_and(|agent| {
@@ -660,7 +655,7 @@ impl DaemonServer {
 
     /// `ingress_path_is_own_store` against an explicit home: the injection seam for tests, so they
     /// never have to move the process-wide `HOME` out from under a concurrent test.
-    pub(super) fn ingress_path_is_own_store_in(
+    pub fn ingress_path_is_own_store_in(
         home: &Path,
         provider_id: &str,
         claimed: &str,
@@ -761,7 +756,7 @@ impl DaemonServer {
     ///
     /// Returns whether the retained identity changed. Never invents an identity: with no proof, or a
     /// pane whose agent is not the `omo`/`maho` pair this split renamed, it changes nothing.
-    pub(super) async fn reconcile_retained_identity(self: &Arc<Self>, session_id: &str) -> bool {
+    pub async fn reconcile_retained_identity(self: &Arc<Self>, session_id: &str) -> bool {
         // A compare-and-swap failure means the retained identity moved between the read and the
         // write, so the next attempt recomputes against the value that replaced it. Three attempts
         // cover every mover (protocol publication, discovery, removal); a source that genuinely
@@ -873,7 +868,7 @@ impl DaemonServer {
     /// `line` is the agent's whole report (absent for a herdr report, which carries nothing
     /// more); once the session resolves, its edited files are stamped into the companion state
     /// off this connection's task and its guard decision is logged.
-    pub(super) async fn ingest_agent_state_report(
+    pub async fn ingest_agent_state_report(
         self: &Arc<Self>,
         states: &Arc<AgentStateHub>,
         sessions: &Arc<DaemonSessionService>,
@@ -925,7 +920,7 @@ impl DaemonServer {
     /// `observed` is the agent's own report, whose files, last action and degraded-policy reason
     /// go to the machine owner with the identity. `launch_argv` marks a provider session read only
     /// from the agent's launch arguments, which the machine owner does not record.
-    pub(super) async fn resolve_agent_state_report(
+    pub async fn resolve_agent_state_report(
         self: &Arc<Self>,
         sessions: &Arc<DaemonSessionService>,
         report: AgentStateIngressReport,
@@ -1133,7 +1128,7 @@ impl DaemonServer {
     /// machine-ownership read, runs off the tick and reports back through `done`. `seen` keeps
     /// the agent processes each pane has held: a pid used again in the same pane only leaves the
     /// new agent's launch arguments a hint until it reports.
-    pub(super) fn schedule_machine_identity_probe(
+    pub fn schedule_machine_identity_probe(
         self: &Arc<Self>,
         probes: &mut HashMap<String, MachineIdentityProbe>,
         seen: &mut HashMap<String, std::collections::HashSet<u32>>,
@@ -1324,7 +1319,7 @@ impl DaemonServer {
     /// herdr lines carry no token. They are accepted only here, where the 0600 socket is the
     /// ownership boundary, and never on the loopback TCP ingress, which needs this boot's token.
     #[cfg(unix)]
-    pub(super) async fn serve_agent_state_connection(
+    pub async fn serve_agent_state_connection(
         self: Arc<Self>,
         states: Arc<AgentStateHub>,
         sessions: Arc<DaemonSessionService>,

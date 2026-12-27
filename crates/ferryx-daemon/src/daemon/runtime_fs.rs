@@ -4,11 +4,9 @@
 #[cfg(not(unix))]
 pub use ferryx_daemon_client::daemon::runtime_fs::get_transport_token_path;
 pub use ferryx_daemon_client::daemon::runtime_fs::legacy_owner_socket_path;
-pub(crate) use ferryx_daemon_client::daemon::runtime_fs::{
-    validate_runtime_socket_path, validate_runtime_socket_path_for_uid,
-};
+pub(crate) use ferryx_daemon_client::daemon::runtime_fs::validate_runtime_socket_path;
 pub(super) use ferryx_daemon_client::daemon::runtime_fs::{
-    validate_safe_ownership_and_type, validate_safe_ownership_and_type_for_uid, RuntimeNodeKind,
+    validate_safe_ownership_and_type, RuntimeNodeKind,
 };
 #[cfg(not(target_os = "windows"))]
 use ferryx_foundation::runtime_paths::dirs_next;

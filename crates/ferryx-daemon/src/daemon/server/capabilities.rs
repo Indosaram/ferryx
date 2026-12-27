@@ -10,7 +10,7 @@ pub enum Target {
     /// it through `current()`, and unix builds reach it only from tests that pin Windows'
     /// answer (the oracle). It stays outside `cfg(test)` so those tests exercise the same
     /// type the Windows build compiles, not a test-only copy of it.
-    #[cfg(any(not(unix), test, feature = "test-support"))]
+    #[cfg(any(not(unix), feature = "test-support"))]
     Windows,
 }
 
@@ -54,7 +54,7 @@ pub fn is_local_transport(transport: ConnectionTransport) -> bool {
 }
 
 impl DaemonServer {
-    pub(super) async fn capabilities(&self, is_local: bool) -> Vec<String> {
+    pub async fn capabilities(&self, is_local: bool) -> Vec<String> {
         let mut capabilities: Vec<String> = capability_vector(is_local, Target::current())
             .into_iter()
             .map(str::to_owned)

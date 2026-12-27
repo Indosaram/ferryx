@@ -3,19 +3,19 @@
 use super::*;
 
 /// The session output a stream pump forwards: its id, live broadcast and backing hub.
-pub(crate) struct SequencedStream {
-    pub(crate) session_id: String,
-    pub(crate) rx: broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
-    pub(crate) hub: Arc<TerminalOutputHub>,
+pub struct SequencedStream {
+    pub session_id: String,
+    pub rx: broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
+    pub hub: Arc<TerminalOutputHub>,
 }
 
 /// What one attach stream asked for: no output frames, binary instead of JSON framing, and
 /// replays without their flat history.
 #[derive(Clone, Copy)]
-pub(super) struct StreamMode {
-    pub(super) control_only: bool,
-    pub(super) binary_output: bool,
-    pub(super) history_as_segments: bool,
+pub struct StreamMode {
+    pub control_only: bool,
+    pub binary_output: bool,
+    pub history_as_segments: bool,
 }
 
 /// Whether `ranges` cover `[0, len)` end to end, so the segments sliced from them carry every byte
@@ -35,22 +35,22 @@ pub(super) fn ranges_tile(
 }
 
 /// What `pump_sequenced_stream_inner` streams besides the session output itself.
-pub(super) struct StreamOptions {
+pub struct StreamOptions {
     /// Carried by the exit frame; captured before streaming because the PTY leaves the registry
     /// as soon as it exits.
-    pub(super) incarnation: Option<String>,
-    pub(super) exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
-    pub(super) status_source: Option<StreamStatusSource>,
+    pub incarnation: Option<String>,
+    pub exit_status: Option<crate::terminal::output_hub::ExitStatusSlot>,
+    pub status_source: Option<StreamStatusSource>,
     /// Stream every non-output frame (status, agent state, gaps, exit) and drop output chunks and
     /// lag replays, so a subscriber that renders the bytes elsewhere costs no output encoding.
-    pub(super) control_only: bool,
+    pub control_only: bool,
     /// Write binary frames instead of JSON lines; set only for an attach whose `AttachOk` said so.
-    pub(super) binary_output: bool,
+    pub binary_output: bool,
     /// Leave a lag replay's flat history out when its segments tile it (see
     /// `Attach::history_as_segments`).
-    pub(super) history_as_segments: bool,
+    pub history_as_segments: bool,
     /// Screen readings for a pane that renders the stream (see [`ScreenReadings`]).
-    pub(super) screen: Option<ScreenReadings>,
+    pub screen: Option<ScreenReadings>,
 }
 
 /// The daemon's agent screen detection for one attach stream that renders the session.
@@ -59,7 +59,7 @@ pub(super) struct StreamOptions {
 /// session (debounced output, its quiet timer, heartbeats) wakes this stream, which reads the
 /// verdict from the daemon's screen mirror and sends it as an `AgentScreen` frame. The pane drops
 /// repeats and any reading while the agent reports its own state, as it did for its own detection.
-pub(super) struct ScreenReadings {
+pub struct ScreenReadings {
     pub(super) readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>,
     /// The last detected activity, the detector's hysteresis input.
     pub(super) last: Option<crate::agent_detect::AgentActivity>,
@@ -279,7 +279,7 @@ impl Drop for GridViewerGuard<'_> {
 
 /// Optional status watch stream interleaved directly inside `pump_sequenced_stream_inner`,
 /// avoiding an intermediate `tokio::io::duplex` + `BufReader::lines()` wrapper per subscriber.
-pub(super) enum StreamStatusSource {
+pub enum StreamStatusSource {
     Paired {
         updates:
             tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
@@ -305,7 +305,7 @@ impl StreamStatusSource {
 
     /// Encodes the current status into `buf`. False ends the stream; true with an empty `buf`
     /// means the status matches the last frame written (output cursor aside) and nothing is sent.
-    pub(super) fn write_current_frame(
+    pub fn write_current_frame(
         &mut self,
         session_id: &str,
         binary: bool,
@@ -418,7 +418,7 @@ impl DaemonServer {
         .await
     }
 
-    pub(super) async fn pump_session_stream<W, R>(
+    pub async fn pump_session_stream<W, R>(
         &self,
         stream: SequencedStream,
         writer: W,
@@ -490,7 +490,7 @@ impl DaemonServer {
         .await;
     }
 
-    pub(crate) async fn pump_sequenced_stream_with_agent_state<W, R>(
+    pub async fn pump_sequenced_stream_with_agent_state<W, R>(
         stream: SequencedStream,
         writer: W,
         agent_state_rx: Option<AgentStateSubscription>,
@@ -519,7 +519,7 @@ impl DaemonServer {
         .await
     }
 
-    pub(super) async fn pump_sequenced_stream_inner<W, R>(
+    pub async fn pump_sequenced_stream_inner<W, R>(
         stream: SequencedStream,
         writer: W,
         mut agent_state_rx: Option<AgentStateSubscription>,

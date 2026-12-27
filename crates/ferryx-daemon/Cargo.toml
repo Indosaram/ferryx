@@ -7,6 +7,11 @@ description = "Headless Ferryx daemon server, client, handover/keeper/supervisor
 license = "MIT"
 publish = false
 
+# Every suite is an external target under `tests/`: an edit builds the library once, not a second
+# time with `cfg(test)`. Internals a suite needs are `pub`; hooks are behind `test-support`.
+[lib]
+test = false
+
 [features]
 default = []
 # Modules enabled on desktop/workstation hosts (headless CEF backend + Windows Store check).
@@ -225,6 +230,16 @@ required-features = ["test-support", "hub", "mail", "remote-desktop"]
 [[test]]
 name = "remote_supervisor_api"
 path = "tests/remote_supervisor_api/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "server_internals"
+path = "tests/server_internals/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "lifecycle_internals"
+path = "tests/lifecycle_internals/main.rs"
 required-features = ["test-support", "hub", "mail", "remote-desktop"]
 
 [[test]]
