@@ -9,6 +9,7 @@ vi.mock("../api", () => ({
 }));
 
 import * as api from "../api";
+import { getMailTransport, setMailTransport } from "../../shellTransport";
 import {
   ACCOUNT_PALETTE,
   displayFor,
@@ -67,6 +68,24 @@ describe("account display", () => {
     await loadAccountDisplay();
     await setAccountColor("a", "#10b981");
     expect(JSON.parse(settings.get("mail.ai_excluded_accounts") ?? "null")).toEqual(["b"]);
+  });
+
+  it("ignores a late answer from a source that is no longer shown", async () => {
+    let answer!: (raw: string | null) => void;
+    const slow = new Promise<string | null>((resolve) => {
+      answer = resolve;
+    });
+    vi.mocked(api.getAppSetting).mockReturnValueOnce(slow).mockReturnValueOnce(slow);
+    setMailTransport({ ...getMailTransport() });
+    const late = loadAccountDisplay();
+    setMailTransport(null);
+    settings.set("mail.account_display", JSON.stringify({ order: [], accounts: { a: { color: "#10b981" } } }));
+    await loadAccountDisplay();
+
+    answer(JSON.stringify({ order: [], accounts: { a: { color: "#ef4444" } } }));
+    await late;
+
+    expect(displayFor("a", ["a"]).color).toBe("#10b981");
   });
 
   it("ignores a stored value that is not JSON", async () => {

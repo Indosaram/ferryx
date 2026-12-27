@@ -90,30 +90,47 @@ fn create(backend: &dyn BiometricSecretBackend) -> Result<ApproverIdentity, Biom
 
 /// Reads the id and the prompt wording out of the approval text.
 fn read_approval(decision: &Decision) -> Result<(Uuid, String), BiometricError> {
-    let approval: Value = serde_json::from_str(&decision.approval).map_err(|_| BiometricError::InvalidApproval)?;
+    let approval: Value =
+        serde_json::from_str(&decision.approval).map_err(|_| BiometricError::InvalidApproval)?;
     let text = |pointer: &str| approval.pointer(pointer).and_then(Value::as_str);
-    let id = text("/id").and_then(|id| Uuid::parse_str(id).ok()).ok_or(BiometricError::InvalidApproval)?;
+    let id = text("/id")
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or(BiometricError::InvalidApproval)?;
     let principal = text("/principal").ok_or(BiometricError::InvalidApproval)?;
     let needs_item = text("/kind/kind") == Some("need");
     if needs_item != decision.item.is_some() {
         return Err(BiometricError::InvalidApproval);
     }
     let action = match text("/kind/kind") {
-        Some("need") => format!("register {} for {principal}", text("/kind/title").unwrap_or("a secret")),
-        Some("register_agent") => format!("let {} use the vault", text("/kind/name").unwrap_or(principal)),
+        Some("need") => format!(
+            "register {} for {principal}",
+            text("/kind/title").unwrap_or("a secret")
+        ),
+        Some("register_agent") => format!(
+            "let {} use the vault",
+            text("/kind/name").unwrap_or(principal)
+        ),
         Some("lease") => {
             let target = match text("/kind/purpose/kind") {
                 Some("http") => approval
                     .pointer("/kind/purpose/host_allow")
                     .and_then(Value::as_array)
-                    .map(|hosts| hosts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+                    .map(|hosts| {
+                        hosts
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }),
                 Some("browser_fill") => text("/kind/purpose/origin").map(str::to_string),
                 Some("ssh_askpass") => text("/kind/purpose/host").map(str::to_string),
                 Some("exec") => text("/kind/purpose/program_path").map(str::to_string),
                 _ => None,
             }
             .ok_or(BiometricError::InvalidApproval)?;
-            let repeat = decision.grant.map_or(String::new(), |limits| format!(", up to {} times", limits.max_uses));
+            let repeat = decision.grant.map_or(String::new(), |limits| {
+                format!(", up to {} times", limits.max_uses)
+            });
             format!("let {principal} use a secret with {target}{repeat}")
         }
         _ => return Err(BiometricError::InvalidApproval),
@@ -126,17 +143,30 @@ fn read_approval(decision: &Decision) -> Result<(Uuid, String), BiometricError> 
     Ok((id, summary))
 }
 
-fn sign(backend: &dyn BiometricSecretBackend, decision: &Decision) -> Result<Attestation, BiometricError> {
+fn sign(
+    backend: &dyn BiometricSecretBackend,
+    decision: &Decision,
+) -> Result<Attestation, BiometricError> {
     let (approval_id, summary) = read_approval(decision)?;
     let request_digest = Sha256::new()
         .chain_update(REQUEST_DIGEST_DOMAIN)
         .chain_update(decision.approval.as_bytes())
         .finalize();
-    let item_digest = decision.item.as_ref().map(|item| Sha256::digest(item.as_bytes()));
+    let item_digest = decision
+        .item
+        .as_ref()
+        .map(|item| Sha256::digest(item.as_bytes()));
 
-    let entry = backend.read_for_sealing(KEY_NAME, &UnlockPrompt::ApproveVaultRequest { summary: &summary })?;
-    let (id, seed) = entry.split_at_checked(16).ok_or(BiometricError::InvalidKey)?;
-    let id = Uuid::from_slice(id).map_err(|_| BiometricError::InvalidKey)?.to_string();
+    let entry = backend.read_for_sealing(
+        KEY_NAME,
+        &UnlockPrompt::ApproveVaultRequest { summary: &summary },
+    )?;
+    let (id, seed) = entry
+        .split_at_checked(16)
+        .ok_or(BiometricError::InvalidKey)?;
+    let id = Uuid::from_slice(id)
+        .map_err(|_| BiometricError::InvalidKey)?
+        .to_string();
     let key = SigningKey::try_from(seed).map_err(|_| BiometricError::InvalidKey)?;
 
     let mut message = ATTESTATION_DOMAIN.to_vec();
@@ -212,7 +242,11 @@ mod tests {
             Ok(())
         }
 
-        fn read_for_sealing(&self, _name: &str, prompt: &UnlockPrompt<'_>) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+        fn read_for_sealing(
+            &self,
+            _name: &str,
+            prompt: &UnlockPrompt<'_>,
+        ) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
             self.prompts.lock().unwrap().push(prompt.reason());
             if self.refuse_unlock {
                 return Err(BiometricError::UserCancelled);
@@ -240,21 +274,34 @@ mod tests {
         let identity = create(&store).unwrap();
         let mut request = decision(LEASE);
         request.ttl = Some(900);
-        request.grant = Some(GrantLimits { ttl_seconds: 3600, max_uses: 5 });
+        request.grant = Some(GrantLimits {
+            ttl_seconds: 3600,
+            max_uses: 5,
+        });
         let signed = sign(&store, &request).unwrap();
 
         let mut expected = ATTESTATION_DOMAIN.to_vec();
         expected.extend_from_slice(signed.approval_id.as_bytes());
-        expected.extend_from_slice(&Sha256::digest([REQUEST_DIGEST_DOMAIN, LEASE.as_bytes()].concat()));
+        expected.extend_from_slice(&Sha256::digest(
+            [REQUEST_DIGEST_DOMAIN, LEASE.as_bytes()].concat(),
+        ));
         expected.extend_from_slice(&[0, 1]);
         expected.extend_from_slice(&900i64.to_be_bytes());
         expected.extend_from_slice(b"grant");
         expected.extend_from_slice(&3600i64.to_be_bytes());
         expected.extend_from_slice(&5u32.to_be_bytes());
         expected.extend_from_slice(identity.id.as_bytes());
-        let public: [u8; 32] = URL_SAFE_NO_PAD.decode(&identity.public_key).unwrap().try_into().unwrap();
-        let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(&signed.signature).unwrap()).unwrap();
-        VerifyingKey::from_bytes(&public).unwrap().verify_strict(&expected, &signature).unwrap();
+        let public: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&identity.public_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let signature =
+            Signature::from_slice(&URL_SAFE_NO_PAD.decode(&signed.signature).unwrap()).unwrap();
+        VerifyingKey::from_bytes(&public)
+            .unwrap()
+            .verify_strict(&expected, &signature)
+            .unwrap();
         assert_eq!(
             store.prompts.lock().unwrap().as_slice(),
             ["On studio: let codex:1 use a secret with api.github.com, up to 5 times"]
@@ -266,10 +313,16 @@ mod tests {
         let store = Store::default();
         create(&store).unwrap();
         let unknown = LEASE.replace("\"lease\"", "\"other\"");
-        assert_eq!(sign(&store, &decision(&unknown)).err(), Some(BiometricError::InvalidApproval));
+        assert_eq!(
+            sign(&store, &decision(&unknown)).err(),
+            Some(BiometricError::InvalidApproval)
+        );
         let mut with_item = decision(LEASE);
         with_item.item = Some(Zeroizing::new("{}".to_string()));
-        assert_eq!(sign(&store, &with_item).err(), Some(BiometricError::InvalidApproval));
+        assert_eq!(
+            sign(&store, &with_item).err(),
+            Some(BiometricError::InvalidApproval)
+        );
         assert!(store.prompts.lock().unwrap().is_empty());
     }
 
@@ -288,7 +341,10 @@ mod tests {
         let mut store = Store::default();
         create(&store).unwrap();
         store.refuse_unlock = true;
-        assert_eq!(sign(&store, &decision(LEASE)).err(), Some(BiometricError::UserCancelled));
+        assert_eq!(
+            sign(&store, &decision(LEASE)).err(),
+            Some(BiometricError::UserCancelled)
+        );
         assert_eq!(store.prompts.lock().unwrap().len(), 1);
     }
 
@@ -310,8 +366,14 @@ mod tests {
     fn malformed_approval_text_yields_invalid_approval() {
         let store = Store::default();
         create(&store).unwrap();
-        assert_eq!(sign(&store, &decision("not-json")).err(), Some(BiometricError::InvalidApproval));
-        assert_eq!(sign(&store, &decision("{}")).err(), Some(BiometricError::InvalidApproval));
+        assert_eq!(
+            sign(&store, &decision("not-json")).err(),
+            Some(BiometricError::InvalidApproval)
+        );
+        assert_eq!(
+            sign(&store, &decision("{}")).err(),
+            Some(BiometricError::InvalidApproval)
+        );
         assert!(store.prompts.lock().unwrap().is_empty());
     }
 }

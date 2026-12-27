@@ -10,6 +10,7 @@
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::decision_sync::journal::{self, Stamp};
 use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
 
@@ -364,6 +365,7 @@ pub fn approve_sender(
                  decided_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
             params![account_id, &normalized],
         )?;
+        journal::sender(conn, account_id, &normalized, Stamp::Now)?;
         let items = query_screened_senders(conn, Some(account_id), Some("approved"))?;
         items
             .into_iter()
@@ -398,6 +400,7 @@ pub fn block_sender(
                  decided_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
             params![account_id, &normalized],
         )?;
+        journal::sender(conn, account_id, &normalized, Stamp::Now)?;
 
         if !move_existing {
             return Ok(0usize);
@@ -474,6 +477,7 @@ pub fn unblock_sender(ctx: &AppCtx, account_id: &str, sender_email: &str) -> Res
              WHERE account_id = ?1 AND sender_email = ?2",
             params![account_id, &normalized],
         )?;
+        journal::sender(conn, account_id, &normalized, Stamp::Now)?;
         Ok(())
     })?;
     crate::ffi::emit_unread_changed_for_ctx(ctx);

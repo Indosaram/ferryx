@@ -19,6 +19,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 
 import type { DeepLinkPanel } from "../lib/scopedContracts";
+import { captureMailLink } from "../mail/app/scheduled_link";
 
 /** Where the panel focuses: one card, or just the panel when no valid session is named. */
 export type DecisionFocus = {
@@ -162,7 +163,8 @@ export function useDecisionDeepLink(
 
   useEffect(() => {
     const follow = (url: unknown) => {
-      if (typeof url !== "string") return;
+      // A mail tap is taken by the mail view, not by the panels.
+      if (typeof url !== "string" || captureMailLink(url)) return;
       const target = parseDecisionLink(url);
       if (!target) return;
       seqRef.current += 1;
@@ -170,7 +172,13 @@ export function useDecisionDeepLink(
       setFocus(next);
       onLinkRef.current?.(next);
     };
-    const onNative = (event: Event) => follow((event as CustomEvent<{ url?: unknown } | null>).detail?.url);
+    // Links followed during this mount, so the native slot's copy of one is not followed again.
+    const followedUrls = new Set<unknown>();
+    const followOnce = (url: unknown) => {
+      followedUrls.add(url);
+      follow(url);
+    };
+    const onNative = (event: Event) => followOnce((event as CustomEvent<{ url?: unknown } | null>).detail?.url);
     // Listen before draining the native cold-launch queue, so a link forwarded in between is
     // neither lost nor read twice.
     window.addEventListener(NATIVE_OPEN_URL_EVENT, onNative);
@@ -178,16 +186,19 @@ export function useDecisionDeepLink(
     const pending = host[NATIVE_PENDING_OPEN_URLS_KEY];
     if (Array.isArray(pending)) {
       host[NATIVE_PENDING_OPEN_URLS_KEY] = [];
-      for (const url of pending) follow(url);
+      for (const url of pending) followOnce(url);
     }
     // The native shell also keeps the cold-launch tap in its own slot (`PendingTapUrl`); drain it
-    // once. The command takes the link, so a remount does not replay it.
+    // once. The command takes the link, so a remount does not replay it. Skip a URL already
+    // followed during this mount so one cold-launch tap is never followed twice.
     let cancelled = false;
     if ("__TAURI_INTERNALS__" in window) {
       void import("@tauri-apps/api/core")
         .then(({ invoke }) => invoke<string | null>("take_pending_notification_url"))
         .then((url) => {
-          if (!cancelled) follow(url);
+          if (cancelled) return;
+          if (followedUrls.has(url)) return;
+          follow(url);
         })
         .catch(() => {});
     }

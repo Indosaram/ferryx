@@ -1,0 +1,161 @@
+{
+  "kind": "subscription-action",
+  "cases": [
+    {
+      "name": "reauthorize",
+      "input": {
+        "kind": "subscription-action",
+        "mailbox": "0123456789abcdef0123456789abcdef",
+        "action": "reauthorize"
+      },
+      "collapseId": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "expiresInSecs": 86400,
+      "apns": {
+        "pushType": "background",
+        "priority": 5,
+        "collapseId": null,
+        "payload": {
+          "aps": {
+            "content-available": 1
+          },
+          "ferryx": {
+            "kind": "subscription-action",
+            "mailbox": "0123456789abcdef0123456789abcdef",
+            "action": "reauthorize"
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "subscription-action",
+          "mailbox": "0123456789abcdef0123456789abcdef",
+          "action": "reauthorize"
+        },
+        "android": {
+          "priority": "NORMAL",
+          "ttl": "86400s"
+        }
+      }
+    },
+    {
+      "name": "recreate",
+      "input": {
+        "kind": "subscription-action",
+        "mailbox": "0123456789abcdef0123456789abcdef",
+        "action": "recreate"
+      },
+      "collapseId": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "expiresInSecs": 86400,
+      "apns": {
+        "pushType": "background",
+        "priority": 5,
+        "collapseId": null,
+        "payload": {
+          "aps": {
+            "content-available": 1
+          },
+          "ferryx": {
+            "kind": "subscription-action",
+            "mailbox": "0123456789abcdef0123456789abcdef",
+            "action": "recreate"
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "subscription-action",
+          "mailbox": "0123456789abcdef0123456789abcdef",
+          "action": "recreate"
+        },
+        "android": {
+          "priority": "NORMAL",
+          "ttl": "86400s"
+        }
+      }
+    },
+    {
+      "name": "resync",
+      "input": {
+        "kind": "subscription-action",
+        "mailbox": "0123456789abcdef0123456789abcdef",
+        "action": "resync",
+        "reason": "active",
+        "state": 3
+      },
+      "collapseId": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "expiresInSecs": 86400,
+      "apns": {
+        "pushType": "background",
+        "priority": 5,
+        "collapseId": null,
+        "payload": {
+          "aps": {
+            "content-available": 1
+          },
+          "ferryx": {
+            "kind": "subscription-action",
+            "mailbox": "0123456789abcdef0123456789abcdef",
+            "action": "resync",
+            "reason": "active",
+            "state": 3
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "subscription-action",
+          "mailbox": "0123456789abcdef0123456789abcdef",
+          "action": "resync",
+          "reason": "active",
+          "state": "3"
+        },
+        "android": {
+          "priority": "NORMAL",
+          "ttl": "86400s"
+        }
+      }
+    },
+    {
+      "name": "watcher-lost",
+      "input": {
+        "kind": "subscription-action",
+        "mailbox": "0123456789abcdef0123456789abcdef",
+        "action": "watcher-lost",
+        "reason": "login-rejected",
+        "state": 4
+      },
+      "collapseId": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "expiresInSecs": 86400,
+      "apns": {
+        "pushType": "background",
+        "priority": 5,
+        "collapseId": null,
+        "payload": {
+          "aps": {
+            "content-available": 1
+          },
+          "ferryx": {
+            "kind": "subscription-action",
+            "mailbox": "0123456789abcdef0123456789abcdef",
+            "action": "watcher-lost",
+            "reason": "login-rejected",
+            "state": 4
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "subscription-action",
+          "mailbox": "0123456789abcdef0123456789abcdef",
+          "action": "watcher-lost",
+          "reason": "login-rejected",
+          "state": "4"
+        },
+        "android": {
+          "priority": "NORMAL",
+          "ttl": "86400s"
+        }
+      }
+    }
+  ]
+}

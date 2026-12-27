@@ -1,0 +1,38 @@
+{
+  "kind": "registration-nonce",
+  "cases": [
+    {
+      "name": "nonce",
+      "input": {
+        "kind": "registration-nonce",
+        "nonce": "fedcba9876543210fedcba9876543210"
+      },
+      "collapseId": null,
+      "expiresInSecs": 600,
+      "apns": {
+        "pushType": "background",
+        "priority": 5,
+        "collapseId": null,
+        "payload": {
+          "aps": {
+            "content-available": 1
+          },
+          "ferryx": {
+            "kind": "registration-nonce",
+            "nonce": "fedcba9876543210fedcba9876543210"
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "registration-nonce",
+          "nonce": "fedcba9876543210fedcba9876543210"
+        },
+        "android": {
+          "priority": "NORMAL",
+          "ttl": "600s"
+        }
+      }
+    }
+  ]
+}

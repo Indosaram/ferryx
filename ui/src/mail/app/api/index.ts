@@ -1,8 +1,10 @@
 // Copyright 2026 Maho Browser. All rights reserved.
 
+import type { CertificateProbeRequest, MailDiscovery } from '../../common/mail/use_mail_server_trust';
 import { callMail, handler } from '../mojo_client';
 import { isBrowserTranslatorAvailable, browserTranslate, browserTranslateSegments } from '../browser_translator';
 import type * as Types from '../mail_types';
+import type { AccountCapabilities, MicrosoftAccess } from '../types';
 import { MailCallError, type MailErrorInfo } from '../mail_errors';
 
 /** The failure of a backend call as a `MailCallError` carrying the daemon's code and details. */
@@ -57,6 +59,23 @@ export const testConnection = async (request: Types.CreateAccountRequest): Promi
   return response.ok;
 };
 
+export const discoverMailSettings = (email: string): Promise<MailDiscovery> =>
+  wrapMojoCall<MailDiscovery>(() => handler.discoverMailSettings(email), 'discoverMailSettings');
+
+export type ExchangeDiscovery =
+  | { status: 'found'; url: string }
+  | { status: 'redirect'; url: string | null; email: string | null }
+  | { status: 'manual'; reason: string };
+
+/** Asks Autodiscover, which receives the password; call only after the user confirmed. */
+export const discoverExchange = (request: { email: string; username: string; password: string; url?: string; redirects?: number }): Promise<ExchangeDiscovery> =>
+  wrapMojoCall<ExchangeDiscovery>(
+    () => callMail('DiscoverExchange', [JSON.stringify(request)]), 'discoverExchange');
+
+export const probeServerCertificate = (request: CertificateProbeRequest): Promise<{fingerprint: string}> =>
+  wrapMojoCall<{fingerprint: string}>(
+    () => handler.probeServerCertificate(JSON.stringify(request)), 'probeServerCertificate');
+
 export const reconnectAccount = (accountId: string): Promise<void> =>
   wrapMojoCall<void>(() => handler.reconnectAccount(accountId), 'reconnectAccount');
 
@@ -72,7 +91,7 @@ export const startOAuth2 = async (
   reauthorizeAccountId = '',
 ): Promise<string> => {
   const res = await handler.beginOAuth(provider, reauthorizeAccountId);
-  if (!res.ok) throw new Error(res.errorJson);
+  if (!res.ok) throw res.error ? callError({ resultJson: res.errorJson, error: res.error }, 'beginOAuth failed') : new Error(res.errorJson);
   return res.state;
 };
 
@@ -108,6 +127,12 @@ export const searchEmails = (query: Types.SearchQuery): Promise<Types.SearchResu
 
 export const getAccount = (accountId: string): Promise<Types.AccountResponse> =>
   wrapMojoCall<Types.AccountResponse>(() => handler.getAccount(accountId), 'getAccount');
+
+export const probeMicrosoftAccess = (accountId: string): Promise<MicrosoftAccess> =>
+  wrapMojoCall<MicrosoftAccess>(() => callMail('ProbeMicrosoftAccess', [accountId]), 'probeMicrosoftAccess');
+
+export const getAccountCapabilities = (accountId: string): Promise<AccountCapabilities> =>
+  wrapMojoCall<AccountCapabilities>(() => callMail('GetAccountCapabilities', [accountId]), 'getAccountCapabilities');
 
 export const updateAccount = (request: Types.UpdateAccountRequest): Promise<Types.AccountResponse> =>
   wrapMojoCall<Types.AccountResponse>(() => handler.updateAccount(JSON.stringify(request)), 'updateAccount');
@@ -304,6 +329,13 @@ export const listScheduledSends = (accountId?: string): Promise<Types.SendLaterI
   wrapMojoCall<Types.SendLaterItem[]>(() => handler.listScheduledSends(accountId ?? ''), 'listScheduledSends');
 
 /** Puts a failed, uncertain or stuck scheduled send back in the queue, due now (B2). */
+/** The explicit send of a `confirm` row; `changed` is false when another tap already claimed it. */
+export const sendScheduledNow = (id: string): Promise<Types.SendLaterChange> =>
+  wrapMojoCall<Types.SendLaterChange>(() => callMail('SendScheduledNow', [id]), 'sendScheduledNow');
+
+export const rescheduleScheduledSend = (id: string, scheduledAt: string): Promise<Types.SendLaterChange> =>
+  wrapMojoCall<Types.SendLaterChange>(() => callMail('RescheduleScheduledSend', [id, scheduledAt]), 'rescheduleScheduledSend');
+
 export const retryScheduledSend = (id: string): Promise<Types.SendLaterChange> =>
   wrapMojoCall<Types.SendLaterChange>(() => callMail('RetryScheduledSend', [id]), 'retryScheduledSend');
 

@@ -583,17 +583,30 @@ fn resolve_server_admin_auth(
     AdminAuth::from_plaintext_token(&read_token_file("admin", &path)?)
 }
 
+/// Where mail signals go; `None` without APNs or FCM credentials.
+fn mail_phones(
+    signals: &Option<ferryx_relay::mail_push::MailSignals>,
+) -> Option<Arc<dyn ferryx_relay::mail_watch::Phones>> {
+    signals
+        .clone()
+        .map(|signals| Arc::new(signals) as Arc<dyn ferryx_relay::mail_watch::Phones>)
+}
+
 /// The admin API of this process: `route assign` asks the relay's live control channels, and
 /// `node list` and the metrics show what it and its nodes serve.
 fn relay_admin_state(
     account: &AccountState,
     auth: AdminAuth,
     relay: &RelayState,
+    mail: Option<&ferryx_relay::mail_push::MailSignals>,
 ) -> Arc<AdminState> {
     let (probed, loaded) = (relay.clone(), relay.clone());
     let probe = Arc::new(move |machine_id: &str| probed.home_relay_status(machine_id));
-    let state = AdminState::new(account, auth, probe)
+    let mut state = AdminState::new(account, auth, probe)
         .with_load_probe(Arc::new(move |routes| loaded.node_loads(routes)));
+    if let Some(mail) = mail.cloned() {
+        state = state.with_extra_metrics(Arc::new(move || mail.metrics_text()));
+    }
     Arc::new(state)
 }
 
@@ -843,6 +856,8 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             .with_deployment_mode(config.deployment_mode)
             .with_proxy_headers(proxy_headers),
     );
+    // Installs the registry's push sender; it stays unavailable without APNs or FCM credentials.
+    let mail_signals = ferryx_relay::mail_push::install_from_env(&account_state);
     let standby = account_state.is_read_only();
     let admin_auth = match resolve_server_admin_auth(config, &data_dir, standby) {
         Ok(auth) => auth,
@@ -851,7 +866,7 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             std::process::exit(1);
         }
     };
-    let admin_state = relay_admin_state(&account_state, admin_auth, &state);
+    let admin_state = relay_admin_state(&account_state, admin_auth, &state, mail_signals.as_ref());
 
     let account_public_key = config.account_public_key.clone().or_else(|| {
         account_state
@@ -859,12 +874,25 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             .ok()
             .map(|k| base64::engine::general_purpose::STANDARD.encode(k.verifying_key().as_bytes()))
     });
+    let mail_watch =
+        ferryx_relay::mail_watch::MailWatch::from_env(account_state.clone(), mail_signals.clone());
     let router = relay_router_with_account(
         state.clone(),
         account_public_key,
         Some(account_state.clone()),
     )
-    .merge(admin_router(admin_state));
+    .merge(admin_router(admin_state))
+    .merge(ferryx_relay::mail_watch::router(mail_watch.clone()))
+    .merge(ferryx_relay::mail_webhooks::router(
+        account_state.clone(),
+        mail_signals.clone(),
+    ))
+    .merge(ferryx_relay::mail_hosts::router(
+        ferryx_relay::mail_hosts::MailHosts {
+            account: account_state.clone(),
+            phones: mail_phones(&mail_signals),
+        },
+    ));
 
     // A warm standby's account store is a read-only replica; the write-side sweepers start
     // after a promotion, which removes the marker and restarts the unit.
@@ -874,6 +902,18 @@ fn control_router(config: &RelayConfig) -> axum::Router {
         );
     }
     if !standby {
+        // Detached like the session reaper: it lives as long as the process.
+        let _mail_alert_sweeper =
+            ferryx_account::mail_alerts::spawn_expiry_sweeper(account_state.data_dir.clone());
+        let _mail_watch_monitor = mail_watch.spawn_heartbeat_monitor();
+        let _mail_schedule = mail_phones(&mail_signals).map(|phones| {
+            ferryx_relay::mail_schedule::MailSchedule::new(
+                account_state.clone(),
+                phones,
+                ferryx_account::store::now_secs(),
+            )
+            .spawn()
+        });
         let _node_recovery = spawn_node_recovery(state.clone(), data_dir);
         // Self-host needs it too, for revoked machines and signed-out logins. The task is detached
         // on purpose: it must outlive this scope for the whole process, like the session reaper
@@ -1409,8 +1449,10 @@ mod tests {
         let config = parse(&[], &[]).unwrap();
         let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
         let relay = RelayState::new(vec![]);
-        let (origin, server) =
-            serve_app(admin_router(relay_admin_state(&account, auth, &relay))).await;
+        let (origin, server) = serve_app(admin_router(relay_admin_state(
+            &account, auth, &relay, None,
+        )))
+        .await;
         let run = async |args: &[&str]| run_admin_cli(&origin, dir.path(), args).await;
 
         for unsafe_origin in ["https://relay.example.com.", "http://127.0.0.1:9001"] {

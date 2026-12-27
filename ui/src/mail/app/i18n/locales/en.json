@@ -1,4 +1,27 @@
 {
+  "graphSwitch": {
+    "title": "Switch to Microsoft Graph",
+    "imapDisabled": "Your organization has turned off IMAP for this mailbox, so Ferryx cannot sync it.",
+    "smtpDisabled": "Your organization has turned off SMTP sign-in for this mailbox, so Ferryx cannot send from it.",
+    "consent": "Ferryx can use Microsoft Graph instead. Microsoft will ask you to let Ferryx read and change your mail, send mail as you, and stay signed in. The account stays as it is until you accept.",
+    "adminApproval": "If Microsoft says you need approval, or access is denied, ask your Microsoft 365 administrator to approve Ferryx for your organization.",
+    "accept": "Switch to Microsoft Graph",
+    "waiting": "Finish signing in with Microsoft to complete the switch.",
+    "done": "This account now uses Microsoft Graph."
+  },
+  "oauthErrors": {
+    "OAUTH_CANCELLED": "Sign-in was cancelled. No account was added.",
+    "OAUTH_DENIED": "Access was not granted. No account was added.",
+    "OAUTH_EXPIRED": "Sign-in took longer than 30 minutes. Start again.",
+    "OAUTH_NO_PENDING": "No sign-in was waiting for that reply. Start again.",
+    "OAUTH_REDIRECT_MISMATCH": "The sign-in reply went to an unexpected address. Start again.",
+    "OAUTH_STATE_MISMATCH": "The reply belongs to a different sign-in. Start again.",
+    "OAUTH_MISSING_REFRESH_TOKEN": "The provider did not allow offline access, so no account was added. Remove Ferryx from your account's connected apps and sign in again.",
+    "OAUTH_CONSENT_REQUIRED": "Sign in to this account again.",
+    "OAUTH_NOT_CONFIGURED": "This sign-in is not set up in this version of the app.",
+    "OAUTH_UNAVAILABLE": "Sign-in is not available on this device.",
+    "OAUTH_FAILED": "Sign-in did not finish. No account was added."
+  },
   "common": {
     "save": "Save",
     "cancel": "Cancel",
@@ -55,6 +78,7 @@
     "labelWithUnread_other": "{{label}}, {{count}} unread"
   },
   "account": {
+    "pop3Incoming": "POP3 (incoming)",
     "addAccount": "Add Account",
     "editAccount": "Edit Account",
     "deleteAccount": "Delete Account",
@@ -234,7 +258,37 @@
     "manualOnly": "Manual only",
     "applied": "Applied"
   },
+  "exchange": {
+    "title": "Exchange server",
+    "description": "A mailbox on your organization's own Exchange 2016 or later server. For Exchange Online or Microsoft 365, choose Outlook instead.",
+    "pickerBody": "On-premises Exchange 2016 or later",
+    "username": "User name (optional)",
+    "server": "Server address",
+    "find": "Find server automatically",
+    "confirmTitle": "Your password will be sent over HTTPS to these addresses to find the server:",
+    "confirm": "Send and search",
+    "notFound": "No server was found. Enter its address instead. ({{reason}})",
+    "back": "Back",
+    "add": "Add account"
+  },
   "onboarding": {
+    "protocol": "Incoming mail protocol",
+    "pop3Limits": "POP3 receives only the Inbox. Read status, stars, moves and deletions stay on this device and do not sync with the server or your other devices. Sent, Drafts and the other folders exist only here. Messages over 64 MB show headers only and stay on the server.",
+    "pop3DeleteAfterDownload": "Delete mail from the server after download",
+    "pop3DeleteAfterDownloadHint": "Off by default. When on, a message is removed from the server only after it is saved on this device, so this device may hold the only copy.",
+    "discoverySearching": "Looking up the server settings...",
+    "discoveryTitle": "Servers found for this address",
+    "discoveryRedirected": "These settings came from another domain: {{domain}}",
+    "discoveryConfirm": "Use these servers",
+    "discoveryNotFound": "No server settings were found. Enter them yourself.",
+    "discoveryRefused": "This domain answered with an unsafe redirect. Enter the server settings yourself.",
+    "certificateTitle": "Certificate of the mail server on this computer",
+    "certificateHint": "Compare the fingerprint with the certificate Proton Mail Bridge shows, then confirm it.",
+    "certificateShow": "Show certificate",
+    "certificateConfirm": "Trust this certificate",
+    "certificateConfirmed": "Certificate confirmed.",
+    "certificateChanged": "The certificate changed. Nothing was sent. Check it and confirm the new one.",
+    "certificateFailed": "Could not read the certificate. Check that Bridge is running and the ports are right.",
     "welcome": "Welcome to Mail",
     "subtitle": "Add your email account to get started",
     "sidebarTitle": "Bring your inbox to Ferryx",
@@ -259,6 +313,10 @@
     "providerYandex": "Yandex",
     "providerNaver": "Naver",
     "providerNaverDesc": "Enable IMAP and use an app password",
+    "providerDaum": "Daum",
+    "providerKakao": "Kakao",
+    "providerProton": "Proton Mail",
+    "providerProtonDesc": "Requires Proton Mail Bridge on desktop",
     "providerOther": "Other",
     "providerOtherDesc": "IMAP/SMTP manual setup",
     "providerAppPasswordDesc": "App password required",
@@ -276,6 +334,7 @@
     "credentialsTitle": "Enter your credentials",
     "advancedSettings": "Advanced server settings",
     "emailPlaceholder": "you@example.com",
+    "usernamePlaceholder": "Same as email address",
     "displayNamePlaceholder": "Your Name",
     "passwordPlaceholder": "App password or account password",
     "imapHostPlaceholder": "imap.example.com",
@@ -305,6 +364,19 @@
     "icloudGuideStep1": "Enable 2-factor authentication for your Apple ID",
     "icloudGuideStep2": "Go to appleid.apple.com → Sign-In and Security → App-Specific Passwords",
     "icloudGuideStep3": "Generate an app password and use it below",
+    "daumGuideTitle": "Daum Mail Setup",
+    "daumGuideStep1": "Enable IMAP/POP3 in Daum Mail settings",
+    "daumGuideStep2": "Enable 2-step verification in your Kakao Account",
+    "daumGuideStep3": "Generate an app password in Kakao Account security settings and use it below",
+    "kakaoGuideTitle": "Kakao Mail Setup",
+    "kakaoGuideStep1": "Enable IMAP/POP3 in Kakao Mail settings",
+    "kakaoGuideStep2": "Enable 2-step verification in your Kakao Account",
+    "kakaoGuideStep3": "Generate an app password in Kakao Account security settings and use it below",
+    "protonGuideTitle": "Proton Mail Bridge Setup",
+    "protonGuideStep1": "Install and sign in to Proton Mail Bridge on this computer",
+    "protonGuideStep2": "Copy the IMAP/SMTP host, port, and Bridge password from Proton Mail Bridge",
+    "protonGuideStep3": "Enter those Bridge credentials below (127.0.0.1)",
+    "protonPhoneUnsupported": "Proton Mail requires Proton Mail Bridge running on a desktop computer and is not supported directly on phones.",
     "accountAdded": "Account added!",
     "accountAddedDescription": "Your email account has been set up successfully.",
     "getStarted": "Get Started",
@@ -541,7 +613,7 @@
     "blockSender": "Block Sender",
     "senderBlocked": "Sender blocked",
     "blockSenderTitle": "Block Sender",
-    "blockSenderConfirm": "Future emails from {{address}} will be deleted automatically. You can remove this rule in Settings.",
+    "blockSenderConfirm": "Future emails from {{address}} will be hidden and will not notify you. They are not deleted. You can unblock the sender in Settings.",
     "comingSoon": "Coming soon",
     "featureNotAvailable": "This feature is not yet available",
     "searchUnavailable": "Search unavailable in this window",
@@ -972,6 +1044,8 @@
     "schedule": "Schedule",
     "scheduleSend": "Schedule Send",
     "attachFiles": "Attach files",
+    "attachPhotos": "Attach photos",
+    "sharedFilesRefused": "Too large to attach: {{names}}",
     "attachFile": "Attach File",
     "signature": "Signature",
     "insertTemplate": "Insert Template",
@@ -1575,7 +1649,176 @@
     },
     "loadErrorTitle": "Couldn't load events"
   },
+  "mailAlerts": {
+    "delivery": {
+      "downgraded": "Android delivered a mail signal late. Alerts may be late or missing for {{accounts}}.",
+      "attention": "These accounts are waiting for you: {{accounts}}. Set up their alerts again below."
+    },
+    "newMail": "New mail",
+    "loading": "Loading alert status…",
+    "loadFailed": "Alert status could not be read.",
+    "retry": "Try again",
+    "noAccounts": "Add a mail account on this phone to set its alerts.",
+    "neverChecked": "Not checked yet",
+    "lastChecked": "Last successful check: {{time}}",
+    "removalPending": "Deletion pending: waiting for the server to remove its record.",
+    "setUp": "Set up alerts on arrival",
+    "permission": {
+      "ios": "Notifications are off. Allow them, or in Settings open Ferryx > Notifications and turn on Allow Notifications.",
+      "android": "Notifications are off. Allow them, or in Settings open Ferryx > Notifications and turn them on.",
+      "allow": "Allow notifications",
+      "open": "Open notification settings"
+    },
+    "battery": {
+      "ios": "Background App Refresh settings",
+      "android": "Battery optimization settings"
+    },
+    "state": {
+      "off": "Alerts off",
+      "immediate": "Signalled on arrival",
+      "computer": "Watched by {{computer}}",
+      "bestEffort": "Best effort: may be late or missing",
+      "unavailable": "Unavailable",
+      "fast": "Fast alerts"
+    },
+    "reason": {
+      "alertsSwitchedOff": "The Ferryx server has its alerts switched off. New mail is still found when this phone checks now and then.",
+      "permission": "Ferryx is not allowed to show notifications.",
+      "periodic": "Nothing watches this account, so the phone checks it now and then.",
+      "notSetUp": "Alerts on arrival are not set up yet.",
+      "needsSignIn": "Sign-in is needed to keep alerts on arrival.",
+      "unconfigured": "This version of Ferryx has no Gmail alert service.",
+      "notRegistered": "This phone is still registering with the alert service.",
+      "otherDevice": "Another device holds this Outlook account's alerts.",
+      "downgraded": "Android is delaying Ferryx's mail signals.",
+      "gmailDelayed": "Gmail alerts can be delayed on iPhone.",
+      "computerLost": "{{computer}} has not checked in recently.",
+      "computerPending": "Connect {{computer}} to restore its watch.",
+      "fastPending": "Fast alerts are not confirmed yet.",
+      "loginRejected": "The mail server rejected the password. Update it in the account settings.",
+      "providerRefused": "The mail provider refused the server's connection.",
+      "providerUnconfirmed": "Fast alerts are not yet confirmed for this mail provider.",
+      "serverRefused": "The server cannot watch this mail server's address or port.",
+      "watchDisabled": "The server has stopped watching this mailbox.",
+      "watchUnreachable": "The server cannot reach the mail server.",
+      "watchMissing": "The server lost its record. It is sent again."
+    },
+    "mode": {
+      "label": "Alerts",
+      "off": "Off",
+      "all": "All mail",
+      "people": "People only"
+    },
+    "preview": {
+      "label": "Alert shows",
+      "sender_subject": "Sender and subject",
+      "sender_only": "Sender only",
+      "generic": "New mail only"
+    },
+    "iosPeople": {
+      "filtered": "Newsletters and promotions from Gmail, Outlook or your computer are not shown. If iPhone cannot check a message in time, a plain “new mail” alert without sender can appear.",
+      "plain": "This version of Ferryx cannot hide alerts on iPhone, so newsletters and promotions from Gmail, Outlook or your computer can still arrive as a silent “new mail” alert without sender.",
+      "fast": "Fast alerts cannot filter to people on iPhone until Apple grants the filtering entitlement."
+    },
+    "computer": {
+      "use": "Watch from {{computer}}",
+      "stop": "Stop watching from {{computer}}"
+    },
+    "problem": {
+      "MAIL_WATCH_OTHER_DEVICE": "Another device already watches this account. This phone checks it now and then.",
+      "MAIL_WATCH_UNCONFIGURED": "This version of Ferryx has no alert service for this account.",
+      "MAIL_WATCH_LOGIN_REVOKED": "The sign-in was revoked. Sign in to the account again.",
+      "MAIL_WATCH_FORBIDDEN": "The provider refused to send alerts for this account.",
+      "NOT_REGISTERED": "The phone is still registering with the alert service. Try again in a moment.",
+      "RELAY_UNREACHABLE": "The alert service cannot be reached. It is tried again later.",
+      "SERVER_WATCH_ACTIVE": "Turn off fast alerts before choosing a computer.",
+      "WATCH_DELETION_PENDING": "The server has not removed its record yet. Try again later.",
+      "MAIL_SEAL_KEY_MISSING": "Turn on phone alerts for {{computer}} first, in its notification settings.",
+      "MAIL_ACCOUNT_NOT_READY": "Add this account on {{computer}} first.",
+      "MAIL_WATCHER_UNSUPPORTED": "{{computer}} cannot watch mail. Update Ferryx on it.",
+      "other": "That did not work ({{code}}).",
+      "MAIL_WATCH_KEY_MISSING": "This version of the app has no key for the watching server, so fast alerts are unavailable.",
+      "MAIL_WATCH_KEY_INVALID": "This version of the app has a broken key for the watching server, so fast alerts are unavailable.",
+      "MAIL_WATCH_UNSUPPORTED": "Fast alerts work only with password IMAP and POP3 accounts.",
+      "MAIL_WATCH_CONSENT": "The terms of fast alerts changed. Read them and agree again.",
+      "PROVIDER_UNCONFIRMED": "Fast alerts are not yet confirmed for this mail provider. Alerts stay best effort.",
+      "PROVIDER_REFUSED": "This mail provider does not allow server watching. Alerts stay best effort.",
+      "PORT_NOT_ALLOWED": "The server cannot watch this port. Alerts stay best effort.",
+      "ADDRESS_NOT_ALLOWED": "The server cannot watch this address. Alerts stay best effort.",
+      "MAIL_WATCH_DISABLED": "The watching server is switched off at the moment.",
+      "MAIL_WATCH_UNAVAILABLE": "The watching server cannot be reached. It is tried again.",
+      "MAIL_WATCH_FULL": "The watching server is full."
+    },
+    "fast": {
+      "label": "Fast alerts",
+      "quick": "Usually 1–2 minutes",
+      "slow": "Usually around 5 minutes",
+      "consent": {
+        "title": "Turn on fast alerts",
+        "stored": "Ferryx's server keeps your mail password, encrypted, and signs in to check for new mail.",
+        "notRead": "It does not read or store your mail.",
+        "breach": "If the server were breached, your mailbox could be exposed.",
+        "off": "Turn this switch off at any time and the server removes its record.",
+        "appPassword": "We recommend an app password rather than your account password.",
+        "agree": "Agree and turn on",
+        "cancel": "Cancel"
+      }
+    }
+  },
   "mailSettings": {
+    "sync": {
+      "title": "Encrypted sync",
+      "description": "Keeps snoozes, reminders, muted threads, sender decisions, rules, templates, signatures and alert settings the same on your devices. They are encrypted on the device; mail and passwords are never included.",
+      "loading": "Checking…",
+      "state": {
+        "signedOut": "Sign in to your Ferryx account to sync. Until then everything stays on this device.",
+        "notSetUp": "Sync is not set up yet.",
+        "needsKey": "Another device set up sync. Enter its recovery code to join.",
+        "on": "Sync is on."
+      },
+      "create": "Set up sync",
+      "enterCode": "Recovery code",
+      "join": "Join",
+      "scan": "Scan QR code",
+      "lostKey": "If no device still shows the code, reset sync and set it up again.",
+      "lastSynced": "Last synced {{time}}",
+      "neverSynced": "Not synced yet.",
+      "syncNow": "Sync now",
+      "showCode": "Show recovery code",
+      "hideCode": "Hide recovery code",
+      "codeHint": "Enter this code, or scan the QR code, on your other device. Anyone who has it and your account can read the synced settings.",
+      "qrAlt": "QR code of the recovery code",
+      "turnOff": "Turn off on this device",
+      "reset": "Reset sync",
+      "resetTitle": "Reset sync?",
+      "resetMessage": "The synced records and the key are deleted for every device. Each device keeps its own settings.",
+      "errors": {
+        "MAIL_SYNC_SIGNED_OUT": "You are signed out of your Ferryx account.",
+        "MAIL_SYNC_SESSION_EXPIRED": "Your Ferryx session expired. Sign in again.",
+        "MAIL_SYNC_BAD_SESSION": "The account server address is not usable.",
+        "MAIL_SYNC_NOT_SET_UP": "Sync is not set up yet.",
+        "MAIL_SYNC_KEY_EXISTS": "Another device set up sync first. Enter its recovery code.",
+        "MAIL_SYNC_KEY_CHANGED": "Sync was reset on another device. Join again.",
+        "MAIL_SYNC_BAD_RECOVERY_CODE": "This is not a recovery code.",
+        "MAIL_SYNC_WRONG_KEY": "This recovery code belongs to a different key.",
+        "MAIL_SYNC_QUOTA_EXCEEDED": "The sync storage of your account is full.",
+        "MAIL_SYNC_UNREACHABLE": "The account server cannot be reached.",
+        "MAIL_SYNC_SERVER": "The account server refused the request.",
+        "MAIL_SYNC_RECORD_TOO_LARGE": "A signature, template or rule is too large to sync. Make it smaller, for example by removing images.",
+        "MAIL_SYNC_CORRUPT_RECORD": "A synced record could not be read.",
+        "MAIL_SYNC_STORE": "This device could not save the sync data.",
+        "other": "Sync failed ({{code}})."
+      }
+    },
+    "defaultApp": {
+      "title": "Default mail app",
+      "description": "Open mailto links from other apps as a draft in Ferryx. Desktop alerts require Ferryx to be running.",
+      "checking": "Checking…",
+      "isDefault": "Ferryx is your default mail app.",
+      "notDefault": "Ferryx is not your default mail app.",
+      "makeDefault": "Make Ferryx the default",
+      "chooseInSettings": "Choose Ferryx as the mail app in the system settings that just opened."
+    },
     "dialogLabel": "Mail settings",
     "sectionsLabel": "Mail settings sections",
     "backToMail": "Back to mail",
@@ -1599,6 +1842,14 @@
       "mail-calendar": {
         "navTitle": "Calendar",
         "title": "Mail calendar settings"
+      },
+      "mail-sync": {
+        "navTitle": "Sync",
+        "title": "Sync between devices"
+      },
+      "mail-alerts": {
+        "navTitle": "Alerts",
+        "title": "New mail alerts"
       },
       "mail-behavior": {
         "navTitle": "Mail behavior",
@@ -1733,6 +1984,7 @@
       "appPassword": "App password",
       "appPasswordPlaceholder": "App-specific password",
       "imapHost": "IMAP host",
+      "pop3Host": "POP3 host",
       "testingConnection": "Testing connection…",
       "connectAccount": "Connect account",
       "editFor": "Edit {{email}}"
@@ -1805,7 +2057,7 @@
         "mark_unread": "Mark as unread",
         "add_star": "Add star",
         "remove_star": "Remove star",
-        "delete": "Delete"
+        "delete": "Move to Trash"
       }
     },
     "signatures": {
@@ -2094,5 +2346,36 @@
     "archiveSectionLabel": "Archive all {{section}}",
     "done": "Done",
     "archivedSection": "Archived {{count}} emails from {{section}}"
+  },
+  "scheduleConfirm": {
+    "title": "Time to send this email",
+    "sendNow": "Send now",
+    "changeTime": "Change time",
+    "cancel": "Cancel",
+    "to": "To: {{to}}",
+    "noSubject": "(no subject)",
+    "notSent": "It could not be sent yet. Check the connection and try again.",
+    "permissionDenied": "Notifications are off, so this phone cannot alert you at the scheduled time. Overdue emails appear when you next open the app.",
+    "notice": "This phone does not send by itself: it notifies you at that time and you confirm the send.",
+    "noticeAndroid": "The notification can be several minutes late.",
+    "outboxTitle": "Mail not sent yet",
+    "outboxBody": "Open the app to finish sending."
+  },
+  "scheduleHandoff": {
+    "title": "Scheduled mail and your computer",
+    "offer": "This computer sends it ({{computer}})",
+    "waiting": "{{computer}} will send it at {{time}}.",
+    "checking": "Checking with the computer. This phone will not send it meanwhile.",
+    "uncertain": "The computer could not confirm whether it was sent. Check the Sent folder.",
+    "computerFailed": "The computer could not send it.",
+    "sent": "The computer already sent it.",
+    "sending": "The computer is sending it now.",
+    "refused": "The computer did not take it: {{reason}}",
+    "failed": "The scheduled mail could not be updated.",
+    "takeBack": "Keep it on this phone",
+    "remove": "Remove from list",
+    "copy": "Copy to a new draft",
+    "copyWarning": "The computer may still send the original. Sending the copy can deliver the mail twice.",
+    "copied": "Saved as a new draft."
   }
 }

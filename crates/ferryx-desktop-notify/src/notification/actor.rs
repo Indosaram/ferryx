@@ -5,7 +5,7 @@
 //! diagnostics snapshots, and daemon presence synchronization flow through this
 //! actor.
 
-use super::activation::NotificationActivations;
+use super::activation::{NotificationActivation, NotificationActivations};
 use super::audio::NotificationAudioPlayer;
 use super::macos_dock;
 use super::model::{
@@ -18,20 +18,21 @@ use super::settings_store;
 use ferryx_agent_control_proto::{AgentControlOp, AgentControlState};
 use ferryx_daemon_client::daemon::client::{DaemonClient, RegisteredLifecycle};
 use ferryx_daemon_client::daemon::protocol::{
-    AgentAttentionDeltaPayload, AgentOutcome, DaemonRemoteEvent, DaemonRequest,
+    AgentAttentionDeltaPayload, AgentOutcome, DaemonRemoteEvent, DaemonRequest, DaemonResponse,
     DesktopPresenceUpdate,
 };
 use ferryx_foundation::blocking::run_blocking;
+use ferryx_hub_proto::supervisor::panel_contract::SessionRef;
 use ferryx_notify::{
     AttentionAction, AttentionInput, AttentionKey, AttentionKind, AttentionSnapshot,
-    AttentionStatus, BannerContent, DiagnosticEvent, KernelEffect, NavigationTarget,
+    AttentionStatus, BannerContent, DiagnosticEvent, InitialTriage, KernelEffect, NavigationTarget,
     NotificationDiagnostics, NotificationSettings, PromptAction, SystemNoticeKind,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -50,6 +51,9 @@ pub trait NotificationWindowRouter<R: Runtime>: Send + Sync + 'static {
         target: NavigationTarget,
         pane_session_id: Option<&str>,
     ) -> Option<String>;
+
+    /// Every pane session id some desktop window owns or views.
+    fn list_session_ids(&self, app: &AppHandle<R>) -> Vec<String>;
 }
 
 /// No-op window router used when no desktop window registry is wired.
@@ -64,6 +68,10 @@ impl<R: Runtime> NotificationWindowRouter<R> for NoopNotificationWindowRouter {
         _pane_session_id: Option<&str>,
     ) -> Option<String> {
         None
+    }
+
+    fn list_session_ids(&self, _app: &AppHandle<R>) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -85,13 +93,17 @@ impl<R: Runtime> RemotePresenceHook<R> for NoopRemotePresenceHook {
 /// subsequent `terminal_bell` or `desktop_notification` events carry labels.
 #[derive(Debug, Clone, Default)]
 struct CachedSessionMeta {
-    host_id: String,
     agent: Option<String>,
     workspace_id: Option<String>,
     title: Option<String>,
     /// The paired host that runs this session reports its state here itself.
     reported_by_owner: bool,
+    /// Session is currently owned by the supervisor (suppress owner alerts).
+    supervisor_owned: bool,
 }
+
+/// Maximum queued events held per paired proxy while its owner lookup is in flight.
+const MAX_PENDING_PAIRED_EVENTS: usize = 64;
 
 /// How long an alert waits for the daemon to name the session behind a paired pane's proxy id.
 const PAIRED_OWNER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -133,17 +145,34 @@ enum ActorCmd {
         body: String,
         sound: Option<NotificationSound>,
     },
+    SubmitSystemNoticeChecked {
+        kind: SystemNoticeKind,
+        id: String,
+        title: String,
+        body: String,
+        target: Option<NavigationTarget>,
+        reply: oneshot::Sender<bool>,
+    },
     SyncBrowserApprovals(Vec<BrowserApprovalAlert>),
-    HandleOsClick(NavigationTarget),
+    HandleOsClick(NotificationActivation),
     IngestRemoteEvent(DaemonRemoteEvent),
+    PairedOwnerResolved {
+        proxy_id: String,
+        owner: Option<PairedOwner>,
+    },
     IngestPanelFallback(serde_json::Value),
     ResyncPresence {
         reply: Option<oneshot::Sender<bool>>,
     },
+    PermissionSummaryRefreshed(String),
     ProbeDelivery {
         send_test: bool,
         sound: NotificationSound,
         reply: oneshot::Sender<NotificationProbeResult>,
+    },
+    ProbeCompleted {
+        permission_summary: String,
+        event: Option<DiagnosticEvent>,
     },
 }
 
@@ -215,6 +244,7 @@ impl DesktopNotificationActor {
             .unwrap_or_default();
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let self_weak_tx = tx.downgrade();
         let audio = Arc::new(NotificationAudioPlayer::new());
         let audio_for_loop = Arc::clone(&audio);
 
@@ -224,6 +254,7 @@ impl DesktopNotificationActor {
         let spawn_actor = move || {
             tauri::async_runtime::spawn(run_actor_loop(
                 rx,
+                self_weak_tx,
                 app,
                 daemon_client,
                 activations,
@@ -426,8 +457,47 @@ impl DesktopNotificationActor {
         });
     }
 
-    pub fn handle_os_click(&self, target: NavigationTarget) {
-        let _ = self.tx.send(ActorCmd::HandleOsClick(target));
+    /// Submits a system notice and resolves to `true` only when the actor accepted
+    /// and emitted a desktop banner (returning `false` when disabled, privacy-silenced,
+    /// or otherwise suppressed).
+    pub async fn submit_system_notice_checked(
+        &self,
+        kind: SystemNoticeKind,
+        id: String,
+        title: String,
+        body: String,
+        target: Option<NavigationTarget>,
+    ) -> bool {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ActorCmd::SubmitSystemNoticeChecked {
+                kind,
+                id,
+                title,
+                body,
+                target,
+                reply,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Withdraws a previously submitted system notice (e.g. when a remote microphone guest stops talking).
+    pub fn remove_system_notice(&self, kind: SystemNoticeKind, id: String) {
+        let _ = self.tx.send(ActorCmd::ApplyInput {
+            input: AttentionInput::RemoveItem {
+                key: AttentionKey::System { kind, id },
+            },
+            reply: None,
+        });
+    }
+
+    pub fn handle_os_click(&self, activation: impl Into<NotificationActivation>) {
+        let _ = self.tx.send(ActorCmd::HandleOsClick(activation.into()));
     }
 
     pub fn ingest_remote_event(&self, event: DaemonRemoteEvent) {
@@ -510,15 +580,51 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn monotonic_wall_now_ms(last_now_ms: &mut u64) -> u64 {
-    let now = unix_now_ms().max(*last_now_ms);
-    *last_now_ms = now;
-    now
+/// Wall-clock timestamp anchored to a monotonic [`Instant`] so backward NTP steps
+/// never freeze settle/snooze timers or spin wakeups.
+struct MonotonicWallClock {
+    base_wall_ms: u64,
+    base_instant: Instant,
+}
+
+impl MonotonicWallClock {
+    fn new() -> Self {
+        Self::from_anchor(unix_now_ms(), Instant::now())
+    }
+
+    fn from_anchor(base_wall_ms: u64, base_instant: Instant) -> Self {
+        Self {
+            base_wall_ms,
+            base_instant,
+        }
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        self.sample(unix_now_ms(), Instant::now())
+    }
+
+    fn sample(&mut self, wall_ms: u64, instant: Instant) -> u64 {
+        let elapsed_ms = u64::try_from(
+            instant
+                .saturating_duration_since(self.base_instant)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let mono = self.base_wall_ms.saturating_add(elapsed_ms);
+        if wall_ms >= mono {
+            self.base_wall_ms = wall_ms;
+            self.base_instant = instant;
+            wall_ms
+        } else {
+            mono
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_actor_loop<R, W, P>(
     mut rx: mpsc::UnboundedReceiver<ActorCmd>,
+    self_weak_tx: mpsc::WeakUnboundedSender<ActorCmd>,
     app: AppHandle<R>,
     daemon_client: Option<Arc<DaemonClient<RegisteredLifecycle>>>,
     activations: Arc<NotificationActivations>,
@@ -535,11 +641,13 @@ async fn run_actor_loop<R, W, P>(
     W: NotificationWindowRouter<R>,
     P: RemotePresenceHook<R>,
 {
-    let mut last_now_ms = unix_now_ms();
+    let mut clock = MonotonicWallClock::new();
 
     let mut kernel = ferryx_notify::AttentionKernel::new(initial_settings);
-    let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
+    let mut session_meta: HashMap<(String, String), CachedSessionMeta> = HashMap::new();
     let mut paired_owners: HashMap<String, PairedOwner> = HashMap::new();
+    let mut in_flight_paired_lookups: HashSet<String> = HashSet::new();
+    let mut pending_paired_events: HashMap<String, Vec<DaemonRemoteEvent>> = HashMap::new();
     let mut active_browser_approvals: HashSet<String> = HashSet::new();
     let mut active_vault_approvals: HashSet<String> = HashSet::new();
     let mut next_deadline_ms: Option<u64> = None;
@@ -726,11 +834,23 @@ async fn run_actor_loop<R, W, P>(
         });
     }
 
-    // Emit initial snapshot / diagnostics cleanly (without blocking the async Tokio worker).
-    let initial_perm_status = run_blocking(|| Ok(query_fresh_permission_status()))
-        .await
-        .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
-    let mut cached_perm_summary = format_permission_summary(&initial_perm_status);
+    // Emit initial snapshot / diagnostics cleanly and refresh OS permission status off-loop
+    // so slow usernoted/D-Bus/WinRT calls never stall actor startup or message handling.
+    let mut cached_perm_summary =
+        format_permission_summary(&NotificationPermissionStatusFallback::status());
+    {
+        let weak_tx = self_weak_tx.clone();
+        tauri::async_runtime::spawn(async move {
+            let status = run_blocking(|| Ok(query_fresh_permission_status()))
+                .await
+                .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
+            if let Some(tx) = weak_tx.upgrade() {
+                let _ = tx.send(ActorCmd::PermissionSummaryRefreshed(
+                    format_permission_summary(&status),
+                ));
+            }
+        });
+    }
 
     let enqueue_diag = |kernel: &ferryx_notify::AttentionKernel,
                         perm_summary: &str,
@@ -742,7 +862,7 @@ async fn run_actor_loop<R, W, P>(
     enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
 
     loop {
-        let loop_now = monotonic_wall_now_ms(&mut last_now_ms);
+        let loop_now = clock.now_ms();
         let sleep_fut = async {
             if let Some(wake_ms) = next_deadline_ms {
                 let wait = Duration::from_millis(wake_ms.saturating_sub(loop_now))
@@ -755,12 +875,13 @@ async fn run_actor_loop<R, W, P>(
 
         let mut effects_to_run: Vec<KernelEffect> = Vec::new();
         let mut reply_after: Option<oneshot::Sender<()>> = None;
+        let mut reply_bool_after: Option<(oneshot::Sender<bool>, bool)> = None;
 
         tokio::select! {
             biased;
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                let t = monotonic_wall_now_ms(&mut last_now_ms);
+                let t = clock.now_ms();
                 match cmd {
                     ActorCmd::GetSnapshot(reply) => {
                         let _ = reply.send(kernel.snapshot());
@@ -787,18 +908,31 @@ async fn run_actor_loop<R, W, P>(
                         let _ = reply.send(Ok(normalized));
                     }
                     ActorCmd::GetDiagnostics(reply) => {
-                        let status = run_blocking(|| Ok(query_fresh_permission_status()))
-                            .await
-                            .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
-                        cached_perm_summary = format_permission_summary(&status);
-                        let diag = build_diagnostics(
+                        let mut diag = build_diagnostics(
                             &kernel,
                             bundle_or_aumid.clone(),
                             cached_perm_summary.clone(),
                         );
-                        *diag_pending.lock() = Some(diag.clone());
-                        diag_notify.notify_one();
-                        let _ = reply.send(diag);
+                        let diag_pending = Arc::clone(&diag_pending);
+                        let diag_notify = Arc::clone(&diag_notify);
+                        let weak_tx = self_weak_tx.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let status = run_blocking(|| Ok(query_fresh_permission_status()))
+                                .await
+                                .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
+                            let summary = format_permission_summary(&status);
+                            diag.permission_summary = summary.clone();
+                            if let Some(tx) = weak_tx.upgrade() {
+                                let _ = tx.send(ActorCmd::PermissionSummaryRefreshed(summary));
+                            }
+                            *diag_pending.lock() = Some(diag.clone());
+                            diag_notify.notify_one();
+                            let _ = reply.send(diag);
+                        });
+                    }
+                    ActorCmd::PermissionSummaryRefreshed(summary) => {
+                        cached_perm_summary = summary;
+                        enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
                     }
                     ActorCmd::ApplyInput { mut input, reply } => {
                         if let AttentionInput::Observe {
@@ -871,6 +1005,31 @@ async fn run_actor_loop<R, W, P>(
                             effects_to_run = eff;
                         }
                     }
+                    ActorCmd::SubmitSystemNoticeChecked {
+                        kind,
+                        id,
+                        title,
+                        body,
+                        target,
+                        reply,
+                    } => {
+                        let key = AttentionKey::System { kind, id };
+                        effects_to_run = kernel.apply(
+                            AttentionInput::LocalSubmit {
+                                key: key.clone(),
+                                kind: AttentionKind::System,
+                                title,
+                                body,
+                                episode_id: None,
+                                target,
+                            },
+                            t,
+                        );
+                        let emitted = effects_to_run.iter().any(|e| {
+                            matches!(e, KernelEffect::ShowDesktopBanner { key: k, .. } if k == &key)
+                        });
+                        reply_bool_after = Some((reply, emitted));
+                    }
                     ActorCmd::SyncBrowserApprovals(pending) => {
                         let mut current_ids = HashSet::new();
                         for approval in pending {
@@ -910,19 +1069,95 @@ async fn run_actor_loop<R, W, P>(
                         }
                         active_browser_approvals = current_ids;
                     }
-                    ActorCmd::HandleOsClick(target) => {
-                        if let Some(key) = attention_key_for_navigation(&target, &kernel) {
+                    ActorCmd::HandleOsClick(activation) => {
+                        let ack_key = activation
+                            .attention_key
+                            .or_else(|| attention_key_for_navigation(&activation.target, &kernel));
+                        if let Some(key) = ack_key {
                             effects_to_run = kernel.apply(
                                 AttentionInput::Action(AttentionAction::Acknowledge { key }),
                                 t,
                             );
                         }
-                        let pane_session_id = proxy_id_of(&paired_owners, &target);
-                        window_router.dispatch_attention_navigation(
-                            &app,
-                            target,
-                            pane_session_id,
-                        );
+                        let pane_session_id =
+                            proxy_id_of(&paired_owners, &activation.target).map(str::to_string);
+                        if pane_session_id.is_some() {
+                            window_router.dispatch_attention_navigation(
+                                &app,
+                                activation.target,
+                                pane_session_id.as_deref(),
+                            );
+                        } else if let Some((target_host, target_sid)) =
+                            target_host_and_session(&activation.target)
+                                .filter(|(host, _)| host != "local")
+                        {
+                            let candidates: Vec<String> = window_router
+                                .list_session_ids(&app)
+                                .into_iter()
+                                .filter(|sid| {
+                                    ferryx_terminal_runtime::paired_runtime::Runtime::owns(sid)
+                                        && !paired_owners.contains_key(sid)
+                                })
+                                .collect();
+                            if let (Some(client), false) =
+                                (daemon_client.as_ref().map(Arc::clone), candidates.is_empty())
+                            {
+                                let nav_app = app.clone();
+                                let nav_router = Arc::clone(&window_router);
+                                let weak_tx = self_weak_tx.clone();
+                                let target = activation.target;
+                                tauri::async_runtime::spawn(async move {
+                                    let mut set = tokio::task::JoinSet::new();
+                                    for proxy_id in candidates {
+                                        let client = Arc::clone(&client);
+                                        set.spawn(async move {
+                                            let owner =
+                                                lookup_paired_owner(&client, &proxy_id).await;
+                                            (proxy_id, owner)
+                                        });
+                                    }
+                                    let mut dispatched = false;
+                                    while let Some(Ok((proxy_id, owner))) = set.join_next().await {
+                                        if let Some(resolved) = owner {
+                                            if let Some(tx) = weak_tx.upgrade() {
+                                                let _ = tx.send(ActorCmd::PairedOwnerResolved {
+                                                    proxy_id: proxy_id.clone(),
+                                                    owner: Some(resolved.clone()),
+                                                });
+                                            }
+                                            if !dispatched
+                                                && resolved.host_id == target_host
+                                                && resolved.session_id == target_sid
+                                            {
+                                                nav_router.dispatch_attention_navigation(
+                                                    &nav_app,
+                                                    target.clone(),
+                                                    Some(proxy_id.as_str()),
+                                                );
+                                                dispatched = true;
+                                            }
+                                        }
+                                    }
+                                    if !dispatched {
+                                        nav_router.dispatch_attention_navigation(
+                                            &nav_app, target, None,
+                                        );
+                                    }
+                                });
+                            } else {
+                                window_router.dispatch_attention_navigation(
+                                    &app,
+                                    activation.target,
+                                    None,
+                                );
+                            }
+                        } else {
+                            window_router.dispatch_attention_navigation(
+                                &app,
+                                activation.target,
+                                None,
+                            );
+                        }
                     }
                     ActorCmd::IngestRemoteEvent(event)
                         if event.event == ferryx_daemon_client::vault::approvals::VAULT_APPROVALS_EVENT =>
@@ -935,27 +1170,97 @@ async fn run_actor_loop<R, W, P>(
                         );
                     }
                     ActorCmd::IngestRemoteEvent(event) => {
-                        let owner = resolve_paired_owner(
-                            daemon_client.as_deref(),
-                            &mut paired_owners,
-                            &event,
-                        )
-                        .await;
-                        effects_to_run = match owner {
-                            Some(owner) => ingest_paired_pane_event(
+                        let proxy_id = event
+                            .payload
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .filter(|sid| ferryx_terminal_runtime::paired_runtime::Runtime::owns(sid))
+                            .map(str::to_string);
+                        if let Some(proxy_id) = proxy_id {
+                            if let Some(owner) = paired_owners.get(&proxy_id).cloned() {
+                                effects_to_run = ingest_paired_pane_event(
+                                    &mut kernel,
+                                    &mut session_meta,
+                                    event,
+                                    &owner,
+                                    t,
+                                );
+                            } else if let Some(client) = daemon_client.as_ref().map(Arc::clone) {
+                                let queue =
+                                    pending_paired_events.entry(proxy_id.clone()).or_default();
+                                if queue.len() < MAX_PENDING_PAIRED_EVENTS {
+                                    queue.push(event);
+                                }
+                                if in_flight_paired_lookups.insert(proxy_id.clone()) {
+                                    let weak_tx = self_weak_tx.clone();
+                                    let lookup_proxy_id = proxy_id.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let owner =
+                                            lookup_paired_owner(&client, &lookup_proxy_id).await;
+                                        if let Some(tx) = weak_tx.upgrade() {
+                                            let _ = tx.send(ActorCmd::PairedOwnerResolved {
+                                                proxy_id: lookup_proxy_id,
+                                                owner,
+                                            });
+                                        }
+                                    });
+                                }
+                            } else {
+                                effects_to_run = ingest_daemon_event(
+                                    &mut kernel,
+                                    &mut session_meta,
+                                    "local",
+                                    event,
+                                    t,
+                                );
+                            }
+                        } else {
+                            effects_to_run = ingest_daemon_event(
                                 &mut kernel,
                                 &mut session_meta,
-                                event,
-                                &owner,
-                                t,
-                            ),
-                            None => ingest_daemon_event(
-                                &mut kernel,
-                                &mut session_meta,
+                                "local",
                                 event,
                                 t,
-                            ),
-                        };
+                            );
+                        }
+                    }
+                    ActorCmd::PairedOwnerResolved { proxy_id, owner } => {
+                        in_flight_paired_lookups.remove(&proxy_id);
+                        let queued = pending_paired_events.remove(&proxy_id).unwrap_or_default();
+                        if let Some(owner) = owner {
+                            paired_owners.insert(proxy_id.clone(), owner.clone());
+                            // Immediately clean up any transient fallback item/badge filed under
+                            // `local:daemon-session:*` while the paired owner was unknown.
+                            session_meta.remove(&("local".to_string(), proxy_id.clone()));
+                            effects_to_run.extend(kernel.apply(
+                                AttentionInput::RemoveItem {
+                                    key: AttentionKey::Session {
+                                        host_id: "local".to_string(),
+                                        backend_session_id: proxy_id,
+                                    },
+                                },
+                                t,
+                            ));
+                            for queued_event in queued {
+                                effects_to_run.extend(ingest_paired_pane_event(
+                                    &mut kernel,
+                                    &mut session_meta,
+                                    queued_event,
+                                    &owner,
+                                    t,
+                                ));
+                            }
+                        } else {
+                            for queued_event in queued {
+                                effects_to_run.extend(ingest_daemon_event(
+                                    &mut kernel,
+                                    &mut session_meta,
+                                    "local",
+                                    queued_event,
+                                    t,
+                                ));
+                            }
+                        }
                     }
                     ActorCmd::IngestPanelFallback(panel) => {
                         effects_to_run = ingest_panel_snapshot(
@@ -983,82 +1288,115 @@ async fn run_actor_loop<R, W, P>(
                         }
                     }
                     ActorCmd::ProbeDelivery { send_test, sound, reply } => {
-                        let status = run_blocking(|| Ok(query_fresh_permission_status()))
-                            .await
-                            .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
-                        cached_perm_summary = format_permission_summary(&status);
-                        let probe = if !status.supported {
-                            NotificationProbeResult {
-                                outcome: NotificationProbeOutcome::Unsupported,
-                                status,
-                                test_submitted: false,
-                            }
-                        } else if status.is_blocked() {
-                            NotificationProbeResult {
-                                outcome: NotificationProbeOutcome::BlockedBySystem,
-                                status,
-                                test_submitted: false,
-                            }
-                        } else if status.needs_permission_request() {
-                            NotificationProbeResult {
-                                outcome: NotificationProbeOutcome::PermissionRequired,
-                                status,
-                                test_submitted: false,
-                            }
-                        } else if !send_test {
-                            NotificationProbeResult {
-                                outcome: NotificationProbeOutcome::Ready,
-                                status,
-                                test_submitted: false,
-                            }
-                        } else {
-                            let probe_id = format!("test-{t}");
-                            let key = AttentionKey::System {
-                                kind: SystemNoticeKind::TestProbe,
-                                id: probe_id,
+                        let probe_id = format!("test-{t}");
+                        let submit_app_id = app_id.clone();
+                        let submit_acts = Arc::clone(&activations);
+                        let weak_tx = self_weak_tx.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let status = run_blocking(|| Ok(query_fresh_permission_status()))
+                                .await
+                                .unwrap_or_else(|_| NotificationPermissionStatusFallback::status());
+                            let permission_summary = format_permission_summary(&status);
+                            let (probe, event) = if !status.supported {
+                                (
+                                    NotificationProbeResult {
+                                        outcome: NotificationProbeOutcome::Unsupported,
+                                        status,
+                                        test_submitted: false,
+                                    },
+                                    None,
+                                )
+                            } else if status.is_blocked() {
+                                (
+                                    NotificationProbeResult {
+                                        outcome: NotificationProbeOutcome::BlockedBySystem,
+                                        status,
+                                        test_submitted: false,
+                                    },
+                                    None,
+                                )
+                            } else if status.needs_permission_request() {
+                                (
+                                    NotificationProbeResult {
+                                        outcome: NotificationProbeOutcome::PermissionRequired,
+                                        status,
+                                        test_submitted: false,
+                                    },
+                                    None,
+                                )
+                            } else if !send_test {
+                                (
+                                    NotificationProbeResult {
+                                        outcome: NotificationProbeOutcome::Ready,
+                                        status,
+                                        test_submitted: false,
+                                    },
+                                    None,
+                                )
+                            } else {
+                                let key = AttentionKey::System {
+                                    kind: SystemNoticeKind::TestProbe,
+                                    id: probe_id,
+                                };
+                                let content = NotificationContent::from_banner(
+                                    &key,
+                                    &BannerContent {
+                                        title: "Ferryx notifications are working".to_string(),
+                                        body: "Test notification".to_string(),
+                                        target: None,
+                                        prompt_action: None,
+                                    },
+                                    true,
+                                    sound == NotificationSound::System,
+                                );
+                                let submitted = run_blocking(move || {
+                                    submit_os_banner(&content, &submit_app_id, submit_acts)
+                                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+                                })
+                                .await
+                                .is_ok();
+                                let event = DiagnosticEvent {
+                                    timestamp_ms: t,
+                                    kind: "probe_delivery".to_string(),
+                                    key: Some(key),
+                                    outcome: if submitted {
+                                        "submitted".to_string()
+                                    } else {
+                                        "failed".to_string()
+                                    },
+                                    detail: None,
+                                };
+                                (
+                                    NotificationProbeResult {
+                                        outcome: if submitted {
+                                            NotificationProbeOutcome::Submitted
+                                        } else {
+                                            NotificationProbeOutcome::Failed
+                                        },
+                                        status,
+                                        test_submitted: submitted,
+                                    },
+                                    Some(event),
+                                )
                             };
-                            let content = NotificationContent::from_banner(
-                                &key,
-                                &BannerContent {
-                                    title: "Ferryx notifications are working".to_string(),
-                                    body: "Test notification".to_string(),
-                                    target: None,
-                                    prompt_action: None,
-                                },
-                                true,
-                                sound == NotificationSound::System,
-                            );
-                            let submit_app_id = app_id.clone();
-                            let submit_acts = Arc::clone(&activations);
-                            let submitted = run_blocking(move || {
-                                submit_os_banner(&content, &submit_app_id, submit_acts)
-                                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
-                            })
-                            .await
-                            .is_ok();
-                            kernel.diagnostics.push_event(DiagnosticEvent {
-                                timestamp_ms: t,
-                                kind: "probe_delivery".to_string(),
-                                key: Some(key),
-                                outcome: if submitted {
-                                    "submitted".to_string()
-                                } else {
-                                    "failed".to_string()
-                                },
-                                detail: None,
-                            });
-                            NotificationProbeResult {
-                                outcome: if submitted {
-                                    NotificationProbeOutcome::Submitted
-                                } else {
-                                    NotificationProbeOutcome::Failed
-                                },
-                                status,
-                                test_submitted: submitted,
+                            if let Some(tx) = weak_tx.upgrade() {
+                                let _ = tx.send(ActorCmd::ProbeCompleted {
+                                    permission_summary,
+                                    event,
+                                });
                             }
-                        };
+                            let _ = reply.send(probe);
+                        });
+                    }
+                    ActorCmd::ProbeCompleted {
+                        permission_summary,
+                        event,
+                    } => {
+                        cached_perm_summary = permission_summary;
+                        if let Some(event) = event {
+                            kernel.diagnostics.push_event(event);
+                        }
                         enqueue_diag(&kernel, &cached_perm_summary, &bundle_or_aumid);
-                        let _ = reply.send(probe);
                     }
                 }
             }
@@ -1066,7 +1404,7 @@ async fn run_actor_loop<R, W, P>(
                 next_deadline_ms = None;
                 effects_to_run = kernel.apply(
                     AttentionInput::Tick,
-                    monotonic_wall_now_ms(&mut last_now_ms),
+                    clock.now_ms(),
                 );
             }
         }
@@ -1206,6 +1544,9 @@ async fn run_actor_loop<R, W, P>(
         if let Some(reply) = reply_after {
             let _ = reply.send(());
         }
+        if let Some((reply, value)) = reply_bool_after {
+            let _ = reply.send(value);
+        }
     }
 }
 
@@ -1301,6 +1642,31 @@ fn session_ref_from_stable_id(stable_id: &str) -> Option<String> {
     (!sid.is_empty()).then(|| format!("{host}:{sid}"))
 }
 
+fn normalize_host_id(raw_host: &str) -> String {
+    let local_host = ferryx_foundation::constants::reference_host_id();
+    if raw_host == local_host {
+        "local".to_string()
+    } else {
+        raw_host.to_string()
+    }
+}
+
+fn split_session_ref(session_ref: &str) -> (String, String) {
+    if let Ok(parsed) = SessionRef::parse(session_ref) {
+        (
+            parsed.host_id().to_string(),
+            parsed.backend_session_id().to_string(),
+        )
+    } else {
+        ("local".to_string(), session_ref.to_string())
+    }
+}
+
+fn split_session_ref_normalized(session_ref: &str) -> (String, String) {
+    let (raw_host, backend_session_id) = split_session_ref(session_ref);
+    (normalize_host_id(&raw_host), backend_session_id)
+}
+
 fn attention_key_for_navigation(
     target: &NavigationTarget,
     kernel: &ferryx_notify::AttentionKernel,
@@ -1330,13 +1696,20 @@ fn attention_key_for_navigation(
             thread_id: thread_id.clone(),
         }),
         NavigationTarget::SupervisorDecision { session_ref, .. } => {
-            if let Some((host, sid)) = session_ref.split_once(':') {
-                let key = AttentionKey::Session {
-                    host_id: host.to_string(),
-                    backend_session_id: sid.to_string(),
+            if let Ok(parsed) = SessionRef::parse(session_ref) {
+                let normalized_key = AttentionKey::Session {
+                    host_id: normalize_host_id(parsed.host_id()),
+                    backend_session_id: parsed.backend_session_id().to_string(),
                 };
-                if kernel.items.contains_key(&key) {
-                    return Some(key);
+                if kernel.items.contains_key(&normalized_key) {
+                    return Some(normalized_key);
+                }
+                let raw_key = AttentionKey::Session {
+                    host_id: parsed.host_id().to_string(),
+                    backend_session_id: parsed.backend_session_id().to_string(),
+                };
+                if kernel.items.contains_key(&raw_key) {
+                    return Some(raw_key);
                 }
             }
             None
@@ -1414,10 +1787,7 @@ async fn forward_prompt_response(
     episode_id: &str,
     choice: &str,
 ) {
-    let (host_id, session_id) = match session_ref.split_once(':') {
-        Some((h, s)) => (h.to_string(), s.to_string()),
-        None => ("local".to_string(), session_ref.to_string()),
-    };
+    let (host_id, session_id) = split_session_ref(session_ref);
     let local_host = ferryx_foundation::constants::reference_host_id();
     let remote_host = (host_id != "local" && host_id != local_host).then_some(host_id);
 
@@ -1453,6 +1823,84 @@ async fn forward_prompt_response(
             .acknowledge_agent_outcome_episode(&session_id, Some(episode_id.to_string()))
             .await;
     } else {
+        if let Ok(DaemonResponse::AgentControlOk { result }) = client
+            .send_request(DaemonRequest::AgentControl {
+                request: AgentControlOp::Read {
+                    session_id: session_id.clone(),
+                },
+                host_id: remote_host.clone(),
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            })
+            .await
+        {
+            let session = result.get("session");
+            let pending = session
+                .and_then(|s| s.get("pending"))
+                .filter(|v| !v.is_null());
+            let prompt_id = pending
+                .and_then(|p| p.get("id").or_else(|| p.get("promptId")))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty());
+            let screen_revision = session
+                .and_then(|s| s.get("screenRevision").and_then(serde_json::Value::as_str))
+                .or_else(|| {
+                    session.and_then(|s| {
+                        s.pointer("/screen/revision")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                })
+                .or_else(|| {
+                    pending
+                        .and_then(|p| p.get("screenRevision").and_then(serde_json::Value::as_str))
+                })
+                .filter(|s| !s.is_empty());
+
+            if let (Some(prompt_id), Some(screen_revision)) = (prompt_id, screen_revision) {
+                let option_index = pending
+                    .and_then(|p| p.get("options"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|opts| {
+                        opts.iter().enumerate().find_map(|(idx, opt)| {
+                            let label = opt
+                                .as_str()
+                                .or_else(|| opt.get("label").and_then(serde_json::Value::as_str));
+                            let key = opt.get("key").and_then(serde_json::Value::as_str);
+                            let matches = label.is_some_and(|l| l.eq_ignore_ascii_case(choice))
+                                || key.is_some_and(|k| k == choice)
+                                || idx.to_string() == choice;
+                            matches.then_some(idx as u32)
+                        })
+                    });
+                let answer = if let Some(idx) = option_index {
+                    ferryx_remote_chat::types::ReferencePromptAnswer {
+                        option_index: Some(idx),
+                        ..Default::default()
+                    }
+                } else {
+                    ferryx_remote_chat::types::ReferencePromptAnswer {
+                        custom_text: Some(choice.to_string()),
+                        ..Default::default()
+                    }
+                };
+                let _ = client
+                    .send_request(DaemonRequest::AgentControl {
+                        request: AgentControlOp::Answer {
+                            session_id: session_id.clone(),
+                            prompt_id: prompt_id.to_string(),
+                            screen_revision: screen_revision.to_string(),
+                            answer,
+                            request_id: Some(uuid::Uuid::new_v4().to_string()),
+                        },
+                        host_id: remote_host.clone(),
+                        supervisor_fence: None,
+                        supervisor_account: None,
+                        supervisor_id: None,
+                    })
+                    .await;
+            }
+        }
         let _ = client
             .send_request(DaemonRequest::AgentControl {
                 request: AgentControlOp::Acknowledge {
@@ -1468,21 +1916,13 @@ async fn forward_prompt_response(
     }
 }
 
-/// Names the owner's session when `event` is about a paired pane's proxy. A proxy id is a hash of
-/// its target, so an answer is kept for good.
-async fn resolve_paired_owner(
-    daemon_client: Option<&DaemonClient<RegisteredLifecycle>>,
-    known: &mut HashMap<String, PairedOwner>,
-    event: &DaemonRemoteEvent,
+/// Queries the daemon (bounded by [`PAIRED_OWNER_TIMEOUT`]) for the remote owner session behind
+/// a paired pane's proxy id (`daemon-session:<hash>`). Runs off `run_actor_loop`.
+async fn lookup_paired_owner(
+    daemon_client: &DaemonClient<RegisteredLifecycle>,
+    proxy_id: &str,
 ) -> Option<PairedOwner> {
-    let proxy_id = event.payload.get("sessionId")?.as_str()?;
-    if !ferryx_terminal_runtime::paired_runtime::Runtime::owns(proxy_id) {
-        return None;
-    }
-    if let Some(owner) = known.get(proxy_id) {
-        return Some(owner.clone());
-    }
-    let lookup = daemon_client?.paired_terminal_descriptor(proxy_id.to_string());
+    let lookup = daemon_client.paired_terminal_descriptor(proxy_id.to_string());
     let descriptor = match tokio::time::timeout(PAIRED_OWNER_TIMEOUT, lookup).await {
         Ok(Ok(descriptor)) => descriptor?,
         Ok(Err(error)) => {
@@ -1494,12 +1934,28 @@ async fn resolve_paired_owner(
             return None;
         }
     };
-    let owner = PairedOwner {
+    Some(PairedOwner {
         host_id: descriptor.host_id,
         session_id: descriptor.target.session_id,
-    };
-    known.insert(proxy_id.to_string(), owner.clone());
-    Some(owner)
+    })
+}
+
+fn target_host_and_session(target: &NavigationTarget) -> Option<(String, String)> {
+    match target {
+        NavigationTarget::Session {
+            host_id,
+            backend_session_id,
+            ..
+        } => Some((normalize_host_id(host_id), backend_session_id.clone())),
+        NavigationTarget::SupervisorDecision { session_ref, .. } => {
+            let parsed = SessionRef::parse(session_ref).ok()?;
+            Some((
+                normalize_host_id(parsed.host_id()),
+                parsed.backend_session_id().to_string(),
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// The proxy id the windows know the pane of `target` by, when a paired host runs it.
@@ -1507,17 +1963,10 @@ fn proxy_id_of<'a>(
     known: &'a HashMap<String, PairedOwner>,
     target: &NavigationTarget,
 ) -> Option<&'a str> {
-    let NavigationTarget::Session {
-        host_id,
-        backend_session_id,
-        ..
-    } = target
-    else {
-        return None;
-    };
+    let (host_id, backend_session_id) = target_host_and_session(target)?;
     known
         .iter()
-        .find(|(_, owner)| owner.host_id == *host_id && owner.session_id == *backend_session_id)
+        .find(|(_, owner)| owner.host_id == host_id && owner.session_id == backend_session_id)
         .map(|(proxy_id, _)| proxy_id.as_str())
 }
 
@@ -1525,33 +1974,41 @@ fn proxy_id_of<'a>(
 /// item. Agent state the owner reports itself wins over what this daemon reads from the output.
 fn ingest_paired_pane_event(
     kernel: &mut ferryx_notify::AttentionKernel,
-    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
     mut event: DaemonRemoteEvent,
     owner: &PairedOwner,
     now_ms: u64,
 ) -> Vec<KernelEffect> {
-    let meta = session_meta.entry(owner.session_id.clone()).or_default();
-    meta.host_id.clone_from(&owner.host_id);
-    if meta.reported_by_owner {
+    let meta_key = (owner.host_id.clone(), owner.session_id.clone());
+    let reported_by_owner = session_meta.entry(meta_key).or_default().reported_by_owner;
+
+    if event.event == ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED {
         let key = AttentionKey::Session {
             host_id: owner.host_id.clone(),
             backend_session_id: owner.session_id.clone(),
         };
-        let from_owner = match event.event.as_str() {
-            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => true,
-            // Closing the pane here does not end the session there.
-            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => kernel
-                .items
-                .get(&key)
-                .is_none_or(|item| item.kind.is_agent()),
-            _ => false,
-        };
-        if from_owner {
+        let is_non_agent = kernel
+            .items
+            .get(&key)
+            .is_some_and(|item| !item.kind.is_agent());
+        if is_non_agent {
+            // Closing the local paired pane removes only its local Bell/OSC item while keeping
+            // `session_meta[(owner.host_id, owner.session_id)]` (including `reported_by_owner`)
+            // intact because the remote session itself stays alive.
+            return kernel.apply(AttentionInput::RemoveItem { key }, now_ms);
+        }
+        if reported_by_owner {
+            // Closing the pane here does not end the owner-reported session there.
             return Vec::new();
         }
+    } else if reported_by_owner
+        && event.event == ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+    {
+        return Vec::new();
     }
+
     event.payload["sessionId"] = serde_json::Value::String(owner.session_id.clone());
-    ingest_daemon_event(kernel, session_meta, event, now_ms)
+    ingest_daemon_event(kernel, session_meta, &owner.host_id, event, now_ms)
 }
 
 /// Shows one notice per pending vault approval and withdraws it once the request is answered.
@@ -1600,7 +2057,8 @@ fn sync_vault_approvals(
 
 fn ingest_daemon_event(
     kernel: &mut ferryx_notify::AttentionKernel,
-    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
+    host_id: &str,
     event: DaemonRemoteEvent,
     now_ms: u64,
 ) -> Vec<KernelEffect> {
@@ -1614,12 +2072,7 @@ fn ingest_daemon_event(
             else {
                 return Vec::new();
             };
-            let meta = session_meta.get(&session_id);
-            let host_id = meta
-                .map(|m| m.host_id.as_str())
-                .filter(|h| !h.is_empty())
-                .unwrap_or("local")
-                .to_string();
+            let meta = session_meta.get(&(host_id.to_string(), session_id.clone()));
             let workspace_label = meta.and_then(|m| m.workspace_id.clone());
             let terminal_title = meta.and_then(|m| m.title.clone());
             let body = match (&workspace_label, &terminal_title) {
@@ -1629,7 +2082,7 @@ fn ingest_daemon_event(
                 (None, None) => "A terminal rang the bell".to_string(),
             };
             let key = AttentionKey::Session {
-                host_id: host_id.clone(),
+                host_id: host_id.to_string(),
                 backend_session_id: session_id.clone(),
             };
             kernel.apply(
@@ -1637,12 +2090,12 @@ fn ingest_daemon_event(
                     key,
                     title: "Terminal needs attention".to_string(),
                     body: truncate_text(&sanitize_text(&body), MAX_BODY_LEN),
-                    workspace_label,
+                    workspace_label: workspace_label.clone(),
                     worktree_label: None,
                     target: Some(NavigationTarget::Session {
-                        host_id,
+                        host_id: host_id.to_string(),
                         backend_session_id: session_id,
-                        workspace_hint: meta.and_then(|m| m.workspace_id.clone()),
+                        workspace_hint: workspace_label,
                     }),
                 },
                 now_ms,
@@ -1667,14 +2120,9 @@ fn ingest_daemon_event(
                 .get("body")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let meta = session_meta.get(&session_id);
-            let host_id = meta
-                .map(|m| m.host_id.as_str())
-                .filter(|h| !h.is_empty())
-                .unwrap_or("local")
-                .to_string();
+            let meta = session_meta.get(&(host_id.to_string(), session_id.clone()));
             let key = AttentionKey::Session {
-                host_id: host_id.clone(),
+                host_id: host_id.to_string(),
                 backend_session_id: session_id.clone(),
             };
             kernel.apply(
@@ -1683,7 +2131,7 @@ fn ingest_daemon_event(
                     title: truncate_text(&sanitize_text(title), MAX_TITLE_LEN),
                     body: truncate_text(&sanitize_text(body), MAX_BODY_LEN),
                     target: Some(NavigationTarget::Session {
-                        host_id,
+                        host_id: host_id.to_string(),
                         backend_session_id: session_id,
                         workspace_hint: meta.and_then(|m| m.workspace_id.clone()),
                     }),
@@ -1692,27 +2140,29 @@ fn ingest_daemon_event(
             )
         }
         ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => {
+            let payload_supervisor_owned = event
+                .payload
+                .get("supervisorOwned")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let payload_turn_duration_ms = event
+                .payload
+                .get("turnDurationMs")
+                .and_then(serde_json::Value::as_u64);
             let Ok(delta) = serde_json::from_value::<AgentAttentionDeltaPayload>(event.payload)
             else {
                 return Vec::new();
             };
             let meta = session_meta
-                .entry(delta.session_id.clone())
-                .or_insert_with(|| CachedSessionMeta {
-                    host_id: "local".to_string(),
-                    ..Default::default()
-                });
+                .entry((host_id.to_string(), delta.session_id.clone()))
+                .or_default();
             if delta.agent.is_some() {
                 meta.agent = delta.agent.clone();
             }
-            let host_id = if meta.host_id.is_empty() {
-                "local".to_string()
-            } else {
-                meta.host_id.clone()
-            };
+            let supervisor_owned = payload_supervisor_owned || meta.supervisor_owned;
             let workspace_label = meta.workspace_id.clone();
 
-            let kind = if delta.read {
+            let kind = if delta.read || supervisor_owned {
                 None
             } else {
                 match delta.state {
@@ -1767,34 +2217,28 @@ fn ingest_daemon_event(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| fallback_body.to_string());
 
-            let turn_duration_ms = match (delta.state_since_ms, delta.completed_at_ms) {
-                (Some(since), Some(done)) if done >= since => Some((done - since) as u64),
-                _ => None,
-            };
+            let turn_duration_ms = payload_turn_duration_ms.or_else(|| {
+                match (delta.state_since_ms, delta.completed_at_ms) {
+                    (Some(since), Some(done)) if done >= since => Some((done - since) as u64),
+                    _ => None,
+                }
+            });
             let active_snooze = delta.snooze_until_ms.filter(|&u| u > now_ms);
+            let initial_triage = if let Some(until_ms) = active_snooze {
+                Some(InitialTriage::Snoozed { until_ms })
+            } else if delta.settled_at_ms.is_some() {
+                Some(InitialTriage::Settled)
+            } else {
+                None
+            };
             let key = AttentionKey::Session {
-                host_id: host_id.clone(),
+                host_id: host_id.to_string(),
                 backend_session_id: delta.session_id.clone(),
             };
-            if let Some(expected_kind) = kind {
-                if let Some(existing) = kernel.items.get(&key) {
-                    if existing.kind == expected_kind && existing.episode_id == delta.episode_id {
-                        if let Some(until) = active_snooze {
-                            if existing.status == (AttentionStatus::Snoozed { until_ms: until }) {
-                                return Vec::new();
-                            }
-                        } else if delta.settled_at_ms.is_some()
-                            && existing.status == AttentionStatus::Settled
-                        {
-                            return Vec::new();
-                        }
-                    }
-                }
-            }
-            let suppressed = delta.settled_at_ms.is_some() || active_snooze.is_some();
-            let mut effects = kernel.apply(
+            let suppressed = initial_triage.is_some();
+            kernel.apply(
                 AttentionInput::SessionState {
-                    key: key.clone(),
+                    key,
                     episode_id: delta.episode_id,
                     kind,
                     title: truncate_text(&title, MAX_TITLE_LEN),
@@ -1803,33 +2247,17 @@ fn ingest_daemon_event(
                     worktree_label: None,
                     agent_label,
                     target: Some(NavigationTarget::Session {
-                        host_id,
+                        host_id: host_id.to_string(),
                         backend_session_id: delta.session_id,
                         workspace_hint: workspace_label,
                     }),
                     prompt_action: delta.prompt_action.map(convert_prompt_action),
                     turn_duration_ms,
                     suppressed,
+                    initial_triage,
                 },
                 now_ms,
-            );
-            if kind.is_some() {
-                if let Some(until_ms) = active_snooze {
-                    effects.extend(kernel.apply(
-                        AttentionInput::Action(AttentionAction::Snooze {
-                            key: key.clone(),
-                            until_ms,
-                        }),
-                        now_ms,
-                    ));
-                } else if delta.settled_at_ms.is_some() {
-                    effects.extend(kernel.apply(
-                        AttentionInput::Action(AttentionAction::Settle { key: key.clone() }),
-                        now_ms,
-                    ));
-                }
-            }
-            effects
+            )
         }
         ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => {
             let Some(session_id) = event
@@ -1840,15 +2268,11 @@ fn ingest_daemon_event(
             else {
                 return Vec::new();
             };
-            let host_id = session_meta
-                .remove(&session_id)
-                .map(|m| m.host_id)
-                .filter(|h| !h.is_empty())
-                .unwrap_or_else(|| "local".to_string());
+            session_meta.remove(&(host_id.to_string(), session_id.clone()));
             kernel.apply(
                 AttentionInput::RemoveItem {
                     key: AttentionKey::Session {
-                        host_id,
+                        host_id: host_id.to_string(),
                         backend_session_id: session_id,
                     },
                 },
@@ -1864,7 +2288,7 @@ fn ingest_daemon_event(
 
 fn ingest_supervisor_panel_frame(
     kernel: &mut ferryx_notify::AttentionKernel,
-    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
     payload: &serde_json::Value,
     now_ms: u64,
 ) -> Vec<KernelEffect> {
@@ -1881,17 +2305,8 @@ fn ingest_supervisor_panel_frame(
             let Some(session_ref) = payload.get("sessionRef").and_then(|v| v.as_str()) else {
                 return Vec::new();
             };
-            let (host_id, backend_session_id) = match session_ref.split_once(':') {
-                Some((h, s)) => (h.to_string(), s.to_string()),
-                None => ("local".to_string(), session_ref.to_string()),
-            };
-            let local_host = ferryx_foundation::constants::reference_host_id();
-            let normalized_host = if host_id == local_host {
-                "local".to_string()
-            } else {
-                host_id
-            };
-            session_meta.remove(&backend_session_id);
+            let (normalized_host, backend_session_id) = split_session_ref_normalized(session_ref);
+            session_meta.remove(&(normalized_host.clone(), backend_session_id.clone()));
             kernel.apply(
                 AttentionInput::RemoveItem {
                     key: AttentionKey::Session {
@@ -1908,22 +2323,12 @@ fn ingest_supervisor_panel_frame(
 
 fn parse_session_ref_key(session: &serde_json::Value) -> Option<(String, String)> {
     let session_ref = session.get("sessionRef").and_then(|v| v.as_str())?;
-    let (raw_host, backend_session_id) = match session_ref.split_once(':') {
-        Some((h, s)) => (h.to_string(), s.to_string()),
-        None => ("local".to_string(), session_ref.to_string()),
-    };
-    let local_host = ferryx_foundation::constants::reference_host_id();
-    let host_id = if raw_host == local_host {
-        "local".to_string()
-    } else {
-        raw_host
-    };
-    Some((host_id, backend_session_id))
+    Some(split_session_ref_normalized(session_ref))
 }
 
 fn ingest_panel_snapshot(
     kernel: &mut ferryx_notify::AttentionKernel,
-    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
     panel: &serde_json::Value,
     now_ms: u64,
 ) -> Vec<KernelEffect> {
@@ -1931,11 +2336,9 @@ fn ingest_panel_snapshot(
         return Vec::new();
     };
     let mut present_keys = HashSet::new();
-    let mut present_sids = HashSet::new();
     let mut effects = Vec::new();
     for session in sessions {
         if let Some((host_id, backend_session_id)) = parse_session_ref_key(session) {
-            present_sids.insert(backend_session_id.clone());
             present_keys.insert(AttentionKey::Session {
                 host_id,
                 backend_session_id,
@@ -1955,13 +2358,11 @@ fn ingest_panel_snapshot(
         .collect();
     for key in stale_keys {
         if let AttentionKey::Session {
+            ref host_id,
             ref backend_session_id,
-            ..
         } = key
         {
-            if !present_sids.contains(backend_session_id) {
-                session_meta.remove(backend_session_id);
-            }
+            session_meta.remove(&(host_id.clone(), backend_session_id.clone()));
         }
         effects.extend(kernel.apply(AttentionInput::RemoveItem { key }, now_ms));
     }
@@ -1970,7 +2371,7 @@ fn ingest_panel_snapshot(
 
 fn ingest_fleet_session(
     kernel: &mut ferryx_notify::AttentionKernel,
-    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
     session: &serde_json::Value,
     now_ms: u64,
 ) -> Vec<KernelEffect> {
@@ -1992,15 +2393,19 @@ fn ingest_fleet_session(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let ownership = session
+        .pointer("/attention/axes/ownership")
+        .and_then(|v| v.as_str());
+    let supervisor_owned = ownership == Some("supervisor");
 
     session_meta.insert(
-        backend_session_id.clone(),
+        (host_id.clone(), backend_session_id.clone()),
         CachedSessionMeta {
-            host_id: host_id.clone(),
             agent: agent.clone(),
             workspace_id: workspace_id.clone(),
             title: title_str.clone(),
             reported_by_owner: host_id != "local",
+            supervisor_owned,
         },
     );
 
@@ -2018,9 +2423,6 @@ fn ingest_fleet_session(
         .and_then(|v| v.as_str())
         == Some("read")
         || session.get("read").and_then(|v| v.as_bool()) == Some(true);
-    let ownership = session
-        .pointer("/attention/axes/ownership")
-        .and_then(|v| v.as_str());
     let completion = session
         .pointer("/attention/axes/completion")
         .and_then(|v| v.as_str());
@@ -2040,7 +2442,7 @@ fn ingest_fleet_session(
         .map(convert_prompt_action);
     let turn_duration_ms = session.get("turnDurationMs").and_then(|v| v.as_u64());
 
-    let kind = if read || ownership == Some("supervisor") {
+    let kind = if read || supervisor_owned {
         None
     } else {
         match state_str {
@@ -2088,6 +2490,13 @@ fn ingest_fleet_session(
         .unwrap_or_else(|| fallback_body.to_string());
 
     let active_snooze = snooze_until_ms.filter(|&u| u > now_ms);
+    let initial_triage = if let Some(until_ms) = active_snooze {
+        Some(InitialTriage::Snoozed { until_ms })
+    } else if settled_at_ms.is_some() {
+        Some(InitialTriage::Settled)
+    } else {
+        None
+    };
     let key = AttentionKey::Session {
         host_id: host_id.clone(),
         backend_session_id: backend_session_id.clone(),
@@ -2100,23 +2509,10 @@ fn ingest_fleet_session(
     {
         return Vec::new();
     }
-    if let Some(expected_kind) = kind {
-        if let Some(existing) = kernel.items.get(&key) {
-            if existing.kind == expected_kind && existing.episode_id == episode_id {
-                if let Some(until) = active_snooze {
-                    if existing.status == (AttentionStatus::Snoozed { until_ms: until }) {
-                        return Vec::new();
-                    }
-                } else if settled_at_ms.is_some() && existing.status == AttentionStatus::Settled {
-                    return Vec::new();
-                }
-            }
-        }
-    }
-    let suppressed = settled_at_ms.is_some() || active_snooze.is_some();
-    let mut effects = kernel.apply(
+    let suppressed = initial_triage.is_some();
+    kernel.apply(
         AttentionInput::SessionState {
-            key: key.clone(),
+            key,
             episode_id,
             kind,
             title: truncate_text(&title, MAX_TITLE_LEN),
@@ -2132,26 +2528,10 @@ fn ingest_fleet_session(
             prompt_action,
             turn_duration_ms,
             suppressed,
+            initial_triage,
         },
         now_ms,
-    );
-    if kind.is_some() {
-        if let Some(until_ms) = active_snooze {
-            effects.extend(kernel.apply(
-                AttentionInput::Action(AttentionAction::Snooze {
-                    key: key.clone(),
-                    until_ms,
-                }),
-                now_ms,
-            ));
-        } else if settled_at_ms.is_some() {
-            effects.extend(kernel.apply(
-                AttentionInput::Action(AttentionAction::Settle { key: key.clone() }),
-                now_ms,
-            ));
-        }
-    }
-    effects
+    )
 }
 
 #[cfg(test)]
@@ -2187,6 +2567,12 @@ mod tests {
                 .unwrap_or_else(|| crate::tray::MAIN_WINDOW_LABEL.to_string());
             let _ = app.emit_to(label.as_str(), TEST_ATTENTION_NAVIGATE_EVENT, &target);
             Some(label)
+        }
+
+        fn list_session_ids(&self, app: &AppHandle<tauri::test::MockRuntime>) -> Vec<String> {
+            app.try_state::<TestOwners>()
+                .map(|owners| owners.0.lock().keys().cloned().collect())
+                .unwrap_or_default()
         }
     }
 
@@ -2457,6 +2843,7 @@ mod tests {
         let effects = ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                     .to_string(),
@@ -2490,6 +2877,7 @@ mod tests {
         ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                     .to_string(),
@@ -2525,6 +2913,7 @@ mod tests {
         ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                     .to_string(),
@@ -2547,6 +2936,7 @@ mod tests {
         let settle_delta = ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                     .to_string(),
@@ -2578,6 +2968,7 @@ mod tests {
         let repeat_delta = ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                     .to_string(),
@@ -2614,7 +3005,14 @@ mod tests {
                 }
             }
         });
-        ingest_fleet_session(&mut kernel, &mut session_meta, &fleet_session, 2_100);
+        let cold_effects =
+            ingest_fleet_session(&mut kernel, &mut session_meta, &fleet_session, 2_100);
+        assert!(
+            !cold_effects
+                .iter()
+                .any(|e| matches!(e, KernelEffect::SetBadgeAndTray { count } if *count > 0)),
+            "atomic cold restore of settled session must never flash dock_badge > 0"
+        );
         let key_fleet = AttentionKey::Session {
             host_id: "mac-2".into(),
             backend_session_id: "bk-settle-fleet".into(),
@@ -2641,6 +3039,7 @@ mod tests {
         ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
                     .to_string(),
@@ -2651,6 +3050,7 @@ mod tests {
         ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION
                     .to_string(),
@@ -2665,6 +3065,7 @@ mod tests {
         ingest_daemon_event(
             &mut kernel,
             &mut session_meta,
+            "local",
             DaemonRemoteEvent {
                 event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                     .to_string(),
@@ -2827,15 +3228,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_resolved_proxy_needs_no_daemon_and_names_the_pane_of_a_click() {
-        let mut known = HashMap::from([("daemon-session:p1".to_string(), paired_owner())]);
-        let bell = paired_event(
-            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
-            serde_json::json!({}),
-        );
-        assert_eq!(
-            resolve_paired_owner(None, &mut known, &bell).await,
-            Some(paired_owner())
-        );
+        let relay_owner = PairedOwner {
+            host_id: "https://relay.ferryx.dev/host/abc-123".into(),
+            session_id: "sess-1".into(),
+        };
+        let known = HashMap::from([
+            ("daemon-session:p1".to_string(), paired_owner()),
+            ("daemon-session:p-relay".to_string(), relay_owner),
+        ]);
         let click = |host_id: &str| NavigationTarget::Session {
             host_id: host_id.into(),
             backend_session_id: "owner-1".into(),
@@ -2846,15 +3246,312 @@ mod tests {
             Some("daemon-session:p1")
         );
         assert_eq!(proxy_id_of(&known, &click("local")), None);
+        assert_eq!(
+            proxy_id_of(
+                &known,
+                &NavigationTarget::SupervisorDecision {
+                    session_ref: "omarchy:owner-1".into(),
+                    prompt_id: "p1".into(),
+                }
+            ),
+            Some("daemon-session:p1")
+        );
+        assert_eq!(
+            proxy_id_of(
+                &known,
+                &NavigationTarget::SupervisorDecision {
+                    session_ref: "https://relay.ferryx.dev/host/abc-123:sess-1".into(),
+                    prompt_id: "p2".into(),
+                }
+            ),
+            Some("daemon-session:p-relay")
+        );
+    }
+
+    #[test]
+    fn relay_url_session_refs_parse_cleanly_across_panel_click_and_removal() {
+        let relay_host = "https://relay.ferryx.dev/host/abc-123";
+        let relay_ref = format!("{relay_host}:sess-1");
+        let mut kernel = ferryx_notify::AttentionKernel::default();
+        let mut session_meta = HashMap::new();
+
+        let session_json = serde_json::json!({
+            "sessionRef": relay_ref,
+            "state": "blocked",
+            "agent": "Claude",
+            "workspaceId": "ws-relay",
+            "episodeId": "ep-r1",
+            "attention": {
+                "axes": {
+                    "demand": "approval",
+                    "activity": "stopped",
+                    "completion": "none",
+                    "read": "unread",
+                    "ownership": "owner"
+                }
+            }
+        });
+        assert_eq!(
+            parse_session_ref_key(&session_json),
+            Some((relay_host.to_string(), "sess-1".to_string()))
+        );
+
+        ingest_fleet_session(&mut kernel, &mut session_meta, &session_json, 1_000);
+        let expected_key = AttentionKey::Session {
+            host_id: relay_host.into(),
+            backend_session_id: "sess-1".into(),
+        };
+        assert!(kernel.items.contains_key(&expected_key));
+        assert_eq!(
+            attention_key_for_navigation(
+                &NavigationTarget::SupervisorDecision {
+                    session_ref: relay_ref.clone(),
+                    prompt_id: "p1".into(),
+                },
+                &kernel,
+            ),
+            Some(expected_key.clone())
+        );
+
+        ingest_supervisor_panel_frame(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "type": "panel.sessionRemoved",
+                "sessionRef": relay_ref,
+            }),
+            1_100,
+        );
+        assert!(!kernel.items.contains_key(&expected_key));
+        assert!(!session_meta.contains_key(&(relay_host.to_string(), "sess-1".to_string())));
+    }
+
+    #[test]
+    fn session_meta_is_host_scoped_and_preserves_reported_by_owner_on_paired_bell_close() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        let mut kernel = ferryx_notify::AttentionKernel::new(settings);
+        let mut session_meta = HashMap::new();
+
+        // 1. Remote fleet session sharing bare session_id `"shared-1"` must NEVER hijack local events.
+        ingest_fleet_session(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "sessionRef": "omarchy:shared-1",
+                "state": "idle",
+                "agent": "Codex",
+                "workspaceId": "ws-remote"
+            }),
+            1_000,
+        );
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
+                    .to_string(),
+                payload: serde_json::json!({ "sessionId": "shared-1" }),
+            },
+            1_100,
+        );
+        let local_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "shared-1".into(),
+        };
+        assert!(
+            kernel.items.contains_key(&local_key),
+            "local bell must be filed under local:shared-1, not hijacked to omarchy"
+        );
+
+        // 2. Paired pane Bell removed when local tab closes removes ONLY the Bell item while
+        // preserving `reported_by_owner` on `session_meta[(omarchy, owner-1)]`.
+        ingest_fleet_session(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "sessionRef": "omarchy:owner-1",
+                "state": "idle",
+                "agent": "Claude"
+            }),
+            1_200,
+        );
+        let owner_key = AttentionKey::Session {
+            host_id: "omarchy".into(),
+            backend_session_id: "owner-1".into(),
+        };
+        ingest_paired_pane_event(
+            &mut kernel,
+            &mut session_meta,
+            paired_event(
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
+                serde_json::json!({}),
+            ),
+            &paired_owner(),
+            1_300,
+        );
+        assert_eq!(
+            kernel.items.get(&owner_key).unwrap().kind,
+            AttentionKind::Bell
+        );
+
+        ingest_paired_pane_event(
+            &mut kernel,
+            &mut session_meta,
+            paired_event(
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED,
+                serde_json::json!({}),
+            ),
+            &paired_owner(),
+            1_400,
+        );
+        assert!(!kernel.items.contains_key(&owner_key));
+        assert!(
+            session_meta
+                .get(&("omarchy".to_string(), "owner-1".to_string()))
+                .is_some_and(|m| m.reported_by_owner),
+            "paired Bell close must preserve reported_by_owner in session_meta"
+        );
+
+        // Because reported_by_owner was preserved, a subsequent proxy delta must stay ignored.
+        ingest_paired_pane_event(
+            &mut kernel,
+            &mut session_meta,
+            paired_event(
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA,
+                serde_json::json!({
+                    "sequence": 1,
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "episodeId": "ep-proxy",
+                    "kind": "approval",
+                    "read": false
+                }),
+            ),
+            &paired_owner(),
+            1_500,
+        );
+        assert!(!kernel.items.contains_key(&owner_key));
+    }
+
+    #[test]
+    fn supervisor_owned_local_deltas_never_flash_banner_and_forward_turn_duration() {
+        let mut kernel = ferryx_notify::AttentionKernel::default();
+        let mut session_meta = HashMap::new();
+
+        // 1. Direct `supervisorOwned: true` on local delta suppresses immediately.
+        let eff1 = ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
+                payload: serde_json::json!({
+                    "sequence": 1,
+                    "sessionId": "bk-sup-flag",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-sup-1",
+                    "kind": "approval",
+                    "read": false,
+                    "supervisorOwned": true
+                }),
+            },
+            1_000,
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(!eff1
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+
+        // 2. Cached `supervisor_owned: true` from `panel.session` suppresses subsequent delta
+        // even when delta omits `supervisorOwned`.
+        ingest_fleet_session(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "sessionRef": "local:bk-sup-cached",
+                "state": "working",
+                "agent": "Claude",
+                "attention": { "axes": { "ownership": "supervisor" } }
+            }),
+            1_100,
+        );
+        let eff2 = ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
+                payload: serde_json::json!({
+                    "sequence": 2,
+                    "sessionId": "bk-sup-cached",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-sup-2",
+                    "kind": "approval",
+                    "read": false
+                }),
+            },
+            1_200,
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(!eff2
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+
+        // 3. Explicit `turnDurationMs` on delta populates `item.turn_duration_ms`.
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
+                payload: serde_json::json!({
+                    "sequence": 3,
+                    "sessionId": "bk-dur",
+                    "state": "idle",
+                    "stateSource": "provider",
+                    "agent": "Codex",
+                    "episodeId": "done:9000",
+                    "outcome": "done",
+                    "turnDurationMs": 75_000,
+                    "read": false
+                }),
+            },
+            2_000,
+        );
+        let dur_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-dur".into(),
+        };
+        assert_eq!(
+            kernel.items.get(&dur_key).unwrap().turn_duration_ms,
+            Some(75_000)
+        );
     }
 
     #[tokio::test]
-    async fn monotonic_wall_clock_and_observe_future_timestamp_clamped() {
-        let mut last = unix_now_ms().saturating_add(60_000);
-        let first = monotonic_wall_now_ms(&mut last);
-        assert!(first >= last);
-        let second = monotonic_wall_now_ms(&mut last);
-        assert!(second >= first);
+    async fn monotonic_wall_clock_advances_across_backward_wall_steps_and_clamps_observe() {
+        let base_instant = Instant::now();
+        let mut clock = MonotonicWallClock::from_anchor(1_000_000, base_instant);
+        // Wall clock steps backwards by 60s while monotonic Instant advances 500ms, then 2500ms.
+        let t1 = clock.sample(940_000, base_instant + Duration::from_millis(500));
+        assert_eq!(t1, 1_000_500);
+        let t2 = clock.sample(942_000, base_instant + Duration::from_millis(2_500));
+        assert_eq!(t2, 1_002_500);
+        assert!(t2 > t1, "backward NTP step must not freeze monotonic clock");
+        // Wall clock catches up ahead of monotonic -> re-anchors cleanly.
+        let t3 = clock.sample(1_010_000, base_instant + Duration::from_millis(3_000));
+        assert_eq!(t3, 1_010_000);
+        let t4 = clock.sample(1_009_000, base_instant + Duration::from_millis(3_400));
+        assert_eq!(t4, 1_010_400);
 
         let (_app, actor, _dir) = test_actor();
         actor.observe_window_focus("main", true);
@@ -2875,6 +3572,436 @@ mod tests {
             "future interacted_at_ms must be clamped to actor now_ms, got {}",
             win.last_human_input_ms
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_click_acks_only_system_mcp_and_checked_submit_is_honest() {
+        let (app, actor, _dir) = test_actor();
+        let main = app.get_webview_window("main").unwrap();
+        let (nav_tx, nav_rx) = std::sync::mpsc::channel();
+        main.listen(TEST_ATTENTION_NAVIGATE_EVENT, move |ev| {
+            let _ = nav_tx.send(ev.payload().to_string());
+        });
+
+        // Active agent prompt on local:bk-1.
+        actor.ingest_remote_event(DaemonRemoteEvent {
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                .to_string(),
+            payload: serde_json::json!({
+                "sequence": 1,
+                "sessionId": "bk-1",
+                "state": "blocked",
+                "stateSource": "provider",
+                "agent": "Claude",
+                "episodeId": "ep-1",
+                "kind": "approval",
+                "read": false
+            }),
+        });
+        assert_eq!(actor.get_snapshot().await.counts.dock_badge, 1);
+
+        let target = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-1".into(),
+            workspace_hint: Some("ws-1".into()),
+        };
+        assert!(
+            actor
+                .submit_system_notice_checked(
+                    SystemNoticeKind::Mcp,
+                    "mcp-1".into(),
+                    "Build ok".into(),
+                    "Done".into(),
+                    Some(target.clone()),
+                )
+                .await
+        );
+        let mcp_key = AttentionKey::System {
+            kind: SystemNoticeKind::Mcp,
+            id: "mcp-1".into(),
+        };
+        actor.handle_os_click(NotificationActivation::new(
+            target.clone(),
+            Some(mcp_key.clone()),
+        ));
+        let delivered: NavigationTarget =
+            serde_json::from_str(&nav_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+        assert_eq!(delivered, target);
+
+        let snap = actor.get_snapshot().await;
+        assert_eq!(snap.counts.dock_badge, 1);
+        assert!(snap.items.iter().any(|i| {
+            i.key
+                == AttentionKey::Session {
+                    host_id: "local".into(),
+                    backend_session_id: "bk-1".into(),
+                }
+        }));
+        assert!(!snap.items.iter().any(|i| i.key == mcp_key));
+
+        // Disabled or privacy_silence returns submitted == false.
+        let mut settings = actor.get_settings().await;
+        settings.enabled = false;
+        actor.set_settings(settings.clone()).await.unwrap();
+        assert!(
+            !actor
+                .submit_system_notice_checked(
+                    SystemNoticeKind::Mcp,
+                    "mcp-disabled".into(),
+                    "No".into(),
+                    "".into(),
+                    None,
+                )
+                .await
+        );
+        settings.enabled = true;
+        settings.privacy_silence = true;
+        actor.set_settings(settings).await.unwrap();
+        assert!(
+            !actor
+                .submit_system_notice_checked(
+                    SystemNoticeKind::Mcp,
+                    "mcp-silenced".into(),
+                    "No".into(),
+                    "".into(),
+                    None,
+                )
+                .await
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_forward_prompt_response_sends_choice_via_answer_or_send_then_ack() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for has_prompt in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let socket = dir.path().join("daemon.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+            let ops = Arc::new(Mutex::new(Vec::<(Option<String>, AgentControlOp)>::new()));
+            let ops_server = Arc::clone(&ops);
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let ops = Arc::clone(&ops_server);
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut lines = BufReader::new(reader).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let Ok(req) = serde_json::from_str::<DaemonRequest>(&line) else {
+                                break;
+                            };
+                            let resp = match req {
+                                DaemonRequest::Handshake { .. } => serde_json::json!({
+                                    "type": "handshakeOk",
+                                    "version": ferryx_daemon_client::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+                                    "pid": 1,
+                                    "epoch": 1,
+                                    "capabilities": [
+                                        ferryx_daemon_client::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1
+                                    ]
+                                })
+                                .to_string(),
+                                DaemonRequest::AgentControl {
+                                    request, host_id, ..
+                                } => {
+                                    let is_read = matches!(request, AgentControlOp::Read { .. });
+                                    ops.lock().push((host_id, request));
+                                    let result = if is_read && has_prompt {
+                                        serde_json::json!({
+                                            "session": {
+                                                "sessionId": "sess-1",
+                                                "screenRevision": "rev-7",
+                                                "pending": {
+                                                    "id": "prompt-9",
+                                                    "options": [
+                                                        { "label": "Deny" },
+                                                        { "label": "Allow" }
+                                                    ]
+                                                }
+                                            }
+                                        })
+                                    } else if is_read {
+                                        serde_json::json!({
+                                            "session": {
+                                                "sessionId": "sess-1",
+                                                "pending": null
+                                            }
+                                        })
+                                    } else {
+                                        serde_json::json!({ "ok": true })
+                                    };
+                                    serde_json::to_string(&DaemonResponse::AgentControlOk {
+                                        result,
+                                    })
+                                    .unwrap()
+                                }
+                                _ => break,
+                            };
+                            if writer
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let client = DaemonClient::new_with_socket(socket);
+            let relay_ref = "https://relay.ferryx.dev/host/abc-123:sess-1";
+            forward_prompt_response(&client, relay_ref, "ep-9", "Allow").await;
+
+            let recorded = ops.lock().clone();
+            // A settled prompt is only acknowledged: its label must never reach the agent as text.
+            assert_eq!(
+                recorded.len(),
+                if has_prompt { 3 } else { 2 },
+                "expected Read, Answer only for a pending prompt, Ack: {recorded:?}"
+            );
+            assert_eq!(
+                recorded[0].0.as_deref(),
+                Some("https://relay.ferryx.dev/host/abc-123")
+            );
+            assert!(matches!(
+                recorded[0].1,
+                AgentControlOp::Read { ref session_id } if session_id == "sess-1"
+            ));
+            if has_prompt {
+                match &recorded[1].1 {
+                    AgentControlOp::Answer {
+                        session_id,
+                        prompt_id,
+                        screen_revision,
+                        answer,
+                        ..
+                    } => {
+                        assert_eq!(session_id, "sess-1");
+                        assert_eq!(prompt_id, "prompt-9");
+                        assert_eq!(screen_revision, "rev-7");
+                        assert_eq!(answer.option_index, Some(1));
+                    }
+                    other => panic!("expected Answer, got {other:?}"),
+                }
+            }
+            assert!(matches!(
+                recorded.last().unwrap().1,
+                AgentControlOp::Acknowledge {
+                    ref session_id,
+                    ref expected_episode,
+                } if session_id == "sess-1" && expected_episode.as_deref() == Some("ep-9")
+            ));
+
+            server_task.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_paired_click_resolves_window_registry_proxy_and_cleans_local_fallback() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<DaemonRequest>(&line) else {
+                            break;
+                        };
+                        let resp = match req {
+                            DaemonRequest::Handshake { .. } => serde_json::json!({
+                                "type": "handshakeOk",
+                                "version": ferryx_daemon_client::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+                                "pid": 1,
+                                "epoch": 1,
+                                "capabilities": [
+                                    ferryx_daemon_client::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1,
+                                    "pairedHostInventoryV1"
+                                ]
+                            })
+                            .to_string(),
+                            DaemonRequest::GetCapabilities => {
+                                serde_json::to_string(&DaemonResponse::CapabilitiesOk {
+                                    capabilities: vec![
+                                        ferryx_daemon_client::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1
+                                            .to_string(),
+                                        "pairedHostInventoryV1".to_string(),
+                                    ],
+                                })
+                                .unwrap()
+                            }
+                            DaemonRequest::UpdateDesktopPresence { .. } => {
+                                serde_json::to_string(&DaemonResponse::UpdateDesktopPresenceOk)
+                                    .unwrap()
+                            }
+                            DaemonRequest::AgentControl { .. } => {
+                                serde_json::to_string(&DaemonResponse::AgentControlOk {
+                                    result: serde_json::json!({ "ok": true }),
+                                })
+                                .unwrap()
+                            }
+                            DaemonRequest::PairedTerminalDescriptor { session_id } => {
+                                let descriptor = if session_id == "daemon-session:p-cold" {
+                                    Some(ferryx_daemon_client::terminal::paired_daemon::Descriptor {
+                                        host_id: "omarchy".into(),
+                                        generation: ferryx_foundation::scoped_contracts::Epoch(1),
+                                        target:
+                                            ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget {
+                                                machine_id: "m-1".into(),
+                                                daemon_epoch: ferryx_foundation::scoped_contracts::Epoch(1),
+                                                session_id: "owner-cold".into(),
+                                            },
+                                        after_sequence: None,
+                                    })
+                                } else {
+                                    None
+                                };
+                                serde_json::to_string(&DaemonResponse::PairedTerminalDescriptorOk {
+                                    descriptor,
+                                })
+                                .unwrap()
+                            }
+                            _ => break,
+                        };
+                        if writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let app = tauri::test::mock_builder()
+            .manage(TestOwners::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        let secondary =
+            tauri::WebviewWindowBuilder::new(&app, "ws-2", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        app.state::<TestOwners>()
+            .0
+            .lock()
+            .insert("daemon-session:p-cold".into(), "ws-2".into());
+
+        let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel();
+        secondary.listen(TEST_ATTENTION_NAVIGATE_EVENT, move |ev| {
+            let _ = nav_tx.send(ev.payload().to_string());
+        });
+
+        let activations = Arc::new(NotificationActivations::new());
+        let client = Arc::new(DaemonClient::new_with_socket(socket));
+        let actor = DesktopNotificationActor::start_with_hooks(
+            app.handle().clone(),
+            Some(client),
+            activations,
+            Some(dir.path().join("notification-settings.json")),
+            Some(dir.path().join("notification-diagnostics.json")),
+            Arc::new(TestWindowRouter),
+            Arc::new(NoopRemotePresenceHook),
+        );
+
+        // Owner reports alert directly before any local proxy event arrived (cold paired_owners).
+        actor.ingest_panel_fallback(serde_json::json!({
+            "sessions": [{
+                "sessionRef": "omarchy:owner-cold",
+                "state": "blocked",
+                "agent": "Claude",
+                "episodeId": "ep-owner-cold",
+                "attention": {
+                    "axes": {
+                        "demand": "approval",
+                        "activity": "stopped",
+                        "completion": "none",
+                        "read": "unread",
+                        "ownership": "owner"
+                    }
+                }
+            }]
+        }));
+        assert_eq!(actor.get_snapshot().await.counts.dock_badge, 1);
+
+        // Seed a transient fallback item under `local:daemon-session:p-cold` AFTER the panel
+        // snapshot so `PairedOwnerResolved` (not panel pruning) must be what removes it.
+        actor
+            .submit_input(AttentionInput::SessionState {
+                key: AttentionKey::Session {
+                    host_id: "local".into(),
+                    backend_session_id: "daemon-session:p-cold".into(),
+                },
+                episode_id: Some("ep-transient".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Transient".into(),
+                body: "Fallback".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            })
+            .await;
+        assert_eq!(actor.get_snapshot().await.counts.dock_badge, 2);
+
+        // Click arrives for `omarchy:owner-cold`: cold lookup resolves `daemon-session:p-cold`
+        // via WindowRegistry, routes navigation to `ws-2`, AND cleans up `local:daemon-session:p-cold`.
+        let click_target = NavigationTarget::Session {
+            host_id: "omarchy".into(),
+            backend_session_id: "owner-cold".into(),
+            workspace_hint: None,
+        };
+        let (snapshot_tx, mut snapshot_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.listen(ATTENTION_SNAPSHOT_UPDATED_EVENT, move |ev| {
+            let _ = snapshot_tx.send(ev.payload().to_string());
+        });
+        actor.handle_os_click(click_target.clone());
+
+        let raw_payload = tokio::time::timeout(Duration::from_secs(3), nav_rx.recv())
+            .await
+            .expect("ws-2 receives attention_navigate on cold paired click")
+            .expect("attention_navigate channel remains open");
+        let delivered: NavigationTarget = serde_json::from_str(&raw_payload).unwrap();
+        assert_eq!(delivered, click_target);
+
+        // The resolved owner removes the transient item, and the actor publishes that snapshot.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let raw = snapshot_rx.recv().await.expect("snapshot channel open");
+                let snapshot: AttentionSnapshot = serde_json::from_str(&raw).unwrap();
+                if snapshot.counts.dock_badge == 0 && snapshot.items.is_empty() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("transient local:daemon-session:p-cold item is removed when its owner resolves");
+
+        drop(actor);
+        server_task.abort();
     }
 
     #[cfg(unix)]

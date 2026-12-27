@@ -394,6 +394,7 @@ fn omarchy_blocked() -> ferryx_hub::supervisor::panel_contract::FleetSession {
         delivery_state: None,
         draft_held: None,
         unsupervised: None,
+        turn_duration_ms: None,
     }
 }
 
@@ -5542,5 +5543,77 @@ async fn agent_control_acknowledge_clears_push_only_when_episode_matches() {
     assert!(
         !state.decision_gate.left_needs_you(session_id),
         "matching AgentControlOp::Acknowledge must clear held push state via acknowledge_push"
+    );
+}
+
+#[tokio::test]
+async fn read_and_list_emit_turn_duration_ms_after_working_completion() {
+    let session_id = "turn-duration-read-list";
+    let (_backend, state) = pane(session_id, "$ ");
+
+    state.agent_events.publish(reading(
+        session_id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
+    let during_work = handle(
+        &state,
+        AgentControlOp::Read {
+            session_id: session_id.into(),
+        },
+    )
+    .await
+    .expect("read while working");
+    assert!(during_work["session"].get("turnDurationMs").is_none());
+
+    let mut done = reading(
+        session_id,
+        AgentControlState::Idle,
+        AgentStateSource::Provider,
+    );
+    done.outcome = Some(crate::daemon::protocol::AgentOutcome::Done);
+    state.agent_events.publish(done);
+
+    let after_done = handle(
+        &state,
+        AgentControlOp::Read {
+            session_id: session_id.into(),
+        },
+    )
+    .await
+    .expect("read after completion");
+    assert!(
+        after_done["session"]["turnDurationMs"].as_u64().is_some(),
+        "Read must emit turnDurationMs after Working -> Idle(Done): {after_done}"
+    );
+
+    let listed = handle(&state, AgentControlOp::List)
+        .await
+        .expect("list after completion");
+    let entry = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["sessionId"] == session_id)
+        .expect("listed session");
+    assert_eq!(
+        entry["turnDurationMs"],
+        after_done["session"]["turnDurationMs"]
+    );
+
+    // Stale episode returns Ok(false); matching episode returns Ok(true).
+    let episode = state
+        .agent_events
+        .episode_id(session_id)
+        .expect("completion episode");
+    assert!(
+        !acknowledge_outcome_episode(&state, session_id, Some("stale-ep"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        acknowledge_outcome_episode(&state, session_id, Some(&episode))
+            .await
+            .unwrap()
     );
 }

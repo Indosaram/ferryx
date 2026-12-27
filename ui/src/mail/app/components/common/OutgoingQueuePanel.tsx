@@ -3,6 +3,7 @@ import { ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import type { AgentSendQueueItem, SendLaterChange, SendLaterItem } from "../../types";
+import { announceScheduleChanged } from "../../scheduled_confirm";
 import { mailErrorMessage } from "../../mail_errors";
 import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
@@ -85,6 +86,8 @@ export function OutgoingQueuePanel({ hiddenScheduledIds, accountLabel, refreshKe
         return next;
       });
       void refresh();
+      // A cancelled or retried row changes what the phone must notify.
+      announceScheduleChanged();
     }
   };
 

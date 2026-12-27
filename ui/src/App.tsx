@@ -69,6 +69,8 @@ import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from 
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
 import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, syncChromiumEngineAvailability, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
+import { openMailtoCompose } from "./mail/shellTransport";
+import { parseMailtoUrl } from "./mail/mailto";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
 import { startBrowserSyncBridge } from "./lib/browserSync";
 import { browserTabNavigation } from "./lib/browserTabNavigation";
@@ -185,7 +187,9 @@ import {
 import { chatSupportedAgents, isChatSupportedAgent, loadLastChatAgentId, pickChatAgent, saveLastChatAgentId } from "./lib/paneChatPreferences";
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
+  getMailItem,
   getMigratedItem,
+  MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY,
   PROJECTS_STORAGE_KEY,
   SETUP_PROGRESS_HINT_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
@@ -342,7 +346,13 @@ import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
-import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
+import {
+  getMailStatus,
+  loadMailShellPrefs,
+  onMailEvent,
+  requestOpenMailEmail,
+  type MailOpenTarget,
+} from "./mail/shellTransport";
 import { MailOtpBanner } from "./components/MailOtpBanner";
 import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/supervisorPanel/sessionAttention";
@@ -3679,6 +3689,43 @@ function WorkspaceApp({
   // The Remote Desktop canvas shows one host at a time; the drawer and its tabs both select it.
   const [remoteDesktopHostId, setRemoteDesktopHostId] = useState<string | null>(null);
   const mailUnreadCount = useMailUnreadCount();
+  const [mailUnreadBadgeEnabled, setMailUnreadBadgeEnabled] = useState<boolean>(() => {
+    try {
+      const raw = getMailItem(MAIL_BEHAVIOR_PREFS_CACHE_STORAGE_KEY);
+      if (!raw) return true;
+      const parsed = JSON.parse(raw) as { unread_badge_enabled?: unknown };
+      return parsed?.unread_badge_enabled !== false;
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    if (!isNativeRuntime) return;
+    let cancelled = false;
+    const refreshBadgePref = () => {
+      void loadMailShellPrefs().then((prefs) => {
+        if (!cancelled) setMailUnreadBadgeEnabled(prefs.unreadBadgeEnabled);
+      });
+    };
+    const unsubscribe = onMailEvent((event) => {
+      if (
+        event.kind === "behaviorPrefsChanged"
+        || event.kind === "accountsChanged"
+        || (event.kind === "lifecycle" && event.state === "ready")
+      ) {
+        refreshBadgePref();
+      }
+    }, { passive: true });
+    void getMailStatus().then((status) => {
+      if (!cancelled && (status.configured || status.opened)) {
+        refreshBadgePref();
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [isNativeRuntime]);
   const remoteDesktopSessionCount = useSyncExternalStore(
     remoteDesktopStore.subscribe,
     () => liveRemoteDesktopSessionCount(remoteDesktopStore.getState()),
@@ -6533,12 +6580,27 @@ function WorkspaceApp({
   inboundOpenRef.current = (url) => {
     void createBrowserTab(url).catch(reportRuntimeError);
   };
+  // A `mailto:` link shows Mail mode first and queues its draft once that has rendered, so a mail
+  // split pane that was visible until now cannot take the draft with it into the hidden layout.
+  const [pendingMailtos, setPendingMailtos] = useState<readonly string[]>([]);
+  const inboundMailtoRef = useRef<(url: string) => void>(() => {});
+  inboundMailtoRef.current = (url) => {
+    if (!parseMailtoUrl(url)) return;
+    setPendingMailtos((queued) => [...queued, url]);
+    selectActivityMode("mail");
+  };
+  useEffect(() => {
+    if (pendingMailtos.length === 0 || activityMode !== "mail") return;
+    for (const url of pendingMailtos) openMailtoCompose(url);
+    setPendingMailtos([]);
+  }, [pendingMailtos, activityMode]);
   const inboundDeliveryRef = useRef<ReturnType<typeof startInboundUrlDelivery> | null>(null);
   useEffect(() => {
     if (!isNativeRuntime) return;
     const delivery = startInboundUrlDelivery({
-      canDrain: () => !activeRemoteHostRef.current,
+      canOpenWeb: () => !activeRemoteHostRef.current,
       open: (url) => inboundOpenRef.current(url),
+      openMailto: (url) => inboundMailtoRef.current(url),
     });
     inboundDeliveryRef.current = delivery;
     return () => {
@@ -7735,7 +7797,11 @@ function WorkspaceApp({
         sidebarOpen={isSidebarOpen}
         onToggleSidebar={toggleSidebar}
         onOpenResources={() => setIsResourcesOpen(true)}
-        mailBadge={(attention.counts.mailBadge || mailUnreadCount) > 0 ? (attention.counts.mailBadge || mailUnreadCount) : null}
+        mailBadge={
+          mailUnreadBadgeEnabled && Math.max(attention.counts.mailBadge, mailUnreadCount) > 0
+            ? Math.max(attention.counts.mailBadge, mailUnreadCount)
+            : null
+        }
         onOpenSettings={handleOpenSettings}
         isMac={isMacPlatform}
       />

@@ -7,9 +7,10 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use tokio_util::sync::CancellationToken;
 
-use crate::account::{connect_imap, resolve_account_auth_pooled, safe_logout};
+use crate::account::{connect_mailbox, resolve_account_auth_pooled, safe_logout};
 use crate::error::{MailFfiError, Result};
 use crate::state::{AppCtx, SyncRegistry, WorkerHandle};
+use ferryx_mail_core::mailbox::{MailboxBackend, MessageRef};
 
 const BACKFILL_BATCH_SIZE: i64 = 10;
 const BACKFILL_DELAY: Duration = Duration::from_millis(100);
@@ -160,7 +161,7 @@ async fn backfill_batch(
             account_id: &account_id,
             stop: &stop,
         };
-        backfill_batch_with_connector(&ctx, &worker, connect_imap)
+        backfill_batch_with_connector(&ctx, &worker, connect_mailbox)
     })
     .await
     .map_err(|e| MailFfiError::Internal(format!("backfill join error: {e}")))?
@@ -172,12 +173,10 @@ struct BackfillWorker<'a> {
     stop: &'a Arc<AtomicBool>,
 }
 
-fn backfill_batch_with_connector(
+fn backfill_batch_with_connector<B: Into<Box<dyn MailboxBackend>>>(
     ctx: &AppCtx,
     worker: &BackfillWorker<'_>,
-    connect: impl FnOnce(
-        &crate::account::AccountAuth,
-    ) -> Result<ferryx_mail_core::imap_client::ImapClient>,
+    connect: impl FnOnce(&crate::account::AccountAuth) -> Result<B>,
 ) -> Result<usize> {
     if worker.stop.load(Ordering::SeqCst) {
         return Ok(0);
@@ -204,35 +203,43 @@ fn backfill_batch_with_connector(
                     .ok()
                     .filter(|uid| *uid > 0)
                     .ok_or(MailFfiError::InvalidArg("email has no valid IMAP UID"))?;
-                let (folder_id, epoch): (String, Option<u32>) = conn.query_row(
-                    "SELECT e.folder_id,f.uid_validity FROM emails e JOIN folders f
+                type Identity = (String, Option<u32>, Option<String>);
+                let (folder_id, epoch, remote_id): Identity = conn.query_row(
+                    "SELECT e.folder_id,f.uid_validity,e.remote_id FROM emails e JOIN folders f
                  ON e.folder_id=f.id AND e.account_id=f.account_id
                  WHERE e.id=?1 AND e.account_id=?2 AND f.path=?3 AND e.uid=?4",
                     rusqlite::params![email_id, worker.account_id, folder_path, uid],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
                 let epoch = epoch
                     .filter(|epoch| *epoch > 0)
                     .ok_or(MailFfiError::InvalidArg("mailbox epoch is unavailable"))?;
-                Ok((email_id, folder_id, folder_path, uid, epoch))
+                Ok((
+                    email_id,
+                    folder_id,
+                    folder_path,
+                    MessageRef { uid, remote_id },
+                    epoch,
+                ))
             })
             .collect::<Result<Vec<_>>>()
     })?;
     // Outside the lease: an OAuth2 refresh is an HTTP round trip (B6).
     let resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, worker.account_id)?;
-    let mut client = connect(&resolved)?;
+    let mut client: Box<dyn MailboxBackend> = connect(&resolved)?.into();
     let result = (|| -> Result<usize> {
         let mut fetched = 0usize;
-        for (email_id, folder_id, folder_path, uid, epoch) in identities {
+        for (email_id, folder_id, folder_path, message, epoch) in identities {
             if worker.stop.load(Ordering::SeqCst) {
                 break;
             }
-            if client.get_uid_validity(&folder_path)? != epoch {
+            if client.folder_epoch(&folder_path)? != epoch {
                 return Err(MailFfiError::Internal(
                     "mailbox epoch changed before body fetch".into(),
                 ));
             }
-            let body = client.fetch_body_by_uid(&folder_path, uid)?;
+            let body = client.fetch_body(&folder_path, &message)?;
+            let uid = message.uid;
             let committed =
                 worker
                     .registry
@@ -264,12 +271,12 @@ fn backfill_batch_with_connector(
                             ));
                         }
                         match body {
-                            Some((body_text, body_html)) => {
+                            Some(body) => {
                                 ferryx_mail_core::services::email::update_email_body(
                                     &transaction,
                                     &email_id,
-                                    body_text,
-                                    body_html,
+                                    body.body_text,
+                                    body.body_html,
                                 )?;
                             }
                             None => {

@@ -8,12 +8,24 @@ import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contra
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
 import { resetSessionStatusStoreForTests } from "../../lib/sessionStatusStore";
+
+const tauriMocks = vi.hoisted(() => ({
+  dispatchAttentionAction: vi.fn(async (_action: unknown) => undefined),
+}));
+
+vi.mock("../../lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/tauri")>()),
+  dispatchAttentionAction: (action: unknown) => tauriMocks.dispatchAttentionAction(action),
+}));
+
 import { InboxPopover } from "./InboxPopover";
 
 afterEach(() => {
   cleanup();
   resetAttentionStoreForTests();
   resetSessionStatusStoreForTests();
+  tauriMocks.dispatchAttentionAction.mockReset();
+  tauriMocks.dispatchAttentionAction.mockResolvedValue(undefined);
 });
 
 function makeItem(overrides: Partial<AttentionItem> & { id?: string } = {}): AttentionItem {
@@ -452,5 +464,78 @@ describe("InboxPopover", () => {
     const notice = await screen.findByTestId("inbox-reconcile-notice");
     expect(notice).toHaveTextContent("already settled");
     expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("surfaces IPC errors from the default PromptAction onRespond handler instead of reporting ok", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const item = makeItem({
+        id: "s-ipc-fail",
+        shelf: "stage",
+        title: "Approve deploy",
+        promptAction: { type: "toolApproval", toolName: "bash", summary: "deploy" },
+      });
+      setAttentionSnapshotForTests(makeSnapshot([item]));
+      tauriMocks.dispatchAttentionAction.mockRejectedValueOnce(new Error("daemon disconnected"));
+
+      render(
+        <InboxPopover
+          onClose={vi.fn()}
+          onFocusSession={vi.fn()}
+          load={async () => emptyPanelSnapshot()}
+          subscribe={async () => () => undefined}
+          actionsFor={() => actions()}
+        />,
+      );
+
+      fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+
+      const err = await screen.findByTestId("prompt-action-error");
+      expect(err).toHaveTextContent("daemon disconnected");
+      expect(screen.queryByTestId("prompt-action-resolved")).toBeNull();
+      expect(warnSpy).toHaveBeenCalledWith("respond prompt action failed", expect.any(Error));
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("catches dispatchAttentionAction rejections on acknowledge, acknowledgeAll, settle, and snooze without unhandled rejections", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const item = makeItem({ id: "s-err", shelf: "stage", title: "Failing action item" });
+      setAttentionSnapshotForTests(makeSnapshot([item]));
+      tauriMocks.dispatchAttentionAction.mockRejectedValue(new Error("ipc failed"));
+
+      render(
+        <InboxPopover
+          onClose={vi.fn()}
+          onFocusSession={vi.fn()}
+          load={async () => emptyPanelSnapshot()}
+          subscribe={async () => () => undefined}
+          actionsFor={() => actions()}
+        />,
+      );
+
+      const popup = await screen.findByTestId("inbox-popover");
+      fireEvent.click(within(popup).getByRole("button", { name: "Dismiss Failing action item" }));
+      fireEvent.click(within(popup).getByRole("button", { name: "Mark all read" }));
+
+      // Triage menu actions: Done (settle), Snooze 1 hour, Snooze until 09:00
+      for (const testId of [
+        "session-triage-done",
+        "session-triage-snooze-1h",
+        "session-triage-snooze-0900",
+      ]) {
+        fireEvent.click(within(popup).getByRole("button", { name: "Triage Failing action item" }));
+        fireEvent.click(screen.getByTestId(testId));
+      }
+
+      await waitFor(() => {
+        expect(tauriMocks.dispatchAttentionAction).toHaveBeenCalledTimes(5);
+        expect(warnSpy).toHaveBeenCalledTimes(5);
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

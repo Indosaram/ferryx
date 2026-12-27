@@ -82,6 +82,7 @@ pub struct AccountState {
     home_relay_probe: Mutex<Option<HomeRelayProbe>>,
     revoked_hook: Mutex<Option<MachineRevokedHook>>,
     sidebar_watches: Mutex<HashMap<String, tokio::sync::watch::Sender<i64>>>,
+    pub mail_alerts: Arc<crate::mail_alerts::MailAlertState>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +186,7 @@ impl AccountState {
             home_relay_probe: Mutex::new(None),
             revoked_hook: Mutex::new(None),
             sidebar_watches: Mutex::new(HashMap::new()),
+            mail_alerts: Arc::new(crate::mail_alerts::MailAlertState::from_env()),
         }
     }
 
@@ -2944,6 +2946,32 @@ pub fn router(state: Arc<AccountState>) -> Router {
         .route("/api/account/v1/login/request", post(login_request))
         .route("/api/account/v1/login/poll", post(login_poll))
         .route("/api/account/v1/health", get(health_check))
+        .route(
+            "/api/account/v1/mail-alerts/register",
+            post(super::mail_alerts::routes::register_device),
+        )
+        .route(
+            "/api/account/v1/mail-alerts/confirm",
+            post(super::mail_alerts::routes::confirm_device),
+        )
+        .route(
+            "/api/account/v1/mail-alerts/mailboxes",
+            get(super::mail_alerts::routes::list_mailboxes_handler)
+                .post(super::mail_alerts::routes::create_mailbox_handler),
+        )
+        .route(
+            "/api/account/v1/mail-alerts/mailboxes/{handle}",
+            axum::routing::patch(super::mail_alerts::routes::update_mailbox_handler)
+                .delete(super::mail_alerts::routes::delete_mailbox_handler),
+        )
+        .route(
+            "/api/account/v1/mail-alerts/checkin",
+            post(super::mail_alerts::routes::checkin_handler),
+        )
+        .route(
+            "/api/account/v1/mail-alerts/device",
+            axum::routing::delete(super::mail_alerts::routes::delete_device_handler),
+        )
         .route("/api/account/v1/me", get(get_me))
         .route(
             "/api/account/v1/continuity",
@@ -3030,7 +3058,8 @@ pub fn router(state: Arc<AccountState>) -> Router {
             "/api/account/v1/machines/{machine_id}/peer-record",
             get(get_peer_record),
         )
-        .merge(super::browser_sync::routes());
+        .merge(super::browser_sync::routes())
+        .merge(super::mail_sync::routes());
 
     // Self-hosted deployments never expose billing, lease or team routes: nothing is registered,
     // so every billing path answers the router default 404.
@@ -3123,14 +3152,16 @@ pub async fn serve(
         .deployment_mode
         .is_billing_enabled()
         .then(|| crate::billing::notices::spawn_billing_notice_sweeper(Arc::clone(&state)));
+    let expiry = (!state.is_read_only())
+        .then(|| crate::mail_alerts::spawn_expiry_sweeper(state.data_dir.clone()));
     let served = axum::serve(
         listener,
         standalone_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
     .map_err(|error| format!("account server failed: {error}"));
-    if let Some(sweeper) = sweeper {
-        sweeper.abort();
+    for task in sweeper.into_iter().chain(expiry) {
+        task.abort();
     }
     served
 }

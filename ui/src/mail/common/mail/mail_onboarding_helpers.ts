@@ -15,6 +15,7 @@ export type CredentialPortParseResult =
 export type MailCredentialsRequestInput = {
   readonly mode: 'test' | 'add';
   readonly email: string;
+  readonly username?: string;
   readonly displayName: string;
   readonly password: string;
   readonly imapHost: string;
@@ -23,10 +24,13 @@ export type MailCredentialsRequestInput = {
   readonly smtpHost: string;
   readonly smtpPort: number;
   readonly smtpEncryption: MailServerEncryption;
+  /** Confirmed certificate of a loopback server. */
+  readonly tlsPinSha256?: string;
 };
 
 export function buildMailCredentialsRequestJson(input: MailCredentialsRequestInput): string {
-  const username = input.email.trim();
+  const email = input.email.trim();
+  const username = input.username?.trim() || email;
   if (input.mode === 'test') {
     return JSON.stringify({
       imap_host: input.imapHost.trim(),
@@ -35,12 +39,13 @@ export function buildMailCredentialsRequestJson(input: MailCredentialsRequestInp
       username,
       auth_type: 'password',
       password: input.password,
+      tls_pin_sha256: input.tlsPinSha256,
     });
   }
 
   return JSON.stringify({
-    email: username,
-    display_name: input.displayName.trim() || username,
+    email,
+    display_name: input.displayName.trim() || email,
     auth_type: 'password',
     imap_host: input.imapHost.trim(),
     imap_port: input.imapPort,
@@ -50,6 +55,7 @@ export function buildMailCredentialsRequestJson(input: MailCredentialsRequestInp
     smtp_encryption: input.smtpEncryption,
     username,
     password: input.password,
+    tls_pin_sha256: input.tlsPinSha256,
   });
 }
 

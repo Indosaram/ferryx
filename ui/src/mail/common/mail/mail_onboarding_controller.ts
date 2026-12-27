@@ -16,7 +16,7 @@ import {
   toSafeMailErrorMessage,
 } from './mail_onboarding_api';
 import type {MailServerEncryption, ProviderId, SetupStep} from './mail_onboarding_config';
-import {getSmartDefaults, isOAuthProvider, isPrimaryProviderId, PROVIDERS} from './mail_onboarding_config';
+import {isOAuthProvider, isPrimaryProviderId, PROVIDERS} from './mail_onboarding_config';
 import type {MailOnboardingViewModel, TranslationProviderChoice} from './mail_onboarding_controller_types';
 import {
   buildMailCredentialsRequestJson,
@@ -25,6 +25,7 @@ import {
 } from './mail_onboarding_helpers';
 import {useMailOnboardingAiConfig, useMailOnboardingLifecycle} from './mail_onboarding_lifecycle_hooks';
 import {createMailOnboardingCopy, defaultConfirmDeleteAccount} from './mail_onboarding_strings';
+import {useMailServerTrust} from './use_mail_server_trust';
 
 export function useMailOnboardingController({
   api,
@@ -39,6 +40,8 @@ export function useMailOnboardingController({
   const [step, setStep] = useState<SetupStep>('provider');
   const [selectedProvider, setSelectedProvider] = useState<ProviderId | null>(null);
   const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
+  const [usernameTouched, setUsernameTouched] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [imapHost, setImapHost] = useState('');
@@ -69,13 +72,43 @@ export function useMailOnboardingController({
   const actionFlags = getMailOnboardingActionFlags(action);
   const visibleProviders = showAllProviders ? PROVIDERS : PROVIDERS.filter(provider => isPrimaryProviderId(provider.id));
 
+  const trust = useMailServerTrust({
+    email,
+    provider: selectedProvider,
+    servers: {imapHost, imapPortText, imapEncryption, smtpHost, smtpPortText, smtpEncryption},
+    serverTouched,
+    probe: async (request) => {
+      const result = await api.probeServerCertificate(JSON.stringify(request));
+      if (!result.ok) throw new Error(result.resultJson);
+      return JSON.parse(result.resultJson);
+    },
+    discover: async (address) => {
+      const result = await api.discoverMailSettings(address);
+      if (!result.ok) throw new Error(result.resultJson);
+      return JSON.parse(result.resultJson);
+    },
+    apply: (servers, login) => {
+      setImapHost(servers?.imapHost ?? '');
+      setImapPortText(String(servers?.imapPort ?? 993));
+      setImapEncryption(servers?.imapEncryption ?? 'Tls');
+      setSmtpHost(servers?.smtpHost ?? '');
+      setSmtpPortText(String(servers?.smtpPort ?? 587));
+      setSmtpEncryption(servers?.smtpEncryption ?? 'StartTls');
+      if (login && !usernameTouched) setUsername(login);
+    },
+  });
+
   const resetCredentials = () => {
+    trust.reset();
     setPassword('');
     setTestSuccess(false);
   };
 
   const selectProvider = async (provider: ProviderId) => {
     resetCredentials();
+    // A login name belongs to one provider; start again from the address.
+    setUsername(email);
+    setUsernameTouched(false);
     setSelectedProvider(provider);
     setError(null);
     setTestSuccess(false);
@@ -108,21 +141,19 @@ export function useMailOnboardingController({
     }
   };
 
+  const markServersTouched = () => {
+    trust.onServersTouched();
+    setServerTouched(true);
+  };
+
   const applyServerTouched = (setter: (value: string) => void, value: string) => {
     setter(value);
-    setServerTouched(true);
+    markServersTouched();
   };
 
   const handleEmailBlur = () => {
     if (!email.includes('@') || serverTouched) return;
-    const smartDefaults = getSmartDefaults(email);
-    if (!smartDefaults) return;
-    setImapHost(smartDefaults.imapHost);
-    setImapPortText(String(smartDefaults.imapPort));
-    setImapEncryption(smartDefaults.imapEncryption);
-    setSmtpHost(smartDefaults.smtpHost);
-    setSmtpPortText(String(smartDefaults.smtpPort));
-    setSmtpEncryption(smartDefaults.smtpEncryption);
+    trust.onEmailBlur();
     if (!displayName) setDisplayName(deriveDisplayNameFromEmail(email));
   };
 
@@ -135,6 +166,7 @@ export function useMailOnboardingController({
   const buildRequestJson = (mode: 'test' | 'add', ports: {readonly imap: number; readonly smtp: number}) => buildMailCredentialsRequestJson({
     mode,
     email,
+    username,
     displayName,
     password,
     imapHost,
@@ -143,9 +175,11 @@ export function useMailOnboardingController({
     smtpHost,
     smtpPort: ports.smtp,
     smtpEncryption,
+    tlsPinSha256: trust.pin,
   });
 
   const handleTestConnection = async () => {
+    if (trust.blocked) return;
     if (!email.trim() || !password || !imapHost.trim()) {
       setError(copy('onboarding.testRequiredFields', 'Email, password, and IMAP host are required.'));
       return;
@@ -158,6 +192,7 @@ export function useMailOnboardingController({
     try {
       const result = await api.testConnection(buildRequestJson('test', ports));
       if (!result.ok) {
+        if (trust.noteFailure(result.resultJson)) return;
         const isHelperUnavailable = isMailHelperUnavailableError(result.resultJson);
         if (isHelperUnavailable) setMailServiceStatus('preparing');
         const fallback = isHelperUnavailable
@@ -175,6 +210,7 @@ export function useMailOnboardingController({
   };
 
   const handleAddAccount = async () => {
+    if (trust.blocked) return;
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(email.trim())) {
       setError(copy('onboarding.invalidEmail', 'Please enter a valid email address.'));
@@ -191,6 +227,7 @@ export function useMailOnboardingController({
     try {
       const result = await api.addAccount(buildRequestJson('add', ports));
       if (!result.ok) {
+        if (trust.noteFailure(result.resultJson)) return;
         const isHelperUnavailable = isMailHelperUnavailableError(result.resultJson);
         if (isHelperUnavailable) setMailServiceStatus('preparing');
         const fallback = isHelperUnavailable
@@ -279,10 +316,17 @@ export function useMailOnboardingController({
     selectedProvider,
     providerState: {visibleProviders, hasHiddenProviders: visibleProviders.length < PROVIDERS.length, showAllProviders, mailServiceStatus, error, busy},
     providerActions: {onSelectProvider: selectProvider, onShowAllProvidersChange: setShowAllProviders},
-    credentialsState: {selectedProvider, email, displayName, password, imapHost, smtpHost, imapPortText, smtpPortText, imapEncryption, smtpEncryption, showAdvanced, error, testSuccess, busy, actionFlags},
+    credentialsState: {selectedProvider, email, username, displayName, password, imapHost, smtpHost, imapPortText, smtpPortText, imapEncryption, smtpEncryption, showAdvanced, error, testSuccess, busy, actionFlags, trust},
     credentialsActions: {
       onBack: () => { resetCredentials(); setStep('provider'); setSelectedProvider(null); setError(null); },
-      onEmailChange: setEmail,
+      onEmailChange: (value) => {
+        setEmail(value);
+        if (!usernameTouched) setUsername(value);
+      },
+      onUsernameChange: (value) => {
+        setUsername(value);
+        setUsernameTouched(true);
+      },
       onDisplayNameChange: setDisplayName,
       onPasswordChange: setPassword,
       onEmailBlur: handleEmailBlur,
@@ -291,8 +335,8 @@ export function useMailOnboardingController({
       onSmtpHostChange: value => applyServerTouched(setSmtpHost, value),
       onImapPortTextChange: value => applyServerTouched(setImapPortText, value),
       onSmtpPortTextChange: value => applyServerTouched(setSmtpPortText, value),
-      onImapEncryptionChange: value => { setImapEncryption(value); setServerTouched(true); },
-      onSmtpEncryptionChange: value => { setSmtpEncryption(value); setServerTouched(true); },
+      onImapEncryptionChange: value => { setImapEncryption(value); markServersTouched(); },
+      onSmtpEncryptionChange: value => { setSmtpEncryption(value); markServersTouched(); },
       onTestConnection: handleTestConnection,
       onAddAccount: handleAddAccount,
     },

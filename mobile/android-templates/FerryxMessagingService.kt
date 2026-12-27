@@ -9,11 +9,14 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
+import com.google.android.gms.tasks.Tasks
+import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * FCM push receiver for Ferryx Android.
@@ -24,8 +27,41 @@ import java.util.Locale
  * `kind == "clear"` cancels matching delivered notifications by `structural_key`.
  */
 class FerryxMessagingService : FirebaseMessagingService() {
+    override fun onNewToken(token: String) {
+        PushBridge.newToken(this, token)
+    }
+
+    /** FCM dropped pending messages, so every account is synced. */
+    override fun onDeletedMessages() {
+        MailSyncWork.enqueue(this, null)
+    }
+
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
+        MailPeriodicWork.recordPriority(this, data["kind"], message.originalPriority, message.priority)
+        when (PushRouting.route(data)) {
+            PushRouting.Route.AGENT -> showAgentPush(data)
+            PushRouting.Route.SEALED -> {
+                showAgentPush(data)
+                PushBridge.signal(this, data)
+            }
+            PushRouting.Route.ATTENTION -> {
+                postNotification(
+                    tag = "ferryx-mail-attention",
+                    title = data["title"] ?: "Ferryx",
+                    body = data["body"]?.takeIf { it.isNotBlank() } ?: getString(R.string.mail_attention_body),
+                    deepLink = NotificationTapBridge.ATTENTION_LINK,
+                    loudness = "active",
+                )
+                PushBridge.signal(this, data)
+            }
+            PushRouting.Route.SIGNAL ->
+                if (MailPolicy.needsWork(data["kind"])) MailSyncWork.enqueue(this, data)
+                else PushBridge.signal(this, data)
+        }
+    }
+
+    private fun showAgentPush(data: Map<String, String>) {
         val rawEnvelope = data["envelope"]
         if (rawEnvelope.isNullOrBlank()) {
             showScrubbedNotification(tag = "ferryx-default")
@@ -38,21 +74,34 @@ class FerryxMessagingService : FirebaseMessagingService() {
             return
         }
 
-        val sealKey = loadSealKey(envelope.grant)
+        val isClear = envelope.kind == "clear"
+        val sealKey = NotificationTapBridge.loadPushSealKey(this, envelope.grant)
         if (sealKey == null) {
-            showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+            if (!isClear) {
+                showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+            }
             return
         }
 
-        val ledgerFile = File(filesDir, "push/seq-ledger.tsv")
-        val ledger = PushPayloadDecoder.SeqLedger.load(ledgerFile)
-        when (val result = PushPayloadDecoder.unsealWithLedger(sealKey, envelope, ledger)) {
+        val ledgerFile = File(filesDir, PushPayloadDecoder.SEQ_LEDGER_RELATIVE_PATH)
+        val result = try {
+            PushPayloadDecoder.SeqLedger.withLock {
+                val ledger = PushPayloadDecoder.SeqLedger.load(ledgerFile)
+                val decoded = PushPayloadDecoder.unsealWithLedger(sealKey, envelope, ledger)
+                if (decoded is PushPayloadDecoder.DecodeResult.Clear || decoded is PushPayloadDecoder.DecodeResult.Alert) {
+                    ledger.saveAtomically(ledgerFile)
+                }
+                decoded
+            }
+        } finally {
+            sealKey.fill(0)
+        }
+
+        when (result) {
             is PushPayloadDecoder.DecodeResult.Clear -> {
-                ledger.saveAtomically(ledgerFile)
                 cancelByStructuralKey(result.structuralKey)
             }
             is PushPayloadDecoder.DecodeResult.Alert -> {
-                ledger.saveAtomically(ledgerFile)
                 showDecodedNotification(
                     structuralKey = result.envelope.structuralKey,
                     envelopeKind = result.envelope.kind,
@@ -60,7 +109,9 @@ class FerryxMessagingService : FirebaseMessagingService() {
                 )
             }
             is PushPayloadDecoder.DecodeResult.Failure -> {
-                showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+                if (!isClear) {
+                    showScrubbedNotification(tag = envelope.structuralKey.ifBlank { "ferryx-default" })
+                }
             }
         }
     }
@@ -81,25 +132,8 @@ class FerryxMessagingService : FirebaseMessagingService() {
         null
     }
 
-    private fun loadSealKey(grant: String): ByteArray? {
-        val prefs = getSharedPreferences(PushPayloadDecoder.SEAL_KEY_PREFS, Context.MODE_PRIVATE)
-        val perGrant = prefs.getString(PushPayloadDecoder.sealKeyPrefKey(grant), null)
-        if (!perGrant.isNullOrBlank()) {
-            try {
-                return PushPayloadDecoder.decodeKeyB64(perGrant)
-            } catch (_: Exception) {
-                // Fall through to legacy master key if present.
-            }
-        }
-        val legacy = prefs.getString(PushPayloadDecoder.MASTER_KEY_PREF, null) ?: return null
-        return try {
-            PushPayloadDecoder.decodeKeyB64(legacy)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun cancelByStructuralKey(structuralKey: String) {
+        if (structuralKey.isBlank()) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(structuralKey, NOTIFICATION_ID)
     }
@@ -135,6 +169,20 @@ class FerryxMessagingService : FirebaseMessagingService() {
             )
         } catch (_: Exception) {
             DecodedAlertFields("Ferryx", "You have a new update. Open Ferryx to view.", "", "")
+        }
+        // A watching computer's new-mail alert shares the announced ledger of the phone's sync.
+        val mail = runCatching { JSONObject(plaintextJson) }.getOrNull()
+        val mailKey = mail?.optString("mail_key").orEmpty()
+        if (mail != null && MailPolicy.isMailAlert(mailKey)) {
+            MailNoticeBridge.showSealed(
+                this,
+                mailKey,
+                mail.optString("account"),
+                mail.optString("category"),
+                decoded.title,
+                mail.optString("body"),
+            )
+            return
         }
         val autoMessaging = isSupervisorOrDecisionAlert(
             deepLink = decoded.deepLink,
@@ -177,7 +225,7 @@ class FerryxMessagingService : FirebaseMessagingService() {
         threadId: String = "",
     ) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        ensureChannel(manager)
+        ensureChannels(manager)
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -193,13 +241,14 @@ class FerryxMessagingService : FirebaseMessagingService() {
         )
 
         val normalizedLoudness = loudness.trim().lowercase(Locale.ROOT)
+        val channelId = channelForLoudness(normalizedLoudness)
         val priority = when (normalizedLoudness) {
             "passive" -> NotificationCompat.PRIORITY_LOW
-            "active" -> NotificationCompat.PRIORITY_DEFAULT
-            else -> NotificationCompat.PRIORITY_HIGH
+            "timesensitive", "time-sensitive" -> NotificationCompat.PRIORITY_HIGH
+            else -> NotificationCompat.PRIORITY_DEFAULT
         }
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(body)
@@ -225,6 +274,13 @@ class FerryxMessagingService : FirebaseMessagingService() {
         }
 
         manager.notify(tag, NOTIFICATION_ID, builder.build())
+    }
+
+    private fun channelForLoudness(normalizedLoudness: String): String = when (normalizedLoudness) {
+        "passive" -> CHANNEL_ID_PASSIVE
+        "active" -> CHANNEL_ID_ACTIVE
+        "timesensitive", "time-sensitive" -> CHANNEL_ID_URGENT
+        else -> CHANNEL_ID_ACTIVE
     }
 
     private fun applyAndroidAutoMessagingStyle(
@@ -339,19 +395,36 @@ class FerryxMessagingService : FirebaseMessagingService() {
         )
     }
 
-    private fun ensureChannel(manager: NotificationManager) {
+    private fun ensureChannels(manager: NotificationManager) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
+            val passive = NotificationChannel(
+                CHANNEL_ID_PASSIVE,
+                "Ferryx Quiet Updates",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                setSound(null, null)
+                enableVibration(false)
+            }
+            val active = NotificationChannel(
+                CHANNEL_ID_ACTIVE,
                 "Ferryx Alerts",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            )
+            val urgent = NotificationChannel(
+                CHANNEL_ID_URGENT,
+                "Ferryx Urgent Decisions",
                 NotificationManager.IMPORTANCE_HIGH,
             )
-            manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(passive)
+            manager.createNotificationChannel(active)
+            manager.createNotificationChannel(urgent)
         }
     }
 
     companion object {
-        const val CHANNEL_ID = "ferryx_alerts"
+        const val CHANNEL_ID_PASSIVE = "ferryx_alerts_passive"
+        const val CHANNEL_ID_ACTIVE = "ferryx_alerts_active"
+        const val CHANNEL_ID_URGENT = "ferryx_alerts_urgent"
         private const val NOTIFICATION_ID = 4100
         private const val AUTO_REPLY_RECEIVER_CLASS = "com.ferryx.mobile.auto.AutoReplyReceiver"
         private const val ACTION_AUTO_REPLY = "com.ferryx.mobile.auto.ACTION_AUTO_REPLY"
@@ -365,5 +438,18 @@ class FerryxMessagingService : FirebaseMessagingService() {
         private const val EXTRA_SESSION_REF = "ferryx_session_ref"
         private const val EXTRA_PROMPT_ID = "ferryx_prompt_id"
         private const val EXTRA_THREAD_ID = "ferryx_thread_id"
+    }
+}
+
+/**
+ * The current FCM token, loaded by class name from `mobile/src-tauri/src/push/android.rs`. Only
+ * called after the user allowed notifications, which is what turns auto-init on.
+ */
+object FcmTokenSource {
+    @JvmStatic
+    fun fetch(context: Context): String {
+        val messaging = FirebaseMessaging.getInstance()
+        messaging.isAutoInitEnabled = true
+        return Tasks.await(messaging.token, 30, TimeUnit.SECONDS)
     }
 }

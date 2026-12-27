@@ -210,21 +210,23 @@ function start(): void {
       if (epoch !== generation || mutationEpoch !== fetchStartMutationEpoch) return;
       let resolved = normalizeNotificationSettings(remote, DEFAULT_NOTIFICATION_SETTINGS);
       if (!migratedLegacyToRust) {
-        migratedLegacyToRust = true;
         const legacy = readLegacyLocalStorageSettings();
-        if (legacy) {
+        if (!legacy) {
+          migratedLegacyToRust = true;
+        } else {
           resolved = normalizeNotificationSettings(legacy, resolved);
           try {
-            window.localStorage.removeItem(NOTIFICATION_SETTINGS_STORAGE_KEY);
-          } catch {
-            // ignore
-          }
-          try {
             const saved = await persistNotificationSettings(resolved);
+            migratedLegacyToRust = true;
+            try {
+              window.localStorage.removeItem(NOTIFICATION_SETTINGS_STORAGE_KEY);
+            } catch {
+              // ignore
+            }
             if (epoch !== generation || mutationEpoch !== fetchStartMutationEpoch) return;
             resolved = normalizeNotificationSettings(saved, resolved);
           } catch {
-            // Best-effort migration; keep resolved in memory.
+            // Keep legacy localStorage key intact so a later retry can persist it to Rust.
           }
         }
       }
@@ -239,6 +241,7 @@ export function stopNotificationSettingsStore(): void {
   generation += 1;
   started = false;
   inFlightWrites = 0;
+  migratedLegacyToRust = false;
   if (unlistenFn) {
     const unlisten = unlistenFn;
     unlistenFn = null;

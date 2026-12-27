@@ -7,7 +7,9 @@
 //! completion handler, never AppKit.
 
 use super::activation::{route_activation, ActivationAction, NotificationActivations};
-use super::macos_submission::{PRESENT_IN_FOREGROUND_KEY, TARGET_USER_INFO_KEY};
+use super::macos_submission::{
+    ATTENTION_KEY_USER_INFO_KEY, PRESENT_IN_FOREGROUND_KEY, TARGET_USER_INFO_KEY,
+};
 use block2::DynBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -134,7 +136,13 @@ fn route_from_content(
         .objectForKey(&key)
         .and_then(|obj| obj.downcast::<NSString>().ok())
         .map(|s| s.to_string());
-    route_activation(queue, action, raw.as_deref())
+    let attention_key_ns = NSString::from_str(ATTENTION_KEY_USER_INFO_KEY);
+    let raw_attention_key = content
+        .userInfo()
+        .objectForKey(&attention_key_ns)
+        .and_then(|obj| obj.downcast::<NSString>().ok())
+        .map(|s| s.to_string());
+    route_activation(queue, action, raw.as_deref(), raw_attention_key.as_deref())
 }
 
 /// Install the delegate on the shared notification center and keep the strong
@@ -159,9 +167,10 @@ pub(super) fn install_delegate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::activation::NotificationActivation;
     use crate::notification::macos_submission::test_support::native_content_for_test;
     use crate::notification::model::NotificationContent;
-    use ferryx_notify::{AttentionKey, BannerContent, NavigationTarget};
+    use ferryx_notify::{AttentionKey, BannerContent, NavigationTarget, SystemNoticeKind};
 
     fn content_for(
         target: Option<NavigationTarget>,
@@ -228,7 +237,51 @@ mod tests {
             ActivationAction::Default,
             &content
         ));
-        assert_eq!(queue.drain(), vec![nav]);
+        assert_eq!(
+            queue.drain(),
+            vec![NotificationActivation::new(
+                nav,
+                Some(AttentionKey::Session {
+                    host_id: "local".into(),
+                    backend_session_id: "bk-1".into(),
+                }),
+            )]
+        );
+    }
+
+    #[test]
+    fn default_action_preserves_mcp_attention_key_from_user_info() {
+        let queue = NotificationActivations::new();
+        let mcp_key = AttentionKey::System {
+            kind: SystemNoticeKind::Mcp,
+            id: "mcp-9".into(),
+        };
+        let nav = NavigationTarget::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-1".into(),
+            workspace_hint: Some("ws".into()),
+        };
+        let content = NotificationContent::from_banner(
+            &mcp_key,
+            &BannerContent {
+                title: "MCP".into(),
+                body: "Done".into(),
+                target: Some(nav.clone()),
+                prompt_action: None,
+            },
+            true,
+            true,
+        );
+        let native = Retained::into_super(native_content_for_test(&content));
+        assert!(route_from_content(
+            &queue,
+            ActivationAction::Default,
+            &native
+        ));
+        assert_eq!(
+            queue.drain(),
+            vec![NotificationActivation::new(nav, Some(mcp_key))]
+        );
     }
 
     #[test]

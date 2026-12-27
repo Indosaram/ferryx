@@ -4323,7 +4323,13 @@ export function selectTabActivitySummaries(
 
   const attentionSnapshot = getAttentionSnapshot();
   if (attentionSnapshot.revision > 0 || attentionSnapshot.items.length > 0) {
-    return overlayAttentionOnTabSummaries(attentionSnapshot, state.layout, state.sessions, result) as Record<string, ActivitySummary>;
+    return overlayAttentionOnTabSummaries(
+      attentionSnapshot,
+      state.layout,
+      state.sessions,
+      result,
+      state.worktreeLayouts,
+    ) as Record<string, ActivitySummary>;
   }
   return result;
 }

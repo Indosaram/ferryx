@@ -159,6 +159,15 @@ fn a_call_before_the_store_is_open_is_refused() {
 }
 
 #[test]
+fn a_changed_certificate_keeps_its_wire_code() {
+    let error = DispatchError::Failed(format!(
+        "Network error: {}: refused",
+        ferryx_mail_core::tls::CERTIFICATE_CHANGED
+    ));
+    assert_eq!(error.code(), "MAIL_CERTIFICATE_CHANGED");
+}
+
+#[test]
 fn a_no_trash_refusal_keeps_its_wire_code() {
     let refusal = DispatchError::Failed(
         "core error: Validation error: MAIL_NO_TRASH: this account has no Trash folder".into(),
@@ -203,6 +212,8 @@ fn owner_only_methods_are_known_methods() {
         "FlushOutbox",
         "RetryOutboxItem",
         "ScheduleSend",
+        "RescheduleScheduledSend",
+        "SendScheduledNow",
         "SendMdnReceipt",
         "DelegateEmail",
         "UpdateRsvp",
@@ -223,6 +234,10 @@ fn owner_only_methods_are_known_methods() {
         "DeleteAccount",
         "ReconnectAccount",
         "TestConnection",
+        "DiscoverMailSettings",
+        "DiscoverExchange",
+        "ProbeServerCertificate",
+        "ProbeMicrosoftAccess",
         "OAuthStartUrl",
         "OAuthComplete",
         "OAuthLoopbackSignIn",
@@ -234,6 +249,13 @@ fn owner_only_methods_are_known_methods() {
         "SaveAiConfig",
         "DeleteAiConfig",
         "TestAiConnection",
+        "MailSyncConfigure",
+        "MailSyncCreate",
+        "MailSyncDisable",
+        "MailSyncJoin",
+        "MailSyncNow",
+        "MailSyncRecovery",
+        "MailSyncReset",
         "CreateMailRule",
         "UpdateMailRule",
         "DeleteMailRule",

@@ -25,6 +25,9 @@ crates/ferryx-hub-http/Cargo.toml
 crates/ferryx-mail-proto/Cargo.toml
 crates/ferryx-account/Cargo.toml
 crates/ferryx-relay/Cargo.toml
+crates/ferryx-push/Cargo.toml
+crates/ferryx-mail-seal/Cargo.toml
+crates/ferryx-mail-watch/Cargo.toml
 crates/ferryx-dag/Cargo.toml
 crates/ferryx-power/Cargo.toml
 crates/ferryx-session/Cargo.toml

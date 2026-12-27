@@ -88,7 +88,7 @@ const messages = {
       },
       mobile: {
         title: 'Control your agents\nfrom your phone.',
-        description: 'A Tauri v2 companion for iOS and Android that connects to your desktop relay. Triage approvals, review agent chats, or drop into a terminal from anywhere. Build from source (com.ferryx.mobile); App Store and Google Play releases are pending.',
+        description: 'A Tauri v2 app for iOS and Android that connects to your desktop relay. Triage approvals, review agent chats, or drop into a terminal from anywhere. Build from source (com.ferryx.mobile); App Store and Google Play releases are pending.',
         link: 'Build from source on GitHub',
         linkHref: 'https://github.com/Indosaram/ferryx/blob/main/mobile/README.md',
         points: [

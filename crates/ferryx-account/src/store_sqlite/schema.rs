@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -36,6 +36,12 @@ const TOKEN_CLAIM_REVISION_SCHEMA_VERSION: u32 = 10;
 const RELAY_ROUTES_SCHEMA_VERSION: u32 = 11;
 /// Schema version written by the multi-bot `supervisor_hosting` migration.
 const MULTI_BOT_HOSTING_SCHEMA_VERSION: u32 = 12;
+/// Schema version written by the content-free mail alert registry migration.
+const MAIL_ALERTS_SCHEMA_VERSION: u32 = 13;
+/// Schema version written by the mail host watcher and expiry notice migration.
+const MAIL_HOST_WATCH_SCHEMA_VERSION: u32 = 14;
+/// Schema version written by the mail decision sync migration.
+const MAIL_SYNC_SCHEMA_VERSION: u32 = 15;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -328,6 +334,15 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     }
     if user_version < MULTI_BOT_HOSTING_SCHEMA_VERSION && !read_only {
         migrate_to_v12(conn)?;
+    }
+    if user_version < MAIL_ALERTS_SCHEMA_VERSION && !read_only {
+        migrate_to_v13(conn)?;
+    }
+    if user_version < MAIL_HOST_WATCH_SCHEMA_VERSION && !read_only {
+        migrate_to_v14(conn)?;
+    }
+    if user_version < MAIL_SYNC_SCHEMA_VERSION && !read_only {
+        migrate_to_v15(conn)?;
     }
 
     Ok(())
@@ -796,6 +811,159 @@ fn migrate_to_v12(conn: &mut Connection) -> Result<(), String> {
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v12 multi-bot hosting migration: {error}"))
+}
+
+/// Adds the content-free mail alert registry tables (`mail_alert_devices`,
+/// `mail_alert_challenges`, `mail_alert_mailboxes`, `mail_alert_nonces`, `mail_alert_pending_watcher_deletions`).
+fn migrate_to_v13(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v13 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_alert_devices (
+            device_id TEXT PRIMARY KEY,
+            public_key BLOB NOT NULL UNIQUE,
+            push_platform TEXT NOT NULL CHECK (push_platform IN ('apns', 'fcm')),
+            push_token_enc BLOB NOT NULL,
+            push_token_hmac BLOB NOT NULL,
+            apns_env TEXT CHECK (apns_env IS NULL OR apns_env IN ('sandbox', 'production')),
+            last_checkin_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS mail_alert_devices_token
+            ON mail_alert_devices(push_token_hmac);
+
+        -- Registrations not yet proven to reach their push token.
+        CREATE TABLE IF NOT EXISTS mail_alert_challenges (
+            device_id TEXT PRIMARY KEY,
+            public_key BLOB NOT NULL,
+            push_platform TEXT NOT NULL CHECK (push_platform IN ('apns', 'fcm')),
+            push_token_enc BLOB NOT NULL,
+            push_token_hmac BLOB NOT NULL,
+            apns_env TEXT CHECK (apns_env IS NULL OR apns_env IN ('sandbox', 'production')),
+            nonce_hash BLOB NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mail_alert_mailboxes (
+            mailbox_handle TEXT PRIMARY KEY,
+            device_id TEXT NOT NULL REFERENCES mail_alert_devices(device_id) ON DELETE CASCADE,
+            provider TEXT NOT NULL,
+            gmail_address_hmac BLOB,
+            client_state_hash BLOB,
+            watcher_capability_hash BLOB,
+            server_watch_state TEXT,
+            server_watch_state_num INTEGER NOT NULL DEFAULT 0,
+            collapse_id TEXT,
+            provider_subscription_id TEXT,
+            expires_at INTEGER,
+            pulse_flag INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS mail_alert_mailboxes_device
+            ON mail_alert_mailboxes(device_id);
+        CREATE INDEX IF NOT EXISTS mail_alert_mailboxes_gmail_hmac
+            ON mail_alert_mailboxes(gmail_address_hmac)
+            WHERE gmail_address_hmac IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS mail_alert_mailboxes_sub
+            ON mail_alert_mailboxes(provider_subscription_id)
+            WHERE provider_subscription_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS mail_alert_nonces (
+            device_id TEXT NOT NULL REFERENCES mail_alert_devices(device_id) ON DELETE CASCADE,
+            nonce TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (device_id, nonce)
+        );
+        CREATE INDEX IF NOT EXISTS mail_alert_nonces_expires
+            ON mail_alert_nonces(expires_at);
+
+        CREATE TABLE IF NOT EXISTS mail_alert_pending_watcher_deletions (
+            deletion_id TEXT PRIMARY KEY,
+            mailbox_handle TEXT NOT NULL,
+            watcher_capability_hash BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .map_err(|error| format!("Failed to create v13 mail alert registry tables: {error}"))?;
+    tx.pragma_update(None, "user_version", MAIL_ALERTS_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {MAIL_ALERTS_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v13 mail alert registry migration: {error}"))
+}
+
+/// Adds `mail_alert_host_watchers` (a user's own computer watching a mailbox) and
+/// `mail_alert_expiry_notices` (the subscription expiry already announced).
+fn migrate_to_v14(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v14 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_alert_host_watchers (
+            mailbox_handle TEXT PRIMARY KEY
+                REFERENCES mail_alert_mailboxes(mailbox_handle) ON DELETE CASCADE,
+            capability_hash BLOB NOT NULL,
+            last_seen_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mail_alert_expiry_notices (
+            mailbox_handle TEXT PRIMARY KEY
+                REFERENCES mail_alert_mailboxes(mailbox_handle) ON DELETE CASCADE,
+            expires_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .map_err(|error| format!("Failed to create v14 mail host watcher tables: {error}"))?;
+    tx.pragma_update(None, "user_version", MAIL_HOST_WATCH_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {MAIL_HOST_WATCH_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v14 mail host watcher migration: {error}"))
+}
+
+/// Adds the end-to-end encrypted mail decision store (`mail_sync_accounts`,
+/// `mail_sync_records`), separate from browser sync.
+fn migrate_to_v15(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v15 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_sync_accounts (
+            user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+            key_id TEXT,
+            seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS mail_sync_records (
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            record_id TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version > 0),
+            seq INTEGER NOT NULL,
+            ciphertext BLOB NOT NULL,
+            deleted INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, record_id)
+        );
+        CREATE INDEX IF NOT EXISTS mail_sync_records_feed ON mail_sync_records(user_id, seq);
+        "#,
+    )
+    .map_err(|error| format!("Failed to apply v15 mail sync migration: {error}"))?;
+    tx.pragma_update(None, "user_version", MAIL_SYNC_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {MAIL_SYNC_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v15 mail sync migration: {error}"))
 }
 
 #[cfg(test)]

@@ -13,6 +13,20 @@ const REMOTE_MAIL_LABELS = {
     loading: "Loading mail…",
     reconnecting: "Reconnecting…",
     unavailable: "Mail is unavailable until the connection is back.",
+    addAccount: "Add mail account",
+    openLocal: "Open mail on this phone",
+    source: "Mail source",
+    thisPhone: "This phone",
+    computer: "Computer",
+    signIn: "Sign in",
+    back: "Back",
+    checking: "Checking mail on this phone…",
+    resetTitle: "Sign in to mail again",
+    resetBody: "The key that protects the mail saved on this phone can no longer be read. Delete the saved copy, then add your accounts again. Mail on the server is not deleted, but drafts and unsent mail kept only on this phone are lost.",
+    reset: "Delete saved mail and sign in again",
+    resetConfirm: "Delete it now",
+    cancel: "Cancel",
+    resetFailed: "The saved mail could not be deleted. Try again.",
   },
   ko: {
     tab: "메일",
@@ -20,6 +34,20 @@ const REMOTE_MAIL_LABELS = {
     loading: "메일을 불러오는 중…",
     reconnecting: "다시 연결하는 중…",
     unavailable: "연결이 돌아올 때까지 메일을 열 수 없어요.",
+    addAccount: "메일 계정 추가",
+    openLocal: "이 휴대폰의 메일 열기",
+    source: "메일 위치",
+    thisPhone: "이 휴대폰",
+    computer: "컴퓨터",
+    signIn: "로그인",
+    back: "뒤로",
+    checking: "이 휴대폰의 메일을 확인하는 중…",
+    resetTitle: "메일에 다시 로그인해야 해요",
+    resetBody: "이 휴대폰에 저장한 메일을 보호하는 키를 더 이상 읽을 수 없어요. 저장본을 삭제한 뒤 계정을 다시 추가하세요. 서버의 메일은 삭제되지 않지만, 이 휴대폰에만 있는 임시 보관 메일과 보내지 않은 메일은 사라져요.",
+    reset: "저장한 메일 삭제하고 다시 로그인",
+    resetConfirm: "지금 삭제",
+    cancel: "취소",
+    resetFailed: "저장한 메일을 삭제하지 못했어요. 다시 시도하세요.",
   },
 } as const;
 
@@ -66,15 +94,17 @@ export interface RemoteMailSurfaceProps {
   readonly visible?: boolean;
   /** The secure channel dropped for a moment: Mail stays mounted and says it is reconnecting. */
   readonly reconnecting?: boolean;
+  /** Opens Mail settings on this pane as soon as the surface mounts. */
+  readonly initialSettingsPane?: string;
 }
 
 /**
  * Mail host surface for Ferryx Remote (phone tab & wide-web view mode). The Mail bundle itself
  * is lazy, so RemoteApp's initial load stays small and this surface owns the only loading state.
  */
-export function RemoteMailSurface({ host, visible = true, reconnecting = false }: RemoteMailSurfaceProps) {
+export function RemoteMailSurface({ host, visible = true, reconnecting = false, initialSettingsPane }: RemoteMailSurfaceProps) {
   const labels = remoteMailLabels();
-  const [settingsPane, setSettingsPane] = useState<string | null>(null);
+  const [settingsPane, setSettingsPane] = useState<string | null>(initialSettingsPane ?? null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState<number | null>(() =>

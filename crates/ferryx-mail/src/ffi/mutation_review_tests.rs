@@ -128,11 +128,13 @@ fn s08_rule_delete_has_durable_server_intent() {
     let conn = pool.get().unwrap();
     conn.execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", [])
         .unwrap();
+    conn.execute("INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('trash', 'acc1', 'Trash', 'Trash', 'trash')", []).unwrap();
     rule(&conn, "acc1", json!([{"type":"delete"}]));
     evaluate_rules_for_email(&conn, "acc1", "em1").unwrap();
     let queued = offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
     assert_eq!(queued.len(), 1, "rule deletion discarded remote intent");
-    assert_eq!(queued[0].mutation_type, "delete");
+    assert_eq!(queued[0].mutation_type, "move");
+    assert_eq!(queued[0].target_folder.as_deref(), Some("Trash"));
     assert_eq!(queued[0].folder_path.as_deref(), Some("INBOX"));
 }
 

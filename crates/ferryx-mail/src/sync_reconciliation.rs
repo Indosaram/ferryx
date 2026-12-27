@@ -1,9 +1,10 @@
 use super::*;
+use ferryx_mail_core::mailbox::MessageRef;
 
 pub(super) struct Selection {
     cursor: u32,
     version: i64,
-    uids: Vec<u32>,
+    messages: Vec<MessageRef>,
 }
 
 pub(super) struct Snapshot {
@@ -17,30 +18,37 @@ pub(super) fn select(conn: &rusqlite::Connection, folder: &FolderSyncTarget) -> 
         [&folder.id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut statement = conn
-        .prepare("SELECT uid FROM emails WHERE folder_id=?1 AND uid>?2 ORDER BY uid LIMIT 500")?;
-    let mut uids = statement
-        .query_map(params![folder.id, cursor], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<u32>>>()?;
-    if uids.is_empty() && cursor != 0 {
-        uids = statement
-            .query_map(params![folder.id, 0], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<u32>>>()?;
+    let mut statement = conn.prepare(
+        "SELECT uid, remote_id FROM emails WHERE folder_id=?1 AND uid>?2 ORDER BY uid LIMIT 500",
+    )?;
+    let message = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MessageRef> {
+        Ok(MessageRef {
+            uid: row.get(0)?,
+            remote_id: row.get(1)?,
+        })
+    };
+    let mut messages = statement
+        .query_map(params![folder.id, cursor], message)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if messages.is_empty() && cursor != 0 {
+        messages = statement
+            .query_map(params![folder.id, 0], message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
     }
     Ok(Selection {
         cursor,
         version,
-        uids,
+        messages,
     })
 }
 
 pub(super) fn fetch(
-    client: &mut ferryx_mail_core::imap_client::ImapClient,
+    mailbox: &mut dyn MailboxBackend,
     folder: &FolderSyncTarget,
     epoch: u32,
     selection: Selection,
 ) -> Result<Snapshot> {
-    let (flags, selected_epoch) = client.fetch_uid_flags(&folder.path, &selection.uids)?;
+    let (flags, selected_epoch) = mailbox.message_flags(&folder.path, &selection.messages)?;
     if selected_epoch != epoch {
         return Err(MailFfiError::Internal(
             "mailbox epoch changed during flag reconciliation".into(),
@@ -81,7 +89,7 @@ pub(super) fn apply(
         .iter()
         .map(|(uid, read, starred)| (*uid, (*read, *starred)))
         .collect();
-    for uid in &snapshot.selection.uids {
+    for MessageRef { uid, .. } in &snapshot.selection.messages {
         let account: String = conn.query_row(
             "SELECT account_id FROM folders WHERE id=?1",
             [&folder.id],
@@ -107,7 +115,11 @@ pub(super) fn apply(
             )?;
         }
     }
-    let cursor = snapshot.selection.uids.last().copied().unwrap_or(0);
+    let cursor = snapshot
+        .selection
+        .messages
+        .last()
+        .map_or(0, |last| last.uid);
     conn.execute(
         "UPDATE folders SET reconciliation_uid=?1, reconciliation_version=reconciliation_version+1,
         total_count=(SELECT count(*) FROM emails WHERE folder_id=?2),

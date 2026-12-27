@@ -6,7 +6,7 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 const WIRE_VECTORS_JSON: &str = include_str!("../../../contracts/notification-wire-vectors.json");
 
@@ -40,14 +40,58 @@ fn derive_push_key(master_key: &[u8]) -> [u8; 32] {
     out
 }
 
-fn unseal_envelope(master_key: &[u8; 32], env: &SealedEnvelopeFixture) -> String {
-    assert_eq!(env.v, 1);
-    let nonce_bytes = URL_SAFE_NO_PAD.decode(&env.nonce).unwrap();
-    assert_eq!(nonce_bytes.len(), 12);
-    let ct_bytes = URL_SAFE_NO_PAD.decode(&env.ct).unwrap();
+pub fn canonical_aad(
+    version: u8,
+    grant: &str,
+    id: &str,
+    kind: &str,
+    seq: u64,
+    structural_key: &str,
+) -> Vec<u8> {
+    let grant_bytes = grant.as_bytes();
+    let id_bytes = id.as_bytes();
+    let kind_bytes = kind.as_bytes();
+    let skey_bytes = structural_key.as_bytes();
+    let mut aad = Vec::with_capacity(
+        1 + 4
+            + grant_bytes.len()
+            + 4
+            + id_bytes.len()
+            + 4
+            + kind_bytes.len()
+            + 8
+            + 4
+            + skey_bytes.len(),
+    );
+    aad.push(version);
+    aad.extend_from_slice(&(grant_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(grant_bytes);
+    aad.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(id_bytes);
+    aad.extend_from_slice(&(kind_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(kind_bytes);
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aad.extend_from_slice(&(skey_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(skey_bytes);
+    aad
+}
+
+fn try_unseal_envelope(master_key: &[u8; 32], env: &SealedEnvelopeFixture) -> Result<String, ()> {
+    let nonce_bytes = URL_SAFE_NO_PAD.decode(&env.nonce).map_err(|_| ())?;
+    if nonce_bytes.len() != 12 {
+        return Err(());
+    }
+    let ct_bytes = URL_SAFE_NO_PAD.decode(&env.ct).map_err(|_| ())?;
     let key = derive_push_key(master_key);
-    let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-    let aad = format!("{}\0{}\0{}", env.grant, env.id, env.kind).into_bytes();
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| ())?;
+    let aad = canonical_aad(
+        env.v,
+        &env.grant,
+        &env.id,
+        &env.kind,
+        env.seq,
+        &env.structural_key,
+    );
     let plaintext = cipher
         .decrypt(
             Nonce::from_slice(&nonce_bytes),
@@ -56,8 +100,14 @@ fn unseal_envelope(master_key: &[u8; 32], env: &SealedEnvelopeFixture) -> String
                 aad: &aad,
             },
         )
-        .expect("AES-256-GCM decryption with canonical AAD must succeed");
-    String::from_utf8(plaintext).unwrap()
+        .map_err(|_| ())?;
+    String::from_utf8(plaintext).map_err(|_| ())
+}
+
+fn unseal_envelope(master_key: &[u8; 32], env: &SealedEnvelopeFixture) -> String {
+    assert_eq!(env.v, 1);
+    try_unseal_envelope(master_key, env)
+        .expect("AES-256-GCM decryption with canonical AAD must succeed")
 }
 
 #[test]
@@ -124,6 +174,21 @@ fn wire_vectors_sealed_alert_and_clear_decrypt_with_push_seal_algorithm() {
         serde_json::from_value(alert_apns["envelope"].clone()).unwrap();
     assert_eq!(alert_env.seq, 42);
     assert_eq!(alert_env.structural_key, "decision:sess-abc:tool_approval");
+    let alert_aad_hex = format!(
+        "{:x}",
+        Sha256::digest(canonical_aad(
+            alert_env.v,
+            &alert_env.grant,
+            &alert_env.id,
+            &alert_env.kind,
+            alert_env.seq,
+            &alert_env.structural_key,
+        ))
+    );
+    assert_eq!(
+        alert_aad_hex,
+        sealed["alert"]["aadSha256Hex"].as_str().unwrap()
+    );
     let alert_pt = unseal_envelope(&master_key, &alert_env);
     assert_eq!(alert_pt, sealed["alert"]["plaintext"].as_str().unwrap());
     let alert_json: Value = serde_json::from_str(&alert_pt).unwrap();
@@ -136,16 +201,50 @@ fn wire_vectors_sealed_alert_and_clear_decrypt_with_push_seal_algorithm() {
         sealed["alert"]["expectedLoudness"].as_str().unwrap()
     );
 
+    // Tampering seq, structural_key, or v must fail AEAD authentication.
+    let tampered_seq = SealedEnvelopeFixture {
+        seq: alert_env.seq + 1,
+        ..serde_json::from_value(alert_apns["envelope"].clone()).unwrap()
+    };
+    assert!(try_unseal_envelope(&master_key, &tampered_seq).is_err());
+
+    let tampered_skey = SealedEnvelopeFixture {
+        structural_key: "decision:other:tool_approval".to_string(),
+        ..serde_json::from_value(alert_apns["envelope"].clone()).unwrap()
+    };
+    assert!(try_unseal_envelope(&master_key, &tampered_skey).is_err());
+
+    let tampered_v = SealedEnvelopeFixture {
+        v: alert_env.v + 1,
+        ..serde_json::from_value(alert_apns["envelope"].clone()).unwrap()
+    };
+    assert!(try_unseal_envelope(&master_key, &tampered_v).is_err());
+
     // Clear vector
     let clear_apns = &sealed["clear"]["apns"];
     assert_eq!(clear_apns["aps"]["content-available"], 1);
-    assert_eq!(clear_apns["aps"]["mutable-content"], 1);
+    assert!(clear_apns["aps"].get("mutable-content").is_none());
     assert!(clear_apns["aps"].get("alert").is_none());
     assert!(clear_apns["aps"].get("sound").is_none());
     let clear_env: SealedEnvelopeFixture =
         serde_json::from_value(clear_apns["envelope"].clone()).unwrap();
     assert_eq!(clear_env.seq, 43);
     assert_eq!(clear_env.kind, "clear");
+    let clear_aad_hex = format!(
+        "{:x}",
+        Sha256::digest(canonical_aad(
+            clear_env.v,
+            &clear_env.grant,
+            &clear_env.id,
+            &clear_env.kind,
+            clear_env.seq,
+            &clear_env.structural_key,
+        ))
+    );
+    assert_eq!(
+        clear_aad_hex,
+        sealed["clear"]["aadSha256Hex"].as_str().unwrap()
+    );
     let clear_pt = unseal_envelope(&master_key, &clear_env);
     assert_eq!(clear_pt, sealed["clear"]["plaintext"].as_str().unwrap());
 }

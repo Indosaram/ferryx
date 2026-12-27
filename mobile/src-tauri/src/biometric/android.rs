@@ -28,7 +28,11 @@ fn take_exception(env: &mut JNIEnv) -> BiometricError {
         .and_then(|value| value.l())
         .ok()
         .filter(|object| !object.is_null())
-        .and_then(|object| env.get_string(&JString::from(object)).ok().map(String::from));
+        .and_then(|object| {
+            env.get_string(&JString::from(object))
+                .ok()
+                .map(String::from)
+        });
     match message.as_deref() {
         Some("USER_CANCELLED") => BiometricError::UserCancelled,
         Some("BIOMETRY_LOCKED") => BiometricError::BiometryLocked,
@@ -41,24 +45,41 @@ fn take_exception(env: &mut JNIEnv) -> BiometricError {
 
 /// Runs `work` with the bridge class and the application context on an attached thread.
 fn with_bridge<T>(
-    work: impl for<'local> FnOnce(&mut JNIEnv<'local>, &JClass<'local>, &JObject<'static>) -> jni::errors::Result<T>,
+    work: impl for<'local> FnOnce(
+        &mut JNIEnv<'local>,
+        &JClass<'local>,
+        &JObject<'static>,
+    ) -> jni::errors::Result<T>,
 ) -> Result<T, BiometricError> {
     let context = ndk_context::android_context();
     // SAFETY: ndk-context hands out the process JavaVM and the application context global
     // reference that Tauri's activity registered; both outlive this call.
-    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.map_err(|_| BiometricError::Unavailable)?;
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
+        .map_err(|_| BiometricError::Unavailable)?;
     let app_context = unsafe { JObject::from_raw(context.context().cast()) };
-    let mut guard = vm.attach_current_thread().map_err(|_| BiometricError::Unavailable)?;
+    let mut guard = vm
+        .attach_current_thread()
+        .map_err(|_| BiometricError::Unavailable)?;
     let env: &mut JNIEnv = &mut guard;
     let outcome = (|| {
         // A native worker thread sees only the system class loader; app classes come from the
         // context's loader.
         let loader = env
-            .call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+            .call_method(
+                &app_context,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
             .l()?;
         let name = env.new_string(BRIDGE_CLASS)?;
         let class = env
-            .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name)],
+            )?
             .l()?;
         work(env, &JClass::from(class), &app_context)
     })();
@@ -73,12 +94,21 @@ impl BiometricSecretBackend for KeystoreBackend {
     fn list_names(&self) -> Result<Vec<String>, BiometricError> {
         let json = with_bridge(|env, class, context| {
             let names = env
-                .call_static_method(class, "listNames", "(Landroid/content/Context;)Ljava/lang/String;", &[JValue::Object(context)])?
+                .call_static_method(
+                    class,
+                    "listNames",
+                    "(Landroid/content/Context;)Ljava/lang/String;",
+                    &[JValue::Object(context)],
+                )?
                 .l()?;
             Ok(String::from(env.get_string(&JString::from(names))?))
         })?;
-        let names: Vec<String> = serde_json::from_str(&json).map_err(|_| BiometricError::StoreFailed)?;
-        Ok(names.into_iter().filter(|name| super::valid_secret_name(name)).collect())
+        let names: Vec<String> =
+            serde_json::from_str(&json).map_err(|_| BiometricError::StoreFailed)?;
+        Ok(names
+            .into_iter()
+            .filter(|name| super::valid_secret_name(name))
+            .collect())
     }
 
     fn save_secret(&self, name: &str, value: &[u8]) -> Result<(), BiometricError> {
@@ -89,7 +119,11 @@ impl BiometricSecretBackend for KeystoreBackend {
                 class,
                 "save",
                 "(Landroid/content/Context;Ljava/lang/String;[B)V",
-                &[JValue::Object(context), JValue::Object(&name), JValue::Object(&value)],
+                &[
+                    JValue::Object(context),
+                    JValue::Object(&name),
+                    JValue::Object(&value),
+                ],
             )?;
             Ok(())
         })
@@ -108,7 +142,11 @@ impl BiometricSecretBackend for KeystoreBackend {
         })
     }
 
-    fn read_for_sealing(&self, name: &str, prompt: &UnlockPrompt<'_>) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+    fn read_for_sealing(
+        &self,
+        name: &str,
+        prompt: &UnlockPrompt<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
         let reason = prompt.reason();
         with_bridge(|env, class, context| {
             let name = env.new_string(name)?;
@@ -118,7 +156,11 @@ impl BiometricSecretBackend for KeystoreBackend {
                     class,
                     "readForSealing",
                     "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)[B",
-                    &[JValue::Object(context), JValue::Object(&name), JValue::Object(&reason)],
+                    &[
+                        JValue::Object(context),
+                        JValue::Object(&name),
+                        JValue::Object(&reason),
+                    ],
                 )?
                 .l()?,
             );

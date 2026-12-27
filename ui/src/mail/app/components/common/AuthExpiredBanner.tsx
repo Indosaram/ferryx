@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import * as api from "../../api";
+import { reconnectMailAccount } from "../../reconnect";
 import type { AccountSummary, AuthError } from "../../types";
 import { getErrorMessage } from "../../lib/utils";
 import { useToast } from "../ui/Toast";
@@ -29,7 +29,7 @@ export function AuthExpiredBanner({ authErrors, accounts }: AuthExpiredBannerPro
     return t(`auth.reasons.${reason}`);
   }
 
-  async function handleReconnect(accountId: string) {
+  async function handleReconnect({ account_id: accountId }: AuthError) {
     setReconnectingIds((prev) => {
       const next = new Set(prev);
       next.add(accountId);
@@ -37,7 +37,7 @@ export function AuthExpiredBanner({ authErrors, accounts }: AuthExpiredBannerPro
     });
 
     try {
-      await api.reconnectAccount(accountId);
+      await reconnectMailAccount(accountId);
     } catch (error) {
       toast("error", getErrorMessage(error, t("auth.reconnectFailed")));
     } finally {
@@ -70,7 +70,7 @@ export function AuthExpiredBanner({ authErrors, accounts }: AuthExpiredBannerPro
               </span>
               <button
                 type="button"
-                onClick={() => void handleReconnect(authError.account_id)}
+                onClick={() => void handleReconnect(authError)}
                 disabled={loading}
                 className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
               >

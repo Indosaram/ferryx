@@ -1,11 +1,10 @@
 // The mail UI's backend handle on Ferryx: delegates transport to `../shellTransport` (Tauri
-// daemon IPC by default, or the remote E2E transport when running inside `RemoteApp`), and
+// daemon IPC by default, the remote E2E transport inside `RemoteApp`, or the phone's own engine), and
 // maps every `MailEvent` onto the callback router the Maho mail UI listens on.
 
 import type { PageCallbackRouter, PageHandlerRemote } from "./maho_mail_mojom";
 import {
   callMail,
-  defaultTauriMailTransport,
   getMailTransport,
   onMailEvent,
   type MailBackendEvent,
@@ -225,6 +224,7 @@ export const callbackRouter = {
   onAccountsChanged: route((e) => (e.kind === "accountsChanged" ? [] : null)),
   onAuthRequired: route((e) => (e.kind === "authRequired" ? [e.accountId, e.provider, e.reason] : null)),
   onAuthRefreshSucceeded: route((e) => (e.kind === "authRefreshSucceeded" ? [e.accountId] : null)),
+  onAuthSignInFailed: route((e) => (e.kind === "authSignInFailed" ? [e.state] : null)),
   onNewMail: route((e) => (e.kind === "newMail" ? [e.accountId, e.emailId, e.messageId] : null)),
   onMutation: route(mutationArgs),
   onOutbox: route(outboxArgs),
@@ -257,32 +257,35 @@ export const callbackRouter = {
 
 // --- Methods the page handler answered itself ----------------------------------------------
 
+/** A transport without a method does not support it: nothing falls back to desktop commands. */
+const UNSUPPORTED = "not supported by this mail source";
+
 const pageMethods = {
   async beginOAuth(provider: string, reauthorizeAccountId: string) {
-    const transport = getMailTransport();
-    const fn = transport.beginOAuth ?? defaultTauriMailTransport.beginOAuth!;
-    return fn(provider, reauthorizeAccountId);
+    return (
+      (await getMailTransport().beginOAuth?.(provider, reauthorizeAccountId)) ?? {
+        ok: false,
+        errorJson: UNSUPPORTED,
+        state: "",
+      }
+    );
   },
   async cancelOAuth(state: string) {
-    const transport = getMailTransport();
-    const fn = transport.cancelOAuth ?? defaultTauriMailTransport.cancelOAuth!;
-    return fn(state);
+    return (await getMailTransport().cancelOAuth?.(state)) ?? { accepted: false };
   },
   closeOnboarding(): void {},
   async openAttachment(token: string) {
-    const transport = getMailTransport();
-    const fn = transport.openAttachment ?? defaultTauriMailTransport.openAttachment!;
-    return fn(token);
+    return (await getMailTransport().openAttachment?.(token)) ?? { ok: false, errorMsg: UNSUPPORTED };
   },
   async saveAttachment(token: string) {
-    const transport = getMailTransport();
-    const fn = transport.saveAttachment ?? defaultTauriMailTransport.saveAttachment!;
-    return fn(token);
+    return (
+      (await getMailTransport().saveAttachment?.(token)) ?? { ok: false, errorMsg: UNSUPPORTED, savedPath: "" }
+    );
   },
   async getDownloadDir() {
     const transport = getMailTransport();
-    const fn = transport.getDownloadDir ?? defaultTauriMailTransport.getDownloadDir!;
-    return fn();
+    if (!transport.getDownloadDir) throw new Error(UNSUPPORTED);
+    return transport.getDownloadDir();
   },
 };
 

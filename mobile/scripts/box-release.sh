@@ -7,6 +7,9 @@
 #   SIGN_P12, SIGN_P12_PASS, SIGN_PROFILE  the distribution .p12, its password, and the
 #                                          App Store .mobileprovision
 #   ASC_KEY_B64, ASC_KEY_ID, ASC_ISSUER    optional TestFlight upload credentials
+#   FERRYX_GOOGLE_IOS_CLIENT_ID, FERRYX_MAIL_GMAIL_TOPIC
+#                                          mail settings (mobile/README.md); the end of the
+#                                          build log warns about a missing one
 set -euo pipefail
 SIGN_P12="${SIGN_P12:-/tmp/dist.p12}"
 SIGN_P12_PASS="${SIGN_P12_PASS:-}"
@@ -139,6 +142,7 @@ IPA=$(find src-tauri/gen/apple -name "*.ipa" -newermt "-40 minutes" | head -1)
 echo "ipa=$IPA"
 ls -la "$IPA" || true
 if [ -n "$IPA" ]; then
+  bun scripts/check-release-secrets.mjs "$IPA"
   rm -rf /tmp/x && mkdir -p /tmp/x
   unzip -q "$IPA" -d /tmp/x
   APP=$(find /tmp/x/Payload -maxdepth 1 -name "*.app" | head -1)

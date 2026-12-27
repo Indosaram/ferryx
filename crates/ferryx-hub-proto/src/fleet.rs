@@ -114,6 +114,7 @@ fn fleet_session(
         branch: text("branch").map(str::to_owned),
         episode_id: text("episodeId").map(str::to_owned),
         completed_at_ms: millis("completedAtMs"),
+        turn_duration_ms: value.get("turnDurationMs").and_then(Value::as_u64),
         last_seen_at_ms: millis("lastSeenAtMs"),
         lease_expires_at_ms: millis("leaseExpiresAtMs"),
         outcome: text("outcome").map(str::to_owned),
@@ -193,4 +194,55 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
             .or_else(|| text("screenRevision"))
             .map(str::to_owned),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn merge_sessions_round_trips_turn_duration_ms() {
+        let labels = HashMap::from([("mac".to_owned(), "This Mac".to_owned())]);
+        let entries = [InventoryEntry {
+            host_id: "mac".to_owned(),
+            sessions: vec![
+                json!({
+                    "sessionId": "s1",
+                    "title": "Long turn",
+                    "cwd": "/work/ferryx",
+                    "agent": "claude",
+                    "state": "idle",
+                    "stateSource": "provider",
+                    "completedAtMs": 100_000,
+                    "turnDurationMs": 95_000,
+                    "observedAt": 100_050,
+                }),
+                json!({
+                    "sessionId": "s2",
+                    "title": "Legacy",
+                    "cwd": "/work/ferryx",
+                    "agent": "claude",
+                    "state": "idle",
+                    "stateSource": "provider",
+                    "observedAt": 100_050,
+                }),
+            ],
+            error: None,
+            stale: false,
+        }];
+
+        let merged = merge_sessions(&labels, &entries, 100_100);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].turn_duration_ms, Some(95_000));
+        assert_eq!(merged[1].turn_duration_ms, None);
+
+        let serialized_with = serde_json::to_value(&merged[0]).unwrap();
+        assert_eq!(serialized_with["turnDurationMs"], json!(95_000));
+        let round_tripped: FleetSession = serde_json::from_value(serialized_with).unwrap();
+        assert_eq!(round_tripped, merged[0]);
+
+        let serialized_without = serde_json::to_value(&merged[1]).unwrap();
+        assert!(serialized_without.get("turnDurationMs").is_none());
+    }
 }

@@ -30,6 +30,9 @@ export function useMailToasterId(): string {
   return useContext(MailToasterIdContext);
 }
 
+/** Which store this mail client shows (`local`, or one paired computer); null on a single-source host. */
+export const MailSourceContext = createContext<string | null>(null);
+
 /**
  * Host surface hosting this mail client. Controls titlebar drag-region ownership and compact/touch affordances.
  */

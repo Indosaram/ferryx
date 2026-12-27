@@ -1255,17 +1255,17 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::AcknowledgeAgentOutcome { session_id, expected_episode }) => {
-                    let current_episode = self.remote_state.agent_events.episode_id(&session_id);
-                    let should_clear_push = match expected_episode.as_deref() {
-                        Some(expected) => current_episode.as_deref() == Some(expected),
-                        None => true,
-                    };
                     match crate::remote::server::agent_control_service::acknowledge_outcome_episode(
                         &self.remote_state, &session_id, expected_episode.as_deref(),
                     ).await {
-                        Ok(()) => {
-                            if should_clear_push {
-                                let _ = self.remote_state.acknowledge_push(&session_id).await;
+                        Ok(matched) => {
+                            if matched {
+                                let canonical_ref =
+                                    crate::remote::server::agent_control_service::canonical_ack_session_ref(
+                                        &self.remote_state,
+                                        &session_id,
+                                    );
+                                let _ = self.remote_state.acknowledge_push(&canonical_ref).await;
                             }
                             DaemonResponse::AcknowledgeAgentOutcomeOk
                         }

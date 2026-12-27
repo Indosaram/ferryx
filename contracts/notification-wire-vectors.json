@@ -201,12 +201,13 @@
   },
   "sealedPush": {
     "hkdfInfo": "ferryx-push-seal-v1",
-    "aadFormat": "{grant}\\0{id}\\0{kind}",
+    "aadFormat": "[v:u8]||len_be32(grant)||grant||len_be32(id)||id||len_be32(kind)||kind||seq:be64||len_be32(structural_key)||structural_key",
     "masterKeyB64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
     "derivedKeyB64url": "tBY7fMdiwMfUND8ke2DvroDfhcWNL0-v8OFqs2V_zRk",
     "iosUserInfoUrlKey": "url",
     "androidDeepLinkExtra": "ferryx_deep_link",
     "alert": {
+      "aadSha256Hex": "e05e718b87da582fdea482dbb34d32ae389cd430db7362b773632ba3c40303bc",
       "apns": {
         "aps": {
           "alert": {
@@ -225,7 +226,7 @@
           "seq": 42,
           "structural_key": "decision:sess-abc:tool_approval",
           "nonce": "AAECAwQFBgcICQoL",
-          "ct": "MbjVKG3m4CJDMnfFb2LRwjM0poeSqfagVIrbVMSpMK76iCHjL-AkYC3SuuACeKUVZHdINAqqDAi2_GBQ_g0CTpu0gDbfi-27XzndXhvrdNwpd9quoLesLzQ-PokQjEyDttxASs1euEMpyu7_BQQGmlMRCuyfBik6eOqwaI4GwEuXQzTDAFP0tzRiezwOnGv9y9wPVOfXhBZvHg_k7X1UXM-0hHsdQZabUiR3WbPYdrcOPLk9eHkk3lEuLJeNFja8U4jcBBDw6O1Y7x3D1IT1gfgBc-bHaFDLbdQdE6F2gPxKOVkM-ZXY1EhAeDgA"
+          "ct": "MbjVKG3m4CJDMnfFb2LRwjM0poeSqfagVIrbVMSpMK76iCHjL-AkYC3SuuACeKUVZHdINAqqDAi2_GBQ_g0CTpu0gDbfi-27XzndXhvrdNwpd9quoLesLzQ-PokQjEyDttxASs1euEMpyu7_BQQGmlMRCuyfBik6eOqwaI4GwEuXQzTDAFP0tzRiezwOnGv9y9wPVOfXhBZvHg_k7X1UXM-0hHsdQZabUiR3WbPYdrcOPLk9eHkk3lEuLJeNFja8U4jcBBDw6O1Y7x3D1IT1gfgBc-bHaFDLbdQdE6FIj2bRwd4ugmnkMqgwYaWu"
         }
       },
       "plaintext": "{\"agent_id\":\"mac:sess-abc\",\"agent_name\":\"Claude\",\"worktree\":\"feature-x\",\"state\":\"decision\",\"title\":\"Decision needed\",\"body\":\"Claude in feature-x\",\"url\":\"/?panel=decision&session=mac%3Asess-abc\",\"loudness\":\"timeSensitive\"}",
@@ -233,10 +234,10 @@
       "expectedLoudness": "timeSensitive"
     },
     "clear": {
+      "aadSha256Hex": "31e2d024c3b19c3749266efb5bbd9ea365226985aa6866edcf4e2dd576592f21",
       "apns": {
         "aps": {
           "content-available": 1,
-          "mutable-content": 1,
           "thread-id": "decision:sess-abc:tool_approval"
         },
         "envelope": {
@@ -247,7 +248,7 @@
           "seq": 43,
           "structural_key": "decision:sess-abc:tool_approval",
           "nonce": "AQIDBAUGBwgJCgsM",
-          "ct": "UPTmkFNgh2Hqle2ghoXSj6_zn6riWgZjey_KtdpgStN4"
+          "ct": "UPTmkFNgh2Hqle2ghoXSj6_R_FMz69-KKgXXtDtcR7cu"
         }
       },
       "plaintext": "{\"state\":\"clear\"}"

@@ -4,7 +4,8 @@ import { EditAccountModal } from "../EditAccountModal";
 import { TestProviders } from "../../../test/mocks";
 import type { AccountResponse } from "../../../types";
 
-const { toastMock, getAccountMock, testConnectionMock, updateAccountMock } = vi.hoisted(() => ({
+const { toastMock, getAccountMock, testConnectionMock, updateAccountMock, probeMock } = vi.hoisted(() => ({
+  probeMock: vi.fn(),
   toastMock: vi.fn(),
   getAccountMock: vi.fn(),
   testConnectionMock: vi.fn(),
@@ -12,9 +13,11 @@ const { toastMock, getAccountMock, testConnectionMock, updateAccountMock } = vi.
 }));
 
 vi.mock("../../../api", () => ({
+  getAppSetting: vi.fn(async () => null),
   getAccount: getAccountMock,
   testConnection: testConnectionMock,
   updateAccount: updateAccountMock,
+  probeServerCertificate: probeMock,
 }));
 
 vi.mock("../../ui/Toast", () => ({
@@ -44,6 +47,20 @@ describe("EditAccountModal", () => {
     getAccountMock.mockResolvedValue(account);
     testConnectionMock.mockResolvedValue(true);
     updateAccountMock.mockResolvedValue(undefined);
+  });
+
+  it("keeps a separate username when the email address is repaired", async () => {
+    getAccountMock.mockResolvedValue({ ...account, username: "custom-login" });
+    render(
+      <EditAccountModal accountId="acc-1" isOpen={true} onClose={vi.fn()} onAccountUpdated={vi.fn()} />,
+      { wrapper: TestProviders },
+    );
+
+    fireEvent.change(await screen.findByLabelText(/email address/i), { target: { value: "new@example.com" } });
+    expect(screen.getByLabelText(/username/i)).toHaveValue("custom-login");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(updateAccountMock).toHaveBeenCalledWith({ id: "acc-1", email: "new@example.com" }));
   });
 
   it("returns null when closed", async () => {
@@ -105,6 +122,42 @@ describe("EditAccountModal", () => {
         }),
       );
     });
+  });
+
+  it("asks again when the pinned certificate changed and saves only the confirmed one", async () => {
+    getAccountMock.mockResolvedValue({
+      ...account,
+      imap_host: "127.0.0.1",
+      imap_port: 1143,
+      imap_encryption: "StartTls",
+      smtp_host: "127.0.0.1",
+      smtp_port: 1025,
+      tls_pin_sha256: "AA:BB",
+    });
+    testConnectionMock.mockRejectedValue(
+      Object.assign(new Error("certificate changed"), { code: "MAIL_CERTIFICATE_CHANGED" }),
+    );
+    probeMock.mockResolvedValue({ fingerprint: "CC:DD" });
+    render(
+      <EditAccountModal accountId="acc-1" isOpen={true} onClose={vi.fn()} onAccountUpdated={vi.fn()} />,
+      { wrapper: TestProviders },
+    );
+
+    expect(await screen.findByText("SHA-256 AA:BB")).toBeInTheDocument();
+    const testButton = screen.getByRole("button", { name: /test connection/i });
+    fireEvent.click(testButton);
+
+    expect(await screen.findByText(/certificate changed\. Nothing was sent/i)).toBeInTheDocument();
+    expect(testConnectionMock).toHaveBeenCalledWith(expect.objectContaining({ tls_pin_sha256: "AA:BB" }));
+    expect(testButton).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show certificate" }));
+    expect(await screen.findByText("SHA-256 CC:DD")).toBeInTheDocument();
+    expect(testButton).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Trust this certificate" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(updateAccountMock).toHaveBeenCalledWith({ id: "acc-1", tls_pin_sha256: "CC:DD" }));
   });
 
   it("saves edits and notifies the parent", async () => {

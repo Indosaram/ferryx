@@ -25,6 +25,15 @@ vi.mock("./RemoteTerminal", () => ({
   ),
 }));
 
+// The phone's own mail engine is reached over Tauri IPC, which jsdom does not have.
+vi.mock("../mail/mobileMailTransport", () => ({
+  createMobileMailTransport: () => ({
+    kind: "mobile",
+    status: async () => ({ configured: false, opened: false }),
+    subscribe: () => () => {},
+  }),
+}));
+
 function jsonResponse(body: unknown, ok = true): Response {
   return {
     ok,

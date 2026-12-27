@@ -1953,6 +1953,73 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     }
   });
 
+  it("acknowledges paired pane outcomes via cmd_session_acknowledge with hostId:ownerId and local panes via cmd_agent_acknowledge_outcome", async () => {
+    onTestFinished(resetPairedSessionOwnersForTest);
+    tauriCoreMocks.invoke.mockImplementation(async (command: string) =>
+      command === "cmd_paired_session_owner" ? "owner-9" : undefined);
+    const resolved = new Promise<void>((resolve) => {
+      const unsubscribe = subscribePairedSessionOwners(() => { unsubscribe(); resolve(); });
+    });
+    resolvePairedSessionOwners(["daemon-session:p9"]);
+    await resolved;
+
+    const pairedSession = createSession("term-session-paired-ack", "daemon-session:p9");
+    const pairedActivity: TerminalActivity = {
+      state: "done",
+      title: "Finished",
+      isAgent: true,
+      episodeId: "ep-paired-9",
+    };
+    const pairedView = await renderNative(
+      <NativeTerminalPane
+        hostId="omarchy"
+        sessionId="term-session-paired-ack"
+        session={pairedSession}
+        activity={pairedActivity}
+        active
+      />,
+    );
+    tauriCoreMocks.invoke.mockClear();
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_session_acknowledge", {
+      sessionRef: "omarchy:owner-9",
+      expectedEpisode: "ep-paired-9",
+    });
+    expect(
+      tauriCoreMocks.invoke.mock.calls.some(([command]) => command === "cmd_agent_acknowledge_outcome"),
+    ).toBe(false);
+    pairedView.unmount();
+
+    const localSession = createSession("term-session-local-ack", "backend-local-ack");
+    const localActivity: TerminalActivity = {
+      state: "done",
+      title: "Finished local",
+      isAgent: true,
+      episodeId: "ep-local-1",
+    };
+    await renderNative(
+      <NativeTerminalPane
+        sessionId="term-session-local-ack"
+        session={localSession}
+        activity={localActivity}
+        active
+      />,
+    );
+    tauriCoreMocks.invoke.mockClear();
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_agent_acknowledge_outcome", {
+      sessionId: "backend-local-ack",
+      expectedEpisode: "ep-local-1",
+    });
+    expect(
+      tauriCoreMocks.invoke.mock.calls.some(([command]) => command === "cmd_session_acknowledge"),
+    ).toBe(false);
+  });
+
   it("positions the IME input sink at the native cursor receipt", async () => {
     tauriCoreMocks.invoke.mockResolvedValue({
       cols: 80,

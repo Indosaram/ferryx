@@ -246,6 +246,8 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/mail/call", Device, "Run one mail RPC method (mail owner only)."),
     route("GET", "/api/v1/mail/status", Device, "Mail service status (mail owner only)."),
     route("GET", "/api/v1/mail/events", Ticket, "WebSocket: mail event stream (mail owner only)."),
+    route("PUT", "/api/v1/mail/watcher", Device, "Watch a mail account for the calling phone (mail owner only)."),
+    route("DELETE", "/api/v1/mail/watcher/{handle}", Device, "Stop watching for the calling phone (mail owner only)."),
     route("GET", "/api/v1/mail/attachments/download", Device, "Download a cached mail attachment (mail owner only)."),
     route("GET", "/api/v1/voice/status", Device, "Whether this computer can speak, and the recording shape it wants."),
     route("POST", "/api/v1/voice/transcribe", Device, "Transcribe one WAV recording."),

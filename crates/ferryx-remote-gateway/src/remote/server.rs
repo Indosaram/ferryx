@@ -363,6 +363,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             .route("/api/v1/mail/status", get(super::mail_api::http_status))
             .route("/api/v1/mail/events", get(super::mail_api::ws_events))
             .route(
+                "/api/v1/mail/watcher",
+                axum::routing::put(super::mail_api::http_watcher_select),
+            )
+            .route(
+                "/api/v1/mail/watcher/{handle}",
+                axum::routing::delete(super::mail_api::http_watcher_revoke),
+            )
+            .route(
                 "/api/v1/mail/attachments/download",
                 get(super::mail_api::http_download_attachment),
             );

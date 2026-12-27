@@ -90,6 +90,15 @@ async function realListen<T>(eventName: string, handler: EventCallback<T>): Prom
     };
   }
 
+  if (eventName === 'auth-sign-in-failed') {
+    const listenerId = callbackRouter.onAuthSignInFailed.addListener((state: string) => {
+      dispatchEvent(handler, eventName, { state });
+    });
+    return () => {
+      callbackRouter.removeListener(listenerId);
+    };
+  }
+
   if (eventName === 'sync-started' || eventName === 'sync-completed' || eventName === 'sync-error') {
     const listenerId = callbackRouter.onSyncEvent.addListener((eventType: string, payload: string) => {
       if (eventType === eventName) {

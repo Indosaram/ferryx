@@ -2,8 +2,27 @@
 <!-- Release network policy: no cleartext anywhere except the companion's own loopback preview
      listener (mobile/src-tauri/src/preview_proxy.rs), which only ever binds 127.0.0.1. -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
+    <!-- User-installed CAs (personal and enterprise mail servers) are trusted like system ones;
+         Android leaves them out by default for apps targeting API 24 and later. -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+    <!-- Ferryx accounts and relays, and the sign-in and mail APIs of Google and Microsoft: system
+         CAs only, so a user-installed one cannot read the tokens sent there. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">ferryx.dev</domain>
+        <domain includeSubdomains="true">accounts.google.com</domain>
+        <domain includeSubdomains="true">googleapis.com</domain>
+        <domain includeSubdomains="true">graph.microsoft.com</domain>
+        <domain includeSubdomains="true">login.microsoftonline.com</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
     </domain-config>
 </network-security-config>

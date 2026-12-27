@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::mailbox::MailProtocol;
+
 /// Encryption mode for IMAP/SMTP connections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Encryption {
@@ -52,6 +54,12 @@ pub struct Account {
     pub oauth2_expires_at: Option<String>,
     #[serde(skip_serializing)]
     pub password: Option<String>,
+    /// SHA-256 fingerprint of the confirmed certificate of a server on this device.
+    #[serde(default)]
+    pub tls_pin_sha256: Option<String>,
+    /// Which mailbox backend reaches the account.
+    #[serde(default)]
+    pub protocol: MailProtocol,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -83,6 +91,8 @@ impl Account {
             oauth2_access_token: row.get("oauth2_access_token")?,
             oauth2_expires_at: row.get("oauth2_expires_at")?,
             password: row.get("password")?,
+            tls_pin_sha256: row.get("tls_pin_sha256")?,
+            protocol: MailProtocol::parse(&row.get::<_, String>("protocol")?),
             created_at: row.get("created_at")?,
             updated_at: row.get("updated_at")?,
         })
@@ -108,6 +118,9 @@ pub struct CreateAccountRequest {
     pub oauth2_access_token: Option<String>,
     pub oauth2_refresh_token: Option<String>,
     pub oauth2_expires_at: Option<String>,
+    /// Confirmed certificate fingerprint; only for servers on this device.
+    #[serde(default)]
+    pub tls_pin_sha256: Option<String>,
 }
 
 /// Request payload for updating an existing account.
@@ -124,6 +137,9 @@ pub struct UpdateAccountRequest {
     pub smtp_encryption: Option<Encryption>,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// A newly confirmed certificate fingerprint; an empty string removes the pin.
+    #[serde(default)]
+    pub tls_pin_sha256: Option<String>,
 }
 
 #[cfg(test)]
@@ -167,6 +183,8 @@ mod tests {
             oauth2_access_token: None,
             oauth2_expires_at: None,
             password: None,
+            tls_pin_sha256: None,
+            protocol: MailProtocol::Imap,
             created_at: "2024-01-01T00:00:00Z".to_string(),
             updated_at: "2024-01-01T00:00:00Z".to_string(),
         };
@@ -200,6 +218,8 @@ mod tests {
             oauth2_access_token: Some("access_token".to_string()),
             oauth2_expires_at: None,
             password: Some("password123".to_string()),
+            tls_pin_sha256: None,
+            protocol: MailProtocol::Imap,
             created_at: "2024-01-01T00:00:00Z".to_string(),
             updated_at: "2024-01-01T00:00:00Z".to_string(),
         };
@@ -262,6 +282,10 @@ pub struct AccountResponse {
     pub smtp_encryption: Encryption,
     pub username: String,
     pub oauth2_client_id: Option<String>,
+    #[serde(default)]
+    pub tls_pin_sha256: Option<String>,
+    #[serde(default)]
+    pub protocol: MailProtocol,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -283,6 +307,8 @@ impl AccountResponse {
             smtp_encryption: account.smtp_encryption.clone(),
             username: account.username.clone(),
             oauth2_client_id: account.oauth2_client_id.clone(),
+            tls_pin_sha256: account.tls_pin_sha256.clone(),
+            protocol: account.protocol,
             created_at: account.created_at.clone(),
             updated_at: account.updated_at.clone(),
         }
@@ -314,6 +340,8 @@ mod account_response_tests {
             oauth2_access_token: Some("access_token".to_string()),
             oauth2_expires_at: None,
             password: Some("password123".to_string()),
+            tls_pin_sha256: None,
+            protocol: MailProtocol::Imap,
             created_at: "2024-01-01T00:00:00Z".to_string(),
             updated_at: "2024-01-01T00:00:00Z".to_string(),
         };
@@ -385,6 +413,8 @@ mod account_response_tests {
             smtp_encryption: Encryption::StartTls,
             username: "test@example.com".to_string(),
             oauth2_client_id: None,
+            tls_pin_sha256: None,
+            protocol: MailProtocol::Imap,
             created_at: "2024-01-01T00:00:00Z".to_string(),
             updated_at: "2024-01-01T00:00:00Z".to_string(),
         };

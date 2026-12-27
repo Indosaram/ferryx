@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listen } from '../../../events';
 import * as api from '../../../api';
+import { MailCallError } from '../../../mail_errors';
+import { localizedOAuthError } from '../../../utils/oauthErrors';
 import { useToast } from '../../ui/Toast';
 import { Button } from '../../ui';
 import { ArrowLeft, AlertTriangle } from 'lucide-react';
@@ -90,7 +92,8 @@ export function OAuthStep({ provider, onBack, onSuccess }: OAuthStepProps) {
       // effect above advances the flow. Resetting here would tear down the
       // listener before the user even sees the consent screen.
     } catch (err) {
-      const message = err instanceof Error ? err.message : t('onboarding.oauthFailed');
+      const localized = err instanceof MailCallError ? localizedOAuthError(err.code) : null;
+      const message = localized ?? (err instanceof Error ? err.message : t('onboarding.oauthFailed'));
       setError(message);
       toast('error', message);
       setAuthenticating(false);

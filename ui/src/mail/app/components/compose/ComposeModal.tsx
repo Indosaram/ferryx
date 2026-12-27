@@ -18,6 +18,7 @@ interface ComposeModalProps {
   initialBody?: string;
   initialBodyHtml?: string;
   initialBodyIsComplete?: boolean;
+  initialRestored?: boolean;
   initialAttachments?: ComposeAttachment[];
   initialTo?: string;
   initialDraftId?: string;

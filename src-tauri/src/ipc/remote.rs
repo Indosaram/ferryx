@@ -730,21 +730,35 @@ pub async fn cmd_remote_set_window_focused<R: tauri::Runtime>(
     }
 }
 
-/// Mutes or unmutes phone push for one session (`<hostId>:<sessionId>`). The session still
-/// shows in the panel; only its decision pushes stop.
+/// Mutes or unmutes phone push and desktop alerts for one session (`<hostId>:<sessionId>`).
+/// The session still shows in the panel; when `DesktopNotificationActor` is managed, routing
+/// through it keeps single-authority desktop mute state and daemon push mute in sync.
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn cmd_session_mute(
+pub async fn cmd_session_mute<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     manager: State<'_, Arc<RemoteGatewayManager>>,
     session_ref: String,
     muted: bool,
 ) -> Result<(), IpcError> {
+    // The daemon write comes first so a refused mute reaches the caller and leaves the desktop
+    // state alone.
     match &manager.inner {
-        RemoteGatewayManagerInner::Daemon(client) => client.session_mute(&session_ref, muted).await,
+        RemoteGatewayManagerInner::Daemon(client) => {
+            client.session_mute(&session_ref, muted).await?;
+        }
         RemoteGatewayManagerInner::State { state, .. } => {
-            state.set_session_push_muted(&session_ref, muted).await
+            state.set_session_push_muted(&session_ref, muted).await?;
         }
     }
+    if let Some(actor) =
+        tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(&app)
+    {
+        actor
+            .dispatch_action(ferryx_notify::AttentionAction::MuteSession { session_ref, muted })
+            .await;
+    }
+    Ok(())
 }
 
 fn get_local_ip() -> Option<String> {

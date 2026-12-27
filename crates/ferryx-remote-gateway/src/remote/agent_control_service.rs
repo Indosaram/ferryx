@@ -62,20 +62,45 @@ pub fn acknowledge_read_episode(
 ) -> bool {
     state
         .agent_events
-        .acknowledge_episode(session_id, expected_episode);
-    true
+        .acknowledge_episode_matched(session_id, expected_episode)
+        .1
+}
+
+/// Resolves a daemon session id (paired proxy, qualified ref, or local id) to the canonical
+/// `SessionRef` string keyed by [`PushActor`](crate::remote::push_actor::PushActor).
+pub fn canonical_ack_session_ref(state: &RemoteGatewayState, session_id: &str) -> String {
+    if let Some(desc) = state.terminal_service.paired().descriptor(session_id) {
+        return ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
+            &desc.host_id,
+            &desc.target.session_id,
+        )
+        .to_string();
+    }
+    if ferryx_hub_proto::supervisor::panel_contract::SessionRef::parse(session_id).is_ok() {
+        return session_id.to_string();
+    }
+    let local_host_id = crate::remote::reference_chat::files::reference_host_id();
+    ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(&local_host_id, session_id)
+        .to_string()
 }
 
 /// Episode-bound acknowledgments never fall back to the unguarded terminal-control wire.
+/// Returns `Ok(true)` when the acknowledgment matched (or was unconditional) and `Ok(false)`
+/// when `expected_episode` was stale.
 pub async fn acknowledge_outcome_episode(
     state: &RemoteGatewayState,
     session_id: &str,
     expected_episode: Option<&str>,
-) -> Result<(), crate::remote::backend::OutcomeAckError> {
+) -> Result<bool, crate::remote::backend::OutcomeAckError> {
     use crate::remote::backend::OutcomeAckError;
-    acknowledge_read_episode(state, session_id, expected_episode);
+    let matched = acknowledge_read_episode(state, session_id, expected_episode);
     if let Some(episode) = expected_episode {
         if crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            // If this daemon already observed a different episode locally, the expected episode is stale.
+            if !matched && state.agent_events.episode_id(session_id).is_some() {
+                return Ok(false);
+            }
+            let mut forwarded_read = false;
             if let (Some(hosts), Some(descriptor)) = (
                 state.paired_hosts(),
                 state.terminal_service.paired().descriptor(session_id),
@@ -92,22 +117,27 @@ pub async fn acknowledge_outcome_episode(
                 )
                 .await
                 {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(reply)) => {
+                        forwarded_read = reply
+                            .pointer("/session/read")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true);
+                    }
                     Ok(Err(error)) => {
                         tracing::debug!(code = %error.code, "paired episode ack not forwarded")
                     }
                     Err(_) => tracing::debug!("paired episode ack timed out"),
                 }
             }
-            return Ok(());
+            return Ok(matched || forwarded_read);
         }
-        if state.agent_events.episode_id(session_id).as_deref() != Some(episode) {
-            return Ok(());
+        if !matched {
+            return Ok(false);
         }
         // The unguarded SSH mirror wire must not erase a newer remote outcome.
         // Its read watermark is authoritative on this observing daemon.
         if state.terminal_service.remote().contains(session_id) {
-            return Ok(());
+            return Ok(true);
         }
     }
     match state
@@ -115,9 +145,9 @@ pub async fn acknowledge_outcome_episode(
         .acknowledge_agent_outcome(session_id)
         .await
     {
-        Err(OutcomeAckError::NoMirror) => Ok(()),
-        Err(OutcomeAckError::Unsupported) if expected_episode.is_some() => Ok(()),
-        result => result,
+        Ok(()) | Err(OutcomeAckError::NoMirror) => Ok(matched),
+        Err(OutcomeAckError::Unsupported) if expected_episode.is_some() => Ok(matched),
+        Err(error) => Err(error),
     }
 }
 
@@ -441,6 +471,7 @@ async fn observe_entry(
     let record = state.agent_events.attention_record(session_id);
     let triage = state.agent_events.triage(session_id);
     let prompt_action = state.agent_events.prompt_action(session_id);
+    let turn_duration_ms = state.agent_events.turn_duration_ms(session_id);
     let completed_at_ms = record
         .completed_at_ms
         .or_else(|| failed.then_some(state_since).flatten());
@@ -544,6 +575,9 @@ async fn observe_entry(
     });
     if let Some(branch) = branch {
         entry["branch"] = serde_json::json!(branch);
+    }
+    if let Some(turn_duration_ms) = turn_duration_ms {
+        entry["turnDurationMs"] = serde_json::json!(turn_duration_ms);
     }
     if let Some(settled_at_ms) = triage.settled_at_ms {
         entry["settledAtMs"] = serde_json::json!(settled_at_ms);
@@ -1558,22 +1592,18 @@ pub async fn dispatch_with_runtime(
             expected_episode,
         } => {
             live(state, &session_id).await?;
-            let current_episode = state.agent_events.episode_id(&session_id);
-            let should_clear_push = match expected_episode.as_deref() {
-                Some(expected) => current_episode.as_deref() == Some(expected),
-                None => true,
-            };
-            if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
+            let matched = if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
                 acknowledge_outcome_episode(state, &session_id, expected_episode.as_deref())
                     .await
                     .map_err(|error| {
                         reference_chat_scope(ScopeErrorCode::Unsupported, error.to_string())
-                    })?;
+                    })?
             } else {
-                acknowledge_read_episode(state, &session_id, expected_episode.as_deref());
-            }
-            if should_clear_push {
-                let _ = state.acknowledge_push(&session_id).await;
+                acknowledge_read_episode(state, &session_id, expected_episode.as_deref())
+            };
+            if matched {
+                let canonical_ref = canonical_ack_session_ref(state, &session_id);
+                let _ = state.acknowledge_push(&canonical_ref).await;
             }
             Ok(serde_json::json!({
                 "session": { "sessionId": session_id, "read": state.agent_events.read_state(&session_id) }

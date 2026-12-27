@@ -34,20 +34,33 @@ pub(crate) struct UserInfo {
 pub(crate) trait OAuthTransport {
     fn exchange_code(&self, request: &TokenExchangeRequest<'_>) -> Result<TokenExchange>;
     fn fetch_userinfo(&self, userinfo_url: &str, access_token: &str) -> Result<UserInfo>;
+    /// The code exchange of a sign-in that only wants the OpenID ID token.
+    fn exchange_id_token(&self, _request: &TokenExchangeRequest<'_>) -> Result<String> {
+        Err(MailFfiError::OAuth("ID tokens are not available".into()))
+    }
+    /// Succeeds when the token opens the mailbox through Microsoft Graph.
+    fn verify_graph_mailbox(&self, _access_token: &str) -> Result<()> {
+        Err(MailFfiError::OAuth(
+            "Microsoft Graph is not available".into(),
+        ))
+    }
 }
 
 pub(crate) struct ReqwestTransport;
 
-impl OAuthTransport for ReqwestTransport {
-    fn exchange_code(&self, request: &TokenExchangeRequest<'_>) -> Result<TokenExchange> {
-        #[derive(Deserialize)]
-        struct TokenResp {
-            access_token: String,
-            refresh_token: Option<String>,
-            expires_in: Option<i64>,
-            expires_at: Option<String>,
-        }
-        let http = reqwest::blocking::Client::builder()
+#[derive(Deserialize)]
+struct TokenResp {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+    expires_at: Option<String>,
+    id_token: Option<String>,
+}
+
+impl ReqwestTransport {
+    fn post_token(request: &TokenExchangeRequest<'_>) -> Result<TokenResp> {
+        let http = ferryx_mail_core::tls::http_blocking_client_builder()
+            .map_err(MailFfiError::Core)?
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| MailFfiError::OAuth(format!("http client: {e}")))?;
@@ -99,9 +112,24 @@ impl OAuthTransport for ReqwestTransport {
             log::error!("[mail-ffi] {msg}");
             return Err(MailFfiError::OAuth(msg));
         }
-        let token: TokenResp = resp
-            .json()
-            .map_err(|e| MailFfiError::OAuth(format!("token parse: {e}")))?;
+        resp.json()
+            .map_err(|e| MailFfiError::OAuth(format!("token parse: {e}")))
+    }
+}
+
+impl OAuthTransport for ReqwestTransport {
+    fn verify_graph_mailbox(&self, access_token: &str) -> Result<()> {
+        Ok(crate::graph::verify_access(access_token)?)
+    }
+
+    fn exchange_id_token(&self, request: &TokenExchangeRequest<'_>) -> Result<String> {
+        Self::post_token(request)?
+            .id_token
+            .ok_or_else(|| MailFfiError::OAuth("the token response carried no ID token".into()))
+    }
+
+    fn exchange_code(&self, request: &TokenExchangeRequest<'_>) -> Result<TokenExchange> {
+        let token = Self::post_token(request)?;
         let expires_at = token.expires_at.or_else(|| {
             token.expires_in.and_then(|secs| {
                 chrono::Duration::seconds(secs)
@@ -129,7 +157,8 @@ impl OAuthTransport for ReqwestTransport {
             email: String,
             name: Option<String>,
         }
-        let http = reqwest::blocking::Client::builder()
+        let http = ferryx_mail_core::tls::http_blocking_client_builder()
+            .map_err(MailFfiError::Core)?
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| MailFfiError::OAuth(format!("http client: {e}")))?;

@@ -1,42 +1,41 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { ProviderId } from './AccountSetupFlow';
+import {
+  isPrimaryProviderId,
+  PROVIDERS,
+  type ProviderId,
+} from '../../../../common/mail/mail_onboarding_config';
 import { GmailIcon, OutlookIcon, YahooIcon, ICloudIcon, FastmailIcon, ZohoIcon, AolIcon, GmxIcon, YandexIcon, NaverIcon, OtherProviderIcon } from './ProviderIcons';
 import { Button } from '../../ui';
 
 interface ProviderStepProps {
   onSelect: (provider: ProviderId) => void;
+  /** Offers an on-premises Exchange mailbox. */
+  onExchange?: () => void;
 }
 
-// name/description are onboarding.* locale keys.
-const PROVIDERS: { id: ProviderId; name: string; description: string; icon: React.ReactNode }[] = [
-  { id: 'gmail', name: 'providerGmail', description: 'providerGmailDesc', icon: <GmailIcon size={28} /> },
-  { id: 'outlook', name: 'providerOutlook', description: 'providerOutlookDesc', icon: <OutlookIcon size={28} /> },
-  { id: 'yahoo', name: 'providerYahoo', description: 'providerAppPasswordDesc', icon: <YahooIcon size={28} /> },
-  { id: 'icloud', name: 'providerIcloud', description: 'providerAppPasswordDesc', icon: <ICloudIcon size={28} /> },
-  { id: 'fastmail', name: 'providerFastmail', description: 'providerAppPasswordDesc', icon: <FastmailIcon size={28} /> },
-  { id: 'zoho', name: 'providerZoho', description: 'providerAppPasswordDesc', icon: <ZohoIcon size={28} /> },
-  { id: 'aol', name: 'providerAol', description: 'providerAppPasswordDesc', icon: <AolIcon size={28} /> },
-  { id: 'gmx', name: 'providerGmx', description: 'providerGmxDesc', icon: <GmxIcon size={28} /> },
-  { id: 'yandex', name: 'providerYandex', description: 'providerAppPasswordDesc', icon: <YandexIcon size={28} /> },
-  { id: 'naver', name: 'providerNaver', description: 'providerNaverDesc', icon: <NaverIcon size={28} /> },
-  { id: 'other', name: 'providerOther', description: 'providerOtherDesc', icon: <OtherProviderIcon size={28} /> },
-];
+const PROVIDER_ICONS: Partial<Record<ProviderId, React.ReactNode>> = {
+  gmail: <GmailIcon size={28} />,
+  outlook: <OutlookIcon size={28} />,
+  yahoo: <YahooIcon size={28} />,
+  icloud: <ICloudIcon size={28} />,
+  fastmail: <FastmailIcon size={28} />,
+  zoho: <ZohoIcon size={28} />,
+  aol: <AolIcon size={28} />,
+  gmx: <GmxIcon size={28} />,
+  yandex: <YandexIcon size={28} />,
+  naver: <NaverIcon size={28} />,
+  other: <OtherProviderIcon size={28} />,
+};
 
-const PRIMARY_PROVIDER_IDS: ProviderId[] = ['gmail', 'outlook', 'yahoo', 'icloud', 'other'];
-
-function isPrimaryProvider(providerId: ProviderId) {
-  return PRIMARY_PROVIDER_IDS.includes(providerId);
-}
-
-export function ProviderStep({ onSelect }: ProviderStepProps) {
+export function ProviderStep({ onSelect, onExchange }: ProviderStepProps) {
   const { t } = useTranslation();
   const [showAllProviders, setShowAllProviders] = useState(false);
 
   const visibleProviders = showAllProviders
     ? PROVIDERS
-    : PROVIDERS.filter((provider) => isPrimaryProvider(provider.id));
+    : PROVIDERS.filter((provider) => isPrimaryProviderId(provider.id));
 
   const hasHiddenProviders = visibleProviders.length < PROVIDERS.length;
 
@@ -54,13 +53,26 @@ export function ProviderStep({ onSelect }: ProviderStepProps) {
               provider.id === 'other' ? 'col-span-2' : ''
             }`}
           >
-            <div className="shrink-0">{provider.icon}</div>
+            <div className="shrink-0">{PROVIDER_ICONS[provider.id] ?? <OtherProviderIcon size={28} />}</div>
             <div>
-              <div className="text-sm font-medium text-foreground">{t(`onboarding.${provider.name}`)}</div>
-              <div className="text-xs text-muted-foreground">{t(`onboarding.${provider.description}`)}</div>
+              <div className="text-sm font-medium text-foreground">{t(provider.nameKey, provider.nameFallback)}</div>
+              <div className="text-xs text-muted-foreground">{t(provider.descriptionKey, provider.descriptionFallback)}</div>
             </div>
           </button>
         ))}
+
+        {onExchange && (
+          <button
+            onClick={onExchange}
+            className="col-span-2 flex items-center gap-3 rounded-lg border border-border p-3 text-left transition-colors hover:border-foreground/20 hover:bg-surface-hover active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:p-4"
+          >
+            <div className="shrink-0"><OtherProviderIcon size={28} /></div>
+            <div>
+              <div className="text-sm font-medium text-foreground">{t('exchange.title')}</div>
+              <div className="text-xs text-muted-foreground">{t('exchange.pickerBody')}</div>
+            </div>
+          </button>
+        )}
 
         {hasHiddenProviders && (
           <Button

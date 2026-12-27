@@ -13,7 +13,21 @@ import java.util.UUID
  */
 object ReceivedShareStore {
     const val MAX_FILENAME_LENGTH = 128
+    /** Kept in step with `MAX_TOTAL_BYTES` in src-tauri/src/mail/inbound.rs. */
+    const val MAX_FILE_BYTES = 25L * 1024L * 1024L
     const val TTL_MILLIS = 24L * 60L * 60L * 1000L
+
+    /**
+     * A `mailto:` link waiting for a mail draft. [sanitizeFilename] never yields a leading dot,
+     * so no shared file can take this name.
+     */
+    const val MAILTO_MARKER = ".mailto"
+
+    fun writeMailto(inboxRoot: File, shareId: String, url: String): File {
+        val safeId = sanitizeFilename(shareId, defaultName = UUID.randomUUID().toString())
+        val dir = File(inboxRoot, safeId).apply { mkdirs() }
+        return File(dir, MAILTO_MARKER).also { it.writeText(url, StandardCharsets.UTF_8) }
+    }
 
     fun sanitizeFilename(raw: String?, defaultName: String = "shared.bin"): String {
         if (raw.isNullOrBlank()) return defaultName
@@ -52,9 +66,24 @@ object ReceivedShareStore {
         val safeId = sanitizeFilename(shareId, defaultName = UUID.randomUUID().toString())
         val dir = File(inboxRoot, safeId).apply { mkdirs() }
         val safeName = sanitizeFilename(rawFilename)
-        val target = File(dir, safeName)
+        var target = File(dir, safeName)
+        var copy = 1
+        // Two shared files may carry one name; neither may replace the other.
+        while (target.exists()) {
+            copy++
+            target = File(dir, "$copy-$safeName")
+        }
         target.outputStream().use { out ->
-            input.copyTo(out)
+            // One byte past the limit is enough for the reader to refuse it; the rest of an
+            // endless or huge stream never reaches the disk.
+            val buffer = ByteArray(64 * 1024)
+            var left = MAX_FILE_BYTES + 1
+            while (left > 0) {
+                val read = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                left -= read
+            }
         }
         return target
     }

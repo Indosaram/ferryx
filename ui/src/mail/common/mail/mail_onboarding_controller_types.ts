@@ -6,6 +6,7 @@ import type {
   MailOnboardingProps,
   MailOnboardingStringLookup,
 } from './mail_onboarding_api';
+import type {MailServerTrust} from './use_mail_server_trust';
 import type {MailServerEncryption, ProviderId, ProviderOption, SetupStep} from './mail_onboarding_config';
 
 export type MailServiceStatus = 'preparing' | 'ready' | 'unavailable';
@@ -28,6 +29,7 @@ export type ProviderStepActions = {
 export type CredentialsStepState = {
   readonly selectedProvider: ProviderId | null;
   readonly email: string;
+  readonly username: string;
   readonly displayName: string;
   readonly password: string;
   readonly imapHost: string;
@@ -41,11 +43,13 @@ export type CredentialsStepState = {
   readonly testSuccess: boolean;
   readonly busy: boolean;
   readonly actionFlags: MailOnboardingActionFlags;
+  readonly trust: MailServerTrust;
 };
 
 export type CredentialsStepActions = {
   readonly onBack: () => void;
   readonly onEmailChange: (value: string) => void;
+  readonly onUsernameChange: (value: string) => void;
   readonly onDisplayNameChange: (value: string) => void;
   readonly onPasswordChange: (value: string) => void;
   readonly onEmailBlur: () => void;

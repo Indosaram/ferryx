@@ -19,17 +19,32 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::error::{MailFfiError, Result};
 use crate::state::{self, AppCtx};
 
+pub use crate::sync::{AccountRunOutcome, AccountRunStatus, NewMailArrival, RunOnceReport};
 pub use ferryx_mail_proto::MailEvent;
 
 pub type EventSender = tokio::sync::broadcast::Sender<MailEvent>;
 
 static EVENTS: OnceLock<EventSender> = OnceLock::new();
-/// Set once, at the end of a successful [`open`]; a failed open leaves it unset so the next
-/// call retries.
+/// Set once, at the end of a successful [`open`] or [`open_idle`]; a failed open leaves it
+/// unset so the next call retries.
 static OPENED: OnceLock<EventSender> = OnceLock::new();
-/// Serializes [`open`]: two first callers must not both open the store, install the context
-/// and re-arm the agent send queue.
-static OPEN_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes [`open`] and [`open_idle`]: two first callers must not both open the store and
+/// install the context. Holds whether [`open`] has already started the daemon's services.
+static OPEN_LOCK: Mutex<bool> = Mutex::new(false);
+/// Held by [`run_once`] for its whole pass and by [`start_workers`], so a foreground start
+/// waits for a bounded background pass. Taken before [`LIFECYCLE_LOCK`].
+static WORKER_RUN_LOCK: Mutex<()> = Mutex::new(());
+/// Makes starting and stopping the workers atomic with each other.
+static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+/// Counts [`stop_workers`] calls, so a start still waiting for [`run_once`] is cancelled by a
+/// later stop.
+static STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Where the store lives under `data_dir`.
 pub fn db_path(data_dir: &Path) -> PathBuf {
@@ -115,22 +130,22 @@ fn restrict_store(data_dir: &Path, db_path: &Path) {
 }
 
 /// Opens (creating, migrating and, if it is still plaintext, encrypting) the store under
-/// `data_dir`, makes it the backend's store, re-arms agent sends still inside their undo
-/// window, starts the scheduler (the daemon owns it: contract C2) and starts sync for every
-/// account.
-///
-/// `credential_key` encrypts each stored secret (AES-256-GCM) and, through
-/// [`store_passphrase`], the whole store (SQLCipher); it never touches the disk next to the
-/// store. Returns the event channel. Calls are serialized: a second call after a success
-/// returns the same channel and keeps the store that is already open; a call after a failure
-/// tries again.
-///
-/// Blocking (disk, SQLCipher key derivation): call it off the async runtime.
-pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
-    let _serialized = OPEN_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+/// `data_dir` and makes it the backend's store without starting any background workers,
+/// scheduler, or agent send recovery.
+pub fn open_idle(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
+    let _serialized = lock(&OPEN_LOCK);
+    open_store(data_dir, credential_key, || Ok(()))
+}
+
+/// Opens the store once, running `before_ready` ahead of the `ready` event. The caller holds
+/// [`OPEN_LOCK`].
+fn open_store(
+    data_dir: &Path,
+    credential_key: [u8; 32],
+    before_ready: impl FnOnce() -> Result<()>,
+) -> Result<EventSender> {
     if let Some(events) = OPENED.get() {
+        before_ready()?;
         return Ok(events.clone());
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -162,15 +177,7 @@ pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
     // The backend reports through two process-wide callbacks; they forward into the channel.
     crate::ffi::MahoMailRegisterEventCallback(Some(on_event));
     crate::ffi::MahoMailRegisterNewMailCallback(Some(on_new_mail));
-    if let Err(e) = crate::ffi::agent_send_delay::resume_pending(&ctx) {
-        log::error!("agent send queue recovery failed: {e}");
-    }
-    // Scheduled sends, snoozes, reminders and the agent send backstop run while the daemon
-    // does, whether or not a mail window is open.
-    crate::ffi::organize_api::start_scheduler(Arc::clone(&ctx));
-    if !crate::ffi::MahoMailStartAllAccountSync() {
-        log::error!("mail sync did not start for the stored accounts");
-    }
+    before_ready()?;
     let _ = OPENED.set(events.clone());
     send(MailEvent::Lifecycle {
         state: "ready".into(),
@@ -182,10 +189,91 @@ pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
     Ok(events)
 }
 
-/// Stops every sync and backfill worker. The store stays open.
-pub fn stop() {
+/// Starts the scheduler and the sync and backfill workers. Idempotent: an account that
+/// already has live workers gets no new ones, and a running scheduler is kept. Waits for a
+/// [`run_once`] in progress; a [`stop_workers`] made while waiting cancels the start.
+///
+/// Blocking: call it off the async runtime.
+pub fn start_workers() -> Result<()> {
+    let stops = STOPS.load(std::sync::atomic::Ordering::SeqCst);
+    let _run = lock(&WORKER_RUN_LOCK);
+    let _lifecycle = lock(&LIFECYCLE_LOCK);
+    if STOPS.load(std::sync::atomic::Ordering::SeqCst) != stops {
+        return Ok(());
+    }
+    let ctx = state::ctx()?;
+    // Scheduled sends, snoozes, reminders and the agent send backstop run while the daemon
+    // does, whether or not a mail window is open.
+    crate::ffi::organize_api::start_scheduler(Arc::clone(&ctx));
+    if !crate::ffi::MahoMailStartAllAccountSync() {
+        log::error!("mail sync did not start for the stored accounts");
+    }
+    crate::decision_sync::start(ctx);
+    Ok(())
+}
+
+/// Stops every sync and backfill worker as well as the scheduler. The store stays open.
+/// Does not wait for a [`run_once`] in progress.
+pub fn stop_workers() {
+    let _lifecycle = lock(&LIFECYCLE_LOCK);
+    STOPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     state::registry().stop_all_sync();
     state::registry().stop_all_backfill();
+    crate::decision_sync::stop();
+    crate::ffi::organize_api::stop_scheduler_for_host();
+}
+
+/// Resolves once no delivery flush started by a sync worker is under way. [`stop_workers`]
+/// does not cut such a flush off; a host about to be suspended waits here.
+pub async fn sends_settled() {
+    crate::sync::flushes_settled().await;
+}
+
+/// Runs one receive-only sync pass of `accounts`, returning by `deadline` apart from store
+/// writes already started. It sends nothing: no outbox, calendar, pending-mutation,
+/// scheduled or agent delivery.
+///
+/// Blocking: call it off the async runtime.
+pub fn run_once(deadline: std::time::Instant, accounts: &[String]) -> Result<RunOnceReport> {
+    let _run = lock(&WORKER_RUN_LOCK);
+    let ctx = state::ctx()?;
+    let rt = crate::runtime::runtime()
+        .ok_or_else(|| MailFfiError::Internal("tokio runtime unavailable".to_string()))?;
+    Ok(rt.block_on(crate::sync::run_once_receive_only(ctx, deadline, accounts)))
+}
+
+/// Opens (creating, migrating and, if it is still plaintext, encrypting) the store under
+/// `data_dir`, makes it the backend's store, re-arms agent sends still inside their undo
+/// window, starts the scheduler (the daemon owns it: contract C2) and starts sync for every
+/// account.
+///
+/// `credential_key` encrypts each stored secret (AES-256-GCM) and, through
+/// [`store_passphrase`], the whole store (SQLCipher); it never touches the disk next to the
+/// store. Returns the event channel. Calls are serialized: a second call after a success
+/// returns the same channel and keeps the store that is already open; a call after a failure
+/// tries again. After [`open_idle`], the first call starts what that one left out.
+///
+/// Blocking (disk, SQLCipher key derivation): call it off the async runtime.
+pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
+    let mut started = lock(&OPEN_LOCK);
+    let start = !*started;
+    let events = open_store(data_dir, credential_key, || {
+        if start {
+            let ctx = state::ctx()?;
+            if let Err(e) = crate::ffi::agent_send_delay::resume_pending(&ctx) {
+                log::error!("agent send queue recovery failed: {e}");
+            }
+            start_workers()?;
+        }
+        Ok(())
+    })?;
+    *started = true;
+    Ok(events)
+}
+
+/// Stops every sync and backfill worker. The store stays open.
+pub fn stop() {
+    stop_workers();
 }
 
 fn send(event: MailEvent) {
@@ -209,6 +297,7 @@ fn text(ptr: *const c_char) -> String {
 ///
 /// Wire encoding per `event_type`:
 /// - `accounts-changed`, `auth-reauth-required` (`provider`, `reason`), `auth-refresh-succeeded`;
+/// - `auth-sign-in-failed`: `provider` is the OAuth `state`;
 /// - `scheduler`: `account_id` may be empty, `provider` is the event name, `reason` is JSON
 ///   `{"itemId": String, "emailId": String|null, "error": String|null}`;
 /// - `sync`: `provider` is the state (`started` | `finished` | `error`), `reason` the error
@@ -235,6 +324,7 @@ fn map_event(
             reason,
         },
         "auth-refresh-succeeded" => MailEvent::AuthRefreshSucceeded { account_id },
+        "auth-sign-in-failed" => MailEvent::AuthSignInFailed { state: provider },
         "scheduler" => {
             let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
             let field = |name: &str| {
@@ -459,6 +549,7 @@ unsafe extern "C" fn on_new_mail(
     message_id: *const c_char,
     sender: *const c_char,
     subject: *const c_char,
+    category: *const c_char,
     cursor: u64,
     epoch: u64,
 ) {
@@ -468,6 +559,7 @@ unsafe extern "C" fn on_new_mail(
         message_id: text(message_id),
         sender: text(sender),
         subject: text(subject),
+        category: text(category),
         cursor,
         epoch,
     });
@@ -485,6 +577,7 @@ mod tests {
             message_id: "m".into(),
             sender: "s".into(),
             subject: "t".into(),
+            category: "personal".into(),
             cursor: 3,
             epoch: 9,
         })
@@ -587,6 +680,17 @@ mod tests {
             })
         );
         assert!(map_event("something-new", "a".into(), String::new(), String::new()).is_none());
+        let refused = map_event(
+            "auth-sign-in-failed",
+            String::new(),
+            "state-1".into(),
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(refused).unwrap(),
+            serde_json::json!({"kind": "authSignInFailed", "state": "state-1"})
+        );
     }
 
     #[test]
@@ -719,5 +823,303 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod worker_lifecycle_tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    struct FakeServer {
+        port: u16,
+        stall_sent: Arc<AtomicBool>,
+        commands: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// One untagged reply set for a two-folder mailbox holding messages 1 and 2 in each.
+    fn reply(tag: &str, command: &str) -> String {
+        let upper = command.to_uppercase();
+        let mut out = String::new();
+        if upper.starts_with("LIST ") {
+            out.push_str("* LIST () \"/\" \"INBOX\"\r\n* LIST () \"/\" \"Sent\"\r\n");
+        } else if upper.starts_with("SELECT ") {
+            out.push_str(
+                "* 2 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n* OK [UIDNEXT 3] next\r\n",
+            );
+        } else if upper.starts_with("SEARCH ") {
+            out.push_str("* SEARCH 1 2\r\n");
+        } else if upper.starts_with("UID FETCH ") || upper.starts_with("FETCH ") {
+            for uid in 1..=2 {
+                out.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS ()"));
+                if upper.contains("ENVELOPE") {
+                    out.push_str(&format!(" ENVELOPE (\"Fri, 04 Sep 2026 23:30:00 -0700\" \"Message {uid}\" ((NIL NIL \"sender\" \"example.invalid\")) NIL NIL NIL NIL NIL NIL \"<{uid}@example.invalid>\") RFC822.SIZE 100"));
+                }
+                out.push_str(")\r\n");
+            }
+        } else if upper == "LOGOUT" {
+            out.push_str("* BYE done\r\n");
+        }
+        out.push_str(&format!("{tag} OK complete\r\n"));
+        out
+    }
+
+    /// Loopback IMAP over TLS serving any number of connections. While `stall_sent` is set
+    /// it never answers a SELECT of Sent.
+    fn fake_server() -> FakeServer {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rustls::pki_types::CertificateDer::from(
+            include_bytes!("../../ferryx-mail-core/src/imap_review_fixtures/localhost.der")
+                .to_vec(),
+        );
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+            include_bytes!("../../ferryx-mail-core/src/imap_review_fixtures/localhost-key.der")
+                .to_vec(),
+        );
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key.into())
+                .expect("server config"),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("fixture root");
+        ferryx_mail_core::imap_client::set_test_root_certs_for_fixture(Some(roots));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("address").port();
+        let stall_sent = Arc::new(AtomicBool::new(false));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (stall, recorded) = (Arc::clone(&stall_sent), Arc::clone(&commands));
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let (config, stall, recorded) = (
+                    Arc::clone(&config),
+                    Arc::clone(&stall),
+                    Arc::clone(&recorded),
+                );
+                std::thread::spawn(move || {
+                    let connection = rustls::ServerConnection::new(config).expect("server");
+                    let mut wire = BufReader::new(rustls::StreamOwned::new(connection, socket));
+                    let mut line = String::new();
+                    while wire.read_line(&mut line).is_ok_and(|read| read > 0) {
+                        let (tag, command) =
+                            line.trim_end().split_once(' ').expect("tagged command");
+                        recorded.lock().unwrap().push(command.to_string());
+                        let upper = command.to_uppercase();
+                        let stalled = stall.load(Ordering::SeqCst)
+                            && upper.starts_with("SELECT ")
+                            && upper.contains("SENT");
+                        if !stalled {
+                            if wire
+                                .get_mut()
+                                .write_all(reply(tag, command).as_bytes())
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let _ = wire.get_mut().flush();
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        FakeServer {
+            port,
+            stall_sent,
+            commands,
+        }
+    }
+
+    struct FixtureRoots;
+
+    impl Drop for FixtureRoots {
+        fn drop(&mut self) {
+            ferryx_mail_core::imap_client::set_test_root_certs_for_fixture(None);
+        }
+    }
+
+    /// The seeded store with `acc1` pointed at a loopback port and no cached mail.
+    fn install_store(port: u16) -> ferryx_mail_core::db::SqlitePool {
+        let pool = crate::test_support::pool_with_seeded_data();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute_batch("DELETE FROM emails;").unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host = 'localhost', imap_port = ?1 WHERE id = 'acc1'",
+                [port],
+            )
+            .unwrap();
+        }
+        state::set_ctx(crate::test_support::ctx_arc(pool.clone())).expect("set_ctx");
+        pool
+    }
+
+    fn count(pool: &ferryx_mail_core::db::SqlitePool, sql: &str) -> i64 {
+        pool.get()
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    }
+
+    const AGENT_TABLE: &str = "CREATE TABLE IF NOT EXISTS agent_send_queue (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, request_json TEXT NOT NULL, send_at_ms INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', result_json TEXT, last_error TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));";
+
+    // The only test of this binary that opens a store through the host, so both calls below
+    // are the first of their kind in the process.
+    #[test]
+    fn open_idle_starts_nothing_and_open_then_starts_everything_once() {
+        let _guard = crate::test_support::global_ctx_guard();
+        stop_workers();
+        let dir = std::env::temp_dir().join(format!("fx-mail-idle-{}", uuid::Uuid::new_v4()));
+        let key = [9u8; 32];
+        let interrupted = "SELECT COUNT(*) FROM agent_send_queue WHERE status = 'sending'";
+        {
+            let seeded = ferryx_mail_core::db::init_encrypted_database_pool(
+                &db_path(&dir),
+                &store_passphrase(&key),
+            )
+            .expect("seed store");
+            let conn = seeded.pool.get().unwrap();
+            conn.execute_batch(AGENT_TABLE).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, auth_type, password, created_at)
+                 VALUES ('idle1', 'idle@example.com', 'Idle', '127.0.0.1', 1, 'Tls', '127.0.0.1', 1, 'Tls', 'idle@example.com', 'password', 'x', '2024-01-01T00:00:00Z');
+                 INSERT INTO agent_send_queue (id, account_id, request_json, send_at_ms, status) VALUES ('a1', 'idle1', '{}', 0, 'sending');",
+            )
+            .unwrap();
+        }
+
+        open_idle(&dir, key).expect("open_idle");
+        let pool = state::ctx().expect("ctx").pool.clone();
+        assert!(!state::registry().is_sync_running("idle1"));
+        assert!(!state::registry().is_backfill_running("idle1"));
+        assert!(!crate::ffi::organize_api::scheduler_is_running());
+        assert_eq!(
+            count(&pool, interrupted),
+            1,
+            "open_idle must not recover agent sends"
+        );
+
+        open(&dir, key).expect("open");
+        assert!(state::registry().is_sync_running("idle1"));
+        assert!(state::registry().is_backfill_running("idle1"));
+        assert!(crate::ffi::organize_api::scheduler_is_running());
+        assert_eq!(count(&pool, interrupted), 0, "open recovers agent sends");
+
+        let wake = state::registry().backfill_wake("idle1").expect("backfill");
+        start_workers().expect("second start");
+        assert!(Arc::ptr_eq(
+            &wake,
+            &state::registry().backfill_wake("idle1").expect("backfill")
+        ));
+
+        stop_workers();
+        assert!(!state::registry().is_sync_running("idle1"));
+        assert!(!state::registry().is_backfill_running("idle1"));
+        assert!(!crate::ffi::organize_api::scheduler_is_running());
+
+        start_workers().expect("restart");
+        assert!(state::registry().is_sync_running("idle1"));
+        assert!(crate::ffi::organize_api::scheduler_is_running());
+        stop_workers();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_once_with_expired_deadline_makes_no_connection() {
+        let _guard = crate::test_support::global_ctx_guard();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        install_store(listener.local_addr().unwrap().port());
+
+        let expired = Instant::now() - Duration::from_secs(1);
+        let report = run_once(expired, &["acc1".to_string()]).expect("run_once");
+
+        assert_eq!(report.accounts[0].status, AccountRunStatus::Partial);
+        assert_eq!(report.accounts[0].folders_synced, 0);
+        assert_eq!(
+            listener.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn run_once_stops_at_a_stalled_folder_and_the_next_pass_finishes() {
+        let _guard = crate::test_support::global_ctx_guard();
+        let _roots = FixtureRoots;
+        let server = fake_server();
+        let pool = install_store(server.port);
+        let accounts = ["acc1".to_string()];
+        let inbox = "SELECT COUNT(*) FROM emails WHERE folder_id = 'fold1'";
+        let sent = "SELECT COUNT(*) FROM emails WHERE folder_id = 'fold2'";
+
+        server.stall_sent.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let report = run_once(started + Duration::from_secs(4), &accounts).expect("run_once");
+        // Well under the 15 s default socket timeout: the deadline ended the pass.
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(report.accounts[0].status, AccountRunStatus::Partial);
+        assert_eq!(report.accounts[0].folders_synced, 1, "Inbox goes first");
+        assert_eq!(report.accounts[0].folders_remaining, 1);
+        assert_eq!(count(&pool, inbox), 2);
+        assert_eq!(count(&pool, sent), 0);
+
+        server.stall_sent.store(false, Ordering::SeqCst);
+        let report = run_once(Instant::now() + Duration::from_secs(30), &accounts).expect("resume");
+        assert_eq!(report.accounts[0].status, AccountRunStatus::Complete);
+        assert_eq!(report.accounts[0].folders_remaining, 0);
+        assert_eq!(count(&pool, inbox), 2, "nothing is inserted twice");
+        assert_eq!(count(&pool, sent), 2);
+    }
+
+    #[test]
+    fn run_once_leaves_every_queued_send_untouched() {
+        let _guard = crate::test_support::global_ctx_guard();
+        let _roots = FixtureRoots;
+        let server = fake_server();
+        let pool = install_store(server.port);
+        {
+            let conn = pool.get().unwrap();
+            conn.execute_batch(AGENT_TABLE).unwrap();
+            conn.execute_batch(
+                "INSERT INTO outbox (id, account_id) VALUES ('out1', 'acc1');
+                 INSERT INTO send_later (id, account_id, scheduled_at) VALUES ('later1', 'acc1', '2024-01-01T00:00:00Z');
+                 INSERT INTO agent_send_queue (id, account_id, request_json, send_at_ms) VALUES ('a1', 'acc1', '{}', 0);
+                 INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type) VALUES ('m1', 'acc1', 99, 'INBOX', 'mark_read');",
+            )
+            .unwrap();
+        }
+
+        let report = run_once(
+            Instant::now() + Duration::from_secs(30),
+            &["acc1".to_string()],
+        )
+        .expect("run_once");
+
+        assert_eq!(report.accounts[0].status, AccountRunStatus::Complete);
+        for sql in [
+            "SELECT COUNT(*) FROM outbox WHERE status = 'queued' AND retry_count = 0",
+            "SELECT COUNT(*) FROM send_later WHERE status = 'pending'",
+            "SELECT COUNT(*) FROM agent_send_queue WHERE status = 'pending'",
+            "SELECT COUNT(*) FROM pending_mutations",
+        ] {
+            assert_eq!(count(&pool, sql), 1, "{sql}");
+        }
+        let commands = server.commands.lock().unwrap();
+        assert!(!commands.is_empty());
+        for command in commands.iter() {
+            let upper = command.to_uppercase();
+            for write in ["STORE", "APPEND", "MOVE", "COPY", "EXPUNGE"] {
+                assert!(
+                    !upper.split_whitespace().any(|word| word == write),
+                    "{upper}"
+                );
+            }
+        }
     }
 }

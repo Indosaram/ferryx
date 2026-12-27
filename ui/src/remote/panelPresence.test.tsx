@@ -181,6 +181,77 @@ describe("panel presence", () => {
       { visible: false, screenCaptured: false, privacySilence: true },
     ]);
   });
+
+  it("reports screen-capture ON and OFF even while off the Supervisor screen (shown=false)", () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    renderHook(() => usePanelPresence(request, false, () => null));
+    expect(request).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new CustomEvent(SCREEN_CAPTURE_EVENT, { detail: { captured: true } }));
+    expect(sent(request)).toEqual([
+      { visible: false, screenCaptured: true },
+    ]);
+
+    window.dispatchEvent(new CustomEvent(SCREEN_CAPTURE_EVENT, { detail: { captured: false } }));
+    expect(sent(request)).toEqual([
+      { visible: false, screenCaptured: true },
+      { visible: false, screenCaptured: false },
+    ]);
+  });
+
+  it("clears sticky screenCaptured when recording stops after navigating away from the Supervisor screen", async () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    let captured = true;
+    const readCapture = vi.fn(() => Promise.resolve(captured));
+    const { rerender } = renderHook(
+      ({ shown }) => usePanelPresence(request, shown, readCapture),
+      { initialProps: { shown: true } },
+    );
+    await flushMicrotasks();
+    expect(sent(request)).toEqual([{ visible: true, screenCaptured: true }]);
+
+    rerender({ shown: false });
+    await flushMicrotasks();
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: true },
+      { visible: false, screenCaptured: true },
+    ]);
+
+    captured = false;
+    window.dispatchEvent(new CustomEvent(SCREEN_CAPTURE_EVENT, { detail: { captured: false } }));
+    await flushMicrotasks();
+    expect(sent(request)).toEqual([
+      { visible: true, screenCaptured: true },
+      { visible: false, screenCaptured: true },
+      { visible: false, screenCaptured: false },
+    ]);
+  });
+
+  it("syncs screenCaptured=true on initial connect while recording even when shown=false", async () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    const readCapture = vi.fn(() => Promise.resolve(true));
+    const { rerender } = renderHook(
+      ({ req }) => usePanelPresence(req, false, readCapture),
+      { initialProps: { req: null as PushRequest | null } },
+    );
+    expect(request).not.toHaveBeenCalled();
+
+    rerender({ req: request });
+    await flushMicrotasks();
+    expect(readCapture).toHaveBeenCalledTimes(1);
+    expect(sent(request)).toEqual([
+      { visible: false, screenCaptured: true },
+    ]);
+  });
+
+  it("does not emit an initial report when shown=false and initial capture read is false", async () => {
+    const request = vi.fn(async () => new Response(null, { status: 204 }));
+    const readCapture = vi.fn(() => Promise.resolve(false));
+    renderHook(() => usePanelPresence(request, false, readCapture));
+    await flushMicrotasks();
+    expect(readCapture).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
+  });
 });
 
 describe("readScreenCaptured", () => {

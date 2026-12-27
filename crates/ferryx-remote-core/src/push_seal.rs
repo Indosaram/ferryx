@@ -18,7 +18,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Envelope schema version.
@@ -31,8 +32,12 @@ pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 /// Dedicated HKDF-SHA256 `info` label separating push sealing from all other key domains.
 pub const PUSH_SEAL_INFO: &[u8] = b"ferryx-push-seal-v1";
+/// Dedicated HKDF-SHA256 `info` label for deriving the opaque structural key HMAC key.
+pub const PUSH_SKEY_INFO: &[u8] = b"ferryx-push-skey-v1";
 /// Maximum recent message IDs retained per grant for duplicate replay detection.
 pub const MAX_RECENT_IDS: usize = 128;
+
+static LEDGER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Deterministic cross-language test vector (reused by mobile Rust, Swift, and Kotlin tests).
 ///
@@ -51,7 +56,7 @@ pub const PUSH_SEAL_TEST_VECTOR_JSON: &str = r#"{
   "seq": 42,
   "structural_key": "decision:sess-abc:tool_approval",
   "nonce_b64url": "AAECAwQFBgcICQoL",
-  "ct_b64url": "MbjVKG3m4CJDMnfFb3zV0npqopaCprvgRNyWAsDsb-LqsizrMexpNC299PUeaKxSam8dHx2iEQm69ixKsg4CS4ql0H_QkaDzBGiTHS7pM4h_M9GorKC2YDtsYtkLk1mD8YNKwdJ6UL5SkbDdBQmz4NBp",
+  "ct_b64url": "MbjVKG3m4CJDMnfFb3zV0npqopaCprvgRNyWAsDsb-LqsizrMexpNC299PUeaKxSam8dHx2iEQm69ixKsg4CS4ql0H_QkaDzBGiTHS7pM4h_M9GorKC2YDtsYtkLk1mD8YOTTenjBbxTaKGMeie-d6nb",
   "plaintext": "{\"agent_id\":\"sess-abc\",\"state\":\"decision\",\"title\":\"Decision needed\",\"body\":\"Agent needs approval\"}"
 }"#;
 
@@ -127,10 +132,43 @@ pub fn derive_default_push_key(master_key: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY
     derive_push_key(master_key, &[], PUSH_SEAL_INFO)
 }
 
-/// Canonical AAD binding the envelope's routing metadata to its ciphertext:
-/// `format!("{grant}\0{id}\0{kind}")`.
-pub fn canonical_aad(grant: &str, id: &str, kind: &str) -> Vec<u8> {
-    format!("{grant}\0{id}\0{kind}").into_bytes()
+/// Canonical AAD binding the envelope's version and routing/replay/coalescing metadata to its
+/// ciphertext:
+/// `[version: u8] || len_be32(grant) || grant_utf8 || len_be32(id) || id_utf8 || len_be32(kind) || kind_utf8 || seq_be64 || len_be32(structural_key) || structural_key_utf8`.
+pub fn canonical_aad(
+    version: u8,
+    grant: &str,
+    id: &str,
+    kind: &str,
+    seq: u64,
+    structural_key: &str,
+) -> Vec<u8> {
+    let grant_bytes = grant.as_bytes();
+    let id_bytes = id.as_bytes();
+    let kind_bytes = kind.as_bytes();
+    let skey_bytes = structural_key.as_bytes();
+    let mut aad = Vec::with_capacity(
+        1 + 4
+            + grant_bytes.len()
+            + 4
+            + id_bytes.len()
+            + 4
+            + kind_bytes.len()
+            + 8
+            + 4
+            + skey_bytes.len(),
+    );
+    aad.push(version);
+    aad.extend_from_slice(&(grant_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(grant_bytes);
+    aad.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(id_bytes);
+    aad.extend_from_slice(&(kind_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(kind_bytes);
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aad.extend_from_slice(&(skey_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(skey_bytes);
+    aad
 }
 
 /// Deterministic notification coalescing key for `(kind, session_id, action_type)`.
@@ -146,6 +184,21 @@ pub fn structural_key(kind: &str, session_id: &str, action_type: &str) -> String
         clean(session_id),
         clean(action_type)
     )
+}
+
+/// Derives an opaque, deterministic coalescing token (`"sk:<32 lowercase hex chars>"`) for
+/// `raw_structural_key` under a dedicated HKDF-SHA256 subkey (`PUSH_SKEY_INFO`), preventing
+/// push relays from observing session, host, or action identifiers in `thread-id`/`structural_key`.
+pub fn opaque_structural_key(master_key: &[u8; KEY_LEN], raw_structural_key: &str) -> String {
+    use std::fmt::Write as _;
+    let derived = derive_push_key(master_key, &[], PUSH_SKEY_INFO);
+    let tag = hmac_sha256(derived.as_ref(), raw_structural_key.as_bytes());
+    let mut out = String::with_capacity(3 + 32);
+    out.push_str("sk:");
+    for byte in &tag[..16] {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 /// Decodes a 32-byte base64url (no-pad) or standard base64 key.
@@ -206,7 +259,7 @@ pub fn seal_push_envelope_with_nonce(
     }
     let key = derive_default_push_key(master_key);
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| PushSealError::InvalidKey)?;
-    let aad = canonical_aad(grant, id, kind);
+    let aad = canonical_aad(SEAL_VERSION, grant, id, kind, seq, structural_key);
     let ciphertext = cipher
         .encrypt(
             Nonce::from_slice(nonce),
@@ -247,7 +300,14 @@ pub fn unseal_push_envelope(
         .map_err(|e| PushSealError::InvalidEncoding(e.to_string()))?;
     let key = derive_default_push_key(master_key);
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| PushSealError::InvalidKey)?;
-    let aad = canonical_aad(&envelope.grant, &envelope.id, &envelope.kind);
+    let aad = canonical_aad(
+        envelope.v,
+        &envelope.grant,
+        &envelope.id,
+        &envelope.kind,
+        envelope.seq,
+        &envelope.structural_key,
+    );
     let plaintext = cipher
         .decrypt(
             Nonce::from_slice(&nonce_bytes),
@@ -279,8 +339,62 @@ pub fn unseal_with_ledger(
 }
 
 /// SHA-256 hex digest of a canonical AAD (useful for diagnostics without exposing contents).
-pub fn aad_sha256_hex(grant: &str, id: &str, kind: &str) -> String {
-    format!("{:x}", Sha256::digest(canonical_aad(grant, id, kind)))
+pub fn aad_sha256_hex(
+    version: u8,
+    grant: &str,
+    id: &str,
+    kind: &str,
+    seq: u64,
+    structural_key: &str,
+) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(canonical_aad(version, grant, id, kind, seq, structural_key,))
+    )
+}
+
+/// Returns the sibling advisory lock path (`seq-ledger.lock`) for `ledger_path`.
+pub fn ledger_lock_path(ledger_path: &Path) -> PathBuf {
+    ledger_path.with_extension("lock")
+}
+
+struct LedgerLockGuard(std::fs::File);
+
+impl Drop for LedgerLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Executes `f` while holding an exclusive advisory OS file lock (`flock` on Unix / `LockFileEx`
+/// on Windows) on the sibling `.lock` file next to `ledger_path`.
+pub fn with_ledger_lock<T, F>(ledger_path: &Path, f: F) -> Result<T, PushSealError>
+where
+    F: FnOnce() -> Result<T, PushSealError>,
+{
+    let lock_path = ledger_lock_path(ledger_path);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| PushSealError::Storage(e.to_string()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| PushSealError::Storage(e.to_string()))?;
+    loop {
+        match file.lock() {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PushSealError::Storage(e.to_string())),
+        }
+    }
+    let _guard = LedgerLockGuard(file);
+    f()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -370,13 +484,22 @@ impl SeqLedger {
         Ok(ledger)
     }
 
-    /// Atomically persists the ledger to `path` (temp file + rename).
+    /// Atomically persists the ledger to `path` (unique sibling temp file + rename).
     pub fn save_to_path(&self, path: &Path) -> Result<(), PushSealError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| PushSealError::Storage(e.to_string()))?;
         }
         let bytes = serde_json::to_vec(self).map_err(|e| PushSealError::Storage(e.to_string()))?;
-        let tmp = path.with_extension("tmp");
+        let counter = LEDGER_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("seq-ledger.json");
+        let tmp_name = format!(".{file_name}.tmp.{}.{counter}", std::process::id());
+        let tmp = match path.parent() {
+            Some(parent) => parent.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
         std::fs::write(&tmp, &bytes).map_err(|e| PushSealError::Storage(e.to_string()))?;
         if let Err(e) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
@@ -486,12 +609,106 @@ mod tests {
             Err(PushSealError::AuthFailed)
         );
 
+        let mut tampered_seq = envelope.clone();
+        tampered_seq.seq = 2;
+        assert_eq!(
+            unseal_push_envelope(&key, &tampered_seq),
+            Err(PushSealError::AuthFailed)
+        );
+
+        let mut tampered_skey = envelope.clone();
+        tampered_skey.structural_key = "decision:other:a".to_string();
+        assert_eq!(
+            unseal_push_envelope(&key, &tampered_skey),
+            Err(PushSealError::AuthFailed)
+        );
+
+        let mut tampered_v = envelope.clone();
+        tampered_v.v = 2;
+        assert_eq!(
+            unseal_push_envelope(&key, &tampered_v),
+            Err(PushSealError::UnsupportedVersion(2))
+        );
+        // Also verify version byte is cryptographically bound into the AEAD AAD itself.
+        let derived = derive_default_push_key(&key);
+        let cipher = Aes256Gcm::new_from_slice(derived.as_ref()).unwrap();
+        let nonce_bytes = URL_SAFE_NO_PAD.decode(&envelope.nonce).unwrap();
+        let ct_bytes = URL_SAFE_NO_PAD.decode(&envelope.ct).unwrap();
+        let v2_aad = canonical_aad(
+            2,
+            &envelope.grant,
+            &envelope.id,
+            &envelope.kind,
+            envelope.seq,
+            &envelope.structural_key,
+        );
+        assert!(cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &ct_bytes,
+                    aad: &v2_aad,
+                },
+            )
+            .is_err());
+
         let mut wrong_key = key;
         wrong_key[0] ^= 0xff;
         assert_eq!(
             unseal_push_envelope(&wrong_key, &envelope),
             Err(PushSealError::AuthFailed)
         );
+    }
+
+    #[test]
+    fn opaque_structural_key_is_deterministic_and_hides_raw_metadata() {
+        let key = test_key();
+        let raw = "decision:macbook-pro-sess-secret-42:tool_approval";
+        let first = opaque_structural_key(&key, raw);
+        let second = opaque_structural_key(&key, raw);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 35);
+        assert!(first.starts_with("sk:"));
+        assert!(first[3..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f')));
+        assert!(!first.contains("macbook"));
+        assert!(!first.contains("sess-secret-42"));
+        assert!(!first.contains("decision"));
+        assert!(!first.contains("tool_approval"));
+
+        // Deterministic golden check against master key 0..32.
+        assert_eq!(
+            opaque_structural_key(&key, "decision:sess-abc:tool_approval"),
+            "sk:830e0a6a7bf4ab4593226184cc5b19ee"
+        );
+
+        let mut other_key = key;
+        other_key[0] ^= 0x01;
+        assert_ne!(opaque_structural_key(&other_key, raw), first);
+        assert_ne!(
+            opaque_structural_key(&key, "decision:other:tool_approval"),
+            first
+        );
+    }
+
+    #[test]
+    fn with_ledger_lock_creates_sibling_lock_and_persists_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seq-ledger.json");
+        with_ledger_lock(&path, || {
+            let mut ledger = SeqLedger::load_from_path(&path)?;
+            ledger.record("grant-a", 11, "id-11");
+            ledger.save_to_path(&path)
+        })
+        .unwrap();
+        assert!(ledger_lock_path(&path).exists());
+        assert_eq!(
+            ledger_lock_path(&path).file_name().and_then(|n| n.to_str()),
+            Some("seq-ledger.lock")
+        );
+        let loaded = SeqLedger::load_from_path(&path).unwrap();
+        assert_eq!(loaded.floor("grant-a"), 11);
     }
 
     #[test]

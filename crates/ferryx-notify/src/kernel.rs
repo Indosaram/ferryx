@@ -2,8 +2,8 @@ use crate::arbitrator::{select_clear_withdrawals, BoundedLru, MobileDeliveryDeci
 use crate::diagnostics::{DiagnosticEvent, NotificationDiagnostics};
 use crate::model::{
     AlertLoudness, AttentionCounts, AttentionItem, AttentionKey, AttentionKind, AttentionShelf,
-    AttentionSnapshot, AttentionStatus, ChattyPrompt, NavigationTarget, NotificationSettings,
-    PromptAction, SystemNoticeKind,
+    AttentionSnapshot, AttentionStatus, ChattyPrompt, InitialTriage, NavigationTarget,
+    NotificationSettings, PromptAction, SystemNoticeKind,
 };
 use crate::mute::MuteStore;
 use crate::presence::DesktopPresenceMap;
@@ -23,6 +23,8 @@ pub const PRESENCE_KEEPALIVE_MS: u64 = 45_000;
 pub const SURFACE_CLAIM_CAPACITY: usize = 4_096;
 /// Capacity of the `(key_stable_id, episode_id)` alert counter LRU.
 pub const EPISODE_ALERT_CAPACITY: usize = 4_096;
+/// Maximum number of retained ephemeral `System::Mcp` / `System::TestProbe` items.
+pub const MAX_EPHEMERAL_SYSTEM_ITEMS: usize = 64;
 
 /// Rendered banner payload emitted to the OS adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,8 @@ pub enum AttentionInput {
         turn_duration_ms: Option<u64>,
         #[serde(default)]
         suppressed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_triage: Option<InitialTriage>,
     },
     #[serde(rename_all = "camelCase")]
     TerminalBell {
@@ -311,6 +315,81 @@ impl AttentionKernel {
         )
     }
 
+    fn is_ephemeral_system_key(key: &AttentionKey) -> bool {
+        matches!(
+            key,
+            AttentionKey::System {
+                kind: SystemNoticeKind::Mcp | SystemNoticeKind::TestProbe,
+                ..
+            }
+        )
+    }
+
+    fn kind_alert_enabled(&self, key: &AttentionKey, kind: AttentionKind) -> bool {
+        if Self::is_test_probe(key) {
+            return true;
+        }
+        if !self.settings.enabled || self.settings.privacy_silence {
+            return false;
+        }
+        match kind {
+            AttentionKind::Bell => {
+                if self.osc_keys.contains(key) {
+                    self.settings.osc_notifications
+                } else {
+                    self.settings.terminal_bell
+                }
+            }
+            AttentionKind::Approval
+            | AttentionKind::Question
+            | AttentionKind::Failed
+            | AttentionKind::Completed => {
+                if matches!(key, AttentionKey::Session { .. }) {
+                    self.settings.agent_task_complete
+                } else {
+                    true
+                }
+            }
+            AttentionKind::Mail | AttentionKind::System => true,
+        }
+    }
+
+    fn prune_key_state(&mut self, key: &AttentionKey) {
+        self.osc_keys.remove(key);
+        self.last_bell_ms.remove(key);
+        self.last_agent_completed_ms.remove(key);
+        self.delivered_mobile_push_keys.remove(&key.stable_id());
+        if let Some(sr) = key.session_ref() {
+            self.mutes.prune_key(&sr);
+        }
+    }
+
+    fn evict_excess_ephemeral_system_items(&mut self, effects: &mut Vec<KernelEffect>) {
+        let mut ephemeral: Vec<(u64, u64, AttentionKey)> = self
+            .items
+            .iter()
+            .filter(|(k, _)| Self::is_ephemeral_system_key(k))
+            .map(|(k, item)| (item.updated_at_ms, item.created_at_ms, k.clone()))
+            .collect();
+        if ephemeral.len() <= MAX_EPHEMERAL_SYSTEM_ITEMS {
+            return;
+        }
+        ephemeral.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let excess = ephemeral.len() - MAX_EPHEMERAL_SYSTEM_ITEMS;
+        for (_, _, evict_key) in ephemeral.into_iter().take(excess) {
+            self.prune_key_state(&evict_key);
+            if let Some(evicted) = self.items.remove(&evict_key) {
+                if evicted.banner_shown {
+                    effects.push(KernelEffect::WithdrawDesktopBanner { key: evict_key });
+                }
+            }
+        }
+    }
+
     fn suppressed_by_privacy_silence(&self, key: &AttentionKey) -> bool {
         self.settings.privacy_silence && !Self::is_test_probe(key)
     }
@@ -442,6 +521,7 @@ impl AttentionKernel {
                 prompt_action,
                 turn_duration_ms,
                 suppressed,
+                initial_triage,
             } => {
                 self.handle_session_state(
                     key,
@@ -456,6 +536,7 @@ impl AttentionKernel {
                     prompt_action,
                     turn_duration_ms,
                     suppressed,
+                    initial_triage,
                     now_ms,
                     &mut effects,
                 );
@@ -601,14 +682,15 @@ impl AttentionKernel {
         prompt_action: Option<PromptAction>,
         turn_duration_ms: Option<u64>,
         suppressed: bool,
+        initial_triage: Option<InitialTriage>,
         now_ms: u64,
         effects: &mut Vec<KernelEffect>,
     ) {
         let Some(kind) = kind else {
+            self.prune_key_state(&key);
             // Returning to working/idle with no unread attention cancels PendingSettle without residue
             // and withdraws any live banner for the session.
             if let Some(existing) = self.items.remove(&key) {
-                self.osc_keys.remove(&key);
                 if existing.banner_shown {
                     effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
                 }
@@ -626,20 +708,33 @@ impl AttentionKernel {
             return;
         };
 
+        let target_triage_status = match initial_triage {
+            Some(InitialTriage::Settled) => Some(AttentionStatus::Settled),
+            Some(InitialTriage::Snoozed { until_ms }) if until_ms > now_ms => {
+                Some(AttentionStatus::Snoozed { until_ms })
+            }
+            _ => None,
+        };
+
         // Check idempotency for exact same active/pending/acknowledged/snoozed/settled episode.
         if let Some(existing) = self.items.get(&key) {
-            if existing.kind == kind
-                && existing.episode_id == episode_id
-                && matches!(
-                    existing.status,
-                    AttentionStatus::PendingSettle { .. }
-                        | AttentionStatus::Active
-                        | AttentionStatus::Acknowledged
-                        | AttentionStatus::Snoozed { .. }
-                        | AttentionStatus::Settled
-                )
-            {
-                return;
+            if existing.kind == kind && existing.episode_id == episode_id {
+                match &target_triage_status {
+                    Some(desired) if &existing.status == desired => return,
+                    Some(_) => {}
+                    None if matches!(
+                        existing.status,
+                        AttentionStatus::PendingSettle { .. }
+                            | AttentionStatus::Active
+                            | AttentionStatus::Acknowledged
+                            | AttentionStatus::Snoozed { .. }
+                            | AttentionStatus::Settled
+                    ) =>
+                    {
+                        return;
+                    }
+                    None => {}
+                }
             }
         }
 
@@ -658,6 +753,45 @@ impl AttentionKernel {
         });
 
         self.osc_keys.remove(&key);
+
+        if let Some(status) = target_triage_status {
+            let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
+            if prev_banner {
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            let created_at_ms = self
+                .items
+                .get(&key)
+                .filter(|e| e.kind == kind && e.episode_id == episode_id)
+                .map_or(now_ms, |e| e.created_at_ms);
+            let outcome = match status {
+                AttentionStatus::Settled => "initial_triage_settled",
+                AttentionStatus::Snoozed { .. } => "initial_triage_snoozed",
+                _ => "suppressed_restore",
+            };
+            let item = AttentionItem {
+                key: key.clone(),
+                kind,
+                shelf: kind.default_shelf(),
+                status,
+                title,
+                body,
+                episode_id,
+                workspace_label,
+                worktree_label,
+                agent_label,
+                target,
+                prompt_action,
+                created_at_ms,
+                updated_at_ms: now_ms,
+                turn_duration_ms,
+                banner_shown: false,
+                muted,
+            };
+            self.items.insert(key.clone(), item);
+            self.push_diag(now_ms, "session_state", Some(key), outcome, None);
+            return;
+        }
 
         if suppressed {
             let prev_banner = self.items.get(&key).is_some_and(|i| i.banner_shown);
@@ -1185,6 +1319,9 @@ impl AttentionKernel {
             muted: false,
         };
         self.items.insert(key.clone(), item);
+        if Self::is_ephemeral_system_key(&key) {
+            self.evict_excess_ephemeral_system_items(effects);
+        }
         self.push_diag(
             now_ms,
             "local_submit",
@@ -1201,7 +1338,7 @@ impl AttentionKernel {
     }
 
     fn remove_item(&mut self, key: &AttentionKey, now_ms: u64, effects: &mut Vec<KernelEffect>) {
-        self.osc_keys.remove(key);
+        self.prune_key_state(key);
         if let Some(removed) = self.items.remove(key) {
             if removed.banner_shown {
                 effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
@@ -1284,7 +1421,15 @@ impl AttentionKernel {
                 }
             }
             AttentionAction::Settle { key } => {
-                if let Some(item) = self.items.get_mut(&key) {
+                if Self::is_ephemeral_system_key(&key) {
+                    if let Some(removed) = self.items.remove(&key) {
+                        self.prune_key_state(&key);
+                        if removed.banner_shown {
+                            effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+                        }
+                        self.push_diag(now_ms, "action_settle", Some(key), "settled", None);
+                    }
+                } else if let Some(item) = self.items.get_mut(&key) {
                     let had_banner = item.banner_shown;
                     item.status = AttentionStatus::Settled;
                     item.banner_shown = false;
@@ -1360,6 +1505,33 @@ impl AttentionKernel {
         reason: &str,
         effects: &mut Vec<KernelEffect>,
     ) {
+        if Self::is_ephemeral_system_key(key) {
+            let Some(removed) = self.items.remove(key) else {
+                return;
+            };
+            let had_banner = removed.banner_shown;
+            let episode_id = removed.episode_id;
+            if had_banner {
+                effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+            }
+            if let Some(ref ep) = episode_id {
+                effects.push(KernelEffect::ForwardAckToDaemon {
+                    key: key.clone(),
+                    episode_id: Some(ep.clone()),
+                });
+            }
+            let skey = key.stable_id();
+            for device_id in select_clear_withdrawals(&mut self.delivered_mobile_push_keys, &skey) {
+                effects.push(KernelEffect::EmitMobileClear {
+                    device_id,
+                    structural_key: skey.clone(),
+                    loudness: AlertLoudness::Passive,
+                });
+            }
+            self.prune_key_state(key);
+            self.push_diag(now_ms, "acknowledge", Some(key.clone()), reason, episode_id);
+            return;
+        }
         let Some(item) = self.items.get_mut(key) else {
             return;
         };
@@ -1405,6 +1577,12 @@ impl AttentionKernel {
         // An early tick (e.g. bounded sleep cap / wake from laptop sleep) must never leave
         // pending timers disarmed because `maybe_emit_next_timer` saw the same `wake_at_ms`.
         self.last_scheduled_wake = None;
+
+        self.last_bell_ms
+            .retain(|_, ts| now_ms.saturating_sub(*ts) < BELL_THROTTLE_MS);
+        self.last_agent_completed_ms
+            .retain(|_, ts| now_ms.saturating_sub(*ts) < BELL_COALESCE_WINDOW_MS);
+        self.mutes.expire_stale(now_ms);
 
         let due_settle: Vec<AttentionKey> = self
             .items
@@ -1534,13 +1712,14 @@ impl AttentionKernel {
                     .as_deref()
                     .is_some_and(|sr| self.mutes.is_muted(sr));
             let is_test_probe = Self::is_test_probe(&key);
+            let kind_enabled = self.kind_alert_enabled(&key, existing.kind);
             let mut banner_shown = false;
-            if !muted
-                && (is_test_probe || (self.settings.enabled && !self.settings.privacy_silence))
-            {
+            if !muted && kind_enabled {
+                // Snooze wakeup is a user-requested reminder rather than a new initial episode
+                // alert, so passing `None` avoids double-counting `episode_alert_counts`.
                 self.emit_banner_and_sound(
                     &key,
-                    existing.episode_id.as_deref(),
+                    None,
                     &existing.title,
                     &existing.body,
                     existing.target.clone(),
@@ -1554,6 +1733,7 @@ impl AttentionKernel {
             if let Some(item) = self.items.get_mut(&key) {
                 item.status = AttentionStatus::Active;
                 item.banner_shown = banner_shown;
+                item.muted = muted;
                 item.updated_at_ms = now_ms;
             }
             self.push_diag(
@@ -1785,6 +1965,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: Some(12_000),
                 suppressed: false,
+                initial_triage: None,
             },
             300,
         );
@@ -1823,6 +2004,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_000,
         );
@@ -1840,6 +2022,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_500,
         );
@@ -1887,6 +2070,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_150,
         );
@@ -1931,6 +2115,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_200,
         );
@@ -2030,6 +2215,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_000,
         );
@@ -2093,6 +2279,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_000,
         );
@@ -2216,6 +2403,7 @@ mod tests {
                             prompt_action: None,
                             turn_duration_ms: Some(5000),
                             suppressed: false,
+                            initial_triage: None,
                         }, now);
                     }
                     2 => {
@@ -2273,6 +2461,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_000,
         );
@@ -2298,6 +2487,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_500,
         );
@@ -2327,6 +2517,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             2_500,
         );
@@ -2416,6 +2607,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_200,
         );
@@ -2454,6 +2646,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             3_200,
         );
@@ -2768,6 +2961,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: Some(70_000),
                 suppressed: false,
+                initial_triage: None,
             },
             450,
         );
@@ -2947,10 +3141,193 @@ mod tests {
             false,
         );
 
+        // Step 11: Resume working clears s1 back to idle before bell-coalesce & snooze steps.
+        let eff11 = kernel.apply(
+            AttentionInput::SessionState {
+                key: s1.clone(),
+                episode_id: None,
+                kind: None,
+                title: String::new(),
+                body: String::new(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+            2_800,
+        );
+        push_step(
+            "resumeWorking",
+            2_800,
+            Some(&s1),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff11,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 12: Enable terminal_bell so bell-coalesce upgrade can be exercised.
+        let mut bell_on = kernel.settings.clone();
+        bell_on.terminal_bell = true;
+        let eff12 = kernel.apply(AttentionInput::UpdateSettings(bell_on), 2_900);
+        push_step(
+            "settingsUpdate",
+            2_900,
+            Some(&s1),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff12,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 13: Bell fires while bell_enabled == true -> Active bell banner, badge 1.
+        let eff13 = kernel.apply(
+            AttentionInput::TerminalBell {
+                key: s1.clone(),
+                title: "Bell".into(),
+                body: "Ring".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            4_500,
+        );
+        push_step(
+            "bell",
+            4_500,
+            Some(&s1),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff13,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 14: AgentCompleted within BELL_COALESCE_WINDOW_MS upgrades Bell silently into
+        // Active (skipping PendingSettle) and records 1 alert for ep-2.
+        let eff14 = kernel.apply(
+            AttentionInput::SessionState {
+                key: s1.clone(),
+                episode_id: Some("ep-2".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Claude finished".into(),
+                body: "Done 2".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: Some(70_000),
+                suppressed: false,
+                initial_triage: None,
+            },
+            4_700,
+        );
+        push_step(
+            "agentCompleted",
+            4_700,
+            Some(&s1),
+            None,
+            Some("ep-2"),
+            None,
+            &kernel,
+            &eff14,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 15: Snooze s1 -> withdraws banner, drops dock_badge to 0.
+        let eff15 = kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: s1.clone(),
+                until_ms: 10_000,
+            }),
+            4_800,
+        );
+        push_step(
+            "snooze",
+            4_800,
+            Some(&s1),
+            None,
+            Some("ep-2"),
+            None,
+            &kernel,
+            &eff15,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 16: Snooze expires -> reactivates s1 without double-counting ep-2 initial alert.
+        let eff16 = kernel.apply(AttentionInput::Tick, 10_000);
+        push_step(
+            "snoozeTick",
+            10_000,
+            Some(&s1),
+            None,
+            Some("ep-2"),
+            None,
+            &kernel,
+            &eff16,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 17: Acknowledge s1 -> withdraws banner, dock_badge drops to 0.
+        let eff17 = kernel.apply(
+            AttentionInput::Action(AttentionAction::Acknowledge { key: s1.clone() }),
+            10_100,
+        );
+        push_step(
+            "ack",
+            10_100,
+            Some(&s1),
+            None,
+            Some("ep-2"),
+            None,
+            &kernel,
+            &eff17,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
         assert_eq!(kernel.compute_counts().dock_badge, 0);
         assert!(!kernel.items.get(&s1).unwrap().banner_shown);
         assert_eq!(kernel.active_banner_count(), 1);
         assert_eq!(kernel.alerts_for_episode(&s1, "ep-1"), 1);
+        assert_eq!(kernel.alerts_for_episode(&s1, "ep-2"), 1);
 
         let Some(out_dir) = std::env::var_os("FERRYX_TRACE_OUT_DIR") else {
             return;
@@ -3057,6 +3434,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_000,
         );
@@ -3125,6 +3503,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             2_000,
         );
@@ -3152,6 +3531,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             2_100,
         );
@@ -3385,6 +3765,7 @@ mod tests {
                     prompt_action: None,
                     turn_duration_ms: None,
                     suppressed: false,
+                    initial_triage: None,
                 },
                 1_000,
             );
@@ -3453,6 +3834,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             2_300,
         );
@@ -3482,6 +3864,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             3_000,
         );
@@ -3521,6 +3904,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             6_000,
         );
@@ -3570,6 +3954,7 @@ mod tests {
                 prompt_action: None,
                 turn_duration_ms: None,
                 suppressed: false,
+                initial_triage: None,
             },
             1_000,
         );
@@ -3591,5 +3976,443 @@ mod tests {
         assert!(due
             .iter()
             .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { key, .. } if key == &s1)));
+    }
+
+    #[test]
+    fn cold_restore_initial_triage_settled_and_snoozed_never_flash_badge() {
+        let mut kernel = AttentionKernel::default();
+        let settled_key = sess("s-cold-settled");
+        let snoozed_key = sess("s-cold-snoozed");
+
+        let settled_effects = kernel.apply(
+            AttentionInput::SessionState {
+                key: settled_key.clone(),
+                episode_id: Some("ep-settled".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Claude finished".into(),
+                body: "Already settled".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s-cold-settled")),
+                prompt_action: None,
+                turn_duration_ms: Some(80_000),
+                suppressed: true,
+                initial_triage: Some(InitialTriage::Settled),
+            },
+            1_000,
+        );
+        assert_eq!(
+            kernel.items.get(&settled_key).unwrap().status,
+            AttentionStatus::Settled
+        );
+        assert!(!kernel.items.get(&settled_key).unwrap().banner_shown);
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(!settled_effects.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. }
+                | KernelEffect::PlayCustomSound { .. }
+                | KernelEffect::SetBadgeAndTray { .. }
+        )));
+
+        let snoozed_effects = kernel.apply(
+            AttentionInput::SessionState {
+                key: snoozed_key.clone(),
+                episode_id: Some("ep-snoozed".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approve".into(),
+                body: "Snoozed before restart".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: Some(sess_target("s-cold-snoozed")),
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: true,
+                initial_triage: Some(InitialTriage::Snoozed { until_ms: 10_000 }),
+            },
+            1_000,
+        );
+        assert_eq!(
+            kernel.items.get(&snoozed_key).unwrap().status,
+            AttentionStatus::Snoozed { until_ms: 10_000 }
+        );
+        assert!(!kernel.items.get(&snoozed_key).unwrap().banner_shown);
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(!snoozed_effects.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. }
+                | KernelEffect::PlayCustomSound { .. }
+                | KernelEffect::SetBadgeAndTray { .. }
+        )));
+        assert!(snoozed_effects
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ScheduleTimer { wake_at_ms: 10_000 })));
+
+        // When the snooze expires, the session activates and raises badge to 1 cleanly.
+        let wake = kernel.apply(AttentionInput::Tick, 10_000);
+        assert!(wake.iter().any(
+            |e| matches!(e, KernelEffect::ShowDesktopBanner { key, .. } if key == &snoozed_key)
+        ));
+        assert!(wake
+            .iter()
+            .any(|e| matches!(e, KernelEffect::SetBadgeAndTray { count: 1 })));
+        assert_eq!(kernel.compute_counts().dock_badge, 1);
+    }
+
+    #[test]
+    fn snooze_expiry_respects_per_kind_settings_and_does_not_double_count_episode_alerts() {
+        let mut settings = NotificationSettings::default();
+        settings.agent_task_complete = true;
+        settings.terminal_bell = true;
+        settings.osc_notifications = true;
+        settings.custom_sound_id = "custom".into();
+        settings.custom_sound_path = Some("/tmp/alert.wav".into());
+        let mut kernel = AttentionKernel::new(settings);
+
+        // 1. Agent session snooze wake with agent_task_complete = true does NOT double-count episode alerts.
+        let agent_key = sess("s-snooze-agent");
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: agent_key.clone(),
+                episode_id: Some("ep-agent".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Approval".into(),
+                body: "Run command?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+            1_000,
+        );
+        assert_eq!(kernel.alerts_for_episode(&agent_key, "ep-agent"), 1);
+
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: agent_key.clone(),
+                until_ms: 5_000,
+            }),
+            1_500,
+        );
+        let wake_enabled = kernel.apply(AttentionInput::Tick, 5_000);
+        assert!(wake_enabled.iter().any(
+            |e| matches!(e, KernelEffect::ShowDesktopBanner { key, .. } if key == &agent_key)
+        ));
+        assert_eq!(kernel.alerts_for_episode(&agent_key, "ep-agent"), 1);
+
+        // Snooze again, then disable agent_task_complete -> wakes to Active WITHOUT banner/sound.
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: agent_key.clone(),
+                until_ms: 10_000,
+            }),
+            5_500,
+        );
+        let mut agent_off = kernel.settings.clone();
+        agent_off.agent_task_complete = false;
+        kernel.apply(AttentionInput::UpdateSettings(agent_off), 6_000);
+        let wake_agent_off = kernel.apply(AttentionInput::Tick, 10_000);
+        assert_eq!(
+            kernel.items.get(&agent_key).unwrap().status,
+            AttentionStatus::Active
+        );
+        assert!(!kernel.items.get(&agent_key).unwrap().banner_shown);
+        assert!(!wake_agent_off.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+        assert_eq!(kernel.alerts_for_episode(&agent_key, "ep-agent"), 1);
+
+        // 2. TerminalBell snooze wake respects terminal_bell = false.
+        let bell_key = sess("s-snooze-bell");
+        kernel.apply(
+            AttentionInput::TerminalBell {
+                key: bell_key.clone(),
+                title: "Bell".into(),
+                body: "Ring".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            11_000,
+        );
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: bell_key.clone(),
+                until_ms: 15_000,
+            }),
+            11_500,
+        );
+        let mut bell_off = kernel.settings.clone();
+        bell_off.terminal_bell = false;
+        kernel.apply(AttentionInput::UpdateSettings(bell_off), 12_000);
+        let wake_bell_off = kernel.apply(AttentionInput::Tick, 15_000);
+        assert_eq!(
+            kernel.items.get(&bell_key).unwrap().status,
+            AttentionStatus::Active
+        );
+        assert!(!kernel.items.get(&bell_key).unwrap().banner_shown);
+        assert!(!wake_bell_off.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+
+        // 3. OscNotification snooze wake respects osc_notifications = false.
+        let osc_key = sess("s-snooze-osc");
+        kernel.apply(
+            AttentionInput::OscNotification {
+                key: osc_key.clone(),
+                title: "OSC".into(),
+                body: "Build finished".into(),
+                target: None,
+            },
+            16_000,
+        );
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Snooze {
+                key: osc_key.clone(),
+                until_ms: 20_000,
+            }),
+            16_500,
+        );
+        let mut osc_off = kernel.settings.clone();
+        osc_off.osc_notifications = false;
+        kernel.apply(AttentionInput::UpdateSettings(osc_off), 17_000);
+        let wake_osc_off = kernel.apply(AttentionInput::Tick, 20_000);
+        assert_eq!(
+            kernel.items.get(&osc_key).unwrap().status,
+            AttentionStatus::Active
+        );
+        assert!(!kernel.items.get(&osc_key).unwrap().banner_shown);
+        assert!(!wake_osc_off.iter().any(|e| matches!(
+            e,
+            KernelEffect::ShowDesktopBanner { .. } | KernelEffect::PlayCustomSound { .. }
+        )));
+    }
+
+    #[test]
+    fn remove_item_session_clear_and_tick_prune_transient_maps() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        let mut kernel = AttentionKernel::new(settings);
+
+        let s1 = sess("s-prune-remove");
+        let s2 = sess("s-prune-clear");
+        let s3 = sess("s-prune-tick");
+
+        // Populate last_bell_ms, last_agent_completed_ms, mutes.chatty, delivered_mobile_push_keys.
+        for key in [&s1, &s2, &s3] {
+            kernel.apply(
+                AttentionInput::TerminalBell {
+                    key: key.clone(),
+                    title: "Bell".into(),
+                    body: "Ping".into(),
+                    workspace_label: None,
+                    worktree_label: None,
+                    target: None,
+                },
+                1_000,
+            );
+            kernel.apply(
+                AttentionInput::SessionState {
+                    key: key.clone(),
+                    episode_id: Some("ep-1".into()),
+                    kind: Some(AttentionKind::Completed),
+                    title: "Done".into(),
+                    body: "Finished".into(),
+                    workspace_label: None,
+                    worktree_label: None,
+                    agent_label: None,
+                    target: None,
+                    prompt_action: None,
+                    turn_duration_ms: None,
+                    suppressed: false,
+                    initial_triage: None,
+                },
+                1_200,
+            );
+            kernel.record_mobile_push_delivered(&key.stable_id(), "phone-1");
+        }
+        // Mute s2 to confirm SessionState { kind: None } prunes chatty without unmuting.
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::MuteSession {
+                session_ref: "local:s-prune-clear".into(),
+                muted: true,
+            }),
+            1_250,
+        );
+        assert_eq!(kernel.last_bell_ms.len(), 3);
+        assert_eq!(kernel.last_agent_completed_ms.len(), 3);
+        assert_eq!(kernel.delivered_mobile_push_keys.len(), 3);
+        assert_eq!(kernel.mutes.chatty.tracked_session_count(), 3);
+
+        // RemoveItem prunes all transient maps for s1.
+        kernel.apply(AttentionInput::RemoveItem { key: s1.clone() }, 1_300);
+        assert!(!kernel.last_bell_ms.contains_key(&s1));
+        assert!(!kernel.last_agent_completed_ms.contains_key(&s1));
+        assert!(!kernel
+            .delivered_mobile_push_keys
+            .contains_key(&s1.stable_id()));
+        assert_eq!(
+            kernel
+                .mutes
+                .chatty
+                .alert_count("local:s-prune-remove", 1_300),
+            0
+        );
+
+        // SessionState { kind: None } prunes all transient maps for s2 while keeping its mute flag.
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: s2.clone(),
+                episode_id: None,
+                kind: None,
+                title: String::new(),
+                body: String::new(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+            1_400,
+        );
+        assert!(!kernel.last_bell_ms.contains_key(&s2));
+        assert!(!kernel.last_agent_completed_ms.contains_key(&s2));
+        assert!(!kernel
+            .delivered_mobile_push_keys
+            .contains_key(&s2.stable_id()));
+        assert_eq!(
+            kernel
+                .mutes
+                .chatty
+                .alert_count("local:s-prune-clear", 1_400),
+            0
+        );
+        assert!(kernel.mutes.is_muted("local:s-prune-clear"));
+
+        // Tick past CHATTY_WINDOW_MS expires stale entries for s3 in all three timing maps.
+        kernel.apply(AttentionInput::Tick, 100_000);
+        assert!(kernel.last_bell_ms.is_empty());
+        assert!(kernel.last_agent_completed_ms.is_empty());
+        assert_eq!(kernel.mutes.chatty.tracked_session_count(), 0);
+    }
+
+    #[test]
+    fn ephemeral_system_items_evict_on_ack_settle_and_cap_at_limit() {
+        let mut kernel = AttentionKernel::default();
+        let mcp = AttentionKey::System {
+            kind: SystemNoticeKind::Mcp,
+            id: "mcp-1".into(),
+        };
+        let probe = AttentionKey::System {
+            kind: SystemNoticeKind::TestProbe,
+            id: "probe-1".into(),
+        };
+        let mic = AttentionKey::System {
+            kind: SystemNoticeKind::RemoteMicrophone,
+            id: "mic-1".into(),
+        };
+
+        for (key, ts) in [(&mcp, 1_000u64), (&probe, 1_100), (&mic, 1_200)] {
+            kernel.apply(
+                AttentionInput::LocalSubmit {
+                    key: key.clone(),
+                    kind: AttentionKind::System,
+                    title: "Notice".into(),
+                    body: "Body".into(),
+                    episode_id: None,
+                    target: None,
+                },
+                ts,
+            );
+        }
+
+        // Acknowledge evicts System::Mcp from kernel.items and withdraws its banner.
+        let ack_mcp = kernel.apply(
+            AttentionInput::Action(AttentionAction::Acknowledge { key: mcp.clone() }),
+            1_300,
+        );
+        assert!(!kernel.items.contains_key(&mcp));
+        assert!(ack_mcp
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &mcp)));
+
+        // Settle evicts System::TestProbe from kernel.items and withdraws its banner.
+        let settle_probe = kernel.apply(
+            AttentionInput::Action(AttentionAction::Settle { key: probe.clone() }),
+            1_400,
+        );
+        assert!(!kernel.items.contains_key(&probe));
+        assert!(settle_probe
+            .iter()
+            .any(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { key } if key == &probe)));
+
+        // Non-ephemeral RemoteMicrophone stays tracked when acknowledged.
+        kernel.apply(
+            AttentionInput::Action(AttentionAction::Acknowledge { key: mic.clone() }),
+            1_500,
+        );
+        assert_eq!(
+            kernel.items.get(&mic).unwrap().status,
+            AttentionStatus::Acknowledged
+        );
+
+        // Repeated MCP/TestProbe notices cap at MAX_EPHEMERAL_SYSTEM_ITEMS, evicting oldest.
+        let total = MAX_EPHEMERAL_SYSTEM_ITEMS + 10;
+        let mut withdrawn_count = 0usize;
+        for idx in 0..total {
+            let key = AttentionKey::System {
+                kind: if idx % 2 == 0 {
+                    SystemNoticeKind::Mcp
+                } else {
+                    SystemNoticeKind::TestProbe
+                },
+                id: format!("ephemeral-{idx:03}"),
+            };
+            let eff = kernel.apply(
+                AttentionInput::LocalSubmit {
+                    key,
+                    kind: AttentionKind::System,
+                    title: format!("Notice {idx}"),
+                    body: "Body".into(),
+                    episode_id: None,
+                    target: None,
+                },
+                2_000 + idx as u64,
+            );
+            withdrawn_count += eff
+                .iter()
+                .filter(|e| matches!(e, KernelEffect::WithdrawDesktopBanner { .. }))
+                .count();
+        }
+        let retained_ephemeral = kernel
+            .items
+            .keys()
+            .filter(|k| AttentionKernel::is_ephemeral_system_key(k))
+            .count();
+        assert_eq!(retained_ephemeral, MAX_EPHEMERAL_SYSTEM_ITEMS);
+        assert_eq!(withdrawn_count, 10);
+        // Oldest item (idx 0) was evicted; newest item was retained.
+        assert!(!kernel.items.contains_key(&AttentionKey::System {
+            kind: SystemNoticeKind::Mcp,
+            id: "ephemeral-000".into(),
+        }));
+        assert!(kernel.items.contains_key(&AttentionKey::System {
+            kind: if (total - 1) % 2 == 0 {
+                SystemNoticeKind::Mcp
+            } else {
+                SystemNoticeKind::TestProbe
+            },
+            id: format!("ephemeral-{:03}", total - 1),
+        }));
     }
 }

@@ -1,5 +1,7 @@
 /// Advertised in `GetCapabilities` by a daemon that serves `Mail` and `SubscribeMail`.
 pub const MAIL_CAPABILITY: &str = "mailV1";
+/// Advertised to a mail owner by a computer that takes over scheduled sends.
+pub const MAIL_SCHEDULE_HANDOFF_CAPABILITY: &str = "mailScheduleHandoffV1";
 
 /// Read-only readiness state of the daemon-owned mail store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

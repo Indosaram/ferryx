@@ -8,7 +8,7 @@
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)com.ferryx.mobile</string>
+		<string>$(AppIdentifierPrefix)com.ferryx.mobile.push-seal</string>
 	</array>
 </dict>
 </plist>

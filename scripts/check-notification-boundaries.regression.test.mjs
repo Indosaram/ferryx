@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,4 +82,60 @@ test("Rule 4 regression: catches new globalThis.Notification(...) outside exempt
   );
   const violations = checkNotificationBoundaries(sandbox);
   expect(violations.filter((v) => v.startsWith("[Rule 4]")).length).toBe(1);
+});
+
+test("Rule 1 regression: catches NotificationAudioPlayer::new() and ignores braces inside raw strings & nested block comments in #[cfg(test)]", () => {
+  writeFileSync(
+    join(sandbox, "src-tauri", "src", "ipc", "cfg_brace_trap.rs"),
+    [
+      "#[cfg(test)]",
+      "mod tests {",
+      '    const S: &str = r#"{ /* "#;',
+      "    /* nested /* { */ } */",
+      "    fn test_only() { let _ = NotificationAudioPlayer::new(); }",
+      "}",
+      "pub fn prod_leak() {",
+      "    let _ = NotificationAudioPlayer::new();",
+      "}",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 1]")).length).toBe(1);
+});
+
+test("Rule 3 & Rule 4 regression: regex literal with /* or quote does not mask following violations", () => {
+  writeFileSync(
+    join(sandbox, "ui", "src", "components", "RegexMask.tsx"),
+    [
+      "export function strip(s: string) {",
+      "  const x = s.replace(/\\/\\*|['\"]/g, '');",
+      '  const ch = new BroadcastChannel("ferryx-attention");',
+      '  new Notification("masked?");',
+      "  return [x, ch];",
+      "}",
+    ].join("\n"),
+  );
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(violations.filter((v) => v.startsWith("[Rule 3]")).length).toBe(1);
+  expect(violations.filter((v) => v.startsWith("[Rule 4]")).length).toBe(1);
+});
+
+test("Rule 5 regression: catches stale extra fields and #[serde(rename)] drift across wire vectors", () => {
+  const vectorsPath = join(sandbox, "contracts", "notification-wire-vectors.json");
+  const vectors = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  vectors.attentionSnapshot.items[0].staleExtra = true;
+  vectors.navigationTargets.pop();
+  writeFileSync(vectorsPath, JSON.stringify(vectors, null, 2));
+
+  const violations = checkNotificationBoundaries(sandbox);
+  expect(
+    violations.some((v) =>
+      v.includes("attentionSnapshot.items[0] has extra AttentionItem field `staleExtra`"),
+    ),
+  ).toBe(true);
+  expect(
+    violations.some((v) =>
+      v.includes("navigationTargets missing NavigationTarget variant `supervisorDecision`"),
+    ),
+  ).toBe(true);
 });

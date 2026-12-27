@@ -394,13 +394,16 @@ fn sealed_push_matches_contracts_notification_wire_vectors() {
     let pt = format_agent_push_payload_with_loudness(&notif, AlertLoudness::TimeSensitive).unwrap();
     assert_eq!(pt, sealed["alert"]["plaintext"].as_str().unwrap());
 
+    let alert_skey = sealed["alert"]["apns"]["envelope"]["structural_key"]
+        .as_str()
+        .unwrap();
     let env = seal_push_envelope_with_nonce(
         &master_key,
         "dev-grant-01",
         "notif-0001",
         "decision",
         42,
-        "decision:sess-abc:tool_approval",
+        alert_skey,
         &alert_nonce,
         pt.as_bytes(),
     )
@@ -420,13 +423,16 @@ fn sealed_push_matches_contracts_notification_wire_vectors() {
         )
         .unwrap();
     let clear_nonce: [u8; 12] = clear_nonce_vec.try_into().unwrap();
+    let clear_skey = sealed["clear"]["apns"]["envelope"]["structural_key"]
+        .as_str()
+        .unwrap();
     let clear_env = seal_push_envelope_with_nonce(
         &master_key,
         "dev-grant-01",
         "notif-0002",
         "clear",
         43,
-        "decision:sess-abc:tool_approval",
+        clear_skey,
         &clear_nonce,
         sealed["clear"]["plaintext"].as_str().unwrap().as_bytes(),
     )

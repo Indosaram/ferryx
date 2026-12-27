@@ -84,15 +84,19 @@
           "English"
         ],
         "displayLanguageSelector": false,
-        "startMenuFolder": "Ferryx"
+        "startMenuFolder": "Ferryx",
+        "installerHooks": "windows/installer/mail-hooks.nsh"
       },
       "wix": {
         "language": "en-US",
-        "fipsCompliant": false
+        "fipsCompliant": false,
+        "fragmentPaths": ["windows/installer/mail.wxs"],
+        "componentRefs": ["FerryxMailRegistration"]
       }
     },
     "linux": {
       "deb": {
+        "desktopTemplate": "packaging/linux/ferryx.desktop",
         "depends": [
           "libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37",
           "libgtk-3-0",
@@ -114,6 +118,7 @@
         "postInstallScript": "packaging/linux/postinst.sh"
       },
       "rpm": {
+        "desktopTemplate": "packaging/linux/ferryx.desktop",
         "files": {
           "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
           "/usr/share/polkit-1/actions/org.keyferryx.approve.policy": "packaging/linux/org.keyferryx.approve.policy",

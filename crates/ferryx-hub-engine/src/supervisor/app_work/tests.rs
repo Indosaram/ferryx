@@ -146,6 +146,7 @@ fn fleet_session() -> FleetSession {
         branch: None,
         episode_id: None,
         completed_at_ms: None,
+        turn_duration_ms: None,
         last_seen_at_ms: None,
         lease_expires_at_ms: None,
         outcome: None,

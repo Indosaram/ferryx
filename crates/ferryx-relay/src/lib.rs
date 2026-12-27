@@ -1,5 +1,10 @@
 pub mod account_gateway;
 pub mod account_grants;
+pub mod mail_hosts;
+pub mod mail_push;
+pub mod mail_schedule;
+pub mod mail_watch;
+pub mod mail_webhooks;
 pub mod relay_node;
 pub mod relay_server;
 pub mod relay_tls;

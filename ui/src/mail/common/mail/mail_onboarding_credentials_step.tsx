@@ -2,14 +2,16 @@
 
 import {AlertTriangle, ArrowLeft, CheckCircle, ChevronDown, ChevronRight, Loader2} from 'lucide-react';
 
+import {isMobile} from '../../app/utils/platform';
 import {Alert, AlertDescription} from '../ui/alert';
 import {Button} from '../ui/button';
 import {Input} from '../ui/input';
 import {Label} from '../ui/label';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../ui/select';
 import type {CredentialsStepActions, CredentialsStepState} from './mail_onboarding_controller_types';
-import {isMailServerEncryption, PROVIDER_SETUP_GUIDES} from './mail_onboarding_config';
+import {isMailServerEncryption, isProtonUnsupportedOnPhone, PROVIDER_SETUP_GUIDES} from './mail_onboarding_config';
 import type {MailOnboardingStringLookup} from './mail_onboarding_api';
+import {MailServerTrustPanel} from './mail_server_trust_panel';
 
 type MailOnboardingCredentialsStepProps = {
   readonly state: CredentialsStepState;
@@ -18,7 +20,8 @@ type MailOnboardingCredentialsStepProps = {
 };
 
 export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboardingCredentialsStepProps) {
-  const setupGuide = state.selectedProvider ? PROVIDER_SETUP_GUIDES[state.selectedProvider] : undefined;
+  const protonUnsupportedOnPhone = isProtonUnsupportedOnPhone(state.selectedProvider, state.email, isMobile());
+  const setupGuide = state.selectedProvider && !protonUnsupportedOnPhone ? PROVIDER_SETUP_GUIDES[state.selectedProvider] : undefined;
   // Name what still blocks Add/Test, and open the server settings when a server field is what's missing.
   const missing = [
     !state.email ? copy('account.emailAddress', 'Email address') : null,
@@ -27,7 +30,8 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
     !state.smtpHost ? copy('onboarding.missingSmtpHost', 'SMTP server') : null,
   ].filter((label): label is string => label !== null);
   const serverMissing = !state.imapHost || !state.smtpHost;
-  const showAdvanced = state.showAdvanced || (serverMissing && state.email.includes('@') && state.password !== '');
+  const showAdvanced = state.showAdvanced || state.trust.discovery?.status === 'manual'
+    || (serverMissing && state.email.includes('@') && state.password !== '');
   return (
     <div className="w-full">
       <Button
@@ -59,6 +63,15 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
         </div>
       )}
 
+      {protonUnsupportedOnPhone && (
+        <Alert variant="warning" className="mb-4">
+          <AlertTriangle className="size-3.5" />
+          <AlertDescription className="text-xs">
+            {copy('onboarding.protonPhoneUnsupported', 'Proton Mail requires Proton Mail Bridge running on a desktop computer and is not supported directly on phones.')}
+          </AlertDescription>
+        </Alert>
+      )}
+
       <div className="space-y-3">
         <div className="space-y-1.5">
           <Label htmlFor="mail-email" className="text-xs">{copy('account.emailAddress', 'Email address')}</Label>
@@ -69,6 +82,22 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
             onChange={(event) => actions.onEmailChange(event.target.value)}
             onBlur={actions.onEmailBlur}
             placeholder={copy('onboarding.emailPlaceholder', 'you@example.com')}
+            disabled={state.busy}
+            className="h-9 bg-background text-xs"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="mail-username" className="text-xs">{copy('account.username', 'Username')}</Label>
+          <Input
+            id="mail-username"
+            type="text"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={state.username}
+            onChange={(event) => actions.onUsernameChange(event.target.value)}
+            placeholder={copy('onboarding.usernamePlaceholder', 'Same as email address')}
             disabled={state.busy}
             className="h-9 bg-background text-xs"
           />
@@ -119,6 +148,8 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
           </Alert>
         )}
 
+        {!protonUnsupportedOnPhone && <MailServerTrustPanel trust={state.trust} copy={copy} />}
+
         {state.testSuccess && (
           <Alert variant="success" className="mt-2.5">
             <CheckCircle className="size-3.5" />
@@ -126,7 +157,7 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
           </Alert>
         )}
 
-        {missing.length > 0 && !state.busy && (state.email || state.password) ? (
+        {missing.length > 0 && !protonUnsupportedOnPhone && !state.busy && (state.email || state.password) ? (
           <p className="mt-3 text-xs text-muted-foreground" role="status">
             {copy('onboarding.missingFields', 'Still needed: {{fields}}', {fields: missing.join(', ')})}
           </p>
@@ -138,7 +169,7 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
             variant="outline"
             size="sm"
             onClick={actions.onTestConnection}
-            disabled={state.busy || !state.email || !state.password || !state.imapHost}
+            disabled={protonUnsupportedOnPhone || state.trust.blocked || state.busy || !state.email || !state.password || !state.imapHost}
           >
             {state.actionFlags.testing ? (
               <>
@@ -155,7 +186,7 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
             variant="default"
             size="sm"
             onClick={actions.onAddAccount}
-            disabled={state.busy || !state.email || !state.password || !state.imapHost || !state.smtpHost}
+            disabled={protonUnsupportedOnPhone || state.trust.blocked || state.busy || !state.email || !state.password || !state.imapHost || !state.smtpHost}
           >
             {state.actionFlags.adding ? (
               <>

@@ -277,77 +277,137 @@ export function overlayAttentionOnPaneActivity(
   return result;
 }
 
+type OverlayAttentionCounts = {
+  waitingCount: number;
+  doneCount: number;
+  failedCount: number;
+  hasUnread: boolean;
+};
+
+function applyOverlayAttentionCounts(
+  base: ActivitySummary | undefined,
+  counts: OverlayAttentionCounts,
+  rustOwnsTruth: boolean,
+): ActivitySummary | undefined {
+  const { waitingCount, doneCount, failedCount, hasUnread } = counts;
+  if (waitingCount === 0 && doneCount === 0 && failedCount === 0 && !hasUnread) {
+    if (
+      base &&
+      rustOwnsTruth &&
+      (base.hasWaiting ||
+        base.hasDone ||
+        base.hasUnread ||
+        base.hasFailed ||
+        base.waitingCount > 0 ||
+        base.doneCount > 0 ||
+        (base.failedCount ?? 0) > 0 ||
+        base.outcome === "error")
+    ) {
+      const { outcome: baseOutcome, ...restBase } = base;
+      return {
+        ...restBase,
+        waitingCount: 0,
+        doneCount: 0,
+        failedCount: 0,
+        hasWaiting: false,
+        hasDone: false,
+        hasUnread: false,
+        hasFailed: false,
+        ...(baseOutcome && baseOutcome !== "error" ? { outcome: baseOutcome } : {}),
+      };
+    }
+    return base;
+  }
+
+  const nextOutcome =
+    failedCount > 0
+      ? ("error" as const)
+      : rustOwnsTruth && base?.outcome === "error"
+        ? undefined
+        : base?.outcome;
+
+  return {
+    workingCount: base?.workingCount ?? 0,
+    runningCount: base?.runningCount ?? 0,
+    hasWorking: base?.hasWorking ?? false,
+    waitingCount: rustOwnsTruth ? waitingCount : Math.max(base?.waitingCount ?? 0, waitingCount),
+    doneCount: rustOwnsTruth ? doneCount : Math.max(base?.doneCount ?? 0, doneCount),
+    failedCount: rustOwnsTruth ? failedCount : Math.max(base?.failedCount ?? 0, failedCount),
+    hasWaiting: rustOwnsTruth ? waitingCount > 0 : (base?.hasWaiting ?? false) || waitingCount > 0,
+    hasDone: rustOwnsTruth ? doneCount > 0 : (base?.hasDone ?? false) || doneCount > 0,
+    hasUnread: rustOwnsTruth ? hasUnread : (base?.hasUnread ?? false) || hasUnread,
+    hasFailed: rustOwnsTruth ? failedCount > 0 : (base?.hasFailed ?? false) || failedCount > 0,
+    ...(base?.agentType ? { agentType: base.agentType } : {}),
+    ...(base?.hasStale ? { hasStale: base.hasStale } : {}),
+    ...(nextOutcome ? { outcome: nextOutcome } : {}),
+  };
+}
+
 export function overlayAttentionOnTabSummaries(
   snapshot: AttentionSnapshot,
   layout: LayoutState,
   sessions: Readonly<Record<string, TerminalSession>>,
   localTabActivity: Readonly<Record<string, ActivitySummary | undefined>>,
+  worktreeLayouts?: Readonly<Record<string, LayoutState>>,
 ): Record<string, ActivitySummary | undefined> {
   if (snapshot.items.length === 0 && snapshot.revision === 0) return { ...localTabActivity };
   const byBackendId = selectAttentionByBackendSessionId(snapshot);
   if (byBackendId.size === 0 && snapshot.revision === 0) return { ...localTabActivity };
   const result: Record<string, ActivitySummary | undefined> = { ...localTabActivity };
+  const rustOwnsTruth = snapshot.revision > 0;
 
-  for (const tab of layout.tabs) {
-    const paneLayout = layout.layoutsByTabId?.[tab.id];
-    const sids = new Set<string>();
-    if (paneLayout) {
-      for (const sid of Object.values(paneLayout.sessionIdsByLeafId)) sids.add(sid);
-    } else if ("sessionId" in tab && tab.sessionId) {
-      sids.add(tab.sessionId);
+  const allLayouts: LayoutState[] = [layout];
+  if (worktreeLayouts) {
+    for (const candidate of Object.values(worktreeLayouts)) {
+      if (candidate && candidate !== layout) allLayouts.push(candidate);
     }
+  }
 
-    let waitingCount = 0;
-    let doneCount = 0;
-    let failedCount = 0;
-    let hasUnread = false;
-    for (const sid of sids) {
-      const item = itemOfPane(byBackendId, sessions[sid]);
-      if (!item) continue;
-      if (item.kind === "failed") {
-        failedCount += 1;
-        waitingCount += 1;
-      } else if (item.kind === "approval" || item.kind === "question") {
-        waitingCount += 1;
-      } else if (item.kind === "completed") {
-        doneCount += 1;
-        hasUnread = true;
-      } else if (item.kind === "bell") {
-        hasUnread = true;
+  const processedTabIds = new Set<string>();
+  for (const candidateLayout of allLayouts) {
+    for (const tab of candidateLayout.tabs) {
+      if (processedTabIds.has(tab.id)) continue;
+      processedTabIds.add(tab.id);
+      const paneLayout = candidateLayout.layoutsByTabId?.[tab.id];
+      const sids = new Set<string>();
+      if (paneLayout) {
+        for (const sid of Object.values(paneLayout.sessionIdsByLeafId)) {
+          if (sid) sids.add(sid);
+        }
+      }
+      if (sids.size === 0 && "sessionId" in tab && tab.sessionId) {
+        sids.add(tab.sessionId);
+      }
+
+      let waitingCount = 0;
+      let doneCount = 0;
+      let failedCount = 0;
+      let hasUnread = false;
+      for (const sid of sids) {
+        const item = itemOfPane(byBackendId, sessions[sid]);
+        if (!item) continue;
+        if (item.kind === "failed") {
+          failedCount += 1;
+          waitingCount += 1;
+        } else if (item.kind === "approval" || item.kind === "question") {
+          waitingCount += 1;
+        } else if (item.kind === "completed") {
+          doneCount += 1;
+          hasUnread = true;
+        } else if (item.kind === "bell") {
+          hasUnread = true;
+        }
+      }
+
+      const next = applyOverlayAttentionCounts(
+        result[tab.id],
+        { waitingCount, doneCount, failedCount, hasUnread },
+        rustOwnsTruth,
+      );
+      if (next !== undefined) {
+        result[tab.id] = next;
       }
     }
-
-    const base = result[tab.id];
-    if (waitingCount === 0 && doneCount === 0 && failedCount === 0 && !hasUnread) {
-      if (base && snapshot.revision > 0 && (base.hasWaiting || base.hasDone || base.hasUnread || base.hasFailed)) {
-        result[tab.id] = {
-          ...base,
-          waitingCount: 0,
-          doneCount: 0,
-          failedCount: 0,
-          hasWaiting: false,
-          hasDone: false,
-          hasUnread: false,
-          hasFailed: false,
-        };
-      }
-      continue;
-    }
-
-    result[tab.id] = {
-      workingCount: base?.workingCount ?? 0,
-      runningCount: base?.runningCount ?? 0,
-      hasWorking: base?.hasWorking ?? false,
-      waitingCount: Math.max(base?.waitingCount ?? 0, waitingCount),
-      doneCount: Math.max(base?.doneCount ?? 0, doneCount),
-      failedCount: Math.max(base?.failedCount ?? 0, failedCount),
-      hasWaiting: (base?.hasWaiting ?? false) || waitingCount > 0,
-      hasDone: (base?.hasDone ?? false) || doneCount > 0,
-      hasUnread: (base?.hasUnread ?? false) || hasUnread,
-      hasFailed: (base?.hasFailed ?? false) || failedCount > 0,
-      ...(base?.agentType ? { agentType: base.agentType } : {}),
-      ...(failedCount > 0 ? { outcome: "error" as const } : base?.outcome ? { outcome: base.outcome } : {}),
-    };
   }
   return result;
 }
@@ -358,7 +418,7 @@ export function overlayAttentionOnTabSummaries(
  */
 function canonicalWorktreeKey(path: string): string {
   if (!path) return "";
-  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
+  if (/^\\\\\?\\/.test(path) || /^\\\\[^\\]/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
     const stripped = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
     return stripped.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   }
@@ -374,6 +434,7 @@ export function overlayAttentionOnWorktreeSummaries(
   if (snapshot.items.length === 0 && snapshot.revision === 0) return { ...localWorktreeActivity };
   const byBackendId = selectAttentionByBackendSessionId(snapshot);
   const result: Record<string, ActivitySummary | undefined> = { ...localWorktreeActivity };
+  const rustOwnsTruth = snapshot.revision > 0;
 
   const itemsByWorktreePath = new Map<string, AttentionItem[]>();
   for (const session of Object.values(sessions)) {
@@ -389,23 +450,6 @@ export function overlayAttentionOnWorktreeSummaries(
 
   for (const wt of worktrees) {
     const items = itemsByWorktreePath.get(canonicalWorktreeKey(wt.path)) ?? [];
-    const base = result[wt.path];
-    if (items.length === 0) {
-      if (base && snapshot.revision > 0 && (base.hasWaiting || base.hasDone || base.hasUnread || base.hasFailed)) {
-        result[wt.path] = {
-          ...base,
-          waitingCount: 0,
-          doneCount: 0,
-          failedCount: 0,
-          hasWaiting: false,
-          hasDone: false,
-          hasUnread: false,
-          hasFailed: false,
-        };
-      }
-      continue;
-    }
-
     let waitingCount = 0;
     let doneCount = 0;
     let failedCount = 0;
@@ -424,20 +468,14 @@ export function overlayAttentionOnWorktreeSummaries(
       }
     }
 
-    result[wt.path] = {
-      workingCount: base?.workingCount ?? 0,
-      runningCount: base?.runningCount ?? 0,
-      hasWorking: base?.hasWorking ?? false,
-      waitingCount: Math.max(base?.waitingCount ?? 0, waitingCount),
-      doneCount: Math.max(base?.doneCount ?? 0, doneCount),
-      failedCount: Math.max(base?.failedCount ?? 0, failedCount),
-      hasWaiting: (base?.hasWaiting ?? false) || waitingCount > 0,
-      hasDone: (base?.hasDone ?? false) || doneCount > 0,
-      hasUnread: (base?.hasUnread ?? false) || hasUnread,
-      hasFailed: (base?.hasFailed ?? false) || failedCount > 0,
-      ...(base?.agentType ? { agentType: base.agentType } : {}),
-      ...(failedCount > 0 ? { outcome: "error" as const } : base?.outcome ? { outcome: base.outcome } : {}),
-    };
+    const next = applyOverlayAttentionCounts(
+      result[wt.path],
+      { waitingCount, doneCount, failedCount, hasUnread },
+      rustOwnsTruth,
+    );
+    if (next !== undefined) {
+      result[wt.path] = next;
+    }
   }
   return result;
 }

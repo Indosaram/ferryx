@@ -64,6 +64,26 @@ impl ChattyTracker {
     pub fn clear_session(&mut self, session_ref: &str) {
         self.events.remove(session_ref);
     }
+
+    pub fn prune_key(&mut self, session_ref: &str) {
+        self.events.remove(session_ref);
+    }
+
+    pub fn expire_stale(&mut self, now_ms: u64) {
+        self.events.retain(|_, window| {
+            while window
+                .front()
+                .is_some_and(|ts| now_ms.saturating_sub(*ts) >= CHATTY_WINDOW_MS)
+            {
+                window.pop_front();
+            }
+            !window.is_empty()
+        });
+    }
+
+    pub fn tracked_session_count(&self) -> usize {
+        self.events.len()
+    }
 }
 
 /// Persisted session mute set paired with [`ChattyTracker`].
@@ -111,5 +131,55 @@ impl MuteStore {
     pub fn clear_session(&mut self, session_ref: &str) {
         self.muted_sessions.remove(session_ref);
         self.chatty.clear_session(session_ref);
+    }
+
+    /// Removes only transient burst-tracking history for `session_ref`, preserving any mute flag.
+    pub fn prune_key(&mut self, session_ref: &str) {
+        self.chatty.prune_key(session_ref);
+    }
+
+    /// Expires rolling-window burst entries older than [`CHATTY_WINDOW_MS`].
+    pub fn expire_stale(&mut self, now_ms: u64) {
+        self.chatty.expire_stale(now_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_key_removes_chatty_history_without_clearing_mute() {
+        let mut store = MuteStore::new();
+        store.set_muted("local:s1", true);
+        store.record_background_alert("local:s1", 1_000);
+        assert_eq!(store.chatty.tracked_session_count(), 1);
+
+        store.prune_key("local:s1");
+        assert_eq!(store.chatty.tracked_session_count(), 0);
+        assert!(store.is_muted("local:s1"));
+    }
+
+    #[test]
+    fn expire_stale_drops_expired_chatty_entries() {
+        let mut store = MuteStore::new();
+        store.record_background_alert("local:old", 1_000);
+        store.record_background_alert("local:fresh", 50_000);
+        assert_eq!(store.chatty.tracked_session_count(), 2);
+
+        store.expire_stale(1_000 + CHATTY_WINDOW_MS);
+        assert_eq!(store.chatty.tracked_session_count(), 1);
+        assert_eq!(
+            store
+                .chatty
+                .alert_count("local:old", 1_000 + CHATTY_WINDOW_MS),
+            0
+        );
+        assert_eq!(
+            store
+                .chatty
+                .alert_count("local:fresh", 1_000 + CHATTY_WINDOW_MS),
+            1
+        );
     }
 }

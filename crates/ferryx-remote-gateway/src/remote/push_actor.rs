@@ -12,7 +12,7 @@ use ferryx_notify::arbitrator::MobileDeliveryDecision;
 use ferryx_notify::arbitrator::{CaptureGuard, DesktopPresenceSummary, MobileDevicePresence};
 use ferryx_remote_core::auth::DeviceInfo;
 
-pub use ferryx_remote_push::push_actor::{session_matches, PushGatewayView};
+pub use ferryx_remote_push::push_actor::{is_local_host_id, session_matches, PushGatewayView};
 
 #[async_trait::async_trait]
 impl PushGatewayView for RemoteGatewayState {
@@ -83,6 +83,16 @@ impl PushActor {
 
     pub async fn set_session_muted(&self, session_ref: &str, muted: bool) {
         self.0.set_session_muted(session_ref, muted).await
+    }
+
+    pub async fn send_test_push(
+        &self,
+        state: &Arc<RemoteGatewayState>,
+        sub: ferryx_remote_push::apns::ApnsSubscription,
+        notification: ferryx_remote_push::push::AgentStateNotification,
+    ) -> ferryx_remote_push::push::SendOutcome {
+        let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;
+        self.0.send_test_push(&view, sub, notification).await
     }
 
     pub async fn enqueue_decision(

@@ -588,8 +588,15 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     let submitted = if let Some(actor) =
                         app.try_state::<crate::notification::DesktopNotificationActor>()
                     {
-                        actor.submit_system_notice(SystemNoticeKind::Mcp, id, title, body, target);
-                        true
+                        actor
+                            .submit_system_notice_checked(
+                                SystemNoticeKind::Mcp,
+                                id,
+                                title,
+                                body,
+                                target,
+                            )
+                            .await
                     } else {
                         false
                     };

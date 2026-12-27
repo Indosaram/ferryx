@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use rusqlite::OptionalExtension;
 
-use crate::account::{connect_imap, safe_logout};
+use crate::account::{connect_mailbox, safe_logout};
 use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
+use ferryx_mail_core::mailbox::{MailboxBackend, MessageRef};
 
 /// Boundary input for [`search_emails`]. `query` carries the raw Gmail-style
 /// string parsed by `ferryx_mail_core::services::search::parse_search_query`; the
@@ -414,7 +415,9 @@ pub(crate) fn hydrate_remote_search_envelopes(
 ) -> Result<usize> {
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut hydrated = 0usize;
-    for env in envelopes {
+    let mut envelopes = envelopes.to_vec();
+    ferryx_mail_core::mailbox::store::assign_uids(conn, folder_id, &mut envelopes)?;
+    for env in &envelopes {
         let email_id = uuid::Uuid::new_v4().to_string();
         let smart_category =
             crate::ffi::organize_api::heuristic_classify(&env.from_address, &env.subject);
@@ -429,8 +432,9 @@ pub(crate) fn hydrate_remote_search_envelopes(
             "INSERT OR IGNORE INTO emails
              (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
               from_address, from_name, to_addresses, cc_addresses, date, snippet,
-              is_read, is_starred, is_draft, has_attachments, raw_size, created_at, smart_category)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19)",
+              is_read, is_starred, is_draft, has_attachments, raw_size, created_at, smart_category,
+              remote_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20)",
             rusqlite::params![
                 email_id,
                 account_id,
@@ -455,6 +459,7 @@ pub(crate) fn hydrate_remote_search_envelopes(
                 env.size as i64,
                 now,
                 smart_category,
+                env.remote_id,
             ],
         )?;
         if inserted > 0 {
@@ -613,7 +618,7 @@ pub async fn search_emails_remote(
                         continue;
                     }
                 };
-                let mut client = match crate::account::connect_imap_with_retry_pooled(
+                let mut client = match crate::account::connect_mailbox_with_retry_pooled(
                     &search_ctx.pool,
                     &search_ctx.credential_key,
                     &mut auth,
@@ -626,8 +631,8 @@ pub async fn search_emails_remote(
                 };
 
                 for (folder_id, folder_path, local_uid_validity) in folders {
-                    let (matched_uids, server_uid_validity) =
-                        match client.uid_search_folder(&folder_path, &criteria, limit) {
+                    let (matched, server_uid_validity) =
+                        match client.search(&folder_path, &criteria, limit) {
                             Ok(res) => res,
                             Err(err) => {
                                 log::warn!(
@@ -636,10 +641,10 @@ pub async fn search_emails_remote(
                                 continue;
                             }
                         };
-                    if matched_uids.is_empty() {
+                    if matched.is_empty() {
                         continue;
                     }
-                    total_matched += matched_uids.len();
+                    total_matched += matched.len();
 
                     // Skip hydration if server UIDVALIDITY diverged (let normal sync reset epoch).
                     if local_uid_validity != 0
@@ -649,40 +654,30 @@ pub async fn search_emails_remote(
                         continue;
                     }
 
-                    // Filter to UIDs not yet cached in SQLite.
-                    let missing_uids: Vec<u32> = search_ctx.with_db(|conn| {
-                        let placeholders = std::iter::repeat_n("?", matched_uids.len())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let sql = format!(
-                            "SELECT uid FROM emails WHERE folder_id = ? AND uid IN ({placeholders})"
-                        );
-                        let mut sql_params: Vec<rusqlite::types::Value> =
-                            Vec::with_capacity(matched_uids.len() + 1);
-                        sql_params.push(rusqlite::types::Value::Text(folder_id.clone()));
-                        for &uid in &matched_uids {
-                            sql_params.push(rusqlite::types::Value::Integer(uid as i64));
+                    // Filter to messages not yet cached in SQLite.
+                    let missing: Vec<MessageRef> = search_ctx.with_db(|conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT EXISTS(SELECT 1 FROM emails WHERE folder_id = ?1
+                             AND CASE WHEN ?3 IS NULL THEN uid = ?2 ELSE remote_id = ?3 END)",
+                        )?;
+                        let mut missing = Vec::new();
+                        for message in &matched {
+                            let cached: bool = stmt.query_row(
+                                rusqlite::params![folder_id, message.uid, message.remote_id],
+                                |row| row.get(0),
+                            )?;
+                            if !cached {
+                                missing.push(message.clone());
+                            }
                         }
-                        let mut stmt = conn.prepare(&sql)?;
-                        let cached: std::collections::HashSet<u32> = stmt
-                            .query_map(rusqlite::params_from_iter(sql_params), |row| {
-                                row.get::<_, i64>(0)
-                            })?
-                            .flatten()
-                            .filter_map(|v| u32::try_from(v).ok())
-                            .collect();
-                        Ok(matched_uids
-                            .iter()
-                            .copied()
-                            .filter(|uid| !cached.contains(uid))
-                            .collect())
+                        Ok(missing)
                     })?;
 
-                    if missing_uids.is_empty() {
+                    if missing.is_empty() {
                         continue;
                     }
 
-                    match client.fetch_envelopes_by_uids(&folder_path, &missing_uids) {
+                    match client.fetch_envelopes(&folder_path, &missing) {
                         Ok(envelopes) => {
                             let hydrated = search_ctx.with_db(|conn| {
                                 hydrate_remote_search_envelopes(
@@ -837,15 +832,13 @@ pub async fn get_email(ctx: Arc<AppCtx>, email_id: &str) -> Result<EmailDetailRe
 }
 
 fn get_email_blocking(ctx: &AppCtx, email_id: &str) -> Result<EmailDetailResponse> {
-    get_email_with_connector(ctx, email_id, connect_imap)
+    get_email_with_connector(ctx, email_id, connect_mailbox)
 }
 
-fn get_email_with_connector(
+fn get_email_with_connector<B: Into<Box<dyn MailboxBackend>>>(
     ctx: &AppCtx,
     email_id: &str,
-    connect: impl FnOnce(
-        &crate::account::AccountAuth,
-    ) -> Result<ferryx_mail_core::imap_client::ImapClient>,
+    connect: impl FnOnce(&crate::account::AccountAuth) -> Result<B>,
 ) -> Result<EmailDetailResponse> {
     // The database is one connection behind a mutex, so the guard is scoped to
     // each database step and released for the length of the IMAP fetch.
@@ -870,19 +863,27 @@ fn get_email_with_connector(
                 .ok_or(MailFfiError::InvalidArg("mailbox epoch is unavailable"))?;
             Ok((folder_path, epoch))
         })?;
+        let remote_id: Option<String> = ctx.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT remote_id FROM emails WHERE id = ?1",
+                [email_id],
+                |row| row.get(0),
+            )?)
+        })?;
+        let message = MessageRef { uid, remote_id };
         let resolved = crate::account::resolve_account_auth_pooled(
             &ctx.pool,
             &ctx.credential_key,
             &email.account_id,
         )?;
-        let mut client = connect(&resolved)?;
+        let mut client: Box<dyn MailboxBackend> = connect(&resolved)?.into();
         let fetched = (|| -> Result<_> {
-            if client.get_uid_validity(&folder_path)? != epoch {
+            if client.folder_epoch(&folder_path)? != epoch {
                 return Err(MailFfiError::Internal(
                     "mailbox epoch changed before body fetch".into(),
                 ));
             }
-            Ok(client.fetch_body_with_mdn_by_uid(&folder_path, uid)?)
+            Ok(client.fetch_body(&folder_path, &message)?)
         })();
         safe_logout(client);
         let fetched = fetched?;
@@ -998,12 +999,16 @@ mod tests {
             available
         });
 
-        let result = get_email_with_connector(&ctx, "em1", |auth| {
-            assert!(
-                matches!(&auth.auth, crate::account::ImapAuth::OAuth2 { access_token } if access_token == "fresh-token")
-            );
-            Err(MailFfiError::InvalidArg("test stops before IMAP"))
-        });
+        let result = get_email_with_connector(
+            &ctx,
+            "em1",
+            |auth| -> Result<Box<dyn MailboxBackend>> {
+                assert!(
+                    matches!(&auth.auth, crate::account::ImapAuth::OAuth2 { access_token } if access_token == "fresh-token")
+                );
+                Err(MailFfiError::InvalidArg("test stops before IMAP"))
+            },
+        );
 
         assert!(matches!(
             result,

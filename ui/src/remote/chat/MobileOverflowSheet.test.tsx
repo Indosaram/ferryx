@@ -22,6 +22,17 @@ describe("MobileOverflowSheet", () => {
     expect(screen.queryByText("New terminal")).not.toBeInTheDocument();
   });
 
+  it("offers to add a mail account and closes", () => {
+    const onAddMailAccount = vi.fn();
+    const onOpenChange = vi.fn();
+    render(<MobileOverflowSheet open onOpenChange={onOpenChange} onAddMailAccount={onAddMailAccount} />);
+
+    fireEvent.click(screen.getByTestId("overflow-action-add-mail"));
+
+    expect(onAddMailAccount).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
   it("renders action items when open", () => {
     render(
       <MobileOverflowSheet

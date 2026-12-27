@@ -4,14 +4,18 @@ import { useTranslation } from "react-i18next";
 
 import { cn } from "../common/lib/utils";
 import { MailAccountsPane } from "./mail_accounts";
+import { MailAlertsPane } from "./mail_alerts";
 import { MailBehaviorPane } from "./mail_behavior";
 import { MailCalendarPane } from "./mail_calendar";
 import { MailPane as MailOverviewPane } from "./mail_overview";
 import { MailRulesPane } from "./mail_rules";
 import { MailSecurityPane } from "./mail_security";
 import { MailSignaturesPane } from "./mail_signatures";
+import { MailSyncPane } from "./mail_sync";
 import type { PaneDefinition, SettingValue } from "./models";
 import { mailSettingsStore } from "./store";
+import type { MailAlertsApi } from "../mailAlerts";
+import { getMailTransport, type MailTransport } from "../shellTransport";
 import { ConfirmProvider } from "../app/components/ui/ConfirmDialog";
 import { useBackDismiss, useBackDismissEnabled } from "../app/hooks/useBackDismiss";
 import { useFocusTrap } from "../app/hooks/useFocusTrap";
@@ -37,6 +41,8 @@ function useViewportAtLeast(px: number): boolean {
 export const MAIL_SETTINGS_PANES: readonly PaneDefinition[] = [
   { key: "mail", navTitle: "Mail", title: "Mail" },
   { key: "mail-accounts", navTitle: "Mail accounts", title: "Mail accounts" },
+  { key: "mail-alerts", navTitle: "Alerts", title: "New mail alerts" },
+  { key: "mail-sync", navTitle: "Sync", title: "Sync between devices" },
   { key: "mail-signatures", navTitle: "Signatures", title: "Email signatures" },
   { key: "mail-rules", navTitle: "Rules & filters", title: "Mail rules & filters" },
   { key: "mail-calendar", navTitle: "Calendar", title: "Mail calendar settings" },
@@ -47,6 +53,8 @@ export const MAIL_SETTINGS_PANES: readonly PaneDefinition[] = [
 /** The settings overlay of the mail pane. */
 export function MailSettings({ initialPane, onClose }: { initialPane: string; onClose: () => void }) {
   const [current, setCurrent] = useState(initialPane);
+  // Only the phone's own engine has alert settings. Read once: the source cannot change under us.
+  const [alerts] = useState(() => (getMailTransport() as MailTransport & { readonly alerts?: MailAlertsApi }).alerts);
   // Null until the first read: the Mail pane shows its loading state rather than "Mail is off".
   const [settings, setSettings] = useState<SettingValue[] | null>(null);
   useEffect(() => setCurrent(initialPane), [initialPane]);
@@ -68,7 +76,8 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
 
   const { t } = useTranslation();
   // Titles are translated at render; the English in MAIL_SETTINGS_PANES is the fallback.
-  const panes = MAIL_SETTINGS_PANES.map((candidate) => ({
+  const [syncs] = useState(() => getMailTransport().kind !== "remote");
+  const panes = MAIL_SETTINGS_PANES.filter((candidate) => (alerts || candidate.key !== "mail-alerts") && (syncs || candidate.key !== "mail-sync")).map((candidate) => ({
     ...candidate,
     navTitle: t(`mailSettings.panes.${candidate.key}.navTitle`, { defaultValue: candidate.navTitle }),
     title: t(`mailSettings.panes.${candidate.key}.title`, { defaultValue: candidate.title }),
@@ -141,6 +150,8 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
       <div className="min-w-0 flex-1 overflow-y-auto">
         {pane.key === "mail" ? <MailOverviewPane pane={pane} settings={settings} store={store} onOpenPane={setCurrent} onSettingSaved={handleSettingSaved} /> : null}
         {pane.key === "mail-accounts" ? <MailAccountsPane pane={pane} store={store} /> : null}
+        {pane.key === "mail-alerts" && alerts ? <MailAlertsPane pane={pane} api={alerts} /> : null}
+        {pane.key === "mail-sync" ? <MailSyncPane pane={pane} /> : null}
         {pane.key === "mail-signatures" ? <MailSignaturesPane pane={pane} store={store} /> : null}
         {pane.key === "mail-rules" ? <MailRulesPane pane={pane} store={store} /> : null}
         {pane.key === "mail-calendar" ? <MailCalendarPane pane={pane} store={store} /> : null}
