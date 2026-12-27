@@ -647,18 +647,22 @@ mod tests {
             error.starts_with(JOB_HELD) && error.contains("usage limit"),
             "{error}"
         );
+        let today = || chrono::Utc::now().date_naive();
+        let first_day = today();
         for _ in 0..2 {
             crate::spend_guard::tell_job_held(&pool, "digest", &error)
                 .await
                 .unwrap();
         }
+        let days = (today() - first_day).num_days() + 1;
         let notices: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice:held-job:digest:%'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(notices, 1);
+        // Once a day, and midnight may fall between the two.
+        assert!((1..=days).contains(&notices), "{notices}");
     }
 
     #[tokio::test]

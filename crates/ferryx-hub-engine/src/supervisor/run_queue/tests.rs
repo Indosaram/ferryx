@@ -828,7 +828,7 @@ async fn a_run_signs_in_as_the_account_it_names_and_waits_when_there_is_none() {
         .contains(&("AGENT_HOME".into(), "/homes/work".into())));
     assert!(f.runs.try_recv().is_err(), "the other waits");
     let notice: String =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'held:alpha:') > 0")
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:alpha:%'")
             .fetch_one(&f.pool)
             .await
             .unwrap();
@@ -847,14 +847,18 @@ async fn the_owner_is_told_when_the_agent_he_named_cannot_start() {
     .execute(&f.pool)
     .await
     .unwrap();
+    let today = || chrono::Utc::now().date_naive();
+    let first_day = today();
     f.dispatcher.drain().await;
     f.dispatcher.drain().await;
+    let days = (today() - first_day).num_days() + 1;
     let notices: Vec<String> =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'held:gone:') > 0")
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:gone:%'")
             .fetch_all(&f.pool)
             .await
             .unwrap();
-    assert_eq!(notices.len(), 1, "{notices:?}");
+    // He is told once a day, and midnight may fall between the two passes.
+    assert!((1..=days).contains(&(notices.len() as i64)), "{notices:?}");
     assert!(notices[0].contains("gone"), "{notices:?}");
 }
 
