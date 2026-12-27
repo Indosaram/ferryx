@@ -48,6 +48,12 @@ jobs:
           ninja --version
           cmake --version
 
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: ubuntu-arm-cross-macos-poc-v1
+
       - name: Cache prebuilt libghostty-vt
         uses: actions/cache@v4
         with:
@@ -56,13 +62,6 @@ jobs:
 
       - name: Configure prebuilt libghostty-vt cache path
         run: echo "FERRYX_GHOSTTY_CACHE_DIR=$HOME/.build-farm/ghostty-vt-cache" >> "$GITHUB_ENV"
-
-      - name: Configure sccache
-        uses: ./.github/actions/configure-sccache
-        with:
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
-          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       - name: Install Frontend dependencies & Build UI
         run: |
@@ -86,7 +85,3 @@ jobs:
           echo "FULL_BUILD_SECONDS=$((END_TS - START_TS))"
           ls -lh target/aarch64-apple-darwin/debug/ferryx target/aarch64-apple-darwin/debug/ferryx-cli
           file target/aarch64-apple-darwin/debug/ferryx target/aarch64-apple-darwin/debug/ferryx-cli
-
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats || true
