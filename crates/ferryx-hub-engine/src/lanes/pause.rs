@@ -110,35 +110,41 @@ pub async fn pause_in(
 /// Clears an active pause; false when the lane was not paused.
 pub async fn resume(pool: &SqlitePool, key: &str) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
+    let cleared = resume_in(&mut tx, key).await?;
+    tx.commit().await?;
+    Ok(cleared)
+}
+
+/// [`resume`] inside the caller's transaction.
+pub async fn resume_in(conn: &mut sqlx::SqliteConnection, key: &str) -> Result<bool> {
     let now = now_rfc3339();
     let cleared = sqlx::query(
         "UPDATE lane_pauses SET resumed_at = ? WHERE lane_key = ? AND resumed_at IS NULL",
     )
     .bind(&now)
     .bind(key)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if cleared.rows_affected() != 1 {
         return Ok(false);
     }
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(key)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
     sqlx::query("INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES (?, ?, ?, ?, 'resumed')")
         .bind(key)
         .bind(&now)
         .bind(&status)
         .bind(&status)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("UPDATE lanes SET last_activity_at = ?, updated_at = ? WHERE key = ?")
         .bind(&now)
         .bind(&now)
         .bind(key)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
     Ok(true)
 }
 

@@ -3,8 +3,9 @@
 //! while the agent is idle (at most two), one stall alert to the lead at 40, the stuck rule (20
 //! minutes busy, 20 minutes without new evidence and an unchanged worktree fingerprint: one
 //! alert to the lead), and per-run ceilings that post an obstacle report and hold the lane
-//! through [`crate::supervisor::hold::hold_lane`]. Exhausted quota suppresses all of it, and the
-//! time a run waits for it counts toward none of it.
+//! through [`crate::supervisor::hold::hold_lane`]. All of it applies only while the agent could
+//! work or its grading could run: time in which anything else holds the run, or in which no hub
+//! was running, counts toward none of it ([`held::held_by_us`]).
 //!
 //! "Quiet" is measured from the run's last new evidence ([`super::evidence`]), never from report
 //! text or screen output. The agent's idle/working state comes from typed agent events only; a
@@ -15,6 +16,7 @@
 
 use serde::Serialize;
 
+mod held;
 mod store;
 mod tick;
 pub use store::{
@@ -43,6 +45,8 @@ pub const DEFAULT_WALL_MINUTES: i64 = 240;
 pub const STALL_EVENT: &str = "lane_stall";
 pub const OBSTACLE_EVENT: &str = "lane_obstacle";
 pub const STUCK_EVENT: &str = "lane_stuck";
+/// Who a lane held at its ceiling is held by.
+const CEILING_HOLD: &str = "oversight:ceiling";
 
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 

@@ -6,9 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
+use super::held::held_by_us;
 use super::store::{
-    ensure_run_in, load, load_in, note_fingerprint, record_usage_total, restart_clocks,
-    stop_clocks_in, store_deadline_in, totals,
+    ensure_run_in, load, load_in, note_fingerprint, note_pass, record_usage_total, restart_clocks,
+    stop_clocks_except, stop_clocks_in, store_deadline_in, totals,
 };
 use super::{
     deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
@@ -119,12 +120,13 @@ impl Oversight {
 impl Oversight {
     /// One pass over every live, unheld lane. Returns the earliest armed deadline.
     pub async fn tick(&self) -> Result<Option<i64>> {
-        if crate::control::is_paused(&self.pool).await.unwrap_or(true) {
-            return Ok(None);
-        }
         let now = self.clock.now_ms();
+        if note_pass(&self.pool, now).await? {
+            self.runtime.poke_wakes();
+            self.runtime.poke_dispatcher();
+        }
         // A supervisor goal's lane is overseen through its execution binding's pane: the session
-        // the dispatcher started or the owner handed over. A goal the owner paused is skipped.
+        // the dispatcher started or the owner handed over.
         let rows: Vec<OverseenRow> = sqlx::query_as(
             "SELECT l.key, l.lead_session_key,
                     COALESCE(b.provider_session_id, l.omo_thread_id),
@@ -139,16 +141,14 @@ impl Oversight {
                 AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
                      WHERE r.goal_id = g.goal_id
                        AND (r.state = 'running' OR r.fap_thread = b.provider_session_id))
-                AND NOT EXISTS(SELECT 1 FROM hub_meta m WHERE m.key = ? || g.goal_id)
               ORDER BY l.key",
         )
-        .bind(crate::supervisor::ownership::PAUSE_KEY_PREFIX)
         .fetch_all(&self.pool)
         .await?;
         let mut lanes = Vec::with_capacity(rows.len());
         for (key, lead, pane, host, cwd) in rows {
-            // A held lane is never reminded, alerted or held again; it waits for an explicit continue.
-            if crate::supervisor::hold::lane_held(&self.pool, &key).await? {
+            // A held lane is never reminded, alerted or held again, and its pane is not read.
+            if held_by_us(&self.pool, &key, None).await? {
                 continue;
             }
             lanes.push(LaneRef {
@@ -159,6 +159,8 @@ impl Oversight {
                 cwd,
             });
         }
+        // Whatever this pass does not watch spends none of its time.
+        stop_clocks_except(&self.pool, &lanes, now).await?;
         if lanes.is_empty() {
             return Ok(None);
         }
@@ -211,27 +213,14 @@ impl Oversight {
         if row.ended {
             return Ok(None);
         }
-        if crate::spend_guard::lane_quota_blocked(&self.pool, &lane.key).await {
-            // A goal that runs in its pane is watched all the same: the block comes from the
-            // hub's own checks of it, not from the agent in the pane.
-            let running: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM supervisor_goals
-                  WHERE lane_key = ? AND run_state = 'running')",
-            )
-            .bind(&lane.key)
-            .fetch_one(&self.pool)
-            .await?;
-            if !running {
-                // The one lead notice is emitted by the guard when the block is first recorded.
-                // Nothing else is due until the goal runs: no reminder, nudge or ceiling hold,
-                // and the wait counts toward none of them later.
-                if row.stopped_at_ms.is_none() {
-                    let mut tx = self.pool.begin_write().await?;
-                    stop_clocks_in(&mut tx, &lane.key, now).await?;
-                    tx.commit().await?;
-                }
-                return Ok(None);
+        if held_by_us(&self.pool, &lane.key, Some((&row, state))).await? {
+            // Nothing is due meanwhile: no reminder, alert or ceiling hold.
+            if row.stopped_at_ms.is_none() {
+                let mut tx = self.pool.begin_write().await?;
+                stop_clocks_in(&mut tx, &lane.key, now).await?;
+                tx.commit().await?;
             }
+            return Ok(None);
         }
         if row.stopped_at_ms.is_some() {
             row = restart_clocks(&self.pool, &lane.key, now).await?;
@@ -342,7 +331,7 @@ impl Oversight {
                     &self.pool,
                     &self.runtime,
                     &lane.key,
-                    "oversight:ceiling",
+                    super::CEILING_HOLD,
                 )
                 .await;
                 let body = match &held {

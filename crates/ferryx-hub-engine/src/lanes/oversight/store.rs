@@ -1,7 +1,7 @@
 //! Persistence of lane oversight: the run row, its deadline, usage totals and status.
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{deadline, Backend, Ceilings, Snapshot, Total, Totals};
+use super::{deadline, Backend, Ceilings, LaneRef, Snapshot, Total, Totals, CEILING_HOLD};
 use crate::error::Result;
 use crate::storage::WriteTx;
 
@@ -12,7 +12,7 @@ pub struct Row {
     pub backend: Backend,
     pub ended: bool,
     pub deadline_at_ms: Option<i64>,
-    /// Since when a used-up quota stops the run's clocks ([`stop_clocks_in`]).
+    /// Since when the run's clocks stand still ([`stop_clocks_in`]).
     pub stopped_at_ms: Option<i64>,
     pub snapshot: Snapshot,
 }
@@ -182,8 +182,7 @@ pub async fn note_report_in(
     Ok(row.snapshot.last_progress_at_ms)
 }
 
-/// Stops the clocks of `lane`'s run at `now_ms`: a run that waits for a quota spends none of its
-/// time. Nothing is due meanwhile, so `deadline_at_ms` holds the time of the stop as a negative
+/// Stops the clocks of `lane`'s run at `now_ms`: a run that is held spends none of its time. Nothing is due meanwhile, so `deadline_at_ms` holds the time of the stop as a negative
 /// number until [`restart_clocks`]; it goes with the row to a restarted hub or another computer.
 pub async fn stop_clocks_in(
     conn: &mut SqliteConnection,
@@ -199,6 +198,108 @@ pub async fn stop_clocks_in(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Stops the clocks of every run that is not one of `watched`.
+pub(super) async fn stop_clocks_except(
+    pool: &SqlitePool,
+    watched: &[LaneRef],
+    now_ms: i64,
+) -> Result<()> {
+    let going: Vec<String> = sqlx::query_scalar(
+        "SELECT lane_key FROM lane_oversight
+          WHERE ended = 0 AND (deadline_at_ms IS NULL OR deadline_at_ms >= 0)",
+    )
+    .fetch_all(pool)
+    .await?;
+    let unwatched: Vec<String> = going
+        .into_iter()
+        .filter(|key| !watched.iter().any(|lane| lane.key == *key))
+        .collect();
+    if unwatched.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin_write().await?;
+    for lane in &unwatched {
+        stop_clocks_in(&mut tx, lane, now_ms).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `hub_meta` key of the time of a recent pass, in epoch ms.
+const PASS_KEY: &str = "lane_oversight_pass_at_ms";
+/// How often the time of a pass is noted. Passes that noted nothing for twice as long did not run.
+const PASS_NOTED_MS: i64 = 5 * super::MINUTE_MS;
+
+/// Notes that a pass runs. When none ran for a while (the daemon or the computer was off, or the
+/// hub moved to another one), the clocks of every run stand still since the last one noted.
+/// Returns whether held lanes were released ([`release_ceiling_holds_in`]).
+pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<bool> {
+    let last: Option<i64> =
+        sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = ?")
+            .bind(PASS_KEY)
+            .fetch_optional(pool)
+            .await?;
+    if last.is_some_and(|last| (last..last + PASS_NOTED_MS).contains(&now_ms)) {
+        return Ok(false);
+    }
+    let mut tx = pool.begin_write().await?;
+    let released = match last {
+        None => release_ceiling_holds_in(&mut tx, now_ms).await?,
+        Some(last) if now_ms - last > 2 * PASS_NOTED_MS => {
+            sqlx::query(
+                "UPDATE lane_oversight SET deadline_at_ms = -MAX(?, run_started_at_ms)
+                  WHERE ended = 0 AND (deadline_at_ms IS NULL OR deadline_at_ms >= 0)",
+            )
+            .bind(last)
+            .execute(&mut *tx)
+            .await?;
+            false
+        }
+        Some(_) => false,
+    };
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(PASS_KEY)
+    .bind(now_ms.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(released)
+}
+
+/// Releases the lanes an earlier build held at their ceiling while nothing of theirs ran: it
+/// counted the time a goal waited for its grading or its next instruction. Only the first pass
+/// on a database does this, as such a hold cannot be told from one after spent time. A released
+/// run starts its time anew; the reminders it had stay sent.
+async fn release_ceiling_holds_in(conn: &mut SqliteConnection, now_ms: i64) -> Result<bool> {
+    let lanes: Vec<String> = sqlx::query_scalar(
+        "SELECT p.lane_key FROM lane_pauses p
+           JOIN supervisor_goals g ON g.lane_key = p.lane_key
+          WHERE p.resumed_at IS NULL AND p.paused_by = ?
+            AND g.run_state IN ('verifying', 'ready')",
+    )
+    .bind(CEILING_HOLD)
+    .fetch_all(&mut *conn)
+    .await?;
+    for lane in &lanes {
+        crate::lanes::pause::resume_in(conn, lane).await?;
+        crate::supervisor::hold::clear_active_in(conn, lane).await?;
+        sqlx::query(
+            "UPDATE lane_oversight SET run_started_at_ms = ?1, last_progress_at_ms = ?1,
+                    fingerprint = NULL, fingerprint_at_ms = NULL, ceiling_reported = 0,
+                    deadline_at_ms = NULL
+              WHERE lane_key = ?2",
+        )
+        .bind(now_ms)
+        .bind(lane)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(!lanes.is_empty())
 }
 
 /// Lets the stopped clocks of `lane`'s run go on: each moves by the time it stood still. One that
