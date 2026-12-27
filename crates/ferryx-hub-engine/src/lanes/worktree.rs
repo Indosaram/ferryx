@@ -416,6 +416,60 @@ async fn registered(repo: &Path, path: &str) -> Result<bool> {
         .any(|line| line.strip_prefix("worktree ") == Some(path)))
 }
 
+/// The agent program's own cache in its working folder (mhc clones repositories there). Its
+/// `.gitignore` excludes everything but itself, so it is always untracked and never the work.
+const AGENT_CACHE: &str = ".omo/git/";
+
+/// The path of a `git status --porcelain` entry that is untracked or ignored and in that cache.
+/// Git writes forward slashes on every system and may quote the path.
+fn agent_cache_path(entry: &str) -> Option<&str> {
+    entry
+        .strip_prefix("?? ")
+        .or_else(|| entry.strip_prefix("!! "))
+        .filter(|path| path.trim_start_matches('"').starts_with(AGENT_CACHE))
+}
+
+/// Whether a `git status --porcelain` line only names that cache, so it leaves the tree clean.
+pub(crate) fn is_agent_cache(line: &str) -> bool {
+    agent_cache_path(line).is_some()
+}
+
+/// `git worktree remove` without `--force`: a dirty tree refuses, and the owner's work stays
+/// put. The agent cache goes first, because its untracked file would refuse too. All of it goes,
+/// not only that file: without its `.gitignore` the rest would count as untracked.
+async fn remove_worktree(repo: &Path, path: &str) -> Result<()> {
+    let tree = Path::new(path);
+    if tokio::fs::try_exists(tree).await.unwrap_or(false) {
+        // `-z` gives the names unquoted.
+        let status = git(
+            tree,
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ],
+        )
+        .await?;
+        for name in status.split('\0').filter_map(agent_cache_path) {
+            let entry = tree.join(name);
+            let failed =
+                |error: std::io::Error| HubError::message(format!("{}: {error}", entry.display()));
+            if tokio::fs::symlink_metadata(&entry)
+                .await
+                .map_err(failed)?
+                .is_dir()
+            {
+                tokio::fs::remove_dir_all(&entry).await.map_err(failed)?;
+            } else {
+                tokio::fs::remove_file(&entry).await.map_err(failed)?;
+            }
+        }
+    }
+    git(repo, &["worktree", "remove", path]).await.map(drop)
+}
+
 /// Removes a delivered goal's worktree without `--force`, never touching the main checkout.
 /// Returns the uncommitted, untracked and ignored files of a tree it kept for them; empty when
 /// the tree is gone, including one already removed. Wholly ignored folders are build output and
@@ -457,13 +511,13 @@ pub(crate) async fn remove_delivered_tree(tree: &Path) -> Result<Vec<String>> {
     let kept: Vec<String> = status
         .lines()
         .filter(|line| !(line.starts_with("!!") && line.trim_end_matches('"').ends_with('/')))
+        .filter(|line| !is_agent_cache(line))
         .map(|line| line.trim().to_owned())
         .collect();
     if !kept.is_empty() {
         return Ok(kept);
     }
-    let tree_str = tree.to_string_lossy().into_owned();
-    git(main_root, &["worktree", "remove", &tree_str]).await?;
+    remove_worktree(main_root, &tree.to_string_lossy()).await?;
     Ok(Vec::new())
 }
 
@@ -551,8 +605,7 @@ pub async fn remove_settled(pool: &SqlitePool, key: &str) -> Result<Vec<String>>
         }
         let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
         let removed = if exists || registered(&repo, &path).await? {
-            // No --force: a dirty tree refuses, and the owner's work stays put.
-            git(&repo, &["worktree", "remove", &path]).await.map(drop)
+            remove_worktree(&repo, &path).await
         } else {
             Ok(())
         };
@@ -619,8 +672,7 @@ pub async fn close(pool: &SqlitePool, key: &str, reason: Option<&str>) -> Result
                 let removed: Result<()> = async {
                     let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
                     if exists || registered(&repo, &path).await? {
-                        // No --force: a dirty tree refuses, and the owner's work stays put.
-                        git(&repo, &["worktree", "remove", &path]).await?;
+                        remove_worktree(&repo, &path).await?;
                     }
                     Ok(())
                 }

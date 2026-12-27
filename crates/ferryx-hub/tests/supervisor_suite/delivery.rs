@@ -186,6 +186,72 @@ async fn completing_a_goal_through_the_completion_path_stores_the_row_and_lands(
     assert!(!tree.exists(), "the delivered worktree is removed");
 }
 
+/// What the agent program leaves in its working folder: a clone cache that ignores itself.
+fn agent_cache(tree: &Path) {
+    let cache = tree.join(".omo").join("git");
+    std::fs::create_dir_all(cache.join("clone")).unwrap();
+    std::fs::write(cache.join(".gitignore"), "*\n!.gitignore\n").unwrap();
+    std::fs::write(cache.join("clone").join("HEAD"), "ref\n").unwrap();
+}
+
+#[tokio::test]
+async fn the_agent_cache_neither_holds_a_goal_nor_keeps_its_delivered_tree() {
+    let split = Split::new("a.txt").await;
+    let tree = split.parent_tree().await;
+    commit(&tree, "a.txt", "goal\n");
+    agent_cache(&tree);
+    rule(&split, Action::Merge, Decision::Allow).await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(PassingReviewer::default());
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let completion = split.driver(&answers, host.clone());
+    let verified = verify_after_review(&split, &completion).await;
+    assert!(
+        matches!(verified, Verification::Claimed { .. }),
+        "{verified:?}"
+    );
+    close_claims(&split.pool).await;
+
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    let stored = row(&split, &split.parent).await;
+    assert_eq!(stored.state, State::Delivered);
+    assert_eq!(stored.reason_code, None);
+    assert!(!tree.exists(), "the delivered worktree is removed");
+}
+
+#[tokio::test]
+async fn files_beside_the_agent_cache_still_hold_the_goal_and_are_the_ones_named() {
+    let split = Split::new("a.txt").await;
+    let tree = split.parent_tree().await;
+    commit(&tree, "a.txt", "goal\n");
+    agent_cache(&tree);
+    std::fs::write(tree.join(".omo").join("plan.md"), "plan\n").unwrap();
+    std::fs::write(tree.join("notes.txt"), "mine\n").unwrap();
+    split.settle_parent("run-1").await;
+    let host = Arc::new(PassingReviewer::default());
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(2);
+    let verdict = split
+        .driver(&answers, host)
+        .verify(&split.parent)
+        .await
+        .unwrap();
+    assert!(
+        matches!(verdict, Verification::Corrective { .. }),
+        "{verdict:?}"
+    );
+    let instruction: String = sqlx::query_scalar(
+        "SELECT instruction FROM supervisor_dispatches
+          WHERE goal_id = ? AND instr(instruction, 'uncommitted changes') > 0",
+    )
+    .bind(&split.parent)
+    .fetch_one(&split.pool)
+    .await
+    .unwrap();
+    assert!(instruction.contains(".omo/plan.md"), "{instruction}");
+    assert!(instruction.contains("notes.txt"), "{instruction}");
+    assert!(!instruction.contains(".omo/git"), "{instruction}");
+}
+
 #[tokio::test]
 async fn two_goals_finish_together_and_the_second_is_checked_and_reviewed_again() {
     let split = Split::new("a.txt").await;
@@ -458,7 +524,10 @@ async fn a_repair_goal_checks_the_admitted_script_of_the_goal_it_repairs() {
     let host = Arc::new(PassingReviewer::default());
     drive(&split, &mut driver(&split, &host), Utc::now()).await;
     let repair_id = row(&split, &goal).await.repair_goal_id.unwrap();
-    // The worker rewrites the script; only the admitted one passes.
+    // As the repair worker: resolve the conflict the sync left, rewrite the script and conclude
+    // the merge in one commit. Only the admitted script passes.
+    std::fs::write(tree.join("a.txt"), "owner and goal\n").unwrap();
+    git(&tree, &["add", "--", "a.txt"]);
     commit(&tree, "check.sh", "exit 1\n");
 
     split.settle(&repair_id, "run-repair").await;
@@ -475,7 +544,11 @@ async fn a_repair_goal_checks_the_admitted_script_of_the_goal_it_repairs() {
 
     // The same folder alone gives a lane no admitted revision.
     let other = split.admit("unrelated", "check.sh exits 0").await;
-    let lane = goal_of(&split.pool, &other).await.unwrap().unwrap().lane_key;
+    let lane = goal_of(&split.pool, &other)
+        .await
+        .unwrap()
+        .unwrap()
+        .lane_key;
     sqlx::query("UPDATE lanes SET cwd = ? WHERE key = ?")
         .bind(tree.to_string_lossy().into_owned())
         .bind(&lane)

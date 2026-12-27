@@ -23,7 +23,7 @@ use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest}
 use super::plan_parts::{parts_of, PartStatus};
 use super::run_queue::cannot_work;
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
-use crate::lanes::worktree::{git, git_raw};
+use crate::lanes::worktree::{git, git_raw, is_agent_cache};
 use crate::storage::now_rfc3339;
 
 /// Opens the correction sent to a parent after a review found defects; its presence in a
@@ -387,7 +387,8 @@ pub async fn reviewable(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool
 }
 
 /// The uncommitted entries of the goal's own local worktree, untracked files that are not
-/// ignored included: checks would pass on them although the commit does not hold them.
+/// ignored included: checks would pass on them although the commit does not hold them. The
+/// agent program's own cache is not the work and is left out.
 pub(super) async fn uncommitted_files(
     pool: &SqlitePool,
     lane_key: &str,
@@ -398,7 +399,11 @@ pub(super) async fn uncommitted_files(
     let dirty = git(&tree, &["status", "--porcelain", "--untracked-files=all"])
         .await
         .map_err(storage)?;
-    Ok(dirty.lines().map(|line| line.trim().to_owned()).collect())
+    Ok(dirty
+        .lines()
+        .filter(|line| !is_agent_cache(line))
+        .map(|line| line.trim().to_owned())
+        .collect())
 }
 
 /// At most twenty of `files` by name, and how many more there are.
