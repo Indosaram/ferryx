@@ -224,3 +224,23 @@ required-features = ["test-support", "hub", "mail", "remote-desktop"]
 name = "remote_supervisor_api"
 path = "tests/remote_supervisor_api/main.rs"
 required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "daemon_client_transport"
+path = "tests/daemon_client_transport/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_handover_control"
+path = "tests/daemon_handover_control/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_paired_supervisor"
+path = "tests/daemon_paired_supervisor/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_server_session"
+path = "tests/daemon_server_session/main.rs"
+required-features = ["test-support"]
