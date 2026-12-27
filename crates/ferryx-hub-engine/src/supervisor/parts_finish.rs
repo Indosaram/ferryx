@@ -36,6 +36,9 @@ const REVIEW_DEADLINE: Duration = Duration::from_secs(30 * 60);
 const REVIEW_ATTEMPTS: usize = 3;
 /// Stored failure prefix of a review that answered with defects.
 const DEFECTS: &str = "defects:";
+/// Stored failure prefix of a review that a used-up plan ended. It says nothing of the harness or
+/// its answer, so it uses up no attempt: the harness is fenced and may review once it is not.
+const LIMITED: &str = "limited: ";
 
 /// The line a parent's report carries about its parts; `None` for a goal that was not split.
 pub async fn parts_summary(
@@ -597,6 +600,7 @@ impl Finisher {
         .await?;
         let mut unanswered = Vec::new();
         let mut tried = Vec::new();
+        let mut attempts = 0;
         for (run_id, state, failure, harness) in &rows {
             let failure = failure.as_deref().unwrap_or_default();
             match state.as_str() {
@@ -612,17 +616,20 @@ impl Finisher {
                         let first = self.first_defects(&goal.goal_id).await?;
                         return Ok(Review::Defects { defects, first });
                     }
-                    None => {
-                        tried.push(harness.clone());
-                        unanswered.push(format!("{harness}: {failure}"));
-                    }
+                    None => match failure.strip_prefix(LIMITED) {
+                        Some(limit) => unanswered.push(format!("{harness}: {limit}")),
+                        None => {
+                            // A harness that cannot work here does not use up an attempt.
+                            attempts += usize::from(!cannot_work(failure));
+                            tried.push(harness.clone());
+                            unanswered.push(format!("{harness}: {failure}"));
+                        }
+                    },
                 },
                 _ => {}
             }
         }
-        // A harness that cannot work here does not use up an attempt.
-        let answered_badly = unanswered.iter().filter(|why| !cannot_work(why)).count();
-        if answered_badly >= REVIEW_ATTEMPTS {
+        if attempts >= REVIEW_ATTEMPTS {
             return Ok(Review::Unavailable(unanswered.join("; ")));
         }
         let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
@@ -631,8 +638,8 @@ impl Finisher {
         if stopped {
             return Ok(Review::Pending);
         }
-        let harness = match self.reviewer(&goal.goal_id, &tried).await? {
-            Ok(harness) => harness,
+        let (harness, held) = match self.reviewer(&goal.goal_id, &tried).await? {
+            Ok(chosen) => chosen,
             Err(why) => {
                 unanswered.push(why);
                 return Ok(Review::Unavailable(unanswered.join("; ")));
@@ -648,10 +655,7 @@ impl Finisher {
             .map(|info| info.models)
             .unwrap_or_default();
         let goal_id = Some(goal.goal_id.as_str());
-        let pinned = match crate::spend_guard::hold(&self.pool, &harness, goal_id)
-            .await
-            .map_err(storage)?
-        {
+        let pinned = match held {
             Some(reason) => Err(reason),
             None => crate::spend_guard::model_for(&self.pool, goal_id, &harness, &listed)
                 .await
@@ -760,12 +764,34 @@ impl Finisher {
         Ok(())
     }
 
-    /// Reads a failed review for a spend signal. A limit fences the reviewer's harness and not the
-    /// lane, whose work it does not stop: a review that has no other harness then waits.
-    async fn observe_failed(&self, harness: &str, message: &str) {
-        let observed = crate::spend_guard::observe_failure(&self.pool, harness, None, message);
-        if let Err(error) = observed.await {
-            tracing::warn!(%error, harness, "a failed review was not read for a spend signal");
+    /// The failure `why` to store for a review that ended with `message`. A limit fences the
+    /// reviewer's harness and not the lane, whose work it does not stop: a review that has no
+    /// other harness then waits.
+    async fn failed(&self, harness: &str, message: &str, why: String) -> String {
+        match crate::spend_guard::observe_failure(&self.pool, harness, None, message).await {
+            Ok(true) => format!("{LIMITED}{why}"),
+            Ok(false) => why,
+            Err(error) => {
+                tracing::warn!(%error, harness, "a failed review was not read for a spend signal");
+                why
+            }
+        }
+    }
+
+    /// The failure to store for a review that asked `prompt`. One that offers to spend is how some
+    /// harnesses say that the plan is used up. It fences the harness at once: a review is asked for
+    /// again by itself, and may take longer than the time in which repeated offers are counted.
+    async fn asked(&self, harness: &str, request_id: &str, prompt: &serde_json::Value) -> String {
+        let offered = crate::spend_guard::observe_question(&self.pool, harness, request_id, prompt);
+        let refusal = match offered.await {
+            Ok(Some(refusal)) => refusal,
+            Ok(None) => return "the reviewer asked a question instead of answering".to_owned(),
+            Err(error) => return format!("a question was not checked for a spend offer: {error}"),
+        };
+        let fenced = crate::spend_guard::fence_harness(&self.pool, harness, refusal.as_str());
+        match fenced.await {
+            Ok(()) => format!("{LIMITED}{}", refusal.message()),
+            Err(error) => format!("{} (not fenced: {error})", refusal.message()),
         }
     }
 
@@ -777,8 +803,7 @@ impl Finisher {
             Ok(events) => events,
             Err(error) => {
                 let why = error.to_string();
-                self.observe_failed(&harness, &why).await;
-                return Err(why);
+                return Err(self.failed(&harness, &why, why.clone()).await);
             }
         };
         let mut thread = None;
@@ -807,16 +832,16 @@ impl Finisher {
                     .await
                     .map_err(|error| error.to_string())?;
                 }
-                Some(RunEvent::NeedsAnswer { .. }) => {
-                    break Err("the reviewer asked a question instead of answering".to_owned());
+                Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
+                    break Err(self.asked(&harness, &request_id, &prompt).await);
                 }
                 Some(RunEvent::Ended(RunEnd::Succeeded { response })) => {
                     break verdict_of(&response)
                         .ok_or_else(|| "the reviewer's answer held no verdict".to_owned());
                 }
                 Some(RunEvent::Ended(RunEnd::Failed { code, message })) => {
-                    self.observe_failed(&harness, &message).await;
-                    break Err(format!("{code}: {message}"));
+                    let why = format!("{code}: {message}");
+                    break Err(self.failed(&harness, &message, why).await);
                 }
                 Some(RunEvent::Ended(RunEnd::Stopped)) => {
                     break Err("the review was stopped".to_owned());
@@ -847,12 +872,13 @@ impl Finisher {
 
     /// A harness that wrote none of the change when one is available, else any available one
     /// (in a fresh thread). One of `tried` is asked again only when no other is left, and one
-    /// that cannot work here never.
+    /// that cannot work here never. The choice is among those that may start now; when none may,
+    /// the harness comes with what holds it.
     async fn reviewer(
         &self,
         goal_id: &str,
         tried: &[String],
-    ) -> Result<Result<String, String>, SupervisorError> {
+    ) -> Result<Result<(String, Option<String>), String>, SupervisorError> {
         let runs: Vec<(String, bool, Option<String>)> = sqlx::query_as(
             "SELECT r.harness_id, instr(r.run_id, 'review:') <> 1 AND r.state <> 'failed', r.failure
                FROM supervisor_goal_runs r
@@ -864,9 +890,10 @@ impl Finisher {
         .fetch_all(&self.pool)
         .await?;
         let authors: Vec<&String> = runs.iter().filter(|run| run.1).map(|run| &run.0).collect();
+        let unusable = |why: &str| !why.starts_with(LIMITED) && cannot_work(why);
         let broken = |id: &String| {
             runs.iter()
-                .any(|(harness, _, why)| harness == id && why.as_deref().is_some_and(cannot_work))
+                .any(|(harness, _, why)| harness == id && why.as_deref().is_some_and(unusable))
         };
         let available: Vec<HarnessInfo> = match self.host.harnesses().await {
             Ok(harnesses) => harnesses
@@ -875,12 +902,17 @@ impl Finisher {
                 .collect(),
             Err(error) => return Ok(Err(error.to_string())),
         };
-        Ok(available
-            .iter()
-            .find(|info| !authors.contains(&&info.id) && !tried.contains(&info.id))
-            .or_else(|| available.iter().find(|info| !tried.contains(&info.id)))
-            .or_else(|| available.first())
-            .map(|info| info.id.clone())
+        let mut choices = Vec::new();
+        for info in available {
+            let held = crate::spend_guard::hold(&self.pool, &info.id, Some(goal_id))
+                .await
+                .map_err(storage)?;
+            choices.push((info.id, held));
+        }
+        // The first of the best: what may start, then what was not tried, then what did not write.
+        Ok(choices
+            .into_iter()
+            .min_by_key(|(id, held)| (held.is_some(), tried.contains(id), authors.contains(&id)))
             .ok_or_else(|| "no other agent harness can review".to_owned()))
     }
 
