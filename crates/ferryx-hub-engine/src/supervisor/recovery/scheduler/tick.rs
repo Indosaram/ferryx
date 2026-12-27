@@ -53,6 +53,8 @@ pub(super) fn new_incident(
         done: HashSet::new(),
         left: HashSet::new(),
         last_row: String::new(),
+        live_row: None,
+        awaiting: Vec::new(),
         silent: HashSet::new(),
         restarts: 0,
         last_restart_ms: 0,
@@ -69,6 +71,13 @@ pub(super) fn typed_fault(session: &FleetSession) -> bool {
         session.health,
         Some(HealthKind::Quota { .. } | HealthKind::UpstreamError { .. })
     )
+}
+
+/// Whether the pane shows a running turn, and no question.
+pub(super) fn works(session: &FleetSession) -> bool {
+    session.pending_prompt.is_none()
+        && session.state != "blocked"
+        && (session.state == "working" || session.screen_working == Some(true))
 }
 
 /// The session's newest typed event sequence, or `None` for an observe-only session: without
@@ -123,6 +132,7 @@ impl State {
         for r in &inc.ever {
             self.handle_fault(r);
             self.dismissed.insert(r.clone());
+            self.carried.remove(r);
         }
     }
 
@@ -153,29 +163,50 @@ impl RecoveryScheduler {
         // whatever a remote host's clock says.
         let since = st.watching_since.unwrap_or(i64::MAX);
         st.watching_since.get_or_insert(now);
-        st.present = fleet.iter().map(|s| s.session_ref.clone()).collect();
+        // An agent that left its pane has ended, although the pane stays listed.
+        st.present = fleet
+            .iter()
+            .filter(|s| s.agent_released != Some(true))
+            .map(|s| s.session_ref.clone())
+            .collect();
         let mut obs: HashMap<SessionRef, Obs> = HashMap::new();
         let mut carried = Vec::new();
         for session in fleet {
             if self.deps.pause.observe_held(&session).await {
                 continue;
             }
-            if session.stale {
+            if session.stale || session.agent_released == Some(true) {
                 continue;
             }
+            let r = session.session_ref.clone();
             // Observe-only: without typed provenance nothing about the session is trusted, so
-            // it is never observed, never faulted and, unless an earlier run was on it, never
-            // sent anything.
+            // it is never observed, never faulted and, unless it is carried, never sent anything.
             let typed = typed_sequence(&session);
-            if (typed.is_none() || session.pending_prompt.is_some())
-                && st.left_waiting(&session.session_ref)
+            let asks = session.pending_prompt.is_some();
+            let by_screen = typed.is_none() && session.state_source == "screen" && !asks;
+            if works(&session) {
+                st.worked
+                    .entry(r.clone())
+                    .or_insert_with(|| session.fault_id.clone());
+                if by_screen {
+                    // It moved on: neither its card nor the owner's choice stands any longer.
+                    st.dismissed.remove(&r);
+                    self.withdraw(&mut st, &r, now).await;
+                }
+            } else if typed.is_some() {
+                st.worked.remove(&r);
+            }
+            if (typed.is_none() || asks) && st.left_waiting(&r)
+                || by_screen
+                    && (st.followed(&r)
+                        || st.carried.contains_key(&r)
+                        || st.failed_unreported(&session))
             {
                 carried.push(session.clone());
             }
             let Some(seq) = typed else {
                 continue;
             };
-            let r = session.session_ref.clone();
             let last_activity_ms = match (Activity::of(&session), st.activity.get(&r)) {
                 (Some(activity), Some((known, at))) if *known == activity => *at,
                 (Some(activity), _) => {
@@ -285,7 +316,9 @@ impl RecoveryScheduler {
                 None => {}
             }
         }
-        let settled = self.resume_carried(&mut st, carried, &rules, now).await;
+        let settled = self
+            .resume_carried(&mut st, carried, &obs, &rules, now)
+            .await;
         self.refusals(&mut st, &obs, &rules, now).await;
         self.open_incidents(&mut st, &obs, &rules, now);
         let mut incidents = std::mem::take(&mut st.incidents);
@@ -298,9 +331,14 @@ impl RecoveryScheduler {
                 Fault::Quota => self.quota(&mut st, inc, &obs, &rules, now).await,
                 Fault::Stall => self.stall(&mut st, inc, &obs, &rules, now).await,
             }
+            self.note_awaiting(&st, inc, now).await;
         }
         for inc in incidents.iter().filter(|inc| inc.closed) {
             st.bump(inc);
+            // Nothing judges the resume of a stall once its incident is over.
+            if inc.fault == Fault::Stall {
+                st.sent.remove(&inc.primary);
+            }
             // The handled fault lines are consumed: they never open the next incident. A
             // member that is faulted right now is never absorbed: its fresh error is news.
             for r in inc.ever.iter().chain([&inc.primary]) {
@@ -325,6 +363,8 @@ impl RecoveryScheduler {
         tracked.extend(st.base.keys().cloned());
         tracked.extend(st.refused.keys().cloned());
         tracked.extend(st.dismissed.iter().cloned());
+        tracked.extend(st.carried.keys().cloned());
+        tracked.extend(st.worked.keys().cloned());
         for inc in &st.incidents {
             tracked.extend(inc.ever.iter().cloned());
             tracked.insert(inc.primary.clone());
@@ -349,6 +389,7 @@ impl RecoveryScheduler {
             st.seen_fault.remove(&r);
             st.handled_fault.remove(&r);
             st.activity.remove(&r);
+            st.worked.remove(&r);
         }
     }
 
@@ -416,10 +457,16 @@ impl RecoveryScheduler {
             .or(refs.first().copied())
             .unwrap_or(&inc.primary)
             .clone();
-        let marker = format!("{kind:?}|{summary}|{live}|{refs:?}");
+        let awaiting: &[SessionRef] = if live { &inc.awaiting } else { &[] };
+        let marker = format!("{kind:?}|{summary}|{live}|{refs:?}|{awaiting:?}");
         if inc.last_row == marker {
             return;
         }
+        let evidence = |kind: &str, r: &SessionRef| EvidenceRef {
+            kind: kind.to_owned(),
+            id: r.to_string(),
+        };
+        let live_row = live.then(|| (kind, summary.clone()));
         let entry = ActionEntry {
             id: 0,
             incident_key: inc.key.clone(),
@@ -430,10 +477,8 @@ impl RecoveryScheduler {
                 .to_owned(),
             evidence: refs
                 .into_iter()
-                .map(|r| EvidenceRef {
-                    kind: "session".to_owned(),
-                    id: r.to_string(),
-                })
+                .map(|r| evidence("session", r))
+                .chain(awaiting.iter().map(|r| evidence(RESUME_SENT, r)))
                 .collect(),
             undo: None,
             live,
@@ -441,8 +486,32 @@ impl RecoveryScheduler {
             updated_at_ms: now,
         };
         match self.deps.log.upsert_incident(entry).await {
-            Ok(_) => inc.last_row = marker,
+            Ok(_) => {
+                inc.last_row = marker;
+                inc.live_row = live_row;
+            }
             Err(error) => tracing::warn!(%error, "recovery action row was not written"),
+        }
+    }
+
+    /// Names in the live row of `inc` the members whose resume is not judged yet, so that a run
+    /// after this one knows that they were resumed.
+    async fn note_awaiting(&self, st: &State, inc: &mut Incident, now: i64) {
+        let awaiting: Vec<SessionRef> = inc
+            .open_members()
+            .into_iter()
+            .filter(|r| {
+                st.sent.contains_key(*r)
+                    || st.carried.get(*r).is_some_and(|p| p.sent_ms.is_some())
+            })
+            .cloned()
+            .collect();
+        if inc.closed || awaiting == inc.awaiting {
+            return;
+        }
+        inc.awaiting = awaiting;
+        if let Some((kind, summary)) = inc.live_row.clone() {
+            self.row(inc, kind, summary, true, now).await;
         }
     }
 
@@ -525,6 +594,21 @@ impl RecoveryScheduler {
         true
     }
 
+    /// Takes back the card of a session of [`State::refused`] that needs its owner no longer.
+    async fn withdraw(&self, st: &mut State, r: &SessionRef, now: i64) {
+        let Some(mut inc) = st.refused.remove(r) else {
+            return;
+        };
+        // Never shown, or shown for less than a window and never logged: nothing was written.
+        if !inc.last_row.is_empty() {
+            let summary = format!("{} moved on after the owner was asked", inc.title);
+            self.row(&mut inc, ActionKind::Finished, summary, false, now)
+                .await;
+        }
+        self.finish(&mut inc);
+        st.bump(&inc);
+    }
+
     /// An unknown agent is refused with one typed, owner-visible row and card; nothing is sent.
     /// Row and card are cleared when the session recovers, ends, or the owner answers (L1).
     /// Both wait a confirmation window: a refusal whose session moved on or ended inside it
@@ -551,21 +635,7 @@ impl RecoveryScheduler {
             if !cleared {
                 continue;
             }
-            let Some(mut inc) = st.refused.remove(&r) else {
-                continue;
-            };
-            // Never shown, or shown for less than a window and never logged: the card is
-            // withdrawn and nothing was written.
-            if inc.last_row.is_empty() {
-                self.finish(&mut inc);
-                st.bump(&inc);
-                continue;
-            }
-            let summary = format!("{} moved on after the owner was asked", inc.title);
-            self.row(&mut inc, ActionKind::Finished, summary, false, now)
-                .await;
-            self.finish(&mut inc);
-            st.bump(&inc);
+            self.withdraw(st, &r, now).await;
         }
         // Still refused after the confirmation window: the owner is asked, once. The card's
         // open time is kept in `next_at_ms` (a refusal never schedules a retry).

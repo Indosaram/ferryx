@@ -75,11 +75,15 @@ impl RecoveryScheduler {
         }
         faulted.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         // Whether a member still waits is read from that member alone: one that works again
-        // without a pending resume leaves at once, whatever the others do.
+        // without a pending resume leaves at once, whatever the others do, and so does one that
+        // ended.
         let left: Vec<SessionRef> = inc
             .open_members()
             .into_iter()
-            .filter(|r| obs.contains_key(*r) && !faulted.contains(*r) && !st.sent.contains_key(*r))
+            .filter(|r| {
+                st.gone(r, now, confirm)
+                    || obs.contains_key(*r) && !faulted.contains(*r) && !st.sent.contains_key(*r)
+            })
             .cloned()
             .collect();
         inc.left.extend(left);
@@ -150,7 +154,8 @@ impl RecoveryScheduler {
                     None => {}
                 }
             }
-            if !inc.succeeded && inc.next_at_ms <= now {
+            // The primary itself may work while another member is held: it is not resumed then.
+            if !inc.succeeded && inc.next_at_ms <= now && faulted.contains(&inc.primary) {
                 if let Some(o) = obs.get(&inc.primary) {
                     if !self.resume(st, o, rules, false, &mut none, now).await {
                         inc.failed_try_ms = Some(now);
@@ -167,13 +172,16 @@ impl RecoveryScheduler {
         // terminal), so it cannot be tried, nor can a resume already sent to it be judged.
         // After a whole confirmation window (a one-pass blip is not an outage) that is a
         // failed try on the backoff, so an outage that also hides the sessions still reaches
-        // the budget (N1). Nothing is sent blind: a pending resume stays pending.
+        // the budget (N1). Nothing is sent blind: a pending resume stays pending. A carried
+        // session is tried without being observed, and one out of the fleet is about to end.
         let due = inc
             .next_at_ms
             .max(st.sent.get(&inc.primary).copied().unwrap_or(i64::MIN));
         if !inc.succeeded
             && inc.next_at_ms <= now
             && !obs.contains_key(&inc.primary)
+            && !st.carried.contains_key(&inc.primary)
+            && st.present.contains(&inc.primary)
             && now.saturating_sub(due) >= confirm
         {
             inc.failed_try_ms = Some(now);
@@ -283,13 +291,22 @@ impl RecoveryScheduler {
     ) {
         let confirm = confirm_ms(rules);
         let Some(o) = obs.get(&inc.primary) else {
-            // In the fleet but not observed: wait. Gone: it ended, which is not a resume.
-            if !st.gone(&inc.primary, now, confirm) {
+            let title = &inc.title;
+            let (kind, summary) = if inc.done.contains(&inc.primary) {
+                let summary = format!("Resumed {title} after the usage limit reset");
+                (ActionKind::Resumed, summary)
+            } else if inc.left.contains(&inc.primary) {
+                let summary = format!("{title} no longer waits for its usage limit");
+                (ActionKind::Finished, summary)
+            } else if st.gone(&inc.primary, now, confirm) {
+                // It ended, which is not a resume.
+                let summary = format!("{title} hit its usage limit and has ended");
+                (ActionKind::Finished, summary)
+            } else {
+                // In the fleet but not observed: wait.
                 return;
-            }
-            let summary = format!("{} hit its usage limit and has ended", inc.title);
-            self.row(inc, ActionKind::Finished, summary, false, now)
-                .await;
+            };
+            self.row(inc, kind, summary, false, now).await;
             self.finish(inc);
             return;
         };
@@ -377,15 +394,24 @@ impl RecoveryScheduler {
         now: i64,
     ) {
         let Some(o) = obs.get(&inc.primary) else {
-            // Gone: the session ended, which is not a recovery.
-            if st.gone(&inc.primary, now, confirm_ms(rules)) {
-                if !inc.last_row.is_empty() {
-                    let summary = format!("{} ended while being recovered", inc.title);
-                    self.row(inc, ActionKind::Finished, summary, false, now)
-                        .await;
-                }
-                self.finish(inc);
+            let title = &inc.title;
+            let (kind, summary) = if inc.done.contains(&inc.primary) {
+                let summary = format!("Restarted stalled {title}; it is working again");
+                (ActionKind::Resumed, summary)
+            } else if inc.left.contains(&inc.primary) {
+                let summary = format!("{title} recovered from its stall on its own");
+                (ActionKind::Finished, summary)
+            } else if st.gone(&inc.primary, now, confirm_ms(rules)) {
+                // The session ended, which is not a recovery.
+                let summary = format!("{title} ended while being recovered");
+                (ActionKind::Finished, summary)
+            } else {
+                return;
+            };
+            if !inc.last_row.is_empty() {
+                self.row(inc, kind, summary, false, now).await;
             }
+            self.finish(inc);
             return;
         };
         let title = o.session.title.clone();

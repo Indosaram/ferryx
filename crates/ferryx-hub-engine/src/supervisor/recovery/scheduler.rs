@@ -7,8 +7,9 @@
 //! Every fault comes from typed agent events (the agent's own error/quota report, its typed
 //! event sequence for stalls and progress); screen text is never read. A session without typed
 //! provenance is observe-only: no incident, no stop, no resume text. The one exception is a pane
-//! that a live row of an earlier run still names (see [`Carried`]). Every listing is the session's
-//! whole state, so a missed event leaves nothing behind to resync.
+//! that lost its report while recovery was on it, or while its turn ran (see [`Carried`]). Every
+//! listing is the session's whole state, so a missed event leaves nothing behind to resync. A pane
+//! whose agent has left it counts as gone: what is typed there goes to a shell.
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -107,6 +108,10 @@ struct Incident {
     /// continued them. One that faults again is a member anew.
     left: HashSet<SessionRef>,
     last_row: String,
+    /// The kind and summary of the incident's row while that is live.
+    live_row: Option<(ActionKind, String)>,
+    /// Members the live row names as sent a resume that is not judged yet, for the next run.
+    awaiting: Vec<SessionRef>,
     /// Sessions sent the resume text that then showed no output at all: neither confirmed nor
     /// failed, so never counted as resumed (H3). Retried on the backoff like a failed probe.
     silent: HashSet<SessionRef>,
@@ -135,7 +140,15 @@ impl Incident {
         refs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         refs
     }
+
+    /// Whether the open incident still has `r`.
+    fn waits_for(&self, r: &SessionRef) -> bool {
+        !self.closed && self.ever.contains(r) && !self.done.contains(r) && !self.left.contains(r)
+    }
 }
+
+/// Evidence kind of a session whose resume was sent and is not judged yet.
+const RESUME_SENT: &str = "resumeSent";
 
 /// A row an earlier run left live, with its sessions this run has not seen yet.
 struct Interrupted {
@@ -143,16 +156,30 @@ struct Interrupted {
     waiting: HashSet<SessionRef>,
 }
 
-/// A pane a live row of an earlier run names and of which this run has no report of its agent:
-/// after an update the new daemon only has the screen of an idle agent. That row and the failure
-/// in the agent's own transcript are enough to resume it once; without them the owner is told,
-/// once.
+impl Interrupted {
+    /// Whether the row says that `r` was already resumed. Only a restarted stall is cancelled.
+    fn resumed(&self, r: &SessionRef) -> bool {
+        self.row.kind == ActionKind::Cancelled
+            || self
+                .row
+                .evidence
+                .iter()
+                .any(|e| e.kind == RESUME_SENT && e.id == r.as_str())
+    }
+}
+
+/// A pane that needs following although its daemon has no report of its agent: a daemon that
+/// replaced another one only has the screen, whether this hub restarted with it or runs on
+/// another computer. It is a pane a live row of an earlier run or an open incident names, or one
+/// whose turn was seen running and then failed. The failure in the agent's own transcript is
+/// enough to resume it; when that does not help the owner is told, once.
 struct Carried {
-    /// The pane's own row and card. `attempts` counts sends that failed.
+    /// The pane's own row and card. `attempts` counts resumes that failed.
     inc: Incident,
     /// When it is resumed, known since its failure was first read.
     due_ms: Option<i64>,
-    sent: bool,
+    /// When its resume was sent, until that is judged.
+    sent_ms: Option<i64>,
     /// Since when nothing says what the pane waits for.
     unclear_since: Option<i64>,
 }
@@ -209,8 +236,11 @@ struct State {
     /// Rows an earlier run left live. A fault that still stands in one of their sessions is
     /// taken up again when the session is first seen.
     interrupted: Vec<Interrupted>,
-    /// Those of their panes that have no typed report in this run.
+    /// The panes that are followed without a typed report.
     carried: HashMap<SessionRef, Carried>,
+    /// Sessions whose turn was seen running, with the fault listed when it was first seen: a
+    /// later one is that turn's failure, also when nothing reports it.
+    worked: HashMap<SessionRef, Option<String>>,
     /// When the newest closed row of an earlier run that names a session was written: a fault
     /// from before it was dealt with.
     settled: HashMap<SessionRef, i64>,
