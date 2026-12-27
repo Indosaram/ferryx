@@ -43,9 +43,6 @@ pub const SUPERVISOR_FENCE_UNAVAILABLE: &str = "SUPERVISOR_FENCE_UNAVAILABLE";
 /// Agent launch unavailable refusal code.
 pub const AGENT_LAUNCH_UNAVAILABLE: &str = "AGENT_LAUNCH_UNAVAILABLE";
 
-/// Request-id prefix of a lane oversight reminder or interrupt.
-pub const LANE_OVERSIGHT_REQUEST_PREFIX: &str = "lane-oversight-";
-
 /// Refusal codes that prove nothing was typed: each is decided before the first byte is
 /// written. Only these release a dispatch; any other failure code may follow a write.
 pub const PRE_WRITE_REFUSALS: &[&str] = &[
