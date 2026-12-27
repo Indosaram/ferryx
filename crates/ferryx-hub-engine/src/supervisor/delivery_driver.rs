@@ -146,6 +146,30 @@ pub async fn retry(
     Ok(changed)
 }
 
+/// The lane whose admitted worktree `lane_key` works in: itself, or for a delivery repair the
+/// repaired goal's lane, followed back to the first. The relation is the admission the hub
+/// recorded for the repair ([`Driver::submit_repair`]) naming a stored delivery, so neither a
+/// shared path nor anything a worker writes can claim it.
+pub(crate) async fn tree_lane(pool: &SqlitePool, lane_key: &str) -> Result<String, sqlx::Error> {
+    let mut lane = lane_key.to_owned();
+    while let Some(repaired) = sqlx::query_scalar::<_, String>(
+        "SELECT source.lane_key FROM supervisor_goals repair
+           JOIN supervisor_requests r ON r.id =
+                (SELECT MIN(id) FROM supervisor_requests WHERE goal_id = repair.goal_id)
+           JOIN supervisor_deliveries d
+                ON instr(r.source_message_id, 'system:delivery:' || d.goal_id || ':') = 1
+           JOIN supervisor_goals source ON source.goal_id = d.goal_id
+          WHERE repair.lane_key = ? AND r.source_adapter = 'system'",
+    )
+    .bind(&lane)
+    .fetch_optional(pool)
+    .await?
+    {
+        lane = repaired;
+    }
+    Ok(lane)
+}
+
 /// The commit that reached the target, stored before the row is moved to `delivered`.
 async fn record_merged(
     pool: &SqlitePool,

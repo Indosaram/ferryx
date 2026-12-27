@@ -13,6 +13,8 @@ use super::completion::{close_claims, git, ASSESS_COMPLETE, HOST};
 use super::finish::{commit, verify_after_review, PassingReviewer, Split};
 use ferryx_hub::agent_control::{FixedLauncher, RecordingControl};
 use ferryx_hub::error::Result;
+use ferryx_hub::goals::contract::contract_of;
+use ferryx_hub::goals::evidence::{unpinned_verifiers, VERIFIER_UNPINNED};
 use ferryx_hub::supervisor::autonomy_rules::{set_rule, Action, Decision};
 use ferryx_hub::supervisor::completion::Verification;
 use ferryx_hub::supervisor::delivery_driver::{approve, decline, retry, Driver};
@@ -441,6 +443,53 @@ impl AgentHost for BrokenHost {
     async fn close(&self, _: &str) -> Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn a_repair_goal_checks_the_admitted_script_of_the_goal_it_repairs() {
+    let split = Split::new("a.txt").await;
+    commit(&split.repo, "check.sh", "test -f a.txt\n");
+    let goal = split.admit("scripted", "check.sh exits 0").await;
+    let tree = split.tree_of(&goal).await;
+    commit(&tree, "a.txt", "goal\n");
+    rule(&split, Action::Merge, Decision::Allow).await;
+    queue(&split, &goal, Mode::Local).await;
+    commit(&split.repo, "a.txt", "owner\n");
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+    let repair_id = row(&split, &goal).await.repair_goal_id.unwrap();
+    // The worker rewrites the script; only the admitted one passes.
+    commit(&tree, "check.sh", "exit 1\n");
+
+    split.settle(&repair_id, "run-repair").await;
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(3);
+    let verdict = split
+        .driver(&answers, host)
+        .verify(&repair_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(verdict, Verification::Claimed { .. }),
+        "{verdict:?}"
+    );
+
+    // The same folder alone gives a lane no admitted revision.
+    let other = split.admit("unrelated", "check.sh exits 0").await;
+    let lane = goal_of(&split.pool, &other).await.unwrap().unwrap().lane_key;
+    sqlx::query("UPDATE lanes SET cwd = ? WHERE key = ?")
+        .bind(tree.to_string_lossy().into_owned())
+        .bind(&lane)
+        .execute(&split.pool)
+        .await
+        .unwrap();
+    let contract = contract_of(&split.pool, &lane).await.unwrap().unwrap();
+    let unpinned = unpinned_verifiers(&split.pool, &lane, None, &contract.requirements)
+        .await
+        .unwrap();
+    assert!(
+        unpinned.len() == 1 && unpinned[0].starts_with(VERIFIER_UNPINNED),
+        "{unpinned:?}"
+    );
 }
 
 /// Runs the repair goal through the run queue until no harness is left to try.

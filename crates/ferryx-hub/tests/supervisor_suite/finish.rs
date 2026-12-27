@@ -259,6 +259,11 @@ impl Split {
 
     /// The parent's queued run settled and is about to be graded.
     pub(super) async fn settle_parent(&self, run_id: &str) {
+        self.settle(&self.parent, run_id).await;
+    }
+
+    /// The goal's queued run settled and is about to be graded.
+    pub(super) async fn settle(&self, goal_id: &str, run_id: &str) {
         sqlx::query(
             "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, fap_thread,
                     state, created_at, ended_at)
@@ -266,14 +271,14 @@ impl Split {
                FROM supervisor_goal_runs WHERE goal_id = ?2",
         )
         .bind(run_id)
-        .bind(&self.parent)
+        .bind(goal_id)
         .bind(ferryx_hub::storage::now_rfc3339())
         .execute(&self.pool)
         .await
         .unwrap();
         let response = "Result: done\nChanges: committed\nChecks run: all\nChecks not run: none\nHandoff: none";
         sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES('run_response:' || ?, ?)")
-            .bind(&self.parent)
+            .bind(goal_id)
             .bind(response)
             .execute(&self.pool)
             .await
@@ -284,12 +289,12 @@ impl Split {
               WHERE goal_id = ? AND state = 'ready'",
         )
         .bind(run_id)
-        .bind(&self.parent)
+        .bind(goal_id)
         .execute(&self.pool)
         .await
         .unwrap();
         sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
-            .bind(&self.parent)
+            .bind(goal_id)
             .execute(&self.pool)
             .await
             .unwrap();
