@@ -1863,7 +1863,10 @@ async fn daemon_delta_emits_turn_duration_stale_ack_preserves_push_and_legacy_fo
     let (read_half, mut write_half) = stream_client.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
-    let mut sub_json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    let mut sub_json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents {
+        client_capabilities: Vec::new(),
+    })
+    .unwrap();
     sub_json.push('\n');
     write_half.write_all(sub_json.as_bytes()).await.unwrap();
     reader.read_line(&mut line).await.unwrap();

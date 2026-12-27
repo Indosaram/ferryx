@@ -115,6 +115,8 @@ const SYNC_ERROR_TEXT: Record<string, string> = {
   SYNC_LOCAL_STORAGE: "Sync data on this device couldn't be read or written.",
   SYNC_LOCK_HELD: "Another Ferryx process is currently syncing this device.",
   BROWSER_SYNC_PAUSED_OLD_APP: "Sync is paused while an older Ferryx app is open.",
+  DAEMON_UPGRADE_REQUIRED: "Update the Ferryx daemon to use unified machine removal.",
+  VAULT_PRESENCE_DENIED: "Confirmation was cancelled or timed out.",
 };
 
 /** Plain words for a sync error code, or the code itself when it has none. */
@@ -210,8 +212,14 @@ export function getBrowserSyncStatus(): Promise<BrowserSyncStatus> {
 export function getBrowserSyncDevices(): Promise<BrowserSyncMeta> {
   return invoke<BrowserSyncMeta>("cmd_browser_sync_devices");
 }
-export function enableBrowserSync(deviceName: string): Promise<BrowserSyncEnableOutcome> {
-  return invoke<BrowserSyncEnableOutcome>("cmd_browser_sync_enable", { deviceName });
+export function enableBrowserSync(
+  deviceName: string,
+  adoptDifferentAccount?: boolean,
+): Promise<BrowserSyncEnableOutcome> {
+  return invoke<BrowserSyncEnableOutcome>("cmd_browser_sync_enable", {
+    deviceName,
+    ...(adoptDifferentAccount ? { adoptDifferentAccount: true } : {}),
+  });
 }
 export function disableBrowserSync(deleteServerData: boolean): Promise<void> {
   return invoke<void>("cmd_browser_sync_disable", { deleteServerData });

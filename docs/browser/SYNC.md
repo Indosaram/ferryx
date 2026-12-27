@@ -21,7 +21,7 @@ private tabs, cookies, site data, and extensions never sync.
 | Account service client, vault broker, key slot | `crates/ferryx-browser-host/src/browser/sync/transport.rs` |
 | Sealed key copies between vault devices | `crates/ferryx-vault/src/browser_sync_keys.rs` (owner methods `browser_sync.seal_key` / `browser_sync.unseal_key`) |
 | Server routes, long-poll, and storage | `crates/ferryx-account/src/browser_sync.rs`, schema v5 in `crates/ferryx-account/src/store_sqlite/schema.rs` |
-| Desktop Tauri bridge | `crates/ferryx-browser-desktop/src/ipc_browser_registry.rs`, `crates/ferryx-browser-desktop/src/ipc_browser_sync.rs` |
+| Desktop Tauri bridge | `src-tauri/src/ipc/browser_registry.rs`, `crates/ferryx-browser-desktop/src/ipc_browser_sync.rs` |
 | UI registry model, sync bridge, Settings > Browser > Sync | `ui/src/lib/browserRegistryModel.ts`, `ui/src/lib/browserRegistry.ts`, `ui/src/lib/browserSync.ts`, `ui/src/components/settings/BrowserSyncGroup.tsx` |
 
 ## What syncs

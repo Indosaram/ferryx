@@ -481,9 +481,10 @@ describe("browserStore shared registry integration", () => {
 
   describe("remote close archiving, live/asleep tab instances, private tabs, and device-only persistence", () => {
     it("archives tabs closed on another machine as 'Closed on <machine>', keys tabs by tabId with liveBrowserId, hydrates agentTabs, and preserves private tabs in memory only", () => {
+      const applyMock = vi.fn().mockResolvedValue({ revision: 10, applied: 1 });
       const store = createBrowserStore({ storage, now: () => 10_000 });
       store.attachRegistry({
-        apply: vi.fn(),
+        apply: applyMock,
         localDeviceId: "dev-laptop",
         getDeviceNames: () => ({ "dev-laptop": "MacBook", "dev-desktop": "Mac Studio" }),
       });
@@ -865,6 +866,55 @@ describe("browserStore shared registry integration", () => {
 
       stop();
       expect(areBrowserProfilesRegistryBacked()).toBe(false);
+    });
+
+    it("promotes a device-local agent tab into a shared tab via keepAgentTab", async () => {
+      const applyMock = vi.fn().mockResolvedValue({ revision: 4, applied: 1 });
+      const store = createBrowserStore({ storage, now: () => 20_000 });
+      store.attachRegistry({
+        apply: applyMock,
+        localDeviceId: "dev-laptop",
+      });
+      store.hydrateFromRegistrySnapshot(
+        makeSnapshot({
+          revision: 3,
+          agentTabs: [
+            {
+              tabId: "agent-tab-keep",
+              browserId: "headless-42",
+              owner: "headless",
+              state: "live",
+              isAgentTab: true,
+              url: "https://agent-keep.example/",
+              title: "Agent Keep",
+              updatedAt: 19_000,
+            },
+          ],
+        }),
+      );
+      expect(selectAgentTabs(store.getState())).toHaveLength(1);
+
+      const kept = store.keepAgentTab("agent-tab-keep");
+      expect(kept.ok).toBe(true);
+      if (kept.ok) {
+        expect(selectAgentTabs(store.getState())).toHaveLength(0);
+        expect(store.getState().tabs[kept.value.browserId]).toMatchObject({
+          url: "https://agent-keep.example/",
+          title: "Agent Keep",
+          liveBrowserId: "headless-42",
+        });
+        await store.flushRegistryOps();
+        expect(applyMock).toHaveBeenCalledWith(
+          expect.arrayContaining([
+            expect.objectContaining({
+              op: "keepAgentTab",
+              tabId: "agent-tab-keep",
+              newTabId: kept.value.browserId,
+            }),
+          ]),
+          expect.any(Number),
+        );
+      }
     });
   });
 });

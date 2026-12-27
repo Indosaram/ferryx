@@ -3243,6 +3243,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_browser_reload,
         cmd_browser_set_bounds,
         cmd_browser_set_visible,
+        cmd_browser_get_scroll,
+        cmd_browser_set_scroll,
         cmd_browser_set_zoom,
         cmd_browser_set_appearance,
         cmd_browser_focus,

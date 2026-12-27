@@ -21,6 +21,7 @@ import {
   selectFocusedBrowserId,
   selectSpaceList,
   useBrowserStore,
+  type BrowserAgentTab,
   type BrowserStore,
 } from "../../../state/browserStore";
 import type { BrowserSyncStatus } from "../../../lib/browserSync";
@@ -92,6 +93,10 @@ export type MahoBrowserSidebarProps = {
   onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
   /** Extension hook for synced-tab context-menu actions (Todo 14 & Todo 15). */
   syncedTabActions?: SyncedTabActions;
+  /** Opens/focuses an agent-opened tab without promoting it into shared tabs. */
+  onSelectAgentTab?: (agentTab: BrowserAgentTab) => void;
+  /** Promotes a device-local agent tab into a shared tab in the active Space. */
+  onKeepAgentTab?: (agentTab: BrowserAgentTab) => void;
 };
 
 export function MahoBrowserSidebar({
@@ -125,6 +130,8 @@ export function MahoBrowserSidebar({
   remoteLiveTabsByTabId,
   onViewLiveOnMachine,
   syncedTabActions,
+  onSelectAgentTab,
+  onKeepAgentTab,
 }: MahoBrowserSidebarProps) {
   const [creatingSpace, setCreatingSpace] = useState(false);
   const state = useBrowserStore((snapshot) => snapshot, store);
@@ -219,14 +226,36 @@ export function MahoBrowserSidebar({
                   {agentTabs.map((agentTab) => {
                     const label = agentTab.title?.trim() || (agentTab.url ? displayHost(agentTab.url) : agentTab.tabId);
                     return (
-                      <li key={agentTab.tabId}>
+                      <li key={agentTab.tabId} className="flex items-center gap-1">
                         <button
                           type="button"
-                          className="maho-agent-tabs__item"
+                          className="maho-agent-tabs__item min-w-0 flex-1"
                           title={agentTab.url ?? label}
-                          onClick={() => onActivateTab?.(agentTab.browserId)}
+                          onClick={() => {
+                            if (onSelectAgentTab) {
+                              onSelectAgentTab(agentTab);
+                            } else if (store.getState().tabs[agentTab.browserId]) {
+                              onActivateTab?.(agentTab.browserId);
+                            }
+                          }}
                         >
                           <span className="truncate">{label}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="maho-agent-tab-keep"
+                          aria-label={`Keep ${label}`}
+                          className="shrink-0 rounded px-1.5 py-0.5 text-[11px] opacity-80 hover:opacity-100"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (onKeepAgentTab) {
+                              onKeepAgentTab(agentTab);
+                            } else {
+                              store.keepAgentTab(agentTab.tabId, space.id);
+                            }
+                          }}
+                        >
+                          Keep
                         </button>
                       </li>
                     );

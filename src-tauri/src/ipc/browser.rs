@@ -303,6 +303,37 @@ pub async fn cmd_browser_set_appearance<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+pub async fn cmd_browser_get_scroll<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<ferryx_browser_desktop::ipc_browser::BrowserScrollState, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_get_scroll(app, manager, browser_id).await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_set_scroll<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    x: f64,
+    y: f64,
+    expected_url: Option<String>,
+) -> Result<bool, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_set_scroll(
+        app,
+        manager,
+        browser_id,
+        x,
+        y,
+        expected_url,
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn cmd_browser_set_zoom<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, Arc<BrowserManager>>,

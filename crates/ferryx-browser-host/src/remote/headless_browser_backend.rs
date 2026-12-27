@@ -204,6 +204,10 @@ pub struct OpenHeadlessTabRequest {
     /// Chromium profile, so opening them headlessly uses the Chromium profile and reports
     /// `LoginState::Separate`.
     pub origin_engine: Option<BrowserEngine>,
+    /// True when opened by an agent (local CLI/MCP or `/api/v1/browser/agent`) without an
+    /// existing shared `tab_id`: records a device-local `is_agent_tab: true` instance in
+    /// `registry.sqlite` so it appears in the machine's `"Agents"` group until the owner keeps it.
+    pub is_agent_tab: bool,
 }
 
 /// Metadata returned when opening a headless tab in a profile.
@@ -1152,6 +1156,7 @@ impl HeadlessBrowserBackend {
                     profile_id: None,
                     tab_id: None,
                     origin_engine: None,
+                    is_agent_tab: false,
                 },
                 awake,
                 BrowserSecurityContext::Remote,
@@ -1182,6 +1187,7 @@ impl HeadlessBrowserBackend {
                     profile_id: None,
                     tab_id: None,
                     origin_engine: None,
+                    is_agent_tab: false,
                 },
                 awake,
                 context,
@@ -1319,6 +1325,15 @@ impl HeadlessBrowserBackend {
             .unwrap_or(state);
         let tab = state.webview_label.clone();
 
+        // Agent-opened tabs without a shared `tab_id` register a device-local `is_agent_tab: true`
+        // instance keyed by their `browser_id` so they appear in the machine's "Agents" group and
+        // clean up automatically when closed.
+        let is_agent_instance = request.is_agent_tab && request.tab_id.is_none();
+        let registry_tab_id = request
+            .tab_id
+            .clone()
+            .or_else(|| is_agent_instance.then(|| state.browser_id.clone()));
+
         // Registered before the engine opens it, so events from its first load are routed.
         self.shared.tabs.lock().insert(
             tab.clone(),
@@ -1326,7 +1341,7 @@ impl HeadlessBrowserBackend {
                 browser_id: state.browser_id.clone(),
                 profile_id: requested_profile_id.clone(),
                 engine_profile_key: engine_profile_key.clone(),
-                registry_tab_id: request.tab_id.clone(),
+                registry_tab_id: registry_tab_id.clone(),
                 login_state,
                 _awake: None,
             },
@@ -1421,23 +1436,28 @@ impl HeadlessBrowserBackend {
             open._awake = awake.map(ActivityLease::attach);
         }
 
-        // Track device-local live instance in `registry.sqlite` when linked to a registry tab.
-        if let Some(tid) = request.tab_id {
-            let registry = self.shared.registry.lock().clone();
-            if let Some(registry) = registry.filter(|r| r.is_open()) {
-                let _ = registry
-                    .upsert_instance(TabInstance {
-                        tab_id: tid,
-                        browser_id: state.browser_id.clone(),
-                        owner: InstanceOwner::Headless,
-                        state: InstanceState::Live,
-                        is_agent_tab: false,
-                        profile_id: Some(requested_profile_id.clone()),
-                        url: Some(state.url.clone()),
-                        title: state.title.clone(),
-                        updated_at: 0,
-                    })
-                    .await;
+        // Track device-local live instance in `registry.sqlite` for shared tabs and agent-opened
+        // tabs (`is_agent_tab: true`). Private profiles are never persisted.
+        if let Some(tid) = registry_tab_id {
+            if !BrowserProfileId::from_id(&requested_profile_id)
+                .is_some_and(|profile| profile.is_private())
+            {
+                let registry = self.shared.registry.lock().clone();
+                if let Some(registry) = registry.filter(|r| r.is_open()) {
+                    let _ = registry
+                        .upsert_instance(TabInstance {
+                            tab_id: tid,
+                            browser_id: state.browser_id.clone(),
+                            owner: InstanceOwner::Headless,
+                            state: InstanceState::Live,
+                            is_agent_tab: is_agent_instance,
+                            profile_id: Some(requested_profile_id.clone()),
+                            url: Some(state.url.clone()),
+                            title: state.title.clone(),
+                            updated_at: 0,
+                        })
+                        .await;
+                }
             }
         }
 

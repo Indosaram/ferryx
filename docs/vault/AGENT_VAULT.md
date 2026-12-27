@@ -170,7 +170,7 @@ Dispatched through `VaultOwnerV1`:
 `approvals.list`, `approvals.decide`, `item.add`, `item.update`, `item.delete`, `reveal`,
 `import`, `policy.apply`, `policy.show`, `revoke`, `audit.tail`, `audit.verify`, `audit.stats`.
 
-Additional daemon-side owner methods in `src-tauri/src/vault/owner_ipc.rs`:
+Additional daemon-side owner methods in `crates/ferryx-vault/src/owner_ipc.rs`:
 
 - **MCP registration (no presence prompt):** `mcp.list`, `mcp.set`, `mcp.install_detected`.
 - **Sync, policy sync, and conflict resolution:** `status`, `sync.status`, `sync.now`,

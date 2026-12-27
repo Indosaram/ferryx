@@ -34,9 +34,15 @@ pub async fn cmd_browser_sync_devices<R: tauri::Runtime>(
 pub async fn cmd_browser_sync_enable<R: tauri::Runtime>(
     app: AppHandle<R>,
     device_name: String,
+    adopt_different_account: Option<bool>,
 ) -> Result<EnableOutcome, IpcError> {
     crate::browser::desktop_hooks::ensure_installed();
-    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_enable(app, device_name).await
+    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_enable(
+        app,
+        device_name,
+        adopt_different_account,
+    )
+    .await
 }
 
 #[tauri::command]

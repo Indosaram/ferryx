@@ -335,10 +335,10 @@ pub fn reset_key(ctx: &SyncContext) -> Result<String, SyncError> {
 
     // Pre-rotation revocation fence: before `put_key` atomically wipes all server records,
     // adopt any peer key rotation and pull/apply peer vault revocations under the old key
-    // (failing closed on pull errors so revocations are never discarded).
+    // (failing closed on pull or key-adoption errors so revocations are never discarded).
     if let Some(shared) = &ctx.shared {
         if meta.key_id.is_some() && meta.key_id.as_deref() != Some(config.key_id.as_str()) {
-            let _ = follow_key_change(ctx);
+            let _ = follow_key_change(ctx)?;
         }
         let old_key = ctx
             .key_slot

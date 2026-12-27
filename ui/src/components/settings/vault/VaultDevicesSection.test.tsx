@@ -70,23 +70,46 @@ describe("VaultDevicesSection", () => {
   afterEach(cleanup);
 
   it("shows the unified confirmation warning and names the items to rotate when a device is removed", async () => {
-    vault.removeVaultDevice.mockResolvedValue({
+    vault.removeSyncedMachine.mockResolvedValue({
+      targetDeviceId: laptop.deviceId,
+      step: "done",
+      locallyRevoked: true,
+      rotationPending: false,
+      recoverySecretChanged: true,
+      confirmText: REMOVE_MACHINE_CONFIRM_TEXT,
       rotatedItems: [
-        { id: "item-1", title: "OpenAI" },
-        { id: "item-2", title: "Stripe" },
+        ["item-1", "OpenAI"],
+        ["item-2", "Stripe"],
       ],
+      revokedPrincipals: [],
     });
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-device-remove"));
     expect(screen.getByTestId("vault-device-remove-confirm-text")).toHaveTextContent(
       REMOVE_MACHINE_CONFIRM_TEXT,
     );
-    expect(vault.removeVaultDevice).not.toHaveBeenCalled();
+    expect(vault.removeSyncedMachine).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));
     const note = await screen.findByTestId("vault-device-note");
     expect(note).toHaveTextContent("Rotate 2 item(s)");
     expect(note).toHaveTextContent("OpenAI, Stripe");
+  });
+
+  it("falls back to legacy removeVaultDevice when daemon returns DAEMON_UPGRADE_REQUIRED", async () => {
+    vault.removeSyncedMachine.mockRejectedValueOnce({
+      code: "DAEMON_UPGRADE_REQUIRED",
+      message: "upgrade required",
+    });
+    vault.removeVaultDevice.mockResolvedValueOnce({
+      rotatedItems: [{ id: "item-1", title: "OpenAI" }],
+    });
+    render(<VaultDevicesSection />);
+    fireEvent.click(await screen.findByTestId("vault-device-remove"));
+    fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));
+    const note = await screen.findByTestId("vault-device-note");
+    expect(vault.removeVaultDevice).toHaveBeenCalledWith(laptop.deviceId);
+    expect(note).toHaveTextContent("OpenAI");
   });
 
   it("says plainly that removal stops future decryption when nothing needs rotating", async () => {
@@ -106,7 +129,7 @@ describe("VaultDevicesSection", () => {
   });
 
   it("reports a removal failure by its structured code", async () => {
-    vault.removeVaultDevice.mockRejectedValue({ code: "BROKER_BUSY", message: "another broker owns the lock" });
+    vault.removeSyncedMachine.mockRejectedValue({ code: "BROKER_BUSY", message: "another broker owns the lock" });
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-device-remove"));
     fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));

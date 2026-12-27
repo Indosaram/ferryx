@@ -13,6 +13,7 @@ import {
   getSyncedDeviceTabs,
   onBrowserSyncChanged,
   recoverBrowserSync,
+  removeBrowserSyncDevice,
   resetBrowserSyncKey,
   syncBrowserNow,
   type BrowserSyncDevice,
@@ -135,7 +136,7 @@ export function BrowserSyncGroup() {
   };
 
   const description =
-    "Bookmarks, history, open Spaces and tabs, and browser settings sync end-to-end encrypted: the server stores only ciphertext. Saved passwords sync through the vault's own device sync (Passwords > Devices). Cookies and extensions stay on each device.";
+    "Profiles, Spaces, folders, shared tabs, bookmarks, history, and browser settings sync end-to-end encrypted: the server stores only ciphertext. Saved passwords and agent secrets sync through the vault's paired-host sync and encrypted account mailbox (Settings > Vault > Devices). Cookies and extensions stay on each device.";
 
   return (
     <SettingsGroup title="Sync" description={description}>
@@ -180,15 +181,35 @@ export function BrowserSyncGroup() {
           <p className="mb-2 text-[13px] text-muted-foreground">
             {browserSyncErrorText("SYNC_ACCOUNT_CHANGED")}
           </p>
-          <Button
-            size="sm"
-            variant="outline"
-            data-testid="sync-disconnect-account"
-            disabled={busy}
-            onClick={() => run(() => disableBrowserSync(false))}
-          >
-            Turn off sync for previous account
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              data-testid="sync-adopt-account"
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  const outcome = await enableBrowserSync(
+                    deviceName.trim() || status.deviceName || "This device",
+                    true,
+                  );
+                  if (outcome.outcome === "created" && outcome.recoverySecret) {
+                    setShownSecret(outcome.recoverySecret);
+                  }
+                })
+              }
+            >
+              Switch sync to this account
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="sync-disconnect-account"
+              disabled={busy}
+              onClick={() => run(() => disableBrowserSync(false))}
+            >
+              Turn off sync for previous account
+            </Button>
+          </div>
         </div>
       ) : !status.enabled && status.state === "needsKey" ? (
         <div data-testid="sync-needs-key" className="mb-4 rounded-md border border-border p-3">
@@ -235,18 +256,34 @@ export function BrowserSyncGroup() {
         </SettingRow>
       ) : (
         <>
+          {status.state === "pausedOldApp" || status.pausedByOldApp ? (
+            <div
+              role="status"
+              data-testid="sync-paused-old-app"
+              className="mb-4 rounded-md border border-border bg-panel p-3 text-[13px] text-foreground"
+            >
+              <p>{browserSyncErrorText("BROWSER_SYNC_PAUSED_OLD_APP")}</p>
+            </div>
+          ) : null}
+
           <SettingRow
-            title={`Syncing as ${status.deviceName || "this device"}`}
+            title={
+              status.state === "pausedOldApp" || status.pausedByOldApp
+                ? `Sync paused for ${status.deviceName || "this device"}`
+                : `Syncing as ${status.deviceName || "this device"}`
+            }
             description={
-              status.lastError
-                ? browserSyncErrorText(status.lastError.code)
-                : `Last synced: ${formatTime(status.lastSyncAt)}`
+              status.state === "pausedOldApp" || status.pausedByOldApp
+                ? browserSyncErrorText("BROWSER_SYNC_PAUSED_OLD_APP")
+                : status.lastError
+                  ? browserSyncErrorText(status.lastError.code)
+                  : `Last synced: ${formatTime(status.lastSyncAt)}`
             }
           >
             <Button
               data-testid="sync-now"
               variant="outline"
-              disabled={busy || !status.hasKey}
+              disabled={busy || !status.hasKey || status.state === "pausedOldApp" || Boolean(status.pausedByOldApp)}
               onClick={() => run(async () => void (await syncBrowserNow()))}
             >
               <RefreshCw className="mr-1 size-3.5" /> Sync now
@@ -342,18 +379,29 @@ export function BrowserSyncGroup() {
                               disabled={busy}
                               onClick={() =>
                                 run(async () => {
-                                  const outcome = await removeSyncedMachine(device.deviceId);
-                                  setPendingRemoveDevice(null);
-                                  if (outcome.rotationPending) {
-                                    setRemovalNotice(
-                                      `Removed ${device.name} locally from browser sync and vault. Sync key rotation is still pending and will finish automatically when the account service is reachable; your recovery secret will change once rotation finishes.`,
-                                    );
-                                  } else if (outcome.recoverySecretChanged) {
-                                    setRemovalNotice(
-                                      `Removed ${device.name} from browser sync and vault. Your account sync key rotated and your recovery secret changed — view and save the new recovery secret below.`,
-                                    );
-                                  } else {
-                                    setRemovalNotice(`Removed ${device.name} from browser sync and vault.`);
+                                  try {
+                                    const outcome = await removeSyncedMachine(device.deviceId);
+                                    setPendingRemoveDevice(null);
+                                    if (outcome.rotationPending) {
+                                      setRemovalNotice(
+                                        `Removed ${device.name} locally from browser sync and vault. Sync key rotation is still pending and will finish automatically when the account service is reachable; your recovery secret will change once rotation finishes.`,
+                                      );
+                                    } else if (outcome.recoverySecretChanged) {
+                                      setRemovalNotice(
+                                        `Removed ${device.name} from browser sync and vault. Your account sync key rotated and your recovery secret changed — view and save the new recovery secret below.`,
+                                      );
+                                    } else {
+                                      setRemovalNotice(`Removed ${device.name} from browser sync and vault.`);
+                                    }
+                                  } catch (failure: unknown) {
+                                    const code = extractBrowserErrorCode(failure);
+                                    if (code === "DAEMON_UPGRADE_REQUIRED") {
+                                      await removeBrowserSyncDevice(device.deviceId);
+                                      setPendingRemoveDevice(null);
+                                      setRemovalNotice(`Removed ${device.name} from browser sync.`);
+                                      return;
+                                    }
+                                    throw failure;
                                   }
                                 })
                               }

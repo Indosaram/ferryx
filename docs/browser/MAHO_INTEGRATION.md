@@ -146,8 +146,8 @@ Linux has no Chromium engine yet.
 ## Remote browser concurrency limits
 
 Remote browser driver leases are scoped per tab rather than one global lease per machine
-(`crates/ferryx-browser/src/browser/remote_driver.rs`, `src-tauri/src/remote/browser_admission.rs`,
-`src-tauri/src/browser/remote_service.rs`):
+(`crates/ferryx-browser/src/browser/remote_driver.rs`, `crates/ferryx-browser-host/src/remote/browser_admission.rs`,
+`crates/ferryx-browser-host/src/browser/remote_service.rs`):
 
 | Limit | Constant | Value |
 | --- | --- | --- |

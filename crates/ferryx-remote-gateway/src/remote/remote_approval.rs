@@ -537,13 +537,14 @@ impl Default for ServiceInner {
 
 /// Coordinates target-side pending remote approvals, verification, browser approval hook, and
 /// approving-side offer aggregation & signing.
+#[derive(Clone)]
 pub struct RemoteApprovalService {
-    inner: Mutex<ServiceInner>,
-    vault: RwLock<Option<Arc<VaultBrokerSlot>>>,
-    machine_events: RwLock<Option<Arc<MachineEvents>>>,
-    paired_hosts: RwLock<Option<PairedHostService>>,
-    desktop_event_sink: RwLock<Option<RemoteApprovalEventSink>>,
-    device_verifier: RwLock<Option<Arc<dyn VaultDeviceVerifier>>>,
+    inner: Arc<Mutex<ServiceInner>>,
+    vault: Arc<RwLock<Option<Arc<VaultBrokerSlot>>>>,
+    machine_events: Arc<RwLock<Option<Arc<MachineEvents>>>>,
+    paired_hosts: Arc<RwLock<Option<PairedHostService>>>,
+    desktop_event_sink: Arc<RwLock<Option<RemoteApprovalEventSink>>>,
+    device_verifier: Arc<RwLock<Option<Arc<dyn VaultDeviceVerifier>>>>,
     offered_tx: broadcast::Sender<RemoteApprovalOffer>,
     resolved_tx: broadcast::Sender<RemoteApprovalResolvedEvent>,
 }
@@ -560,12 +561,12 @@ impl RemoteApprovalService {
         let (offered_tx, _) = broadcast::channel(64);
         let (resolved_tx, _) = broadcast::channel(64);
         Self {
-            inner: Mutex::new(ServiceInner::default()),
-            vault: RwLock::new(None),
-            machine_events: RwLock::new(None),
-            paired_hosts: RwLock::new(None),
-            desktop_event_sink: RwLock::new(None),
-            device_verifier: RwLock::new(None),
+            inner: Arc::new(Mutex::new(ServiceInner::default())),
+            vault: Arc::new(RwLock::new(None)),
+            machine_events: Arc::new(RwLock::new(None)),
+            paired_hosts: Arc::new(RwLock::new(None)),
+            desktop_event_sink: Arc::new(RwLock::new(None)),
+            device_verifier: Arc::new(RwLock::new(None)),
             offered_tx,
             resolved_tx,
         }
@@ -1352,219 +1353,237 @@ impl RemoteApprovalService {
             }
         };
 
-        let finish_decided = |this: &Self| {
-            let mut inner = this.inner.lock();
-            inner.in_flight.remove(&envelope.approval_id);
-            inner.decided.insert(
-                envelope.approval_id,
-                DecidedEntry {
-                    winner_signer_device_id: envelope.signer_device_id.clone(),
-                    winner_nonce: envelope_nonce,
-                    decision: envelope.decision,
-                    decided_at: now,
-                },
-            );
-        };
-        let restore_pending_with_fresh_nonce = |this: &Self, mut restored: PendingEntry| {
-            let current_now = this.now_secs();
-            let mut inner = this.inner.lock();
-            inner.in_flight.remove(&envelope.approval_id);
-            if current_now < restored.expires_at {
-                let fresh_nonce = random_nonce_32();
-                restored.nonce = fresh_nonce;
-                restored.offer.nonce_b64 = BASE64.encode(fresh_nonce);
-                inner.pending.insert(envelope.approval_id, restored);
-            }
-        };
-
-        // 11. Resolve against the underlying broker or browser waiter.
-        let presence_method = match &entry.kind {
-            PendingBackend::Vault { principal, item_id } => {
-                let principal = principal.clone();
-                let item_id = item_id.clone();
-                let Some(live_broker) = broker.clone() else {
-                    restore_pending_with_fresh_nonce(self, entry);
-                    let err = RemoteApprovalError::BrokerUnavailable;
-                    self.audit_refusal(
-                        Some(envelope.approval_id),
-                        Some(RemoteApprovalKind::Vault),
-                        err.code(),
-                        Some(&envelope.signer_device_id),
-                        Some(&target_device_id),
-                    )
-                    .await;
-                    return Err(err);
+        // 11. Resolve against the underlying broker or browser waiter inside a detached spawned
+        //     task so HTTP client disconnect or handler timeout CANNOT cancel the future mid-call
+        //     and permanently strand `envelope.approval_id` in `inner.in_flight`.
+        let service = self.clone();
+        let envelope_owned = envelope.clone();
+        let target_device_id_owned = target_device_id.clone();
+        let broker_owned = broker.clone();
+        let resolution = tokio::spawn(ferryx_foundation::task::boxed(async move {
+            let finish_decided = |this: &RemoteApprovalService| {
+                let mut inner = this.inner.lock();
+                inner.in_flight.remove(&envelope_owned.approval_id);
+                inner.decided.insert(
+                    envelope_owned.approval_id,
+                    DecidedEntry {
+                        winner_signer_device_id: envelope_owned.signer_device_id.clone(),
+                        winner_nonce: envelope_nonce,
+                        decision: envelope_owned.decision,
+                        decided_at: now,
+                    },
+                );
+            };
+            let restore_pending_with_fresh_nonce =
+                |this: &RemoteApprovalService, mut restored: PendingEntry| {
+                    let current_now = this.now_secs();
+                    let mut inner = this.inner.lock();
+                    inner.in_flight.remove(&envelope_owned.approval_id);
+                    if current_now < restored.expires_at {
+                        let fresh_nonce = random_nonce_32();
+                        restored.nonce = fresh_nonce;
+                        restored.offer.nonce_b64 = BASE64.encode(fresh_nonce);
+                        inner.pending.insert(envelope_owned.approval_id, restored);
+                    }
                 };
-                match envelope.decision {
-                    RemoteApprovalDecisionKind::Approve => {
-                        let att = envelope
-                            .vault_attestation
-                            .clone()
-                            .expect("vault_attestation verified above");
-                        let approval_id = envelope.approval_id;
-                        let broker_call = Arc::clone(&live_broker);
-                        let runtime = tokio::runtime::Handle::current();
-                        let join_res = ferryx_foundation::task::spawn_blocking(move || {
-                            runtime.block_on(async move {
-                                broker_call
-                                    .owner_decide_attested(approval_id, stored_digest, &att)
-                                    .await
-                            })
-                        })
-                        .await;
-                        let res = match join_res {
-                            Ok(inner_res) => inner_res,
-                            Err(_) => {
-                                restore_pending_with_fresh_nonce(self, entry);
-                                return Err(RemoteApprovalError::BrokerUnavailable);
-                            }
-                        };
-                        if let Err(broker_err) = res {
-                            let mapped = map_broker_decide_error(&broker_err);
-                            if matches!(
-                                mapped,
-                                RemoteApprovalError::InvalidTtl
-                                    | RemoteApprovalError::InterpreterRefused
-                                    | RemoteApprovalError::BrokerUnavailable
-                            ) {
-                                restore_pending_with_fresh_nonce(self, entry);
-                            } else {
-                                finish_decided(self);
-                            }
-                            self.audit_refusal(
-                                Some(envelope.approval_id),
+
+            let presence_method = match &entry.kind {
+                PendingBackend::Vault { principal, item_id } => {
+                    let principal = principal.clone();
+                    let item_id = item_id.clone();
+                    let Some(live_broker) = broker_owned.clone() else {
+                        restore_pending_with_fresh_nonce(&service, entry);
+                        let err = RemoteApprovalError::BrokerUnavailable;
+                        service
+                            .audit_refusal(
+                                Some(envelope_owned.approval_id),
                                 Some(RemoteApprovalKind::Vault),
-                                mapped.code(),
-                                Some(&envelope.signer_device_id),
-                                Some(&target_device_id),
+                                err.code(),
+                                Some(&envelope_owned.signer_device_id),
+                                Some(&target_device_id_owned),
                             )
                             .await;
-                            return Err(mapped);
-                        }
-                        finish_decided(self);
-                        self.audit_resolution(
-                            Some(live_broker),
-                            envelope.approval_id,
-                            RemoteApprovalKind::Vault,
-                            RemoteApprovalDecisionKind::Approve,
-                            principal,
-                            item_id,
-                            "remote_approval".to_owned(),
-                            envelope.signer_device_id.clone(),
-                            target_device_id.clone(),
-                        )
-                        .await;
-                        Some("remote_attested".to_owned())
-                    }
-                    RemoteApprovalDecisionKind::Deny => {
-                        // Deny requires NO local OS presence. `Broker::owner_decide(..., false, ...)`
-                        // returns `Err(BrokerError::Rejected { timeout: false })` on a successful deny.
-                        let approval_id = envelope.approval_id;
-                        let broker_call = Arc::clone(&live_broker);
-                        let runtime = tokio::runtime::Handle::current();
-                        let join_res = ferryx_foundation::task::spawn_blocking(move || {
-                            runtime.block_on(async move {
-                                broker_call
-                                    .owner_decide(approval_id, false, None, false)
-                                    .await
+                        return Err(err);
+                    };
+                    match envelope_owned.decision {
+                        RemoteApprovalDecisionKind::Approve => {
+                            let att = envelope_owned
+                                .vault_attestation
+                                .clone()
+                                .expect("vault_attestation verified above");
+                            let approval_id = envelope_owned.approval_id;
+                            let broker_call = Arc::clone(&live_broker);
+                            let runtime = tokio::runtime::Handle::current();
+                            let join_res = ferryx_foundation::task::spawn_blocking(move || {
+                                runtime.block_on(async move {
+                                    broker_call
+                                        .owner_decide_attested(approval_id, stored_digest, &att)
+                                        .await
+                                })
                             })
-                        })
-                        .await;
-                        let res = match join_res {
-                            Ok(inner_res) => inner_res,
-                            Err(_) => {
-                                restore_pending_with_fresh_nonce(self, entry);
-                                return Err(RemoteApprovalError::BrokerUnavailable);
-                            }
-                        };
-                        match res {
-                            Ok(()) | Err(BrokerError::Rejected { timeout: false }) => {
-                                finish_decided(self);
-                            }
-                            Err(other) => {
-                                let mapped = map_broker_decide_error(&other);
-                                if matches!(mapped, RemoteApprovalError::BrokerUnavailable) {
-                                    restore_pending_with_fresh_nonce(self, entry);
-                                } else {
-                                    finish_decided(self);
+                            .await;
+                            let res = match join_res {
+                                Ok(inner_res) => inner_res,
+                                Err(_) => {
+                                    restore_pending_with_fresh_nonce(&service, entry);
+                                    return Err(RemoteApprovalError::BrokerUnavailable);
                                 }
-                                self.audit_refusal(
-                                    Some(envelope.approval_id),
-                                    Some(RemoteApprovalKind::Vault),
-                                    mapped.code(),
-                                    Some(&envelope.signer_device_id),
-                                    Some(&target_device_id),
-                                )
-                                .await;
+                            };
+                            if let Err(broker_err) = res {
+                                let mapped = map_broker_decide_error(&broker_err);
+                                if matches!(
+                                    mapped,
+                                    RemoteApprovalError::InvalidTtl
+                                        | RemoteApprovalError::InterpreterRefused
+                                        | RemoteApprovalError::BrokerUnavailable
+                                ) {
+                                    restore_pending_with_fresh_nonce(&service, entry);
+                                } else {
+                                    finish_decided(&service);
+                                }
+                                service
+                                    .audit_refusal(
+                                        Some(envelope_owned.approval_id),
+                                        Some(RemoteApprovalKind::Vault),
+                                        mapped.code(),
+                                        Some(&envelope_owned.signer_device_id),
+                                        Some(&target_device_id_owned),
+                                    )
+                                    .await;
                                 return Err(mapped);
                             }
+                            finish_decided(&service);
+                            service
+                                .audit_resolution(
+                                    Some(live_broker),
+                                    envelope_owned.approval_id,
+                                    RemoteApprovalKind::Vault,
+                                    RemoteApprovalDecisionKind::Approve,
+                                    principal,
+                                    item_id,
+                                    "remote_approval".to_owned(),
+                                    envelope_owned.signer_device_id.clone(),
+                                    target_device_id_owned.clone(),
+                                )
+                                .await;
+                            Some("remote_attested".to_owned())
                         }
-                        self.audit_resolution(
-                            Some(live_broker),
-                            envelope.approval_id,
-                            RemoteApprovalKind::Vault,
-                            RemoteApprovalDecisionKind::Deny,
-                            principal,
-                            item_id,
-                            "remote_approval".to_owned(),
-                            envelope.signer_device_id.clone(),
-                            target_device_id.clone(),
-                        )
-                        .await;
-                        None
+                        RemoteApprovalDecisionKind::Deny => {
+                            // Deny requires NO local OS presence. `Broker::owner_decide(..., false, ...)`
+                            // returns `Err(BrokerError::Rejected { timeout: false })` on a successful deny.
+                            let approval_id = envelope_owned.approval_id;
+                            let broker_call = Arc::clone(&live_broker);
+                            let runtime = tokio::runtime::Handle::current();
+                            let join_res = ferryx_foundation::task::spawn_blocking(move || {
+                                runtime.block_on(async move {
+                                    broker_call
+                                        .owner_decide(approval_id, false, None, false)
+                                        .await
+                                })
+                            })
+                            .await;
+                            let res = match join_res {
+                                Ok(inner_res) => inner_res,
+                                Err(_) => {
+                                    restore_pending_with_fresh_nonce(&service, entry);
+                                    return Err(RemoteApprovalError::BrokerUnavailable);
+                                }
+                            };
+                            match res {
+                                Ok(()) | Err(BrokerError::Rejected { timeout: false }) => {
+                                    finish_decided(&service);
+                                }
+                                Err(other) => {
+                                    let mapped = map_broker_decide_error(&other);
+                                    if matches!(mapped, RemoteApprovalError::BrokerUnavailable) {
+                                        restore_pending_with_fresh_nonce(&service, entry);
+                                    } else {
+                                        finish_decided(&service);
+                                    }
+                                    service
+                                        .audit_refusal(
+                                            Some(envelope_owned.approval_id),
+                                            Some(RemoteApprovalKind::Vault),
+                                            mapped.code(),
+                                            Some(&envelope_owned.signer_device_id),
+                                            Some(&target_device_id_owned),
+                                        )
+                                        .await;
+                                    return Err(mapped);
+                                }
+                            }
+                            service
+                                .audit_resolution(
+                                    Some(live_broker),
+                                    envelope_owned.approval_id,
+                                    RemoteApprovalKind::Vault,
+                                    RemoteApprovalDecisionKind::Deny,
+                                    principal,
+                                    item_id,
+                                    "remote_approval".to_owned(),
+                                    envelope_owned.signer_device_id.clone(),
+                                    target_device_id_owned.clone(),
+                                )
+                                .await;
+                            None
+                        }
                     }
                 }
-            }
-            PendingBackend::Browser { .. } => {
-                finish_decided(self);
-                let PendingBackend::Browser {
-                    tool,
-                    principal,
-                    reply,
-                } = entry.kind
-                else {
-                    unreachable!("matched PendingBackend::Browser above");
-                };
-                let (browser_decision, presence_method) = match envelope.decision {
-                    RemoteApprovalDecisionKind::Approve => (
-                        RemoteBrowserApprovalDecision::Approved,
-                        Some("remote_attested".to_owned()),
-                    ),
-                    RemoteApprovalDecisionKind::Deny => (
-                        RemoteBrowserApprovalDecision::Denied {
-                            code: crate::browser::agent::BROWSER_FORBIDDEN.to_owned(),
-                            message: format!("approval request for {tool} was denied remotely"),
-                        },
-                        None,
-                    ),
-                };
-                let _ = reply.send(browser_decision);
-                self.audit_resolution(
-                    broker,
-                    envelope.approval_id,
-                    RemoteApprovalKind::Browser,
-                    envelope.decision,
-                    principal,
-                    None,
-                    format!("browser:{tool}"),
-                    envelope.signer_device_id.clone(),
-                    target_device_id.clone(),
-                )
-                .await;
-                presence_method
-            }
-        };
+                PendingBackend::Browser { .. } => {
+                    finish_decided(&service);
+                    let PendingBackend::Browser {
+                        tool,
+                        principal,
+                        reply,
+                    } = entry.kind
+                    else {
+                        unreachable!("matched PendingBackend::Browser above");
+                    };
+                    let (browser_decision, presence_method) = match envelope_owned.decision {
+                        RemoteApprovalDecisionKind::Approve => (
+                            RemoteBrowserApprovalDecision::Approved,
+                            Some("remote_attested".to_owned()),
+                        ),
+                        RemoteApprovalDecisionKind::Deny => (
+                            RemoteBrowserApprovalDecision::Denied {
+                                code: crate::browser::agent::BROWSER_FORBIDDEN.to_owned(),
+                                message: format!("approval request for {tool} was denied remotely"),
+                            },
+                            None,
+                        ),
+                    };
+                    let _ = reply.send(browser_decision);
+                    service
+                        .audit_resolution(
+                            broker_owned,
+                            envelope_owned.approval_id,
+                            RemoteApprovalKind::Browser,
+                            envelope_owned.decision,
+                            principal,
+                            None,
+                            format!("browser:{tool}"),
+                            envelope_owned.signer_device_id.clone(),
+                            target_device_id_owned.clone(),
+                        )
+                        .await;
+                    presence_method
+                }
+            };
 
-        // 12. Close cards on all other machines.
-        self.publish_resolved(envelope.approval_id, target_device_id);
+            // 12. Close cards on all other machines.
+            service.publish_resolved(envelope_owned.approval_id, target_device_id_owned);
 
-        Ok(RemoteApprovalDecisionResponse {
-            ok: true,
-            approval_id: envelope.approval_id,
-            decision: envelope.decision,
-            resolved_by_device_id: envelope.signer_device_id,
-            presence_method,
-        })
+            Ok(RemoteApprovalDecisionResponse {
+                ok: true,
+                approval_id: envelope_owned.approval_id,
+                decision: envelope_owned.decision,
+                resolved_by_device_id: envelope_owned.signer_device_id,
+                presence_method,
+            })
+        }))
+        .await;
+
+        resolution.map_err(|_| RemoteApprovalError::BrokerUnavailable)?
     }
 
     async fn has_online_app_peers(&self) -> bool {
@@ -1880,6 +1899,16 @@ impl RemoteApprovalService {
             APPROVAL_ALREADY_DECIDED | APPROVAL_EXPIRED | APPROVAL_NOT_FOUND
         ) {
             self.dismiss_cached_offer(offer.approval_id, &offer.target_device_id);
+        } else if matches!(
+            error_code.as_str(),
+            APPROVAL_INVALID_TTL | APPROVAL_INTERPRETER_REFUSED | APPROVAL_NONCE_REPLAYED
+        ) {
+            // The target consumed the previous nonce and rotated a fresh one; evict the stale
+            // cached offer without marking it dismissed so a retry fetches the fresh nonce.
+            self.inner
+                .lock()
+                .cached_remote_offers
+                .remove(&offer.approval_id);
         }
         Err(remote_error_from_code(&error_code))
     }

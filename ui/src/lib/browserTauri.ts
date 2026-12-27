@@ -560,6 +560,38 @@ export function setBrowserVisible(browserId: string, visible: boolean): Promise<
   return enqueueBrowserLifecycle(browserId, () => invoke<void>("cmd_browser_set_visible", { browserId, visible }));
 }
 
+export type BrowserPageScrollState = {
+  x: number;
+  y: number;
+  url: string;
+};
+
+export async function getBrowserPageScroll(browserId: string): Promise<BrowserPageScrollState | null> {
+  try {
+    return await invoke<BrowserPageScrollState>("cmd_browser_get_scroll", { browserId });
+  } catch {
+    return null;
+  }
+}
+
+export async function setBrowserPageScroll(
+  browserId: string,
+  x: number,
+  y: number,
+  expectedUrl?: string,
+): Promise<boolean> {
+  try {
+    return await invoke<boolean>("cmd_browser_set_scroll", {
+      browserId,
+      x,
+      y,
+      ...(expectedUrl ? { expectedUrl } : {}),
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function setBrowserZoom(browserId: string, zoomFactor: number): Promise<number> {
   return invoke<number>("cmd_browser_set_zoom", { browserId, zoomFactor });
 }

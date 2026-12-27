@@ -91,42 +91,43 @@ export function VaultDevicesSection() {
         );
       });
 
-    const promise = syncStatus?.accountSyncEnabled
-      ? removeSyncedMachine(deviceId).then(
-          (outcome) => {
-            setDevices((prev) => prev.filter((item) => item.deviceId !== deviceId));
-            setPendingRemove(null);
-            const parts: string[] = [];
-            if (outcome.rotatedItems.length > 0) {
-              parts.push(
-                `Removed the machine. Rotate ${outcome.rotatedItems.length} item(s) it had received: ${outcome.rotatedItems
-                  .map(([, title]) => title)
-                  .join(", ")}.`,
-              );
-            } else {
-              parts.push("Removed the machine. It cannot decrypt anything written from now on.");
-            }
-            if (outcome.rotationPending) {
-              parts.push(
-                "Account sync key rotation is pending until the account server is reachable.",
-              );
-            } else if (outcome.recoverySecretChanged) {
-              parts.push("Your account sync key rotated and your recovery secret changed.");
-            }
-            setNote(parts.join(" "));
-            void getVaultSyncStatus()
-              .then((next) => setSyncStatus(next))
-              .catch(() => undefined);
-          },
-          (failure: unknown) => {
-            const code = extractVaultError(failure).code;
-            if (code === "DAEMON_UPGRADE_REQUIRED" || code === "VAULT_UNAVAILABLE") {
-              return runLegacyRemove();
-            }
-            throw failure;
-          },
-        )
-      : runLegacyRemove();
+    // Always attempt unified machine removal first (removing the machine across both vault and
+    // browser sync and rotating the account sync key in one resumable action), falling back to
+    // legacy vault-only removal only when the daemon predates `browserSyncV1` or is unavailable.
+    const promise = removeSyncedMachine(deviceId).then(
+      (outcome) => {
+        setDevices((prev) => prev.filter((item) => item.deviceId !== deviceId));
+        setPendingRemove(null);
+        const parts: string[] = [];
+        if (outcome.rotatedItems.length > 0) {
+          parts.push(
+            `Removed the machine. Rotate ${outcome.rotatedItems.length} item(s) it had received: ${outcome.rotatedItems
+              .map(([, title]) => title)
+              .join(", ")}.`,
+          );
+        } else {
+          parts.push("Removed the machine. It cannot decrypt anything written from now on.");
+        }
+        if (outcome.rotationPending) {
+          parts.push(
+            "Account sync key rotation is pending until the account server is reachable.",
+          );
+        } else if (outcome.recoverySecretChanged) {
+          parts.push("Your account sync key rotated and your recovery secret changed.");
+        }
+        setNote(parts.join(" "));
+        void getVaultSyncStatus()
+          .then((next) => setSyncStatus(next))
+          .catch(() => undefined);
+      },
+      (failure: unknown) => {
+        const code = extractVaultError(failure).code;
+        if (code === "DAEMON_UPGRADE_REQUIRED" || code === "VAULT_UNAVAILABLE") {
+          return runLegacyRemove();
+        }
+        throw failure;
+      },
+    );
 
     void promise
       .catch((failure: unknown) => setError(describe(failure)))

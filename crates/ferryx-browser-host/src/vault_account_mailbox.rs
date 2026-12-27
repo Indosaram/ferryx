@@ -2007,10 +2007,21 @@ impl VaultAccountMailbox {
                         key
                     } else {
                         // If another peer rotated the sync key while this machine was offline,
-                        // adopt that key first so we can pull and apply any revocations written
-                        // under it before sealing our replacement key.
-                        if meta.key_id.as_deref() != Some(config.key_id.as_str()) {
-                            let _ = keys::follow_key_change(&ctx);
+                        // adopt that key first (failing closed on error) so we can pull and apply
+                        // any revocations written under it before sealing our replacement key.
+                        if meta.key_id.is_some()
+                            && meta.key_id.as_deref() != Some(config.key_id.as_str())
+                        {
+                            if let Err(err) = keys::follow_key_change(&ctx) {
+                                if err.is_transient() {
+                                    state.rotation_pending = true;
+                                    state.last_error = Some(err.to_string());
+                                    state.updated_at_ms = now_ms_u64();
+                                    save_removal_state(&home, &state).map_err(SyncError::local)?;
+                                    return Ok(outcome_from_state(&state, None));
+                                }
+                                return Err(err);
+                            }
                         }
                         let old_key = ctx
                             .key_slot

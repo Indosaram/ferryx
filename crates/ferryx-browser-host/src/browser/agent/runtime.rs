@@ -396,13 +396,13 @@ pub static CREDENTIAL_GRANTS: LazyLock<ferryx_browser::browser::vault::grants::C
 /// The browser data directory for production runs. Unit tests return `None` unless
 /// `FERRYX_DATA_DIR` is explicitly set, so tests never touch the developer's registry.
 pub fn production_data_dir() -> Option<PathBuf> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         std::env::var_os("FERRYX_DATA_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         ferryx_foundation::worktree_naming::data_dir_with_env(|key| std::env::var_os(key))
     }
@@ -761,9 +761,15 @@ pub async fn acquire_authority(data_dir: Option<&Path>) -> Result<bool, IpcError
         SERVICE.lock().loaded = true;
         return Ok(true);
     };
+    let already_loaded = SERVICE.lock().loaded;
     let loaded = ferryx_foundation::blocking::run_blocking(move || {
         let mut guard = AUTHORITY_LOCK.lock();
         let holds_target = guard.as_ref().is_some_and(|lock| lock.store_path() == path);
+        if holds_target && already_loaded {
+            // Already hold the single-writer lock for this exact path and have live in-memory
+            // leases/approvals loaded: do not clobber active runtime state on reconnect.
+            return Ok(Some(None));
+        }
         if !holds_target {
             *guard = None;
             let Some(lock) = AuthorityFileLock::try_acquire(&path)? else {
@@ -772,16 +778,18 @@ pub async fn acquire_authority(data_dir: Option<&Path>) -> Result<bool, IpcError
             *guard = Some(lock);
         }
         let file = load_registry_file(&path)?;
-        Ok(Some(file))
+        Ok(Some(Some(file)))
     })
     .await?;
-    let Some(file) = loaded else {
+    let Some(maybe_file) = loaded else {
         return Ok(false);
     };
-    let mut service = SERVICE.lock();
-    service.state = AuthorityState::from_persisted(file.registry);
-    service.settings = file.settings;
-    service.loaded = true;
+    if let Some(file) = maybe_file {
+        let mut service = SERVICE.lock();
+        service.state = AuthorityState::from_persisted(file.registry);
+        service.settings = file.settings;
+        service.loaded = true;
+    }
     Ok(true)
 }
 

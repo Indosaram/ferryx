@@ -36,6 +36,8 @@ export type VaultItemConflictPanelProps = {
  * explicit owner click on Reveal — after the broker's OS presence confirmation succeeds — reveals
  * the current secret, and the value is cleared on Hide, resolution, or unmount.
  */
+const REVEAL_MS = 20_000;
+
 export function VaultItemConflictPanel({
   item,
   versions,
@@ -47,6 +49,12 @@ export function VaultItemConflictPanel({
   const [revealing, setRevealing] = useState(false);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (revealedSecret === null) return;
+    const timer = window.setTimeout(() => setRevealedSecret(null), REVEAL_MS);
+    return () => window.clearTimeout(timer);
+  }, [revealedSecret]);
 
   useEffect(() => {
     return () => {

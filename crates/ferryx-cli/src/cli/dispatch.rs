@@ -11,7 +11,7 @@ use super::{
     parse_browser_controllers_cli, parse_browser_driver_cli, parse_browser_login_cli,
     parse_browser_sync_cli, parse_direct_trust_cli, parse_handover_from, parse_launch_mode,
     parse_open_cli, parse_pair_cli, parse_remote_cli, print_browser_cli_error,
-    run_browser_adapter_cli_with_host, run_browser_cli, run_browser_cli_on_daemon,
+    run_browser_adapter_cli_with_host, run_browser_cli, run_browser_cli_headless_local,
     run_browser_cli_on_host, run_browser_controllers_cli, run_browser_driver_on_host,
     run_browser_login_cli, run_browser_sync_cli, run_daemon_crash_supervisor, run_daemon_headless,
     run_daemon_supervisor, run_direct_trust_cli, run_open_cli, run_pair_list_cli,
@@ -206,10 +206,11 @@ fn run_browser(args: &[String]) -> i32 {
         parsed.and_then(run_browser_controllers_cli)
     } else {
         match parse_browser_cli(args) {
-            // A daemon-owned headless tab is served by the daemon, not the desktop app's
-            // browser socket, so it answers while no desktop app runs.
+            // A daemon-owned headless tab is served by the daemon's local browser agent endpoint
+            // (`browser.sock.daemon`) with full verb support and controller pairing, falling back
+            // to legacy `DaemonRequest::Browser` only against an older daemon.
             Ok(command) if super::is_headless_browser_command(&command) => {
-                return refusal_exit(run_browser_cli_on_daemon(command));
+                return refusal_exit(run_browser_cli_headless_local(command));
             }
             parsed => parsed.and_then(run_browser_cli),
         }

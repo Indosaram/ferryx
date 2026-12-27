@@ -4015,6 +4015,76 @@ pub async fn cmd_browser_set_appearance<R: tauri::Runtime>(
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserScrollState {
+    pub x: f64,
+    pub y: f64,
+    pub url: String,
+}
+
+/// Reads the live page scroll offset and URL of `browser_id` (both CEF and system webviews)
+/// so synced `pageState` captures real user scroll position without reading page content.
+pub async fn cmd_browser_get_scroll<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<BrowserScrollState, IpcError> {
+    let fallback_url = manager.get_state(&browser_id)?.url;
+    let script = "JSON.stringify({ x: Number(window.scrollX || 0), y: Number(window.scrollY || 0), url: String(window.location.href || '') })".to_string();
+    let raw = crate::browser::agent::page::eval(&app, &manager, &browser_id, script).await?;
+    let unquoted: String = serde_json::from_str(&raw).unwrap_or(raw);
+    let parsed: BrowserScrollState = serde_json::from_str(&unquoted).map_err(|error| {
+        BrowserError::Internal(format!("invalid browser scroll state: {error}"))
+    })?;
+    let x = if parsed.x.is_finite() && parsed.x >= 0.0 {
+        parsed.x
+    } else {
+        0.0
+    };
+    let y = if parsed.y.is_finite() && parsed.y >= 0.0 {
+        parsed.y
+    } else {
+        0.0
+    };
+    let url = if parsed.url.trim().is_empty() {
+        fallback_url
+    } else {
+        parsed.url
+    };
+    Ok(BrowserScrollState { x, y, url })
+}
+
+/// Restores page scroll position `(x, y)` on `browser_id` when the live page URL still matches
+/// `expected_url` (if supplied), returning `true` when `window.scrollTo` ran.
+pub async fn cmd_browser_set_scroll<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    x: f64,
+    y: f64,
+    expected_url: Option<String>,
+) -> Result<bool, IpcError> {
+    let clamped_x = if x.is_finite() && x >= 0.0 { x } else { 0.0 };
+    let clamped_y = if y.is_finite() && y >= 0.0 { y } else { 0.0 };
+    let guard = match expected_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        Some(url) => {
+            let url_json = serde_json::to_string(url)
+                .map_err(|error| BrowserError::Internal(error.to_string()))?;
+            format!("if (String(window.location.href || '') !== {url_json}) return false;")
+        }
+        None => String::new(),
+    };
+    let script =
+        format!("(() => {{ {guard} window.scrollTo({clamped_x}, {clamped_y}); return true; }})()");
+    let raw = crate::browser::agent::page::eval(&app, &manager, &browser_id, script).await?;
+    Ok(raw.trim().trim_matches('"') == "true")
+}
+
 pub async fn cmd_browser_set_zoom<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, Arc<BrowserManager>>,
@@ -7287,29 +7357,66 @@ pub async fn prepare_and_import_login_handoff_session<R: tauri::Runtime>(
     }
 
     if !payload.local_storage.is_empty() {
-        if !ferryx_browser_host::ipc_browser_pure::same_web_origin(&state.url, &payload.tab_url) {
-            navigate_browser_session(app, manager, &browser_id, &payload.tab_url).await?;
-        }
         let current_url = manager
             .get_state(&browser_id)
             .map(|s| s.url)
-            .unwrap_or_else(|_| payload.tab_url.clone());
-        if let Some(script) =
-            ferryx_browser_host::browser::login_handoff::build_local_storage_import_script(
-                &payload.local_storage,
-                &current_url,
-            )
-        {
-            if engine_tab {
-                let _ = crate::browser::agent::page::eval(
+            .unwrap_or_default();
+        if !ferryx_browser_host::ipc_browser_pure::same_web_origin(&current_url, &payload.tab_url) {
+            navigate_browser_session(app, manager, &browser_id, &payload.tab_url).await?;
+        }
+        // Wait briefly for the live Chromium/webview document to commit the target origin before
+        // writing localStorage so a brand-new or redirecting tab never receives cross-origin keys.
+        let origin_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut origin_matched = false;
+        loop {
+            let live_origin = if engine_tab {
+                crate::browser::agent::page::eval(
                     app,
                     manager,
                     &browser_id,
-                    script.as_str().to_string(),
+                    "String(window.location.origin || '')".to_string(),
                 )
-                .await;
+                .await
+                .ok()
             } else if let Some(webview) = app.get_webview(&state.webview_label) {
-                let _ = eval_webview(webview, script.as_str().to_string()).await;
+                eval_webview(webview, "String(window.location.origin || '')".to_string())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if live_origin.as_deref().is_some_and(|raw| {
+                ferryx_browser_host::ipc_browser_pure::same_web_origin(
+                    raw.trim().trim_matches('"'),
+                    &payload.tab_url,
+                )
+            }) {
+                origin_matched = true;
+                break;
+            }
+            if tokio::time::Instant::now() >= origin_deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if origin_matched {
+            if let Some(script) =
+                ferryx_browser_host::browser::login_handoff::build_local_storage_import_script(
+                    &payload.local_storage,
+                    &payload.tab_url,
+                )
+            {
+                if engine_tab {
+                    let _ = crate::browser::agent::page::eval(
+                        app,
+                        manager,
+                        &browser_id,
+                        script.as_str().to_string(),
+                    )
+                    .await;
+                } else if let Some(webview) = app.get_webview(&state.webview_label) {
+                    let _ = eval_webview(webview, script.as_str().to_string()).await;
+                }
             }
         }
     }
@@ -7333,29 +7440,39 @@ pub async fn inspect_login_handoff_after_reload<R: tauri::Runtime>(
     tab_id: Option<String>,
 ) -> ferryx_browser_host::browser::login_handoff::ImportedReloadSummary {
     let engine_tab = crate::browser::agent::page::is_engine_tab(browser_id);
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let status_code = if engine_tab {
-        crate::browser::agent::cdp_automation::network_list(browser_id, Some(32), false)
-            .await
-            .ok()
-            .and_then(|listing| {
-                listing
+    // Wait briefly for the reloaded Document response and `!loading` state to settle before
+    // reading `network_list` and evaluating `POST_RELOAD_INSPECT_SCRIPT`.
+    let reload_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut status_code: Option<u16> = None;
+    loop {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        if engine_tab {
+            if let Ok(listing) =
+                crate::browser::agent::cdp_automation::network_list(browser_id, Some(32), false)
+                    .await
+            {
+                status_code = listing
                     .entries
                     .into_iter()
                     .rev()
                     .find(|entry| {
                         entry.resource_type.as_deref() == Some("Document") && entry.status.is_some()
                     })
-                    .and_then(|entry| entry.status)
-            })
-    } else {
-        None
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    let status_code: Option<u16> = {
-        let _ = engine_tab;
-        None
-    };
+                    .and_then(|entry| entry.status);
+            }
+        }
+        let still_loading = manager
+            .get_state(browser_id)
+            .map(|s| s.loading)
+            .unwrap_or(false);
+        if (!engine_tab || status_code.is_some()) && !still_loading {
+            break;
+        }
+        if tokio::time::Instant::now() >= reload_deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 
     let inspect_raw = crate::browser::agent::page::eval(
         app,
