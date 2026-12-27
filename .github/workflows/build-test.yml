@@ -200,6 +200,7 @@ jobs:
           set -euo pipefail
           swiftc -parse-as-library \
             mobile/ios-templates/extensions/shared/SealedPush.swift \
+            mobile/ios-templates/extensions/shared/MailAlert.swift \
             mobile/ios-templates/extensions/notify/NotificationService.swift \
             mobile/ios-templates/extensions/tests/sealed_push_test.swift \
             -o "$RUNNER_TEMP/sealed-push-tests"
