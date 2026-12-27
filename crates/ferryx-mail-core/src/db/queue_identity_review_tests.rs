@@ -29,7 +29,7 @@ fn queue_identity_upgrade_preserves_mail_and_calendar() {
          CREATE TABLE accounts(id TEXT PRIMARY KEY, email TEXT NOT NULL, display_name TEXT);
          INSERT INTO accounts VALUES('acc1','me@example.com','Me');
          CREATE TABLE emails(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_id TEXT NOT NULL,
-             from_address TEXT, from_name TEXT, to_addresses TEXT, cc_addresses TEXT);
+             uid INTEGER, from_address TEXT, from_name TEXT, to_addresses TEXT, cc_addresses TEXT);
          CREATE TABLE send_later(id TEXT PRIMARY KEY);
          CREATE TABLE folders(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, path TEXT NOT NULL,
              uid_validity INTEGER NOT NULL DEFAULT 0, folder_type TEXT NOT NULL);
