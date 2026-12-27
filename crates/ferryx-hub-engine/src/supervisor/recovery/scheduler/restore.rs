@@ -51,6 +51,41 @@ impl State {
                 .is_some_and(|known| known.as_ref() != Some(id))
     }
 
+    /// Whether `session` still stands at the fault recovery waited for when its agent went away.
+    pub(super) fn reopened(&self, session: &FleetSession) -> bool {
+        tick::typed_fault(session)
+            && self
+                .away
+                .get(&session.session_ref)
+                .is_some_and(|known| known.is_none() || *known == session.fault_id)
+    }
+
+    /// Notes that `r` is gone, if recovery waited with it for a limit or an outage.
+    pub(super) fn note_away(&mut self, r: &SessionRef) {
+        let carried = self.carried.get(r);
+        let waited = carried.is_some()
+            || self.left_waiting(r)
+            || self
+                .incidents
+                .iter()
+                .any(|i| i.fault != Fault::Stall && i.waits_for(r));
+        if waited {
+            let fault = carried
+                .and_then(|pane| pane.fault.clone())
+                .or_else(|| self.seen_fault.get(r).cloned());
+            self.away.entry(r.clone()).or_insert(fault);
+        }
+    }
+
+    /// The open incidents of `r` give it up: a card of its own asks the owner about it.
+    fn hand_over(&mut self, r: &SessionRef) {
+        for inc in self.incidents.iter_mut().filter(|i| i.waits_for(r)) {
+            inc.told.insert(r.clone());
+        }
+        self.away.remove(r);
+        self.release(r, false);
+    }
+
     /// The open incidents of `r` have it no longer: its resume held, or it needs none.
     fn release(&mut self, r: &SessionRef, resumed: bool) {
         self.sent.remove(r);
@@ -214,6 +249,7 @@ impl RecoveryScheduler {
                         due_ms: None,
                         sent_ms: st.sent.remove(&r).or_else(|| st.resumed_before(&r)),
                         unclear_since: None,
+                        fault: None,
                     }
                 }
             };
@@ -226,6 +262,7 @@ impl RecoveryScheduler {
                 .fault_id
                 .clone()
                 .filter(|_| idle && tick::typed_fault(&o.session));
+            pane.fault = fault.clone().or(pane.fault.take());
             // The owner was asked about it: only an outage is retried before he answers.
             let asked = st.asked(&r);
             if !works && asked.is_some_and(|fault| fault != Fault::Upstream) {
@@ -321,7 +358,7 @@ impl RecoveryScheduler {
                 self.leave(st, pane.inc, now).await;
                 continue;
             }
-            st.release(&r, false);
+            st.hand_over(&r);
             let question = if failed {
                 format!("{title} was waiting for its provider and may need you to continue it.")
             } else {

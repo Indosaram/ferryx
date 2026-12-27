@@ -107,6 +107,9 @@ struct Incident {
     /// Members that work again without a resume from here, by themselves or because the owner
     /// continued them. One that faults again is a member anew.
     left: HashSet<SessionRef>,
+    /// Members of `left` that do not work: they could not be resumed, and a card of their own asked
+    /// the owner about them.
+    told: HashSet<SessionRef>,
     last_row: String,
     /// The kind and summary of the incident's row while that is live.
     live_row: Option<(ActionKind, String)>,
@@ -182,6 +185,8 @@ struct Carried {
     sent_ms: Option<i64>,
     /// Since when nothing says what the pane waits for.
     unclear_since: Option<i64>,
+    /// The id of the failure last listed for it.
+    fault: Option<String>,
 }
 
 /// What moves while a running turn is alive: the agent's own reports and its terminal's output.
@@ -244,6 +249,10 @@ struct State {
     /// When the newest closed row of an earlier run that names a session was written: a fault
     /// from before it was dealt with.
     settled: HashMap<SessionRef, i64>,
+    /// Panes that ended, or whose agent left, while recovery waited with them for a limit or an
+    /// outage, with the id of that fault if it is known. Their incident ends, but an agent opened
+    /// there again that still stands at that fault is waited with anew.
+    away: HashMap<SessionRef, Option<String>>,
     /// Fault generation per scope; bumped when an incident closes.
     gens: HashMap<String, u32>,
     /// When the first pass ran: a session first seen later whose typed state began after this

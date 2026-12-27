@@ -1586,6 +1586,7 @@ async fn a_pane_whose_agent_left_is_never_resumed() {
 #[tokio::test]
 async fn an_open_outage_does_not_name_a_pane_whose_agent_left() {
     let rig = waiting_run(BAD_GATEWAY).await;
+    *rig.world.error.lock().unwrap() = BAD_GATEWAY.to_owned();
     rig.fleet.0.lock().unwrap()[0].agent_released = Some(true);
     for _ in 0..3 {
         rig.step(MIN).await;
@@ -1594,6 +1595,153 @@ async fn an_open_outage_does_not_name_a_pane_whose_agent_left() {
     assert!(row.live);
     assert_eq!(named(&row), [rig.refs[1].to_string()]);
     assert_eq!(rig.world.sends_to(&rig.refs[0]), 0);
+}
+
+fn set_released(rig: &Rig, released: bool) {
+    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+        s.agent_released = Some(released);
+    }
+}
+
+/// An agent that left its pane for longer than the confirmation window and is opened again at the
+/// same fault is resumed once, also when the hub restarted before or its daemon only has the
+/// screen.
+#[tokio::test]
+async fn an_agent_opened_again_at_the_same_fault_is_resumed_once() {
+    for line in [
+        LIMIT_WITHOUT_RESET,
+        "API Error: 429. Try again in 5 minutes",
+        BAD_GATEWAY,
+    ] {
+        for restarted in [false, true] {
+            for reports in [false, true] {
+                let case = format!("{line}: restarted {restarted}, reports {reports}");
+                let first = waiting_run(line).await;
+                let rig = if restarted {
+                    after_update(&first, two_idle_panes(), line)
+                } else {
+                    first
+                };
+                set_released(&rig, true);
+                for _ in 0..3 {
+                    rig.step(MIN).await;
+                }
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+                if reports {
+                    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+                        s.state_source = "provider".into();
+                    }
+                    rig.world.unreadable.lock().unwrap().clear();
+                } else {
+                    update_their_computer(&rig, "idle");
+                }
+                set_released(&rig, false);
+                rig.world.up.store(true, Ordering::SeqCst);
+                for _ in 0..20 {
+                    rig.step(MIN).await;
+                }
+                for r in &rig.refs {
+                    assert_eq!(rig.world.sends_to(r), 1, "{case}: {r}");
+                }
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+                assert!(rig.opened().is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// Another conversation opened in the pane, which ended in an older failure, is left alone.
+#[tokio::test]
+async fn another_conversation_opened_in_a_waiting_pane_is_not_resumed() {
+    let rig = waiting_run(LIMIT_WITHOUT_RESET).await;
+    set_released(&rig, true);
+    for _ in 0..3 {
+        rig.step(MIN).await;
+    }
+    for r in &rig.refs {
+        rig.world.name_fault(r, Some("older-turn"), Some(T0 - MIN));
+    }
+    set_released(&rig, false);
+    for _ in 0..20 {
+        rig.step(MIN).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+}
+
+/// The owner's "stop" also holds for a member whose agent had left and is opened again.
+#[tokio::test]
+async fn an_agent_opened_again_after_the_owner_said_stop_is_left_alone() {
+    let rig = waiting_run(BAD_GATEWAY).await;
+    *rig.world.error.lock().unwrap() = BAD_GATEWAY.to_owned();
+    rig.fleet.0.lock().unwrap()[0].agent_released = Some(true);
+    for _ in 0..60 {
+        if !rig.opened().is_empty() {
+            break;
+        }
+        rig.step(MIN).await;
+    }
+    let card = rig.opened().remove(0).prompt.prompt_id;
+    rig.sched.answer_card(&card, 1).await.unwrap();
+    set_released(&rig, false);
+    rig.world.up.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        rig.step(MIN).await;
+    }
+    assert_eq!(rig.world.sends_to(&rig.refs[0]), 0);
+    assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+}
+
+/// "Keep retrying" gives the panes an update left without a report a fresh set of resumes.
+#[tokio::test]
+async fn keep_retrying_goes_on_with_panes_whose_computer_was_updated() {
+    let rig = waiting_run(BAD_GATEWAY).await;
+    *rig.world.error.lock().unwrap() = BAD_GATEWAY.to_owned();
+    for _ in 0..60 {
+        if !rig.opened().is_empty() {
+            break;
+        }
+        rig.step(MIN).await;
+    }
+    let card = rig.opened().remove(0).prompt.prompt_id;
+    let asked: Vec<usize> = rig.refs.iter().map(|r| rig.world.sends_to(r)).collect();
+    update_their_computer(&rig, "idle");
+    for _ in 0..25 {
+        rig.step(MIN).await;
+    }
+    let before: Vec<usize> = rig.refs.iter().map(|r| rig.world.sends_to(r)).collect();
+    for (asked, before) in asked.iter().zip(&before) {
+        assert!(before - asked >= 3, "{asked} then {before}");
+    }
+    rig.sched.answer_card(&card, 0).await.unwrap();
+    rig.world.up.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        rig.step(MIN).await;
+    }
+    for (r, before) in rig.refs.iter().zip(before) {
+        assert_eq!(rig.world.sends_to(r), before + 1, "{r}");
+    }
+    assert_eq!(rig.opened().len(), 1, "{:?}", rig.opened());
+    assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+}
+
+/// The row of an incident whose panes were brought to the owner says so, and not that they
+/// recovered.
+#[tokio::test]
+async fn an_incident_whose_panes_were_given_up_ends_as_asked() {
+    for line in [LIMIT_WITHOUT_RESET, BAD_GATEWAY] {
+        let rig = waiting_run(line).await;
+        *rig.world.error.lock().unwrap() = line.to_owned();
+        update_their_computer(&rig, "idle");
+        for _ in 0..60 {
+            rig.step(MIN).await;
+        }
+        assert_eq!(rig.opened().len(), 2, "{line}: one card for each pane");
+        for row in rig.rows() {
+            assert!(!row.live, "{line}: {row:?}");
+            assert_eq!(row.kind, ActionKind::Escalated, "{line}: {row:?}");
+        }
+    }
 }
 
 /// A turn that was seen running after an update and then fails is resumed, although nothing

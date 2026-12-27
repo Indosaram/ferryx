@@ -52,6 +52,7 @@ pub(super) fn new_incident(
         ever: HashSet::from([primary]),
         done: HashSet::new(),
         left: HashSet::new(),
+        told: HashSet::new(),
         last_row: String::new(),
         live_row: None,
         awaiting: Vec::new(),
@@ -133,6 +134,7 @@ impl State {
             self.handle_fault(r);
             self.dismissed.insert(r.clone());
             self.carried.remove(r);
+            self.away.remove(r);
         }
     }
 
@@ -185,6 +187,7 @@ impl RecoveryScheduler {
             let asks = session.pending_prompt.is_some();
             let by_screen = typed.is_none() && session.state_source == "screen" && !asks;
             if works(&session) {
+                st.away.remove(&r);
                 st.worked
                     .entry(r.clone())
                     .or_insert_with(|| session.fault_id.clone());
@@ -200,6 +203,7 @@ impl RecoveryScheduler {
                 || by_screen
                     && (st.followed(&r)
                         || st.carried.contains_key(&r)
+                        || st.reopened(&session)
                         || st.failed_unreported(&session))
             {
                 carried.push(session.clone());
@@ -246,9 +250,14 @@ impl RecoveryScheduler {
             let mut base = st.base.get(&r).copied();
             let first_sight = base.is_none() && !st.known.contains(&r);
             // A fault an earlier run of the hub was still on, or that nobody looked at, is news
-            // once: it is taken up here and closes with its incident.
-            let left_standing =
+            // once: it is taken up here and closes with its incident. So is one an agent that went
+            // away during the wait still stands at when it is opened again.
+            let mut left_standing =
                 first_sight && typed_fault(&session) && self.left_standing(&st, &session).await;
+            if st.reopened(&session) {
+                st.away.remove(&r);
+                left_standing = true;
+            }
             let began = !undated && session.state_since_ms.is_some_and(|at| at > since);
             if left_standing || first_sight && began {
                 base = Some(0);
@@ -383,6 +392,7 @@ impl RecoveryScheduler {
             .filter(|r| st.gone(r, now, grace))
             .collect();
         for r in gone {
+            st.note_away(&r);
             st.sent.remove(&r);
             st.base.remove(&r);
             st.base_read_at.remove(&r);
@@ -589,6 +599,7 @@ impl RecoveryScheduler {
             return false;
         }
         *stopped = false;
+        st.away.remove(r);
         st.sent.insert(r.clone(), now);
         st.consume(r, o.seq, o.session.updated_at_ms);
         true

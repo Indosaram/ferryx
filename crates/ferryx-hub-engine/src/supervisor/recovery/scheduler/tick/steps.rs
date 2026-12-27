@@ -48,6 +48,7 @@ impl RecoveryScheduler {
         // is retried on the backoff, in this same incident.
         for r in &faulted {
             inc.left.remove(r);
+            inc.told.remove(r);
             if !st.sent.contains_key(r) && inc.done.remove(r) {
                 inc.attempts += 1;
                 inc.hold
@@ -216,28 +217,38 @@ impl RecoveryScheduler {
                 && faulted.iter().all(|r| inc.done.contains(r))
             {
                 // Only sessions still in the fleet were resumed: a vanished one is not. A
-                // member that is still here and healthy recovered on its own.
+                // member that is still here and healthy recovered on its own, unless the owner
+                // was asked about it.
+                let told = inc.told.len();
                 let resumed = inc.done.iter().filter(|r| st.present.contains(*r)).count();
-                let here = inc.ever.iter().filter(|r| st.present.contains(*r)).count();
-                if resumed == 0 && here > 0 {
+                let here = inc
+                    .ever
+                    .iter()
+                    .filter(|r| st.present.contains(*r) && !inc.told.contains(*r))
+                    .count();
+                let (kind, mut summary) = if resumed > 0 {
+                    let summary = format!("Resumed {} after upstream errors", sessions(resumed));
+                    (ActionKind::Resumed, summary)
+                } else if here > 0 {
                     let summary = format!(
                         "{} recovered from upstream errors on their own",
                         sessions(here)
                     );
-                    self.row(inc, ActionKind::Finished, summary, false, now)
-                        .await;
-                } else if resumed == 0 {
+                    (ActionKind::Finished, summary)
+                } else if told > 0 {
+                    let summary = "Could not resume after upstream errors".to_owned();
+                    (ActionKind::Escalated, summary)
+                } else {
                     let summary = format!(
                         "{} ended before they could be resumed",
                         sessions(inc.ever.len())
                     );
-                    self.row(inc, ActionKind::Finished, summary, false, now)
-                        .await;
-                } else {
-                    let summary = format!("Resumed {} after upstream errors", sessions(resumed));
-                    self.row(inc, ActionKind::Resumed, summary, false, now)
-                        .await;
+                    (ActionKind::Finished, summary)
+                };
+                if told > 0 {
+                    summary += &format!("; asked the owner about {}", sessions(told));
                 }
+                self.row(inc, kind, summary, false, now).await;
                 self.finish(inc);
             }
         }
@@ -295,6 +306,9 @@ impl RecoveryScheduler {
             let (kind, summary) = if inc.done.contains(&inc.primary) {
                 let summary = format!("Resumed {title} after the usage limit reset");
                 (ActionKind::Resumed, summary)
+            } else if inc.told.contains(&inc.primary) {
+                let summary = format!("Could not resume {title} by itself; asked the owner");
+                (ActionKind::Escalated, summary)
             } else if inc.left.contains(&inc.primary) {
                 let summary = format!("{title} no longer waits for its usage limit");
                 (ActionKind::Finished, summary)
@@ -398,6 +412,9 @@ impl RecoveryScheduler {
             let (kind, summary) = if inc.done.contains(&inc.primary) {
                 let summary = format!("Restarted stalled {title}; it is working again");
                 (ActionKind::Resumed, summary)
+            } else if inc.told.contains(&inc.primary) {
+                let summary = format!("Could not tell whether {title} is done; asked the owner");
+                (ActionKind::Escalated, summary)
             } else if inc.left.contains(&inc.primary) {
                 let summary = format!("{title} recovered from its stall on its own");
                 (ActionKind::Finished, summary)

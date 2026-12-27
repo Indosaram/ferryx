@@ -49,6 +49,13 @@ impl RecoveryScheduler {
                 if inc.fault != Fault::Quota {
                     inc.next_at_ms = now;
                 }
+                // Members without a typed report count their own failed resumes.
+                for r in inc.open_members() {
+                    if let Some(pane) = st.carried.get_mut(r) {
+                        pane.inc.attempts = 0;
+                        pane.due_ms = None;
+                    }
+                }
                 let summary = format!("Keeping on with {} at the owner's request", inc.title);
                 self.row(&mut inc, ActionKind::Retried, summary, true, now)
                     .await;
