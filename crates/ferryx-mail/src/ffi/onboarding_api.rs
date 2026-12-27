@@ -55,13 +55,21 @@ pub extern "C" fn MahoMailAddAccount(
         let Ok(request) = serde_json::from_str::<CreateAccountRequest>(&raw) else {
             return false;
         };
+        let Ok(incoming) = serde_json::from_str::<account::IncomingChoice>(&raw) else {
+            return false;
+        };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
                 let mut conn = ctx
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                account::create_account(&mut conn, &ctx.credential_key, request)
+                account::create_account_with_incoming(
+                    &mut conn,
+                    &ctx.credential_key,
+                    request,
+                    incoming,
+                )
             })
         })
     })
@@ -196,7 +204,16 @@ pub extern "C" fn MahoMailOAuthLoopbackSignIn(
                     // Reconnect re-consents the stored account, so its provider
                     // comes from the account record, not the caller.
                     let target = account::oauth_reauthorization_target(&conn, account_id)?;
-                    provider = target.provider.to_string();
+                    // The switch to Graph is asked for by name, for an account not on it yet.
+                    if !(provider == oauth::GRAPH_PROVIDER && target.provider == "outlook") {
+                        provider = target.provider.to_string();
+                    }
+                    // Calendar consent has its own scopes under the plain Outlook profile.
+                    if options.scope_profile.as_deref() == Some("calendar")
+                        && provider == oauth::GRAPH_PROVIDER
+                    {
+                        provider = "outlook".to_string();
+                    }
                     options.login_hint = Some(target.email);
                     options.expected_google_sub = None;
                 }
@@ -338,7 +355,7 @@ pub extern "C" fn MahoMailGetAccount(
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
 
                 let row = db.query_row(
-                    "SELECT id, email, display_name, auth_type, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, oauth2_client_id, created_at, updated_at FROM accounts WHERE id = ?1",
+                    "SELECT id, email, display_name, auth_type, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, oauth2_client_id, tls_pin_sha256, protocol, created_at, updated_at FROM accounts WHERE id = ?1",
                     [&account_id],
                     |row| {
                         let imap_port: i64 = row.get("imap_port")?;
@@ -358,6 +375,8 @@ pub extern "C" fn MahoMailGetAccount(
                             smtp_encryption: ferryx_mail_core::models::account::Encryption::from_str_lossy(&smtp_enc_str),
                             username: row.get("username")?,
                             oauth2_client_id: row.get("oauth2_client_id")?,
+                            tls_pin_sha256: row.get("tls_pin_sha256")?,
+                            protocol: ferryx_mail_core::mailbox::MailProtocol::parse(&row.get::<_, String>("protocol")?),
                             created_at: row.get("created_at")?,
                             updated_at: row.get("updated_at")?,
                         })
@@ -467,6 +486,15 @@ pub extern "C" fn MahoMailUpdateAccount(
                     return Err(MailFfiError::AccountNotFound(request.id));
                 };
                 check_endpoint_change(&current, &request)?;
+                // `Some(value)` rewrites the stored pin; a move off this device removes it.
+                let imap_host = request.imap_host.as_deref().unwrap_or(&current.imap_host);
+                let smtp_host = request.smtp_host.as_deref().unwrap_or(&current.smtp_host);
+                let pin_change = match request.tls_pin_sha256.as_deref() {
+                    Some(raw) => Some(account::account_pin(Some(raw), imap_host, smtp_host)?),
+                    None => (!ferryx_mail_core::tls::is_loopback_host(imap_host)
+                        || !ferryx_mail_core::tls::is_loopback_host(smtp_host))
+                    .then_some(None),
+                };
 
                 let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 let mut set_clauses = Vec::new();
@@ -520,6 +548,11 @@ pub extern "C" fn MahoMailUpdateAccount(
                     params.push(Box::new(Option::<String>::None));
                 }
 
+                if let Some(pin) = pin_change {
+                    set_clauses.push("tls_pin_sha256 = ?".to_string());
+                    params.push(Box::new(pin));
+                }
+
                 set_clauses.push("updated_at = ?".to_string());
                 params.push(Box::new(now));
 
@@ -536,7 +569,7 @@ pub extern "C" fn MahoMailUpdateAccount(
                 })?;
 
                 let row = db.query_row(
-                    "SELECT id, email, display_name, auth_type, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, oauth2_client_id, created_at, updated_at FROM accounts WHERE id = ?1",
+                    "SELECT id, email, display_name, auth_type, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, oauth2_client_id, tls_pin_sha256, protocol, created_at, updated_at FROM accounts WHERE id = ?1",
                     [&request.id],
                     |row| {
                         let imap_port: i64 = row.get("imap_port")?;
@@ -556,6 +589,8 @@ pub extern "C" fn MahoMailUpdateAccount(
                             smtp_encryption: ferryx_mail_core::models::account::Encryption::from_str_lossy(&smtp_enc_str),
                             username: row.get("username")?,
                             oauth2_client_id: row.get("oauth2_client_id")?,
+                            tls_pin_sha256: row.get("tls_pin_sha256")?,
+                            protocol: ferryx_mail_core::mailbox::MailProtocol::parse(&row.get::<_, String>("protocol")?),
                             created_at: row.get("created_at")?,
                             updated_at: row.get("updated_at")?,
                         })

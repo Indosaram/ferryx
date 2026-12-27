@@ -529,10 +529,13 @@ async fn resolve_ai_config_async(
 fn ai_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        // Like `reqwest::Client::new`, a TLS setup failure panics: a fallback client would
+        // silently skip the platform verifier.
+        ferryx_mail_core::tls::http_client_builder()
+            .expect("platform TLS setup for the AI HTTP client")
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("build the AI HTTP client")
     })
 }
 

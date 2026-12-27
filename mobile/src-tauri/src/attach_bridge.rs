@@ -74,7 +74,9 @@ pub struct CommandError {
 impl From<BridgeError> for CommandError {
     fn from(error: BridgeError) -> Self {
         let message = match error {
-            BridgeError::MachineKeyChanged => "The computer no longer proves the key this phone pinned.",
+            BridgeError::MachineKeyChanged => {
+                "The computer no longer proves the key this phone pinned."
+            }
             BridgeError::HandshakeFailed => "The encrypted handshake did not complete.",
             BridgeError::Unauthenticated => "The computer does not recognise this phone.",
             BridgeError::Unreachable => "The computer could not be reached.",
@@ -82,7 +84,10 @@ impl From<BridgeError> for CommandError {
             BridgeError::InvalidRequest => "The request was not valid.",
             BridgeError::StoreFailed => "The phone could not read or save its attach keys.",
         };
-        Self { code: error.code(), message }
+        Self {
+            code: error.code(),
+            message,
+        }
     }
 }
 
@@ -94,7 +99,9 @@ fn map_attach_error(error: AttachError) -> BridgeError {
         AttachError::KeyNotBound => BridgeError::Unauthenticated,
         AttachError::BadKeyEncoding => BridgeError::InvalidRequest,
         AttachError::StreamClosed => BridgeError::Unreachable,
-        AttachError::HandshakeFailed(_) | AttachError::DecryptFailed(_) => BridgeError::MachineKeyChanged,
+        AttachError::HandshakeFailed(_) | AttachError::DecryptFailed(_) => {
+            BridgeError::MachineKeyChanged
+        }
         AttachError::FrameTooLarge(_) => BridgeError::HandshakeFailed,
     }
 }
@@ -103,11 +110,15 @@ fn map_attach_error(error: AttachError) -> BridgeError {
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no parent directory"))?;
     std::fs::create_dir_all(dir)?;
     let temp = dir.join(format!(
         ".{}.tmp",
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("attach")
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attach")
     ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -132,7 +143,8 @@ pub fn load_or_generate_identity(dir: &Path) -> Result<AttachIdentity, BridgeErr
         return parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed);
     }
     let identity = generate_attach_identity();
-    let bytes = Zeroizing::new(serialize_attach_identity(&identity).map_err(|_| BridgeError::StoreFailed)?);
+    let bytes =
+        Zeroizing::new(serialize_attach_identity(&identity).map_err(|_| BridgeError::StoreFailed)?);
     identity_store::save(dir, &bytes)?;
     Ok(identity)
 }
@@ -179,7 +191,9 @@ mod identity_store {
             remove_legacy(&legacy)?;
             return Ok(Some(bytes));
         }
-        let Some(bytes) = read_optional(&legacy)? else { return Ok(None) };
+        let Some(bytes) = read_optional(&legacy)? else {
+            return Ok(None);
+        };
         // Keep the registered identity across the move, but never import a corrupt one.
         parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed)?;
         platform::save(&bytes)?;
@@ -223,16 +237,31 @@ mod platform {
 
     fn item_query() -> Vec<(CFString, CFType)> {
         vec![
-            (key(unsafe { kSecClass }), key(unsafe { kSecClassGenericPassword }).as_CFType()),
-            (key(unsafe { kSecAttrService }), CFString::new(SERVICE).as_CFType()),
-            (key(unsafe { kSecAttrAccount }), CFString::new(ACCOUNT).as_CFType()),
-            (key(unsafe { kSecAttrSynchronizable }), CFBoolean::false_value().as_CFType()),
+            (
+                key(unsafe { kSecClass }),
+                key(unsafe { kSecClassGenericPassword }).as_CFType(),
+            ),
+            (
+                key(unsafe { kSecAttrService }),
+                CFString::new(SERVICE).as_CFType(),
+            ),
+            (
+                key(unsafe { kSecAttrAccount }),
+                CFString::new(ACCOUNT).as_CFType(),
+            ),
+            (
+                key(unsafe { kSecAttrSynchronizable }),
+                CFBoolean::false_value().as_CFType(),
+            ),
         ]
     }
 
     pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
         let mut query = item_query();
-        query.push((key(unsafe { kSecReturnData }), CFBoolean::true_value().as_CFType()));
+        query.push((
+            key(unsafe { kSecReturnData }),
+            CFBoolean::true_value().as_CFType(),
+        ));
         let query = CFDictionary::from_CFType_pairs(&query);
         let mut result: CFTypeRef = std::ptr::null();
         // SAFETY: a valid query dictionary and out pointer; the item has no access-control
@@ -250,19 +279,28 @@ mod platform {
     }
 
     pub(super) fn save(bytes: &[u8]) -> Result<(), BridgeError> {
-        let access =
-            SecAccessControl::create_with_protection(Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly), 0)
-                .map_err(|_| BridgeError::StoreFailed)?;
+        let access = SecAccessControl::create_with_protection(
+            Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),
+            0,
+        )
+        .map_err(|_| BridgeError::StoreFailed)?;
         let existing = CFDictionary::from_CFType_pairs(&item_query());
         // SAFETY: a valid query dictionary. A missing item is the expected first-save case.
         let _ = unsafe { SecItemDelete(existing.as_concrete_TypeRef()) };
         let mut attributes = item_query();
-        attributes.push((key(unsafe { kSecValueData }), CFData::from_buffer(bytes).as_CFType()));
+        attributes.push((
+            key(unsafe { kSecValueData }),
+            CFData::from_buffer(bytes).as_CFType(),
+        ));
         attributes.push((key(unsafe { kSecAttrAccessControl }), access.as_CFType()));
         let attributes = CFDictionary::from_CFType_pairs(&attributes);
         // SAFETY: a valid attribute dictionary; no result is requested.
         let status = unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), std::ptr::null_mut()) };
-        if status == errSecSuccess { Ok(()) } else { Err(BridgeError::StoreFailed) }
+        if status == errSecSuccess {
+            Ok(())
+        } else {
+            Err(BridgeError::StoreFailed)
+        }
     }
 }
 
@@ -280,24 +318,41 @@ mod platform {
 
     /// Runs `work` with the bridge class and the application context on an attached thread.
     fn with_bridge<T>(
-        work: impl for<'local> FnOnce(&mut JNIEnv<'local>, &JClass<'local>, &JObject<'static>) -> jni::errors::Result<T>,
+        work: impl for<'local> FnOnce(
+            &mut JNIEnv<'local>,
+            &JClass<'local>,
+            &JObject<'static>,
+        ) -> jni::errors::Result<T>,
     ) -> Result<T, BridgeError> {
         let context = ndk_context::android_context();
         // SAFETY: ndk-context hands out the process JavaVM and the application context global
         // reference that Tauri's activity registered; both outlive this call.
-        let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.map_err(|_| BridgeError::StoreFailed)?;
+        let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
+            .map_err(|_| BridgeError::StoreFailed)?;
         let app_context = unsafe { JObject::from_raw(context.context().cast()) };
-        let mut guard = vm.attach_current_thread().map_err(|_| BridgeError::StoreFailed)?;
+        let mut guard = vm
+            .attach_current_thread()
+            .map_err(|_| BridgeError::StoreFailed)?;
         let env: &mut JNIEnv = &mut guard;
         let outcome = (|| {
             // A native worker thread sees only the system class loader; app classes come from
             // the context's loader.
             let loader = env
-                .call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                .call_method(
+                    &app_context,
+                    "getClassLoader",
+                    "()Ljava/lang/ClassLoader;",
+                    &[],
+                )?
                 .l()?;
             let name = env.new_string(BRIDGE_CLASS)?;
             let class = env
-                .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+                .call_method(
+                    &loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&name)],
+                )?
                 .l()?;
             work(env, &JClass::from(class), &app_context)
         })();
@@ -312,7 +367,12 @@ mod platform {
     pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
         with_bridge(|env, class, context| {
             let value = env
-                .call_static_method(class, "loadDeviceKey", "(Landroid/content/Context;)[B", &[JValue::Object(context)])?
+                .call_static_method(
+                    class,
+                    "loadDeviceKey",
+                    "(Landroid/content/Context;)[B",
+                    &[JValue::Object(context)],
+                )?
                 .l()?;
             if value.is_null() {
                 return Ok(None);
@@ -410,14 +470,20 @@ fn pin_allows(pinned: Option<&StoredPin>, epoch: &str, key: &str) -> bool {
     match pinned {
         None => true,
         Some(pin) if pin.key() == key => true,
-        Some(pin) => pin.epoch().is_some_and(|pinned_epoch| is_newer_epoch(epoch, pinned_epoch)),
+        Some(pin) => pin
+            .epoch()
+            .is_some_and(|pinned_epoch| is_newer_epoch(epoch, pinned_epoch)),
     }
 }
 
 /// Refuses a key that differs from the one pinned for `machine_id` unless `epoch` is newer.
 pub fn check_pin(dir: &Path, machine_id: &str, epoch: &str, key: &str) -> Result<(), BridgeError> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    if pin_allows(read_pins(&dir.join(PINS_FILE))?.pins.get(machine_id), epoch, key) {
+    if pin_allows(
+        read_pins(&dir.join(PINS_FILE))?.pins.get(machine_id),
+        epoch,
+        key,
+    ) {
         Ok(())
     } else {
         Err(BridgeError::MachineKeyChanged)
@@ -442,8 +508,13 @@ pub fn record_pin(dir: &Path, machine_id: &str, epoch: &str, key: &str) -> Resul
     if unchanged {
         return Ok(());
     }
-    let pin = MachinePin { enrollment_epoch: epoch.to_owned(), attach_public_key: key.to_owned() };
-    store.pins.insert(machine_id.to_owned(), StoredPin::Current(pin));
+    let pin = MachinePin {
+        enrollment_epoch: epoch.to_owned(),
+        attach_public_key: key.to_owned(),
+    };
+    store
+        .pins
+        .insert(machine_id.to_owned(), StoredPin::Current(pin));
     write_pins(&path, &store)
 }
 
@@ -481,12 +552,24 @@ pub struct StreamParams {
 fn is_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn has_userinfo_or_fragment(url: &str) -> bool {
-    let authority = url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-    authority.contains('@') || url.contains('#') || url.bytes().any(|byte| byte.is_ascii_control() || byte == b' ')
+    let authority = url
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    authority.contains('@')
+        || url.contains('#')
+        || url
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
 }
 
 /// The websocket URL for an origin the page names (`http(s)://` or `ws(s)://`); a bare origin
@@ -496,7 +579,9 @@ pub fn direct_attach_url(origin: &str) -> Result<String, BridgeError> {
     if has_userinfo_or_fragment(trimmed) {
         return Err(BridgeError::InvalidRequest);
     }
-    let (scheme, rest) = trimmed.split_once("://").ok_or(BridgeError::InvalidRequest)?;
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or(BridgeError::InvalidRequest)?;
     let scheme = match scheme.to_ascii_lowercase().as_str() {
         "http" | "ws" => "ws",
         "https" | "wss" => "wss",
@@ -505,7 +590,11 @@ pub fn direct_attach_url(origin: &str) -> Result<String, BridgeError> {
     if rest.is_empty() || rest.starts_with('/') {
         return Err(BridgeError::InvalidRequest);
     }
-    let url = if rest.contains('/') { format!("{scheme}://{rest}") } else { format!("{scheme}://{rest}{DIRECT_ATTACH_PATH}") };
+    let url = if rest.contains('/') {
+        format!("{scheme}://{rest}")
+    } else {
+        format!("{scheme}://{rest}{DIRECT_ATTACH_PATH}")
+    };
     Ok(url)
 }
 
@@ -514,13 +603,25 @@ pub fn tunnel_target(params: &StreamParams) -> Result<(String, String), BridgeEr
     if !is_identifier(&params.machine_id) || params.enrollment_epoch.len() > 128 {
         return Err(BridgeError::InvalidRequest);
     }
-    if let Some(direct) = params.direct_ws_url.as_deref().filter(|url| !url.trim().is_empty()) {
-        return Ok((direct_attach_url(direct)?, DIRECT_ATTACH_SESSION_ID.to_owned()));
+    if let Some(direct) = params
+        .direct_ws_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+    {
+        return Ok((
+            direct_attach_url(direct)?,
+            DIRECT_ATTACH_SESSION_ID.to_owned(),
+        ));
     }
     if !is_identifier(&params.session_id) {
         return Err(BridgeError::InvalidRequest);
     }
-    let relay = params.relay_origin.as_deref().ok_or(BridgeError::InvalidRequest)?.trim().trim_end_matches('/');
+    let relay = params
+        .relay_origin
+        .as_deref()
+        .ok_or(BridgeError::InvalidRequest)?
+        .trim()
+        .trim_end_matches('/');
     if has_userinfo_or_fragment(relay) {
         return Err(BridgeError::InvalidRequest);
     }
@@ -531,7 +632,10 @@ pub fn tunnel_target(params: &StreamParams) -> Result<(String, String), BridgeEr
         .or_else(|| relay.strip_prefix("wss://"))
         .filter(|host| !host.is_empty() && !host.contains('/'))
         .ok_or(BridgeError::InvalidRequest)?;
-    Ok((format!("wss://{host}/tunnel/opaque/{}", params.session_id), params.session_id.clone()))
+    Ok((
+        format!("wss://{host}/tunnel/opaque/{}", params.session_id),
+        params.session_id.clone(),
+    ))
 }
 
 pub type TunnelStream =
@@ -602,7 +706,10 @@ where
                 .unwrap_or_else(PoisonError::into_inner)
                 .write_message(&buffer[..count], &mut ciphertext);
             let Ok(written) = written else { break };
-            if write_frame(&mut net_tx, &ciphertext[..written]).await.is_err() {
+            if write_frame(&mut net_tx, &ciphertext[..written])
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -620,11 +727,15 @@ fn attach_dir(app: &tauri::AppHandle) -> Result<PathBuf, BridgeError> {
 }
 
 /// Loads the device identity off the async runtime (the store is synchronous file I/O).
-pub async fn device_identity(app: &tauri::AppHandle) -> Result<(PathBuf, AttachIdentity), BridgeError> {
+pub async fn device_identity(
+    app: &tauri::AppHandle,
+) -> Result<(PathBuf, AttachIdentity), BridgeError> {
     let dir = attach_dir(app)?;
-    tauri::async_runtime::spawn_blocking(move || load_or_generate_identity(&dir).map(|identity| (dir, identity)))
-        .await
-        .map_err(|_| BridgeError::StoreFailed)?
+    tauri::async_runtime::spawn_blocking(move || {
+        load_or_generate_identity(&dir).map(|identity| (dir, identity))
+    })
+    .await
+    .map_err(|_| BridgeError::StoreFailed)?
 }
 
 /// The public half of this phone's attach key, for account device registration.
@@ -662,7 +773,12 @@ pub struct NativeDirectProbeResponse {
 
 impl NativeDirectProbeResponse {
     fn failed(error: BridgeError) -> Self {
-        Self { ok: false, rtt_ms: None, machine_attach_public_key: None, code: Some(error.code()) }
+        Self {
+            ok: false,
+            rtt_ms: None,
+            machine_attach_public_key: None,
+            code: Some(error.code()),
+        }
     }
 }
 
@@ -752,15 +868,23 @@ pub(crate) mod test_machine {
     use std::future::Future;
     use std::net::SocketAddr;
 
-    pub(crate) async fn spawn<F, Fut>(machine: AttachIdentity, machine_id: &str, epoch: &str, serve: F) -> SocketAddr
+    pub(crate) async fn spawn<F, Fut>(
+        machine: AttachIdentity,
+        machine_id: &str,
+        epoch: &str,
+        serve: F,
+    ) -> SocketAddr
     where
         F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind machine");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind machine");
         let addr = listener.local_addr().expect("machine addr");
         let responder = Arc::new(
-            AttachResponder::new(&machine, machine_id, DIRECT_ATTACH_SESSION_ID, epoch).expect("responder"),
+            AttachResponder::new(&machine, machine_id, DIRECT_ATTACH_SESSION_ID, epoch)
+                .expect("responder"),
         );
         let serve = Arc::new(serve);
         tokio::spawn(async move {
@@ -768,8 +892,13 @@ pub(crate) mod test_machine {
                 let responder = Arc::clone(&responder);
                 let serve = Arc::clone(&serve);
                 tokio::spawn(async move {
-                    let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else { return };
-                    let Ok((secure, _)) = responder.accept(WebSocketByteStream::new(socket), |_| true).await else {
+                    let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else {
+                        return;
+                    };
+                    let Ok((secure, _)) = responder
+                        .accept(WebSocketByteStream::new(socket), |_| true)
+                        .await
+                    else {
                         return;
                     };
                     serve(secure_byte_stream(secure)).await;
@@ -793,16 +922,28 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join(IDENTITY_FILE)).expect("meta").permissions().mode();
+            let mode = std::fs::metadata(dir.path().join(IDENTITY_FILE))
+                .expect("meta")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
     }
 
     #[test]
     fn a_closed_stream_is_a_disconnect_and_a_failed_proof_is_a_key_change() {
-        assert_eq!(map_attach_error(AttachError::StreamClosed), BridgeError::Unreachable);
-        assert_eq!(map_attach_error(AttachError::DecryptFailed("tag".into())), BridgeError::MachineKeyChanged);
-        assert_eq!(map_attach_error(AttachError::HandshakeFailed("static".into())), BridgeError::MachineKeyChanged);
+        assert_eq!(
+            map_attach_error(AttachError::StreamClosed),
+            BridgeError::Unreachable
+        );
+        assert_eq!(
+            map_attach_error(AttachError::DecryptFailed("tag".into())),
+            BridgeError::MachineKeyChanged
+        );
+        assert_eq!(
+            map_attach_error(AttachError::HandshakeFailed("static".into())),
+            BridgeError::MachineKeyChanged
+        );
     }
 
     #[test]
@@ -811,8 +952,14 @@ mod tests {
         assert_eq!(check_pin(dir.path(), "m1", "1", "key-a"), Ok(()));
         record_pin(dir.path(), "m1", "1", "key-a").expect("pin");
         assert_eq!(check_pin(dir.path(), "m1", "1", "key-a"), Ok(()));
-        assert_eq!(check_pin(dir.path(), "m1", "1", "key-b"), Err(BridgeError::MachineKeyChanged));
-        assert_eq!(record_pin(dir.path(), "m1", "1", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(
+            check_pin(dir.path(), "m1", "1", "key-b"),
+            Err(BridgeError::MachineKeyChanged)
+        );
+        assert_eq!(
+            record_pin(dir.path(), "m1", "1", "key-b"),
+            Err(BridgeError::MachineKeyChanged)
+        );
         assert_eq!(check_pin(dir.path(), "m2", "1", "key-b"), Ok(()));
     }
 
@@ -822,19 +969,34 @@ mod tests {
         record_pin(dir.path(), "m1", "9", "key-a").expect("pin");
 
         // The same or an older epoch never replaces the key, and decimals compare by value.
-        assert_eq!(check_pin(dir.path(), "m1", "9", "key-b"), Err(BridgeError::MachineKeyChanged));
-        assert_eq!(check_pin(dir.path(), "m1", "8", "key-b"), Err(BridgeError::MachineKeyChanged));
-        assert_eq!(record_pin(dir.path(), "m1", "8", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(
+            check_pin(dir.path(), "m1", "9", "key-b"),
+            Err(BridgeError::MachineKeyChanged)
+        );
+        assert_eq!(
+            check_pin(dir.path(), "m1", "8", "key-b"),
+            Err(BridgeError::MachineKeyChanged)
+        );
+        assert_eq!(
+            record_pin(dir.path(), "m1", "8", "key-b"),
+            Err(BridgeError::MachineKeyChanged)
+        );
 
         // A re-enrollment (epoch 10 > 9) may bring a new key, which then becomes the pin.
         assert_eq!(check_pin(dir.path(), "m1", "10", "key-b"), Ok(()));
         record_pin(dir.path(), "m1", "10", "key-b").expect("re-pin");
-        assert_eq!(check_pin(dir.path(), "m1", "10", "key-a"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(
+            check_pin(dir.path(), "m1", "10", "key-a"),
+            Err(BridgeError::MachineKeyChanged)
+        );
         assert_eq!(check_pin(dir.path(), "m1", "10", "key-b"), Ok(()));
 
         // The same key proven at an older epoch keeps the newer one.
         record_pin(dir.path(), "m1", "3", "key-b").expect("same key");
-        assert_eq!(check_pin(dir.path(), "m1", "10", "key-c"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(
+            check_pin(dir.path(), "m1", "10", "key-c"),
+            Err(BridgeError::MachineKeyChanged)
+        );
         assert_eq!(check_pin(dir.path(), "m1", "11", "key-c"), Ok(()));
     }
 
@@ -845,7 +1007,10 @@ mod tests {
         write_private(&dir.path().join(PINS_FILE), legacy).expect("legacy store");
 
         // A pin of unknown epoch: no epoch can replace its key, but the same key still works.
-        assert_eq!(check_pin(dir.path(), "m1", "99", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(
+            check_pin(dir.path(), "m1", "99", "key-b"),
+            Err(BridgeError::MachineKeyChanged)
+        );
         assert_eq!(check_pin(dir.path(), "m1", "4", "key-a"), Ok(()));
 
         // Proving the same key rewrites the entry with its epoch, which later re-enrollments beat.
@@ -863,7 +1028,10 @@ mod tests {
         record_pin(dir.path(), "m2", "1", "key-x").expect("pin m2");
         clear_pin(dir.path(), "m2").expect("clear");
         assert_eq!(check_pin(dir.path(), "m2", "1", "key-y"), Ok(()));
-        assert_eq!(check_pin(dir.path(), "m1", "4", "key-b"), Err(BridgeError::MachineKeyChanged));
+        assert_eq!(
+            check_pin(dir.path(), "m1", "4", "key-b"),
+            Err(BridgeError::MachineKeyChanged)
+        );
         clear_pin(dir.path(), "absent").expect("clearing an absent pin is a no-op");
     }
 
@@ -879,7 +1047,10 @@ mod tests {
         };
         assert_eq!(
             tunnel_target(&params),
-            Ok((String::from("wss://relay.example.com/tunnel/opaque/opaque-1"), String::from("opaque-1")))
+            Ok((
+                String::from("wss://relay.example.com/tunnel/opaque/opaque-1"),
+                String::from("opaque-1")
+            ))
         );
         // A home node is dialed on its own origin, with the session it issued.
         let home = StreamParams {
@@ -893,18 +1064,49 @@ mod tests {
                 String::from("opaque-1")
             ))
         );
-        let plain_relay = StreamParams { relay_origin: Some("http://relay.example.com".into()), ..params.clone() };
-        assert_eq!(tunnel_target(&plain_relay), Err(BridgeError::InvalidRequest));
-        let bad_session = StreamParams { session_id: "../x".into(), ..params.clone() };
-        assert_eq!(tunnel_target(&bad_session), Err(BridgeError::InvalidRequest));
-        let direct = StreamParams { direct_ws_url: Some("http://192.168.1.5:7681".into()), ..params.clone() };
+        let plain_relay = StreamParams {
+            relay_origin: Some("http://relay.example.com".into()),
+            ..params.clone()
+        };
+        assert_eq!(
+            tunnel_target(&plain_relay),
+            Err(BridgeError::InvalidRequest)
+        );
+        let bad_session = StreamParams {
+            session_id: "../x".into(),
+            ..params.clone()
+        };
+        assert_eq!(
+            tunnel_target(&bad_session),
+            Err(BridgeError::InvalidRequest)
+        );
+        let direct = StreamParams {
+            direct_ws_url: Some("http://192.168.1.5:7681".into()),
+            ..params.clone()
+        };
         assert_eq!(
             tunnel_target(&direct),
-            Ok((String::from("ws://192.168.1.5:7681/api/v1/attach"), String::from("direct")))
+            Ok((
+                String::from("ws://192.168.1.5:7681/api/v1/attach"),
+                String::from("direct")
+            ))
         );
-        assert_eq!(direct_attach_url("wss://host.tail/api/v1/attach").as_deref(), Ok("wss://host.tail/api/v1/attach"));
-        for hostile in ["javascript:alert(1)", "ws://user@host", "ws://host/#frag", "ftp://host", "ws://"] {
-            assert_eq!(direct_attach_url(hostile), Err(BridgeError::InvalidRequest), "{hostile}");
+        assert_eq!(
+            direct_attach_url("wss://host.tail/api/v1/attach").as_deref(),
+            Ok("wss://host.tail/api/v1/attach")
+        );
+        for hostile in [
+            "javascript:alert(1)",
+            "ws://user@host",
+            "ws://host/#frag",
+            "ftp://host",
+            "ws://",
+        ] {
+            assert_eq!(
+                direct_attach_url(hostile),
+                Err(BridgeError::InvalidRequest),
+                "{hostile}"
+            );
         }
     }
 
@@ -932,7 +1134,10 @@ mod tests {
         };
         let answer = probe_direct_route(store.path(), &device, &request).await;
         assert!(answer.ok, "{answer:?}");
-        assert_eq!(answer.machine_attach_public_key.as_deref(), Some(machine.public_key.as_str()));
+        assert_eq!(
+            answer.machine_attach_public_key.as_deref(),
+            Some(machine.public_key.as_str())
+        );
         assert!(answer.rtt_ms.is_some());
         let json = serde_json::to_value(&answer).expect("json");
         assert_eq!(json["ok"], true);
@@ -948,16 +1153,30 @@ mod tests {
             ..request.clone()
         };
         let answer = probe_direct_route(store.path(), &device, &changed).await;
-        assert_eq!(answer, NativeDirectProbeResponse::failed(BridgeError::Unreachable));
-        assert_eq!(serde_json::to_value(&answer).expect("json")["code"], "UNREACHABLE");
         assert_eq!(
-            check_pin(store.path(), "m2", "7", &generate_attach_identity().public_key),
+            answer,
+            NativeDirectProbeResponse::failed(BridgeError::Unreachable)
+        );
+        assert_eq!(
+            serde_json::to_value(&answer).expect("json")["code"],
+            "UNREACHABLE"
+        );
+        assert_eq!(
+            check_pin(
+                store.path(),
+                "m2",
+                "7",
+                &generate_attach_identity().public_key
+            ),
             Ok(())
         );
 
         // The first proven key is pinned: a request naming another key never dials.
         let other = generate_attach_identity();
-        let repinned = NativeDirectProbeRequest { machine_attach_public_key: other.public_key, ..request };
+        let repinned = NativeDirectProbeRequest {
+            machine_attach_public_key: other.public_key,
+            ..request
+        };
         let answer = probe_direct_route(store.path(), &device, &repinned).await;
         assert_eq!(answer.code, Some("MACHINE_KEY_CHANGED"));
     }
@@ -975,7 +1194,9 @@ mod tests {
             relay_origin: None,
             direct_ws_url: Some(format!("ws://{addr}")),
         };
-        let secure = open_authenticated_stream(&params, &device, Duration::from_secs(10)).await.expect("attach");
+        let secure = open_authenticated_stream(&params, &device, Duration::from_secs(10))
+            .await
+            .expect("attach");
         let mut pipe = secure_byte_stream(secure);
         let payload = vec![0x5au8; SEGMENT * 3 + 17];
         pipe.write_all(&payload).await.expect("write");

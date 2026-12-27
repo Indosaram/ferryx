@@ -11,6 +11,9 @@
 //! - `sending` -> `failed` for a permanent refusal (5xx, invalid address) or once the retry cap
 //!   is reached.
 //!
+//! A `confirm` row (phones) is never claimed by the scheduler: only the user's explicit send
+//! claims it. A failed pre-send attempt leaves its due time alone, so the user is asked again.
+//!
 //! A `sending` row that no task in this process is delivering ("stuck", e.g. after a crash) is
 //! never replayed on its own; the user retries or cancels it.
 //!
@@ -76,10 +79,21 @@ fn claim(conn: &rusqlite::Connection, now: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "UPDATE send_later SET status='sending', retry_count=retry_count+1, last_error=NULL
-         WHERE id=(SELECT id FROM send_later WHERE status='pending'
+         WHERE id=(SELECT id FROM send_later WHERE status='pending' AND mode='auto'
            AND julianday(scheduled_at)<=julianday(?1)
            ORDER BY julianday(scheduled_at),id LIMIT 1) AND status='pending' RETURNING id",
             [now],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn claim_confirmed(conn: &rusqlite::Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "UPDATE send_later SET status='sending', retry_count=retry_count+1, last_error=NULL
+         WHERE id=?1 AND status='pending' AND mode='confirm' RETURNING id",
+            [id],
             |row| row.get(0),
         )
         .optional()?)
@@ -115,7 +129,13 @@ fn request(conn: &rusqlite::Connection, id: &str) -> Result<ComposeEmailRequest>
         body_text: value.5,
         body_html: value.6,
         read_receipt: value.7,
-        attachments: value.8.as_deref().map(serde_json::from_str).transpose()?,
+        // Rows of earlier versions hold the text `null` when nothing is attached.
+        attachments: value
+            .8
+            .as_deref()
+            .map(serde_json::from_str::<Option<_>>)
+            .transpose()?
+            .flatten(),
         in_reply_to: value.9,
         references: value.10,
     })
@@ -149,13 +169,13 @@ async fn deliver(ctx: &crate::state::AppCtx, id: &str) -> Result<()> {
 }
 
 /// Errors that happen before the server could have accepted the message and that may clear
-/// up on their own (connectivity, a 4xx, an expired login or token). Permanent refusals
-/// (`Validation`), a broken stored secret and post-DATA uncertainty are not retried.
+/// up on their own (connectivity, a 4xx, a failing server, an expired login or token).
+/// Permanent refusals (`Validation`), a broken stored secret and post-DATA uncertainty are
+/// not retried.
 pub(super) fn is_presend_transient(error: &MailFfiError) -> bool {
     matches!(
         error,
-        MailFfiError::Core(AppError::Network(_))
-            | MailFfiError::Core(AppError::Auth(_))
+        MailFfiError::Core(AppError::Network(_) | AppError::Server(_) | AppError::Auth(_))
             | MailFfiError::OAuth2Refresh(_)
             | MailFfiError::MissingCredentials(_)
             | MailFfiError::Pool(_)
@@ -200,7 +220,7 @@ fn record(
     let row = match outcome {
         Outcome::Sent => conn
             .query_row(
-                "UPDATE send_later SET status='sent', last_error=NULL
+                "UPDATE send_later SET status='sent', last_error=NULL, attachments_json=NULL
                  WHERE id=?1 AND status='sending' RETURNING status, account_id",
                 params![id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -243,7 +263,8 @@ fn record(
             } else {
                 let next = (now + chrono::Duration::seconds(backoff_secs(attempts))).to_rfc3339();
                 conn.query_row(
-                    "UPDATE send_later SET status='pending', last_error=?2, scheduled_at=?3
+                    "UPDATE send_later SET status='pending', last_error=?2,
+                     scheduled_at=CASE mode WHEN 'confirm' THEN scheduled_at ELSE ?3 END
                      WHERE id=?1 AND status='sending' RETURNING status, account_id",
                     params![id, error, next],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -255,52 +276,78 @@ fn record(
     Ok(row)
 }
 
-/// Delivers every row due at `now` (at most 50 per call).
+/// Marks `id` live. Called while the claiming connection is still held, so nobody can see the
+/// row as `sending` without also seeing that its attempt is live.
+pub(super) fn mark_live(id: Option<String>) -> Option<String> {
+    if let Some(id) = &id {
+        in_flight().insert(id.clone());
+    }
+    id
+}
+
+/// Delivers a claimed row and records what happened.
+async fn attempt(
+    ctx: &crate::state::AppCtx,
+    id: String,
+    clock: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let _live = InFlight(id.clone());
+    let outcome = outcome_of(deliver(ctx, &id).await);
+    let record_id = id.clone();
+    let recorded_outcome = outcome.clone();
+    let finished = db(ctx, move |conn| {
+        let row = record(conn, &record_id, &recorded_outcome, clock);
+        // Cleared under the same connection hold as the status change.
+        in_flight().remove(&record_id);
+        row
+    })
+    .await?;
+    let Some((status, account_id)) = finished else {
+        return Ok(());
+    };
+    let error = match &outcome {
+        Outcome::Sent => None,
+        Outcome::Uncertain(e) | Outcome::Retry(e) | Outcome::Failed(e) => Some(e.as_str()),
+    };
+    let event = match status.as_str() {
+        "sent" => "sendLaterSent",
+        "uncertain" => "sendLaterUncertain",
+        "failed" => "sendLaterFailed",
+        // Back in the queue for a later attempt: nothing for the user yet.
+        _ => return Ok(()),
+    };
+    super::emit_scheduler_event(event, &id, Some(&account_id), None, error);
+    Ok(())
+}
+
+/// Delivers every `auto` row due at `now` (at most 50 per call).
 pub(super) async fn run(ctx: &crate::state::AppCtx, now: &str) -> Result<()> {
     let clock = chrono::DateTime::parse_from_rfc3339(now)
         .map(|t| t.with_timezone(&chrono::Utc))
         .unwrap_or_else(|_| chrono::Utc::now());
     for _ in 0..50 {
+        // Held over claim, delivery and record: a suspending host waits for all three.
+        let _delivering = crate::sync::delivery_in_flight();
         let due = now.to_owned();
-        let claimed = db(ctx, move |conn| {
-            let id = claim(conn, &due)?;
-            if let Some(id) = &id {
-                // Marked while the connection is still held, so nobody can see the row as
-                // `sending` without also seeing that its attempt is live.
-                in_flight().insert(id.clone());
-            }
-            Ok(id)
-        })
-        .await?;
+        let claimed = db(ctx, move |conn| Ok(mark_live(claim(conn, &due)?))).await?;
         let Some(id) = claimed else { break };
-        let _live = InFlight(id.clone());
-        let outcome = outcome_of(deliver(ctx, &id).await);
-        let record_id = id.clone();
-        let recorded_outcome = outcome.clone();
-        let finished = db(ctx, move |conn| {
-            let row = record(conn, &record_id, &recorded_outcome, clock);
-            // Cleared under the same connection hold as the status change.
-            in_flight().remove(&record_id);
-            row
-        })
-        .await?;
-        let Some((status, account_id)) = finished else {
-            continue;
-        };
-        let error = match &outcome {
-            Outcome::Sent => None,
-            Outcome::Uncertain(e) | Outcome::Retry(e) | Outcome::Failed(e) => Some(e.as_str()),
-        };
-        let event = match status.as_str() {
-            "sent" => "sendLaterSent",
-            "uncertain" => "sendLaterUncertain",
-            "failed" => "sendLaterFailed",
-            // Back in the queue for a later attempt: nothing for the user yet.
-            _ => continue,
-        };
-        super::emit_scheduler_event(event, &id, Some(&account_id), None, error);
+        attempt(ctx, id, clock).await?;
     }
     Ok(())
+}
+
+/// The user's explicit send of a `confirm` row. Returns whether this call claimed it: a repeated
+/// tap, or a row that is no longer pending, sends nothing.
+pub(super) async fn send_confirmed(ctx: &crate::state::AppCtx, id: &str) -> Result<bool> {
+    let _delivering = crate::sync::delivery_in_flight();
+    let wanted = id.to_owned();
+    let claimed = db(ctx, move |conn| {
+        Ok(mark_live(claim_confirmed(conn, &wanted)?))
+    })
+    .await?;
+    let Some(id) = claimed else { return Ok(false) };
+    attempt(ctx, id, chrono::Utc::now()).await?;
+    Ok(true)
 }
 
 #[cfg(test)]

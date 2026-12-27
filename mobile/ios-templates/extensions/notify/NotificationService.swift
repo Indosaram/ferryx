@@ -14,6 +14,9 @@ final class NotificationService: UNNotificationServiceExtension {
     private var contentHandler: ((UNNotificationContent) -> Void)?
     private var bestAttemptContent: UNMutableNotificationContent?
     private var isClearEnvelope = false
+    /// The relay's own content of a mail signal, delivered when nothing better is known.
+    private var relayContent: UNNotificationContent?
+    private let delivery = NSLock()
 
     override func didReceive(
         _ request: UNNotificationRequest,
@@ -24,6 +27,14 @@ final class NotificationService: UNNotificationServiceExtension {
             ?? UNMutableNotificationContent()
         self.bestAttemptContent = mutable
         self.isClearEnvelope = false
+
+        // Relay mail signals carry `ferryx.kind`; only a sealed envelope is a push of ours below.
+        if let signal = request.content.userInfo["ferryx"] as? [String: Any],
+           let kind = signal["kind"] as? String, kind != "sealed-envelope" {
+            relayContent = request.content
+            deliverMail(kind: kind, handle: signal["mailbox"] as? String, content: mutable)
+            return
+        }
 
         guard let envelope = extractEnvelope(from: request.content.userInfo) else {
             applyScrubbedFallback(to: mutable)
@@ -79,6 +90,10 @@ final class NotificationService: UNNotificationServiceExtension {
                 mutable.userInfo["url"] = url
             }
             applyLoudness(payload?.loudness, to: mutable)
+            if let payload, let mailKey = payload.mail_key {
+                deliverSealedMail(mailKey, payload: payload, content: mutable)
+                return
+            }
             contentHandler(mutable)
         } catch {
             if isClear {
@@ -92,6 +107,11 @@ final class NotificationService: UNNotificationServiceExtension {
 
     override func serviceExtensionTimeWillExpire() {
         guard let handler = contentHandler, let content = bestAttemptContent else { return }
+        if let relayContent {
+            // Too slow: the relay's generic new-mail text stands, with no invented sender.
+            finish(with: relayContent)
+            return
+        }
         if isClearEnvelope {
             suppressClearContent(content)
         } else {
@@ -104,11 +124,91 @@ final class NotificationService: UNNotificationServiceExtension {
         content.title = ""
         content.body = ""
         content.subtitle = ""
-        content.sound = nil
         content.badge = nil
+        quiet(content)
+    }
+
+    private func deliverMail(kind: String, handle: String?, content: UNMutableNotificationContent) {
+        if kind == "watched-arrived", let handle {
+            // The relay's text stands; the app's next sync names the message in the same slot.
+            if finish(with: content) { MailAlertEnvironment.recordWatched(handle) }
+            return
+        }
+        guard kind == "gmail-changed" || kind == "outlook-arrived", let handle else {
+            finish(with: content)
+            return
+        }
+        let filtering = Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = MailAlert.check(handle: handle, environment: .device())
+            if case let .arrival(key, title, body) = result {
+                content.title = title
+                content.body = body
+                if self.finish(with: content) { MailAlertEnvironment.recordAnnounced(key) }
+            } else if MailAlert.suppresses(result, kind: kind, filtering: filtering) {
+                self.finish(with: UNNotificationContent())
+            } else if result == .filtered {
+                // Without the entitlement something is shown: the relay's text, silently.
+                self.quiet(content)
+                self.finish(with: content)
+            } else {
+                self.finish(with: content)
+            }
+        }
+    }
+
+    /// A watching computer's alert follows the account's setting, and a message the phone
+    /// already announced is not alerted again.
+    private func deliverSealedMail(_ key: String, payload: DecryptedPushPayload, content: UNMutableNotificationContent) {
+        let environment = MailAlertEnvironment.device()
+        let filtering = Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false
+        let rule = environment.rule(payload.account ?? "")
+        guard let alert = MailAlert.shown(
+            rule,
+            category: payload.category ?? "",
+            sender: nonEmpty(payload.title) ?? "Ferryx",
+            subject: payload.body ?? ""
+        ) else {
+            if filtering {
+                finish(with: UNNotificationContent())
+            } else {
+                content.title = "Ferryx"
+                content.body = rule.newMail
+                quiet(content)
+                finish(with: content)
+            }
+            return
+        }
+        content.title = alert.title
+        content.body = alert.body
+        let plan = MailAlert.sealedDelivery(announced: environment.isAnnounced(key), filtering: filtering)
+        switch plan {
+        case .announce:
+            if finish(with: content) { MailAlertEnvironment.recordAnnounced(key) }
+        case .withdraw:
+            finish(with: UNNotificationContent())
+        case .quiet:
+            quiet(content)
+            finish(with: content)
+        }
+    }
+
+    private func quiet(_ content: UNMutableNotificationContent) {
+        content.sound = nil
         if #available(iOS 15.0, macOS 12.0, *) {
             content.interruptionLevel = .passive
         }
+    }
+
+    /// Delivers once; false when the other path already did.
+    @discardableResult
+    private func finish(with content: UNNotificationContent) -> Bool {
+        delivery.lock()
+        defer { delivery.unlock() }
+        guard let handler = contentHandler else { return false }
+        contentHandler = nil
+        handler(content)
+        return true
     }
 
     private func applyScrubbedFallback(to content: UNMutableNotificationContent) {

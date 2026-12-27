@@ -93,9 +93,13 @@ impl From<PreviewError> for CommandError {
             other => CommandError {
                 code: other.code(),
                 message: match other {
-                    PreviewError::TargetNotLoopback => "Preview only reaches 127.0.0.1 or ::1 on the computer.",
+                    PreviewError::TargetNotLoopback => {
+                        "Preview only reaches 127.0.0.1 or ::1 on the computer."
+                    }
                     PreviewError::NotFound => "That preview is no longer running.",
-                    PreviewError::TicketUnavailable => "The preview could not get a fresh connection ticket.",
+                    PreviewError::TicketUnavailable => {
+                        "The preview could not get a fresh connection ticket."
+                    }
                     PreviewError::BindFailed => "The phone could not open a local preview port.",
                     _ => "The request was not valid.",
                 },
@@ -111,7 +115,10 @@ pub fn validate_preview_target(host: &str, port: u16) -> Result<SocketAddr, Prev
         return Err(PreviewError::TargetNotLoopback);
     }
     let trimmed = host.trim();
-    let literal = match trimmed.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')) {
+    let literal = match trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
         Some("::1") => "::1",
         Some(_) => return Err(PreviewError::TargetNotLoopback),
         None => trimmed,
@@ -127,7 +134,9 @@ pub fn validate_preview_target(host: &str, port: u16) -> Result<SocketAddr, Prev
 fn is_ticket(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn random_token() -> String {
@@ -142,7 +151,10 @@ fn digest(value: &[u8]) -> [u8; 32] {
 
 /// Compares two digests without an early exit, so timing reveals nothing about the prefix.
 fn same_digest(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    left.iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 fn now_ms() -> u64 {
@@ -162,7 +174,12 @@ pub struct TicketPool {
 impl TicketPool {
     pub fn new(initial: Option<String>, request_more: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
-            queue: Mutex::new(initial.into_iter().filter(|ticket| is_ticket(ticket)).collect()),
+            queue: Mutex::new(
+                initial
+                    .into_iter()
+                    .filter(|ticket| is_ticket(ticket))
+                    .collect(),
+            ),
             arrived: Notify::new(),
             request_more: Box::new(request_more),
         }
@@ -184,7 +201,10 @@ impl TicketPool {
     }
 
     fn pop(&self) -> Option<String> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner).pop_front()
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
     }
 
     pub async fn take(&self) -> Result<String, PreviewError> {
@@ -209,7 +229,8 @@ impl TicketPool {
 pub trait UpstreamIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> UpstreamIo for T {}
 
-pub type UpstreamFuture = Pin<Box<dyn Future<Output = Result<Box<dyn UpstreamIo>, PreviewError>> + Send>>;
+pub type UpstreamFuture =
+    Pin<Box<dyn Future<Output = Result<Box<dyn UpstreamIo>, PreviewError>> + Send>>;
 
 /// Opens one upstream connection per local connection.
 pub trait UpstreamDialer: Send + Sync + 'static {
@@ -243,9 +264,10 @@ impl UpstreamDialer for TunnelDialer {
         let pin_dir = self.pin_dir.clone();
         Box::pin(async move {
             let ticket = tickets.take().await?;
-            let secure = attach_bridge::open_authenticated_stream(&params, &identity, UPSTREAM_TIMEOUT)
-                .await
-                .map_err(PreviewError::Upstream)?;
+            let secure =
+                attach_bridge::open_authenticated_stream(&params, &identity, UPSTREAM_TIMEOUT)
+                    .await
+                    .map_err(PreviewError::Upstream)?;
             let (machine_id, epoch, key) = (
                 params.machine_id.clone(),
                 params.enrollment_epoch.clone(),
@@ -254,9 +276,9 @@ impl UpstreamDialer for TunnelDialer {
             tokio::task::spawn_blocking(move || {
                 attach_bridge::record_pin(&pin_dir, &machine_id, &epoch, &key)
             })
-                .await
-                .map_err(|_| PreviewError::Upstream(BridgeError::StoreFailed))?
-                .map_err(PreviewError::Upstream)?;
+            .await
+            .map_err(|_| PreviewError::Upstream(BridgeError::StoreFailed))?
+            .map_err(PreviewError::Upstream)?;
             let pipe = attach_bridge::secure_byte_stream(secure);
             let (socket, _) = tokio::time::timeout(
                 UPSTREAM_TIMEOUT,
@@ -279,7 +301,11 @@ pub struct PreviewConfig {
 
 impl Default for PreviewConfig {
     fn default() -> Self {
-        Self { idle_ttl_ms: IDLE_TTL_MS, max_conns: MAX_CONNS, max_body_bytes: MAX_BODY_BYTES }
+        Self {
+            idle_ttl_ms: IDLE_TTL_MS,
+            max_conns: MAX_CONNS,
+            max_body_bytes: MAX_BODY_BYTES,
+        }
     }
 }
 
@@ -314,7 +340,8 @@ impl Site {
 
     fn is_idle(&self, now: u64) -> bool {
         self.active_conns.load(Ordering::Acquire) == 0
-            && now.saturating_sub(self.last_active_ms.load(Ordering::Relaxed)) >= self.config.idle_ttl_ms
+            && now.saturating_sub(self.last_active_ms.load(Ordering::Relaxed))
+                >= self.config.idle_ttl_ms
     }
 
     fn cookie_matches(&self, headers: &HeaderMap) -> bool {
@@ -352,7 +379,10 @@ struct ConnectionTasks(Mutex<Vec<AbortOnDrop>>);
 
 impl ConnectionTasks {
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(AbortOnDrop(tokio::spawn(task)));
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(AbortOnDrop(tokio::spawn(task)));
     }
 
     fn take(&self) -> Vec<AbortOnDrop> {
@@ -405,8 +435,13 @@ impl PreviewRegistry {
         config: PreviewConfig,
     ) -> Result<StartedPreview, PreviewError> {
         let target = validate_preview_target(&target.ip().to_string(), target.port())?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|_| PreviewError::BindFailed)?;
-        let port = listener.local_addr().map_err(|_| PreviewError::BindFailed)?.port();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|_| PreviewError::BindFailed)?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| PreviewError::BindFailed)?
+            .port();
         let token = random_token();
         let cookie = random_token();
         let now = now_ms();
@@ -425,7 +460,11 @@ impl PreviewRegistry {
             tickets,
             shutdown: Notify::new(),
         });
-        let task = tokio::spawn(serve_site(listener, Arc::clone(&site), Arc::downgrade(self)));
+        let task = tokio::spawn(serve_site(
+            listener,
+            Arc::clone(&site),
+            Arc::downgrade(self),
+        ));
         let previous = self
             .sites
             .lock()
@@ -443,12 +482,19 @@ impl PreviewRegistry {
     }
 
     fn forget(&self, site_id: &str) {
-        self.sites.lock().unwrap_or_else(PoisonError::into_inner).remove(site_id);
+        self.sites
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(site_id);
     }
 
     /// Stops one site; its listener and every connection are gone when this returns.
     pub async fn stop(&self, site_id: &str) -> bool {
-        let entry = self.sites.lock().unwrap_or_else(PoisonError::into_inner).remove(site_id);
+        let entry = self
+            .sites
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(site_id);
         match entry {
             Some(entry) => {
                 entry.task.abort();
@@ -490,7 +536,11 @@ impl PreviewRegistry {
                 last_active_ms: entry.site.last_active_ms.load(Ordering::Relaxed),
             })
             .collect();
-        summaries.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.site_id.cmp(&b.site_id)));
+        summaries.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.site_id.cmp(&b.site_id))
+        });
         summaries
     }
 
@@ -515,7 +565,8 @@ async fn reject_busy(mut tcp: TcpStream) {
 
 async fn serve_site(listener: TcpListener, site: Arc<Site>, registry: Weak<PreviewRegistry>) {
     let mut connections = JoinSet::new();
-    let check_every = Duration::from_millis((site.config.idle_ttl_ms / 4).max(1)).min(IDLE_CHECK_MAX);
+    let check_every =
+        Duration::from_millis((site.config.idle_ttl_ms / 4).max(1)).min(IDLE_CHECK_MAX);
     let mut idle_check = tokio::time::interval(check_every);
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -571,14 +622,19 @@ async fn serve_connection(tcp: TcpStream, site: Arc<Site>, _slot: ConnectionSlot
 }
 
 fn full(body: impl Into<Bytes>) -> ProxyBody {
-    Full::new(body.into()).map_err(|never: Infallible| match never {}).boxed()
+    Full::new(body.into())
+        .map_err(|never: Infallible| match never {})
+        .boxed()
 }
 
 fn plain(status: StatusCode, code: &'static str) -> Response<ProxyBody> {
     let mut response = Response::new(full(code));
     *response.status_mut() = status;
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
@@ -601,9 +657,15 @@ async fn enter(request: Request<Incoming>, site: &Site) -> Response<ProxyBody> {
         Method::GET => {
             let mut response = Response::new(full(ENTER_PAGE));
             let headers = response.headers_mut();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(
@@ -621,7 +683,10 @@ async fn enter(request: Request<Incoming>, site: &Site) -> Response<ProxyBody> {
             if !origin_ok {
                 return plain(StatusCode::FORBIDDEN, "PREVIEW_ORIGIN_MISMATCH");
             }
-            let Ok(body) = Limited::new(request.into_body(), MAX_TOKEN_BODY).collect().await else {
+            let Ok(body) = Limited::new(request.into_body(), MAX_TOKEN_BODY)
+                .collect()
+                .await
+            else {
                 return plain(StatusCode::PAYLOAD_TOO_LARGE, "PREVIEW_TOKEN_TOO_LARGE");
             };
             let token = body.to_bytes();
@@ -630,11 +695,17 @@ async fn enter(request: Request<Incoming>, site: &Site) -> Response<ProxyBody> {
             }
             let mut response = Response::new(full(Bytes::new()));
             *response.status_mut() = StatusCode::NO_CONTENT;
-            let cookie = format!("{}={}; HttpOnly; SameSite=Strict; Path=/", site.auth_cookie(), site.cookie);
+            let cookie = format!(
+                "{}={}; HttpOnly; SameSite=Strict; Path=/",
+                site.auth_cookie(),
+                site.cookie
+            );
             match HeaderValue::from_str(&cookie) {
                 Ok(value) => {
                     response.headers_mut().insert(header::SET_COOKIE, value);
-                    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                     response
                 }
                 Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "PREVIEW_COOKIE_FAILED"),
@@ -652,7 +723,10 @@ async fn handle(
 ) -> Response<ProxyBody> {
     site.touch();
     let expected_host = format!("127.0.0.1:{}", site.port);
-    let host = request.headers().get(header::HOST).and_then(|value| value.to_str().ok());
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
     if host != Some(expected_host.as_str()) {
         return plain(StatusCode::FORBIDDEN, "PREVIEW_HOST_MISMATCH");
     }
@@ -688,7 +762,11 @@ fn rewrite_request_headers(headers: &mut HeaderMap, site: &Site) {
         headers.insert(header::HOST, value);
     }
     let local_origin = site.local_origin();
-    if headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) == Some(local_origin.as_str()) {
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        == Some(local_origin.as_str())
+    {
         if let Ok(value) = HeaderValue::from_str(&format!("http://{authority}")) {
             headers.insert(header::ORIGIN, value);
         }
@@ -712,12 +790,18 @@ fn rewrite_request_headers(headers: &mut HeaderMap, site: &Site) {
 }
 
 fn harden_response_headers(headers: &mut HeaderMap, site: &Site) {
-    if headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some_and(|value| value.as_bytes() == b"*") {
+    if headers
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_some_and(|value| value.as_bytes() == b"*")
+    {
         headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
     }
     headers.remove("service-worker-allowed");
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     let port = site.port;
     if let Ok(policy) = HeaderValue::from_str(&format!(
         "connect-src 'self' http://127.0.0.1:{port} ws://127.0.0.1:{port}"
@@ -771,7 +855,9 @@ async fn forward(
             Err(error) => {
                 if matches!(
                     error,
-                    PreviewError::Upstream(BridgeError::MachineKeyChanged | BridgeError::Unauthenticated)
+                    PreviewError::Upstream(
+                        BridgeError::MachineKeyChanged | BridgeError::Unauthenticated
+                    )
                 ) {
                     // The machine no longer proves who it is: the whole site goes, not one request.
                     site.shutdown.notify_one();
@@ -811,7 +897,10 @@ async fn forward(
     drop(slot);
     let (mut parts, body) = response.into_parts();
     harden_response_headers(&mut parts.headers, site);
-    Response::from_parts(parts, body.map_err(|error| Box::new(error) as BoxError).boxed())
+    Response::from_parts(
+        parts,
+        body.map_err(|error| Box::new(error) as BoxError).boxed(),
+    )
 }
 
 static REGISTRY: LazyLock<Arc<PreviewRegistry>> = LazyLock::new(Arc::default);
@@ -843,7 +932,10 @@ impl std::fmt::Debug for PreviewStartRequest {
             .field("relay_origin", &self.relay_origin)
             .field("session_id", &self.session_id)
             .field("enrollment_epoch", &self.enrollment_epoch)
-            .field("pinned_machine_attach_public_key", &self.pinned_machine_attach_public_key)
+            .field(
+                "pinned_machine_attach_public_key",
+                &self.pinned_machine_attach_public_key,
+            )
             .field("preview_socket_ticket", &"[REDACTED]")
             .field("direct_ws_url", &self.direct_ws_url)
             .finish()
@@ -880,18 +972,38 @@ pub async fn preview_start(
         tauri::async_runtime::spawn_blocking(move || {
             attach_bridge::check_pin(&dir, &machine_id, &epoch, &key)
         })
-            .await
-            .map_err(|_| CommandError::from(BridgeError::StoreFailed))??;
+        .await
+        .map_err(|_| CommandError::from(BridgeError::StoreFailed))??;
     }
     let site_id = random_token();
     let tickets = {
         let site_id = site_id.clone();
-        Arc::new(TicketPool::new(Some(request.preview_socket_ticket), move || {
-            let _ = app.emit(TICKET_NEEDED_EVENT, serde_json::json!({ "siteId": site_id }));
-        }))
+        Arc::new(TicketPool::new(
+            Some(request.preview_socket_ticket),
+            move || {
+                let _ = app.emit(
+                    TICKET_NEEDED_EVENT,
+                    serde_json::json!({ "siteId": site_id }),
+                );
+            },
+        ))
     };
-    let dialer = Arc::new(TunnelDialer { params, identity, target, tickets: Arc::clone(&tickets), pin_dir });
-    Ok(REGISTRY.start(site_id, target, dialer, Some(tickets), PreviewConfig::default()).await?)
+    let dialer = Arc::new(TunnelDialer {
+        params,
+        identity,
+        target,
+        tickets: Arc::clone(&tickets),
+        pin_dir,
+    });
+    Ok(REGISTRY
+        .start(
+            site_id,
+            target,
+            dialer,
+            Some(tickets),
+            PreviewConfig::default(),
+        )
+        .await?)
 }
 
 #[tauri::command]
@@ -928,9 +1040,20 @@ mod tests {
 
     #[test]
     fn only_literal_loopback_targets_are_forwarded() {
-        assert_eq!(validate_preview_target("127.0.0.1", 5173).unwrap().to_string(), "127.0.0.1:5173");
-        assert_eq!(validate_preview_target("::1", 3000).unwrap().to_string(), "[::1]:3000");
-        assert_eq!(validate_preview_target("[::1]", 3000).unwrap().to_string(), "[::1]:3000");
+        assert_eq!(
+            validate_preview_target("127.0.0.1", 5173)
+                .unwrap()
+                .to_string(),
+            "127.0.0.1:5173"
+        );
+        assert_eq!(
+            validate_preview_target("::1", 3000).unwrap().to_string(),
+            "[::1]:3000"
+        );
+        assert_eq!(
+            validate_preview_target("[::1]", 3000).unwrap().to_string(),
+            "[::1]:3000"
+        );
         for host in [
             "localhost",
             "169.254.169.254",
@@ -942,9 +1065,16 @@ mod tests {
             "::ffff:127.0.0.1",
             "",
         ] {
-            assert_eq!(validate_preview_target(host, 8080), Err(PreviewError::TargetNotLoopback), "{host}");
+            assert_eq!(
+                validate_preview_target(host, 8080),
+                Err(PreviewError::TargetNotLoopback),
+                "{host}"
+            );
         }
-        assert_eq!(validate_preview_target("127.0.0.1", 0), Err(PreviewError::TargetNotLoopback));
+        assert_eq!(
+            validate_preview_target("127.0.0.1", 0),
+            Err(PreviewError::TargetNotLoopback)
+        );
     }
 
     #[test]
@@ -959,8 +1089,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {name}"))
         };
         assert_eq!(directive("frame-src "), "http://127.0.0.1:*");
-        assert_eq!(directive("connect-src "), "'self' https: wss:");
-        assert!(!csp.split_whitespace().any(|token| token == "http:"), "{csp}");
+        // The last two are the app's own mail protocol, by its iOS and Android names.
+        assert_eq!(
+            directive("connect-src "),
+            "'self' https: wss: ferryx-mail: http://ferryx-mail.localhost"
+        );
+        assert!(
+            !csp.split_whitespace().any(|token| token == "http:"),
+            "{csp}"
+        );
     }
 
     struct NeverDialer;
@@ -999,8 +1136,12 @@ mod tests {
             while let Ok((mut tcp, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let head = read_head(&mut tcp).await;
-                    if header_value(&head, "upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket")) {
-                        let key = header_value(&head, "sec-websocket-key").unwrap_or_default().to_owned();
+                    if header_value(&head, "upgrade")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+                    {
+                        let key = header_value(&head, "sec-websocket-key")
+                            .unwrap_or_default()
+                            .to_owned();
                         let accept = derive_accept_key(key.as_bytes());
                         let reply = format!(
                             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -1008,10 +1149,16 @@ mod tests {
                         if tcp.write_all(reply.as_bytes()).await.is_err() {
                             return;
                         }
-                        let mut socket =
-                            tokio_tungstenite::WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
+                        let mut socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            tcp,
+                            Role::Server,
+                            None,
+                        )
+                        .await;
                         while let Some(Ok(message)) = socket.next().await {
-                            if (message.is_text() || message.is_binary()) && socket.send(message).await.is_err() {
+                            if (message.is_text() || message.is_binary())
+                                && socket.send(message).await.is_err()
+                            {
                                 break;
                             }
                         }
@@ -1044,20 +1191,37 @@ mod tests {
             *sink.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.uri().to_string());
             Ok::<_, tokio_tungstenite::tungstenite::handshake::server::ErrorResponse>(response)
         };
-        let Ok(socket) = tokio_tungstenite::accept_hdr_async(pipe, callback).await else { return };
-        let Some(uri) = captured.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
-        seen.lock().unwrap_or_else(PoisonError::into_inner).push(uri.clone());
-        let expected = format!("/api/v1/tunnel/tcp?preview=true&host=127.0.0.1&port={}&ticket=", dev.port());
+        let Ok(socket) = tokio_tungstenite::accept_hdr_async(pipe, callback).await else {
+            return;
+        };
+        let Some(uri) = captured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(uri.clone());
+        let expected = format!(
+            "/api/v1/tunnel/tcp?preview=true&host=127.0.0.1&port={}&ticket=",
+            dev.port()
+        );
         if !uri.starts_with(&expected) {
             return;
         }
-        let Ok(mut tcp) = TcpStream::connect(dev).await else { return };
+        let Ok(mut tcp) = TcpStream::connect(dev).await else {
+            return;
+        };
         let mut socket = WebSocketByteStream::new(socket);
         let _ = tokio::io::copy_bidirectional(&mut socket, &mut tcp).await;
     }
 
     async fn raw(port: u16, request: String) -> String {
-        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.expect("connect proxy");
+        let mut tcp = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect proxy");
         tcp.write_all(request.as_bytes()).await.expect("write");
         let mut out = Vec::new();
         let _ = tcp.read_to_end(&mut out).await;
@@ -1065,7 +1229,11 @@ mod tests {
     }
 
     fn status(response: &str) -> u16 {
-        response.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0)
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0)
     }
 
     #[tokio::test]
@@ -1100,32 +1268,61 @@ mod tests {
         });
         let registry = Arc::new(PreviewRegistry::default());
         let started = registry
-            .start("site-1".into(), dev, dialer, Some(tickets), PreviewConfig::default())
+            .start(
+                "site-1".into(),
+                dev,
+                dialer,
+                Some(tickets),
+                PreviewConfig::default(),
+            )
             .await
             .expect("start");
         let port = started.port;
         let host = format!("127.0.0.1:{port}");
         assert_eq!(started.host, host);
-        let token = started.url.split_once("#t=").expect("token fragment").1.to_owned();
-        assert!(started.url.starts_with(&format!("http://{host}{ENTER_PATH}#t=")));
+        let token = started
+            .url
+            .split_once("#t=")
+            .expect("token fragment")
+            .1
+            .to_owned();
+        assert!(started
+            .url
+            .starts_with(&format!("http://{host}{ENTER_PATH}#t=")));
 
         let get = |path: &str, host: &str, cookie: Option<&str>| {
-            let cookie = cookie.map(|value| format!("Cookie: {value}\r\n")).unwrap_or_default();
+            let cookie = cookie
+                .map(|value| format!("Cookie: {value}\r\n"))
+                .unwrap_or_default();
             format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{cookie}Connection: close\r\n\r\n")
         };
         assert_eq!(status(&raw(port, get("/app.js", &host, None)).await), 401);
-        assert_eq!(status(&raw(port, get("/app.js", "evil.test", None)).await), 403);
-        assert_eq!(status(&raw(port, get("/app.js", "localhost", None)).await), 403);
+        assert_eq!(
+            status(&raw(port, get("/app.js", "evil.test", None)).await),
+            403
+        );
+        assert_eq!(
+            status(&raw(port, get("/app.js", "localhost", None)).await),
+            403
+        );
         let guess = format!("{AUTH_COOKIE_PREFIX}{port}=guess");
-        assert_eq!(status(&raw(port, get("/app.js", &host, Some(&guess))).await), 401);
+        assert_eq!(
+            status(&raw(port, get("/app.js", &host, Some(&guess))).await),
+            401
+        );
 
         let enter_page = raw(port, get(ENTER_PATH, &host, None)).await;
         assert_eq!(status(&enter_page), 200);
         assert!(enter_page.contains("history.replaceState"));
-        assert_eq!(status(&raw(port, get(ENTER_PATH, "evil.test", None)).await), 403);
+        assert_eq!(
+            status(&raw(port, get(ENTER_PATH, "evil.test", None)).await),
+            403
+        );
 
         let post = |token: &str, origin: Option<&str>| {
-            let origin = origin.map(|value| format!("Origin: {value}\r\n")).unwrap_or_default();
+            let origin = origin
+                .map(|value| format!("Origin: {value}\r\n"))
+                .unwrap_or_default();
             format!(
                 "POST {ENTER_PATH} HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{token}",
                 token.len()
@@ -1133,24 +1330,52 @@ mod tests {
         };
         let local_origin = format!("http://{host}");
         assert_eq!(status(&raw(port, post(&token, None)).await), 403);
-        assert_eq!(status(&raw(port, post(&token, Some("http://evil.test"))).await), 403);
-        assert_eq!(status(&raw(port, post("wrong-token", Some(&local_origin))).await), 401);
+        assert_eq!(
+            status(&raw(port, post(&token, Some("http://evil.test"))).await),
+            403
+        );
+        assert_eq!(
+            status(&raw(port, post("wrong-token", Some(&local_origin))).await),
+            401
+        );
         let entered = raw(port, post(&token, Some(&local_origin))).await;
         assert_eq!(status(&entered), 204);
         let set_cookie = header_value(&entered, "set-cookie").expect("set-cookie");
-        assert!(set_cookie.ends_with("; HttpOnly; SameSite=Strict; Path=/"), "{set_cookie}");
-        let cookie = set_cookie.split(';').next().expect("cookie pair").to_owned();
-        let value = cookie.strip_prefix(&format!("{AUTH_COOKIE_PREFIX}{port}=")).expect("port-scoped name");
+        assert!(
+            set_cookie.ends_with("; HttpOnly; SameSite=Strict; Path=/"),
+            "{set_cookie}"
+        );
+        let cookie = set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+        let value = cookie
+            .strip_prefix(&format!("{AUTH_COOKIE_PREFIX}{port}="))
+            .expect("port-scoped name");
         let sibling = format!("{AUTH_COOKIE_PREFIX}{}={value}", port.wrapping_add(1));
-        assert_eq!(status(&raw(port, get("/app.js", &host, Some(&sibling))).await), 401);
+        assert_eq!(
+            status(&raw(port, get("/app.js", &host, Some(&sibling))).await),
+            401
+        );
 
-        let asset = raw(port, get("/app.js", &host, Some(&format!("{cookie}; theme=dark")))).await;
+        let asset = raw(
+            port,
+            get("/app.js", &host, Some(&format!("{cookie}; theme=dark"))),
+        )
+        .await;
         assert_eq!(status(&asset), 200, "{asset}");
-        assert!(asset.contains(&format!("export const hmr = 1; // host=127.0.0.1:{} cookie=theme=dark", dev.port())));
+        assert!(asset.contains(&format!(
+            "export const hmr = 1; // host=127.0.0.1:{} cookie=theme=dark",
+            dev.port()
+        )));
         assert_eq!(header_value(&asset, "cache-control"), Some("no-store"));
         assert_eq!(
             header_value(&asset, "content-security-policy"),
-            Some(format!("connect-src 'self' http://127.0.0.1:{port} ws://127.0.0.1:{port}").as_str())
+            Some(
+                format!("connect-src 'self' http://127.0.0.1:{port} ws://127.0.0.1:{port}")
+                    .as_str()
+            )
         );
         assert_eq!(header_value(&asset, "access-control-allow-origin"), None);
         assert_eq!(header_value(&asset, "service-worker-allowed"), None);
@@ -1161,47 +1386,91 @@ mod tests {
         );
         assert_eq!(status(&raw(port, oversized).await), 413);
 
-        let mut hmr_request = format!("ws://{host}/hmr").into_client_request().expect("ws request");
-        hmr_request.headers_mut().insert("cookie", HeaderValue::from_str(&cookie).expect("cookie"));
-        let tcp = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
-        let (mut hmr, response) = tokio_tungstenite::client_async(hmr_request, tcp).await.expect("hmr upgrade");
+        let mut hmr_request = format!("ws://{host}/hmr")
+            .into_client_request()
+            .expect("ws request");
+        hmr_request
+            .headers_mut()
+            .insert("cookie", HeaderValue::from_str(&cookie).expect("cookie"));
+        let tcp = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut hmr, response) = tokio_tungstenite::client_async(hmr_request, tcp)
+            .await
+            .expect("hmr upgrade");
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-        hmr.send(Message::text("{\"type\":\"ping\"}")).await.expect("send");
+        hmr.send(Message::text("{\"type\":\"ping\"}"))
+            .await
+            .expect("send");
         let echoed = hmr.next().await.expect("echo").expect("frame");
         assert_eq!(echoed, Message::text("{\"type\":\"ping\"}"));
 
-        let anonymous = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
-        assert!(tokio_tungstenite::client_async(format!("ws://{host}/hmr"), anonymous).await.is_err());
+        let anonymous = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        assert!(
+            tokio_tungstenite::client_async(format!("ws://{host}/hmr"), anonymous)
+                .await
+                .is_err()
+        );
 
         let forwarded = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert!(!forwarded.is_empty());
-        assert!(forwarded.iter().all(|uri| uri.contains("preview=true&host=127.0.0.1")), "{forwarded:?}");
+        assert!(
+            forwarded
+                .iter()
+                .all(|uri| uri.contains("preview=true&host=127.0.0.1")),
+            "{forwarded:?}"
+        );
         assert_eq!(registry.list().len(), 1);
 
         registry.stop_all().await;
         assert!(registry.list().is_empty());
-        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err(), "the port is released");
-        assert!(hmr.next().await.is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+            "the port is released"
+        );
+        assert!(hmr
+            .next()
+            .await
+            .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
     }
 
     #[tokio::test]
     async fn connections_over_the_cap_are_refused() {
         let registry = Arc::new(PreviewRegistry::default());
-        let config = PreviewConfig { max_conns: 1, ..PreviewConfig::default() };
+        let config = PreviewConfig {
+            max_conns: 1,
+            ..PreviewConfig::default()
+        };
         let target = validate_preview_target("127.0.0.1", 5173).expect("target");
         let started = registry
-            .start("site-cap".into(), target, Arc::new(NeverDialer), None, config)
+            .start(
+                "site-cap".into(),
+                target,
+                Arc::new(NeverDialer),
+                None,
+                config,
+            )
             .await
             .expect("start");
         let port = started.port;
-        let mut held = TcpStream::connect(("127.0.0.1", port)).await.expect("first");
-        held.write_all(format!("GET {ENTER_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+        let mut held = TcpStream::connect(("127.0.0.1", port))
             .await
-            .expect("write");
+            .expect("first");
+        held.write_all(
+            format!("GET {ENTER_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .expect("write");
         let mut first = [0u8; 12];
         held.read_exact(&mut first).await.expect("first answer");
         assert_eq!(&first, b"HTTP/1.1 200");
-        let refused = raw(port, format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")).await;
+        let refused = raw(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
         assert_eq!(status(&refused), 503, "{refused}");
         assert!(registry.stop("site-cap").await);
         assert!(!registry.stop("site-cap").await);
@@ -1218,11 +1487,17 @@ mod tests {
             async move { pool.take().await }
         });
         requested.notified().await;
-        assert_eq!(pool.supply("bad ticket".into()), Err(PreviewError::InvalidRequest));
+        assert_eq!(
+            pool.supply("bad ticket".into()),
+            Err(PreviewError::InvalidRequest)
+        );
         pool.supply("fresh-1".into()).expect("supply");
         assert_eq!(waiter.await.expect("join"), Ok("fresh-1".to_owned()));
 
         let registry = Arc::new(PreviewRegistry::default());
-        assert_eq!(registry.supply_ticket("missing", "t-1".into()), Err(PreviewError::NotFound));
+        assert_eq!(
+            registry.supply_ticket("missing", "t-1".into()),
+            Err(PreviewError::NotFound)
+        );
     }
 }

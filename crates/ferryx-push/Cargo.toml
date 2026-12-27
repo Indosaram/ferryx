@@ -1,0 +1,28 @@
+[package]
+name = "ferryx-push"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+# APNs (ES256) and FCM service-account (RS256) tokens on the pure-Rust backend, not BoringSSL.
+jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
+# APNs accepts HTTP/2 only, so the `http2` feature is required.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+base64 = "0.23"
+bytes = "1.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1.53", features = ["macros", "net", "rt", "rt-multi-thread"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }

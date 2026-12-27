@@ -361,6 +361,8 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             // The grant pairs the host owner (Machine+Control, no account machine id), so mail is offered.
             #[cfg(feature = "mail")]
             capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
+            #[cfg(feature = "mail")]
+            capabilities.push(crate::daemon::mail_service::MAIL_SCHEDULE_HANDOFF_CAPABILITY);
             serde_json::json!(capabilities)
         } else if machine_terminal_ready {
             serde_json::json!([

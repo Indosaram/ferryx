@@ -21,6 +21,7 @@ test-support = ["ferryx-account/test-support"]
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 ferryx-account = { path = "../ferryx-account" }
+ferryx-push = { path = "../ferryx-push" }
 anyhow = "1.0"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }

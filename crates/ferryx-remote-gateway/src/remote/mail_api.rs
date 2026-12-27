@@ -98,18 +98,20 @@ fn ipc_refusal(error: ferryx_foundation::ipc_error::IpcError) -> Response {
 
 /// Methods that touch the host's local filesystem or desktop OS shell and must never run remotely.
 fn is_remote_forbidden_method(method: &str) -> bool {
-    matches!(
-        method,
-        "MailImportLegacy"
-            | "ImportLegacy"
-            | "ImportLegacyMail"
-            | "OpenAttachment"
-            | "SaveAttachment"
-            | "GetDownloadDir"
-            | "PickAttachmentFile"
-            | "MailOpenAttachment"
-            | "MailSaveAttachment"
-    )
+    // Decision sync holds this machine's account session and hands out its key.
+    method.starts_with("MailSync")
+        || matches!(
+            method,
+            "MailImportLegacy"
+                | "ImportLegacy"
+                | "ImportLegacyMail"
+                | "OpenAttachment"
+                | "SaveAttachment"
+                | "GetDownloadDir"
+                | "PickAttachmentFile"
+                | "MailOpenAttachment"
+                | "MailSaveAttachment"
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +166,74 @@ pub async fn http_status(
     }
     let status = crate::mail_service::mail_gateway_service().status().await;
     (StatusCode::OK, Json(status)).into_response()
+}
+
+/// Runs a selection file change on a blocking worker.
+async fn watcher_write(
+    write: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
+    ferryx_foundation::blocking::run_blocking(move || {
+        write().map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+    })
+    .await
+}
+
+/// `PUT /api/v1/mail/watcher` — this computer watches one account for the calling phone. The
+/// account must be set up here and the phone must have registered its push seal key.
+pub(super) async fn http_watcher_select(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    Json(request): Json<crate::daemon::mail_watcher_host::HostWatchRequest>,
+) -> Response {
+    use crate::daemon::mail_watcher_host as host;
+    let device = match authenticate_mail_owner(&state, &headers) {
+        Ok(device) => device,
+        Err(refusal) => return refusal,
+    };
+    let refuse = |code| super::server::machine_error(StatusCode::CONFLICT, code);
+    let Some(path) = host::store_path(&state) else {
+        return refuse("MAIL_WATCHER_UNAVAILABLE");
+    };
+    if state.push.store.device_seal_key(&device.id).is_none() {
+        return refuse("MAIL_SEAL_KEY_MISSING");
+    }
+    let accounts = match crate::mail_service::mail_gateway_service().accounts().await {
+        Ok(accounts) => accounts,
+        Err(error) => return ipc_refusal(error),
+    };
+    let known = accounts
+        .iter()
+        .map(|(id, email)| (id.as_str(), email.as_str()));
+    let Some(account_id) = host::account_for_email(known, &request.account_email) else {
+        return refuse("MAIL_ACCOUNT_NOT_READY");
+    };
+    let Some(watch) = host::HostWatch::new(&device.id, &account_id, request) else {
+        return super::server::machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    };
+    match watcher_write(move || host::select(&path, watch)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+/// `DELETE /api/v1/mail/watcher/{handle}` — the calling phone's selection ends.
+pub(super) async fn http_watcher_revoke(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    axum::extract::Path(handle): axum::extract::Path<String>,
+) -> Response {
+    use crate::daemon::mail_watcher_host as host;
+    let device = match authenticate_mail_owner(&state, &headers) {
+        Ok(device) => device,
+        Err(refusal) => return refusal,
+    };
+    let Some(path) = host::store_path(&state) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    match watcher_write(move || host::revoke(&path, &device.id, &handle)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => ipc_refusal(error),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -403,6 +473,7 @@ mod tests {
     #[test]
     fn remote_forbidden_methods_are_refused() {
         assert!(is_remote_forbidden_method("MailImportLegacy"));
+        assert!(is_remote_forbidden_method("MailSyncRecovery"));
         assert!(is_remote_forbidden_method("OpenAttachment"));
         assert!(is_remote_forbidden_method("SaveAttachment"));
         assert!(!is_remote_forbidden_method("ListAccounts"));

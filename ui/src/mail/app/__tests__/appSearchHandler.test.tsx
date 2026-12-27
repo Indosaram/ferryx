@@ -32,6 +32,7 @@ vi.mock("../mojo_client", () => ({
 }));
 
 vi.mock("../api", () => ({
+  getAccountCapabilities: () => new Promise(() => {}),
   listAccounts: vi.fn(),
   listFolders: vi.fn(),
   syncFolders: vi.fn(),

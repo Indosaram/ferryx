@@ -9,11 +9,14 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
+import com.google.android.gms.tasks.Tasks
+import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * FCM push receiver for Ferryx Android.
@@ -24,8 +27,41 @@ import java.util.Locale
  * `kind == "clear"` cancels matching delivered notifications by `structural_key`.
  */
 class FerryxMessagingService : FirebaseMessagingService() {
+    override fun onNewToken(token: String) {
+        PushBridge.newToken(this, token)
+    }
+
+    /** FCM dropped pending messages, so every account is synced. */
+    override fun onDeletedMessages() {
+        MailSyncWork.enqueue(this, null)
+    }
+
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
+        MailPeriodicWork.recordPriority(this, data["kind"], message.originalPriority, message.priority)
+        when (PushRouting.route(data)) {
+            PushRouting.Route.AGENT -> showAgentPush(data)
+            PushRouting.Route.SEALED -> {
+                showAgentPush(data)
+                PushBridge.signal(this, data)
+            }
+            PushRouting.Route.ATTENTION -> {
+                postNotification(
+                    tag = "ferryx-mail-attention",
+                    title = data["title"] ?: "Ferryx",
+                    body = data["body"]?.takeIf { it.isNotBlank() } ?: getString(R.string.mail_attention_body),
+                    deepLink = NotificationTapBridge.ATTENTION_LINK,
+                    loudness = "active",
+                )
+                PushBridge.signal(this, data)
+            }
+            PushRouting.Route.SIGNAL ->
+                if (MailPolicy.needsWork(data["kind"])) MailSyncWork.enqueue(this, data)
+                else PushBridge.signal(this, data)
+        }
+    }
+
+    private fun showAgentPush(data: Map<String, String>) {
         val rawEnvelope = data["envelope"]
         if (rawEnvelope.isNullOrBlank()) {
             showScrubbedNotification(tag = "ferryx-default")
@@ -133,6 +169,20 @@ class FerryxMessagingService : FirebaseMessagingService() {
             )
         } catch (_: Exception) {
             DecodedAlertFields("Ferryx", "You have a new update. Open Ferryx to view.", "", "")
+        }
+        // A watching computer's new-mail alert shares the announced ledger of the phone's sync.
+        val mail = runCatching { JSONObject(plaintextJson) }.getOrNull()
+        val mailKey = mail?.optString("mail_key").orEmpty()
+        if (mail != null && MailPolicy.isMailAlert(mailKey)) {
+            MailNoticeBridge.showSealed(
+                this,
+                mailKey,
+                mail.optString("account"),
+                mail.optString("category"),
+                decoded.title,
+                mail.optString("body"),
+            )
+            return
         }
         val autoMessaging = isSupervisorOrDecisionAlert(
             deepLink = decoded.deepLink,
@@ -388,5 +438,18 @@ class FerryxMessagingService : FirebaseMessagingService() {
         private const val EXTRA_SESSION_REF = "ferryx_session_ref"
         private const val EXTRA_PROMPT_ID = "ferryx_prompt_id"
         private const val EXTRA_THREAD_ID = "ferryx_thread_id"
+    }
+}
+
+/**
+ * The current FCM token, loaded by class name from `mobile/src-tauri/src/push/android.rs`. Only
+ * called after the user allowed notifications, which is what turns auto-init on.
+ */
+object FcmTokenSource {
+    @JvmStatic
+    fun fetch(context: Context): String {
+        val messaging = FirebaseMessaging.getInstance()
+        messaging.isAutoInitEnabled = true
+        return Tasks.await(messaging.token, 30, TimeUnit.SECONDS)
     }
 }

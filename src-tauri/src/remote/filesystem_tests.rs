@@ -709,6 +709,8 @@ async fn directory_http_fixture(inject_send_failure: bool) {
         // whenever the `mail` feature is compiled in.
         #[cfg(feature = "mail")]
         expected_capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
+        #[cfg(feature = "mail")]
+        expected_capabilities.push(crate::daemon::mail_service::MAIL_SCHEDULE_HANDOFF_CAPABILITY);
         assert_eq!(
             capabilities["capabilities"],
             serde_json::json!(expected_capabilities)

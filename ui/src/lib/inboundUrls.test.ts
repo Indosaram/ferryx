@@ -12,7 +12,12 @@ function harness(initial: string[] = []) {
   const unlisten = vi.fn(() => {
     state.listener = null;
   });
-  const take = vi.fn(async () => queue.splice(0, queue.length));
+  const take = vi.fn(async (mailtoOnly: boolean) => {
+    const taken = queue.splice(0, queue.length);
+    if (!mailtoOnly) return taken;
+    queue.push(...taken.filter((url) => !url.startsWith("mailto:")));
+    return taken.filter((url) => url.startsWith("mailto:"));
+  });
   const on = vi.fn(async (registered: () => void) => {
     state.listener = registered;
     return unlisten;
@@ -29,7 +34,7 @@ function harness(initial: string[] = []) {
     unlisten,
     state,
     deliver,
-    start: (canDrain?: () => boolean) => startInboundUrlDelivery({ take, on, canDrain, open: (url) => opened.push(url) }),
+    start: () => startInboundUrlDelivery({ take, on, open: (url) => opened.push(url) }),
   };
 }
 
@@ -84,31 +89,50 @@ describe("startInboundUrlDelivery", () => {
     delivery.dispose();
   });
 
-  it("does not take queued URLs while draining is disabled", () => {
-    const test = harness([INBOUND]);
-    const delivery = test.start(() => false);
+  it("leaves web links in the shared queue while a remote host is open, so closing that window loses none", async () => {
+    const test = harness([INBOUND, "mailto:a@example.test"]);
+    const mailed: string[] = [];
+    const remote = startInboundUrlDelivery({
+      take: test.take,
+      on: test.on,
+      canOpenWeb: () => false,
+      open: (url) => test.opened.push(url),
+      openMailto: (url) => mailed.push(url),
+    });
+    await test.take.mock.results[0].value;
     test.deliver("https://example.test/remote");
-
-    expect(test.take).not.toHaveBeenCalled();
-    expect(test.queue).toEqual([INBOUND, "https://example.test/remote"]);
+    await test.take.mock.results[1].value;
+    expect(mailed).toEqual(["mailto:a@example.test"]);
     expect(test.opened).toEqual([]);
-    delivery.dispose();
+    expect(test.queue).toEqual([INBOUND, "https://example.test/remote"]);
+    remote.dispose();
+
+    const other = test.start();
+    await test.take.mock.results[2].value;
+    expect(test.opened).toEqual([INBOUND, "https://example.test/remote"]);
+    expect(test.queue).toEqual([]);
+    other.dispose();
   });
 
-  it("drains the retained URLs when enabled and triggered without another event", async () => {
-    const test = harness([INBOUND]);
-    let canDrain = false;
-    const delivery = test.start(() => canDrain);
-    test.deliver("https://example.test/remote");
-    expect(test.take).not.toHaveBeenCalled();
-
-    canDrain = true;
-    delivery.trigger();
+  it("opens each waiting web link once, in order, after the remote host closes", async () => {
+    const test = harness([INBOUND, "https://example.test/two"]);
+    let remoteHostOpen = true;
+    const delivery = startInboundUrlDelivery({
+      take: test.take,
+      on: test.on,
+      canOpenWeb: () => !remoteHostOpen,
+      open: (url) => test.opened.push(url),
+    });
     await test.take.mock.results[0].value;
+    expect(test.opened).toEqual([]);
 
-    expect(test.take).toHaveBeenCalledTimes(1);
-    expect(test.queue).toEqual([]);
-    expect(test.opened).toEqual([INBOUND, "https://example.test/remote"]);
+    remoteHostOpen = false;
+    delivery.trigger();
+    await test.take.mock.results[1].value;
+    delivery.trigger();
+    await test.take.mock.results[2].value;
+
+    expect(test.opened).toEqual([INBOUND, "https://example.test/two"]);
     delivery.dispose();
   });
 
@@ -253,6 +277,33 @@ describe("startInboundUrlDelivery", () => {
     await take.mock.results[1].value;
 
     expect(opened).toEqual(["https://example.test/retry"]);
+    delivery.dispose();
+  });
+});
+
+describe("mailto delivery", () => {
+  it("opens a cold-start link and a later one once each, outside the browser tabs", async () => {
+    const queue = ["mailto:cold@example.test", "mailto:a@example.test?body=" + "a".repeat(64 * 1024)];
+    const state = { listener: null as (() => void) | null };
+    const take = vi.fn(async () => queue.splice(0, queue.length));
+    const tabs: string[] = [];
+    const drafts: string[] = [];
+    const delivery = startInboundUrlDelivery({
+      take,
+      on: async (listener) => {
+        state.listener = listener;
+        return () => {};
+      },
+      open: (url) => tabs.push(url),
+      openMailto: (url) => drafts.push(url),
+    });
+    await take.mock.results[0].value;
+    queue.push("mailto:running@example.test");
+    state.listener?.();
+    await take.mock.results[1].value;
+
+    expect(drafts).toEqual(["mailto:cold@example.test", "mailto:running@example.test"]);
+    expect(tabs).toEqual([]);
     delivery.dispose();
   });
 });

@@ -2,6 +2,7 @@
 
 pub mod agent_observer;
 pub mod dag_service;
+pub mod mail_watcher_host;
 pub mod resource_usage;
 pub mod sidebar_snapshot;
 pub mod workload_window;

@@ -41,6 +41,19 @@ pub async fn cmd_default_browser_take_inbound_urls() -> Result<Vec<String>, IpcE
     Ok(default_browser::take_inbound_urls())
 }
 
+/// Settings > Mail "Default mail app" row status.
+pub async fn cmd_default_mail_status() -> Result<DefaultBrowserStatus, IpcError> {
+    ferryx_foundation::blocking::run_blocking(|| Ok(default_browser::mail_status())).await
+}
+
+/// Registers Ferryx with the OS and asks it to become the default mail app.
+pub async fn cmd_default_mail_make_default() -> Result<MakeDefaultOutcome, IpcError> {
+    ferryx_foundation::blocking::run_blocking(|| {
+        default_browser::make_default_mail().map_err(IpcError::internal)
+    })
+    .await
+}
+
 /// Classifies a page as an identity provider's embedded-webview sign-in block.
 pub async fn cmd_browser_detect_sign_in_block(
     url: String,
@@ -280,10 +293,10 @@ async fn sync_sign_in_cookies<R: Runtime>(
 }
 
 /// Queues `url` for the UI and brings the focused app window forward, which is the one told to
-/// open it. Non-http(s) URLs are dropped.
+/// open it. Other URLs are dropped.
 pub fn deliver_inbound_url<R: Runtime>(app: &AppHandle<R>, url: &str) -> bool {
     let Some(url) = default_browser::classify_inbound_url(url) else {
-        tracing::warn!("ignored an inbound URL that is not http(s)");
+        tracing::warn!("ignored an inbound URL that is not http(s) or a bounded mailto:");
         return false;
     };
     default_browser::queue_inbound_url(url);

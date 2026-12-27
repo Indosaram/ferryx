@@ -29,9 +29,8 @@ log = "0.4"
 imap = { version = "2", default-features = false }
 imap-proto = "0.10"
 rustls-connector = "0.22"
-rustls = "0.23"
-rustls-native-certs = "0.8"
-lettre = { version = "0.11", default-features = false, features = ["builder", "tokio1-rustls", "ring", "rustls-native-certs", "smtp-transport"] }
+rustls = { version = "0.23", features = ["ring"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "tokio1-rustls", "ring", "smtp-transport"] }
 mail-parser = "0.9"
 base64 = "0.22"
 regex = "1"
@@ -41,3 +40,16 @@ sha2 = "0.10"
 futures = "0.3"
 urlencoding = "2"
 md-5 = "0.10"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rustls-native-certs = "0.8"
+lettre = { version = "0.11", default-features = false, features = ["rustls-native-certs"] }
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+rustls-platform-verifier = "0.7"
+# 0.11.24 fixes the Android build of this feature.
+lettre = { version = "0.11.24", default-features = false, features = ["rustls-platform-verifier"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The jni line rustls-platform-verifier 0.7 takes its arguments from.
+jni = { version = "0.22.4", default-features = false }

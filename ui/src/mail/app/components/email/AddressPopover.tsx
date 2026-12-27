@@ -112,7 +112,7 @@ export function AddressPopover({
 
   const handleBlockSender = async (blockAccountId: string) => {
     close();
-    // The rule deletes every future message from this sender, so ask first.
+    // Blocking hides every future message from this sender, so ask first.
     const ok = await confirm({
       title: t("email.blockSenderTitle"),
       message: t("email.blockSenderConfirm", { address }),

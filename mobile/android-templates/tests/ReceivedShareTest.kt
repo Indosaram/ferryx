@@ -56,5 +56,42 @@ fun main() {
         root.deleteRecursively()
     }
 
-    println("ReceivedShareTest: PASS (3 checks)")
+    // 4. A mailto link takes a name no shared file can have
+    val mailRoot = Files.createTempDirectory("ferryx-mailto-test-").toFile()
+    try {
+        val link = "mailto:a@example.com?subject=Hi"
+        val marker = ReceivedShareStore.writeMailto(mailRoot, "uuid-mailto", link)
+        assertEq(marker.name, ReceivedShareStore.MAILTO_MARKER, "mailto marker name")
+        assertEq(marker.readText(), link, "mailto marker content")
+        assertTrue(
+            ReceivedShareStore.sanitizeFilename(ReceivedShareStore.MAILTO_MARKER) != ReceivedShareStore.MAILTO_MARKER,
+            "shared files cannot take the marker name",
+        )
+    } finally {
+        mailRoot.deleteRecursively()
+    }
+
+    // 5. Same-named files of one share are both kept, and a huge stream is cut just past the limit
+    val bigRoot = Files.createTempDirectory("ferryx-big-test-").toFile()
+    try {
+        val first = ReceivedShareStore.writeText(bigRoot, "uuid-dup", "a.txt", "one")
+        val second = ReceivedShareStore.writeText(bigRoot, "uuid-dup", "a.txt", "two")
+        assertEq(first.readText() + second.readText(), "onetwo", "duplicate names kept apart")
+        var left = ReceivedShareStore.MAX_FILE_BYTES + 100
+        val endless = object : java.io.InputStream() {
+            override fun read(): Int = if (left-- > 0) 0 else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (left <= 0) return -1
+                val count = minOf(len.toLong(), left).toInt()
+                left -= count
+                return count
+            }
+        }
+        val big = ReceivedShareStore.writeStream(bigRoot, "uuid-big", "big.bin", endless)
+        assertEq(big.length(), ReceivedShareStore.MAX_FILE_BYTES + 1, "copy stops past the limit")
+    } finally {
+        bigRoot.deleteRecursively()
+    }
+
+    println("ReceivedShareTest: PASS (5 checks)")
 }

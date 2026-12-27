@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,15 +8,21 @@ import {
   NDK_VERSION, NETWORK_SECURITY_ATTRIBUTE, NETWORK_SECURITY_DEBUG_TARGET, NETWORK_SECURITY_TARGET, NETWORK_SECURITY_TEMPLATE,
   NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD,
   TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, FCM_EXTENSION_FILE, GOOGLE_SERVICES_CLASSPATH, installAndroidAuto, installAndroidExtensions, installBiometricBridge,
-  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchGoogleServicesClasspath, patchGradleWrapper,
-  patchManifestAndroidAuto, patchManifestExtensions, patchManifestNetworkSecurity,
-  patchTheme,
+  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchGoogleServicesClasspath, patchGradleWrapper, patchKotlin, KOTLIN_VERSION,
+  patchManifestAndroidAuto, patchManifestExtensions, patchManifestNetworkSecurity, installMailAuthBridge, MAIL_AUTH_BRIDGE_PROGUARD,
+  patchTheme, installMailKeystoreBridge, MAIL_KEYSTORE_BRIDGE_PROGUARD, MAIL_KEYSTORE_BRIDGE_TARGET, MAIL_KEYSTORE_BRIDGE_TEMPLATE,
+  installRustlsVerifierKeepRule, patchAppGradleRustlsVerifier, RUSTLS_VERIFIER_PROGUARD,
+  installMailAttachmentBridge, MAIL_ATTACHMENT_BRIDGE_PROGUARD, MAIL_ATTACHMENT_BRIDGE_TARGET,
+  installPushBridge, POST_NOTIFICATIONS_PERMISSION, PUSH_BRIDGE_PROGUARD, PUSH_BRIDGE_TARGET,
 } from "./android-patches.mjs";
+import { nativeBuildEnv } from "./native-env.mjs";
+import { checkListing, compileCommands, discoverNativeTests, parseNativeTestList } from "./native-tests.mjs";
 import {
   INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY,
   IOS_EXTENSION_TARGETS,
   KEYCHAIN_ACCESS_GROUP,
   PUSH_SEAL_KEYCHAIN_ACCESS_GROUP,
+  patchBackgroundTasksFramework,
   patchCarPlayEntitlements,
   patchCarPlayFrameworks,
   patchCarPlayInfoPlist,
@@ -27,6 +33,7 @@ import {
   patchLaunchScreen,
   patchLocalNetworkingInfoPlist,
   patchProjectYml,
+  REFRESH_TASK_ID,
 } from "./ios-patches.mjs";
 
 // Fixtures are the raw tauri-cli 2.11.4 mobile templates the init scripts patch.
@@ -59,7 +66,8 @@ describe("android patches", () => {
     expect(() => patchAppGradle("plugins {}\n")).toThrow(/compileSdk/);
   });
 
-  test("AGP and Gradle wrapper are pinned", () => {
+  test("AGP, Kotlin and the Gradle wrapper are pinned", () => {
+    expect(patchKotlin(`classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25")`)).toBe(`classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:${KOTLIN_VERSION}")`);
     expect(patchAgp(`classpath("com.android.tools.build:gradle:8.11.0")`)).toBe(`classpath("com.android.tools.build:gradle:${AGP_VERSION}")`);
     expect(patchGradleWrapper("distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip"))
       .toContain(`gradle-${GRADLE_VERSION}-bin.zip`);
@@ -73,6 +81,23 @@ describe("android patches", () => {
     expect(out).toBe(root.replace(agp, `${agp}        classpath("${GOOGLE_SERVICES_CLASSPATH}")\n`));
     expect(patchGoogleServicesClasspath(out)).toBe(out);
     expect(() => patchGoogleServicesClasspath("buildscript {}\n")).toThrow(/AGP classpath/);
+  });
+
+  test("the certificate verifier's Kotlin component is added to Gradle once and kept by R8", () => {
+    const once = patchAppGradleRustlsVerifier(patchAppGradle(appGradle));
+    expect(once).toContain(`add("implementation", "org.rustls:rustls-platform-verifier")`);
+    expect(once).toContain("android-release-support/maven/");
+    expect(once).toContain(`layout.projectDirectory.file("../../../Cargo.lock")`);
+    expect(once).toContain(`it.trim() == "name = \\"rustls-platform-verifier-android\\""`);
+    expect(patchAppGradleRustlsVerifier(once)).toBe(once);
+    const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-gen-"));
+    try {
+      const rule = installRustlsVerifierKeepRule(genRoot);
+      expect(rule).toBe(path.join(genRoot, RUSTLS_VERIFIER_PROGUARD));
+      expect(readFileSync(rule, "utf8")).toContain("-keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }");
+    } finally {
+      rmSync(genRoot, { recursive: true, force: true });
+    }
   });
 
   test("theme paints the window and splash with the shell colour", () => {
@@ -243,24 +268,38 @@ describe("android patches", () => {
       const template = readFileSync(path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE), "utf8");
       const shipped = readFileSync(release, "utf8");
       expect(shipped).toBe(template);
-      expect(shipped).toMatch(/<base-config cleartextTrafficPermitted="false"\s*\/>/);
+      expect(shipped).toMatch(/<base-config cleartextTrafficPermitted="false">\s*<trust-anchors>\s*<certificates src="system" \/>\s*<certificates src="user" \/>/);
       expect(shipped).toMatch(/<domain-config cleartextTrafficPermitted="true">\s*<domain includeSubdomains="false">127\.0\.0\.1<\/domain>\s*<\/domain-config>/);
-      expect([...shipped.matchAll(/<domain[\s>]/g)]).toHaveLength(1);
-      expect(readFileSync(debug, "utf8")).toMatch(/<base-config cleartextTrafficPermitted="true"\s*\/>/);
+      expect([...shipped.matchAll(/cleartextTrafficPermitted="true"/g)]).toHaveLength(1);
+      const developed = readFileSync(debug, "utf8");
+      expect(developed).toMatch(/<base-config cleartextTrafficPermitted="true">\s*<trust-anchors>/);
+      // Tokens go to these hosts, so a user-installed CA must not be able to read the traffic.
+      for (const policy of [shipped, developed]) {
+        const pinned = policy.match(/<domain-config cleartextTrafficPermitted="false">[\s\S]*?<\/domain-config>/)[0];
+        for (const host of ["ferryx.dev", "accounts.google.com", "googleapis.com", "graph.microsoft.com", "login.microsoftonline.com"]) {
+          expect(pinned).toContain(`<domain includeSubdomains="true">${host}</domain>`);
+        }
+        expect([...pinned.matchAll(/<certificates src="(\w+)"/g)].map(match => match[1])).toEqual(["system"]);
+      }
     } finally {
       rmSync(genRoot, { recursive: true, force: true });
     }
   });
 
-  test("a network policy template that allows more than loopback fails loudly", () => {
+  test("a network policy template that allows more than loopback or a user CA for a listed host fails loudly", () => {
     const mobileRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-template-"));
     try {
       mkdirSync(path.join(mobileRoot, path.dirname(NETWORK_SECURITY_TEMPLATE)), { recursive: true });
-      writeFileSync(
-        path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE),
-        `<network-security-config><base-config cleartextTrafficPermitted="false" /><domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain><domain>example.com</domain></domain-config></network-security-config>`,
-      );
-      expect(() => installNetworkSecurityConfig(mobileRoot, mobileRoot)).toThrow(/loopback-only/);
+      const base = `<base-config cleartextTrafficPermitted="false"><trust-anchors><certificates src="system" /><certificates src="user" /></trust-anchors></base-config>`;
+      const loopback = `<domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain></domain-config>`;
+      const listed = anchors => `<domain-config cleartextTrafficPermitted="false"><domain>example.com</domain><trust-anchors>${anchors}</trust-anchors></domain-config>`;
+      const install = body => {
+        writeFileSync(path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE), `<network-security-config>${base}${body}</network-security-config>`);
+        return () => installNetworkSecurityConfig(mobileRoot, mobileRoot);
+      };
+      expect(install(`${loopback}${listed('<certificates src="system" />')}`)).not.toThrow();
+      expect(install(loopback.replace("</domain>", "</domain><domain>example.com</domain>"))).toThrow(/loopback-only/);
+      expect(install(`${loopback}${listed('<certificates src="system" /><certificates src="user" />')}`)).toThrow(/loopback-only/);
     } finally {
       rmSync(mobileRoot, { recursive: true, force: true });
     }
@@ -289,11 +328,80 @@ describe("android patches", () => {
         expect(out.includes("firebase")).toBe(fcm);
         expect(out.includes('android:name=".FerryxMessagingService"')).toBe(fcm);
         expect(out).toContain('android:name=".ShareReceiveActivity"');
+        expect(out).toContain('<action android:name="android.intent.action.SENDTO"/>');
+        expect(out.match(/<data android:scheme="mailto"\/>/g)).toHaveLength(2);
         expect(patchManifestExtensions(out, { fcm })).toBe(out);
       } finally {
         rmSync(genRoot, { recursive: true, force: true });
       }
     }
+  });
+});
+
+describe("mail sign-in", () => {
+  const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+
+  test("android installs the bridge, its dependencies and one redirect activity", () => {
+    const gen = mkdtempSync(path.join(tmpdir(), "ferryx-mail-auth-"));
+    try {
+      installMailAuthBridge(mobileRoot, gen);
+      expect(readFileSync(path.join(gen, MAIL_AUTH_BRIDGE_PROGUARD), "utf8"))
+        .toContain("-keep class com.ferryx.mobile.MailAuthBridge");
+      expect(MAIN_ACTIVITY).toContain("MailAuthBridge.attach(this)");
+      const manifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application>\n    </application>\n</manifest>\n`;
+      const out = patchManifestExtensions(manifest, { fcm: false });
+      expect(out.match(/android:scheme="msauth" android:host="com\.ferryx\.mobile"/g)).toHaveLength(1);
+      expect(patchManifestExtensions(out, { fcm: false })).toBe(out);
+    } finally {
+      rmSync(gen, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("phone mail store backup exclusion", () => {
+  const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+
+  test("android installs the mail keystore bridge that keeps mail in no-backup storage", () => {
+    const gen = mkdtempSync(path.join(tmpdir(), "ferryx-mail-bridge-"));
+    try {
+      installMailKeystoreBridge(mobileRoot, gen);
+      expect(readFileSync(path.join(gen, MAIL_KEYSTORE_BRIDGE_TARGET), "utf8"))
+        .toContain("fun dataDir(context: Context): String = context.noBackupFilesDir.absolutePath");
+      expect(readFileSync(path.join(gen, MAIL_KEYSTORE_BRIDGE_PROGUARD), "utf8"))
+        .toContain("-keep class com.ferryx.mobile.MailKeystoreBridge");
+    } finally {
+      rmSync(gen, { recursive: true, force: true });
+    }
+  });
+
+  test("a bridge that moves mail into backed-up storage fails loudly", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "ferryx-mail-drift-"));
+    try {
+      const template = path.join(root, MAIL_KEYSTORE_BRIDGE_TEMPLATE);
+      mkdirSync(path.dirname(template), { recursive: true });
+      const source = readFileSync(path.join(mobileRoot, MAIL_KEYSTORE_BRIDGE_TEMPLATE), "utf8");
+      writeFileSync(template, source.replace("context.noBackupFilesDir.absolutePath", "context.filesDir.absolutePath"));
+      expect(() => installMailKeystoreBridge(root, path.join(root, "gen"))).toThrow(/MailKeystoreBridge/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("android installs the mail attachment bridge and keeps its JNI methods", () => {
+    const gen = mkdtempSync(path.join(tmpdir(), "ferryx-mail-attachment-"));
+    try {
+      installMailAttachmentBridge(mobileRoot, gen);
+      expect(existsSync(path.join(gen, MAIL_ATTACHMENT_BRIDGE_TARGET))).toBe(true);
+      expect(readFileSync(path.join(gen, MAIL_ATTACHMENT_BRIDGE_PROGUARD), "utf8"))
+        .toContain("-keep class com.ferryx.mobile.MailAttachmentBridge");
+    } finally {
+      rmSync(gen, { recursive: true, force: true });
+    }
+  });
+
+  test("ios marks the mail directory as excluded from iCloud backup", () => {
+    const source = readFileSync(path.join(mobileRoot, "src-tauri/src/mail/keystore/ios.rs"), "utf8");
+    expect(source).toMatch(/setResourceValue_forKey_error\(Some\(&excluded\), NSURLIsExcludedFromBackupKey\)/);
   });
 });
 
@@ -306,6 +414,7 @@ describe("ios patches", () => {
     expect(out).toContain("        ITSAppUsesNonExemptEncryption: false\n");
     // The call surface records audio; without the purpose string iOS kills the app on first record.
     expect(out).toContain("        NSMicrophoneUsageDescription: Talk to the supervisor by voice.\n");
+    expect(out).toContain("        NSCameraUsageDescription: Scan the recovery code of mail sync.\n");
     expect(out).not.toContain("DEVELOPMENT_TEAM: undefined");
   });
 
@@ -320,7 +429,8 @@ describe("ios patches", () => {
       conf.app.security.csp.split(";").map(part => part.trim().split(/\s+/)).map(([name, ...values]) => [name, values]),
     );
     expect(directives["frame-src"]).toEqual(["http://127.0.0.1:*"]);
-    expect(directives["connect-src"]).toEqual(["'self'", "https:", "wss:"]);
+    // ferryx-mail: serves the per-launch mail token (src-tauri/src/mail/gate.rs).
+    expect(directives["connect-src"]).toEqual(["'self'", "https:", "wss:", "ferryx-mail:", "http://ferryx-mail.localhost"]);
   });
 
   const localNetworkingTemplate = readFileSync(new URL("../ios-templates/Info-local-networking.plist", import.meta.url), "utf8");
@@ -396,11 +506,13 @@ describe("ios patches", () => {
     const patched = patchInfoPlist(plist);
     expect(patched).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
     expect(patched).toMatch(/<key>NSSupportsLiveActivities<\/key>\n\t<true\/>/);
-    expect(patched).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t\t<string>audio<\/string>\n\t<\/array>/);
+    expect(patched).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t\t<string>fetch<\/string>\n\t\t<string>audio<\/string>\n\t<\/array>/);
+    expect(patched).toMatch(/<key>BGTaskSchedulerPermittedIdentifiers<\/key>\n\t<array>\n\t\t<string>com\.ferryx\.mobile\.refresh<\/string>\n\t<\/array>/);
     expect(patched).toContain("<string>ferryx</string>");
     expect(patched).toMatch(
       new RegExp(`<key>${INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY}</key>\\n\\t<string>\\$\\(AppIdentifierPrefix\\)</string>`),
     );
+    expect(patched).toContain("<string>mailto</string>");
     expect(patchInfoPlist(patched)).toBe(patched);
     const existing = plist.replace("</dict>", "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n</dict>");
     expect(patchInfoPlist(existing)).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
@@ -413,7 +525,7 @@ describe("ios patches", () => {
     );
     const merged = patchInfoPlist(withAudio);
     expect(merged).toMatch(
-      /<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>audio<\/string>\n\t\t<string>remote-notification<\/string>\n\t<\/array>/,
+      /<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>audio<\/string>\n\t\t<string>remote-notification<\/string>\n\t\t<string>fetch<\/string>\n\t<\/array>/,
     );
     expect(merged.match(/<key>UIBackgroundModes<\/key>/g)).toHaveLength(1);
     expect(merged.match(/<string>remote-notification<\/string>/g)).toHaveLength(1);
@@ -436,7 +548,7 @@ describe("ios patches", () => {
     );
     const expanded = patchInfoPlist(selfClosing);
     expect(expanded).not.toContain("<array/>");
-    expect(expanded).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t\t<string>audio<\/string>\n\t<\/array>/);
+    expect(expanded).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t\t<string>fetch<\/string>\n\t\t<string>audio<\/string>\n\t<\/array>/);
     expect(patchInfoPlist(expanded)).toBe(expanded);
 
     const malformed = basePlist.replace(
@@ -617,6 +729,100 @@ describe("carplay patches", () => {
     expect(() => patchCarPlayFrameworks("targets: {}\n")).toThrow(/CarPlay/);
     expect(() => patchCarPlayInfoPlist("<plist></plist>")).toThrow(/CarPlay scene manifest/);
     expect(() => patchCarPlayEntitlements("<plist><array></array></plist>")).toThrow(/CarPlay grant/);
+  });
+});
+
+describe("native build environment", () => {
+  const options = { host: "linux", iosMinimum: "15.0", androidApi: 24, ndkVersion: "28.2.13676358", exists: () => true };
+
+  test("android gives vendored OpenSSL the NDK compiler, archiver and ranlib at the minimum API", () => {
+    const env = nativeBuildEnv({ NDK_HOME: "/ndk", PATH: "/usr/bin" }, "android", options);
+    const bin = path.join("/ndk", "toolchains/llvm/prebuilt/linux-x86_64/bin");
+    expect(env.CC_aarch64_linux_android).toBe(path.join(bin, "aarch64-linux-android24-clang"));
+    expect(env.AR_aarch64_linux_android).toBe(path.join(bin, "llvm-ar"));
+    expect(env.RANLIB_aarch64_linux_android).toBe(path.join(bin, "llvm-ranlib"));
+    expect(env.ANDROID_NDK_ROOT).toBe("/ndk");
+    expect(env.PATH).toBe(`${bin}${path.delimiter}/usr/bin`);
+  });
+
+  test("the pinned NDK under ANDROID_HOME is used when NDK_HOME is unset", () => {
+    const env = nativeBuildEnv({ ANDROID_HOME: "/sdk" }, "android", options);
+    expect(env.ANDROID_NDK_ROOT).toBe(path.join("/sdk", "ndk", "28.2.13676358"));
+  });
+
+  test("ios pins the minimum OS and keeps a caller's value", () => {
+    expect(nativeBuildEnv({}, "ios", options).IPHONEOS_DEPLOYMENT_TARGET).toBe("15.0");
+    expect(nativeBuildEnv({ IPHONEOS_DEPLOYMENT_TARGET: "17.0" }, "ios", options).IPHONEOS_DEPLOYMENT_TARGET).toBe("17.0");
+  });
+
+  test("other subcommands leave the environment alone", () => {
+    expect(nativeBuildEnv({ PATH: "/usr/bin" }, "info", options)).toEqual({ PATH: "/usr/bin" });
+  });
+});
+
+describe("native test list", () => {
+  const repo = fileURLToPath(new URL("../..", import.meta.url));
+
+  test("every native test file in the repository is listed with sources that exist", () => {
+    const entries = parseNativeTestList(readFileSync(path.join(repo, "mobile/native-test-files.txt"), "utf8"));
+    expect(checkListing(entries, discoverNativeTests(repo), file => existsSync(path.join(repo, file)))).toEqual([]);
+    expect(entries.length).toBeGreaterThan(0);
+  });
+
+  test("unlisted, missing and source-less tests are all reported", () => {
+    const entries = parseNativeTestList("a/tests/OneTest.kt a/One.kt\nb/tests/two_test.swift\n");
+    const errors = checkListing(entries, ["a/tests/OneTest.kt", "c/tests/ThreeTest.kt"], file => file !== "a/One.kt");
+    expect(errors).toEqual([
+      "b/tests/two_test.swift lists no source under test",
+      "missing file: a/One.kt",
+      "native test not listed: c/tests/ThreeTest.kt",
+    ]);
+  });
+
+  test("a test is compiled together with its sources and run with its arguments", () => {
+    const [entry] = parseNativeTestList("t/tests/a_test.swift t/A.swift -- contracts/v.json # note\n");
+    expect(compileCommands(entry, "/out")).toEqual([
+      ["swiftc", "t/A.swift", "t/tests/a_test.swift", "-o", path.join("/out", "a_test")],
+      [path.join("/out", "a_test"), "contracts/v.json"],
+    ]);
+  });
+});
+
+describe("phone push hooks", () => {
+  const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+
+  test("the iOS app links BackgroundTasks and permits the identifier the Rust side registers", () => {
+    const linked = patchBackgroundTasksFramework(fixture("project.yml"));
+    expect(linked).toContain("      - sdk: BackgroundTasks.framework\n");
+    expect(patchBackgroundTasksFramework(linked)).toBe(linked);
+    expect(() => patchBackgroundTasksFramework("targets: {}\n")).toThrow(/BackgroundTasks/);
+    const rust = readFileSync(path.join(mobileRoot, "src-tauri/src/push/mod.rs"), "utf8");
+    expect(rust).toContain(`REFRESH_TASK_ID: &str = "${REFRESH_TASK_ID}"`);
+  });
+
+  test("android installs the push bridge, its keep rules and the permission", () => {
+    const gen = mkdtempSync(path.join(tmpdir(), "ferryx-push-bridge-"));
+    try {
+      installPushBridge(mobileRoot, gen);
+      expect(existsSync(path.join(gen, PUSH_BRIDGE_TARGET))).toBe(true);
+      const rules = readFileSync(path.join(gen, PUSH_BRIDGE_PROGUARD), "utf8");
+      expect(rules).toContain("-keep class com.ferryx.mobile.PushBridge");
+      expect(rules).toContain("-keep class com.ferryx.mobile.FcmTokenSource");
+    } finally {
+      rmSync(gen, { recursive: true, force: true });
+    }
+    expect(MAIN_ACTIVITY).toContain("PushBridge.attach(this)");
+    const manifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application>\n    </application>\n</manifest>\n`;
+    for (const fcm of [false, true]) {
+      expect(patchManifestExtensions(manifest, { fcm })).toContain(`android:name="${POST_NOTIFICATIONS_PERMISSION}"`);
+    }
+  });
+
+  test("the FCM service forwards token rotation, dropped messages and signals, and keeps agent pushes", () => {
+    const service = readFileSync(path.join(mobileRoot, "android-templates/FerryxMessagingService.kt"), "utf8");
+    for (const entry of ["override fun onNewToken", "override fun onDeletedMessages", "PushRouting.route(data)", "Route.AGENT -> showAgentPush(data)", "object FcmTokenSource"]) {
+      expect(service).toContain(entry);
+    }
   });
 });
 

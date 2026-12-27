@@ -16,8 +16,9 @@ use security_framework::access_control::{ProtectionMode, SecAccessControl};
 use security_framework::passwords::AccessControlOptions;
 use security_framework_sys::base::{errSecAuthFailed, errSecItemNotFound, errSecSuccess};
 use security_framework_sys::item::{
-    kSecAttrAccessControl, kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecMatchLimit,
-    kSecMatchLimitAll, kSecReturnAttributes, kSecReturnData, kSecUseAuthenticationContext, kSecValueData,
+    kSecAttrAccessControl, kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword,
+    kSecMatchLimit, kSecMatchLimitAll, kSecReturnAttributes, kSecReturnData,
+    kSecUseAuthenticationContext, kSecValueData,
 };
 use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
 use zeroize::Zeroizing;
@@ -38,11 +39,20 @@ fn key(constant: CFStringRef) -> CFString {
 
 fn item_query(account: Option<&str>) -> Vec<(CFString, CFType)> {
     let mut query = vec![
-        (key(unsafe { kSecClass }), key(unsafe { kSecClassGenericPassword }).as_CFType()),
-        (key(unsafe { kSecAttrService }), CFString::new(SERVICE).as_CFType()),
+        (
+            key(unsafe { kSecClass }),
+            key(unsafe { kSecClassGenericPassword }).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrService }),
+            CFString::new(SERVICE).as_CFType(),
+        ),
     ];
     if let Some(account) = account {
-        query.push((key(unsafe { kSecAttrAccount }), CFString::new(account).as_CFType()));
+        query.push((
+            key(unsafe { kSecAttrAccount }),
+            CFString::new(account).as_CFType(),
+        ));
     }
     query
 }
@@ -61,20 +71,27 @@ fn status_error(status: i32) -> BiometricError {
 fn require_biometry() -> Result<(), BiometricError> {
     // SAFETY: a fresh, unshared context; the preflight shows no UI.
     let context = unsafe { LAContext::new() };
-    unsafe { context.canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthenticationWithBiometrics) }.map_err(|error| {
-        if error.code() == LA_ERROR_BIOMETRY_LOCKOUT {
-            BiometricError::BiometryLocked
-        } else {
-            BiometricError::Unavailable
-        }
-    })
+    unsafe { context.canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthenticationWithBiometrics) }
+        .map_err(|error| {
+            if error.code() == LA_ERROR_BIOMETRY_LOCKOUT {
+                BiometricError::BiometryLocked
+            } else {
+                BiometricError::Unavailable
+            }
+        })
 }
 
 impl BiometricSecretBackend for KeychainBackend {
     fn list_names(&self) -> Result<Vec<String>, BiometricError> {
         let mut query = item_query(None);
-        query.push((key(unsafe { kSecReturnAttributes }), CFBoolean::true_value().as_CFType()));
-        query.push((key(unsafe { kSecMatchLimit }), key(unsafe { kSecMatchLimitAll }).as_CFType()));
+        query.push((
+            key(unsafe { kSecReturnAttributes }),
+            CFBoolean::true_value().as_CFType(),
+        ));
+        query.push((
+            key(unsafe { kSecMatchLimit }),
+            key(unsafe { kSecMatchLimitAll }).as_CFType(),
+        ));
         let query = CFDictionary::from_CFType_pairs(&query);
         let mut result: CFTypeRef = std::ptr::null();
         // SAFETY: a valid query dictionary and out pointer; attribute reads show no prompt.
@@ -87,14 +104,17 @@ impl BiometricSecretBackend for KeychainBackend {
         }
         // SAFETY: with kSecMatchLimitAll + kSecReturnAttributes the result is an owned CFArray
         // of attribute dictionaries.
-        let items: CFArray<CFDictionary> = unsafe { CFArray::wrap_under_create_rule(result as CFArrayRef) };
+        let items: CFArray<CFDictionary> =
+            unsafe { CFArray::wrap_under_create_rule(result as CFArrayRef) };
         let account = key(unsafe { kSecAttrAccount });
         let mut names: Vec<String> = items
             .iter()
             .filter_map(|item| {
                 item.find(account.as_CFTypeRef())
                     // SAFETY: kSecAttrAccount values are CFStrings.
-                    .map(|value| unsafe { CFString::wrap_under_get_rule(*value as CFStringRef) }.to_string())
+                    .map(|value| {
+                        unsafe { CFString::wrap_under_get_rule(*value as CFStringRef) }.to_string()
+                    })
             })
             .filter(|name| super::valid_secret_name(name))
             .collect();
@@ -114,27 +134,45 @@ impl BiometricSecretBackend for KeychainBackend {
         // SAFETY: a valid query dictionary. A missing item is the expected first-save case.
         let _ = unsafe { SecItemDelete(existing.as_concrete_TypeRef()) };
         let mut attributes = item_query(Some(name));
-        attributes.push((key(unsafe { kSecValueData }), CFData::from_buffer(value).as_CFType()));
+        attributes.push((
+            key(unsafe { kSecValueData }),
+            CFData::from_buffer(value).as_CFType(),
+        ));
         attributes.push((key(unsafe { kSecAttrAccessControl }), access.as_CFType()));
         let attributes = CFDictionary::from_CFType_pairs(&attributes);
         // SAFETY: a valid attribute dictionary; no result is requested.
         let status = unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), std::ptr::null_mut()) };
-        if status == errSecSuccess { Ok(()) } else { Err(status_error(status)) }
+        if status == errSecSuccess {
+            Ok(())
+        } else {
+            Err(status_error(status))
+        }
     }
 
     fn delete_secret(&self, name: &str) -> Result<(), BiometricError> {
         let query = CFDictionary::from_CFType_pairs(&item_query(Some(name)));
         // SAFETY: a valid query dictionary.
         let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
-        if status == errSecSuccess { Ok(()) } else { Err(status_error(status)) }
+        if status == errSecSuccess {
+            Ok(())
+        } else {
+            Err(status_error(status))
+        }
     }
 
-    fn read_for_sealing(&self, name: &str, prompt: &UnlockPrompt<'_>) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+    fn read_for_sealing(
+        &self,
+        name: &str,
+        prompt: &UnlockPrompt<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
         // SAFETY: a fresh context per read, so no earlier unlock is ever reused.
         let context: Retained<LAContext> = unsafe { LAContext::new() };
         unsafe { context.setLocalizedReason(&NSString::from_str(&prompt.reason())) };
         let mut query = item_query(Some(name));
-        query.push((key(unsafe { kSecReturnData }), CFBoolean::true_value().as_CFType()));
+        query.push((
+            key(unsafe { kSecReturnData }),
+            CFBoolean::true_value().as_CFType(),
+        ));
         // SAFETY: an LAContext is an Objective-C object, which is a valid CFTypeRef; the query
         // retains it for the duration of the call.
         let context_ref = unsafe { CFType::wrap_under_get_rule(Retained::as_ptr(&context).cast()) };

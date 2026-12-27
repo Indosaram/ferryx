@@ -8,9 +8,12 @@ pub mod db_path;
 pub mod error;
 pub mod folder_normalize;
 pub mod imap_client;
+pub mod mailbox;
 pub mod models;
+pub mod pop3_client;
 pub mod services;
 pub mod smtp_client;
+pub mod tls;
 pub mod transfer;
 
 #[cfg(test)]

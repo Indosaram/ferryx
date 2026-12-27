@@ -20,7 +20,11 @@ impl BiometricSecretBackend for UnsupportedBackend {
         Err(BiometricError::Unavailable)
     }
 
-    fn read_for_sealing(&self, _name: &str, _prompt: &UnlockPrompt<'_>) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+    fn read_for_sealing(
+        &self,
+        _name: &str,
+        _prompt: &UnlockPrompt<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
         Err(BiometricError::Unavailable)
     }
 }

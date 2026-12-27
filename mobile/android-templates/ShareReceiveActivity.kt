@@ -12,7 +12,7 @@ import java.util.UUID
 
 /**
  * Handles inbound `ACTION_SEND` and `ACTION_SEND_MULTIPLE` intents, persists sanitized payloads
- * into the app-private share inbox via [ReceivedShareStore], prunes expired shares (skipping the
+ * (and `mailto:` links) into the app-private share inbox via [ReceivedShareStore], prunes expired shares (skipping the
  * active share UUID), and forwards a `ferryx://share?id=<uuid>` deep link to [MainActivity].
  */
 class ShareReceiveActivity : Activity() {
@@ -25,6 +25,13 @@ class ShareReceiveActivity : Activity() {
 
         var savedCount = 0
         when (intent?.action) {
+            Intent.ACTION_VIEW, Intent.ACTION_SENDTO -> {
+                val link = intent.data
+                if (link != null && link.scheme.equals("mailto", ignoreCase = true)) {
+                    ReceivedShareStore.writeMailto(inboxRoot, shareId, link.toString())
+                    savedCount++
+                }
+            }
             Intent.ACTION_SEND -> {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (!text.isNullOrEmpty()) {

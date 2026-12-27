@@ -54,6 +54,7 @@ import { parseAddressList } from "../../utils/addresses";
 import { useTranslation as useI18nTranslation } from "react-i18next";
 import i18next from "i18next";
 import { usePopoutWindow } from "../../hooks/usePopoutWindow";
+import { isMobileCompanion } from "../../../../lib/clientRuntime";
 import { useEmailSecurity } from "../../hooks/useEmailSecurity";
 import { useQuickReply } from "../../hooks/useQuickReply";
 import { UNDO_WINDOW_MS } from "../../hooks/useDeferredCommits";
@@ -772,7 +773,7 @@ export function EmailContent({
         onReminder={onReminder ? () => onReminder(email.id) : undefined}
         onDelegate={() => setShowDelegateDialog(true)}
         onToggleMute={() => void handleToggleMute()}
-        onPopOut={() => void openReader(email.id, email.subject)}
+        onPopOut={isMobileCompanion() ? undefined : () => void openReader(email.id, email.subject)}
         onToggleStar={() => onToggleStar(email.id)}
         draftLoading={draftLoading}
         isThreadMuted={isThreadMuted}
@@ -1380,7 +1381,8 @@ export function EmailContent({
                 type="button"
                 onClick={() => {
                   const body = quickReplyText;
-                  if (onDraftReply && body.trim()) {
+                  // A phone has no second window, so even an empty reply opens in place.
+                  if (onDraftReply && (body.trim() || isMobileCompanion())) {
                     onDraftReply(email.id, body);
                     setQuickReplyText("");
                     setQuickReplyExpanded(false);

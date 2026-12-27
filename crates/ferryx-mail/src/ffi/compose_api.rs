@@ -11,6 +11,9 @@ use super::read_api::{accept_read, accept_read_call, blocking_json, MahoMailRead
 use super::{c_string, non_empty};
 use crate::account::{resolve_account_auth, ImapAuth};
 use crate::error::{MailFfiError, Result};
+use ferryx_mail_core::mailbox::{
+    MailProtocol, MailboxConfig, MessageFlag, MessageRef, OutgoingMessage, ServerEndpoint,
+};
 
 fn attachment_cache_dir(ctx: &crate::state::AppCtx) -> Result<PathBuf> {
     let mail_root = ctx.db_path.parent().ok_or_else(|| {
@@ -71,6 +74,9 @@ pub(crate) struct SmtpCredentials {
     pub(crate) smtp_encryption: ferryx_mail_core::models::account::Encryption,
     pub(crate) username: String,
     pub(crate) auth: ImapAuth,
+    /// The account's confirmed certificate, for a server on this device.
+    pub(crate) tls_pin_sha256: Option<String>,
+    pub(crate) protocol: MailProtocol,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,11 +116,11 @@ fn map_outbox_item(row: &rusqlite::Row) -> rusqlite::Result<OutboxItem> {
     })
 }
 
-type SmtpAccountFields = (String, String, u16, String, String);
+type SmtpAccountFields = (String, String, u16, String, String, Option<String>, String);
 
 fn smtp_account_fields(conn: &rusqlite::Connection, account_id: &str) -> Result<SmtpAccountFields> {
     conn.query_row(
-        "SELECT email, smtp_host, smtp_port, smtp_encryption, username FROM accounts WHERE id = ?1",
+        "SELECT email, smtp_host, smtp_port, smtp_encryption, username, tls_pin_sha256, protocol FROM accounts WHERE id = ?1",
         [account_id],
         |row| {
             let port: i64 = row.get("smtp_port")?;
@@ -124,6 +130,8 @@ fn smtp_account_fields(conn: &rusqlite::Connection, account_id: &str) -> Result<
                 port as u16,
                 row.get::<_, String>("smtp_encryption")?,
                 row.get::<_, String>("username")?,
+                row.get::<_, Option<String>>("tls_pin_sha256")?,
+                row.get::<_, String>("protocol")?,
             ))
         },
     )
@@ -135,7 +143,7 @@ fn smtp_credentials_from(
     fields: SmtpAccountFields,
     auth: ImapAuth,
 ) -> SmtpCredentials {
-    let (email, smtp_host, smtp_port, smtp_enc_str, username) = fields;
+    let (email, smtp_host, smtp_port, smtp_enc_str, username, tls_pin_sha256, protocol) = fields;
     SmtpCredentials {
         account_id: account_id.to_string(),
         email,
@@ -146,6 +154,8 @@ fn smtp_credentials_from(
         ),
         username,
         auth,
+        tls_pin_sha256,
+        protocol: MailProtocol::parse(&protocol),
     }
 }
 
@@ -200,33 +210,41 @@ pub(crate) async fn send_smtp_message(
     let account_id = creds.account_id.clone();
     // iTIP replies are protocol traffic, not correspondence: they are not filed.
     let file_in_sent = calendar_alternative.is_none();
-    let message = tokio::task::spawn_blocking(move || {
-        let secret = match &creds.auth {
-            ImapAuth::Password(password) => password.as_str(),
-            ImapAuth::OAuth2 { access_token } if use_xoauth2 => access_token.as_str(),
-            ImapAuth::OAuth2 { .. } => "",
-        };
-        ferryx_mail_core::smtp_client::send_email_returning_message(
-            &creds.smtp_host,
-            creds.smtp_port,
-            &creds.smtp_encryption,
-            &creds.username,
-            secret,
-            use_xoauth2,
-            &from,
-            &to,
-            &cc,
-            &bcc,
-            &subject,
-            body_text.as_deref(),
-            body_html.as_deref(),
-            in_reply_to.as_deref(),
-            references.as_deref(),
-            read_receipt_to.as_deref(),
-            &attachments,
-            calendar_alternative.as_ref(),
-        )
-    })
+    let message = tokio::task::spawn_blocking(
+        move || -> std::result::Result<_, ferryx_mail_core::error::AppError> {
+            crate::account::open_backend(MailboxConfig {
+                protocol: creds.protocol,
+                username: creds.username,
+                auth: creds.auth,
+                tls_pin_sha256: creds.tls_pin_sha256,
+                incoming: None,
+                outgoing: Some(ServerEndpoint {
+                    host: creds.smtp_host,
+                    port: creds.smtp_port,
+                    encryption: creds.smtp_encryption,
+                }),
+            })
+            .map_err(|error| match error {
+                MailFfiError::Core(error) => error,
+                other => ferryx_mail_core::error::AppError::Internal(other.to_string()),
+            })?
+            .send(&OutgoingMessage {
+                use_xoauth2,
+                from: &from,
+                to: &to,
+                cc: &cc,
+                bcc: &bcc,
+                subject: &subject,
+                body_text: body_text.as_deref(),
+                body_html: body_html.as_deref(),
+                in_reply_to: in_reply_to.as_deref(),
+                references: references.as_deref(),
+                read_receipt_to: read_receipt_to.as_deref(),
+                attachments: &attachments,
+                calendar_alternative: calendar_alternative.as_ref(),
+            })
+        },
+    )
     .await
     .map_err(|e| MailFfiError::Internal(e.to_string()))?
     .map_err(MailFfiError::Core)?;
@@ -335,13 +353,16 @@ pub(crate) fn append_to_sent(
     };
     let mut resolved =
         crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
-    let mut client = crate::account::connect_imap_with_retry_pooled(
+    if !resolved.account.protocol.capabilities().append {
+        return Ok(false);
+    }
+    let mut client = crate::account::connect_mailbox_with_retry_pooled(
         &ctx.pool,
         &ctx.credential_key,
         &mut resolved,
     )?;
     let appended = client
-        .append_seen(&sent_path, message)
+        .append(&sent_path, message, &[MessageFlag::Seen])
         .map_err(MailFfiError::Core);
     crate::account::safe_logout(client);
     appended.map(|()| true)
@@ -426,10 +447,12 @@ fn queue_uncertain_delivery(
     Ok(serde_json::json!({"status": "uncertain", "id": item.id}).to_string())
 }
 
-fn is_network_error(err: &MailFfiError) -> bool {
+/// Nothing was sent and a later attempt may succeed, so the message goes to the outbox.
+fn is_presend_failure(err: &MailFfiError) -> bool {
+    use ferryx_mail_core::error::AppError;
     matches!(
         err,
-        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))
+        MailFfiError::Core(AppError::Network(_) | AppError::Server(_))
     )
 }
 
@@ -725,7 +748,7 @@ pub(crate) async fn send_now(
                         })
                         .await
                     }
-                    Err(retry_err) if is_network_error(&retry_err) => {
+                    Err(retry_err) if is_presend_failure(&retry_err) => {
                         let account_id = request.account_id.clone();
                         with_db_blocking(&ctx, move |conn| queue_to_outbox(conn, &request)).await?;
                         crate::ffi::emit_outbox_event(&account_id, "queued", 1, None);
@@ -743,7 +766,7 @@ pub(crate) async fn send_now(
             })
             .await
         }
-        Err(err) if is_network_error(&err) => {
+        Err(err) if is_presend_failure(&err) => {
             let account_id = request.account_id.clone();
             with_db_blocking(&ctx, move |conn| queue_to_outbox(conn, &request)).await?;
             crate::ffi::emit_outbox_event(&account_id, "queued", 1, None);
@@ -1113,6 +1136,15 @@ pub extern "C" fn MahoMailDeleteOutboxItem(
     })
 }
 
+/// The sent row is kept for a week; its attachment copies are not.
+fn mark_outbox_sent(conn: &rusqlite::Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE outbox SET status = 'sent', attachments_json = NULL, updated_at = datetime('now') WHERE id = ?1",
+        rusqlite::params![id],
+    )?;
+    Ok(())
+}
+
 pub(crate) async fn flush_outbox_for_account(
     ctx: &std::sync::Arc<crate::state::AppCtx>,
     account_filter: Option<&str>,
@@ -1274,12 +1306,7 @@ pub(crate) async fn flush_outbox_for_account(
                 Ok(()) => {
                     let _ = with_db_blocking(ctx, {
                         let id = id.clone();
-                        move |conn| {
-                            Ok(conn.execute(
-                                "UPDATE outbox SET status = 'sent', updated_at = datetime('now') WHERE id = ?1",
-                                rusqlite::params![id],
-                            ))
-                        }
+                        move |conn| mark_outbox_sent(conn, &id)
                     })
                     .await;
                     account_sent += 1;
@@ -1417,6 +1444,23 @@ pub extern "C" fn MahoMailDownloadAttachment(
                     .ok()
                     .filter(|uid| *uid > 0)
                     .ok_or(MailFfiError::InvalidArg("email_uid"))?;
+                let remote_id: Option<String> = with_db_blocking(&ctx, {
+                    let folder_id = folder_id.clone();
+                    let account_id = account_id.clone();
+                    move |conn| {
+                        use rusqlite::OptionalExtension as _;
+                        Ok(conn
+                            .query_row(
+                                "SELECT remote_id FROM emails WHERE account_id = ?1 AND folder_id = ?2 AND uid = ?3",
+                                rusqlite::params![account_id, folder_id, uid],
+                                |row| row.get(0),
+                            )
+                            .optional()?
+                            .flatten())
+                    }
+                })
+                .await?;
+                let message = MessageRef { uid, remote_id };
                 let safe_filename =
                     filename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
                 use sha2::{Digest, Sha256};
@@ -1463,10 +1507,11 @@ pub extern "C" fn MahoMailDownloadAttachment(
                     let resolved = resolved.clone();
                     let folder_path = folder_path_clone.clone();
                     let part_id = part_id_clone.clone();
+                    let message = message.clone();
                     move || {
-                        let mut client = crate::account::connect_imap(&resolved)?;
+                        let mut client = crate::account::connect_mailbox(&resolved)?;
                         client
-                            .fetch_attachment(&folder_path, uid, &part_id)
+                            .fetch_attachment(&folder_path, &message, &part_id)
                             .map_err(MailFfiError::from)
                     }
                 })
@@ -1503,9 +1548,9 @@ pub extern "C" fn MahoMailDownloadAttachment(
                         .await
                         .map_err(|e| MailFfiError::Internal(e.to_string()))??;
                         tokio::task::spawn_blocking(move || {
-                            let mut client = crate::account::connect_imap(&refreshed)?;
+                            let mut client = crate::account::connect_mailbox(&refreshed)?;
                             client
-                                .fetch_attachment(&folder_path_clone, uid, &part_id_clone)
+                                .fetch_attachment(&folder_path_clone, &message, &part_id_clone)
                                 .map_err(MailFfiError::from)
                         })
                         .await
@@ -2027,7 +2072,7 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
             Box::pin(async move {
                 // The connection guard is `!Send`: taken per database step so it
                 // is never held across the IMAP fetches below.
-                let (folder_path, attachment_metas) = with_db_blocking(&ctx, {
+                let (folder_path, remote_id, attachment_metas) = with_db_blocking(&ctx, {
                     let folder_id = request.folder_id.clone();
                     let account_id = request.account_id.clone();
                     let email_uid = request.email_uid;
@@ -2040,10 +2085,10 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                             )
                             .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
 
-                        let email_id: String = conn.query_row(
-                            "SELECT id FROM emails WHERE account_id = ?1 AND uid = ?2 AND folder_id = ?3",
+                        let (email_id, remote_id): (String, Option<String>) = conn.query_row(
+                            "SELECT id, remote_id FROM emails WHERE account_id = ?1 AND uid = ?2 AND folder_id = ?3",
                             rusqlite::params![account_id, email_uid, folder_id],
-                            |row| row.get(0),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
 
@@ -2066,7 +2111,7 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                             .filter_map(|r| r.ok())
                             .collect();
 
-                        Ok((folder_path, metas))
+                        Ok((folder_path, remote_id, metas))
                     }
                 })
                 .await?;
@@ -2083,7 +2128,10 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                 })
                 .await
                 .map_err(|e| MailFfiError::Internal(e.to_string()))??;
-                let uid = request.email_uid as u32;
+                let message = MessageRef {
+                    uid: request.email_uid as u32,
+                    remote_id,
+                };
                 let folder_path_clone = folder_path.clone();
                 let metas_clone = attachment_metas.clone();
 
@@ -2091,12 +2139,14 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                     let resolved = resolved.clone();
                     let folder_path = folder_path_clone.clone();
                     let metas = metas_clone.clone();
+                    let message = message.clone();
                     move || {
-                        let mut client = crate::account::connect_imap(&resolved)?;
+                        let mut client = crate::account::connect_mailbox(&resolved)?;
                         let engine = base64::engine::general_purpose::STANDARD;
                         let mut compose_attachments = Vec::with_capacity(metas.len());
                         for meta in &metas {
-                            let data = client.fetch_attachment(&folder_path, uid, &meta.part_id)?;
+                            let data =
+                                client.fetch_attachment(&folder_path, &message, &meta.part_id)?;
                             compose_attachments.push(
                                 ferryx_mail_core::smtp_client::ComposeAttachment {
                                     filename: meta.filename.clone(),
@@ -2141,13 +2191,13 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                         .await
                         .map_err(|e| MailFfiError::Internal(e.to_string()))??;
                         tokio::task::spawn_blocking(move || {
-                            let mut client = crate::account::connect_imap(&refreshed)?;
+                            let mut client = crate::account::connect_mailbox(&refreshed)?;
                             let engine = base64::engine::general_purpose::STANDARD;
                             let mut compose_attachments = Vec::with_capacity(metas_clone.len());
                             for meta in &metas_clone {
                                 let data = client.fetch_attachment(
                                     &folder_path_clone,
-                                    uid,
+                                    &message,
                                     &meta.part_id,
                                 )?;
                                 compose_attachments.push(
@@ -2256,6 +2306,27 @@ mod sent_filing_tests {
             "imap.notgmail.com",
             "smtp.notgmail.com"
         ));
+    }
+
+    #[test]
+    fn a_sent_outbox_row_keeps_no_attachment_copy() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO outbox (id, account_id, to_addresses, subject, attachments_json)
+             VALUES ('sent-1', 'acc1', '[]', 's', '[{\"filename\":\"a\"}]')",
+            [],
+        )
+        .unwrap();
+        mark_outbox_sent(&conn, "sent-1").unwrap();
+        let (status, attachments): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, attachments_json FROM outbox WHERE id = 'sent-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), attachments), ("sent", None));
     }
 
     #[test]

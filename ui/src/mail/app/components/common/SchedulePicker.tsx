@@ -8,6 +8,8 @@ interface SchedulePickerProps {
   isOpen: boolean;
   onClose: () => void;
   onSchedule: (scheduledAt: string) => void;
+  /** Stated before the choice, e.g. that a phone asks instead of sending. */
+  notice?: string;
 }
 
 const QUICK_OPTIONS = [
@@ -35,7 +37,7 @@ function computeScheduleDate(option: (typeof QUICK_OPTIONS)[number]): string {
   return now.toISOString();
 }
 
-export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerProps) {
+export function SchedulePicker({ isOpen, onClose, onSchedule, notice }: SchedulePickerProps) {
   const [customDate, setCustomDate] = useState("");
   const [customTime, setCustomTime] = useState("09:00");
   const { t } = useTranslation();
@@ -58,7 +60,7 @@ export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerPr
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) handleClose(); }}>
-      <DialogContent hideDefaultClose className="w-80 max-w-[calc(100%-2rem)] gap-0 rounded-2xl border border-border bg-background p-4 shadow-xl sm:rounded-2xl">
+      <DialogContent hideDefaultClose className="max-h-[85vh] w-80 max-w-[calc(100%-2rem)] gap-0 overflow-y-auto rounded-2xl border border-border bg-background p-4 shadow-xl sm:rounded-2xl">
         <DialogDescription className="sr-only">{t("compose.scheduleSendDescription")}</DialogDescription>
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -75,6 +77,8 @@ export function SchedulePicker({ isOpen, onClose, onSchedule }: SchedulePickerPr
             <X size={14} />
           </button>
         </div>
+
+        {notice ? <p className="mb-2 text-xs text-muted-foreground">{notice}</p> : null}
 
         <div className="space-y-1">
           {QUICK_OPTIONS.map((option) => (

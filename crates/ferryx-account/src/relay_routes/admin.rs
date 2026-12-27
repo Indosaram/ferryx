@@ -66,6 +66,7 @@ pub struct AdminState {
     auth: AdminAuth,
     capability_probe: MachineCapabilityProbe,
     load_probe: NodeLoadProbe,
+    extra_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
 }
 
 impl AdminState {
@@ -82,7 +83,14 @@ impl AdminState {
             auth,
             capability_probe,
             load_probe: Arc::new(|_| HashMap::new()),
+            extra_metrics: None,
         }
+    }
+
+    /// Appends another subsystem's samples to the metrics. They must hold no identifier.
+    pub fn with_extra_metrics(mut self, extra: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
+        self.extra_metrics = Some(extra);
+        self
     }
 
     /// Reports what the nodes serve in `node list` and in the metrics.
@@ -269,7 +277,10 @@ async fn metrics_handler(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     state.auth.verify(&headers)?;
-    let text = metrics_text(&state.node_reports().await?);
+    let mut text = metrics_text(&state.node_reports().await?);
+    if let Some(extra) = &state.extra_metrics {
+        text.push_str(&extra());
+    }
     let content_type = "text/plain; version=0.0.4; charset=utf-8";
     Ok(([(header::CONTENT_TYPE, content_type)], text))
 }

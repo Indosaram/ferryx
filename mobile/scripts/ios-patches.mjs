@@ -8,6 +8,9 @@ export const PUSH_SEAL_KEYCHAIN_ACCESS_GROUP = "$(AppIdentifierPrefix)com.ferryx
 export const INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY = "FerryxAppIdentifierPrefix";
 export const DEFAULT_MARKETING_VERSION = "1.4.0";
 export const URL_SCHEME = "ferryx";
+export const BACKGROUND_MODES = ["remote-notification", "fetch", "audio"];
+// The periodic mail sync (`REFRESH_TASK_ID` in src-tauri/src/push/mod.rs).
+export const REFRESH_TASK_ID = "com.ferryx.mobile.refresh";
 export const IOS_EXTENSION_TARGETS = [
   {
     name: "FerryxNotify",
@@ -52,10 +55,12 @@ export function patchProjectYml(source, team, profileName, identity) {
     .replace(/^ *TARGETED_DEVICE_FAMILY: "(?:1|1,2)"\n/gm, "")
     .replace(/^ *ITSAppUsesNonExemptEncryption: false\n/gm, "")
     .replace(/^ *NSMicrophoneUsageDescription: .*\n/gm, "")
+    .replace(/^ *NSCameraUsageDescription: .*\n/gm, "")
     .replace(/^ *CODE_SIGN_STYLE: Manual\n/gm, "")
     .replace(/^ *PROVISIONING_PROFILE_SPECIFIER: .*\n/gm, "")
     .replace(/^ *CODE_SIGN_IDENTITY: .*\n/gm, "");
   if (team) owned = owned.replace(/^ *DEVELOPMENT_TEAM: [A-Z0-9]+\n/gm, "");
+  owned = owned.replace(/^ *- path: MailStrings\n/gm, "");
   // Re-running would otherwise append a second privacy-manifest source entry.
   owned = owned.replace(/^ *- path: PrivacyInfo\.xcprivacy\n *buildPhase: resources\n/gm, "");
   let s = replaceRequired(
@@ -77,16 +82,16 @@ export function patchProjectYml(source, team, profileName, identity) {
   s = replaceRequired(
     s,
     /(\n        LSRequiresIPhoneOS: true\n)/,
-    "$1        ITSAppUsesNonExemptEncryption: false\n        NSMicrophoneUsageDescription: Talk to the supervisor by voice.\n",
+    "$1        ITSAppUsesNonExemptEncryption: false\n        NSMicrophoneUsageDescription: Talk to the supervisor by voice.\n        NSCameraUsageDescription: Scan the recovery code of mail sync.\n",
     "Info.plist properties",
   );
-  return replaceRequired(s, /(\n      - path: LaunchScreen\.storyboard\n)/, "$1      - path: PrivacyInfo.xcprivacy\n        buildPhase: resources\n", "target sources");
+  return replaceRequired(s, /(\n      - path: LaunchScreen\.storyboard\n)/, "$1      - path: PrivacyInfo.xcprivacy\n        buildPhase: resources\n      - path: MailStrings\n", "target sources");
 }
 
 /**
  * Info.plist: export compliance (HTTPS/WSS only uses exempt OS-provided encryption),
- * Live Activities support, `UIBackgroundModes` (`remote-notification` for silent APNs clear
- * pushes and `audio` for full-duplex CarPlay Live Voice), and the `ferryx://` custom URL scheme.
+ * Live Activities support, `UIBackgroundModes` (`remote-notification` for silent pushes, `fetch`
+ * for the periodic refresh, `audio` for full-duplex CarPlay Live Voice), the permitted background task identifier, and the `ferryx://` custom URL scheme.
  */
 export function patchInfoPlist(source) {
   let s = source;
@@ -100,36 +105,8 @@ export function patchInfoPlist(source) {
   } else {
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, "\t<key>NSSupportsLiveActivities</key>\n\t<true/>\n</dict>\n</plist>\n", "Info.plist root dict");
   }
-  const requiredBgModes = ["remote-notification", "audio"];
-  const bgModesPattern = /(<key>UIBackgroundModes<\/key>\s*)(<array\s*\/>|<array>([\s\S]*?)<\/array>)/;
-  if (bgModesPattern.test(s)) {
-    s = s.replace(bgModesPattern, (match, keyPart, _arrayPart, inner) => {
-      if (inner === undefined) {
-        const entries = requiredBgModes.map(mode => `\t\t<string>${mode}</string>`).join("\n");
-        return `${keyPart}<array>\n${entries}\n\t</array>`;
-      }
-      const missing = requiredBgModes.filter(
-        mode => !new RegExp(`<string>\\s*${mode}\\s*</string>`).test(inner),
-      );
-      if (missing.length === 0) {
-        return match;
-      }
-      const trimmedInner = inner.replace(/[ \t]*$/, "");
-      const sep = trimmedInner.endsWith("\n") ? "" : "\n";
-      const additions = missing.map(mode => `\t\t<string>${mode}</string>`).join("\n");
-      return `${keyPart}<array>${trimmedInner}${sep}${additions}\n\t</array>`;
-    });
-  } else if (s.includes("<key>UIBackgroundModes</key>")) {
-    throw new Error("ios patch anchor missing: UIBackgroundModes array");
-  } else {
-    const bgModes = [
-      "\t<key>UIBackgroundModes</key>",
-      "\t<array>",
-      ...requiredBgModes.map(mode => `\t\t<string>${mode}</string>`),
-      "\t</array>",
-    ].join("\n");
-    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${bgModes}\n</dict>\n</plist>\n`, "Info.plist root dict");
-  }
+  for (const mode of BACKGROUND_MODES) s = addPlistArrayString(s, "UIBackgroundModes", mode);
+  s = addPlistArrayString(s, "BGTaskSchedulerPermittedIdentifiers", REFRESH_TASK_ID);
   if (!s.includes(`<string>${URL_SCHEME}</string>`)) {
     const urlTypes = [
       "\t<key>CFBundleURLTypes</key>",
@@ -155,7 +132,37 @@ export function patchInfoPlist(source) {
     const prefixEntry = `\t<key>${INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY}</key>\n\t<string>$(AppIdentifierPrefix)</string>`;
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${prefixEntry}\n</dict>\n</plist>\n`, "Info.plist root dict");
   }
+  if (!s.includes("<string>mailto</string>")) {
+    s = replaceRequired(s, /<key>CFBundleURLSchemes<\/key>\s*<array>/, match => `${match}\n\t\t\t\t<string>mailto</string>`, "Info.plist CFBundleURLSchemes array");
+  }
   return s;
+}
+
+/** Info.plist: `value` in the string array `key`, keeping what is there. Idempotent. */
+function addPlistArrayString(source, key, value) {
+  const entry = `\t\t<string>${value}</string>`;
+  const pattern = new RegExp(`(<key>${key}</key>\\s*)(<array\\s*/>|<array>([\\s\\S]*?)</array>)`);
+  if (pattern.test(source)) {
+    return source.replace(pattern, (match, keyPart, _array, inner) => {
+      if (inner === undefined) return `${keyPart}<array>\n${entry}\n\t</array>`;
+      if (inner.split("</string>").some(item => item.trim() === `<string>${value}`)) return match;
+      const kept = inner.replace(/[ \t]*$/, "");
+      return `${keyPart}<array>${kept}${kept.endsWith("\n") ? "" : "\n"}${entry}\n\t</array>`;
+    });
+  }
+  if (source.includes(`<key>${key}</key>`)) throw new Error(`ios patch anchor missing: ${key} array`);
+  return replaceRequired(source, /<\/dict>\s*<\/plist>\s*$/, `\t<key>${key}</key>\n\t<array>\n${entry}\n\t</array>\n</dict>\n</plist>\n`, "Info.plist root dict");
+}
+
+/** project.yml: link BackgroundTasks.framework, which the Rust static library cannot do. Idempotent. */
+export function patchBackgroundTasksFramework(source) {
+  if (/^ *- sdk: BackgroundTasks\.framework\n/m.test(source)) return source;
+  return replaceRequired(
+    source,
+    /(\n      - sdk: CoreGraphics\.framework\n)/,
+    "$1      - sdk: BackgroundTasks.framework\n",
+    "target framework dependencies for BackgroundTasks",
+  );
 }
 
 /** LaunchScreen.storyboard: shell background instead of the white system background. */
@@ -302,6 +309,25 @@ export function patchExtensionsProjectYml(source, options = {}) {
     s = s.replace(/\s*$/, "\n") + block;
   }
   return s;
+}
+
+/**
+ * Notification filtering is a capability Apple grants on request, so it is opt-in behind
+ * `FERRYX_MAIL_FILTERING=1`. With it the extension may show nothing for a Gmail change that is no
+ * arrival; the relay must then run with `FERRYX_MAIL_ALERT_GMAIL_FILTERING=1`.
+ */
+export const MAIL_FILTERING_ENTITLEMENT = "com.apple.developer.usernotifications.filtering";
+
+/** FerryxNotify.entitlements: the filtering grant. Idempotent. */
+export function patchMailFilteringEntitlements(source) {
+  if (source.includes(`<key>${MAIL_FILTERING_ENTITLEMENT}</key>`)) return source;
+  return replaceRequired(source, /<\/dict>\s*<\/plist>\s*$/, `\t<key>${MAIL_FILTERING_ENTITLEMENT}</key>\n\t<true/>\n</dict>\n</plist>\n`, "notify entitlements root dict");
+}
+
+/** The notify extension's Info.plist: tells `NotificationService` it may suppress. Idempotent. */
+export function patchMailFilteringInfoPlist(source) {
+  if (source.includes("<key>FerryxMailFiltering</key>")) return source;
+  return replaceRequired(source, /<\/dict>\s*<\/plist>\s*$/, "\t<key>FerryxMailFiltering</key>\n\t<true/>\n</dict>\n</plist>\n", "notify Info.plist root dict");
 }
 
 /**

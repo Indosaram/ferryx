@@ -19,6 +19,7 @@ export const callbackRouter = {
   onAccountsChanged: makeMockEvent(),
   onAuthRequired: makeMockEvent(),
   onAuthRefreshSucceeded: makeMockEvent(),
+  onAuthSignInFailed: makeMockEvent(),
   onSyncEvent: makeMockEvent(),
   onBackfillEvent: makeMockEvent(),
   onStatusChanged: makeMockEvent(),

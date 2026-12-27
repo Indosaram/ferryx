@@ -1073,7 +1073,13 @@ number (`--build-number`). It is not part of `plan.json`, `release-local.mjs`, r
 updater manifest; stores update the app.
 
 1. Start from a reviewed, clean commit. Run `bun run --cwd mobile test` and
-   `bun run --cwd ui build:mobile`.
+   `bun run --cwd ui build:mobile`. Export the mail settings
+   ([mobile/README.md](../../mobile/README.md#mail-settings)): for iOS
+   `FERRYX_GOOGLE_IOS_CLIENT_ID` and `FERRYX_MAIL_GMAIL_TOPIC`; for Android
+   `FERRYX_MICROSOFT_ANDROID_SIGNATURE_HASH`, `FERRYX_GOOGLE_SERVER_CLIENT_ID` and
+   `FERRYX_MAIL_GMAIL_TOPIC`. A build without one succeeds with that sign-in or alert switched
+   off, and names it in a `WARNING:` line at its start and end; upload such a build only when
+   that is intended.
 2. Android: with JDK 17, SDK 36, and `NDK_HOME` set to NDK `28.2.13676358`, and with the upload
    keystore described by `mobile/keystore.properties` or `FERRYX_ANDROID_KEYSTORE_PROPERTIES`, run
    `bun run android:init` and

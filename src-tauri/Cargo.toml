@@ -7,7 +7,7 @@ license-file = "../LICENSE"
 repository = "https://github.com/ferryx/ferryx"
 homepage = "https://ferryx.app"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.93"
 default-run = "ferryx"
 autotests = false
 
@@ -359,10 +359,6 @@ str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypt
 # TLS acceptor for the cloud-host credential proxy (`src/cloud_host/credential_proxy.rs`).
 # Stays on ring; never enable its aws-lc default.
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
-# APNs provider tokens (remote/apns.rs): jwt-simple on its pure-Rust (RustCrypto p256) backend
-# instead of BoringSSL.
-jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
-
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-updater = { version = "2", optional = true }
@@ -516,6 +512,8 @@ javascriptcore = { package = "javascriptcore-rs", version = "=1.1.2", default-fe
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
+# Throwaway APNs keys for the push tests.
+jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
 # Test-only hooks of the split terminal crates.
 ferryx-foundation = { path = "../crates/ferryx-foundation", features = ["test-support"] }
 ferryx-native-vt = { path = "../crates/ferryx-native-vt", features = ["test-support"] }

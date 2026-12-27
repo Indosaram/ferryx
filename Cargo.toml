@@ -1,4 +1,4 @@
-# Unified root Cargo workspace for Ferryx (src-tauri + all 64 core crates under crates/).
+# Unified root Cargo workspace for Ferryx (src-tauri + all core crates under crates/).
 # Single Cargo.lock, unified dependency resolution, single profile truth, and full cross-crate
 # compile/test pipelining for both distributed farm runs and single-machine runs.
 #
@@ -45,6 +45,8 @@ members = [
     "crates/ferryx-hub",
     "crates/ferryx-mail-core",
     "crates/ferryx-mail-proto",
+    "crates/ferryx-mail-seal",
+    "crates/ferryx-mail-watch",
     "crates/ferryx-mail",
     "crates/ferryx-mcp-server",
     "crates/ferryx-native-terminal-host",
@@ -55,6 +57,7 @@ members = [
     "crates/ferryx-paired-host",
     "crates/ferryx-power",
     "crates/ferryx-ptykeeper",
+    "crates/ferryx-push",
     "crates/ferryx-rd-viewer",
     "crates/ferryx-reference-chat",
     "crates/ferryx-relay",
@@ -194,6 +197,9 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-account]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-push]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-relay]

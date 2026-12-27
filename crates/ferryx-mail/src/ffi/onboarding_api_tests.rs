@@ -167,6 +167,7 @@ fn add_account_success_invokes_callback_once_with_response() {
         oauth2_access_token: None,
         oauth2_refresh_token: None,
         oauth2_expires_at: None,
+        tls_pin_sha256: None,
     };
     let fut = blocking_json(move || account::create_account(&mut conn, &key, request));
     spawn_read_task(rt, capture_cb, user_data, fut);

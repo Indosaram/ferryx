@@ -185,7 +185,11 @@ fn run_callback_listener(
     state::pending_pkce().take(&expected_state);
     match result {
         Ok(email) => log::info!("[mail-ffi] oauth loopback onboarded {email} ({provider})"),
-        Err(e) => log::error!("[mail-ffi] oauth loopback failed ({provider}): {e}"),
+        Err(e) => {
+            log::error!("[mail-ffi] oauth loopback failed ({provider}): {e}");
+            // The window that started this sign-in is waiting and learns of it no other way.
+            crate::ffi::emit_sign_in_failed_event(&expected_state);
+        }
     }
 }
 

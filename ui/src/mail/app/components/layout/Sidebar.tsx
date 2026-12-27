@@ -27,7 +27,10 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { AccountSummary, AuthError, Folder, FolderType, SavedSearch } from "../../types";
+import { useAccountCapabilities } from "../../hooks/useAccountCapabilities";
 import * as api from "../../api";
+import { reconnectMailAccount } from "../../reconnect";
+import { pinMailApi } from "../../../shellTransport";
 import { Avatar } from "../ui/Avatar";
 import { DropTargetFolder } from "../common/DragDrop";
 import { useConfirm } from "../ui/ConfirmDialog";
@@ -544,9 +547,10 @@ export function Sidebar({
     });
     const key = `saved-search:${search.id}`;
     setSavedSearches((prev) => prev.filter((s) => s.id !== search.id));
+    const source = pinMailApi(api);
     deferredCommits.schedule(key, async () => {
       try {
-        await api.deleteSavedSearch(search.id);
+        await source.deleteSavedSearch(search.id);
       } catch (err) {
         restore();
         toast("error", getErrorMessage(err, t("search.deleteSavedSearchFailed")));
@@ -698,7 +702,7 @@ export function Sidebar({
   const handleReconnectAccount = useCallback(async (accountId: string) => {
     setReconnectingAccountId(accountId);
     try {
-      await api.reconnectAccount(accountId);
+      await reconnectMailAccount(accountId);
     } catch (error) {
       toast("error", getErrorMessage(error, t("auth.reconnectFailed")));
     } finally {
@@ -902,10 +906,18 @@ export function Sidebar({
     );
   };
 
+  const capabilities = useAccountCapabilities(folders.map((folder) => folder.account_id));
+  const canManageFolders = useCallback(
+    (accountId: string) => capabilities[accountId]?.manage_folders !== false,
+    [capabilities],
+  );
+
   const handleFolderContextMenu = useCallback(
     (e: React.MouseEvent, folder: Folder) => {
       e.preventDefault();
       setAccountContextMenu(null);
+      // Every entry of this menu changes folders on the server.
+      if (!canManageFolders(folder.account_id)) return;
       // Keyboard activation (Enter/Space or Shift+F10/ContextMenu at 0,0) reports no pointer position;
       // anchor the menu to the triggering control instead.
       const fromKeyboard = (e.type === "click" && e.detail === 0) || (e.clientX === 0 && e.clientY === 0);
@@ -919,7 +931,7 @@ export function Sidebar({
         folderName: folder.name,
       });
     },
-    [],
+    [canManageFolders],
   );
 
   const handleCreateSubfolder = useCallback(() => {
@@ -1041,14 +1053,16 @@ export function Sidebar({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={(e) => handleFolderContextMenu(e, node.folder)}
-            className="mail-icon-target flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label={t("sidebar.folderActions", { name: node.name })}
-          >
-            <MoreHorizontal size={12} />
-          </button>
+          {canManageFolders(node.folder.account_id) && (
+            <button
+              type="button"
+              onClick={(e) => handleFolderContextMenu(e, node.folder)}
+              className="mail-icon-target flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label={t("sidebar.folderActions", { name: node.name })}
+            >
+              <MoreHorizontal size={12} />
+            </button>
+          )}
         </div>
 
         {node.isExpanded && node.hasChildren && (

@@ -125,6 +125,11 @@ public struct DecryptedPushPayload: Codable, Equatable {
     public let url: String?
     public let action_url: String?
     public let loudness: String?
+    /// A new-mail alert of a watching computer: the announced-ledger key of the message.
+    public let mail_key: String?
+    /// With `mail_key`: this phone's ID of the account and the message's Smart Inbox class.
+    public let account: String?
+    public let category: String?
 
     public init(
         agent_id: String? = nil,
@@ -135,7 +140,10 @@ public struct DecryptedPushPayload: Codable, Equatable {
         body: String? = nil,
         url: String? = nil,
         action_url: String? = nil,
-        loudness: String? = nil
+        loudness: String? = nil,
+        mail_key: String? = nil,
+        account: String? = nil,
+        category: String? = nil
     ) {
         self.agent_id = agent_id
         self.agent_name = agent_name
@@ -146,6 +154,9 @@ public struct DecryptedPushPayload: Codable, Equatable {
         self.url = url
         self.action_url = action_url
         self.loudness = loudness
+        self.mail_key = mail_key
+        self.account = account
+        self.category = category
     }
 
     /// Canonical `"url"` primary, falling back to legacy `"action_url"`.

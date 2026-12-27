@@ -241,6 +241,7 @@ pub async fn get_capabilities(
         && crate::remote::mail_api::is_mail_owner(&device)
     {
         capability_names.push(crate::mail_service::MAIL_CAPABILITY);
+        capability_names.push(crate::mail_service::MAIL_SCHEDULE_HANDOFF_CAPABILITY);
     }
     let mut document = serde_json::json!({
         "apiVersion": crate::remote::api_catalog::GATEWAY_API_VERSION,

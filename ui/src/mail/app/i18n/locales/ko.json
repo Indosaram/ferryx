@@ -1,4 +1,27 @@
 {
+  "graphSwitch": {
+    "title": "Microsoft Graph로 전환",
+    "imapDisabled": "조직에서 이 사서함의 IMAP을 꺼 두어 Ferryx가 메일을 동기화할 수 없습니다.",
+    "smtpDisabled": "조직에서 이 사서함의 SMTP 로그인을 꺼 두어 Ferryx에서 메일을 보낼 수 없습니다.",
+    "consent": "Ferryx는 대신 Microsoft Graph를 사용할 수 있습니다. Microsoft에서 메일 읽기 및 변경, 내 이름으로 메일 보내기, 로그인 유지를 허용할지 묻습니다. 허용하기 전까지 계정은 그대로 유지됩니다.",
+    "adminApproval": "Microsoft에서 승인이 필요하다고 하거나 접근이 거부되면, Microsoft 365 관리자에게 조직에서 Ferryx를 승인해 달라고 요청하세요.",
+    "accept": "Microsoft Graph로 전환",
+    "waiting": "Microsoft 로그인을 마치면 전환이 완료됩니다.",
+    "done": "이 계정은 이제 Microsoft Graph를 사용합니다."
+  },
+  "oauthErrors": {
+    "OAUTH_CANCELLED": "로그인이 취소되었습니다. 계정을 추가하지 않았습니다.",
+    "OAUTH_DENIED": "접근 권한이 허용되지 않아 계정을 추가하지 않았습니다.",
+    "OAUTH_EXPIRED": "로그인에 30분이 넘게 걸렸습니다. 다시 시작해 주세요.",
+    "OAUTH_NO_PENDING": "이 응답을 기다리는 로그인이 없습니다. 다시 시작해 주세요.",
+    "OAUTH_REDIRECT_MISMATCH": "로그인 응답이 예상과 다른 주소로 왔습니다. 다시 시작해 주세요.",
+    "OAUTH_STATE_MISMATCH": "다른 로그인 시도의 응답입니다. 다시 시작해 주세요.",
+    "OAUTH_MISSING_REFRESH_TOKEN": "제공업체가 오프라인 접근을 허용하지 않아 계정을 추가하지 않았습니다. 계정의 연결된 앱에서 Ferryx를 삭제한 뒤 다시 로그인해 주세요.",
+    "OAUTH_CONSENT_REQUIRED": "이 계정에 다시 로그인해 주세요.",
+    "OAUTH_NOT_CONFIGURED": "이 앱 버전에는 이 로그인이 설정되어 있지 않습니다.",
+    "OAUTH_UNAVAILABLE": "이 기기에서는 로그인할 수 없습니다.",
+    "OAUTH_FAILED": "로그인을 마치지 못해 계정을 추가하지 않았습니다."
+  },
   "common": {
     "save": "저장",
     "cancel": "취소",
@@ -55,6 +78,7 @@
     "labelWithUnread_other": "{{label}}, 읽지 않음 {{count}}개"
   },
   "account": {
+    "pop3Incoming": "POP3 (받는 서버)",
     "addAccount": "계정 추가",
     "editAccount": "계정 편집",
     "deleteAccount": "계정 삭제",
@@ -248,7 +272,37 @@
     "soundDescription": "새 이메일 도착 시 소리 재생",
     "toggleSound": "알림 소리 전환"
   },
+  "exchange": {
+    "title": "Exchange 서버",
+    "description": "조직에서 직접 운영하는 Exchange 2016 이상 서버의 메일함입니다. Exchange Online이나 Microsoft 365는 Outlook을 선택하세요.",
+    "pickerBody": "사내 Exchange 2016 이상",
+    "username": "사용자 이름 (선택)",
+    "server": "서버 주소",
+    "find": "서버 자동으로 찾기",
+    "confirmTitle": "서버를 찾기 위해 비밀번호가 다음 주소로 HTTPS를 통해 전송됩니다:",
+    "confirm": "보내고 찾기",
+    "notFound": "서버를 찾지 못했습니다. 주소를 직접 입력하세요. ({{reason}})",
+    "back": "뒤로",
+    "add": "계정 추가"
+  },
   "onboarding": {
+    "protocol": "받는 메일 프로토콜",
+    "pop3Limits": "POP3는 받은편지함만 가져옵니다. 읽음 상태, 별표, 이동, 삭제는 이 기기에만 적용되며 서버나 다른 기기와 동기화되지 않습니다. 보낸편지함, 임시보관함 등 다른 폴더는 이 기기에만 있습니다. 64MB를 넘는 메일은 헤더만 표시되고 서버에 남습니다.",
+    "pop3DeleteAfterDownload": "다운로드한 메일을 서버에서 삭제",
+    "pop3DeleteAfterDownloadHint": "기본값은 꺼짐입니다. 켜면 이 기기에 저장된 뒤에만 서버에서 삭제되므로, 이 기기에 유일한 사본이 남을 수 있습니다.",
+    "discoverySearching": "서버 설정을 찾는 중...",
+    "discoveryTitle": "이 주소에서 찾은 서버",
+    "discoveryRedirected": "다른 도메인에서 가져온 설정입니다: {{domain}}",
+    "discoveryConfirm": "이 서버 사용",
+    "discoveryNotFound": "서버 설정을 찾지 못했습니다. 직접 입력하세요.",
+    "discoveryRefused": "이 도메인이 안전하지 않은 리디렉션으로 응답했습니다. 서버 설정을 직접 입력하세요.",
+    "certificateTitle": "이 컴퓨터에 있는 메일 서버의 인증서",
+    "certificateHint": "Proton Mail Bridge에 표시된 인증서와 지문을 비교한 뒤 확인하세요.",
+    "certificateShow": "인증서 보기",
+    "certificateConfirm": "이 인증서 신뢰",
+    "certificateConfirmed": "인증서를 확인했습니다.",
+    "certificateChanged": "인증서가 바뀌었습니다. 아무것도 보내지 않았습니다. 확인한 뒤 새 인증서를 승인하세요.",
+    "certificateFailed": "인증서를 읽지 못했습니다. Bridge가 실행 중인지, 포트가 맞는지 확인하세요.",
     "welcome": "Mail에 오신 것을 환영합니다",
     "subtitle": "시작하려면 이메일 계정을 추가하세요",
     "sidebarTitle": "받은편지함을 Ferryx로 가져오세요",
@@ -273,6 +327,10 @@
     "providerYandex": "Yandex",
     "providerNaver": "Naver",
     "providerNaverDesc": "IMAP을 활성화하고 앱 비밀번호를 사용하세요",
+    "providerDaum": "Daum",
+    "providerKakao": "Kakao",
+    "providerProton": "Proton Mail",
+    "providerProtonDesc": "데스크톱에서 Proton Mail Bridge 필요",
     "providerOther": "기타",
     "providerOtherDesc": "IMAP/SMTP 수동 설정",
     "providerAppPasswordDesc": "앱 비밀번호 필요",
@@ -290,6 +348,7 @@
     "credentialsTitle": "자격 증명 입력",
     "advancedSettings": "고급 서버 설정",
     "emailPlaceholder": "you@example.com",
+    "usernamePlaceholder": "이메일 주소와 동일",
     "displayNamePlaceholder": "이름",
     "passwordPlaceholder": "앱 비밀번호 또는 계정 비밀번호",
     "imapHostPlaceholder": "imap.example.com",
@@ -319,6 +378,19 @@
     "icloudGuideStep1": "Apple ID에 2단계 인증을 활성화합니다",
     "icloudGuideStep2": "appleid.apple.com → 로그인 및 보안 → 앱 암호로 이동합니다",
     "icloudGuideStep3": "앱 비밀번호를 생성하여 아래에 입력합니다",
+    "daumGuideTitle": "Daum 메일 설정",
+    "daumGuideStep1": "Daum 메일 설정에서 IMAP/POP3를 사용함으로 설정합니다",
+    "daumGuideStep2": "카카오계정에서 2단계 인증을 활성화합니다",
+    "daumGuideStep3": "카카오계정 보안 설정에서 앱 비밀번호를 생성해 아래에 입력합니다",
+    "kakaoGuideTitle": "카카오메일 설정",
+    "kakaoGuideStep1": "카카오메일 설정에서 IMAP/POP3를 사용함으로 설정합니다",
+    "kakaoGuideStep2": "카카오계정에서 2단계 인증을 활성화합니다",
+    "kakaoGuideStep3": "카카오계정 보안 설정에서 앱 비밀번호를 생성해 아래에 입력합니다",
+    "protonGuideTitle": "Proton Mail Bridge 설정",
+    "protonGuideStep1": "이 컴퓨터에 Proton Mail Bridge를 설치하고 로그인합니다",
+    "protonGuideStep2": "Proton Mail Bridge에서 IMAP/SMTP 호스트, 포트, Bridge 비밀번호를 복사합니다",
+    "protonGuideStep3": "아래에 Bridge 자격 증명을 입력합니다 (127.0.0.1)",
+    "protonPhoneUnsupported": "Proton Mail은 데스크톱에서 실행되는 Proton Mail Bridge가 필요하며 휴대전화에서 직접 지원되지 않습니다.",
     "accountAdded": "계정이 추가되었습니다!",
     "accountAddedDescription": "이메일 계정이 성공적으로 설정되었습니다.",
     "getStarted": "시작하기",
@@ -541,7 +613,7 @@
     "blockSender": "발신자 차단",
     "senderBlocked": "발신자를 차단했습니다",
     "blockSenderTitle": "발신자 차단",
-    "blockSenderConfirm": "앞으로 {{address}}에서 오는 메일은 자동으로 삭제됩니다. 이 규칙은 설정에서 삭제할 수 있습니다.",
+    "blockSenderConfirm": "앞으로 {{address}}에서 오는 메일은 숨겨지고 알림이 오지 않습니다. 메일이 삭제되지는 않습니다. 설정에서 차단을 해제할 수 있습니다.",
     "comingSoon": "곧 출시",
     "featureNotAvailable": "아직 사용할 수 없는 기능입니다",
     "searchUnavailable": "이 창에서는 검색을 사용할 수 없습니다",
@@ -972,6 +1044,8 @@
     "schedule": "예약",
     "scheduleSend": "예약 발송",
     "attachFiles": "파일 첨부",
+    "attachPhotos": "사진 첨부",
+    "sharedFilesRefused": "너무 커서 첨부하지 못했습니다: {{names}}",
     "readReceipt": "수신 확인",
     "readReceiptTooltip": "수신자가 이 이메일을 열 때 알림을 요청합니다",
     "pgp": "PGP",
@@ -1575,7 +1649,176 @@
     },
     "loadErrorTitle": "일정을 불러오지 못했습니다"
   },
+  "mailAlerts": {
+    "delivery": {
+      "downgraded": "Android가 메일 신호를 늦게 전달했어요. 다음 계정의 알림이 늦거나 오지 않을 수 있어요: {{accounts}}",
+      "attention": "확인이 필요한 계정이 있어요: {{accounts}}. 아래에서 알림을 다시 설정하세요."
+    },
+    "newMail": "새 메일",
+    "loading": "알림 상태를 불러오는 중…",
+    "loadFailed": "알림 상태를 읽지 못했어요.",
+    "retry": "다시 시도",
+    "noAccounts": "이 휴대폰에 메일 계정을 추가하면 알림을 설정할 수 있어요.",
+    "neverChecked": "아직 확인한 적 없음",
+    "lastChecked": "마지막 확인 성공: {{time}}",
+    "removalPending": "삭제 대기 중",
+    "setUp": "도착 알림 설정",
+    "permission": {
+      "ios": "알림이 꺼져 있어요. 알림을 허용하거나, 설정에서 Ferryx > 알림을 열고 '알림 허용'을 켜세요.",
+      "android": "알림이 꺼져 있어요. 알림을 허용하거나, 설정에서 Ferryx > 알림을 열고 켜세요.",
+      "allow": "알림 허용",
+      "open": "알림 설정 열기"
+    },
+    "battery": {
+      "ios": "백그라운드 앱 새로 고침 설정",
+      "android": "배터리 최적화 설정"
+    },
+    "state": {
+      "off": "알림 꺼짐",
+      "immediate": "도착 신호로 알림",
+      "computer": "{{computer}}에서 확인 중",
+      "bestEffort": "가능할 때 알림: 늦거나 오지 않을 수 있음",
+      "unavailable": "사용할 수 없음",
+      "fast": "빠른 알림"
+    },
+    "reason": {
+      "alertsSwitchedOff": "Ferryx 서버에서 알림이 꺼져 있어요. 새 메일은 휴대폰이 가끔 확인할 때 계속 찾아요.",
+      "permission": "Ferryx에 알림 권한이 없어요.",
+      "periodic": "이 계정을 지켜보는 곳이 없어 휴대폰이 가끔 확인해요.",
+      "notSetUp": "도착 알림이 아직 설정되지 않았어요.",
+      "needsSignIn": "도착 알림을 유지하려면 로그인이 필요해요.",
+      "unconfigured": "이 버전의 Ferryx에는 Gmail 알림 서비스가 없어요.",
+      "notRegistered": "이 휴대폰을 알림 서비스에 등록하는 중이에요.",
+      "otherDevice": "다른 기기가 이 Outlook 계정의 알림을 맡고 있어요.",
+      "downgraded": "Android가 Ferryx의 메일 신호를 늦추고 있어요.",
+      "gmailDelayed": "iPhone에서는 Gmail 알림이 늦을 수 있어요.",
+      "computerLost": "{{computer}}에서 최근 소식이 없어요.",
+      "computerPending": "{{computer}}를 연결하면 다시 확인을 맡겨요.",
+      "fastPending": "빠른 알림이 아직 확인되지 않았어요.",
+      "loginRejected": "메일 서버가 비밀번호를 거절했어요. 계정 설정에서 비밀번호를 바꿔 주세요.",
+      "providerRefused": "메일 서비스가 서버의 접속을 거절했어요.",
+      "providerUnconfirmed": "이 메일 서비스는 빠른 알림이 아직 확인되지 않았어요.",
+      "serverRefused": "서버가 이 메일 서버의 주소나 포트는 확인할 수 없어요.",
+      "watchDisabled": "서버가 이 메일함 확인을 중지했어요.",
+      "watchUnreachable": "서버가 메일 서버에 연결하지 못해요.",
+      "watchMissing": "서버에 기록이 없어요. 다시 보내요."
+    },
+    "mode": {
+      "label": "알림",
+      "off": "끔",
+      "all": "모든 메일",
+      "people": "사람이 보낸 메일만"
+    },
+    "preview": {
+      "label": "알림에 표시",
+      "sender_subject": "보낸 사람과 제목",
+      "sender_only": "보낸 사람만",
+      "generic": "새 메일 여부만"
+    },
+    "iosPeople": {
+      "filtered": "Gmail, Outlook, 컴퓨터에서 온 뉴스레터와 광고는 알리지 않아요. iPhone이 제때 확인하지 못하면 보낸 사람 없는 '새 메일' 알림이 뜰 수 있어요.",
+      "plain": "이 버전의 Ferryx는 iPhone 알림을 숨길 수 없어, Gmail·Outlook·컴퓨터에서 온 뉴스레터와 광고가 보낸 사람 없는 무음 '새 메일' 알림으로 올 수 있어요.",
+      "fast": "Apple의 필터링 권한이 승인되기 전에는 iPhone의 빠른 알림에서 사람이 보낸 메일만 골라낼 수 없어요."
+    },
+    "computer": {
+      "use": "{{computer}}에서 확인",
+      "stop": "{{computer}} 확인 중지"
+    },
+    "problem": {
+      "MAIL_WATCH_OTHER_DEVICE": "다른 기기가 이미 이 계정을 확인하고 있어요. 이 휴대폰은 가끔 확인해요.",
+      "MAIL_WATCH_UNCONFIGURED": "이 버전의 Ferryx에는 이 계정의 알림 서비스가 없어요.",
+      "MAIL_WATCH_LOGIN_REVOKED": "로그인이 취소됐어요. 계정에 다시 로그인하세요.",
+      "MAIL_WATCH_FORBIDDEN": "메일 서비스가 이 계정의 알림을 거절했어요.",
+      "NOT_REGISTERED": "휴대폰을 알림 서비스에 등록하는 중이에요. 잠시 뒤 다시 시도하세요.",
+      "RELAY_UNREACHABLE": "알림 서비스에 연결할 수 없어요. 나중에 다시 시도해요.",
+      "SERVER_WATCH_ACTIVE": "컴퓨터를 고르기 전에 빠른 알림을 끄세요.",
+      "WATCH_DELETION_PENDING": "서버가 아직 기록을 지우지 않았어요. 나중에 다시 시도하세요.",
+      "MAIL_SEAL_KEY_MISSING": "먼저 {{computer}}의 알림 설정에서 휴대폰 알림을 켜세요.",
+      "MAIL_ACCOUNT_NOT_READY": "먼저 {{computer}}에 이 계정을 추가하세요.",
+      "MAIL_WATCHER_UNSUPPORTED": "{{computer}}는 메일을 확인할 수 없어요. 그 컴퓨터의 Ferryx를 업데이트하세요.",
+      "other": "실행하지 못했어요 ({{code}}).",
+      "MAIL_WATCH_KEY_MISSING": "이 앱 버전에는 감시 서버의 키가 없어서 빠른 알림을 쓸 수 없어요.",
+      "MAIL_WATCH_KEY_INVALID": "이 앱 버전의 감시 서버 키가 잘못되어 빠른 알림을 쓸 수 없어요.",
+      "MAIL_WATCH_UNSUPPORTED": "빠른 알림은 비밀번호로 로그인하는 IMAP·POP3 계정에서만 쓸 수 있어요.",
+      "MAIL_WATCH_CONSENT": "빠른 알림 안내가 바뀌었어요. 읽고 다시 동의해 주세요.",
+      "PROVIDER_UNCONFIRMED": "이 메일 서비스는 빠른 알림이 아직 확인되지 않았어요. 알림은 가능한 범위에서만 와요.",
+      "PROVIDER_REFUSED": "이 메일 서비스는 서버 감시를 허용하지 않아요. 알림은 가능한 범위에서만 와요.",
+      "PORT_NOT_ALLOWED": "서버가 이 포트는 확인할 수 없어요. 알림은 가능한 범위에서만 와요.",
+      "ADDRESS_NOT_ALLOWED": "서버가 이 주소는 확인할 수 없어요. 알림은 가능한 범위에서만 와요.",
+      "MAIL_WATCH_DISABLED": "지금은 감시 서버가 꺼져 있어요.",
+      "MAIL_WATCH_UNAVAILABLE": "감시 서버에 연결할 수 없어요. 다시 시도해요.",
+      "MAIL_WATCH_FULL": "감시 서버에 자리가 없어요."
+    },
+    "fast": {
+      "label": "빠른 알림",
+      "quick": "보통 1~2분",
+      "slow": "보통 5분 안팎",
+      "consent": {
+        "title": "빠른 알림 켜기",
+        "stored": "Ferryx 서버가 메일 비밀번호를 암호화해 보관하고, 새 메일을 확인하려고 로그인해요.",
+        "notRead": "메일을 읽거나 저장하지 않아요.",
+        "breach": "서버가 침해되면 메일함이 노출될 수 있어요.",
+        "off": "이 스위치를 끄면 언제든 서버 기록을 지워요.",
+        "appPassword": "계정 비밀번호 대신 앱 비밀번호를 쓰는 것을 권해요.",
+        "agree": "동의하고 켜기",
+        "cancel": "취소"
+      }
+    }
+  },
   "mailSettings": {
+    "sync": {
+      "title": "암호화 동기화",
+      "description": "다시 알림, 리마인더, 음소거한 대화, 보낸 사람 결정, 규칙, 템플릿, 서명, 알림 설정을 기기 간에 똑같이 맞춥니다. 기기에서 암호화하며 메일과 비밀번호는 포함하지 않습니다.",
+      "loading": "확인하는 중…",
+      "state": {
+        "signedOut": "동기화하려면 Ferryx 계정에 로그인하세요. 그전까지는 모든 것이 이 기기에만 저장됩니다.",
+        "notSetUp": "아직 동기화를 설정하지 않았습니다.",
+        "needsKey": "다른 기기에서 동기화를 설정했습니다. 그 기기의 복구 코드를 입력해 참여하세요.",
+        "on": "동기화가 켜져 있습니다."
+      },
+      "create": "동기화 설정",
+      "enterCode": "복구 코드",
+      "join": "참여",
+      "scan": "QR 코드 스캔",
+      "lostKey": "코드를 볼 수 있는 기기가 없으면 동기화를 초기화한 뒤 다시 설정하세요.",
+      "lastSynced": "마지막 동기화 {{time}}",
+      "neverSynced": "아직 동기화하지 않았습니다.",
+      "syncNow": "지금 동기화",
+      "showCode": "복구 코드 보기",
+      "hideCode": "복구 코드 숨기기",
+      "codeHint": "다른 기기에서 이 코드를 입력하거나 QR 코드를 스캔하세요. 이 코드와 계정을 가진 사람은 동기화된 설정을 읽을 수 있습니다.",
+      "qrAlt": "복구 코드 QR 코드",
+      "turnOff": "이 기기에서 끄기",
+      "reset": "동기화 초기화",
+      "resetTitle": "동기화를 초기화할까요?",
+      "resetMessage": "모든 기기의 동기화 기록과 키를 삭제합니다. 각 기기의 설정은 그대로 남습니다.",
+      "errors": {
+        "MAIL_SYNC_SIGNED_OUT": "Ferryx 계정에서 로그아웃되어 있습니다.",
+        "MAIL_SYNC_SESSION_EXPIRED": "Ferryx 세션이 만료되었습니다. 다시 로그인하세요.",
+        "MAIL_SYNC_BAD_SESSION": "계정 서버 주소를 사용할 수 없습니다.",
+        "MAIL_SYNC_NOT_SET_UP": "아직 동기화를 설정하지 않았습니다.",
+        "MAIL_SYNC_KEY_EXISTS": "다른 기기에서 먼저 동기화를 설정했습니다. 그 기기의 복구 코드를 입력하세요.",
+        "MAIL_SYNC_KEY_CHANGED": "다른 기기에서 동기화를 초기화했습니다. 다시 참여하세요.",
+        "MAIL_SYNC_BAD_RECOVERY_CODE": "복구 코드가 아닙니다.",
+        "MAIL_SYNC_WRONG_KEY": "다른 키의 복구 코드입니다.",
+        "MAIL_SYNC_QUOTA_EXCEEDED": "계정의 동기화 저장 공간이 가득 찼습니다.",
+        "MAIL_SYNC_UNREACHABLE": "계정 서버에 연결할 수 없습니다.",
+        "MAIL_SYNC_SERVER": "계정 서버가 요청을 거부했습니다.",
+        "MAIL_SYNC_RECORD_TOO_LARGE": "서명, 템플릿 또는 규칙이 너무 커서 동기화할 수 없습니다. 이미지를 빼는 등 크기를 줄여 주세요.",
+        "MAIL_SYNC_CORRUPT_RECORD": "동기화 기록을 읽을 수 없습니다.",
+        "MAIL_SYNC_STORE": "이 기기에 동기화 데이터를 저장하지 못했습니다.",
+        "other": "동기화에 실패했습니다({{code}})."
+      }
+    },
+    "defaultApp": {
+      "title": "기본 메일 앱",
+      "description": "다른 앱의 mailto 링크를 Ferryx 초안으로 엽니다. 데스크톱 알림은 Ferryx가 실행 중일 때만 옵니다.",
+      "checking": "확인 중…",
+      "isDefault": "Ferryx가 기본 메일 앱입니다.",
+      "notDefault": "Ferryx가 기본 메일 앱이 아닙니다.",
+      "makeDefault": "Ferryx를 기본 앱으로 설정",
+      "chooseInSettings": "방금 열린 시스템 설정에서 메일 앱으로 Ferryx를 선택하세요."
+    },
     "dialogLabel": "메일 설정",
     "sectionsLabel": "메일 설정 섹션",
     "backToMail": "메일로 돌아가기",
@@ -1599,6 +1842,14 @@
       "mail-calendar": {
         "navTitle": "캘린더",
         "title": "메일 캘린더 설정"
+      },
+      "mail-sync": {
+        "navTitle": "동기화",
+        "title": "기기 간 동기화"
+      },
+      "mail-alerts": {
+        "navTitle": "알림",
+        "title": "새 메일 알림"
       },
       "mail-behavior": {
         "navTitle": "메일 동작",
@@ -1733,6 +1984,7 @@
       "appPassword": "앱 비밀번호",
       "appPasswordPlaceholder": "앱 전용 비밀번호",
       "imapHost": "IMAP 호스트",
+      "pop3Host": "POP3 호스트",
       "testingConnection": "연결을 테스트하는 중…",
       "connectAccount": "계정 연결",
       "editFor": "{{email}} 편집"
@@ -1805,7 +2057,7 @@
         "mark_unread": "안 읽음으로 표시",
         "add_star": "별표 추가",
         "remove_star": "별표 제거",
-        "delete": "삭제"
+        "delete": "휴지통으로 이동"
       }
     },
     "signatures": {
@@ -2094,5 +2346,36 @@
     "archiveSectionLabel": "{{section}} 전체 보관",
     "done": "완료",
     "archivedSection": "{{section}} 메일 {{count}}건을 보관했습니다"
+  },
+  "scheduleConfirm": {
+    "title": "예약한 메일을 보낼 시간입니다",
+    "sendNow": "지금 보내기",
+    "changeTime": "시간 변경",
+    "cancel": "취소",
+    "to": "받는 사람: {{to}}",
+    "noSubject": "(제목 없음)",
+    "notSent": "아직 보내지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+    "permissionDenied": "알림이 꺼져 있어 예약 시간에 알려드릴 수 없습니다. 지난 예약 메일은 다음에 앱을 열 때 표시됩니다.",
+    "notice": "이 휴대전화는 자동으로 보내지 않습니다. 예약 시간에 알림을 보내면 직접 확인해 보내세요.",
+    "noticeAndroid": "알림은 몇 분 늦을 수 있습니다.",
+    "outboxTitle": "아직 보내지 못한 메일",
+    "outboxBody": "앱을 열어 전송을 마치세요."
+  },
+  "scheduleHandoff": {
+    "title": "예약 메일과 내 컴퓨터",
+    "offer": "이 컴퓨터가 보내기 ({{computer}})",
+    "waiting": "{{computer}}에서 {{time}}에 보냅니다.",
+    "checking": "컴퓨터에 확인 중입니다. 그동안 이 휴대전화에서는 보내지 않습니다.",
+    "uncertain": "컴퓨터에서 전송 여부를 확인하지 못했습니다. 보낸편지함을 확인하세요.",
+    "computerFailed": "컴퓨터에서 보내지 못했습니다.",
+    "sent": "컴퓨터에서 이미 보냈습니다.",
+    "sending": "컴퓨터에서 지금 보내는 중입니다.",
+    "refused": "컴퓨터가 받지 않았습니다: {{reason}}",
+    "failed": "예약 메일을 변경하지 못했습니다.",
+    "takeBack": "이 휴대전화에 두기",
+    "remove": "목록에서 제거",
+    "copy": "새 초안으로 복사",
+    "copyWarning": "원본은 컴퓨터에서 여전히 전송될 수 있습니다. 복사본까지 보내면 메일이 두 번 전달될 수 있습니다.",
+    "copied": "새 초안으로 저장했습니다."
   }
 }

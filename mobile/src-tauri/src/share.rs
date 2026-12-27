@@ -15,7 +15,9 @@ pub fn plain_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Writes `text` to `<dir>/<file_name>` for the share sheet. The directory is private to this
@@ -25,7 +27,8 @@ pub fn stage(dir: &Path, file_name: &str, text: &str) -> Result<PathBuf, String>
     if !plain_file_name(file_name) {
         return Err("the export file name must be a plain file name".into());
     }
-    std::fs::create_dir_all(dir).map_err(|error| format!("the export file was not staged: {error}"))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("the export file was not staged: {error}"))?;
     let path = dir.join(file_name);
     if let Err(error) = std::fs::write(&path, text.as_bytes()) {
         let _ = std::fs::remove_file(&path);
@@ -35,11 +38,15 @@ pub fn stage(dir: &Path, file_name: &str, text: &str) -> Result<PathBuf, String>
 }
 
 #[cfg(target_os = "ios")]
-fn present(window: &tauri::WebviewWindow, path: PathBuf) -> Result<tauri::async_runtime::Receiver<bool>, String> {
+pub(crate) fn present(
+    window: &tauri::WebviewWindow,
+    path: PathBuf,
+) -> Result<tauri::async_runtime::Receiver<bool>, String> {
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool};
     use objc2::MainThreadMarker;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSArray, NSError, NSString, NSURL};
     use objc2_ui_kit::{UIActivityType, UIActivityViewController, UIViewController};
 
@@ -57,17 +64,36 @@ fn present(window: &tauri::WebviewWindow, path: PathBuf) -> Result<tauri::async_
                 return;
             }
             // SAFETY: the pointer is the live UIViewController Tauri owns for this window.
-            let controller: &UIViewController = unsafe { &*(controller as *const UIViewController) };
+            let controller: &UIViewController =
+                unsafe { &*(controller as *const UIViewController) };
             let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
             let item: Retained<AnyObject> = unsafe { Retained::cast_unchecked(url) };
             let items = NSArray::from_retained_slice(&[item]);
             // SAFETY: the items are NSURLs, which UIActivityViewController accepts.
             let sheet = unsafe {
-                UIActivityViewController::initWithActivityItems_applicationActivities(main.alloc(), &items, None)
+                UIActivityViewController::initWithActivityItems_applicationActivities(
+                    main.alloc(),
+                    &items,
+                    None,
+                )
             };
+            // On iPad the sheet is a popover, which UIKit refuses to present without an anchor.
+            if let (Some(popover), Some(view)) =
+                (sheet.popoverPresentationController(), controller.view())
+            {
+                let bounds = view.bounds();
+                popover.setSourceView(Some(&view));
+                popover.setSourceRect(CGRect::new(
+                    CGPoint::new(bounds.size.width / 2.0, bounds.size.height / 2.0),
+                    CGSize::new(0.0, 0.0),
+                ));
+            }
             let done = sender.clone();
             let handler = RcBlock::new(
-                move |_kind: *mut UIActivityType, completed: Bool, _items: *mut NSArray, _error: *mut NSError| {
+                move |_kind: *mut UIActivityType,
+                      completed: Bool,
+                      _items: *mut NSArray,
+                      _error: *mut NSError| {
                     let _ = done.try_send(completed.as_bool());
                 },
             );
@@ -145,19 +171,35 @@ pub async fn share_text_file(file_name: String, text: String) -> Result<bool, St
 
 #[cfg(target_os = "android")]
 fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
+    call_bridge(
+        "com.ferryx.mobile.TranscriptExportBridge",
+        "saveText",
+        file_name,
+        text,
+    )
+    .map_err(|code| android_export_failure(code.as_deref()))
+}
+
+/// Calls the app's `@JvmStatic fun <method>(Context, String, String): Boolean` of `class`. A
+/// refusal is the thrown exception's message; a bridge that cannot be reached is
+/// `EXPORT_UNAVAILABLE`.
+#[cfg(target_os = "android")]
+pub(crate) fn call_bridge(
+    class: &str,
+    method: &str,
+    first: &str,
+    second: &str,
+) -> Result<bool, Option<String>> {
     use jni::objects::{JClass, JObject, JString, JValue};
     use jni::{JNIEnv, JavaVM};
 
-    const BRIDGE_CLASS: &str = "com.ferryx.mobile.TranscriptExportBridge";
+    let unavailable = || Some("EXPORT_UNAVAILABLE".to_string());
     let context = ndk_context::android_context();
     // SAFETY: ndk-context hands out the process JavaVM and the application context global
     // reference that Tauri's activity registered; both outlive this call.
-    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
-        .map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.map_err(|_| unavailable())?;
     let app_context = unsafe { JObject::from_raw(context.context().cast()) };
-    let mut guard = vm
-        .attach_current_thread()
-        .map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
+    let mut guard = vm.attach_current_thread().map_err(|_| unavailable())?;
     let env: &mut JNIEnv = &mut guard;
     let outcome = (|| {
         // A native worker thread sees only the system class loader; app classes come from the
@@ -170,7 +212,7 @@ fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
                 &[],
             )?
             .l()?;
-        let name = env.new_string(BRIDGE_CLASS)?;
+        let name = env.new_string(class)?;
         let class = env
             .call_method(
                 &loader,
@@ -179,25 +221,25 @@ fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
                 &[JValue::Object(&name)],
             )?
             .l()?;
-        let file_name = env.new_string(file_name)?;
-        let text = env.new_string(text)?;
+        let first = env.new_string(first)?;
+        let second = env.new_string(second)?;
         env.call_static_method(
             &JClass::from(class),
-            "saveText",
+            method,
             "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
             &[
                 JValue::Object(&app_context),
-                JValue::Object(&file_name),
-                JValue::Object(&text),
+                JValue::Object(&first),
+                JValue::Object(&second),
             ],
         )?
         .z()
     })();
     match outcome {
-        Ok(saved) => Ok(saved),
+        Ok(done) => Ok(done),
         Err(jni::errors::Error::JavaException) => {
             let Ok(throwable) = env.exception_occurred() else {
-                return Err(android_export_failure(None));
+                return Err(None);
             };
             let _ = env.exception_clear();
             let code = env
@@ -210,9 +252,9 @@ fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
                         .ok()
                         .map(String::from)
                 });
-            Err(android_export_failure(code.as_deref()))
+            Err(code)
         }
-        Err(_) => Err(android_export_failure(None)),
+        Err(_) => Err(None),
     }
 }
 
@@ -223,8 +265,16 @@ mod tests {
     #[test]
     fn only_plain_names_are_staged_and_the_text_is_the_file() {
         let dir = tempdir();
-        let path = stage(&dir, "supervisor-transcript.txt", "Owner prompt\nSupervisor reply\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Owner prompt\nSupervisor reply\n");
+        let path = stage(
+            &dir,
+            "supervisor-transcript.txt",
+            "Owner prompt\nSupervisor reply\n",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Owner prompt\nSupervisor reply\n"
+        );
         for bad in ["", "../x.txt", "a/b.txt", ".hidden", "a b.txt"] {
             assert!(stage(&dir, bad, "x").is_err(), "{bad:?}");
         }

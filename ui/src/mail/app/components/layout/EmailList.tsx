@@ -34,6 +34,7 @@ import { SearchAutocomplete } from "../common/SearchAutocomplete";
 import { GatekeeperBanner } from "../inbox/GatekeeperBanner";
 import { SmartInboxList, type SmartSectionKey } from "../inbox/SmartInboxList";
 import * as api from "../../api";
+import { useAccountCapabilities } from "../../hooks/useAccountCapabilities";
 import type { AccountSummary, EmailSummary, SearchResult, SmartCategory } from "../../types";
 import { displayFor, useAccountDisplay } from "../../account_display";
 import { errorToastMessage, useToast } from "../ui/Toast";
@@ -1093,6 +1094,8 @@ export function EmailList({
   const [searchResults, setSearchResults] = useState<SearchResult | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [remoteSearchLoading, setRemoteSearchLoading] = useState(false);
+  const capabilities = useAccountCapabilities(accountId ? [accountId] : []);
+  const serverSearchSupported = !accountId || capabilities[accountId]?.search !== false;
   const [inboxMode, setInboxMode] = useState<"classic" | "smart">(() => {
     const saved = getMailItem(MAIL_INBOX_MODE_STORAGE_KEY);
     return saved === "smart" ? "smart" : "classic";
@@ -2150,7 +2153,7 @@ export function EmailList({
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-2">
-              {!naturalLanguage && (
+              {!naturalLanguage && serverSearchSupported && (
                 <button
                   type="button"
                   disabled={remoteSearchLoading}

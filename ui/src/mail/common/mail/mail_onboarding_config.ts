@@ -14,6 +14,9 @@ export type ProviderId =
   | 'gmx'
   | 'yandex'
   | 'naver'
+  | 'daum'
+  | 'kakao'
+  | 'proton'
   | 'other';
 export type MailServerEncryption = 'Tls' | 'StartTls' | 'None';
 
@@ -40,6 +43,10 @@ export type ProviderSetupGuide = {
   readonly steps: readonly (readonly [MailOnboardingStringKey, string])[];
 };
 
+/** Proton Mail Bridge's local listener; the same for every address it serves, custom domains included. */
+const PROTON_BRIDGE: ServerConfig = {imapHost: '127.0.0.1', imapPort: 1143, imapEncryption: 'StartTls', smtpHost: '127.0.0.1', smtpPort: 1025, smtpEncryption: 'StartTls'};
+const PROTON_DOMAINS: readonly string[] = ['proton.me', 'protonmail.com', 'pm.me'];
+
 const SMART_DEFAULTS: Record<string, ServerConfig> = {
   'gmail.com': {imapHost: 'imap.gmail.com', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.gmail.com', smtpPort: 587, smtpEncryption: 'StartTls'},
   'outlook.com': {imapHost: 'outlook.office365.com', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.office365.com', smtpPort: 587, smtpEncryption: 'StartTls'},
@@ -54,6 +61,9 @@ const SMART_DEFAULTS: Record<string, ServerConfig> = {
   'yandex.com': {imapHost: 'imap.yandex.com', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.yandex.com', smtpPort: 587, smtpEncryption: 'StartTls'},
   'yandex.ru': {imapHost: 'imap.yandex.com', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.yandex.com', smtpPort: 587, smtpEncryption: 'StartTls'},
   'naver.com': {imapHost: 'imap.naver.com', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.naver.com', smtpPort: 587, smtpEncryption: 'StartTls'},
+  'daum.net': {imapHost: 'imap.daum.net', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.daum.net', smtpPort: 465, smtpEncryption: 'Tls'},
+  'hanmail.net': {imapHost: 'imap.daum.net', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.daum.net', smtpPort: 465, smtpEncryption: 'Tls'},
+  'kakao.com': {imapHost: 'imap.kakao.com', imapPort: 993, imapEncryption: 'Tls', smtpHost: 'smtp.kakao.com', smtpPort: 465, smtpEncryption: 'Tls'},
 };
 
 export const PROVIDERS = [
@@ -67,6 +77,9 @@ export const PROVIDERS = [
   {id: 'gmx', nameKey: 'onboarding.providerGmx', nameFallback: 'GMX', descriptionKey: 'onboarding.providerGmxDesc', descriptionFallback: 'Free email service'},
   {id: 'yandex', nameKey: 'onboarding.providerYandex', nameFallback: 'Yandex', descriptionKey: 'onboarding.providerAppPasswordDesc', descriptionFallback: 'App password required'},
   {id: 'naver', nameKey: 'onboarding.providerNaver', nameFallback: 'Naver', descriptionKey: 'onboarding.providerNaverDesc', descriptionFallback: 'Enable IMAP and use an app password'},
+  {id: 'daum', nameKey: 'onboarding.providerDaum', nameFallback: 'Daum', descriptionKey: 'onboarding.providerAppPasswordDesc', descriptionFallback: 'App password required'},
+  {id: 'kakao', nameKey: 'onboarding.providerKakao', nameFallback: 'Kakao', descriptionKey: 'onboarding.providerAppPasswordDesc', descriptionFallback: 'App password required'},
+  {id: 'proton', nameKey: 'onboarding.providerProton', nameFallback: 'Proton Mail', descriptionKey: 'onboarding.providerProtonDesc', descriptionFallback: 'Requires Proton Mail Bridge on desktop'},
   {id: 'other', nameKey: 'onboarding.providerOther', nameFallback: 'Other', descriptionKey: 'onboarding.providerOtherDesc', descriptionFallback: 'IMAP/SMTP manual setup'},
 ] as const satisfies readonly ProviderOption[];
 
@@ -102,11 +115,48 @@ export const PROVIDER_SETUP_GUIDES: Partial<Record<ProviderId, ProviderSetupGuid
       ['onboarding.icloudGuideStep3', 'Generate an app password and use it below'],
     ],
   },
+  daum: {
+    titleKey: 'onboarding.daumGuideTitle',
+    titleFallback: 'Daum Mail Setup',
+    steps: [
+      ['onboarding.daumGuideStep1', 'Enable IMAP/POP3 in Daum Mail settings'],
+      ['onboarding.daumGuideStep2', 'Enable 2-step verification in your Kakao Account'],
+      ['onboarding.daumGuideStep3', 'Generate an app password in Kakao Account security settings and use it below'],
+    ],
+  },
+  kakao: {
+    titleKey: 'onboarding.kakaoGuideTitle',
+    titleFallback: 'Kakao Mail Setup',
+    steps: [
+      ['onboarding.kakaoGuideStep1', 'Enable IMAP/POP3 in Kakao Mail settings'],
+      ['onboarding.kakaoGuideStep2', 'Enable 2-step verification in your Kakao Account'],
+      ['onboarding.kakaoGuideStep3', 'Generate an app password in Kakao Account security settings and use it below'],
+    ],
+  },
+  proton: {
+    titleKey: 'onboarding.protonGuideTitle',
+    titleFallback: 'Proton Mail Bridge Setup',
+    steps: [
+      ['onboarding.protonGuideStep1', 'Install and sign in to Proton Mail Bridge on this computer'],
+      ['onboarding.protonGuideStep2', 'Copy the IMAP/SMTP host, port, and Bridge password from Proton Mail Bridge'],
+      ['onboarding.protonGuideStep3', 'Enter those Bridge credentials below (127.0.0.1)'],
+    ],
+  },
 };
 
-export function getSmartDefaults(email: string): ServerConfig | null {
-  const domain = email.split('@')[1]?.toLowerCase();
+function emailDomain(email: string): string | undefined {
+  return email.trim().split('@')[1]?.toLowerCase();
+}
+
+/** Proton needs Bridge on the same computer, whether picked by name or typed as a Proton address. */
+export function isProtonUnsupportedOnPhone(provider: ProviderId | null | undefined, email: string, isPhone: boolean): boolean {
+  return isPhone && (provider === 'proton' || PROTON_DOMAINS.includes(emailDomain(email) ?? ''));
+}
+
+export function getSmartDefaults(email: string, provider?: ProviderId | null): ServerConfig | null {
+  const domain = emailDomain(email);
   if (!domain) return null;
+  if (provider === 'proton' || PROTON_DOMAINS.includes(domain)) return PROTON_BRIDGE;
 
   const defaults = SMART_DEFAULTS[domain];
   if (defaults) return defaults;
@@ -119,6 +169,19 @@ export function getSmartDefaults(email: string): ServerConfig | null {
     smtpPort: 587,
     smtpEncryption: 'StartTls',
   };
+}
+
+/** Whether the table above knows the servers; other domains are looked up and confirmed. */
+export function hasMailPreset(email: string, provider?: ProviderId | null): boolean {
+  const domain = emailDomain(email);
+  if (!domain) return false;
+  return provider === 'proton' || PROTON_DOMAINS.includes(domain) || Object.prototype.hasOwnProperty.call(SMART_DEFAULTS, domain);
+}
+
+/** Mirrors the backend: only these hosts may carry a pinned certificate. */
+export function isLoopbackHost(host: string): boolean {
+  const name = host.trim().replace(/^\[(.*)\]$/, '$1').toLowerCase();
+  return name === 'localhost' || name === '::1' || /^127(\.\d{1,3}){3}$/.test(name);
 }
 
 export function isOAuthProvider(provider: ProviderId): provider is OAuthProviderId {

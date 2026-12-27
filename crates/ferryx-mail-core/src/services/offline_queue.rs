@@ -1,8 +1,9 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension as _};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::mailbox::{MailProtocol, MailboxOperation};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingMutation {
@@ -45,6 +46,7 @@ fn insert_mail_mutation(
     target_folder: Option<&str>,
     extra_payload: Option<&serde_json::Value>,
 ) -> Result<String, AppError> {
+    refuse_unsupported(conn, account_id, mutation_type)?;
     let id = Uuid::new_v4().to_string();
     let epoch: i64 = conn.query_row(
         "SELECT COALESCE((SELECT uid_validity FROM folders WHERE account_id=?1 AND path=?2), 0)",
@@ -52,6 +54,12 @@ fn insert_mail_mutation(
         |row| row.get(0),
     )?;
     let mut payload = serde_json::json!({"uid_validity": epoch});
+    // Delivery addresses the server copy by this when the UID alone cannot.
+    if let Some(remote_id) =
+        crate::mailbox::store::remote_id_for(conn, account_id, folder_path, email_uid)?
+    {
+        payload["remote_id"] = remote_id.into();
+    }
     if let (Some(extra), Some(fields)) = (
         extra_payload.and_then(|value| value.as_object()),
         payload.as_object_mut(),
@@ -66,6 +74,43 @@ fn insert_mail_mutation(
         params![id, account_id, email_uid, folder_path, mutation_type, target_folder, payload.to_string()],
     )?;
     Ok(id)
+}
+
+/// An operation the account's backend cannot deliver is never queued.
+fn refuse_unsupported(
+    conn: &Connection,
+    account_id: &str,
+    mutation_type: &str,
+) -> Result<(), AppError> {
+    let protocol: Option<String> = conn
+        .query_row(
+            "SELECT protocol FROM accounts WHERE id = ?1",
+            [account_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(protocol) = protocol else {
+        return Ok(());
+    };
+    let protocol = MailProtocol::parse(&protocol);
+    // POP3 changes are local by design; delivery completes them without a server call.
+    if protocol == MailProtocol::Pop3 {
+        return Ok(());
+    }
+    let capabilities = protocol.capabilities();
+    let (operation, supported) = match mutation_type {
+        "mark_read" | "mark_unread" | "star" | "unstar" => {
+            (MailboxOperation::Flags, capabilities.flags)
+        }
+        "move" => (MailboxOperation::Move, capabilities.move_messages),
+        "delete" | "permanent_delete" => (MailboxOperation::Delete, capabilities.delete),
+        _ => return Ok(()),
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(AppError::Unsupported(operation))
+    }
 }
 
 /// `queue_mutation` plus extra payload fields the delivery step needs when the
@@ -505,6 +550,25 @@ mod tests {
         assert_eq!(mutations[0].email_uid, Some(100));
         assert_eq!(mutations[0].mutation_type, "mark_read");
         assert_eq!(mutations[1].mutation_type, "star");
+    }
+
+    #[test]
+    fn an_unsupported_operation_is_refused_without_queuing() {
+        let conn = setup_test_db();
+        seed_account(&conn);
+        conn.execute(
+            "UPDATE accounts SET protocol = 'from-a-newer-build' WHERE id = 'acc1'",
+            [],
+        )
+        .unwrap();
+
+        let refused = queue_mutation(&conn, "acc1", 100, "INBOX", "star", None);
+
+        assert!(matches!(
+            refused,
+            Err(AppError::Unsupported(MailboxOperation::Flags))
+        ));
+        assert_eq!(count_pending_mutations(&conn).unwrap(), 0);
     }
 
     #[test]

@@ -3,13 +3,12 @@ import { copyFileSync, cpSync, existsSync, readFileSync, writeFileSync } from "n
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
-  MAIN_ACTIVITY, NDK_VERSION, GOOGLE_SERVICES_TARGET, installAndroidAuto, installAndroidExtensions,
-  installBiometricBridge, installHapticsBridge, installNetworkSecurityConfig, installNotificationTapBridge,
-  installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto,
-  patchAppGradleFirebaseGuard, patchBuildTask, patchColors, patchGoogleServicesClasspath,
-  patchGradleProperties, patchGradleWrapper, patchManifestAndroidAuto, patchManifestExtensions,
-  patchManifestNetworkSecurity, patchTheme,
+  MAIN_ACTIVITY, NDK_VERSION, GOOGLE_SERVICES_TARGET, installAndroidAuto, installAndroidExtensions, installBiometricBridge, installHapticsBridge, installMailAttachmentBridge, installMailAuthBridge, installMailKeystoreBridge,
+  installNetworkSecurityConfig, installNotificationTapBridge, installPushBridge, installRustlsVerifierKeepRule,
+  installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchAppGradleFirebaseGuard, patchAppGradleRustlsVerifier, patchBuildTask, patchColors, patchGoogleServicesClasspath, patchKotlin,
+  patchGradleProperties, patchGradleWrapper, patchManifestAndroidAuto, patchManifestExtensions, patchManifestNetworkSecurity, patchTheme,
 } from "./android-patches.mjs";
+import { installMailNoticeBridge, patchManifestMailNotice } from "./android-mail-notice.mjs";
 
 const mobile = fileURLToPath(new URL("..", import.meta.url));
 const cli = path.join(mobile, "../node_modules/@tauri-apps/cli/tauri.js");
@@ -38,14 +37,18 @@ function patch(file, transform) {
   const target = path.join(gen, file);
   writeFileSync(target, transform(readFileSync(target, "utf8")));
 }
-patch("build.gradle.kts", s => (fcm ? patchGoogleServicesClasspath(patchAgp(s)) : patchAgp(s)));
+patch("build.gradle.kts", s => {
+  const out = patchKotlin(patchAgp(s));
+  return fcm ? patchGoogleServicesClasspath(out) : out;
+});
 patch("buildSrc/build.gradle.kts", patchAgp);
 patch("gradle/wrapper/gradle-wrapper.properties", patchGradleWrapper);
 patch("app/build.gradle.kts", s => {
   let out = patchAppGradleFirebaseGuard(patchAppGradle(s));
   if (androidAuto) out = patchAppGradleAndroidAuto(out);
-  return out;
+  return patchAppGradleRustlsVerifier(out);
 });
+installRustlsVerifierKeepRule(gen);
 patch("gradle.properties", patchGradleProperties);
 patch("app/src/main/res/values/colors.xml", patchColors);
 patch("app/src/main/res/values/themes.xml", patchTheme);
@@ -57,8 +60,16 @@ patch("app/src/main/java/com/ferryx/mobile/MainActivity.kt", () => MAIN_ACTIVITY
 installBiometricBridge(mobile, gen);
 // MainActivity forwards launch/resume intents to this bridge; it calls android_notify.rs over JNI.
 installNotificationTapBridge(mobile, gen);
+// MainActivity registers its permission prompt; FCM and Rust enter the push hooks through it.
+installPushBridge(mobile, gen);
 // MainActivity registers this bridge's save dialog; the Rust transcript export calls it over JNI.
 installTranscriptExportBridge(mobile, gen);
+// The Rust mail keystore calls this bridge over JNI; its data directory is excluded from backup.
+installMailKeystoreBridge(mobile, gen);
+// The Rust mail commands open, save and share attachments through this bridge.
+installMailAttachmentBridge(mobile, gen);
+// Mail sign-in: the Rust commands reach Google's authorization client and the browser through it.
+installMailAuthBridge(mobile, gen);
 // Haptic feedback bridge (preserved from Task 7).
 installHapticsBridge(mobile, gen);
 // Native extensions (FCM E2EE push, Share receive, Android 16 Live Updates).
@@ -69,6 +80,9 @@ if (androidAuto) {
 }
 // Cleartext is allowed only to the loopback preview listener (debug builds also reach the dev server).
 installNetworkSecurityConfig(mobile, gen);
+// Scheduled mail prompts: an alarm receiver and the bridge the Rust mail notices call.
+installMailNoticeBridge(mobile, gen);
+patch("app/src/main/AndroidManifest.xml", patchManifestMailNotice);
 patch("app/src/main/AndroidManifest.xml", s => {
   let out = patchManifestExtensions(patchManifestNetworkSecurity(s), { fcm });
   if (androidAuto) out = patchManifestAndroidAuto(out);
@@ -78,4 +92,4 @@ patch("buildSrc/src/main/java/com/ferryx/mobile/kotlin/BuildTask.kt", s => patch
 
 // Committed launcher icons (mipmaps + adaptive XML + background colour) from `bun scripts/icons.mjs`.
 cpSync(path.join(mobile, "src-tauri/icons/android"), path.join(gen, "app/src/main/res"), { recursive: true });
-console.log("android project patched: SDK 36, AGP/Gradle pinned, release signing, icons, dark splash, biometric secret bridge, notification tap bridge, transcript export bridge, loopback-only cleartext.");
+console.log("android project patched: SDK 36, AGP/Gradle pinned, release signing, icons, dark splash, biometric secret bridge, notification tap bridge, transcript export bridge, mail keystore bridge, mail attachment bridge, loopback-only cleartext.");

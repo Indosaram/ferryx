@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback, type MutableRefObject } from "react";
 import type { ComposeAttachment } from "../types";
 import i18next from "i18next";
+import { safeAttachmentName } from "../utils/attachmentPolicy";
 
 export const MAX_FILE_SIZE = 25 * 1024 * 1024;
 export const MAX_TOTAL_SIZE = 50 * 1024 * 1024;
@@ -12,6 +13,8 @@ export interface UseComposeAttachmentsParams {
   /** A translator: the compose form passes react-i18next's `t`. */
   t: (key: string, params?: Record<string, unknown>) => string;
   toast: (type: string, message: string) => void;
+  /** The provider's per-message limit, for one file and for all of them. */
+  sizeLimit?: number;
   /** @internal Test-only override for file limits */
   _limits?: { maxFileSize: number; maxTotalSize: number; maxFileCount: number };
 }
@@ -36,7 +39,7 @@ function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
   return Array.from(dataTransfer?.types ?? []).includes("Files");
 }
 
-function getMimeType(filename: string): string {
+export function getMimeType(filename: string): string {
   const ext = filename.split(".").pop()?.toLowerCase() ?? "";
   const mimeMap: Record<string, string> = {
     pdf: "application/pdf",
@@ -93,10 +96,11 @@ export function useComposeAttachments({
   prevIsOpenRef,
   t,
   toast,
+  sizeLimit,
   _limits,
 }: UseComposeAttachmentsParams): UseComposeAttachmentsReturn {
-  const maxFileSize = _limits?.maxFileSize ?? MAX_FILE_SIZE;
-  const maxTotalSize = _limits?.maxTotalSize ?? MAX_TOTAL_SIZE;
+  const maxFileSize = _limits?.maxFileSize ?? Math.min(sizeLimit ?? MAX_FILE_SIZE, MAX_FILE_SIZE);
+  const maxTotalSize = _limits?.maxTotalSize ?? sizeLimit ?? MAX_TOTAL_SIZE;
   const maxFileCount = _limits?.maxFileCount ?? MAX_FILE_COUNT;
 
   const [attachments, setAttachments] = useState<ComposeAttachment[]>([]);
@@ -165,7 +169,7 @@ export function useComposeAttachments({
         }
 
         if (currentTotal + file.size > maxTotalSize) {
-          toast("error", t("compose.attachmentTotalTooLarge", { max: 50 }));
+          toast("error", t("compose.attachmentTotalTooLarge", { max: Math.floor(maxTotalSize / (1024 * 1024)) }));
           continue;
         }
 
@@ -182,7 +186,7 @@ export function useComposeAttachments({
         acceptedFiles.map(async (file) => {
           const data = await readFileAsBase64(file);
           return {
-            filename: file.name,
+            filename: safeAttachmentName(file.name),
             mime_type: file.type || getMimeType(file.name),
             data,
           };

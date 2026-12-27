@@ -1,0 +1,36 @@
+{
+  "kind": "refresh-pulse",
+  "cases": [
+    {
+      "name": "pulse",
+      "input": {
+        "kind": "refresh-pulse"
+      },
+      "collapseId": null,
+      "expiresInSecs": 1800,
+      "apns": {
+        "pushType": "background",
+        "priority": 5,
+        "collapseId": "ferryx-mail-pulse",
+        "payload": {
+          "aps": {
+            "content-available": 1
+          },
+          "ferryx": {
+            "kind": "refresh-pulse"
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "refresh-pulse"
+        },
+        "android": {
+          "priority": "NORMAL",
+          "ttl": "1800s",
+          "collapse_key": "ferryx-mail-pulse"
+        }
+      }
+    }
+  ]
+}

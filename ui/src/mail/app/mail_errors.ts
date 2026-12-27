@@ -23,6 +23,8 @@ export const MAIL_ERROR_CODES = {
   rateLimited: "MAIL_RATE_LIMITED",
   /** Delete would expunge permanently because the account has no Trash folder. */
   noTrash: "MAIL_NO_TRASH",
+  /** A pinned loopback certificate changed and has to be confirmed again. */
+  certificateChanged: "MAIL_CERTIFICATE_CHANGED",
   /** A server (IMAP/SMTP host) change needs the password entered again. */
   credentialsRequired: "MAIL_CREDENTIALS_REQUIRED",
   /** Only the Ferryx GUI (not an agent or other same-user process) may run this call. */

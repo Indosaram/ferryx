@@ -26,6 +26,7 @@ export interface Account {
   smtp_port: number;
   smtp_encryption: Encryption;
   username: string;
+  protocol?: string;
   created_at: string;
   updated_at: string;
 }
@@ -46,6 +47,34 @@ export interface CreateAccountRequest {
   oauth2_client_secret?: string;
   oauth2_access_token?: string;
   oauth2_refresh_token?: string;
+  /** Pinned certificate of a loopback mail server. */
+  tls_pin_sha256?: string;
+  /** Absent means IMAP. For POP3 the `imap_*` fields name the POP3 server. */
+  /** `ews` is on-premises Exchange, set up in its own form. */
+  protocol?: IncomingProtocol | 'ews';
+  pop3_delete_after_download?: boolean;
+}
+
+export type IncomingProtocol = 'imap' | 'pop3';
+
+export type ServiceAccess = 'ok' | 'disabled' | 'unreachable';
+
+export interface MicrosoftAccess {
+  account_id: string;
+  imap: ServiceAccess;
+  smtp: ServiceAccess;
+  switch_offered: boolean;
+}
+
+export interface AccountCapabilities {
+  manage_folders: boolean;
+  flags: boolean;
+  move_messages: boolean;
+  delete: boolean;
+  append: boolean;
+  search: boolean;
+  watch: boolean;
+  send: boolean;
 }
 
 export interface AccountSummary {
@@ -82,9 +111,12 @@ export interface AccountResponse {
   smtp_encryption: Encryption;
   username: string;
   oauth2_client_id?: string;
+  protocol?: string;
   created_at: string;
   updated_at: string;
   auto_draft_enabled?: boolean;
+  /** Pinned certificate of a loopback mail server. */
+  tls_pin_sha256?: string | null;
 }
 
 export interface UpdateAccountRequest {
@@ -99,6 +131,8 @@ export interface UpdateAccountRequest {
   smtp_encryption?: Encryption;
   username?: string;
   password?: string;
+  /** Pinned certificate of a loopback mail server. */
+  tls_pin_sha256?: string;
 }
 
 // Email types
@@ -126,6 +160,8 @@ export interface Email {
   raw_size: number;
   created_at: string;
   mdn_requested: string | null;
+  /** Serialized `ComposeAttachment[]` of a local draft. */
+  draft_attachments_json?: string | null;
 }
 
 export interface EmailSummary {
@@ -425,6 +461,8 @@ export interface SendLaterRequest {
   read_receipt?: boolean;
   in_reply_to?: string;
   references?: string;
+  /** `confirm`: only the user's explicit send releases it (phones). Absent means `auto`. */
+  mode?: "auto" | "confirm";
 }
 
 export interface SendLaterItem {
@@ -438,12 +476,17 @@ export interface SendLaterItem {
   body_text: string | null;
   scheduled_at: string;
   /** `failed`, `uncertain` and a stuck `sending` row stay listed with retry/cancel (B2). */
-  status: "pending" | "sending" | "sent" | "cancelled" | "failed" | "uncertain";
+  /** `handing_off` and `handed_off`: a computer may own, or owns, this send. */
+  status: "pending" | "sending" | "sent" | "cancelled" | "failed" | "uncertain" | "handing_off" | "handed_off";
   created_at: string;
   retry_count?: number;
   last_error?: string | null;
   /** A `sending` row whose delivery attempt is no longer running (daemon restarted mid-send). */
   stuck?: boolean;
+  mode?: "auto" | "confirm";
+  handoff_id?: string | null;
+  handoff_host?: string | null;
+  handoff_label?: string | null;
 }
 
 /** Answer of `CancelScheduledSend` / `RetryScheduledSend`. */

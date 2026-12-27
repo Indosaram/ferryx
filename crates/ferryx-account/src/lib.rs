@@ -5,6 +5,8 @@ pub mod deletion;
 pub use ferryx_remote_core::{direct_lease, enroll_client, offer_sink, origin};
 pub mod install_keys;
 pub mod machine_requests;
+pub mod mail_alerts;
+pub mod mail_sync;
 pub mod mailer;
 pub mod peer_record;
 pub mod relay_routes;

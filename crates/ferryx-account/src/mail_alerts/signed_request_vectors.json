@@ -1,0 +1,39 @@
+{
+  "format": "METHOD\\nPATH\\nBODY_SHA256_HEX\\nTIMESTAMP\\nNONCE",
+  "headers": {
+    "deviceKey": "X-Ferryx-Device-Key",
+    "timestamp": "X-Ferryx-Timestamp",
+    "nonce": "X-Ferryx-Nonce",
+    "signature": "X-Ferryx-Signature"
+  },
+  "encoding": "base64url_no_pad",
+  "vectors": [
+    {
+      "name": "empty_body_get_mailboxes",
+      "method": "GET",
+      "path": "/api/account/v1/mail-alerts/mailboxes",
+      "body": "",
+      "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "timestamp": 1735200000,
+      "nonce": "0123456789abcdef0123456789abcdef",
+      "canonicalSigningString": "GET\n/api/account/v1/mail-alerts/mailboxes\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1735200000\n0123456789abcdef0123456789abcdef",
+      "signature": "IAURhTWJZnR3Xe3DWGFR8Ah9afkvYt__OScKyvYtuez41XYMIskOdWOXyZ65TkXGDU32cXY9-KfPxMsRznzqAA"
+    },
+    {
+      "name": "confirm_with_body",
+      "method": "POST",
+      "path": "/api/account/v1/mail-alerts/confirm",
+      "body": "{\"nonce\":\"3f9c2b7a1d8e4f60a5b4c3d2e1f00987\"}",
+      "bodySha256Hex": "efbdc3b816345ff0ab80f5c9b47f09352b06b43ab7aad3299d48a7ebb879975a",
+      "timestamp": 1735200060,
+      "nonce": "fedcba9876543210fedcba9876543210",
+      "canonicalSigningString": "POST\n/api/account/v1/mail-alerts/confirm\nefbdc3b816345ff0ab80f5c9b47f09352b06b43ab7aad3299d48a7ebb879975a\n1735200060\nfedcba9876543210fedcba9876543210",
+      "signature": "Co6n-GYz2j0BLs1JRI1PoBdvyo3aP4O7aj5UAqemrGeVI1ACBoXNogk3sM0xEWa4K1JoQdGcryY3m4dJ2q9RDw"
+    }
+  ],
+  "signingKey": {
+    "seedHex": "0707070707070707070707070707070707070707070707070707070707070707",
+    "publicKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+    "note": "test key only"
+  }
+}
