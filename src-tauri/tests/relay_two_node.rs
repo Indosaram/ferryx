@@ -3,13 +3,12 @@
 //!
 //! `m0` stays on control's own relay, `node-0`. `m1` has its home on `node-1` and `m2` on `node-2`.
 
-#[path = "support/relay_base_client.rs"]
-mod base_client;
-#[path = "support/relay_clients.rs"]
-mod clients;
-#[path = "support/relay_suite.rs"]
-mod suite;
-
+#[allow(unused_imports)]
+use crate::support::relay_base_client as base_client;
+#[allow(unused_imports)]
+use crate::support::relay_clients as clients;
+#[allow(unused_imports)]
+use crate::support::relay_suite as suite;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};

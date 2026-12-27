@@ -1,8 +1,8 @@
-#![cfg(unix)]
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
-#[path = "support/machine_retirement.rs"]
-mod machine_retirement;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
+mod machine_retirement {
+    include!("support/machine_retirement.rs");
+}
 use ferryx_lib::daemon::protocol::{
     DaemonRequest, DaemonResponse, DaemonSessionDetails, DaemonStreamMessage,
     DAEMON_PROTOCOL_VERSION,

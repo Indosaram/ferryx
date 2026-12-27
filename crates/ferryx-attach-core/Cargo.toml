@@ -25,4 +25,3 @@ tokio = { version = "1.53", features = ["io-util", "macros", "rt-multi-thread"] 
 
 # Standalone root, like `crates/ferryx-hub`: `cargo check --manifest-path` on this crate never
 # picks up an unrelated parent workspace.
-[workspace]

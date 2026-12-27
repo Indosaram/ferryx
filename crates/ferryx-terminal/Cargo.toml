@@ -62,5 +62,3 @@ proptest = "1"
 regex = "1"
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
-
-[workspace]

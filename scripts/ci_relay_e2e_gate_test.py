@@ -152,11 +152,12 @@ class RelayE2EGateTests(unittest.TestCase):
         self.assertEqual(
             calls[2]["argv"],
             ["test", "--manifest-path", APP_MANIFEST, "--no-fail-fast",
-             "--test", "attach_handshake_hides_sentinel_from_relay",
-             "--test", "relay_pairing_generation_regression",
-             "--test", "relay_two_node",
-             "--test", "relay_node_processes",
-             "--", "--test-threads=1"],
+             "--test", "integration",
+             "--", "--test-threads=1",
+             "attach_handshake_hides_sentinel_from_relay::",
+             "relay_pairing_generation_regression::",
+             "relay_two_node::",
+             "relay_node_processes::"],
         )
         self.assertEqual(calls[2]["relay_bin"], FAKE_RELAY_BIN)
         for call in calls:
@@ -254,9 +255,9 @@ class RelayE2EGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls), 2)
         argv = calls[1]["argv"]
-        self.assertEqual(argv[:5], ["test", "--manifest-path", APP_MANIFEST, "--no-fail-fast", "--test"])
-        self.assertIn("a", argv)
-        self.assertIn("b", argv)
+        self.assertEqual(argv[:6], ["test", "--manifest-path", APP_MANIFEST, "--no-fail-fast", "--test", "integration"])
+        self.assertIn("a::", argv)
+        self.assertIn("b::", argv)
         self.assertNotIn("--features", argv)
         self.assertNotIn("--skip", argv)
         self.assertNotIn("--ignored", argv)
@@ -331,6 +332,28 @@ class RelayE2EGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("cargo test exited 101", result.stderr)
         self.assertIn("a: 1 failed", result.stderr)
+
+    def test_consolidated_integration_output_maps_each_module_summary(self):
+        out = (
+            "     Running tests/integration.rs (target/debug/deps/integration-0)\n"
+            "test a::one ... ok\n"
+            "test a::two ... ok\n"
+            "test b::one ... FAILED\n"
+            + summary(2, failed=1, filtered=99)
+        )
+        result, _ = self.run_gate_full(
+            suites_by_manifest={APP_MANIFEST: [("integration", "test a::one ... ok\ntest b::one ... ok\n" + summary(2, filtered=99))]},
+            extra_args=("--target", "a", "--target", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        failed, _ = self.run_gate_full(
+            suites_by_manifest={APP_MANIFEST: [("integration", "test a::one ... ok\ntest b::one ... FAILED\n" + summary(1, failed=1, filtered=99))]},
+            exit_codes={APP_MANIFEST: 101},
+            extra_args=("--target", "a", "--target", "b"),
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("b: 1 failed", failed.stderr)
+        self.assertNotIn("a: ", failed.stderr)
 
 
 if __name__ == "__main__":

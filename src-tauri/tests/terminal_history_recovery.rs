@@ -1,7 +1,5 @@
-#![cfg(feature = "native-terminal")]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use base64::Engine;
 use ferryx_lib::native_terminal::{
     NativeTerminal, NativeTerminalRenderer, RendererConfig, ScrollViewport, TerminalEngine,

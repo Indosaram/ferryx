@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::daemon::server::DaemonServer;
 
 async fn ipc_register(

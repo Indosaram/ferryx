@@ -50,15 +50,19 @@ class NativeSuiteTests(unittest.TestCase):
     def test_compile_and_run_use_the_original_suite_and_skips(self):
         for suite in ('full', 'integration'):
             with self.subTest(suite=suite):
-                expected = ['test', '--manifest-path', 'src-tauri/Cargo.toml', '--target',
-                            'aarch64-apple-darwin', '--no-fail-fast']
+                runs = []
                 if suite == 'full':
-                    expected += ['--lib']
-                for target in TARGETS:
-                    expected += ['--test', target]
-                expected += ['--', '--test-threads=1', '--skip', 'native_terminal::renderer::',
-                             '--skip', 'terminal::tests::test_spawn_startup_command_omo']
-                runs = [expected]
+                    runs.append([
+                        'test', '--manifest-path', 'src-tauri/Cargo.toml', '--target',
+                        'aarch64-apple-darwin', '--no-fail-fast', '--lib',
+                        '--', '--test-threads=1', '--skip', 'native_terminal::renderer::',
+                        '--skip', 'terminal::tests::test_spawn_startup_command_omo',
+                    ])
+                runs.append([
+                    'test', '--manifest-path', 'src-tauri/Cargo.toml', '--target',
+                    'aarch64-apple-darwin', '--no-fail-fast', '--test', 'integration',
+                    '--', '--test-threads=1', *[f'{target}::' for target in TARGETS],
+                ])
                 for manifest in SPLIT_CRATES:
                     crate = ['test', '--manifest-path', manifest,
                              '--features', 'on-' + Path(manifest).parent.name, '--target',

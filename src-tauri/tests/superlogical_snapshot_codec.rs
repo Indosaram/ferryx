@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::native_terminal::snapshot_codec::{
     decode_terminal_snapshot, enable_raw_continuation_tracking, encode_raw_terminal_snapshot,
     encode_terminal_snapshot, encode_terminal_snapshot_buf, query_raw_continuation_max_bytes,

@@ -1,10 +1,8 @@
 //! `ferryx` and `ferryx-cli` answer the commands they share identically, and each keeps the
 //! commands that are its own. Every row pins what the command must print, so the two cannot agree
 //! on a wrong answer.
-#![cfg(feature = "desktop")]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;

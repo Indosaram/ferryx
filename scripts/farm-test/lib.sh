@@ -25,10 +25,20 @@ as_root() {
   if [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then "$@"; elif command -v sudo >/dev/null; then sudo "$@"; else "$@"; fi
 }
 
+_BF_APT_UPDATED=0
 apt_install() {
   command -v apt-get >/dev/null || return 0
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null
+  local missing=() pkg status
+  for pkg in "$@"; do
+    status=$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)
+    [ "$status" = "install ok installed" ] || missing+=("$pkg")
+  done
+  [ "${#missing[@]}" -gt 0 ] || return 0
+  if [ "$_BF_APT_UPDATED" = 0 ]; then
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    _BF_APT_UPDATED=1
+  fi
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
 }
 
 need_tools() {
@@ -178,10 +188,15 @@ ensure_resolv_conf() {
 ensure_zig() {
   local v="$1" key dir="$HOME/.build-farm/zig-$1"
   ensure_resolv_conf
-  case "$(os)" in
-    linux) key=x86_64-linux;;
-    macos) key=aarch64-macos;;
-    windows) key=x86_64-windows;;
+  if command -v zig >/dev/null 2>&1 && [ "$(zig version 2>/dev/null || true)" = "$v" ]; then
+    zig version
+    return 0
+  fi
+  case "$(os)-$(uname -m)" in
+    linux-aarch64) key=aarch64-linux;;
+    linux-*) key=x86_64-linux;;
+    macos-*) key=aarch64-macos;;
+    windows-*) key=x86_64-windows;;
   esac
   if [ ! -x "$dir/zig" ] && [ ! -x "$dir/zig.exe" ]; then
     rm -rf "$dir" /tmp/zig-x /tmp/zig.zip
@@ -213,6 +228,81 @@ ensure_zig() {
   }
   export PATH="$dir:$PATH"
   zig version
+}
+
+ensure_nextest() {
+  local v="${NEXTEST_VERSION:-0.9.154}" triple ext=tar.gz bin=cargo-nextest
+  if command -v cargo-nextest >/dev/null 2>&1; then
+    cargo-nextest --version 2>/dev/null | head -n 1 || true
+    return 0
+  fi
+  case "$(os)-$(uname -m)" in
+    linux-x86_64) triple=x86_64-unknown-linux-gnu ;;
+    linux-aarch64) triple=aarch64-unknown-linux-gnu ;;
+    macos-*) triple=universal-apple-darwin ;;
+    windows-x86_64) triple=x86_64-pc-windows-msvc; ext=zip; bin=cargo-nextest.exe ;;
+    *) return 0 ;;
+  esac
+  local dir="$HOME/.build-farm/nextest-$v"
+  if [ ! -x "$dir/$bin" ]; then
+    mkdir -p "$dir"
+    local url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$v/cargo-nextest-$v-$triple.$ext"
+    if [ "$ext" = zip ]; then
+      if curl -fsSLo /tmp/nextest.zip "$url"; then
+        extract_zip /tmp/nextest.zip "$dir" || true
+        rm -f /tmp/nextest.zip
+      fi
+    else
+      curl -fsSL "$url" | tar -xz -C "$dir" || true
+    fi
+    chmod +x "$dir/$bin" 2>/dev/null || true
+  fi
+  if [ -x "$dir/$bin" ]; then
+    export PATH="$dir:$PATH"
+    "$dir/$bin" --version 2>/dev/null | head -n 1 || true
+  else
+    echo "ensure_nextest: unavailable, tests will fall back to cargo test" >&2
+  fi
+}
+
+# Fast Linux linking (clang + mold), matching scripts/provision-linux-build-host.sh so GHA
+# runners and Linux build hosts both link 5-10x faster and share identical R2 sccache keys.
+ensure_fast_linux_linker() {
+  [ "$(os)" = linux ] || return 0
+  [ "${HEADLESS:-0}" != 1 ] || return 0
+  if ! command -v clang >/dev/null 2>&1 || ! command -v mold >/dev/null 2>&1; then
+    apt_install clang mold || true
+  fi
+  command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1 || return 0
+  case "$(uname -m)" in
+    x86_64)
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-clang}"
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:--C link-arg=-fuse-ld=mold}"
+      echo "fast-linker: clang + mold (x86_64-unknown-linux-gnu)"
+      ;;
+    aarch64)
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-clang}"
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:--C link-arg=-fuse-ld=mold}"
+      echo "fast-linker: clang + mold (aarch64-unknown-linux-gnu)"
+      ;;
+  esac
+}
+
+ensure_all_linux_deps() {
+  [ "$(os)" = linux ] || return 0
+  apt_install libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev \
+    libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config cmake \
+    libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang mold fonts-noto-cjk openssh-server \
+    pipewire pipewire-bin wireplumber pipewire-pulse \
+    libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
+    libswscale-dev libswresample-dev libavdevice-dev
+  as_root mkdir -p /run/sshd
+  local d b
+  for d in /usr/include/*-linux-gnu*/libav* /usr/include/*-linux-gnu*/libsw*; do
+    [ -e "$d" ] || continue
+    b=$(basename "$d")
+    [ -e "/usr/include/$b" ] || as_root ln -s "$d" "/usr/include/$b"
+  done
 }
 
 ensure_tauri_linux_deps() {

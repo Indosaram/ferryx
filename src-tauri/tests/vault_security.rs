@@ -11,10 +11,8 @@
 //! (`vault/holder.rs`, `POST /api/v1/vault/use`) and multi-device sync (`vaultSyncV1`) are
 //! covered end-to-end in `scripts/qa/vault-f3/` rather than in this unit-boundary file.
 
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

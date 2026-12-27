@@ -3,12 +3,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wa
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { cancelRuns, dispatch, failedTests, hostScript, jobList, jobResults, KNOWN_FAILURES, onHost, packScript, SECONDS, select, shardResult, verdict } from "./fleet.mjs";
+import { cancelRuns, claim, dispatch, failedTests, hostScript, jobList, jobResults, KNOWN_FAILURES, onHost, packScript, SECONDS, select, shardResult, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
 const crates = ["browser", "new", "hub", "rd", "core"].map(n => `crates/ferryx-${n}/Cargo.toml`);
-const list = (over = {}) => jobList({ os: "linux", shards: 6, crates, gha: true, integration: 0, ...over });
+const list = (over = {}) => jobList({ os: "linux", shards: 6, crates, gha: true, integration: 0, uiShards: 2, hubShards: 1, ...over });
 const ids = jobs => jobs.map(j => j.id);
 
 // A shard report as shard.mjs writes it, over a list of 6 tests split into 6 shards.
@@ -35,10 +35,35 @@ const all = [["gha", "g1"], ["gha", "g2"], ["sandbox", "box"], ["gha-shard", "s1
 
 
 test("--only keeps the named jobs, and the whole library suite or none of it", () => {
-  expect(ids(select(list(), "fmt,ui"))).toEqual(["fmt", "ui"]);
+  expect(ids(select(list(), "fmt,ui"))).toEqual(["fmt", "ui-build", "ui-test-0", "ui-test-1"]);
+  expect(ids(select(list(), "ui-build"))).toEqual(["ui-build"]);
   expect(ids(select(list(), "crates"))).toEqual(["ferryx-browser", "ferryx-new", "ferryx-hub", "ferryx-rd", "ferryx-core"]);
   expect(ids(select(list(), "lib"))).toEqual(ids(list({ os: "darwin" })));
   expect(() => select(list(), "fmt,nothing")).toThrow("nothing");
+});
+
+test("UI shards fan out onto separate runners and never pack with Rust jobs", () => {
+  const jobs = list({ uiShards: 4 });
+  const uiJobs = jobs.filter(j => j.group === "ui");
+  expect(uiJobs.map(j => j.id)).toEqual(["ui-build", "ui-test-0", "ui-test-1", "ui-test-2", "ui-test-3"]);
+  expect(uiJobs.slice(1).map(j => j.cmd)).toEqual([1, 2, 3, 4].map(n => `bun run --cwd ui test -- --shard=${n}/4`));
+  const gha = { cls: "gha", name: "g1" };
+  const picked = claim(gha, uiJobs, [gha], { seconds: SECONDS });
+  expect(picked.map(j => j.id)).toEqual(["ui-build"]);
+  const nextPicked = claim(gha, uiJobs.slice(1), [gha], { seconds: SECONDS });
+  expect(nextPicked.map(j => j.id)).toEqual(["ui-test-0"]);
+});
+
+test("ferryx-hub shards fan out across runners with nextest --partition hash:k/N", () => {
+  const jobs = list({ hubShards: 4 });
+  const hubJobs = jobs.filter(j => j.id.startsWith("ferryx-hub-"));
+  expect(hubJobs.map(j => j.id)).toEqual(["ferryx-hub-0", "ferryx-hub-1", "ferryx-hub-2", "ferryx-hub-3"]);
+  expect(hubJobs.map(j => j.cmd)).toEqual(
+    [1, 2, 3, 4].map(n => expect.stringContaining(`--partition hash:${n}/4`)),
+  );
+  const gha = { cls: "gha", name: "g1" };
+  const picked = claim(gha, hubJobs, [gha], { seconds: SECONDS });
+  expect(picked.map(j => j.id)).toEqual(["ferryx-hub-0"]);
 });
 
 test("check and bins gate commands do not pass the removed server feature", () => {
@@ -77,17 +102,17 @@ test("a lost or failed job runs once more, and two such machines end it", async 
   const answer = j => {
     const again = (tries[j.id] = (tries[j.id] ?? 0) + 1) > 1;
     if (j.id === "fmt") return false;
-    if (j.id === "ui") return again;
+    if (j.id === "ui-build") return again;
     if (j.id === "lib-1") return again ? true : undefined;
     if (j.id === "lib-2") return undefined;
     return true;
   };
   await dispatch(jobs, fleet(all.map(([cls, name]) => [cls, name, answer])).lanes);
-  expect([tries.fmt, tries.ui, tries["lib-1"], tries["lib-2"], tries.clippy]).toEqual([2, 2, 2, 2, 1]);
+  expect([tries.fmt, tries["ui-build"], tries["lib-1"], tries["lib-2"], tries.clippy]).toEqual([2, 2, 2, 2, 1]);
   const job = id => jobs.find(j => j.id === id);
   expect([job("fmt").state, job("fmt").ok]).toEqual(["done", false]);
-  expect([job("ui").ok, job("lib-1").ok, job("lib-2").state]).toEqual([true, true, "lost"]);
-  expect(jobs.filter(j => j.moved).map(j => j.id).sort()).toEqual(["fmt", "lib-1", "lib-2", "ui"]);
+  expect([job("ui-build").ok, job("lib-1").ok, job("lib-2").state]).toEqual([true, true, "lost"]);
+  expect(jobs.filter(j => j.moved).map(j => j.id).sort()).toEqual(["fmt", "lib-1", "lib-2", "ui-build"]);
 });
 
 test("without GitHub a host compiles the suite itself", async () => {
@@ -164,8 +189,8 @@ test("the verdict passes only a complete, single, agreeing, green and clean run"
   expect(judge({ results: [...results.slice(1), shard(0, { commit: "b".repeat(40) })] })).toContain("shard 0");
   expect(judge({ results: [...results.slice(1), shard(0, { passed: 0, failed: ["t0"] })] })).toContain("FAILED t0");
   expect(judge({ leftovers: ["e2b left box x behind"] })).toContain("box x");
-  const changed = over => run.map(j => (j.id === "ui" ? { ...j, ...over } : j));
-  for (const over of [{ ok: false }, { state: "running" }, { state: "lost" }, { state: "pending" }, { reports: 2 }]) expect(judge({}, changed(over))).toContain("job ui");
+  const changed = over => run.map(j => (j.id === "ui-build" ? { ...j, ...over } : j));
+  for (const over of [{ ok: false }, { state: "running" }, { state: "lost" }, { state: "pending" }, { reports: 2 }]) expect(judge({}, changed(over))).toContain("job ui-build");
   // A lost bundle build is moot once every shard ran some other way, but not before.
   const lost = run.map(j => (j.id === "lib-build" ? { ...j, state: "lost" } : j));
   expect(judge({}, lost)).toBe("");
@@ -302,7 +327,8 @@ test("integration slices are gate commands, and the suite passes only with every
 
 test("a split crate is tested with the features src-tauri enables for it", () => {
   const cmd = list().find(j => j.id === "ferryx-new").cmd;
-  expect(cmd).toStartWith("f=$(bun scripts/lib/crate-features.mjs crates/ferryx-new/Cargo.toml) && cargo test");
+  expect(cmd).toStartWith("f=$(bun scripts/lib/crate-features.mjs crates/ferryx-new/Cargo.toml) && bash scripts/lib/cargo-test-run.sh");
+  expect(cmd).toContain("--manifest-path crates/ferryx-new/Cargo.toml ");
   const meta = { packages: [{ id: "p", manifest_path: resolve("crates/a/Cargo.toml") }], resolve: { nodes: [{ id: "p", features: ["test-support", "default", "desktop"] }] } };
   expect(featureFlag(meta, "crates/a/Cargo.toml")).toBe("--features desktop,test-support");
   expect(featureFlag(meta, "crates/other/Cargo.toml")).toBe("");
@@ -374,7 +400,7 @@ test("a build lost past its deadline with no second runner leaves the shards to 
 });
 
 test("a command past its deadline moves although its machine still answers, and queueing does not count", async () => {
-  const time = clock(), jobs = select(list(), "fmt,ui");
+  const time = clock(), jobs = select(list(), "fmt,ui-build");
   const beat = (alive, working) => {
     for (let i = 0; i < 4; i++) {
       time.advance(8);
@@ -399,7 +425,12 @@ test("a job that failed once and then passed is listed as unstable, and still pa
   const v = verdict(jobs, { sha: SHA, shards: 6, results: [] });
   expect([v.problems, v.moves]).toEqual([[], []]);
   expect(v.unstable).toEqual(["UNSTABLE fmt: failed (mod::flaky) on g1, then passed on g2"]);
-  expect(failedTests("test a::b ... ok\ntest a::c ... FAILED\n(fail) suite > name [1.23ms]\n")).toEqual(["a::c", "suite > name"]);
+  expect(failedTests("test a::b ... ok\ntest a::c ... FAILED\n(fail) suite > name [1.23ms]\n    FAIL [   0.451s] ferryx-hub::bot_switch switches_tokens\n FAIL  src/App.test.tsx > renders\n")).toEqual([
+    "a::c",
+    "suite > name",
+    "ferryx-hub::bot_switch switches_tokens",
+    "src/App.test.tsx > renders",
+  ]);
 });
 
 test("a stuck job of a pack is stopped by itself, and the jobs after it still run", () => {
@@ -482,7 +513,7 @@ const cli = (...args) => {
 test("a numeric option that is not an integer of its minimum is refused with the usage", () => {
   // The revision does not exist, so an accepted value fails later and never starts a fleet.
   const run = (name, value) => cli("--ref", "no-such-revision", name, value);
-  for (const [name, value] of [["--shards", "2O"], ["--shards", "0"], ["--integration-jobs", "0"], ["--integration-jobs", "1.5"], ["--gha", "-1"], ["--hosts", "x"], ["--batch", "0"], ["--host-jobs", ""], ["--host-shards", "0"], ["--ttl", "5"], ["--deadline", "0"]]) {
+  for (const [name, value] of [["--shards", "2O"], ["--shards", "0"], ["--integration-jobs", "0"], ["--integration-jobs", "1.5"], ["--ui-shards", "0"], ["--gha", "-1"], ["--hosts", "x"], ["--batch", "0"], ["--host-jobs", ""], ["--host-shards", "0"], ["--ttl", "5"], ["--deadline", "0"]]) {
     const { code, err } = run(name, value);
     expect([name, value, code]).toEqual([name, value, 2]);
     expect(err).toContain(`${name} needs an integer`);
@@ -504,6 +535,12 @@ test("a selected group without a job and a suite that listed no test never pass"
 test("every integration target of the revision runs a test or has a written exception", () => {
   const targets = testTargets(["src-tauri/tests/a.rs", "src-tauri/tests/b/main.rs", "src-tauri/tests/b/part.rs", "src-tauri/tests/support/x.rs", "src-tauri/tests/keeper_adopt_real_launchd.rs"], '[[test]]\nname = "declared"\n');
   expect(targets).toEqual(["a", "b", "declared", "keeper_adopt_real_launchd"]);
+  const consolidated = testTargets(
+    [],
+    '[package]\nautotests = false\n[[test]]\nname = "integration"\n[[test]]\nname = "scoped_control"\n',
+    'pub(crate) mod support {}\nmod worktree_safety;\n#[cfg(unix)]\nmod backend_hardening;\n',
+  );
+  expect(consolidated).toEqual(["backend_hardening", "scoped_control", "worktree_safety"]);
   const slices = select(list({ integration: 1 }), "integration").map(j => ({ ...j, state: "done", ok: true }));
   const report = slice(0, { shards: 1, total: 2, tests: ["a", "b"], ran: ["a", "b"] });
   expect(verdict(slices, { sha: SHA, shards: 6, results: [], integration: [report], targets }).problems).toEqual(["integration: no test of declared ran and it has no written exception"]);
@@ -574,10 +611,10 @@ function behaving(time, lane, plan) {
 const limited = { gha: { silence: 40, deadline: 100, hedge: 30, queue: 200, renew: true }, "gha-shard": { silence: 40, deadline: 100, queue: 200, renew: true }, sandbox: { silence: 40 }, host: { silence: 40, deadline: 100 } };
 
 test("the order that left a fleet waiting ends with every job run, and says what it waits for", async () => {
-  const time = virtual(), jobs = list({ shards: 2, integration: 1 }).filter(j => ["itest-0", "ui", "lib-build", "lib-0", "lib-1"].includes(j.id));
+  const time = virtual(), jobs = list({ shards: 2, integration: 1 }).filter(j => ["itest-0", "ui-build", "lib-build", "lib-0", "lib-1"].includes(j.id));
   const tries = {};
   const once = (id, how) => batch => (batch.some(j => j.id === id) && !(tries[id] ??= 0, tries[id]++) ? how : undefined);
-  const plan = batch => once("itest-0", "lost")(batch) ?? once("lib-build", "stuck")(batch) ?? once("ui", "stuck")(batch) ?? once("lib-0", "stuck")(batch) ?? "ok";
+  const plan = batch => once("itest-0", "lost")(batch) ?? once("lib-build", "stuck")(batch) ?? once("ui-build", "stuck")(batch) ?? once("lib-0", "stuck")(batch) ?? "ok";
   // No spare lane: every slot given up on has to open again.
   const lanes = [["gha", "g1"], ["gha", "g2"], ["gha-shard", "s1"]].map(([cls, name]) => behaving(time, { cls, name, ...limited[cls] }, plan));
   const said = [], log = console.log;
@@ -671,11 +708,16 @@ test("the final line of a run with a known failure is never a plain PASS", () =>
   }
 });
 
-test("hostScript skips the ui build for pure crate, fmt, and policy batches and keeps it for src-tauri and shards", () => {
+test("hostScript skips the ui build for pure crate, fmt, policy, and ui batches and keeps it for src-tauri and shards", () => {
   // Check the script body after the inlined batch-setup.sh helper definitions.
   const body = script => script.split('git -C "$c" worktree add').at(-1);
   const crateOnly = hostScript({ sha: SHA, slug: "s", deadline: 60, jobs: [{ id: "ferryx-daemon", group: "crates", cmd: "true" }, { id: "fmt", group: "fmt", cmd: "true" }] });
   expect(body(crateOnly)).not.toContain("bun run --cwd ui build");
+  expect(body(crateOnly)).toContain("cargo-nextest");
+  const uiOnly = hostScript({ sha: SHA, slug: "s", deadline: 60, jobs: [{ id: "ui-test-0", group: "ui", cmd: "true" }] });
+  expect(body(uiOnly)).toContain("bun install --cwd ui --frozen-lockfile");
+  expect(body(uiOnly)).not.toContain("bun run --cwd ui build");
+  expect(body(uiOnly)).not.toContain("fx_submodule_checkout");
   const withCheck = hostScript({ sha: SHA, slug: "s", deadline: 60, jobs: [{ id: "check", group: "check", cmd: "true" }] });
   expect(body(withCheck)).toContain("bun run --cwd ui build");
   const shards = hostScript({ sha: SHA, slug: "s", deadline: 60, shards: 4, index: [0] });

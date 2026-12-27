@@ -44,5 +44,3 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["rt-multi-thread", "test-util"] }
-
-[workspace]

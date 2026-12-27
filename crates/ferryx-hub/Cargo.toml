@@ -64,4 +64,26 @@ zstd = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 
-[workspace]
+# Replay binaries with no unit tests skip test-harness compilation/linking during `cargo test`/`nextest`.
+[[bin]]
+name = "commitment_replay"
+path = "src/bin/commitment_replay.rs"
+test = false
+
+[[bin]]
+name = "feedback_replay"
+path = "src/bin/feedback_replay.rs"
+test = false
+
+[[bin]]
+name = "remediation_replay"
+path = "src/bin/remediation_replay.rs"
+test = false
+
+[[bin]]
+name = "report_replay"
+path = "src/bin/report_replay.rs"
+
+[[bin]]
+name = "supervisor_eval"
+path = "src/bin/supervisor_eval.rs"

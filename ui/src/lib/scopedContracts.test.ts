@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type { TargetRef, MutationEnvelope, ScopeResult, EventReplay, RunTarget,
   ScopeCapability, ConversationClaimKey, ConversationOwner, ChatDraft, TransitionSource } from "./scopedContracts";

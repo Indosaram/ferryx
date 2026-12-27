@@ -3,10 +3,8 @@
 //! be divided by the real window backing scale factor, not a guessed one. The
 //! compositor-target getter is the single source of truth for that conversion.
 
-#![cfg(all(feature = "native-terminal", target_os = "macos"))]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::native_terminal::platform::macos::FerryxNativeTerminalView;
 
 #[test]

@@ -1,10 +1,9 @@
-#![cfg(unix)]
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
-#[path = "support/machine_owner_socket.rs"]
-mod socket;
-#[path = "support/private_supervisor.rs"]
-mod supervisor;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
+#[allow(unused_imports)]
+use crate::support::machine_owner_socket as socket;
+#[allow(unused_imports)]
+use crate::support::private_supervisor as supervisor;
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::FutureExt;
 use serde_json::{json, Value};

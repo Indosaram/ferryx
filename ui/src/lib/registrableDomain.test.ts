@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Registrable-domain shortening: the label Maho's pills and Tidy folders show for a site.
 //
 // These cases pin the two things that matter to the UI: a public suffix never becomes the site

@@ -1,10 +1,8 @@
 //! Windows and Linux must host each terminal session in an isolated native child
 //! surface positioned inside the root window, hidden until its first present.
 
-#![cfg(feature = "native-terminal")]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::native_terminal::child_surface::{ChildSurfaceGeometry, ChildSurfaceVisibility};
 use ferryx_lib::native_terminal::composition::LogicalBounds;
 

@@ -1,10 +1,8 @@
 //! The runtime dir moved from `/tmp/rorca-{uid}` to `/tmp/ferryx-{uid}`. For one release the
 //! daemon also serves `daemon.sock` in the legacy dir, so a GUI from before the rename still
 //! connects. `FERRYX_LEGACY_RUNTIME_DIR` points the legacy dir into this fixture.
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
 use std::error::Error;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};

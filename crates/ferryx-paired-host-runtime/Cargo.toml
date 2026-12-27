@@ -70,5 +70,3 @@ ferryx-ssh = { path = "../ferryx-ssh", features = ["test-support"] }
 quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 tokio = { version = "1.53", features = ["test-util"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
-
-[workspace]

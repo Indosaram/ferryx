@@ -39,5 +39,3 @@ tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
 tracing-subscriber = "0.3"
 uuid = { version = "1.26", features = ["v4", "serde"] }
-
-[workspace]

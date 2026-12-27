@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -10,8 +10,8 @@ use ferryx_account::store::{now_secs, AccountStore};
 use ferryx_lib::remote::auth::{enrollment_code_hash, sign_account_enrollment, MachineIdentity};
 use serde_json::{json, Value};
 
-#[path = "support/account_store_scan.rs"]
-mod account_store_scan;
+#[allow(unused_imports)]
+use crate::support::account_store_scan;
 use account_store_scan::persisted;
 
 const ORIGIN: &str = "https://account.example";

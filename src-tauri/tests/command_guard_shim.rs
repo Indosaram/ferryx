@@ -1,6 +1,4 @@
 //! A real command shim, run by the real `ferryx-cli`, in front of a fake `git`.
-#![cfg(all(unix, feature = "hub"))]
-
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

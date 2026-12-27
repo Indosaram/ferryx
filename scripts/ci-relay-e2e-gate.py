@@ -28,6 +28,7 @@ APP_TARGETS = (
 )
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 RUNNING = re.compile(r"^\s*Running tests[/\\](?P<name>[A-Za-z0-9_]+)\.rs\b")
+TEST_LINE = re.compile(r"^test (?P<suite>[A-Za-z0-9_]+)::\S+ \.\.\. (?P<outcome>ok|FAILED|ignored)")
 RESULT = re.compile(
     r"^test result: (?P<status>\w+)\. (?P<passed>\d+) passed; (?P<failed>\d+) failed; "
     r"(?P<ignored>\d+) ignored; (?P<measured>\d+) measured; (?P<filtered>\d+) filtered out"
@@ -63,6 +64,11 @@ def relay_build_command():
 
 def command(manifest, targets, phase):
     args = ["cargo", "test", "--manifest-path", manifest, "--no-fail-fast"]
+    if manifest == APP_MANIFEST:
+        args += ["--test", "integration"]
+        if phase == "compile":
+            return args + ["--no-run"]
+        return args + ["--", "--test-threads=1"] + [f"{target}::" for target in targets]
     for target in targets:
         args += ["--test", target]
     if phase == "compile":
@@ -114,19 +120,43 @@ def env_for(manifest, relay_bin):
 
 
 def summaries(output):
-    """Maps each integration target to its libtest summary, in the order cargo ran them."""
+    """Maps each integration target (or consolidated `integration` module) to its libtest summary."""
     found = {}
     current = None
+    consolidated_counts = {}
     for line in output.splitlines():
         line = SGR.sub("", line)
         running = RUNNING.match(line)
         if running:
             current = running.group("name")
+            if current == "integration":
+                consolidated_counts = {}
             continue
+        if current == "integration":
+            tm = TEST_LINE.match(line)
+            if tm:
+                suite = tm.group("suite")
+                outcome = tm.group("outcome")
+                rec = consolidated_counts.setdefault(
+                    suite,
+                    {"status": "ok", "passed": 0, "failed": 0, "ignored": 0, "measured": 0, "filtered": 0},
+                )
+                if outcome == "ok":
+                    rec["passed"] += 1
+                elif outcome == "FAILED":
+                    rec["failed"] += 1
+                    rec["status"] = "FAILED"
+                elif outcome == "ignored":
+                    rec["ignored"] += 1
+                continue
         result = RESULT.match(line)
         if result and current is not None:
-            found[current] = {key: (value if key == "status" else int(value))
-                              for key, value in result.groupdict().items()}
+            if current == "integration":
+                for suite, rec in consolidated_counts.items():
+                    found[suite] = rec
+            else:
+                found[current] = {key: (value if key == "status" else int(value))
+                                  for key, value in result.groupdict().items()}
             current = None
     return found
 

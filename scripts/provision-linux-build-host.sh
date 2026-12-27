@@ -206,6 +206,16 @@ EOF
   fi
 fi
 
+# 2c. cargo-nextest (process-per-test parallel Rust test runner).
+NEXTEST_VER=0.9.154
+if ! command -v cargo-nextest >/dev/null 2>&1; then
+  log "installing cargo-nextest $NEXTEST_VER for $RUST_TARGET"
+  mkdir -p "$HOME/.cargo/bin"
+  curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VER/cargo-nextest-$NEXTEST_VER-$RUST_TARGET.tar.gz" \
+    | tar -xz -C "$HOME/.cargo/bin" || log "warning: cargo-nextest install failed; tests will fall back to cargo test"
+  chmod +x "$HOME/.cargo/bin/cargo-nextest" 2>/dev/null || true
+fi
+
 # 3. Bun (all JS/TS work goes through bun).
 if ! command -v bun >/dev/null 2>&1; then
   log "installing bun"

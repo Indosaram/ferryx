@@ -9,5 +9,3 @@ publish = false
 [lib]
 name = "ferryx_browser_engine_protocol"
 path = "src/lib.rs"
-
-[workspace]

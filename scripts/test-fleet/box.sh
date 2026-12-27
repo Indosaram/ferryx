@@ -5,9 +5,9 @@
 # Whatever happens, one result.tgz (result.json, shard JSON and logs) is PUT to RESULT_URL.
 set -euo pipefail
 
-# The bundle's binaries embed this path and load the builder's system libraries (FFmpeg,
-# WebKitGTK), so they need the builder's distribution, not merely a new enough glibc.
-CHECKOUT=/home/runner/work/ferryx/ferryx
+# Default checkout path the bundle binaries embed; overridden dynamically when bins.json
+# records a container checkout path (e.g. /__w/ferryx/ferryx).
+CHECKOUT=${FLEET_CHECKOUT:-/home/runner/work/ferryx/ferryx}
 DISTRO="ubuntu 24.04"
 ROOTFS_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz
 ROOTFS=/ubuntu2404
@@ -103,6 +103,15 @@ run() {
   ensure_ferryx_linux_deps
   phase bundle
   unpack_bundle
+  # If the bundle was compiled inside a container (e.g. /__w/ferryx/ferryx), symlink its
+  # recorded checkout path to $CHECKOUT so embedded CARGO_MANIFEST_DIR paths resolve identically.
+  if [ -f fleet-out/bins.json ]; then
+    recorded=$(bun -e 'const b=JSON.parse(require("node:fs").readFileSync("fleet-out/bins.json","utf8")); if (b.checkout) console.log(b.checkout);' 2>/dev/null || true)
+    if [ -n "$recorded" ] && [ "$recorded" != "$CHECKOUT" ] && [ ! -e "$recorded" ]; then
+      sudo mkdir -p "$(dirname "$recorded")"
+      sudo ln -sfn "$CHECKOUT" "$recorded"
+    fi
+  fi
   # They let their holder write this box's result; the outer process keeps its own copy.
   unset BUNDLE_URL RESULT_URL
   git config --global user.name ferryx-ci

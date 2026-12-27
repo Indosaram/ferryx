@@ -1,4 +1,3 @@
-#![cfg(feature = "desktop")]
 //! Full-stack Notification & Attention Seam E2E Regression Suite (WP-11).
 //!
 //! Covers all 10 mandatory regression scenarios wiring `ferryx_notify`

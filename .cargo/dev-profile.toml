@@ -24,6 +24,9 @@ debug = "line-tables-only"
 
 [profile.dev]
 debug = "line-tables-only"
+# Keep 256 codegen units even when CARGO_INCREMENTAL=0 (CI/fleet) so LLVM parallelizes
+# codegen on large crates and every Linux host/GHA runner shares identical R2 sccache keys.
+codegen-units = 256
 
 [profile.dev.package."*"]
 debug = 0

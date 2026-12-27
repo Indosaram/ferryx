@@ -1,7 +1,6 @@
 // Standalone rustc harness; no daemon, socket, PTY, or Cargo registration.
 #[cfg(not(a10_wire_red))]
-#[path = "../../crates/ferryx-remote-core/src/terminal_wire.rs"]
-mod terminal_wire;
+use crate::helpers::a10_terminal_wire as terminal_wire;
 
 // Faithful byte forwarding from the existing browser transport. This is NOT a
 // claim that the browser adapter is a native proxy; it demonstrates why the

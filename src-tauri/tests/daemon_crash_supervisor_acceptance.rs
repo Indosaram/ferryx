@@ -45,10 +45,8 @@
 //!   first one already owns: the second must exit 0 having started nothing and written no banner,
 //!   because a healthy supervisor already serves that runtime.
 
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};

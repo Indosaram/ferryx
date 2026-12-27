@@ -31,5 +31,3 @@ objc2 = { version = "0.6", features = ["exception"] }
 
 [dev-dependencies]
 ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-support"] }
-
-[workspace]

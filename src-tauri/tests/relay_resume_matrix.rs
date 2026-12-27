@@ -16,8 +16,6 @@
 //! Ferryx daemon may run beside `connections_resume_across_versions_and_faults`. Current daemons are
 //! built with the crate's test features and take any free port.
 
-#![cfg(unix)]
-
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
@@ -35,8 +33,8 @@ use ferryx_lib::remote::machine_protocol::{CreateSessionRequest, RegisterRequest
 use ferryx_lib::remote::state::{RemoteGatewayConfig, RemoteNetworkMode, REMOTE_GATEWAY_PORT};
 use ferryx_lib::terminal::paired_daemon::Descriptor;
 
-#[path = "support/account_grant.rs"]
-mod account_grant;
+#[allow(unused_imports)]
+use crate::support::account_grant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};

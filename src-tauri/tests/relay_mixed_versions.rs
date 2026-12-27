@@ -5,11 +5,8 @@
 //! `FERRYX_BASE_BIN_DIR` names the directory with the base revision's `ferryx-relay` and
 //! `ferryx-cli`. A client is a `ferryx-cli` with a daemon of its own, and it works when it runs a
 //! command on the machine.
-#![cfg(unix)]
-
-#[path = "support/relay_suite.rs"]
-mod suite;
-
+#[allow(unused_imports)]
+use crate::support::relay_suite as suite;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -126,5 +126,3 @@ blake2 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
 tokio = { version = "1.53", features = ["test-util"] }
-
-[workspace]

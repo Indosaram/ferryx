@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from "vitest";
 import { DesignSession, type Capture, type DesignBridge } from "./session";
 import type { GuestEvent } from "./model";

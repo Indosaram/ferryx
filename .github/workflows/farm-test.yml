@@ -76,32 +76,44 @@ on:
         required: false
         default: ''
         type: string
+      use_container:
+        description: 'Use pre-baked GHCR Ubuntu 24.04 CI container (0s apt/rustup/zig/bun/mold/nextest setup)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   farm-test:
     name: Farm Test (${{ inputs.runner }})
-    if: ${{ inputs.bundle == '' }}
+    if: ${{ inputs.bundle == '' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-')) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:
-      - name: Checkout repository (submodules recursive)
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          submodules: recursive
+          submodules: ${{ (inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) && 'false' || 'recursive' }}
           persist-credentials: false
 
       # configure-sccache asks rustup for the pinned rustc, so it has to be installed first.
+      # Pure JS/UI/policy jobs skip Rust toolchain and sccache completely.
       - name: Install the pinned Rust toolchain
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
-          rustup toolchain install "$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)" --profile minimal -c rustfmt -c clippy
+          pin=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          if ! rustc --version 2>/dev/null | grep -qF "rustc $pin "; then
+            rustup toolchain install "$pin" --profile minimal -c rustfmt -c clippy
+          fi
           rustc --version
 
       - name: Configure sccache
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         uses: ./.github/actions/configure-sccache
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
@@ -110,9 +122,22 @@ jobs:
 
       # The action falls back to a local disk cache, which on a fresh runner is no cache at all.
       - name: Require the shared cache
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
           [ -n "${SCCACHE_BUCKET:-}" ] || { echo "::error::farm-test is not on the shared sccache bucket"; exit 1; }
+
+      - name: Cache farm toolchain binaries (Zig, nextest) and Ghostty Zig packages
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.build-farm/zig-0.17.0
+            ~/.build-farm/nextest-0.9.154
+            src-tauri/vendor/ghostty/zig-pkg
+          key: farm-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
+          restore-keys: |
+            farm-tools-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run farm-test
         shell: bash
@@ -138,11 +163,82 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Pre-baked Ubuntu 24.04 container lane: all native Linux deps, clang+mold, Rust 1.100.1,
+  # Zig 0.17.0, Bun, sccache 0.21.0, and cargo-nextest are already installed in the image.
+  farm-test-container:
+    name: Farm Test Container (${{ inputs.runner }})
+    if: ${{ inputs.bundle == '' && inputs.use_container && startsWith(inputs.runner, 'ubuntu-') }}
+    runs-on: ${{ inputs.runner }}
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/ferryx-ci:ubuntu-24.04
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: ${{ (inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) && 'false' || 'recursive' }}
+          persist-credentials: false
+
+      - name: Verify pre-baked Rust toolchain
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        shell: bash
+        run: |
+          pin=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          if ! rustc --version 2>/dev/null | grep -qF "rustc $pin "; then
+            rustup toolchain install "$pin" --profile minimal -c rustfmt -c clippy
+          fi
+          rustc --version
+
+      - name: Configure sccache
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+
+      - name: Require the shared cache
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        shell: bash
+        run: |
+          [ -n "${SCCACHE_BUCKET:-}" ] || { echo "::error::farm-test is not on the shared sccache bucket"; exit 1; }
+
+      - name: Cache Ghostty Zig packages
+        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vendor/ghostty/zig-pkg
+          key: farm-zig-pkg-v1-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
+
+      - name: Run farm-test
+        shell: bash
+        env:
+          BUILD_PROFILE: ${{ inputs.profile }}
+          BF_CMD: ${{ inputs.cmd }}
+          FERRYX_NO_PREFLIGHT: ${{ inputs.no_preflight && '1' || '0' }}
+          FERRYX_PREFLIGHT_CHECK: ${{ inputs.preflight_check || 'auto' }}
+        run: |
+          set -euo pipefail
+          bash scripts/farm-test/ferryx-test.sh
+
+      - name: Upload artifact
+        if: ${{ inputs.artifact_path != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name || 'farm-test-output' }}
+          path: ${{ inputs.artifact_path }}
+          if-no-files-found: error
+          retention-days: 7
+
   # Runs shards of a test binary an earlier run built and put in R2. Started by
   # scripts/test-fleet/fleet.mjs, which merges the results.
   fleet-run:
     name: Fleet shards ${{ inputs.index }} (${{ inputs.runner }})
-    if: ${{ inputs.bundle != '' }}
+    if: ${{ inputs.bundle != '' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-')) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     steps:
@@ -177,12 +273,67 @@ jobs:
           set -euo pipefail
           source scripts/farm-test/lib.sh
           ensure_bun
-          ensure_tauri_linux_deps
-          ensure_ferryx_linux_deps
+          ensure_all_linux_deps
           tar -xzf fleet.tgz
           sdk="$PWD/src-tauri/resources/ffmpeg/sdk"
           export PATH="$sdk/bin:$PATH" DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib"
           # Fixtures commit through git and create repositories outside the checkout.
+          git config --global user.name ferryx-ci
+          git config --global user.email ferryx-ci@users.noreply.github.com
+          git config --global init.defaultBranch main
+          mkdir -p "$RUNNER_TEMP/fleet-tmp"
+          export TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"
+          bun scripts/test-fleet/shard.mjs run --from fleet-out --shards "$SHARDS" --index "$INDEX" --out fleet-results
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-results
+          path: fleet-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  fleet-run-container:
+    name: Fleet shards Container ${{ inputs.index }} (${{ inputs.runner }})
+    if: ${{ inputs.bundle != '' && inputs.use_container && startsWith(inputs.runner, 'ubuntu-') }}
+    runs-on: ${{ inputs.runner }}
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/ferryx-ci:ubuntu-24.04
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Fetch the bundle
+        shell: bash
+        env:
+          BUNDLE: ${{ inputs.bundle }}
+          SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          SCCACHE_BUCKET: ferryx-sccache
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          bun scripts/test-fleet/fleet.mjs get "$BUNDLE" fleet.tgz
+
+      - name: Run the shards
+        shell: bash
+        env:
+          SHARDS: ${{ inputs.shards }}
+          INDEX: ${{ inputs.index }}
+          FLEET_MACHINE: gha-${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          tar -xzf fleet.tgz
+          sdk="$PWD/src-tauri/resources/ffmpeg/sdk"
+          export PATH="$sdk/bin:$PATH" DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib"
           git config --global user.name ferryx-ci
           git config --global user.email ferryx-ci@users.noreply.github.com
           git config --global init.defaultBranch main

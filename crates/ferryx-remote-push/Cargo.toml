@@ -34,5 +34,3 @@ uuid = { version = "1.26", features = ["v4", "serde"] }
 [dev-dependencies]
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
-
-[workspace]

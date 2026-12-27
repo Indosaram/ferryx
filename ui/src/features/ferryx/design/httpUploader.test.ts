@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { HttpAttachmentUploader } from "./httpUploader";
 const target = { hostId: "h", ownerId: "o", epoch: "1", backendSessionId: "s" };

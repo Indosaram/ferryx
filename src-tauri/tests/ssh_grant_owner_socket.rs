@@ -1,10 +1,8 @@
 //! `ferryx-cli remote ssh-grant` speaks to the daemon only through the owner socket check: a
 //! runtime directory that is not this user's private one is refused before a byte is sent, so a
 //! socket planted by another user can never be handed the caller's attach key.
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 

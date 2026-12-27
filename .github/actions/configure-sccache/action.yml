@@ -68,10 +68,15 @@ runs:
         # a D:\ path: bash works in cygpath -u form and exports cygpath -w form.
         winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
         TMPD=$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")
-        curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-${T}.tar.gz" \
-          | tar -xz -C "$TMPD" "sccache-v${V}-${T}/sccache${E}"
-        BIN=$(winpath "$TMPD/sccache-v${V}-${T}/sccache${E}")
-        chmod +x "$BIN" 2>/dev/null || true
+        PREBAKED=$(command -v sccache 2>/dev/null || true)
+        if [ -n "$PREBAKED" ] && "$PREBAKED" --version 2>/dev/null | grep -qF "sccache ${V}"; then
+          BIN=$(winpath "$PREBAKED")
+        else
+          curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-${T}.tar.gz" \
+            | tar -xz -C "$TMPD" "sccache-v${V}-${T}/sccache${E}"
+          BIN=$(winpath "$TMPD/sccache-v${V}-${T}/sccache${E}")
+          chmod +x "$BIN" 2>/dev/null || true
+        fi
         RUSTC=$(rustup which rustc)
         CH="${CARGO_HOME:-$HOME/.cargo}"
         export SCCACHE_BASEDIRS="$(winpath "$GITHUB_WORKSPACE")${SEP}$(winpath "$CH")"

@@ -1,6 +1,5 @@
-#![cfg(unix)]
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::daemon::launchd::{
     generate_launchd_plist, get_launchd_plist_path, uninstall_launchd_agent_from_path,
 };

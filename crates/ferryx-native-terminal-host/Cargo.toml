@@ -111,5 +111,3 @@ ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-s
 portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
-
-[workspace]

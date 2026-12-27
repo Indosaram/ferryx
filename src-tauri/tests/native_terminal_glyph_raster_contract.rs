@@ -1,10 +1,8 @@
 //! Every desktop platform must rasterize real glyph coverage; an all-zero alpha mask
 //! renders an invisible terminal even when the surface presents successfully.
 
-#![cfg(feature = "native-terminal")]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::native_terminal::renderer::font_manager::FontManager;
 
 fn coverage(text: &str) -> (usize, usize) {

@@ -1,5 +1,5 @@
-#[path = "support/paired_daemon_fixture.rs"]
-mod support;
+#[allow(unused_imports)]
+use crate::support::paired_daemon_fixture as support;
 use support::PairedDaemonFixture;
 
 #[test]
