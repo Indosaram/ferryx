@@ -2172,7 +2172,7 @@ fn migrate_v61(conn: &Connection) -> Result<(), AppError> {
             "UPDATE mail_rules SET id = lower(hex(randomblob(16))) WHERE id IS NULL OR id = '';",
         )?;
     }
-    if table_exists(conn, "pending_mutations") && table_exists(conn, "folders") {
+    if table_exists(conn, "pending_mutations") && table_has_column(conn, "folders", "folder_type") {
         keep_old_rule_deletes(conn)?;
     }
     conn.execute_batch(
@@ -2793,11 +2793,12 @@ mod mailbox_seam_migration_tests {
         // Back to the schema before this step.
         conn.execute_batch(
             "DROP INDEX idx_emails_folder_remote_id;
+             DROP TRIGGER pop3_forget;
              ALTER TABLE accounts DROP COLUMN protocol;
              ALTER TABLE emails DROP COLUMN remote_id;
              DROP TABLE remote_uids;
              DROP TABLE folder_sync_state;
-             DELETE FROM schema_version WHERE version = 62;
+             DELETE FROM schema_version WHERE version >= 62;
              INSERT INTO accounts (id, email, display_name, imap_host, smtp_host, username)
                  VALUES ('a', 'a@example.com', 'A', 'imap.example.com', 'smtp.example.com', 'a');
              INSERT INTO folders (id, account_id, name, path, folder_type)

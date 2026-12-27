@@ -278,6 +278,7 @@ pub unsafe fn init_android_tls(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -308,8 +309,14 @@ mod tests {
             let (mut socket, _) = listener.accept().expect("accept client");
             let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
             let mut conn = rustls::ServerConnection::new(config).unwrap();
-            // The client aborts the handshake, so an error here is the expected outcome.
-            let _ = conn.complete_io(&mut socket);
+            // A client that refuses the certificate aborts here. The SMTP one compares its pin
+            // after EHLO, so the greeting and one reply follow for whoever gets that far.
+            if conn.complete_io(&mut socket).is_ok() {
+                let mut stream = rustls::Stream::new(&mut conn, &mut socket);
+                let _ = stream.write_all(b"220 localhost\r\n");
+                let _ = stream.read(&mut [0; 256]);
+                let _ = stream.write_all(b"250 localhost\r\n");
+            }
         });
         (port, server)
     }

@@ -2156,7 +2156,7 @@ mod tests {
         let mut conn = pool.get().unwrap();
         let key = [0x11u8; 32];
         let request = CreateAccountRequest {
-            email: "user@example.com".to_string(),
+            email: "separate@example.com".to_string(),
             display_name: "User".to_string(),
             auth_type: Some("password".to_string()),
             imap_host: "imap.example.com".to_string(),
@@ -2176,7 +2176,7 @@ mod tests {
         };
         let created =
             create_account(&mut conn, &key, request).expect("create_account should succeed");
-        assert_eq!(created.email, "user@example.com");
+        assert_eq!(created.email, "separate@example.com");
         assert_eq!(created.username, "custom-login-id");
         let loaded = load_account(&conn, &created.id).expect("load_account should succeed");
         assert_eq!(loaded.username, "custom-login-id");

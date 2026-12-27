@@ -344,14 +344,15 @@ fn a_user_action_registers_and_waits_for_the_nonce_instead_of_failing() {
     let (sender, registrations) = std::sync::mpsc::channel();
     fake.lock().unwrap().registrations = Some(sender);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let (phone, relay) = (&phone, &relay);
+        scope.spawn(move || {
             registrations
                 .recv_timeout(Duration::from_secs(10))
                 .expect("registration");
             // Takes the gate only once the pending registration is on disk.
-            alerts(&phone, &relay, 100).confirm("nonce").expect("confirm");
+            alerts(phone, relay, 100).confirm("nonce").expect("confirm");
         });
-        alerts(&phone, &relay, 100)
+        alerts(phone, relay, 100)
             .waiting(Duration::from_secs(10))
             .register_first()
             .expect("registered");
