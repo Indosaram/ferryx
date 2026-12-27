@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::support::hermetic_home;
+use crate::support::private_supervisor::full_test_name;
 use ferryx_lib::terminal::{PtyManager, PtySessionState};
 use futures_util::FutureExt;
 use std::{
@@ -73,7 +74,8 @@ async fn run_receiver_drop(inject_failure: bool) {
     let listener = tokio::net::UnixListener::bind(root.path().join("control")).unwrap();
     let manager = PtyManager::new();
     let mut cmd = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", "writing_child", "--nocapture"]);
+    let child = full_test_name(module_path!(), "writing_child");
+    cmd.args(["--exact", child.as_str(), "--nocapture"]);
     cmd.env("A10_RECEIVER_CONTROL", root.path().join("control"));
     cmd.cwd(root.path());
     let (id, mut output) = manager.spawn(cmd, 80, 24).unwrap();

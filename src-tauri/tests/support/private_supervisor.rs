@@ -1,7 +1,25 @@
 use std::time::Duration;
 
-pub async fn run(test_name: &str) -> bool {
-    if std::env::var("FERRYX_PRIVATE_TEST").as_deref() == Ok(test_name) {
+/// The `--exact` filter for test `name` declared in the module whose `module_path!()` is
+/// `module`. libtest names tests without the crate segment.
+pub fn full_test_name(module: &str, name: &str) -> String {
+    match module.split_once("::") {
+        Some((_crate_name, path)) => format!("{path}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// A child whose filter matches nothing also exits 0, so require proof that the test ran.
+pub fn assert_ran_one_test(stdout: &str, test_name: &str) {
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "child did not run exactly one test named {test_name}"
+    );
+}
+
+pub async fn run(module: &str, name: &str) -> bool {
+    let test_name = &full_test_name(module, name);
+    if std::env::var("FERRYX_PRIVATE_TEST").as_deref() == Ok(test_name.as_str()) {
         return false;
     }
     // Keep Unix socket paths below the platform sockaddr_un limit.
@@ -48,14 +66,22 @@ pub async fn run(test_name: &str) -> bool {
     // the test's typed input.
     #[cfg(unix)]
     command.env("SHELL", "/bin/sh");
+    // A file, not a pipe: a process the test leaves behind cannot hold the read open.
+    let stdout_path = root.path().join("child-stdout");
+    command.stdout(std::fs::File::create(&stdout_path).expect("child stdout file"));
     let mut child = command.spawn().expect("private test child");
     let pid = child.id().expect("recorded child pid");
     let status = tokio::time::timeout(Duration::from_secs(180), child.wait()).await;
+    if status.is_err() {
+        child.kill().await.expect("stop owned test child");
+        child.wait().await.expect("reap owned test child");
+    }
+    let stdout = std::fs::read(&stdout_path).expect("child stdout");
+    let stdout = String::from_utf8_lossy(&stdout);
+    print!("{stdout}");
     let status = match status {
         Ok(status) => status.expect("child exit"),
         Err(_) => {
-            child.kill().await.expect("stop owned test child");
-            child.wait().await.expect("reap owned test child");
             panic!("private test {test_name} pid={pid} exceeded deadline");
         }
     };
@@ -64,5 +90,6 @@ pub async fn run(test_name: &str) -> bool {
         status.success(),
         "private test {test_name} pid={pid} failed: {status}"
     );
+    assert_ran_one_test(&stdout, test_name);
     true
 }

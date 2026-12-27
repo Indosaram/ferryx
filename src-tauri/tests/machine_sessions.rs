@@ -66,7 +66,7 @@ async fn shell_proof(backend: &ferryx_lib::terminal::TerminalService, id: &str) 
 
 #[tokio::test]
 async fn machine_session_creation_uses_owner() {
-    if supervisor::run("machine_session_creation_uses_owner").await {
+    if supervisor::run(module_path!(), "machine_session_creation_uses_owner").await {
         return;
     }
     let (root, owner, token, repo) = tokio::task::spawn_blocking(|| {

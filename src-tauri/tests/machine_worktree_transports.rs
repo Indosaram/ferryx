@@ -4,6 +4,7 @@
 use crate::support::e2e_device;
 #[allow(unused_imports)]
 use crate::support::hermetic_home;
+use crate::support::private_supervisor::{assert_ran_one_test, full_test_name};
 use e2e_device::PairedDevice;
 use ferryx_lib::{
     daemon::{
@@ -33,8 +34,11 @@ async fn a08_transports_owned_process_lifecycle() {
         .unwrap();
     let path = root.path().to_owned();
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let test_name = full_test_name(module_path!(), "a08_transports_private_child");
+    let stdout_path = path.join("child-stdout");
     command
-        .args(["--exact", "a08_transports_private_child", "--nocapture"])
+        .args(["--exact", test_name.as_str(), "--nocapture"])
+        .stdout(std::fs::File::create(&stdout_path).unwrap())
         .env("A08_TRANSPORT_ROOT", &path)
         .env("FERRYX_RUNTIME_DIR", path.join("runtime"))
         .env("FERRYX_DATA_DIR", path.join("data"))
@@ -54,6 +58,9 @@ async fn a08_transports_owned_process_lifecycle() {
             child.wait().await.unwrap()
         }
     };
+    let stdout = std::fs::read(&stdout_path).unwrap();
+    let stdout = String::from_utf8_lossy(&stdout);
+    print!("{stdout}");
     root.close().unwrap();
     eprintln!(
         "A08_TRANSPORT_CLEANUP child_pid={pid} reaped=true exit={status} private_root={} absent={}",
@@ -65,6 +72,7 @@ async fn a08_transports_owned_process_lifecycle() {
         status.success(),
         "owned transport scenario failed after cleanup"
     );
+    assert_ran_one_test(&stdout, &test_name);
 }
 
 #[test]

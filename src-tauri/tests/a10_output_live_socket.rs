@@ -86,8 +86,11 @@ fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects() {
 }
 
 async fn overflow_case() -> Option<(tempfile::TempDir, std::thread::Result<()>)> {
-    if supervisor::run("continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects")
-        .await
+    if supervisor::run(
+        module_path!(),
+        "continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects",
+    )
+    .await
     {
         return None;
     }
