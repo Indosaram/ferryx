@@ -207,6 +207,10 @@ codespace_stop() {
 }
 on_signal() {
   local sig_rc="${1:-1}"
+  # The fleet signals the whole process group until this process is gone (stopHost), so the cleanup
+  # ignores further signals and runs its commands in process groups of their own.
+  trap '' INT TERM HUP
+  set -m
   cloud_cleanup
   codespace_stop
   release_claim

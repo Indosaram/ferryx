@@ -745,19 +745,27 @@ git clone -q https://github.com/${REPO}.git "$HOME/code/ferryx"; cd "$HOME/code/
 . scripts/farm-test/lib.sh; ensure_rustup; ensure_bun; ensure_zig 0.17.0
 `;
 
-const stopped = new WeakSet();
+const stopped = new WeakSet(), xenoRuns = new WeakSet();
 
 // Ends a host run: the whole process group, because bash runs build-remote.sh's trap, which releases
-// the host claim, only once the ssh in its foreground is gone. Once, so that the trap is left alone.
+// the host claim, only once the ssh in its foreground is gone. An ssh that bash was just starting
+// misses the signal, so it is repeated until the run ends; build-remote.sh shields its trap from that.
+// The box CLI has no such shield and gets the signal itself, so once is enough.
 function stopHost(p) {
   if (stopped.has(p)) return;
   stopped.add(p);
-  try {
-    process.kill(-p.pid, "SIGTERM");
-  } catch (e) {
-    // Already gone; macOS answers EPERM for a group that has only zombies left.
-    if (e.code !== "ESRCH" && e.code !== "EPERM") throw e;
-  }
+  const stop = () => {
+    try {
+      process.kill(-p.pid, "SIGTERM");
+    } catch (e) {
+      // Already gone; macOS answers EPERM for a group that has only zombies left.
+      if (e.code !== "ESRCH" && e.code !== "EPERM") throw e;
+    }
+  };
+  stop();
+  if (xenoRuns.has(p)) return;
+  const again = setInterval(stop, 1000);
+  p.exited.then(() => clearInterval(again));
 }
 
 export async function onHost(batch, ctx, slug, xeno = false, signal) {
@@ -775,6 +783,7 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
     argv = ["box", "exec", "--path", project, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "fleet.sh"];
   }
   const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv), detached: true });
+  if (xeno) xenoRuns.add(p);
   ctx.procs?.add(p);
   signal?.addEventListener("abort", () => stopHost(p), { once: true });
   const code = await p.exited, text = readFileSync(log, "utf8");
