@@ -28,6 +28,8 @@ Deliveries in one repository go one at a time, and none runs while everything is
 | pull request | Pushes the work branch, opens a pull request, and merges it at the reviewed commit once CI is green on two reads 60 s apart. Needs a signed-in `gh`. | Your repository uses pull requests or CI. |
 
 A repository without any CI check is never merged automatically in pull request mode.
+In the two modes that push, do not give a goal a check that fails once its branch is pushed.
+Ferryx pushes the branch itself, so no repair could pass that check, and the delivery would come to you.
 A change of mode applies to later deliveries only.
 
 ## Commands
@@ -45,7 +47,7 @@ A command is the whole message, sent by you from chat, the desktop app or the ph
 | `retry delivery <goal>` | `전달 재시도 <goal>` | try again from the start |
 | `resend goal <goal>` | `작업 다시 보내기 <goal>` | send a goal whose start was not confirmed again |
 | `cancel goal <goal>` | `작업 취소 <goal>` | give up an open goal |
-| `backlog` | `백로그` | list the backlog |
+| `backlog` | `백로그` | list the open items |
 | `pause backlog` / `resume backlog` | `백로그 일시정지` (or `백로그 멈춰`) / `백로그 재개` | stop or continue automatic starts |
 
 Without `for <project>`, a mode is the default for every project. A project's own choice wins.
