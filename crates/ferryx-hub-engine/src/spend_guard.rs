@@ -3,10 +3,10 @@
 //! The hub never buys credit, resets a quota, enables overage or switches account, provider or
 //! model on a harness's offer. Every agent run the core or a queue starts asks [`hold`] and
 //! [`model_for`] first. A question offering to spend ends the run; three offers on a harness
-//! inside ten minutes, or one in a review, fence it. A run that fails with a provider overage fences the harness, and
-//! an exhausted quota blocks the lane (or, without one, fences the harness). The owner's
-//! `resume` lifts the harness fences known where he says it, on whichever computer they stand
-//! ([`crate::supervisor::owner_decision`]); a take-over keeps the others ([`carry_fences`]). The
+//! inside ten minutes, or one in a review, fence it. A run that fails with a provider overage
+//! fences the harness, and an exhausted quota blocks the lane (or, without one, fences the
+//! harness). The owner's `resume` lifts the harness fences known where he says it, on whichever
+//! computer they stand ([`crate::supervisor::owner_decision`]); a take-over keeps the others ([`carry_fences`]). The
 //! owner is told of what never happens, a skipped run or a message without an answer, as an event,
 //! kept until it is delivered; those a standby keeps go to the holder ([`take_notice`]). What
 //! merely waits the holder tells as long as it does ([`waits`]); a standby hands over the jobs it
