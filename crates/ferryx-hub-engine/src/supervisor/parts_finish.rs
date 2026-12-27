@@ -904,9 +904,10 @@ impl Finisher {
         let mut hub = String::new();
         if !branches.is_empty() {
             hub.push_str(&format!(
-                "Ferryx split this work into parts and itself merged their branches ({}) \
-                 together. Those merges are not a worker's action and break no request not to \
-                 merge.\n\n",
+                "Ferryx split this work into parts and merged their branches ({}) together, or \
+                 had them merged where git could not. Those merges break no request not to \
+                 merge. A conflict resolved wrongly, or content lost in such a merge, is still \
+                 a defect.\n\n",
                 branches.join(", ")
             ));
         }

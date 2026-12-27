@@ -13,8 +13,9 @@ For owners who hand coding work to the Ferryx supervisor.
 
 Ferryx does the merge itself. A worker's own merge into the target branch is refused. A worker
 whose goal has its own work tree is also refused a commit to the target branch (commit,
-cherry-pick, revert, am, a moving reset, or moving the branch ref), and the same commits and resets
-in your main checkout on any branch. It is told its work tree as the only place to edit.
+cherry-pick, revert, am, a moving reset, or moving the branch ref). In your main checkout it is
+refused those commits and resets, and merge, pull and rebase, on any branch; aborting a merge or
+rebase off the target branch stays allowed. It is told its work tree as the only place to edit.
 `git update-ref --stdin` is refused there too; the worker is told to pass the refs as arguments.
 Deliveries in one repository go one at a time, and none runs while everything is stopped.
 

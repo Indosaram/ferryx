@@ -12,7 +12,8 @@
 //! A run of a goal that works in its own worktree is also refused, without asking, a command
 //! that writes what is not its own in that repository ([`branch_write`]): `commit`,
 //! `cherry-pick`, `revert`, `am` and a moving `reset` in the owner's main checkout on any branch,
-//! or anywhere `HEAD` is the target branch; `update-ref`, `branch -f/-M/-C`, `checkout -B` and
+//! or anywhere `HEAD` is the target branch; `merge`, `pull` and `rebase` in that checkout too,
+//! except to `--abort` or `--quit`; `update-ref`, `branch -f/-M/-C`, `checkout -B` and
 //! `switch -C` naming the target; and `update-ref --stdin`, whose refs cannot be read. The
 //! shim of a goal's run, known by its token ([`GOAL_TOKEN_PREFIX`]), asks the hub about these
 //! unless a commit would go to a `lane/` branch of a linked worktree; other runs do not ask.
@@ -172,6 +173,39 @@ async fn in_main_checkout(cwd: &str, scope: &[String], common: &Path) -> Result<
     Ok(path == common)
 }
 
+/// The worktree of the goal `goal_id` and the common git folder of the repository it was made
+/// from, when the command in `cwd` acts on that repository. `None` for a goal without a local
+/// worktree of its own, and for another repository, such as one a test creates.
+async fn own_tree(
+    pool: &SqlitePool,
+    goal_id: &str,
+    cwd: &str,
+    scope: &[String],
+) -> Result<Option<(String, PathBuf)>> {
+    let lane: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal_id)
+            .fetch_one(pool)
+            .await?;
+    let Some((tree, checkout, false)) = super::delivery_driver::run_tree(pool, &lane).await? else {
+        return Ok(None);
+    };
+    let Some(acted) = common_dir(cwd, scope).await? else {
+        return Ok(None);
+    };
+    if common_dir(&checkout, &[]).await? != Some(acted.clone()) {
+        return Ok(None);
+    }
+    Ok(Some((tree, acted)))
+}
+
+fn owners_checkout_reason(tree: &str) -> String {
+    format!(
+        "this is the owner's checkout; do not commit, merge or reset in it, whatever branch it \
+         is on. Edit and commit in your own worktree {tree}"
+    )
+}
+
 /// The refusal of a write by the run of `goal_id` to the owner's checkout, or to the target branch
 /// of the repository its worktree was made from. A goal without a worktree of its own works in
 /// the checkout and keeps committing there.
@@ -182,22 +216,10 @@ async fn target_write_refusal(
     argv: &[String],
     write: BranchWrite,
 ) -> Result<Option<String>> {
-    let lane: String =
-        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
-            .bind(goal_id)
-            .fetch_one(pool)
-            .await?;
-    let Some((tree, checkout, false)) = super::delivery_driver::run_tree(pool, &lane).await? else {
-        return Ok(None);
-    };
     let scope = git_scope_args(argv);
-    let Some(acted) = common_dir(cwd, &scope).await? else {
+    let Some((tree, acted)) = own_tree(pool, goal_id, cwd, &scope).await? else {
         return Ok(None);
     };
-    // Another repository, such as one a test creates, is the worker's own.
-    if common_dir(&checkout, &[]).await? != Some(acted.clone()) {
-        return Ok(None);
-    }
     if write == BranchWrite::Unlisted {
         return Ok(Some(format!(
             "Ferryx must see which refs a command moves: pass them to `git update-ref` as \
@@ -205,10 +227,7 @@ async fn target_write_refusal(
         )));
     }
     if write == BranchWrite::Head && in_main_checkout(cwd, &scope, &acted).await? {
-        return Ok(Some(format!(
-            "this is the owner's checkout; do not commit or reset in it, whatever branch it is \
-             on. Edit and commit in your own worktree {tree}"
-        )));
+        return Ok(Some(owners_checkout_reason(&tree)));
     }
     let Some(target) = super::delivery_git::target_branch(&acted).await? else {
         return Ok(None);
@@ -853,14 +872,23 @@ async fn refusal(
         return Ok(None);
     }
     if is_local_git_merge(program, argv) {
-        if goal.is_none() {
+        let Some((goal_id, _)) = &goal else {
+            return Ok(None);
+        };
+        if local_merge_targets_main(cwd, argv).await? {
+            return Ok(Some(FERRYX_DELIVERS_REASON.to_owned()));
+        }
+        // Undoing an unfinished merge or rebase writes nothing new.
+        if argv.iter().any(|arg| arg == "--abort" || arg == "--quit") {
             return Ok(None);
         }
-        return if local_merge_targets_main(cwd, argv).await? {
-            Ok(Some(FERRYX_DELIVERS_REASON.to_owned()))
-        } else {
-            Ok(None)
+        let scope = git_scope_args(argv);
+        let Some((tree, acted)) = own_tree(pool, goal_id, cwd, &scope).await? else {
+            return Ok(None);
         };
+        return Ok(in_main_checkout(cwd, &scope, &acted)
+            .await?
+            .then(|| owners_checkout_reason(&tree)));
     }
     let project = match &goal {
         Some((_, project)) => project.clone(),
@@ -1164,6 +1192,18 @@ mod tests {
             let verdict = verdict_in(&token, command, Some(cwd)).await.0;
             assert_eq!(verdict, "allow", "{command}");
         }
+        // Nor may it merge there; in its own worktree that stays allowed.
+        git_sync(&main_repo, &["switch", "-c", "side"]);
+        for command in ["git merge x", "git pull origin x", "git rebase x"] {
+            let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
+            assert_eq!(verdict, "deny", "{command}");
+            assert!(reason.unwrap().contains("owner's checkout"), "{command}");
+            assert_eq!(verdict_in(&token, command, Some(wt)).await.0, "allow");
+        }
+        for command in ["git merge --abort", "git rebase --quit"] {
+            assert_eq!(verdict_in(&token, command, Some(main)).await.0, "allow");
+        }
+        git_sync(&main_repo, &["switch", "main"]);
         let stdin = verdict_in(&token, "git update-ref --stdin", Some(wt)).await;
         let why = stdin.1.unwrap();
         assert!(why.contains("instead of --stdin"), "{why}");

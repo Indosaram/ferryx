@@ -196,6 +196,22 @@ async fn diff_of(tree: &Path, base: &str, head: &str) -> Result<String, Supervis
     Ok(format!("{} {head}", from.trim()))
 }
 
+/// Whether the stored pass of diff `passed` still answers for `head`: the diff is the same, or
+/// `base` already holds the head that passed, as after a landing whose push failed, so nothing
+/// new can land.
+async fn pass_covers(
+    tree: &Path,
+    passed: &str,
+    base: &str,
+    head: &str,
+) -> Result<bool, SupervisorError> {
+    if passed == diff_of(tree, base, head).await? {
+        return Ok(true);
+    }
+    let same_head = passed.split_once(' ').is_some_and(|(_, at)| at == head);
+    Ok(same_head && is_ancestor(tree, head, base).await.map_err(storage)?)
+}
+
 /// What a delivery review is told of Ferryx's own part, from the row and the delivery mode: a
 /// push is named from the mode, as a crash can lose the record of one.
 fn delivery_actions(row: &DeliveryRecord, merges: &[String]) -> String {
@@ -1015,14 +1031,14 @@ impl Driver {
         };
         let diff = diff_of(tree, &base, &head).await?;
         let (asked, passed) = self.review_diffs(&row.goal_id).await?;
-        if passed.as_deref() == Some(diff.as_str()) {
-            return self.move_to(row, State::Landing, None).await;
-        }
-        if parts_finish::passed_review(&self.pool, goal, &head, row.review_round).await? {
-            if asked.is_none_or(|asked| asked == diff) {
-                return self.review_passed(row, &diff).await;
+        if let Some(passed) = passed {
+            if pass_covers(tree, &passed, &base, &head).await? {
+                return self.move_to(row, State::Landing, None).await;
             }
-            // The base moved under the same head: that pass judged another diff.
+        }
+        let mut round = row.review_round;
+        if asked.is_some_and(|asked| asked != diff) {
+            // A run of this round, finished or not, judged another diff: ask under a new one.
             sqlx::query(
                 "UPDATE supervisor_deliveries SET review_round = review_round + 1
                   WHERE goal_id = ? AND state = 'reviewing'",
@@ -1030,7 +1046,9 @@ impl Driver {
             .bind(&row.goal_id)
             .execute(&self.pool)
             .await?;
-            return Ok(());
+            round += 1;
+        } else if parts_finish::passed_review(&self.pool, goal, &head, round).await? {
+            return self.review_passed(row, &diff).await;
         }
         let Some(finisher) = &self.finisher else {
             return self
@@ -1047,7 +1065,7 @@ impl Driver {
             .await?;
         let actions = delivery_actions(row, &merges);
         match finisher
-            .review_for_delivery(goal, &base, row.review_round, &actions)
+            .review_for_delivery(goal, &base, round, &actions)
             .await?
         {
             Review::Pending => Ok(()),
@@ -1103,7 +1121,7 @@ impl Driver {
         let target = row.target.as_deref().unwrap_or_default();
         let passed = match self.review_diffs(&row.goal_id).await?.1 {
             Some(passed) => match review_base(tree, target, row.mode).await? {
-                Some(base) => passed == diff_of(tree, &base, &head).await?,
+                Some(base) => pass_covers(tree, &passed, &base, &head).await?,
                 None => false,
             },
             None => parts_finish::passed_review(&self.pool, goal, &head, row.review_round).await?,
@@ -1567,7 +1585,15 @@ impl Driver {
                 .needs_owner(row, "no_worktree", "the goal has no worktree")
                 .await;
         };
-        let body = row.repair_body.as_deref().unwrap_or_default();
+        let mut body = row.repair_body.clone().unwrap_or_default();
+        if row.mode == Mode::Pr {
+            // The worker and the completion grader both read this text.
+            body.push_str(
+                "\n\nFerryx itself pushes this branch to origin for its pull request and may \
+                 already have done so. That push is not the worker's action and breaks no \
+                 request not to push.",
+            );
+        }
         let requirements: Vec<RequirementSpec> = sqlx::query_as::<_, (String, String, String)>(
             "SELECT req_id, text, verifier FROM lane_goal_requirements
               WHERE lane_key = ? AND status <> 'waived' ORDER BY rowid",
@@ -1583,7 +1609,7 @@ impl Driver {
             "delivery:{}:{}:{}",
             row.goal_id, row.review_round, row.repairs
         );
-        let mut actor = SYSTEM_TURNS.actor(&goal.owner_principal, &source_id, body);
+        let mut actor = SYSTEM_TURNS.actor(&goal.owner_principal, &source_id, &body);
         actor.choices.project_id = Some(goal.project_id.clone());
         actor.choices.host_id = Some(
             super::execution_binding_of(&self.pool, &goal.goal_id)
@@ -1599,7 +1625,7 @@ impl Driver {
             host_id: None,
             kind: None,
             title: format!("Repair delivery of {}", self.title_of(goal).await?),
-            instruction: body.to_owned(),
+            instruction: body,
             requirements,
             cwd: None,
             operations: vec![

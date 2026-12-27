@@ -544,6 +544,136 @@ async fn an_unfinished_resolved_merge_is_a_repair_that_may_commit_it() {
     assert!(body.contains("Ferryx started this merge"), "{body}");
 }
 
+/// A reviewer that answers when the test says so.
+struct HeldReviewer {
+    asked: mpsc::UnboundedSender<mpsc::Sender<RunEvent>>,
+}
+
+#[async_trait]
+impl AgentHost for HeldReviewer {
+    async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
+        Ok(["author", "other"]
+            .into_iter()
+            .map(|id| HarnessInfo {
+                id: id.into(),
+                available: true,
+                ..HarnessInfo::default()
+            })
+            .collect())
+    }
+    async fn run(&self, _: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        let (events, receiver) = mpsc::channel(1);
+        self.asked.send(events).unwrap();
+        Ok(receiver)
+    }
+    async fn steer(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn answer(&self, _: &str, _: &str, _: serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+    async fn stop(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn close(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn held(split: &Split) -> (Driver, mpsc::UnboundedReceiver<mpsc::Sender<RunEvent>>) {
+    let (asked, requests) = mpsc::unbounded_channel();
+    let driver = Driver::new(
+        split.pool.clone(),
+        Arc::clone(&split.rt),
+        Some(Arc::new(HeldReviewer { asked })),
+    );
+    (driver, requests)
+}
+
+/// Passes the held review and waits until its end is recorded.
+async fn answer_pass(split: &Split, review: mpsc::Sender<RunEvent>) {
+    const ENDED: &str = "SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'succeeded'";
+    let before = count(split, ENDED).await;
+    let mut changes = split.rt.changes().subscribe();
+    review
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: r#"{"pass":true}"#.into(),
+        }))
+        .await
+        .unwrap();
+    timeout(DEADLINE, async {
+        while count(split, ENDED).await == before {
+            let _ = changes.recv().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_push_that_fails_after_landing_is_retried_without_reviewing_again() {
+    let (split, _, head) = ready(Mode::LocalPush).await;
+    let origin = add_origin(&split);
+    let away = origin.with_extension("away");
+    let (mut driver, mut requests) = held(&split);
+    let start = Utc::now();
+    driver.pass(start).await.unwrap();
+    let review = timeout(DEADLINE, requests.recv()).await.unwrap().unwrap();
+    std::fs::rename(&origin, &away).unwrap();
+    answer_pass(&split, review).await;
+    driver.pass(start).await.unwrap();
+    assert_eq!(main_of(&split.repo), head);
+    assert_eq!(row(&split, &split.parent).await.state, State::Landing);
+
+    std::fs::rename(&away, &origin).unwrap();
+    driver.pass(start + Duration::seconds(3600)).await.unwrap();
+
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    assert_eq!(main_of(&origin), head);
+    assert!(requests.try_recv().is_err(), "nothing was reviewed again");
+}
+
+#[tokio::test]
+async fn a_restart_after_landing_keeps_the_stored_pass() {
+    let (split, _, head) = ready(Mode::Local).await;
+    let base = main_of(&split.repo);
+    set_row(&split, "landing", &head).await;
+    receipt(&split, &head).await;
+    let diff = format!("{base} {head}");
+    sqlx::query("UPDATE supervisor_deliveries SET review_asked = ?1, review_passed = ?1")
+        .bind(diff)
+        .execute(&split.pool)
+        .await
+        .unwrap();
+    git(&split.repo, &["merge", "-q", "--ff-only", &head]);
+
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+    assert!(host.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_review_of_an_older_base_does_not_pass_the_new_diff() {
+    let (split, tree, first) = ready(Mode::Local).await;
+    commit(&tree, "b.txt", "more\n");
+    let (mut driver, mut requests) = held(&split);
+    driver.pass(Utc::now()).await.unwrap();
+    let old = timeout(DEADLINE, requests.recv()).await.unwrap().unwrap();
+
+    git(&split.repo, &["merge", "-q", "--ff-only", &first]);
+    driver.pass(Utc::now()).await.unwrap();
+    let new = timeout(DEADLINE, requests.recv()).await.unwrap().unwrap();
+    answer_pass(&split, old).await;
+    driver.pass(Utc::now()).await.unwrap();
+    assert_eq!(row(&split, &split.parent).await.state, State::Reviewing);
+
+    answer_pass(&split, new).await;
+    driver.pass(Utc::now()).await.unwrap();
+    assert_eq!(row(&split, &split.parent).await.state, State::Delivered);
+}
+
 /// A harness whose every run fails.
 struct BrokenHost;
 
