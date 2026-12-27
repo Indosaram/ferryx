@@ -3,7 +3,8 @@
 //! while the agent is idle (at most two), one stall alert to the lead at 40, the stuck rule (20
 //! minutes busy, 20 minutes without new evidence and an unchanged worktree fingerprint: one
 //! alert to the lead), and per-run ceilings that post an obstacle report and hold the lane
-//! through [`crate::supervisor::hold::hold_lane`]. Exhausted quota suppresses all of it.
+//! through [`crate::supervisor::hold::hold_lane`]. Exhausted quota suppresses all of it, and the
+//! time a run waits for it counts toward none of it.
 //!
 //! "Quiet" is measured from the run's last new evidence ([`super::evidence`]), never from report
 //! text or screen output. The agent's idle/working state comes from typed agent events only; a
@@ -17,7 +18,8 @@ use serde::Serialize;
 mod store;
 mod tick;
 pub use store::{
-    ensure_run_in, note_report_in, record_usage, record_usage_total, start_run, status, totals, Row,
+    ensure_run_in, note_report_in, record_usage, record_usage_total, start_run, status,
+    stop_clocks_in, totals, Row,
 };
 pub use tick::{
     serve, FleetLaneStates, LaneReading, LaneRef, LaneStates, Oversight, OversightEffects,
@@ -451,6 +453,7 @@ pub fn status_of(row: &Row, totals: &Totals, now: i64) -> OversightStatus {
             unknown.join(" and ")
         ));
     }
+    let now = row.stopped_at_ms.unwrap_or(now);
     let used_minutes = now.saturating_sub(row.snapshot.run_started_at_ms) / MINUTE_MS;
     OversightStatus {
         backend,

@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use super::store::{
-    ensure_run_in, load, load_in, note_fingerprint, record_usage_total, store_deadline_in, totals,
+    ensure_run_in, load, load_in, note_fingerprint, record_usage_total, restart_clocks,
+    stop_clocks_in, store_deadline_in, totals,
 };
 use super::{
     deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
@@ -187,7 +188,7 @@ impl Oversight {
         } else {
             AgentState::Unknown
         };
-        let row = match load(&self.pool, &lane.key).await? {
+        let mut row = match load(&self.pool, &lane.key).await? {
             Some(row) if row.backend == backend => row,
             _ => {
                 let mut tx = self.pool.begin_write().await?;
@@ -222,9 +223,18 @@ impl Oversight {
             .await?;
             if !running {
                 // The one lead notice is emitted by the guard when the block is first recorded.
-                // Nothing else is due until the goal runs: no reminder, nudge or ceiling hold.
+                // Nothing else is due until the goal runs: no reminder, nudge or ceiling hold,
+                // and the wait counts toward none of them later.
+                if row.stopped_at_ms.is_none() {
+                    let mut tx = self.pool.begin_write().await?;
+                    stop_clocks_in(&mut tx, &lane.key, now).await?;
+                    tx.commit().await?;
+                }
                 return Ok(None);
             }
+        }
+        if row.stopped_at_ms.is_some() {
+            row = restart_clocks(&self.pool, &lane.key, now).await?;
         }
         // Typed usage feeds the ceilings. A backend whose usage the hub cannot read records an
         // unknown figure, so its total is unknown and never read as under a ceiling.
@@ -240,7 +250,6 @@ impl Oversight {
             .await?;
         }
         // The stuck rule's worktree fingerprint, read only while the agent is busy.
-        let mut row = row;
         if backend.active() && state == AgentState::Working {
             let fingerprint = self.effects.fingerprint(lane).await;
             note_fingerprint(&self.pool, &lane.key, row.run, fingerprint.as_deref(), now).await?;

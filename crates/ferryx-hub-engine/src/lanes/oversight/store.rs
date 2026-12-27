@@ -12,6 +12,8 @@ pub struct Row {
     pub backend: Backend,
     pub ended: bool,
     pub deadline_at_ms: Option<i64>,
+    /// Since when a used-up quota stops the run's clocks ([`stop_clocks_in`]).
+    pub stopped_at_ms: Option<i64>,
     pub snapshot: Snapshot,
 }
 
@@ -63,7 +65,8 @@ fn row_of(raw: RawRow) -> Row {
         run,
         backend: Backend::parse(&backend),
         ended: ended != 0,
-        deadline_at_ms: deadline_at,
+        deadline_at_ms: deadline_at.filter(|at| *at >= 0),
+        stopped_at_ms: deadline_at.filter(|at| *at < 0).map(|at| -at),
         snapshot: Snapshot {
             run_started_at_ms: started,
             last_progress_at_ms: progress,
@@ -179,6 +182,48 @@ pub async fn note_report_in(
     Ok(row.snapshot.last_progress_at_ms)
 }
 
+/// Stops the clocks of `lane`'s run at `now_ms`: a run that waits for a quota spends none of its
+/// time. Nothing is due meanwhile, so `deadline_at_ms` holds the time of the stop as a negative
+/// number until [`restart_clocks`]; it goes with the row to a restarted hub or another computer.
+pub async fn stop_clocks_in(
+    conn: &mut SqliteConnection,
+    lane: &str,
+    now_ms: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE lane_oversight SET deadline_at_ms = -?
+          WHERE lane_key = ? AND ended = 0 AND (deadline_at_ms IS NULL OR deadline_at_ms >= 0)",
+    )
+    .bind(now_ms)
+    .bind(lane)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Lets the stopped clocks of `lane`'s run go on: each moves by the time it stood still. One that
+/// was set during the stop starts now.
+pub(super) async fn restart_clocks(pool: &SqlitePool, lane: &str, now_ms: i64) -> Result<Row> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE lane_oversight SET
+             run_started_at_ms = MIN(?1, run_started_at_ms + ?1 + deadline_at_ms),
+             last_progress_at_ms = MIN(?1, last_progress_at_ms + ?1 + deadline_at_ms),
+             fingerprint_at_ms = MIN(?1, fingerprint_at_ms + ?1 + deadline_at_ms),
+             deadline_at_ms = NULL
+          WHERE lane_key = ?2 AND deadline_at_ms < 0",
+    )
+    .bind(now_ms)
+    .bind(lane)
+    .execute(&mut *tx)
+    .await?;
+    let row = load_in(&mut tx, lane)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    tx.commit().await?;
+    Ok(row)
+}
+
 pub(super) async fn store_deadline_in(
     conn: &mut SqliteConnection,
     lane: &str,
@@ -187,6 +232,8 @@ pub(super) async fn store_deadline_in(
 ) -> sqlx::Result<Option<i64>> {
     let at = if row.ended {
         None
+    } else if row.stopped_at_ms.is_some() {
+        return Ok(None);
     } else {
         deadline(&row.snapshot, row.backend, now_ms)
     };

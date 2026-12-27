@@ -620,6 +620,7 @@ pub async fn mark_quota_blocked(
         .bind(lane)
         .execute(&mut *tx)
         .await?;
+    crate::lanes::oversight::stop_clocks_in(&mut tx, lane, now_ms).await?;
     let session: Option<String> =
         sqlx::query_scalar("SELECT lead_session_key FROM lanes WHERE key = ?")
             .bind(lane)

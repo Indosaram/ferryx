@@ -85,6 +85,32 @@ fn worker(pane: &str) -> Reporter {
     }
 }
 
+/// A supervisor goal in `run_state` whose lane is `ledger`.
+async fn goal_of_ledger(pool: &SqlitePool, run_state: &str) {
+    let identity = crate::supervisor::ensure_identity(pool, "owner")
+        .await
+        .unwrap();
+    crate::supervisor::create_project(pool, &identity.supervisor_id, "repo", "git:repo")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES('ledger', 'now')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
+                owner_principal, run_state, created_at, updated_at)
+         SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, ?, 'now', 'now'
+           FROM supervisor_identity i
+           JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(run_state)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 struct Rig {
     pool: SqlitePool,
     clock: Arc<FakeClock>,
@@ -116,6 +142,17 @@ async fn rig(backend: Backend, state: AgentState) -> Rig {
 }
 
 impl Rig {
+    /// The passes of a hub that opens the same database anew.
+    fn restart(&mut self) {
+        self.oversight = Oversight::new(
+            self.pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+            self.clock.clone(),
+            self.states.clone(),
+            self.effects.clone(),
+        );
+    }
+
     /// One pass per minute from `from` through `to`, inclusive.
     async fn minutes(&self, from: i64, to: i64) {
         for minute in from..=to {
@@ -400,6 +437,112 @@ async fn a_lane_is_overseen_again_after_the_owners_resume() {
     assert!(!rig.events(STALL_EVENT).await.is_empty());
 }
 
+/// The time under a block counts toward nothing, whoever ends it: the owner's resume or a
+/// correction that runs in the pane. A new [`Oversight`] reads the database during and after the
+/// wait, as a restarted hub or another computer does.
+#[tokio::test]
+async fn the_wait_for_a_quota_is_not_spent_time() {
+    for by_resume in [true, false] {
+        let mut rig = rig(Backend::Claude, AgentState::Idle).await;
+        goal_of_ledger(&rig.pool, "verifying").await;
+        rig.minutes(0, 5).await;
+        crate::spend_guard::mark_quota_blocked(
+            &rig.pool,
+            "ledger",
+            "Credit balance is too low",
+            T0 + 5 * MINUTE_MS,
+        )
+        .await
+        .unwrap();
+        rig.restart();
+        rig.minutes(100, 300).await;
+        let waiting = status(&rig.pool, "ledger", T0 + 300 * MINUTE_MS)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.deadline_at_ms, None);
+        assert_eq!(
+            waiting.wall,
+            CeilingView::Known {
+                used: 5,
+                limit: 240
+            }
+        );
+        if by_resume {
+            assert!(crate::supervisor::owner_commands::resume(&rig.pool)
+                .await
+                .unwrap());
+        } else {
+            sqlx::query("UPDATE supervisor_goals SET run_state = 'running'")
+                .execute(&rig.pool)
+                .await
+                .unwrap();
+        }
+        rig.restart();
+        // Five quiet minutes passed before the block: the first reminder is due after five more.
+        rig.minutes(301, 305).await;
+        assert!(rig.reminders().is_empty(), "resume: {by_resume}");
+        rig.minutes(306, 306).await;
+        assert_eq!(rig.reminders().len(), 1, "resume: {by_resume}");
+        rig.minutes(307, 335).await;
+        assert!(rig.events(STALL_EVENT).await.is_empty());
+        rig.minutes(336, 535).await;
+        assert_eq!(rig.events(STALL_EVENT).await.len(), 1);
+        assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
+        assert!(!crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap());
+        // The time it really had still ends at the ceiling.
+        rig.minutes(536, 536).await;
+        assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
+        assert!(crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap());
+    }
+}
+
+/// A report during the block neither restarts the clocks nor dates progress into the future.
+#[tokio::test]
+async fn a_report_under_a_quota_block_keeps_the_clocks_stopped() {
+    let rig = rig(Backend::Claude, AgentState::Idle).await;
+    rig.minutes(0, 5).await;
+    crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429", T0 + 5 * MINUTE_MS)
+        .await
+        .unwrap();
+    let mut conn = rig.pool.acquire().await.unwrap();
+    note_report_in(
+        &mut conn,
+        "ledger",
+        ReportKind::Progress,
+        true,
+        T0 + 200 * MINUTE_MS,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    assert!(crate::supervisor::owner_commands::resume(&rig.pool)
+        .await
+        .unwrap());
+    rig.minutes(301, 310).await;
+    assert!(rig.reminders().is_empty());
+    assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
+    rig.minutes(311, 311).await;
+    assert_eq!(rig.reminders().len(), 1);
+}
+
+#[tokio::test]
+async fn the_default_ceiling_holds_a_run_that_was_never_blocked() {
+    let rig = rig(Backend::Claude, AgentState::Working).await;
+    rig.minutes(0, DEFAULT_WALL_MINUTES - 1).await;
+    assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
+    rig.minutes(DEFAULT_WALL_MINUTES, DEFAULT_WALL_MINUTES)
+        .await;
+    assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
+    assert!(crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+        .await
+        .unwrap());
+}
+
 /// The block comes from the hub's own checks, so an agent that works on the goal in its pane is
 /// watched; a goal that waits is not nagged.
 #[tokio::test]
@@ -410,28 +553,7 @@ async fn a_quota_blocked_lane_is_watched_while_its_goal_runs() {
         ("waiting_event", false),
     ] {
         let rig = rig(Backend::Claude, AgentState::Idle).await;
-        let identity = crate::supervisor::ensure_identity(&rig.pool, "owner")
-            .await
-            .unwrap();
-        crate::supervisor::create_project(&rig.pool, &identity.supervisor_id, "repo", "git:repo")
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES('ledger', 'now')")
-            .execute(&rig.pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
-                    owner_principal, run_state, created_at, updated_at)
-             SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, ?, 'now', 'now'
-               FROM supervisor_identity i
-               JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(run_state)
-        .execute(&rig.pool)
-        .await
-        .unwrap();
+        goal_of_ledger(&rig.pool, run_state).await;
         crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "Credit balance is too low", 1)
             .await
             .unwrap();
