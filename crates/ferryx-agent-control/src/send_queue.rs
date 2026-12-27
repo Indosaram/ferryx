@@ -35,6 +35,7 @@ use super::outcome::{is_outcome_unknown_code, CanonicalDeliveryState, SentReceip
 use super::{AgentControlState, ScheduledSendPayload, SendMode};
 use ferryx_daemon_client::remote::machine_protocol::MutationFailedEvent;
 use ferryx_foundation::scoped_contracts::{ScopeError, ScopeErrorCode};
+use ferryx_hub_proto::agent_control::INBOX_MAIL_REQUEST_PREFIX;
 use ferryx_remote_core::companion_state::{
     CompanionState, CompanionStateError, CompanionStateStore, PendingSendRecord,
 };
@@ -454,7 +455,7 @@ impl SendQueueStore {
             .mail_key
             .unwrap_or_else(|| format!("inbox-answer:{item_id}"));
         let row = QueuedSend {
-            request_id: format!("inbox-mail:{item_id}"),
+            request_id: format!("{INBOX_MAIL_REQUEST_PREFIX}{item_id}"),
             session_id: item.session_id,
             kind: SendKind::InboxMail {
                 item_id: item_id.into(),

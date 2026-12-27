@@ -3045,7 +3045,10 @@ async fn send_text_async(
         ));
     }
     live(state, &session_id).await?;
-    if state.agent_released(&session_id) == Some(true) {
+    // What the supervisor sends by itself is for the agent. A person may type into the pane it
+    // left, for example the command that starts it again.
+    let for_agent = ferryx_hub_proto::agent_control::sent_by_supervisor(request_id.as_deref());
+    if for_agent && state.agent_released(&session_id) == Some(true) {
         return Err(reference_chat_scope(
             ScopeErrorCode::Unsupported,
             "the agent left this pane, so the text would go to a shell or another program; start an agent first",
@@ -3094,7 +3097,7 @@ async fn send_text_async(
             }
             // Asked after the awaited screen read, so an exit, a reading or an input that arrived
             // during it is still seen before the first byte.
-            if state.agent_released(&session_id) == Some(true) {
+            if for_agent && state.agent_released(&session_id) == Some(true) {
                 return reference_input::ReferencePromptProbe::Blocked(
                     "the agent left this pane".to_string(),
                 );

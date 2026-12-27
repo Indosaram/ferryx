@@ -325,7 +325,8 @@ async fn output_until(
 }
 
 /// An agent whose conversation the previous daemon handed over left before this daemon listed its
-/// pane: the first listing releases it, the listing says so, and nothing is typed into its shell.
+/// pane: the first listing releases it, the listing says so, and the supervisor types nothing into
+/// its shell.
 #[tokio::test]
 async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing() {
     use crate::agent_control::AgentControlOp;
@@ -398,7 +399,7 @@ async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing()
         AgentControlOp::Send {
             session_id: id.clone(),
             text: "continue".into(),
-            request_id: None,
+            request_id: Some("sup-tool-handover".into()),
         },
     )
     .await

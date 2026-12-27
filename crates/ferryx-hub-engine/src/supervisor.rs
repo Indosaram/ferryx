@@ -62,7 +62,7 @@ pub fn memory_name_for(bot: &crate::supervisor_home::SupervisorId) -> String {
 pub const DEFAULT_TURN_LIMIT: u32 = 20;
 
 /// Lane-key prefix of a lane created by admission.
-pub const LANE_KEY_PREFIX: &str = "sv-";
+pub use ferryx_hub_proto::agent_control::DISPATCH_REQUEST_PREFIX as LANE_KEY_PREFIX;
 
 /// Source message id prefix of an explicit legacy-lane adoption: `adopt:<legacy lane key>`.
 /// Reserved for adoption ([`AdmitTerms::adopts_lane`]), so the admitted request row also marks

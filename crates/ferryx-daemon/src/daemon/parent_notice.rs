@@ -113,8 +113,10 @@ async fn deliver(state: &Arc<RemoteGatewayState>, notice: &ParentNotice) -> Resu
         notice.parent_session_id.clone(),
         notice.text.clone(),
         Some(format!(
-            "parent-watch:{}:{}",
-            notice.child_session_id, notice.episode
+            "{}{}:{}",
+            ferryx_hub_proto::agent_control::PARENT_WATCH_REQUEST_PREFIX,
+            notice.child_session_id,
+            notice.episode
         )),
         None,
         None,

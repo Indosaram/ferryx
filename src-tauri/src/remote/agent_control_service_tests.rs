@@ -901,7 +901,7 @@ async fn a_mid_turn_failure_has_an_error_outcome_and_return_timestamp() {
 }
 
 #[tokio::test]
-async fn a_pane_its_agent_left_is_listed_as_released_and_takes_no_send() {
+async fn a_pane_its_agent_left_takes_a_persons_send_and_refuses_the_supervisors() {
     use crate::daemon::protocol::AgentStateOrigin;
 
     let id = "agent-control-released";
@@ -938,16 +938,23 @@ async fn a_pane_its_agent_left_is_listed_as_released_and_takes_no_send() {
         assert_eq!(fleet[0].agent_released, Some(released));
     }
 
-    let error = handle(&state, send_op(id, "released-send"))
+    for request_id in [
+        "sup-tool-released",
+        "lane-oversight-released-1",
+        "inbox-mail:released",
+    ] {
+        let error = handle(&state, send_op(id, request_id))
+            .await
+            .expect_err("the shell must not get the agent's instruction");
+        assert_eq!(error.code, ScopeErrorCode::Unsupported, "{}", error.message);
+    }
+    assert!(backend.writes.lock().expect("writes").is_empty());
+
+    handle(&state, send_op(id, "released-send"))
         .await
-        .expect_err("the shell must not get the agent's instruction");
-    assert_eq!(error.code, ScopeErrorCode::Unsupported, "{}", error.message);
-    assert_eq!(
-        backend
-            .write_attempts
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
+        .expect("a person's send is typed");
+    let typed = backend.writes.lock().expect("writes").concat();
+    assert!(String::from_utf8_lossy(&typed).contains("echo hi"));
     ferryx_foundation::blocking::run_blocking(move || {
         drop(root);
         Ok(())

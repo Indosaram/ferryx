@@ -14,7 +14,8 @@ use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::{HubError, Result};
 
 /// Request ids of writes the supervisor itself made start with this.
-pub const SUPERVISOR_REQUEST_PREFIX: &str = "sup-tool-";
+pub const SUPERVISOR_REQUEST_PREFIX: &str =
+    ferryx_hub_proto::agent_control::SUPERVISOR_TOOL_REQUEST_PREFIX;
 
 /// True for a request id minted by the supervisor, never for the owner's own click or typing.
 pub fn is_supervisor_request(request_id: Option<&str>) -> bool {

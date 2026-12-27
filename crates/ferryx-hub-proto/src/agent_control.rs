@@ -43,6 +43,62 @@ pub const SUPERVISOR_FENCE_UNAVAILABLE: &str = "SUPERVISOR_FENCE_UNAVAILABLE";
 /// Agent launch unavailable refusal code.
 pub const AGENT_LAUNCH_UNAVAILABLE: &str = "AGENT_LAUNCH_UNAVAILABLE";
 
+/// Request-id prefix of a goal-loop send (`hub-goal-{lane}-{turn}`), still minted by older hubs.
+pub const GOAL_REQUEST_PREFIX: &str = "hub-goal-";
+
+/// Request-id prefix of every write the supervisor's own session control makes.
+pub const SUPERVISOR_TOOL_REQUEST_PREFIX: &str = "sup-tool-";
+
+/// Request-id prefix of a supervisor dispatch to its worker, and of that worker's lane key.
+pub const DISPATCH_REQUEST_PREFIX: &str = "sv-";
+
+/// Request-id prefix of a lane oversight reminder or interrupt.
+pub const LANE_OVERSIGHT_REQUEST_PREFIX: &str = "lane-oversight-";
+
+/// Request-id prefix of a cron job's turn.
+pub const CRON_REQUEST_PREFIX: &str = "cron-";
+
+/// Request-id prefix of a notice about a child pane, typed into its parent's.
+pub const PARENT_WATCH_REQUEST_PREFIX: &str = "parent-watch:";
+
+/// Request-id prefix of an inbox answer queued for the agent that asked.
+pub const INBOX_MAIL_REQUEST_PREFIX: &str = "inbox-mail:";
+
+/// Request-id prefixes of everything the hub or the daemon sends by itself, but for a lane's brief.
+const SUPERVISOR_REQUEST_PREFIXES: &[&str] = &[
+    GOAL_REQUEST_PREFIX,
+    SUPERVISOR_TOOL_REQUEST_PREFIX,
+    DISPATCH_REQUEST_PREFIX,
+    LANE_OVERSIGHT_REQUEST_PREFIX,
+    CRON_REQUEST_PREFIX,
+    PARENT_WATCH_REQUEST_PREFIX,
+    INBOX_MAIL_REQUEST_PREFIX,
+];
+
+/// The hub also relays a person's own words into panes over the owner socket: a Slack
+/// approval click, a chat message, a reply in a lane thread.
+pub fn relayed_from_a_person(request_id: Option<&str>) -> bool {
+    let Some(id) = request_id else { return false };
+    id.starts_with("slack-approval:")
+        || id.starts_with("chat-")
+        || (id.starts_with("lane-") && id.contains("-owner-"))
+}
+
+/// Whether the hub or the daemon sent this by itself, for an agent to read. Its sender names it
+/// in the request id, the one field that reaches the pane's daemon from every sender, older
+/// paired hubs included. Any other id, or none, is a person's or a program's own send.
+pub fn sent_by_supervisor(request_id: Option<&str>) -> bool {
+    let Some(id) = request_id else { return false };
+    if relayed_from_a_person(request_id) {
+        return false;
+    }
+    let lane_brief = id.starts_with("lane-") && id.ends_with("-brief");
+    lane_brief
+        || SUPERVISOR_REQUEST_PREFIXES
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
+}
+
 /// Refusal codes that prove nothing was typed: each is decided before the first byte is
 /// written. Only these release a dispatch; any other failure code may follow a write.
 pub const PRE_WRITE_REFUSALS: &[&str] = &[
@@ -277,5 +333,37 @@ pub fn send_error_outcome(message: &str) -> SendOutcome {
         } else {
             SEND_FAILED.to_owned()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_supervisors_own_sends_are_told_by_their_request_id() {
+        for id in [
+            "hub-goal-ledger-3",
+            "sup-tool-0b1c",
+            "sv-0b1c-r1-d2",
+            "lane-oversight-ledger-1700",
+            "lane-ledger-brief",
+            "cron-daily",
+            "parent-watch:pane-2:7",
+            "inbox-mail:item-1",
+        ] {
+            assert!(sent_by_supervisor(Some(id)), "{id}");
+        }
+        for id in [
+            "4f7c2f0e-6f0b-4a55-9c0e-0d8f3c1d2b7a",
+            "slack-approval:local:pane-1:rev-42:prompt-9",
+            "chat-lane:ledger-1700",
+            "lane-ledger-owner-msg7",
+            "lane-oversight-ledger-owner-msg7",
+            "omo-steer-U1",
+        ] {
+            assert!(!sent_by_supervisor(Some(id)), "{id}");
+        }
+        assert!(!sent_by_supervisor(None));
     }
 }
