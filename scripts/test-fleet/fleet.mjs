@@ -94,8 +94,8 @@ export const KNOWN_FAILURES = [
   {
     test: "machine_session_metadata::publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd",
     os: "darwin",
-    machine: "gha-",
-    reason: "timeout at session_metadata_provider.rs:110 on GitHub's macOS runners",
+    machine: "gha-macos-15",
+    reason: "timeout at session_metadata_provider.rs:110 on GitHub's macos-15 runners; it passes on macos-26",
     date: "2026-12-25",
   },
 ];

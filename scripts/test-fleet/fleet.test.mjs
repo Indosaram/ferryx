@@ -738,7 +738,7 @@ test("an entry for hosted runners holds only there, and a slice with only known 
   expect(judge("gha-macos-15#1", ["a::broken"])).toEqual([]);
   expect(judge("maho-mac", ["a::broken"])).toEqual(["integration: FAILED a::broken (shard 0 on maho-mac)"]);
   expect(judge("maho-mac", [])).toEqual([]);
-  const entry = KNOWN_FAILURES.find(k => k.machine === "gha-");
+  const entry = KNOWN_FAILURES.find(k => k.machine === "gha-macos-15");
   const report = { kind: "integration", index: 0, complete: true, failed: [entry.test], machine: "gha-macos-15#1", seconds: 1 };
   expect(shardResult(report, "darwin").ok).toBe(true);
   expect(shardResult({ ...report, machine: "maho-mac" }, "darwin").ok).toBe(false);
@@ -749,7 +749,7 @@ test("an entry for hosted runners holds only there, and a slice with only known 
 test("the final line of a run with a known failure is never a plain PASS", () => {
   const dir = mkdtempSync(join(tmpdir(), "fleet-test-"));
   try {
-    const entry = KNOWN_FAILURES.find(k => k.machine === "gha-");
+    const entry = KNOWN_FAILURES.find(k => k.machine === "gha-macos-15");
     const [target] = entry.test.split("::");
     mkdirSync(join(dir, "results"));
     writeFileSync(join(dir, "results", "0-itest-0.json"), JSON.stringify(slice(0, { machine: "gha-macos-15#1", shards: 1, total: 1, tests: [target], ran: [target], names: [entry.test], listed: 1, passed: 0, ignored: 0, failed: [entry.test] })));

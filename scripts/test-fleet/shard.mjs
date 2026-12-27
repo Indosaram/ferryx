@@ -234,22 +234,24 @@ async function build(out, bundle, triple) {
   const cross = triple ? ["--target", triple] : [];
   // Library tests spawn both helper programs.
   const src = ["--manifest-path", "src-tauri/Cargo.toml", ...cross];
+  const targets = triple ? integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
+    .filter(t => t.name === "integration" || osOnly(readFileSync(t.source, "utf8"), "darwin")) : [];
+  const features = [...new Set(targets.flatMap(t => t.features))];
+  if (features.length) throw new Error(`a prebuilt integration target cannot need features: ${features.join(",")}`);
+  const tests = await cargo("test", ...src, "--lib", "--no-run", ...targets.flatMap(t => ["--test", t.name]));
   const bins = {
-    exe: (await cargo("test", ...src, "--lib", "--no-run"))("ferryx_lib", "lib"),
-    cli: (await cargo("build", ...src, "--bin", "ferryx-cli"))("ferryx-cli", "bin"),
+    exe: tests("ferryx_lib", "lib"),
+    // Integration targets bring the package's programs along; a build of its own would compile most
+    // dependencies again, with the features they have without dev-dependencies.
+    cli: (triple ? tests : await cargo("build", ...src, "--bin", "ferryx-cli"))("ferryx-cli", "bin"),
   };
   // The keeper is a Unix program.
   if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml", ...cross))("ferryx-ptykeeper", "bin");
   let integration;
   if (triple) {
-    const targets = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
-      .filter(t => t.name === "integration" || osOnly(readFileSync(t.source, "utf8"), "darwin"));
-    const features = [...new Set(targets.flatMap(t => t.features))];
-    if (features.length) throw new Error(`a prebuilt integration target cannot need features: ${features.join(",")}`);
-    const { built } = await cargo("test", ...src, "--no-run", ...targets.flatMap(t => ["--test", t.name]));
     const relay = await cargo("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay", ...cross);
     const keeper = { target: { name: "ferryx-ptykeeper", kind: ["bin"] }, profile: { test: false }, executable: bins.keeper };
-    integration = { targets, built: [...built, ...relay.built, keeper].map(({ target: { name, kind }, profile: { test }, executable }) => ({ target: { name, kind }, profile: { test }, executable })) };
+    integration = { targets, built: [...tests.built, ...relay.built, keeper].map(({ target: { name, kind }, profile: { test }, executable }) => ({ target: { name, kind }, profile: { test }, executable })) };
   }
   mkdirSync(out, { recursive: true });
   const target = resolve(process.env.CARGO_TARGET_DIR ?? (existsSync("Cargo.toml") ? "target" : "src-tauri/target"));
