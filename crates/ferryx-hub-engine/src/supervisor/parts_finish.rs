@@ -572,8 +572,7 @@ impl Finisher {
         round: i64,
         delivery: &str,
     ) -> Result<Review, SupervisorError> {
-        self.review_round(goal, Some(target), round, delivery)
-            .await
+        self.review_round(goal, Some(target), round, delivery).await
     }
 
     async fn review_round(

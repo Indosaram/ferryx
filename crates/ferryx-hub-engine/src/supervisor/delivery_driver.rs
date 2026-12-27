@@ -199,12 +199,13 @@ async fn diff_of(tree: &Path, base: &str, head: &str) -> Result<String, Supervis
 /// What a delivery review is told of Ferryx's own part, from the row and the delivery mode: a
 /// push is named from the mode, as a crash can lose the record of one.
 fn delivery_actions(row: &DeliveryRecord, merges: &[String]) -> String {
-    let mut text = "Delivering this change (merging it into the target branch, pushing, opening or \
+    let mut text =
+        "Delivering this change (merging it into the target branch, pushing, opening or \
         updating a pull request) is Ferryx's job under the owner's delivery settings, never the \
         worker's action. \"Do not merge\" or \"do not push\" in the owner's words is an \
         instruction to the worker. Judge the content of the change, not where the branch or its \
         refs are."
-        .to_owned();
+            .to_owned();
     match row.mode {
         Mode::Local => {}
         Mode::LocalPush => text.push_str(

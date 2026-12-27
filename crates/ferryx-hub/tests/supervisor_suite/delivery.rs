@@ -1372,11 +1372,18 @@ esac
     /// Ends the repair goal the row waits for, as a worker that committed nothing does.
     async fn complete_repair(split: &Split) {
         let repair = row(split, &split.parent).await.repair_goal_id.unwrap();
-        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
-            .bind(repair)
-            .execute(&split.pool)
-            .await
-            .unwrap();
+        // A goal is completed only on a verified lane.
+        for sql in [
+            "UPDATE lanes SET status = 'verified_done'
+              WHERE key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
+            "UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?",
+        ] {
+            sqlx::query(sql)
+                .bind(&repair)
+                .execute(&split.pool)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1393,7 +1400,10 @@ esac
             {
                 let requests = host.requests.lock().unwrap();
                 let prompt = &requests[0].prompt;
-                assert!(prompt.contains("Ferryx pushes this branch to origin"), "{prompt}");
+                assert!(
+                    prompt.contains("Ferryx pushes this branch to origin"),
+                    "{prompt}"
+                );
             }
             if commits {
                 commit(&tree, "fix.txt", "fix\n");
