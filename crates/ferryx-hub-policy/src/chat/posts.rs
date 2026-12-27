@@ -160,8 +160,7 @@ async fn store(pool: &SqlitePool, asks: Option<String>, post: &Post<'_>) -> crat
     .bind(&asks)
     .execute(&mut *conn)
     .await?;
-    note_first_message(&mut conn, post.platform, post.channel, post.message, &asks)
-        .await?;
+    note_first_message(&mut conn, post.platform, post.channel, post.message, &asks).await?;
     Ok(())
 }
 

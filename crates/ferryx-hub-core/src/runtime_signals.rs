@@ -46,7 +46,8 @@ pub fn poke_scheduler() {
 /// Raised after each change of what the computers of a bot settle between them, of whichever hub in
 /// this process: a stop or a resume, a harness fence, a line for the owner that is delivered. The
 /// holder publishes a checkpoint on it, so a computer that takes over knows it too.
-static STOP_CHANGES: LazyLock<tokio::sync::watch::Sender<()>> = LazyLock::new(|| tokio::sync::watch::channel(()).0);
+static STOP_CHANGES: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::channel(()).0);
 
 /// Hears each change of the stop. Subscribe before reading [`crate::control_state::supervisor_stopped`], so a stop said after
 /// the read is not missed.

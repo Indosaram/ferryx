@@ -393,15 +393,17 @@ async fn a_request_runs_again_while_another_hub_runs_one_of_the_same_id() {
 
 /// Stores the owner's Telegram message `text` in `chat` as a request nothing carried out yet.
 async fn telegram_request(pool: &SqlitePool, chat: &str, message_id: i64, text: &str) {
-    let resume = Resume::Telegram(Resume::stored(&ferryx_hub_engine::chat::telegram::OwnerText {
-        chat: chat.into(),
-        message_id,
-        text: text.into(),
-        owner_authored: true,
-        files: Vec::new(),
-        reply_to: None,
-        bot: String::new(),
-    }));
+    let resume = Resume::Telegram(Resume::stored(
+        &ferryx_hub_engine::chat::telegram::OwnerText {
+            chat: chat.into(),
+            message_id,
+            text: text.into(),
+            owner_authored: true,
+            files: Vec::new(),
+            reply_to: None,
+            bot: String::new(),
+        },
+    ));
     let conversation = format!("telegram:{chat}");
     open_owner_request(
         pool,
@@ -426,10 +428,7 @@ async fn run_due_commands(pool: &SqlitePool) {
         Arc::new(ferryx_hub_engine::agent_control::RecordingControl::default());
     let due = take_due(pool, Utc::now()).await.unwrap();
     let left = SETTLE_WITHIN
-        .scope(
-            Duration::ZERO,
-            carry_out_commands(pool, &control, due),
-        )
+        .scope(Duration::ZERO, carry_out_commands(pool, &control, due))
         .await;
     assert!(left.is_empty(), "every request was a command");
 }
@@ -487,9 +486,7 @@ async fn due_requests_are_grouped_by_conversation_and_commands_need_no_engine() 
     ] {
         telegram_request(&pool, chat, message_id, text).await;
     }
-    let commands = take_due_commands(&pool, Utc::now())
-        .await
-        .unwrap();
+    let commands = take_due_commands(&pool, Utc::now()).await.unwrap();
     let texts: Vec<&str> = commands.iter().map(|due| due.text.as_str()).collect();
     assert_eq!(texts, ["status"]);
     let due = take_due(&pool, Utc::now()).await.unwrap();
@@ -611,7 +608,9 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
     let pool = memory_pool_long_timeout().await;
     admit_goal(&pool, "app:worked", "running").await;
     let owner = admission::installation_owner(&pool).await.unwrap();
-    let identity = ferryx_hub_engine::supervisor::identity_of(&pool, &owner).await.unwrap();
+    let identity = ferryx_hub_engine::supervisor::identity_of(&pool, &owner)
+        .await
+        .unwrap();
     let supervisor_id = identity.unwrap().supervisor_id;
     let options = ["ferryx", "other"].map(|name| questions::QuestionOption {
         id: name.into(),
@@ -668,15 +667,17 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
                 channel_id: None,
                 thread_id: None,
                 text: "other",
-                resume: Some(&Resume::Telegram(Resume::stored(&ferryx_hub_engine::chat::telegram::OwnerText {
-                    chat: "42".into(),
-                    message_id: 1,
-                    text: "other".into(),
-                    owner_authored: true,
-                    files: Vec::new(),
-                    reply_to: None,
-                    bot: String::new(),
-                }))),
+                resume: Some(&Resume::Telegram(Resume::stored(
+                    &ferryx_hub_engine::chat::telegram::OwnerText {
+                        chat: "42".into(),
+                        message_id: 1,
+                        text: "other".into(),
+                        owner_authored: true,
+                        files: Vec::new(),
+                        reply_to: None,
+                        bot: String::new(),
+                    },
+                ))),
             },
         )
         .await
@@ -703,12 +704,16 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
 /// shows stays the owner's to answer.
 #[tokio::test]
 async fn a_dead_hubs_question_goes_unless_the_transcript_shows_it() {
-    use ferryx_hub_engine::supervisor::{admission, app_work, questions, transcript, ChannelProvider};
+    use ferryx_hub_engine::supervisor::{
+        admission, app_work, questions, transcript, ChannelProvider,
+    };
 
     let pool = memory_pool_long_timeout().await;
     admit_goal(&pool, "app:earlier", "running").await;
     let owner = admission::installation_owner(&pool).await.unwrap();
-    let identity = ferryx_hub_engine::supervisor::identity_of(&pool, &owner).await.unwrap();
+    let identity = ferryx_hub_engine::supervisor::identity_of(&pool, &owner)
+        .await
+        .unwrap();
     let supervisor_id = identity.unwrap().supervisor_id;
     let option = questions::QuestionOption {
         id: "ferryx".into(),
@@ -872,7 +877,9 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
     .unwrap();
     let goal_id = match outcome {
         ferryx_hub_engine::supervisor::admission::SubmitOutcome::Admitted(work)
-        | ferryx_hub_engine::supervisor::admission::SubmitOutcome::AwaitingOwner(work) => work.receipt.goal_id,
+        | ferryx_hub_engine::supervisor::admission::SubmitOutcome::AwaitingOwner(work) => {
+            work.receipt.goal_id
+        }
         other => panic!("not admitted: {other:?}"),
     };
     sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE goal_id = ?")

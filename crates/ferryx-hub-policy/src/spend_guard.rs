@@ -22,11 +22,11 @@ use sqlx::SqlitePool;
 use thiserror::Error;
 
 use crate::error::{HubError, Result};
-use crate::storage::WriteTx;
 use crate::runtime_signals::{announce_stop_change, stop_changes};
+use crate::storage::WriteTx;
 use crate::supervisor::owner_decision::{self, OwnerDecision};
-use crate::supervisor::RUN_HELD;
 use crate::supervisor::usage_limits::STOPPED;
+use crate::supervisor::RUN_HELD;
 
 /// Offers counted toward a session fence within this window.
 pub const FENCE_WINDOW_MS: i64 = 10 * 60 * 1000;
@@ -1479,9 +1479,7 @@ pub async fn tell_job_held(pool: &SqlitePool, job_id: &str, why: &str, again: bo
     if owner_stopped(pool, why).await? {
         return Ok(());
     }
-    let why = why
-        .strip_prefix(crate::supervisor::JOB_HELD)
-        .unwrap_or(why);
+    let why = why.strip_prefix(crate::supervisor::JOB_HELD).unwrap_or(why);
     let day = chrono::Utc::now().date_naive().to_string();
     let mut key = held_job_key(job_id, &day);
     let end = if again {

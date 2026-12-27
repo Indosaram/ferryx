@@ -4291,6 +4291,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
+ "ctor",
  "ferryx-hub-proto",
  "ferryx-hub-supervisor",
  "ferryx-hub-voice",

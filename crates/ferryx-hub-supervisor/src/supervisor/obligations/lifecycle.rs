@@ -253,7 +253,9 @@ async fn try_show_reopened(pool: &SqlitePool) -> Result<()> {
                 // A Slack session is also read in its thread.
                 adapter_for(&key.platform)
                     .filter(|messenger| messenger.shows_dashboard_sessions())
-                    .map(|messenger| messenger.notice_session(&key.channel_id, key.thread_id.clone()))
+                    .map(|messenger| {
+                        messenger.notice_session(&key.channel_id, key.thread_id.clone())
+                    })
             }
             Spot::App => {
                 app = Some(app_transcript::store_reopened(&mut tx, &text).await?);

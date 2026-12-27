@@ -5,6 +5,8 @@ mod autonomy_delivery_tests;
 #[path = "policy_delivery/chat_gate_delivery_tests.rs"]
 mod chat_gate_delivery_tests;
 mod common;
+#[path = "policy_delivery/config_messenger_tests.rs"]
+mod config_messenger_tests;
 #[path = "policy_delivery/inbox_sources_delivery_tests.rs"]
 mod inbox_sources_delivery_tests;
 #[path = "policy_delivery/judge_delivery_tests.rs"]
@@ -37,5 +39,3 @@ mod report_rules_tests;
 mod spend_guard_tests;
 #[path = "policy_delivery/usage_tests.rs"]
 mod usage_tests;
-#[path = "policy_delivery/config_messenger_tests.rs"]
-mod config_messenger_tests;

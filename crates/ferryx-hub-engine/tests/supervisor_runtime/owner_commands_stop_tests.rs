@@ -141,7 +141,9 @@ async fn exchange(standby: &SqlitePool, holder: &SqlitePool) -> bool {
 async fn told<const N: usize>(pools: [&SqlitePool; N]) -> usize {
     let mut lines = 0;
     for pool in pools {
-        let waiting = ferryx_hub_engine::spend_guard::waiting_notices(pool).await.unwrap();
+        let waiting = ferryx_hub_engine::spend_guard::waiting_notices(pool)
+            .await
+            .unwrap();
         lines += waiting.len();
     }
     lines

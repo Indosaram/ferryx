@@ -555,8 +555,7 @@ async fn posted_chunk_with_lost_bookkeeping_is_not_reposted() {
 #[tokio::test]
 async fn a_sender_that_died_mid_post_leaves_the_row_uncertain() {
     let pool = ferryx_hub_engine::storage::memory().await.unwrap();
-    let key =
-        SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+    let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
     let id = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, 'slack', 'notice', ?)")
         .bind(&key).bind(now_rfc3339()).execute(&pool).await.unwrap().last_insert_rowid();
     let expired = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();

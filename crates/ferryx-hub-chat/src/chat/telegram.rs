@@ -3892,11 +3892,13 @@ pub mod stub_tests {
         /// The app's own open question is neither answered nor closed by any of it.
         #[tokio::test]
         async fn a_telegram_project_and_its_host_are_picked_by_number_in_that_chat_only() {
+            use crate::chat::submitting_engine::Submitting;
             use crate::supervisor::app_work::{
                 app_scope, AppTurnGuard, AppWorkTools, SupervisorChatWorkTools,
             };
-            use crate::chat::submitting_engine::Submitting;
-            use crate::supervisor::system_work::tests::{goal_targets, open_questions, store_chat_reply, two_host_pool};
+            use crate::supervisor::system_work::tests::{
+                goal_targets, open_questions, store_chat_reply, two_host_pool,
+            };
             use crate::supervisor::transcript::{append, Role};
             let pool = two_host_pool().await;
             let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();

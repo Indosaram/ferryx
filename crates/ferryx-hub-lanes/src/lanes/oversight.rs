@@ -20,15 +20,16 @@ use serde::Serialize;
 mod held;
 mod store;
 mod tick;
+
+#[cfg(test)]
+mod tests;
 pub use store::{
-    ensure_run_in, note_report_in, record_usage, record_usage_total, start_run, status,
-    totals, Row,
+    ensure_run_in, note_report_in, record_usage, record_usage_total, start_run, status, totals, Row,
 };
 pub use tick::{
     serve, FleetLaneStates, LaneReading, LaneRef, LaneStates, Oversight, OversightEffects,
     PaneEffects,
 };
-
 
 pub const MINUTE_MS: i64 = 60_000;
 /// Quiet minutes of the first and second reminder.
@@ -45,7 +46,7 @@ pub const STALL_EVENT: &str = "lane_stall";
 pub const OBSTACLE_EVENT: &str = "lane_obstacle";
 pub const STUCK_EVENT: &str = "lane_stuck";
 /// Who a lane held at its ceiling is held by.
-const CEILING_HOLD: &str = "oversight:ceiling";
+pub const CEILING_HOLD: &str = "oversight:ceiling";
 
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 

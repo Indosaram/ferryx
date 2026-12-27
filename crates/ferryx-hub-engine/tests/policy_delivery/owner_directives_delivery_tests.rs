@@ -23,28 +23,6 @@ INSTRUCTION: 새벽에는 알림을 보내지 마세요 (2026-10-25 slack)\n\
 INSTRUCTION: Never handle credit card details directly.\n";
 
 #[tokio::test]
-async fn judge_delivery_sees_directives_after_long_report() {
-    let directive = "2026-10-30 boundary: UNIQUE_DIRECTIVE_NEVER_PAGE_AT_NIGHT";
-    let projection = Projection {
-        hash: "h".to_owned(),
-        body: format!("{FENCE_OPEN}\n- {directive}\n{FENCE_CLOSE}\n"),
-        superseded: Vec::new(),
-    };
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let recorder = seen.clone();
-    let judge = Judge::scripted(move |_, state, _| {
-        *recorder.lock().unwrap() = state.to_owned();
-        "none".to_owned()
-    });
-    let judgment = judge_delivery(&judge, &projection, &"r".repeat(10_000)).await;
-    assert_eq!(judgment.verdict, DeliveryVerdict::None);
-    assert!(seen
-        .lock()
-        .unwrap()
-        .contains("UNIQUE_DIRECTIVE_NEVER_PAGE_AT_NIGHT"));
-}
-
-#[tokio::test]
 async fn cron_prompt_contains_projection() {
     let pool = ferryx_hub_engine::storage::memory().await.unwrap();
     let (active, superseded) = supersede(parse_all(AGREEMENTS, BOUNDARIES, HUMAN), &same_scope);

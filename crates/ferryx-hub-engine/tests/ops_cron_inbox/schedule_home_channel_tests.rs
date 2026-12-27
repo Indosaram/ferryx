@@ -1,15 +1,15 @@
-use ferryx_hub_engine::schedule::*;
+use chrono::{DateTime, TimeDelta, Utc};
 use ferryx_hub_engine::chat::adapter::{adapter_for, adapters, imported_home};
+use ferryx_hub_engine::error::{HubError, Result};
+use ferryx_hub_engine::schedule::*;
+use ferryx_hub_engine::storage::now_rfc3339;
 use ferryx_hub_engine::storage::WriteTx;
+use serde_json::Value;
+use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
-use chrono::{DateTime, TimeDelta, Utc};
-use serde_json::Value;
-use sqlx::SqlitePool;
-use ferryx_hub_engine::error::{HubError, Result};
-use ferryx_hub_engine::storage::now_rfc3339;
 
 #[test]
 fn leases_retries_and_slack_threads_follow_the_gateway() {
@@ -111,11 +111,10 @@ async fn a_due_job_delivers_and_the_third_failure_opens_a_lane() {
         deliveries[0].targets[0].thread_id.as_deref(),
         Some("1700.1")
     );
-    let kind: String =
-        sqlx::query_scalar("SELECT kind FROM cron_problems WHERE job_id = 'broken'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let kind: String = sqlx::query_scalar("SELECT kind FROM cron_problems WHERE job_id = 'broken'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(kind, "failed");
     // The remediator (cron_remediate) triages the queued problem; the scheduler opens
     // no lane on its own any more.
@@ -249,14 +248,14 @@ async fn a_new_cron_failure_is_logged_and_posted_only_to_a_stored_home_channel()
         .await
         .unwrap();
     }
-    let queued: Vec<(String, String)> =
-        sqlx::query_as("SELECT session_key, text FROM chat_outbox")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+    let queued: Vec<(String, String)> = sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
     assert_eq!(queued.len(), 1, "{queued:?}");
     assert!(queued[0].1.contains("오류: socket refused"), "{queued:?}");
-    let session = ferryx_hub_engine::chat::session::SessionKey::from_storage_key(&queued[0].0).unwrap();
+    let session =
+        ferryx_hub_engine::chat::session::SessionKey::from_storage_key(&queued[0].0).unwrap();
     assert_eq!(session.channel_id, "CHOME");
 }
 

@@ -1,13 +1,6 @@
-use ferryx_hub_engine::cron_remediate::*;
-use std::sync::Mutex;
-use ferryx_hub_engine::storage::WriteTx;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sqlx::SqlitePool;
 use ferryx_hub_engine::cron_exec::EnvironmentFault;
+use ferryx_hub_engine::cron_remediate::*;
 use ferryx_hub_engine::error::{HubError, Result};
 use ferryx_hub_engine::judge::{Judge, Purpose};
 use ferryx_hub_engine::lanes::dispatch::sibling_claim_busy;
@@ -15,6 +8,13 @@ use ferryx_hub_engine::lanes::signals::SignalResult;
 use ferryx_hub_engine::locale::text;
 use ferryx_hub_engine::schedule::{publishing, RunReceipt};
 use ferryx_hub_engine::storage::now_rfc3339;
+use ferryx_hub_engine::storage::WriteTx;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 
 async fn status(pool: &SqlitePool, id: i64) -> (String, Detail) {
     let p = problem(pool, id).await.unwrap().unwrap();
@@ -40,7 +40,15 @@ fn git_job_checkout(remote: bool) -> PathBuf {
     git_in(&dir, &["add", "jobs/run.sh"]);
     git_in(&dir, &["commit", "-q", "-m", "job"]);
     if remote {
-        git_in(&dir, &["remote", "add", "origin", "https://example.invalid/jobs.git"]);
+        git_in(
+            &dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/jobs.git",
+            ],
+        );
         git_in(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
     dir
@@ -69,7 +77,10 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     let checkout = git_job_checkout(remote);
     let cwd = checkout.join("jobs");
     let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
-    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
+    quiet_hub(&pool, &checkout)
+        .on_problem(id, "meta")
+        .await
+        .unwrap();
     let (goal_id, lane_key, _, _) = the_goal(&pool).await;
     // The test has no ferryx-cli: the verifier stands in as the job's own script run live
     // (`sh -c` names no script to pin), and its run-now's record is written below.
@@ -85,7 +96,8 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
                     "screen": {"revision": "r1", "text": "fixed run.sh"}}
     });
     ferryx_hub_engine::supervisor::dispatcher::Dispatcher::new(
-        pool.clone(), ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new("pane-cron")),
         LOCAL_HOST_ID,
@@ -97,11 +109,18 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(lane_cwd, cwd.to_string_lossy(), "the worker runs in the live checkout");
+    assert_eq!(
+        lane_cwd,
+        cwd.to_string_lossy(),
+        "the worker runs in the live checkout"
+    );
 
     std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
     // The worker files its typed final report, then its run settles.
-    let reporter = ferryx_hub_engine::lanes::evidence::Reporter { host_id: LOCAL_HOST_ID.into(), session_id: "pane-cron".into() };
+    let reporter = ferryx_hub_engine::lanes::evidence::Reporter {
+        host_id: LOCAL_HOST_ID.into(),
+        session_id: "pane-cron".into(),
+    };
     let report = ferryx_hub_engine::lanes::evidence::ReportInput {
         lane_key: &lane_key,
         kind: ferryx_hub_engine::lanes::evidence::ReportKind::Finished,
@@ -109,45 +128,107 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         files: &[],
         receipts: &[],
     };
-    ferryx_hub_engine::lanes::evidence::report(&pool, &reporter, &ferryx_hub_engine::lanes::evidence::GitRemote, &report, chrono::Utc::now().timestamp_millis())
-        .await
-        .unwrap();
-    let settled = ferryx_hub_engine::supervisor::receipts::record_pty_settle(&pool, &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(), LOCAL_HOST_ID, "pane-cron", RecordingControl::EPOCH, 1_000)
-        .await
-        .unwrap();
-    assert!(matches!(settled, ferryx_hub_engine::supervisor::receipts::PtySettle::Settled(_)), "{settled:?}");
-    let bundle = ferryx_hub_engine::goals::evidence::collect_for_run(&pool, control.as_ref(), &lane_key, None, None, &[])
-        .await
-        .unwrap();
-    let edit = bundle.get("git:dirty").unwrap_or_else(|| panic!("{bundle:?}"));
+    ferryx_hub_engine::lanes::evidence::report(
+        &pool,
+        &reporter,
+        &ferryx_hub_engine::lanes::evidence::GitRemote,
+        &report,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap();
+    let settled = ferryx_hub_engine::supervisor::receipts::record_pty_settle(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        LOCAL_HOST_ID,
+        "pane-cron",
+        RecordingControl::EPOCH,
+        1_000,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            settled,
+            ferryx_hub_engine::supervisor::receipts::PtySettle::Settled(_)
+        ),
+        "{settled:?}"
+    );
+    let bundle = ferryx_hub_engine::goals::evidence::collect_for_run(
+        &pool,
+        control.as_ref(),
+        &lane_key,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let edit = bundle
+        .get("git:dirty")
+        .unwrap_or_else(|| panic!("{bundle:?}"));
     assert_eq!(edit.passed, None, "{edit:?}");
     assert!(edit.detail.contains("jobs/run.sh"), "{edit:?}");
 
     // The verifier's run-now succeeded, then a scheduled run did: the verified fix is not
     // cancelled as a recovery.
-    clean_run(&pool, "nightly-report", "v1", &format!("verifier:{goal_id}")).await;
-    clean_run(&pool, "nightly-report", "s1", ferryx_hub_engine::schedule::STARTED_BY_SCHEDULED).await;
-    assert_eq!(the_goal(&pool).await.2, "running", "a verified fix is not cancelled as a recovery");
+    clean_run(
+        &pool,
+        "nightly-report",
+        "v1",
+        &format!("verifier:{goal_id}"),
+    )
+    .await;
+    clean_run(
+        &pool,
+        "nightly-report",
+        "s1",
+        ferryx_hub_engine::schedule::STARTED_BY_SCHEDULED,
+    )
+    .await;
+    assert_eq!(
+        the_goal(&pool).await.2,
+        "running",
+        "a verified fix is not cancelled as a recovery"
+    );
 
     let model = Arc::new(ScriptedTurns(Mutex::new(vec![
         r#"{"gaps":[],"decision":{"decision":"complete"}}"#,
         r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#,
     ])));
     let judge = Arc::new(Judge::bare().with_pool(pool.clone()).with_fallback(model));
-    let driver = CompletionDriver::new(pool.clone(), ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(), judge, control.clone(), LOCAL_HOST_ID);
+    let driver = CompletionDriver::new(
+        pool.clone(),
+        ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        judge,
+        control.clone(),
+        LOCAL_HOST_ID,
+    );
     // The settle's wake moves the goal to verifying and grades it, as the daemon does.
-    let tick = ferryx_hub_engine::supervisor::wakes::WakeScheduler::new(pool.clone(), ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(CompletionHandler::new(pool.clone(), driver)))
-        .tick(chrono::DateTime::parse_from_rfc3339("2026-10-27T12:00:00Z").unwrap().with_timezone(&chrono::Utc))
-        .await
-        .unwrap();
+    let tick = ferryx_hub_engine::supervisor::wakes::WakeScheduler::new(
+        pool.clone(),
+        ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        Arc::new(CompletionHandler::new(pool.clone(), driver)),
+    )
+    .tick(
+        chrono::DateTime::parse_from_rfc3339("2026-10-27T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .await
+    .unwrap();
     assert_eq!(tick.delivered.len(), 1, "{tick:?}");
     // The converged grading is a done claim; its window closes on the job's verified run.
     assert_eq!(the_goal(&pool).await.2, "verifying");
     let after = chrono::Utc::now()
         + chrono::Duration::seconds(ferryx_hub_engine::lanes::settle::OBJECTION_WINDOW_SECS + 1);
     let settled = ferryx_hub_engine::lanes::settle::settle_claim(
-        &pool, &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        ferryx_hub_engine::lanes::settle::SettleTarget { key: &lane_key, cwd: &lane_cwd },
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        ferryx_hub_engine::lanes::settle::SettleTarget {
+            key: &lane_key,
+            cwd: &lane_cwd,
+        },
         after,
     )
     .await
@@ -157,7 +238,11 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     assert_eq!(state, "completed", "{detail:?}");
     follow_goals(&pool).await.unwrap();
     assert_eq!(status(&pool, id).await.0, "fixed");
-    assert_eq!(std::fs::read_to_string(cwd.join("run.sh")).unwrap(), "exit 0\n", "the fix stays in place");
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("run.sh")).unwrap(),
+        "exit 0\n",
+        "the fix stays in place"
+    );
     let _ = std::fs::remove_dir_all(checkout);
 }
 
@@ -259,10 +344,22 @@ pub async fn clean_run(pool: &SqlitePool, job: &str, run: &str, by: &str) {
 
 fn git_in(root: &Path, args: &[&str]) {
     let output = ferryx_hub_engine::child_env::std_command("git")
-        .args(["-c", "user.name=qa", "-c", "user.email=qa@example.invalid", "-c", "commit.gpgsign=false", "-C"])
+        .args([
+            "-c",
+            "user.name=qa",
+            "-c",
+            "user.email=qa@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-C",
+        ])
         .arg(root)
         .args(args)
         .output()
         .unwrap();
-    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

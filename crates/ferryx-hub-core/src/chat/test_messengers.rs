@@ -4,9 +4,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::adapter::{
-    Abilities, ChannelAdapter, LengthUnit, PostedMessage, ScopeOwner, SlackSend,
-};
+use super::adapter::{Abilities, ChannelAdapter, LengthUnit, PostedMessage, ScopeOwner, SlackSend};
 use super::session::SessionKey;
 use crate::config::HubConfig;
 use crate::error::Result;

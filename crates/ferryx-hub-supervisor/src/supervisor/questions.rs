@@ -23,8 +23,8 @@
 //!   are one unit until the reply showing the next question is delivered: a turn cut off before
 //!   that takes the next question back and opens the answered one again ([`settle_turn`]).
 pub use super::turns::Reference;
-pub use crate::chat::posts::{asked_in, note_first_message, question_ids};
 pub use super::{require_answered_by, source_id};
+pub use crate::chat::posts::{asked_in, note_first_message, question_ids};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 

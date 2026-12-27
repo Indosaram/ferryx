@@ -1,10 +1,10 @@
-use ferryx_hub_engine::config::*;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use serde::Deserialize;
 use ferryx_hub_engine::chat::adapter::{adapter_for, adapters, default_home};
 use ferryx_hub_engine::chat::router::ProfileRoute;
+use ferryx_hub_engine::config::*;
 use ferryx_hub_engine::error::{HubError, Result};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 #[test]
 fn slack_home_channel_takes_the_first_id_and_a_blank_override_keeps_the_file() {
@@ -13,8 +13,7 @@ fn slack_home_channel_takes_the_first_id_and_a_blank_override_keeps_the_file() {
         Some("C0C9XG5FP8W")
     );
     assert_eq!(normalize_slack_home(" , ").as_deref(), None);
-    let parsed: HubConfig =
-        serde_json::from_str(r#"{"slackHomeChannel":" from-file "}"#).unwrap();
+    let parsed: HubConfig = serde_json::from_str(r#"{"slackHomeChannel":" from-file "}"#).unwrap();
     assert_eq!(parsed.setting("slackHomeChannel"), Some(" from-file "));
     let mut config = parsed;
     config.apply_env_overrides(|key| (key == "SLACK_HOME_CHANNEL").then(|| "  ".to_owned()));
@@ -113,8 +112,7 @@ fn the_telegram_token_reads_its_hub_secret_file_and_the_environment() {
         secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", |_| None, read, Some(&dir)).as_deref(),
         Some("123:from-file")
     );
-    let env =
-        |key: &str| (key == "FERRYX_HUB_TELEGRAM_TOKEN").then(|| " 123:from-env ".to_owned());
+    let env = |key: &str| (key == "FERRYX_HUB_TELEGRAM_TOKEN").then(|| " 123:from-env ".to_owned());
     assert_eq!(
         secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", env, read, Some(&dir)).as_deref(),
         Some("123:from-env")

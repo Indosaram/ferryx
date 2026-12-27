@@ -288,4 +288,3 @@ async fn held_lane_of(
     .fetch_optional(&mut *conn)
     .await?)
 }
-

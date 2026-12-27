@@ -5,10 +5,10 @@ use super::store::Row;
 use super::{AgentState, Backend, LaneRef};
 use crate::agent_control::LOCAL_HOST_ID;
 use crate::error::Result;
-use crate::supervisor::PAUSE_KEY_PREFIX;
 use crate::supervisor::panel_contract::SessionRef;
-use ferryx_hub_proto::supervisor::recovery::CARD_PREFIX;
+use crate::supervisor::PAUSE_KEY_PREFIX;
 use crate::supervisor::RUN_HELD;
+use ferryx_hub_proto::supervisor::recovery::CARD_PREFIX;
 
 /// Whether `lane`'s run is held by something other than its agent: a run's clocks go on only
 /// while its agent could work or its grading could run. It reads what each gate leaves behind when

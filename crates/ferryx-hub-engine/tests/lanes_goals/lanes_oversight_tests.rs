@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
-use ferryx_hub_engine::lanes::oversight::*;
 use ferryx_hub_engine::lanes::evidence::{
     self, Receipt, RemoteVerifier, ReportError, ReportInput, ReportKind, Reporter,
 };
+use ferryx_hub_engine::lanes::oversight::*;
 use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use ferryx_hub_engine::supervisor::panel_contract::HealthKind;
 
@@ -91,9 +91,14 @@ async fn goal_of_ledger(pool: &SqlitePool, run_state: &str) {
     let identity = ferryx_hub_engine::supervisor::ensure_identity(pool, "owner")
         .await
         .unwrap();
-    ferryx_hub_engine::supervisor::create_project(pool, &identity.supervisor_id, "repo", "git:repo")
-        .await
-        .unwrap();
+    ferryx_hub_engine::supervisor::create_project(
+        pool,
+        &identity.supervisor_id,
+        "repo",
+        "git:repo",
+    )
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES('ledger', 'now')")
         .execute(pool)
         .await
@@ -397,9 +402,14 @@ async fn a_quota_blocked_lane_is_silent_and_gets_exactly_one_lead_notice() {
     // The guard emits one notice when it first records the block; two more records are no-ops.
     for at in [1, 2, 3] {
         assert_eq!(
-            ferryx_hub_engine::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429 usage limit", at)
-                .await
-                .unwrap(),
+            ferryx_hub_engine::spend_guard::mark_quota_blocked(
+                &rig.pool,
+                "ledger",
+                "429 usage limit",
+                at
+            )
+            .await
+            .unwrap(),
             at == 1,
         );
     }
@@ -425,14 +435,21 @@ async fn a_quota_blocked_lane_is_silent_and_gets_exactly_one_lead_notice() {
 #[tokio::test]
 async fn a_lane_is_overseen_again_after_the_owners_resume() {
     let rig = rig(Backend::Claude, AgentState::Idle).await;
-    ferryx_hub_engine::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "Credit balance is too low", 1)
-        .await
-        .unwrap();
+    ferryx_hub_engine::spend_guard::mark_quota_blocked(
+        &rig.pool,
+        "ledger",
+        "Credit balance is too low",
+        1,
+    )
+    .await
+    .unwrap();
     rig.minutes(0, 60).await;
     assert!(rig.reminders().is_empty());
-    assert!(ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
+            .await
+            .unwrap()
+    );
     rig.minutes(61, 120).await;
     assert!(!rig.reminders().is_empty(), "an idle lane is nudged again");
     assert!(!rig.events(STALL_EVENT).await.is_empty());
@@ -470,9 +487,11 @@ async fn the_wait_for_a_quota_is_not_spent_time() {
             }
         );
         if by_resume {
-            assert!(ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
-                .await
-                .unwrap());
+            assert!(
+                ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
+                    .await
+                    .unwrap()
+            );
         } else {
             sqlx::query("UPDATE supervisor_goals SET run_state = 'running'")
                 .execute(&rig.pool)
@@ -490,15 +509,19 @@ async fn the_wait_for_a_quota_is_not_spent_time() {
         rig.minutes(336, 535).await;
         assert_eq!(rig.events(STALL_EVENT).await.len(), 1);
         assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
-        assert!(!ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-            .await
-            .unwrap());
+        assert!(
+            !ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+                .await
+                .unwrap()
+        );
         // The time it really had still ends at the ceiling.
         rig.minutes(536, 536).await;
         assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
-        assert!(ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-            .await
-            .unwrap());
+        assert!(
+            ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+                .await
+                .unwrap()
+        );
     }
 }
 
@@ -507,9 +530,14 @@ async fn the_wait_for_a_quota_is_not_spent_time() {
 async fn a_report_under_a_quota_block_keeps_the_clocks_stopped() {
     let rig = rig(Backend::Claude, AgentState::Idle).await;
     rig.minutes(0, 5).await;
-    ferryx_hub_engine::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429", T0 + 5 * MINUTE_MS)
-        .await
-        .unwrap();
+    ferryx_hub_engine::spend_guard::mark_quota_blocked(
+        &rig.pool,
+        "ledger",
+        "429",
+        T0 + 5 * MINUTE_MS,
+    )
+    .await
+    .unwrap();
     let mut conn = rig.pool.acquire().await.unwrap();
     note_report_in(
         &mut conn,
@@ -521,9 +549,11 @@ async fn a_report_under_a_quota_block_keeps_the_clocks_stopped() {
     .await
     .unwrap();
     drop(conn);
-    assert!(ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
+            .await
+            .unwrap()
+    );
     rig.minutes(301, 310).await;
     assert!(rig.reminders().is_empty());
     assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
@@ -539,9 +569,11 @@ async fn the_default_ceiling_holds_a_run_that_was_never_blocked() {
     rig.minutes(DEFAULT_WALL_MINUTES, DEFAULT_WALL_MINUTES)
         .await;
     assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
-    assert!(ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap()
+    );
 }
 
 /// What can hold a run while its agent and its grading do nothing.
@@ -597,17 +629,28 @@ impl Held {
                     .await
                     .unwrap();
             }
-            Self::PauseAll => ferryx_hub_engine::control::set_paused(&rig.pool, true).await.unwrap(),
+            Self::PauseAll => ferryx_hub_engine::control::set_paused(&rig.pool, true)
+                .await
+                .unwrap(),
             Self::GoalPause => {
-                ferryx_hub_engine::supervisor::ownership::set_paused(&rig.pool, &goal_id(rig).await, true)
-                    .await
-                    .unwrap();
+                ferryx_hub_engine::supervisor::ownership::set_paused(
+                    &rig.pool,
+                    &goal_id(rig).await,
+                    true,
+                )
+                .await
+                .unwrap();
             }
             Self::LanePause => {
                 let runtime = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
-                ferryx_hub_engine::lanes::pause::pause(&rig.pool, &runtime, "ledger", "session:lead")
-                    .await
-                    .unwrap();
+                ferryx_hub_engine::lanes::pause::pause(
+                    &rig.pool,
+                    &runtime,
+                    "ledger",
+                    "session:lead",
+                )
+                .await
+                .unwrap();
             }
             Self::Quota => {
                 let now = T0 + minute * MINUTE_MS;
@@ -621,7 +664,10 @@ impl Held {
                     .unwrap();
             }
             Self::Review => {
-                let why = format!("{}fenced", ferryx_hub_engine::supervisor::run_queue::RUN_HELD);
+                let why = format!(
+                    "{}fenced",
+                    ferryx_hub_engine::supervisor::run_queue::RUN_HELD
+                );
                 ferryx_hub_engine::lanes::guard::set_queued_reason(&rig.pool, "ledger", Some(&why))
                     .await
                     .unwrap();
@@ -694,15 +740,23 @@ impl Held {
         let run = |sql: &'static str| sqlx::query(sql).execute(&rig.pool);
         match self {
             Self::Stop | Self::Quota => {
-                assert!(ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
-                    .await
-                    .unwrap());
+                assert!(
+                    ferryx_hub_engine::supervisor::owner_commands::resume(&rig.pool)
+                        .await
+                        .unwrap()
+                );
             }
-            Self::PauseAll => ferryx_hub_engine::control::set_paused(&rig.pool, false).await.unwrap(),
+            Self::PauseAll => ferryx_hub_engine::control::set_paused(&rig.pool, false)
+                .await
+                .unwrap(),
             Self::GoalPause => {
-                ferryx_hub_engine::supervisor::ownership::set_paused(&rig.pool, &goal_id(rig).await, false)
-                    .await
-                    .unwrap();
+                ferryx_hub_engine::supervisor::ownership::set_paused(
+                    &rig.pool,
+                    &goal_id(rig).await,
+                    false,
+                )
+                .await
+                .unwrap();
             }
             Self::LanePause => {
                 assert!(ferryx_hub_engine::lanes::pause::resume(&rig.pool, "ledger")
@@ -866,9 +920,14 @@ async fn a_quota_blocked_lane_is_watched_while_its_goal_runs() {
     ] {
         let rig = rig(Backend::Claude, AgentState::Idle).await;
         goal_of_ledger(&rig.pool, run_state).await;
-        ferryx_hub_engine::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "Credit balance is too low", 1)
-            .await
-            .unwrap();
+        ferryx_hub_engine::spend_guard::mark_quota_blocked(
+            &rig.pool,
+            "ledger",
+            "Credit balance is too low",
+            1,
+        )
+        .await
+        .unwrap();
         rig.minutes(0, 40).await;
         assert_eq!(!rig.reminders().is_empty(), watched, "{run_state}");
         assert_eq!(
@@ -887,9 +946,11 @@ async fn an_observe_only_backend_gets_no_reminders() {
         assert!(rig.reminders().is_empty(), "{backend:?}");
         assert!(rig.events(STALL_EVENT).await.is_empty(), "{backend:?}");
         assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "{backend:?}");
-        assert!(!ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-            .await
-            .unwrap());
+        assert!(
+            !ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+                .await
+                .unwrap()
+        );
         let shown = status(&rig.pool, "ledger", T0 + 300 * MINUTE_MS)
             .await
             .unwrap()
@@ -915,13 +976,17 @@ async fn the_wall_ceiling_holds_the_lane() {
     .await
     .unwrap();
     rig.minutes(0, 29).await;
-    assert!(!ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-        .await
-        .unwrap());
+    assert!(
+        !ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap()
+    );
     rig.minutes(30, 30).await;
-    assert!(ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap()
+    );
     assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
     assert_eq!(
         *rig.effects.interrupts.lock().unwrap(),
@@ -932,9 +997,11 @@ async fn the_wall_ceiling_holds_the_lane() {
     rig.minutes(31, 120).await;
     assert!(rig.reminders().is_empty());
     assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
-    assert!(ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -988,9 +1055,11 @@ async fn an_unknown_cost_is_reported_unknown() {
     );
     assert_eq!(shown.cost_micros, CeilingView::Unknown { limit: 5_000_000 });
     rig.minutes(0, 5).await;
-    assert!(!ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
-        .await
-        .unwrap());
+    assert!(
+        !ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap()
+    );
 
     // Once a record leaves the cost out, a later known cost does not make the total known.
     record_usage(&rig.pool, "ledger", Some(10), Some(9_000_000), T0)
@@ -1074,28 +1143,6 @@ async fn steady_state_oversight_ticks_write_zero_wal_bytes_and_skip_empty_fleet_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn overdue_oversight_deadline_clamps_to_retry_floor_instead_of_minute_poll() {
-    use std::time::Duration;
-    assert_eq!(
-        super::tick::next_oversight_wait(Some(T0 - 5_000), T0),
-        Duration::from_millis(50),
-        "overdue deadline (at < now_ms) must retry in 50ms rather than sleeping 60s"
-    );
-    assert_eq!(
-        super::tick::next_oversight_wait(Some(T0), T0),
-        Duration::from_millis(50)
-    );
-    assert_eq!(
-        super::tick::next_oversight_wait(Some(T0 + 12_000), T0),
-        Duration::from_secs(12)
-    );
-    assert_eq!(
-        super::tick::next_oversight_wait(None, T0),
-        Duration::from_secs(60)
-    );
-}
-
 /// A paired-host lane is overseen like a local one, from the typed provider state its host
 /// forwards: reminders while idle, one stall alert, and the ceiling hold with a stop on that host.
 #[tokio::test]
@@ -1127,34 +1174,14 @@ async fn a_paired_host_lane_gets_reminders_alerts_and_holds_from_typed_state() {
     .await
     .unwrap();
     held.minutes(0, 30).await;
-    assert!(ferryx_hub_engine::supervisor::hold::lane_held(&held.pool, "ledger")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub_engine::supervisor::hold::lane_held(&held.pool, "ledger")
+            .await
+            .unwrap()
+    );
     assert_eq!(
         *held.effects.interrupts.lock().unwrap(),
         vec!["ledger".to_owned()]
-    );
-}
-
-/// Only a paired host pane's typed provider state is acted on; its screen never is, and a pane
-/// running no coding agent is not a paired lane backend.
-#[test]
-fn a_paired_host_pane_is_typed_only_from_provider_events() {
-    let typed = serde_json::json!({"agent": "claude", "state": "idle", "stateSource": "provider", "eventSequence": 4});
-    let reading = super::tick::reading_of(&typed, "far", "pane-9");
-    assert_eq!(
-        (reading.backend, reading.source),
-        (Backend::PairedHost, StateSource::TypedEvent)
-    );
-    let screen = serde_json::json!({"agent": "claude", "state": "idle", "stateSource": "screen"});
-    assert_eq!(
-        super::tick::reading_of(&screen, "far", "pane-9").source,
-        StateSource::Screen
-    );
-    let shell = serde_json::json!({"agent": "bash", "state": "idle", "stateSource": "provider", "eventSequence": 1});
-    assert_eq!(
-        super::tick::reading_of(&shell, "far", "pane-9").backend,
-        Backend::Unknown
     );
 }
 
@@ -1212,63 +1239,4 @@ async fn the_ceiling_does_not_end_a_run_that_recovery_is_retrying() {
         assert!(lane_held().await.unwrap(), "{session}");
         assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1, "{session}");
     }
-}
-
-/// A pane's own usage limit or outage is read from its fleet entry. It holds the pane whatever
-/// state is listed, until the reset or for a bounded time when none is named.
-#[test]
-fn a_pane_reading_carries_its_provider_fault() {
-    let read = |state: &str, health: serde_json::Value| {
-        let pane = serde_json::json!({
-            "agent": "codex", "state": state, "stateSource": "provider", "eventSequence": 4,
-            "health": health, "faultAtMs": T0,
-        });
-        super::tick::reading_of(&pane, "local", "pane-9")
-    };
-    let limit = serde_json::json!({"type": "quota", "resetAtMs": T0});
-    let unnamed = serde_json::json!({"type": "quota", "resetAtMs": null});
-    let outage = serde_json::json!({"type": "upstreamError", "status": 529});
-    let healthy = serde_json::json!({"type": "healthy"});
-    let bound = T0 + 360 * MINUTE_MS;
-    for state in ["idle", "working"] {
-        assert!(read(state, limit.clone()).waits_for_provider(T0 - 1));
-        assert!(!read(state, limit.clone()).waits_for_provider(T0));
-        for fault in [&unnamed, &outage] {
-            assert!(read(state, fault.clone()).waits_for_provider(bound - 1));
-            assert!(!read(state, fault.clone()).waits_for_provider(bound));
-        }
-        assert!(!read(state, healthy.clone()).waits_for_provider(T0));
-    }
-}
-
-/// The stuck rule's fingerprint of a paired-host worktree is read with git on that host; an
-/// unreachable host gives none, which is never stuck.
-#[tokio::test]
-async fn a_paired_host_worktree_fingerprint_is_read_on_its_host() {
-    use ferryx_hub_engine::paired_lane::{fake::FakeHost, scoped};
-    let host = Arc::new(FakeHost::default());
-    host.answer("git rev-parse HEAD", 0, "abc\n");
-    host.answer("git status --porcelain=v1 -z --untracked-files=all", 0, "");
-    let first = scoped(
-        host.clone(),
-        super::tick::remote_fingerprint("far", "/srv/tree"),
-    )
-    .await;
-    assert!(first.is_some());
-    host.answer(
-        "git status --porcelain=v1 -z --untracked-files=all",
-        0,
-        " M a.rs\0",
-    );
-    let changed = scoped(
-        host.clone(),
-        super::tick::remote_fingerprint("far", "/srv/tree"),
-    )
-    .await;
-    assert!(changed.is_some() && changed != first);
-    host.set_offline("far", Some("relay down"));
-    assert_eq!(
-        scoped(host, super::tick::remote_fingerprint("far", "/srv/tree")).await,
-        None
-    );
 }

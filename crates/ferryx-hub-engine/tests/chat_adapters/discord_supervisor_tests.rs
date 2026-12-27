@@ -17,11 +17,13 @@ use ferryx_hub_engine::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVER
 use ferryx_hub_engine::chat::router::Inbound;
 use ferryx_hub_engine::chat::router::{Outbound, ProfileRouter};
 use ferryx_hub_engine::chat::session::SessionKey;
+use ferryx_hub_engine::chat::submitting_engine::Submitting;
 use ferryx_hub_engine::supervisor::obligations::OwnerLanguage;
 use ferryx_hub_engine::supervisor::obligations::{run_again, take_due};
 use ferryx_hub_engine::supervisor::scope::ConversationScope;
-use ferryx_hub_engine::chat::submitting_engine::Submitting;
-use ferryx_hub_engine::supervisor::system_work::tests::{goal_targets, open_questions, owner_pool, two_host_pool, OWNER};
+use ferryx_hub_engine::supervisor::system_work::tests::{
+    goal_targets, open_questions, owner_pool, two_host_pool, OWNER,
+};
 
 const OWNER_ID: &str = "4242";
 const META: &str = "meta-pane";

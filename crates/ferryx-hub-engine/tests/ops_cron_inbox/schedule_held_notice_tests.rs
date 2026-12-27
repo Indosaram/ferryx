@@ -1,8 +1,6 @@
 //! A waiting one-time job, told through the policy crate's notices.
 use chrono::{TimeDelta, Utc};
-use ferryx_hub_engine::schedule::{
-    claim_due_as, finish_run, held_once_jobs, SKIPPED_ONCE_RETRY,
-};
+use ferryx_hub_engine::schedule::{claim_due_as, finish_run, held_once_jobs, SKIPPED_ONCE_RETRY};
 
 /// Each computer runs its own jobs, also a standby, whose waits nobody else sees: it hands over
 /// one event a day. Whichever computer holds the bot in between, the owner reads it once.
@@ -18,7 +16,10 @@ async fn a_one_time_job_held_on_a_standby_is_told_once() {
         .execute(&pool)
         .await
         .unwrap();
-        let held = format!("{}limit", ferryx_hub_engine::supervisor::restricted::JOB_HELD);
+        let held = format!(
+            "{}limit",
+            ferryx_hub_engine::supervisor::restricted::JOB_HELD
+        );
         let pinning = ferryx_hub_engine::cron_pin::Pinning::default();
         let hold = async |holder: bool, tries: i32| {
             let at = Utc::now() + SKIPPED_ONCE_RETRY * tries + TimeDelta::minutes(tries.into());

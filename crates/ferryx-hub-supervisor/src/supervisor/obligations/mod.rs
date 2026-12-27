@@ -31,12 +31,12 @@ use tokio::time::{sleep_until, Instant};
 use super::transcript::HOLDING_PREFIX;
 
 mod lifecycle;
-#[cfg(any(test, feature = "test-support"))]
-#[cfg(any(test, feature = "test-support"))]
-pub use lifecycle::{by_conversation, carry_out_commands, settle_cut_off, take_due_commands};
 pub use lifecycle::run_again;
 pub use lifecycle::show_reopened;
 pub(super) use lifecycle::started_line;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support"))]
+pub use lifecycle::{by_conversation, carry_out_commands, settle_cut_off, take_due_commands};
 pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
 
 const HOLDING_AFTER_SECS: i64 = 60;

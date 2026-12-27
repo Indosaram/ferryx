@@ -399,10 +399,7 @@ pub async fn admit_in_tx(
         require_answered_by(
             tx,
             question_id,
-            &source_id(
-                request.source_adapter,
-                &request.source_message_id,
-            ),
+            &source_id(request.source_adapter, &request.source_message_id),
         )
         .await?;
     }

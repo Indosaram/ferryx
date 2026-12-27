@@ -7,17 +7,19 @@ use std::time::Duration;
 use serde_json::json;
 use sqlx::SqlitePool;
 
-use ferryx_hub_engine::chat::owner_turn::*;
 use ferryx_hub_engine::chat::adapter::adapter_for;
+use ferryx_hub_engine::chat::owner_turn::*;
 use ferryx_hub_engine::chat::posts;
+use ferryx_hub_engine::chat::submitting_engine::Submitting;
 use ferryx_hub_engine::supervisor::app_work::{OwnerChannel, TurnOrigin};
 use ferryx_hub_engine::supervisor::bind_project_host;
 use ferryx_hub_engine::supervisor::obligations::{
     self, take_due, Obligation, ObligationNotifier as _, OwnerChatNotifier, Resume,
 };
+use ferryx_hub_engine::supervisor::system_work::tests::{
+    goal_targets, open_questions, two_host_pool,
+};
 use ferryx_hub_engine::supervisor::{owner_commands, questions};
-use ferryx_hub_engine::chat::submitting_engine::Submitting;
-use ferryx_hub_engine::supervisor::system_work::tests::{goal_targets, open_questions, two_host_pool};
 
 /// The owner's direct chat of one messenger, answered by [`Submitting`].
 struct Chat {

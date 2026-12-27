@@ -5,8 +5,8 @@
 //! a command counts, and callers pass only the owner's own words (never forwarded, webhook or
 //! agent text).
 
-pub use crate::runtime_signals::{announce_stop_change, stop_changes};
 pub use crate::control_state::supervisor_stopped as is_stopped;
+pub use crate::runtime_signals::{announce_stop_change, stop_changes};
 use std::sync::Arc;
 
 use chrono::Utc;
