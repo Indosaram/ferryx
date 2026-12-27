@@ -19,26 +19,60 @@ diag() {
 }
 trap 'diag TERM; exit 143' TERM
 
-# Classify BF_CMD so lightweight jobs (ui, policy, fmt, pure-Rust ferryx-hub) skip heavy
-# Linux GUI/media apt installs, Zig/Ghostty prefetch, and 18 GB swap provisioning.
-bf_mode=full
-case "${BF_CMD:-}" in
-  *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*|*cargo-test-run.sh*|*test-fleet/shard.mjs*|*gridFrameSeam*)
-    # Single-crate pure-Rust ferryx-hub needs only clang+mold+nextest+bun (no WebKit/PipeWire/FFmpeg/Zig).
-    case "${BF_CMD:-}" in
-      *"crates/ferryx-hub/Cargo.toml"*)
-        case "${BF_CMD:-}" in
-          *"src-tauri"*|*"crates/ferryx-rd"*|*"crates/ferryx-native"*|*"crates/ferryx-daemon"*|*"crates/ferryx-terminal"*|*"crates/ferryx-cli"*|*"crates/ferryx-browser"*|*"crates/ferryx-ssh"*|*fleet_job*)
-            bf_mode=full ;;
-          *)
-            bf_mode=pure-rust ;;
-        esac ;;
-    esac ;;
-  *"cargo fmt"*)
-    bf_mode=fmt ;;
-  *)
-    bf_mode=js ;;
-esac
+# Classify BF_CMD so lightweight jobs (js, fmt, pure-rust crates, vt-rust crates) skip heavy
+# Linux GUI/media apt installs, WebKit/PipeWire/FFmpeg, and 18 GB swap provisioning.
+classify_crate_mode() {
+  case "$1" in
+    browser-engine-protocol|ferryx-account|ferryx-agent-control-proto|ferryx-agent-detect|\
+    ferryx-attach-core|ferryx-browser|ferryx-browser-import|ferryx-calendar|ferryx-core|\
+    ferryx-daemon-protocol|ferryx-foundation|ferryx-hub|ferryx-hub-agent|ferryx-hub-checkpoint|\
+    ferryx-hub-core|ferryx-hub-engine|ferryx-hub-http|ferryx-hub-proto|ferryx-hub-sync|\
+    ferryx-hub-voice|ferryx-mail|ferryx-mail-core|ferryx-mail-proto|ferryx-mcp-server|\
+    ferryx-notify|ferryx-paired-host|ferryx-power|ferryx-ptykeeper|ferryx-relay|\
+    ferryx-remote-chat|ferryx-remote-core|ferryx-remote-push|ferryx-terminal-types|\
+    ferryx-theme|fxsh|session-core)
+      echo pure-rust ;;
+    ferryx-agent-accounts|ferryx-agent-control|ferryx-browser-host|ferryx-cloud-host|\
+    ferryx-daemon-client|ferryx-dag|ferryx-file-preview|ferryx-native-vt|\
+    ferryx-paired-host-runtime|ferryx-reference-chat|ferryx-remote-direct|\
+    ferryx-remote-relay-client|ferryx-remote-ssh-server|ferryx-scope|ferryx-session|\
+    ferryx-terminal-runtime|ferryx-vault|ferryx-worktree)
+      echo vt-rust ;;
+    *)
+      echo full ;;
+  esac
+}
+
+bf_mode="${BF_MODE:-auto}"
+if [ "$bf_mode" = auto ] || [ -z "$bf_mode" ]; then
+  bf_mode=full
+  case "${BF_CMD:-}" in
+    *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*|*cargo-test-run.sh*|*test-fleet/shard.mjs*|*gridFrameSeam*)
+      case "${BF_CMD:-}" in
+        *"src-tauri"*|*test-fleet/shard.mjs*|*gridFrameSeam*|*voice-processing*|*"--workspace"*)
+          bf_mode=full ;;
+        *"crates/"*"/Cargo.toml"*)
+          manifests=$(printf '%s\n' "${BF_CMD:-}" | grep -oE 'crates/[A-Za-z0-9._-]+/Cargo\.toml' | sort -u || true)
+          if [ -n "$manifests" ]; then
+            bf_mode=pure-rust
+            for _m in $manifests; do
+              _c=${_m#crates/}; _c=${_c%/Cargo.toml}
+              _cm=$(classify_crate_mode "$_c")
+              if [ "$_cm" = full ]; then
+                bf_mode=full
+                break
+              elif [ "$_cm" = vt-rust ]; then
+                bf_mode=vt-rust
+              fi
+            done
+          fi ;;
+      esac ;;
+    *"cargo fmt"*)
+      bf_mode=fmt ;;
+    *)
+      bf_mode=js ;;
+  esac
+fi
 
 if [ "$bf_mode" = full ] && [ -n "${GITHUB_ACTIONS:-}" ] && [ "$(os)" = linux ] && ! swapon --show 2>/dev/null | grep -q /bf-swap; then
   # Hosted runners leave ~14 GB free on / and the ferryx test target outgrows it, and the
@@ -65,7 +99,7 @@ if [ "$bf_mode" = js ]; then
 elif [ "$bf_mode" = fmt ]; then
   need_tools curl git
   ensure_rustup
-elif [ "$bf_mode" = pure-rust ]; then
+elif [ "$bf_mode" = pure-rust ] || [ "$bf_mode" = vt-rust ]; then
   if [ "$(os)" = windows ]; then
     need_tools curl git
   else
@@ -83,6 +117,17 @@ elif [ "$bf_mode" = pure-rust ]; then
   ensure_bun
   ensure_fast_linux_linker
   ensure_nextest
+  if [ "$(os)" = linux ]; then
+    command -v cmake >/dev/null 2>&1 || apt_install cmake
+  fi
+  if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
+    export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
+  fi
+  if [ "$bf_mode" = vt-rust ]; then
+    ensure_zig 0.17.0
+    [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
+    bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
+  fi
 else
   if [ "$(os)" = windows ]; then
     need_tools curl git

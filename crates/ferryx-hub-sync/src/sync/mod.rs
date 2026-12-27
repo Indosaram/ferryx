@@ -162,16 +162,7 @@ impl MemoryStore {
 
     /// A store that lives only as long as the value (tests).
     pub async fn in_memory() -> Result<Self> {
-        let options: SqliteConnectOptions = "sqlite::memory:".parse()?;
-        // One connection that never retires: each connection would be its own database.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .min_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(options)
-            .await?;
-        migrate_store(&pool).await?;
+        let pool = crate::storage::memory_from_template("hub-memory", memory_migrator()).await?;
         Ok(Self { pool })
     }
 
@@ -292,9 +283,15 @@ impl MemoryExchangeResponse {
     }
 }
 
+static MEMORY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./memory_migrations");
+
+fn memory_migrator() -> &'static sqlx::migrate::Migrator {
+    &MEMORY_MIGRATOR
+}
+
 async fn migrate_store(pool: &SqlitePool) -> Result<()> {
     // Embedded at build time; a set apart from the hub's, so the two never share a version table.
-    sqlx::migrate!("./memory_migrations").run(pool).await?;
+    memory_migrator().run(pool).await?;
     Ok(())
 }
 

@@ -101,7 +101,41 @@ export const KNOWN_FAILURES = [
 
 const knownFailure = (known, os, test, machine) => known.find(k => k.test === test && k.os === os && String(machine).startsWith(k.machine ?? ""));
 
-export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4, hubShards = 4 }) {
+export const PURE_RUST_CRATES = new Set([
+  "browser-engine-protocol", "ferryx-account", "ferryx-agent-control-proto", "ferryx-agent-detect",
+  "ferryx-attach-core", "ferryx-browser", "ferryx-browser-import", "ferryx-calendar", "ferryx-core",
+  "ferryx-daemon-protocol", "ferryx-foundation", "ferryx-hub", "ferryx-hub-agent",
+  "ferryx-hub-checkpoint", "ferryx-hub-core", "ferryx-hub-engine", "ferryx-hub-http",
+  "ferryx-hub-proto", "ferryx-hub-sync", "ferryx-hub-voice", "ferryx-mail", "ferryx-mail-core",
+  "ferryx-mail-proto", "ferryx-mcp-server", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
+  "ferryx-ptykeeper", "ferryx-relay", "ferryx-remote-chat", "ferryx-remote-core",
+  "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "session-core",
+]);
+
+export const VT_RUST_CRATES = new Set([
+  "ferryx-agent-accounts", "ferryx-agent-control", "ferryx-browser-host", "ferryx-cloud-host",
+  "ferryx-daemon-client", "ferryx-dag", "ferryx-file-preview", "ferryx-native-vt",
+  "ferryx-paired-host-runtime", "ferryx-reference-chat", "ferryx-remote-direct",
+  "ferryx-remote-relay-client", "ferryx-remote-ssh-server", "ferryx-scope", "ferryx-session",
+  "ferryx-terminal-runtime", "ferryx-vault", "ferryx-worktree",
+]);
+
+// Runner setup tier for a command job (mirrors scripts/farm-test/ferryx-test.sh):
+// pure-rust skips WebKit/FFmpeg/PipeWire/Zig/swap/submodules (~8s setup);
+// vt-rust skips WebKit/FFmpeg/PipeWire/swap (~15s setup with cached Zig).
+export function jobMode(job) {
+  if (!job) return "full";
+  if (job.group === "ui" || job.group === "policy") return "js";
+  if (job.group === "fmt") return "fmt";
+  if (job.group === "crates") {
+    const base = job.id.replace(/-\d+$/, "");
+    if (PURE_RUST_CRATES.has(base)) return "pure-rust";
+    if (VT_RUST_CRATES.has(base)) return "vt-rust";
+  }
+  return "full";
+}
+
+export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4, hubShards = 4, daemonShards = 2 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
   const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
   const uiTests = Array.from({ length: uiShards }, (_, i) => command(`ui-test-${i}`, `bun run --cwd ui test -- --shard=${i + 1}/${uiShards}`, "ui"));
@@ -110,6 +144,11 @@ export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4
     if (name === "ferryx-hub-engine" && hubShards > 1) {
       return Array.from({ length: hubShards }, (_, i) =>
         command(`ferryx-hub-engine-${i}`, crateCommand(m, `--partition hash:${i + 1}/${hubShards}`), "crates"),
+      );
+    }
+    if (name === "ferryx-daemon" && daemonShards > 1) {
+      return Array.from({ length: daemonShards }, (_, i) =>
+        command(`ferryx-daemon-${i}`, crateCommand(m, `--partition hash:${i + 1}/${daemonShards}`), "crates"),
       );
     }
     return [command(name, crateCommand(m), "crates")];
@@ -145,11 +184,11 @@ export function select(jobs, only) {
 // into one run up to PACK_SECONDS; a job that has no figure yet counts as 300 s.
 export const SECONDS = {
   "ferryx-foundation": 21, "ferryx-remote-chat": 29, "ferryx-cloud-host": 44, "ferryx-vault": 171,
-  "ferryx-hub": 180,
-  "ferryx-hub-core": 90, "ferryx-hub-voice": 60, "ferryx-hub-sync": 60,
-  "ferryx-hub-engine": 320, "ferryx-hub-engine-0": 150, "ferryx-hub-engine-1": 150, "ferryx-hub-engine-2": 150, "ferryx-hub-engine-3": 150,
-  "ferryx-hub-checkpoint": 80, "ferryx-hub-agent": 140, "ferryx-hub-http": 120,
-  "ferryx-rd": 320, "ferryx-core": 18, "fmt": 18, "policy": 5,
+  "ferryx-hub": 110,
+  "ferryx-hub-core": 45, "ferryx-hub-voice": 25, "ferryx-hub-sync": 25,
+  "ferryx-hub-engine": 210, "ferryx-hub-engine-0": 90, "ferryx-hub-engine-1": 90, "ferryx-hub-engine-2": 90, "ferryx-hub-engine-3": 90,
+  "ferryx-hub-checkpoint": 45, "ferryx-hub-agent": 75, "ferryx-hub-http": 50,
+  "ferryx-rd": 320, "ferryx-core": 18, "fmt": 14, "policy": 10,
   "browser-engine-protocol": 9, "ferryx-agent-control-proto": 134, "ferryx-agent-detect": 32,
   "ferryx-attach-core": 18, "ferryx-browser": 114, "ferryx-browser-import": 55, "ferryx-calendar": 39,
   "ferryx-daemon-client": 360, "ferryx-daemon-protocol": 114, "ferryx-host": 231, "ferryx-mail": 224,
@@ -166,20 +205,22 @@ export const SECONDS = {
   "ferryx-desktop-notify": 95, "ferryx-reference-chat": 95, "ferryx-remote-push": 75,
   "ferryx-remote-rd-gateway": 110, "ferryx-remote-relay-client": 95, "ferryx-remote-direct": 110,
   "ferryx-remote-ssh-server": 120, "ferryx-remote-gateway": 220, "ferryx-hub-runtime": 240,
-  "ferryx-daemon": 300, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 240,
+  "ferryx-daemon": 300, "ferryx-daemon-0": 170, "ferryx-daemon-1": 170, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 240,
 };
 const PACK_SECONDS = 900;
 
-// The command jobs one runner takes at once. Retries, integration slices, and lightweight
-// non-Rust jobs (fmt, policy, ui-build, ui-test-*) run alone so shards fan out in parallel
-// and non-Rust jobs stay on the fast-boot path in farm-test.yml.
+// The command jobs one runner takes at once. Retries, integration slices, sharded crates, and
+// lightweight non-Rust jobs run alone so shards fan out in parallel and non-Rust jobs stay on the
+// fast-boot path in farm-test.yml. Packed crate jobs share the exact same runner setup mode
+// (`pure-rust`, `vt-rust`, or `full`) so a pure-Rust batch never pulls WebKit/FFmpeg/Zig/swap.
 function pack(queue, seconds) {
   const [head] = queue;
-  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-engine-");
+  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-engine-") || j.id.startsWith("ferryx-daemon-");
   if (!head || !seconds || alone(head)) return queue.slice(0, 1);
+  const headMode = jobMode(head);
   const cost = j => seconds[j.id] ?? 300;
   let total = cost(head);
-  return [head, ...queue.slice(1).filter(j => !alone(j) && total + cost(j) <= PACK_SECONDS && (total += cost(j)))];
+  return [head, ...queue.slice(1).filter(j => !alone(j) && jobMode(j) === headMode && total + cost(j) <= PACK_SECONDS && (total += cost(j)))];
 }
 
 // Deadlines a job may take: an integration slice compiles up to twice more than other commands, the
@@ -519,7 +560,8 @@ export async function onGha(batch, ctx, alive, signal) {
     ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${bundle} fleet.tgz`
     : batch.length > 1 ? `rc=0\n${packScript(batch, ctx.deadline)}` : job.cmd;
   const name = batch.length > 1 ? `${job.id}+${batch.length - 1}` : job.id;
-  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name }, alive, signal);
+  const mode = job.kind === "build" ? "full" : jobMode(job);
+  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name, mode }, alive, signal);
   const log = await runLog(ctx, id);
   writeFileSync(join(ctx.dir, `${job.id}-${id}.log`), log);
   const machine = `gha-${RUNNER[ctx.os]}#${id}`;
@@ -808,11 +850,11 @@ function report(table, dir) {
 
 const USAGE = `usage: fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...] [--gha 8] [--hosts 1]
   [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 24]
-  [--integration-jobs 8] [--ui-shards 4] [--hub-shards 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+  [--integration-jobs 8] [--ui-shards 4] [--hub-shards 4] [--daemon-shards 2] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
   fleet.mjs verdict RUN_DIR`;
 
 // The smallest value of each numeric option.
-const MINIMUM = { gha: 0, hosts: 0, xeno: 0, shards: 1, "integration-jobs": 1, "ui-shards": 1, "hub-shards": 1, batch: 1, "host-jobs": 1, "host-shards": 1, ttl: 60, deadline: 1, hedge: 1 };
+const MINIMUM = { gha: 0, hosts: 0, xeno: 0, shards: 1, "integration-jobs": 1, "ui-shards": 1, "hub-shards": 1, "daemon-shards": 1, batch: 1, "host-jobs": 1, "host-shards": 1, ttl: 60, deadline: 1, hedge: 1 };
 
 function badUsage(why) {
   console.error(`fleet: ${why}\n${USAGE}`);
@@ -834,7 +876,7 @@ async function main() {
     return Bun.write(args[1], res);
   }
   if (mode === "--help" || mode === "-h") return console.log(USAGE);
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 8, "ui-shards": 4, "hub-shards": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 8, "ui-shards": 4, "hub-shards": 4, "daemon-shards": 2, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
@@ -858,7 +900,7 @@ async function main() {
   const blobs = new Map();
   for (const f of (await sh(["git", "grep", "-lE", "#\\[(tokio::)?test", sha, "--", "crates"], false)).split("\n")) blobs.set(f.slice(sha.length + 1), "#[test]");
   const crates = testedCrates(tree, f => blobs.get(f) ?? "");
-  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"], uiShards: o["ui-shards"], hubShards: o["hub-shards"] }), o.only);
+  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"], uiShards: o["ui-shards"], hubShards: o["hub-shards"], daemonShards: o["daemon-shards"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });
   const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, deadline: o.deadline, workflowRef: o["workflow-ref"], seq: 0, boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };

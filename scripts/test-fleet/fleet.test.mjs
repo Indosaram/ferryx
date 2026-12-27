@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wa
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { cancelRuns, claim, dispatch, failedTests, hostScript, jobList, jobResults, KNOWN_FAILURES, onHost, packScript, SECONDS, select, shardResult, verdict } from "./fleet.mjs";
+import { cancelRuns, claim, dispatch, failedTests, hostScript, jobList, jobMode, jobResults, KNOWN_FAILURES, onHost, packScript, SECONDS, select, shardResult, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -64,6 +64,29 @@ test("ferryx-hub-engine shards fan out across runners with nextest --partition h
   const gha = { cls: "gha", name: "g1" };
   const picked = claim(gha, hubJobs, [gha], { seconds: SECONDS });
   expect(picked.map(j => j.id)).toEqual(["ferryx-hub-engine-0"]);
+});
+
+test("ferryx-daemon shards fan out across runners and pack isolates pure-rust from full crates", () => {
+  const mix = [
+    "crates/ferryx-hub-core/Cargo.toml",
+    "crates/ferryx-rd/Cargo.toml",
+    "crates/ferryx-account/Cargo.toml",
+    "crates/ferryx-vault/Cargo.toml",
+    "crates/ferryx-daemon/Cargo.toml",
+  ];
+  const jobs = list({ crates: mix, daemonShards: 2 });
+  const daemonJobs = jobs.filter(j => j.id.startsWith("ferryx-daemon-"));
+  expect(daemonJobs.map(j => j.id)).toEqual(["ferryx-daemon-0", "ferryx-daemon-1"]);
+  expect(daemonJobs.map(j => j.cmd)).toEqual(
+    [1, 2].map(n => expect.stringContaining(`--partition hash:${n}/2`)),
+  );
+  expect(jobMode({ id: "ferryx-hub-core", group: "crates" })).toBe("pure-rust");
+  expect(jobMode({ id: "ferryx-vault", group: "crates" })).toBe("vt-rust");
+  expect(jobMode({ id: "ferryx-rd", group: "crates" })).toBe("full");
+  const gha = { cls: "gha", name: "g1" };
+  const crateOnly = jobs.filter(j => j.group === "crates");
+  const picked = claim(gha, crateOnly, [gha], { seconds: SECONDS });
+  expect(picked.map(j => j.id)).toEqual(["ferryx-hub-core", "ferryx-account"]);
 });
 
 test("check and bins gate commands do not pass the removed server feature", () => {
