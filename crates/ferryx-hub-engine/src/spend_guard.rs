@@ -1234,7 +1234,8 @@ pub(crate) async fn forget_holds(pool: &SqlitePool) -> Result<()> {
         .bind(RUN_HELD)
         .execute(pool)
         .await?;
-    forget_held_checks(&mut pool.acquire().await?).await
+    let mut conn = pool.acquire().await?;
+    forget_held_checks(&mut conn).await
 }
 
 /// Whether `why` is a stop the owner asked for, or one stands now: that is not reported back.
@@ -1247,7 +1248,9 @@ async fn tell_check_lost(pool: &SqlitePool, why: &str) -> Result<()> {
     if owner_stopped(pool, why).await? {
         return Ok(());
     }
-    let computer = owner_decision::this_computer(&mut pool.acquire().await?).await?;
+    let mut conn = pool.acquire().await?;
+    let computer = owner_decision::this_computer(&mut conn).await?;
+    drop(conn);
     let day = chrono::Utc::now().date_naive();
     tell_owner(
         pool,
@@ -2533,7 +2536,7 @@ mod tests {
     async fn each_unanswered_chat_is_kept_until_it_is_told() {
         use crate::chat::session::SessionKey;
         let pool = crate::storage::memory().await.unwrap();
-        let chat = |channel| SessionKey::new("slack", Some("T1"), channel, None, "U");
+        let chat = |channel: &str| SessionKey::new("slack", Some("T1"), channel, None::<&str>, "U");
         for channel in ["C1", "C2"] {
             tell_chat_unanswered(&pool, &chat(channel), "over the limit")
                 .await

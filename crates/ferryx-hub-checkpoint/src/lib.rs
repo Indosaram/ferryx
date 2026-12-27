@@ -6,7 +6,7 @@
 pub(crate) use ferryx_hub_core::test_dirs;
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_core::{
-    archive, child_env, error, holder, hub_env, running_bot, runtime_signals, storage,
+    archive, child_env, error, holder, hub_env, running_bot, runtime_signals, staged_swap, storage,
     supervisor_home, text_guard, HubError, Result,
 };
 #[allow(unused_imports)]
