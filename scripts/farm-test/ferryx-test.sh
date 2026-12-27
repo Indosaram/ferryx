@@ -188,7 +188,7 @@ elif [ "$bf_mode" = pure-rust ] || [ "$bf_mode" = vt-rust ]; then
     else
       echo "== farm-test ghostty-vt=miss (building via Zig 0.17.0)"
       ensure_zig 0.17.0
-      [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
+      ensure_ghostty_submodule
       bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
     fi
   fi
@@ -222,7 +222,7 @@ else
   if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
     export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
   fi
-  [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
+  ensure_ghostty_submodule
   if _ghostty_entry=$(ghostty_vt_cached_entry); then
     echo "== farm-test ghostty-vt=cached-dir ($_ghostty_entry)"
   else

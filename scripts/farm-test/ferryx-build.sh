@@ -17,7 +17,7 @@ ensure_tauri_linux_deps
 ensure_ferryx_linux_deps
 ensure_voice_build_tools
 ensure_sccache
-[ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
+ensure_ghostty_submodule
 if [ "$(os)" = linux ]; then
   # The staticlib/cdylib outputs are multi-GB and overflow a 32 GB runner.
   [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml
