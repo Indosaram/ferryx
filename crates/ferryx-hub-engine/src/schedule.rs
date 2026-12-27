@@ -2672,12 +2672,11 @@ async fn after_hold(pool: &SqlitePool, job_id: &str, now: DateTime<Utc>) -> Resu
 }
 
 /// The jobs this computer runs once whose run was skipped and is to be tried again, each with why.
-pub(crate) async fn held_once_jobs(
-    conn: &mut sqlx::SqliteConnection,
-) -> Result<Vec<(String, String)>> {
+/// One that was moved to a later date since waits for that date, not for what held it.
+pub async fn held_once_jobs(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)>> {
     use crate::supervisor::restricted::JOB_HELD;
-    let jobs: Vec<(String, String, String)> = sqlx::query_as(&format!(
-        "SELECT id, expression, payload_json FROM scheduled_jobs
+    let jobs: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+        "SELECT id, expression, payload_json, next_run_at FROM scheduled_jobs
           WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}
             AND instr(payload_json, '\"skipped\"') > 0"
     ))
@@ -2686,11 +2685,14 @@ pub(crate) async fn held_once_jobs(
     .await?;
     Ok(jobs
         .into_iter()
-        .filter_map(|(id, expression, payload)| {
+        .filter_map(|(id, expression, payload, next)| {
             let payload: Value = serde_json::from_str(&payload).ok()?;
+            let skipped = DateTime::parse_from_rfc3339(payload["last_run_at"].as_str()?).ok()?;
+            let next = DateTime::parse_from_rfc3339(&next).ok()?;
             let why = payload["last_error"].as_str()?;
             let why = why.strip_prefix(JOB_HELD).unwrap_or(why);
             let held = payload["last_status"] == "skipped"
+                && next <= skipped + SKIPPED_ONCE_RETRY
                 && runs_once(&job_expression(&expression, &payload), &payload);
             held.then(|| (id, why.to_owned()))
         })
@@ -7949,6 +7951,38 @@ mod tests {
                 .unwrap();
         assert_eq!(enabled, 0);
         let mut conn = pool.acquire().await.unwrap();
+        assert!(held_once_jobs(&mut conn).await.unwrap().is_empty());
+    }
+
+    /// An edit keeps what the scheduler wrote about the last run: a held job that is moved to a
+    /// later date waits for that date and is not told as held until it is held again.
+    #[tokio::test]
+    async fn a_held_one_time_job_moved_to_a_later_date_no_longer_waits() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at)
+             VALUES('once', 'once:2026-12-08T00:00:00Z', '{}', 1, '2026-12-08T00:00:00+00:00')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let held = format!("{}limit", crate::supervisor::restricted::JOB_HELD);
+        let pinning = crate::cron_pin::Pinning::default();
+        let job = claim_due_as(&pool, Utc::now(), std::process::id(), &pinning)
+            .await
+            .unwrap()
+            .remove(0);
+        finish_run(&pool, &job.id, &job.run_id, false, Some(&held), "", None)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(held_once_jobs(&mut conn).await.unwrap().len(), 1);
+        let later = (Utc::now() + TimeDelta::days(7)).to_rfc3339();
+        sqlx::query("UPDATE scheduled_jobs SET expression = 'once:' || ?1, next_run_at = ?1")
+            .bind(&later)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         assert!(held_once_jobs(&mut conn).await.unwrap().is_empty());
     }
 
