@@ -4,6 +4,10 @@
 # (clang + mold) and Rust toolchain (1.100.1) so R2 sccache keys stay 100% shared.
 FROM ubuntu:24.04
 
+LABEL org.opencontainers.image.source="https://github.com/Indosaram/ferryx" \
+      org.opencontainers.image.description="Pre-baked Ubuntu 24.04 CI toolchain image for Ferryx" \
+      org.opencontainers.image.licenses="MIT"
+
 ARG RUST_TOOLCHAIN=1.100.1
 ARG ZIG_VERSION=0.17.0
 ARG SCCACHE_VERSION=0.21.0
@@ -53,8 +57,9 @@ RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${Z
       | tar -xJ -C /usr/local \
     && ln -sfn "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
 
-# Bun runtime (system-wide).
-RUN BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash
+# Bun runtime (system-wide). Pass BUN_INSTALL to the piped bash, not curl.
+RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash \
+    && chmod a+rx /usr/local/bin/bun /usr/local/bin/bunx
 
 # Pinned sccache 0.21.0 and cargo-nextest.
 RUN curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
