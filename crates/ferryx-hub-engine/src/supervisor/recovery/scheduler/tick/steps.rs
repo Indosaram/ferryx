@@ -2,6 +2,13 @@
 use super::super::*;
 use super::Obs;
 
+fn asked_after_outage(n: usize) -> String {
+    format!(
+        "Upstream errors outlasted the retry budget for {}; asked the owner",
+        sessions(n)
+    )
+}
+
 impl RecoveryScheduler {
     pub(in super::super) async fn upstream(
         &self,
@@ -102,13 +109,16 @@ impl RecoveryScheduler {
                 }
             }
         }
-        if inc.escalated.is_none() {
+        let (kind, summary) = if inc.escalated.is_none() {
             let summary = format!(
                 "Retrying {} after upstream errors",
                 sessions(inc.ever.len())
             );
-            self.row(inc, ActionKind::Retried, summary, true, now).await;
-        }
+            (ActionKind::Retried, summary)
+        } else {
+            (ActionKind::Escalated, asked_after_outage(inc.ever.len()))
+        };
+        self.row(inc, kind, summary, true, now).await;
         if !inc.succeeded && !st.sent.contains_key(&inc.primary) {
             if !faulted.contains(&inc.primary) {
                 match faulted.first() {
@@ -156,9 +166,8 @@ impl RecoveryScheduler {
                     continue;
                 }
                 if let Some(o) = obs.get(r) {
-                    if self.resume(st, o, rules, false, &mut none, now).await {
-                        inc.done.insert(r.clone());
-                    } else {
+                    // It is done once its resume is confirmed.
+                    if !self.resume(st, o, rules, false, &mut none, now).await {
                         inc.failed_try_ms = Some(now);
                     }
                 }
@@ -229,10 +238,7 @@ impl RecoveryScheduler {
                 ),
                 now,
             );
-            let summary = format!(
-                "Upstream errors outlasted the retry budget for {}; asked the owner",
-                sessions(n)
-            );
+            let summary = asked_after_outage(n);
             self.row(inc, ActionKind::Escalated, summary, true, now)
                 .await;
         }
@@ -315,6 +321,21 @@ impl RecoveryScheduler {
             && !self.resume(st, o, rules, false, &mut none, now).await
         {
             inc.next_at_ms = now + quota_ms(rules);
+            // A pause refuses the resume too; that is no failed try.
+            if !self.deps.pause.session_paused(&inc.primary).await {
+                inc.attempts += 1;
+                if inc.attempts >= max {
+                    self.escalate(
+                        inc,
+                        format!("{title} cannot be resumed after its usage limit."),
+                        ["Keep trying", "Stop the session"],
+                        [Choice::KeepGoing, Choice::Stop],
+                        "The resume text could not be sent repeatedly; trying again costs nothing"
+                            .to_owned(),
+                        now,
+                    );
+                }
+            }
         }
     }
 

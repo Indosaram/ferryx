@@ -204,11 +204,13 @@ impl RecoveryScheduler {
             let fault = session.fault_id.as_ref().filter(|_| typed_fault(&session));
             let undated = fault.is_none() && typed_fault(&session);
             let mut base = st.base.get(&r).copied();
-            if base.is_none()
-                && !undated
-                && !st.known.contains(&r)
-                && session.state_since_ms.is_some_and(|at| at > since)
-            {
+            let first_sight = base.is_none() && !st.known.contains(&r);
+            // A fault an earlier run of the hub was still on, or that nobody looked at, is news
+            // once: it is taken up here and closes with its incident.
+            let left_standing =
+                first_sight && typed_fault(&session) && self.left_standing(&st, &session).await;
+            let began = !undated && session.state_since_ms.is_some_and(|at| at > since);
+            if left_standing || first_sight && began {
                 base = Some(0);
                 st.base.insert(r.clone(), 0);
             }
@@ -216,7 +218,7 @@ impl RecoveryScheduler {
             if let Some(id) = fault.filter(|id| st.seen_fault.get(&r) != Some(*id)) {
                 // First sight decides: a failure the session did not run, or one from before
                 // the baseline, is old and never news.
-                if !st.since_base(&r, session.fault_at_ms) {
+                if !left_standing && !st.since_base(&r, session.fault_at_ms) {
                     st.handled_fault.insert(r.clone(), id.clone());
                 }
                 st.seen_fault.insert(r.clone(), id.clone());
@@ -301,6 +303,7 @@ impl RecoveryScheduler {
         }
         incidents.retain(|inc| !inc.closed);
         st.incidents = incidents;
+        self.close_interrupted(&mut st, &obs, now, grace).await;
         drop(st);
     }
 
@@ -314,6 +317,9 @@ impl RecoveryScheduler {
         for inc in &st.incidents {
             tracked.extend(inc.ever.iter().cloned());
             tracked.insert(inc.primary.clone());
+        }
+        for left in &st.interrupted {
+            tracked.extend(left.waiting.iter().cloned());
         }
         for r in tracked.iter().filter(|r| !st.present.contains(*r)) {
             st.absent_since.entry(r.clone()).or_insert(now);
@@ -383,12 +389,17 @@ impl RecoveryScheduler {
         live: bool,
         now: i64,
     ) {
-        let marker = format!("{kind:?}|{summary}|{live}");
+        // An open incident names only the sessions it still has: a resumed one works again.
+        let mut refs: Vec<&SessionRef> = inc
+            .ever
+            .iter()
+            .filter(|r| !live || !inc.done.contains(*r))
+            .collect();
+        refs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let marker = format!("{kind:?}|{summary}|{live}|{refs:?}");
         if inc.last_row == marker {
             return;
         }
-        let mut refs: Vec<&SessionRef> = inc.ever.iter().collect();
-        refs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let entry = ActionEntry {
             id: 0,
             incident_key: inc.key.clone(),

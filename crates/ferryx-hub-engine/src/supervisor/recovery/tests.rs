@@ -11,7 +11,8 @@ use super::*;
 use crate::error::{HubError, Result};
 use crate::supervisor::health::SessionHealthClassifier;
 use crate::supervisor::panel_contract::{
-    default_rules, ActionEntry, ActionKind, FleetSession, HealthKind, RuleKind, StandingRule,
+    default_rules, ActionEntry, ActionKind, EvidenceRef, FleetSession, HealthKind, RuleKind,
+    StandingRule,
 };
 
 const T0: i64 = 1_800_000_000_000;
@@ -60,6 +61,11 @@ impl PauseGate for PersistedPause {
                 .insert(session.session_ref.clone());
         }
         first
+    }
+    async fn overseen(&self, session: &SessionRef) -> bool {
+        crate::supervisor::hold::session_overseen(&self.pool, session)
+            .await
+            .unwrap()
     }
 }
 
@@ -1324,6 +1330,175 @@ async fn restart_closes_stale_live_rows_and_never_reuses_incident_keys() {
         !old.live,
         "an interrupted incident is not shown as handled: {old:?}"
     );
+}
+
+const LIMIT_WITHOUT_RESET: &str = "API Error: 429 Too Many Requests";
+
+/// A pane of each agent as it is listed at its limit: Codex reports no failed turn.
+fn panes_at_their_limit() -> Vec<FleetSession> {
+    [("claude", "idle"), ("codex", "working"), ("mhc", "idle")]
+        .into_iter()
+        .map(|(agent, state)| FleetSession {
+            screen_working: Some(false),
+            ..session("mac-2", agent, agent, state, "provider", T0)
+        })
+        .collect()
+}
+
+/// A limit that names no reset is resumed although the hub restarted during the wait, and once:
+/// a further restart after the resume sends nothing.
+#[tokio::test]
+async fn a_limit_without_a_reset_is_resumed_once_after_a_restart() {
+    let first = rig(panes_at_their_limit(), "");
+    first.sched.tick().await;
+    first.outbreak(LIMIT_WITHOUT_RESET);
+    first.step(MIN).await;
+    assert_eq!(first.rows().iter().filter(|r| r.live).count(), 3);
+    let restarted = |sessions| {
+        rig_with(
+            sessions,
+            LIMIT_WITHOUT_RESET,
+            first.log.clone(),
+            first.clock.clone(),
+        )
+    };
+    // The host of the panes does not answer the first restarted hub at all.
+    let blind = restarted(panes_at_their_limit());
+    set_stale(&blind, true);
+    blind.sched.tick().await;
+    assert_eq!(blind.rows().iter().filter(|r| r.live).count(), 3);
+
+    let again = restarted(panes_at_their_limit());
+    again.world.up.store(true, Ordering::SeqCst);
+    again.sched.tick().await;
+    assert!(again.world.ops().is_empty(), "the wait starts over");
+    again.step(10 * MIN).await;
+    for r in &again.refs {
+        assert_eq!(again.world.sends_to(r), 1, "{r}");
+    }
+    again.step(2 * MIN).await;
+    assert!(again.rows().iter().all(|r| !r.live), "{:?}", again.rows());
+
+    let last = restarted(panes_at_their_limit());
+    for _ in 0..15 {
+        last.step(MIN).await;
+    }
+    assert!(last.world.ops().is_empty(), "{:?}", last.world.ops());
+}
+
+/// A limit met while no hub ran is taken up for the pane of an open lane, unless an earlier run
+/// closed an incident of the session after the fault, as when the owner said to leave it.
+#[tokio::test]
+async fn a_limit_met_while_no_hub_ran_is_taken_up_for_an_open_lane() {
+    for settled in [false, true] {
+        let pool = crate::storage::memory().await.unwrap();
+        crate::lanes::state::insert_lane(&pool, "ledger", "Ledger", "lead", "/tmp", "done")
+            .await
+            .unwrap();
+        crate::lanes::state::transition(
+            &pool,
+            "ledger",
+            crate::lanes::state::LaneStatus::Working,
+            Some("started"),
+        )
+        .await
+        .unwrap();
+        crate::lanes::state::set_pane(&pool, "ledger", "w1")
+            .await
+            .unwrap();
+        let rig = rig(
+            vec![
+                session("local", "w1", "claude", "idle", "provider", T0),
+                session("local", "w2", "claude", "idle", "provider", T0),
+            ],
+            LIMIT_WITHOUT_RESET,
+        );
+        if settled {
+            rig.log.rows.lock().unwrap().push(ActionEntry {
+                id: 1,
+                incident_key: "recovery:quota:local:w1:g0".into(),
+                session_ref: Some(rig.refs[0].clone()),
+                kind: ActionKind::Finished,
+                summary: "Left it alone".into(),
+                basis: String::new(),
+                evidence: vec![EvidenceRef {
+                    kind: "session".into(),
+                    id: rig.refs[0].to_string(),
+                }],
+                undo: None,
+                live: false,
+                created_at_ms: T0,
+                updated_at_ms: T0,
+            });
+        }
+        let scheduler = RecoveryScheduler::new(RecoveryDeps {
+            fleet: rig.fleet.clone(),
+            control: rig.world.clone(),
+            rules: rig.rules.clone(),
+            log: rig.log.clone(),
+            classifier: Arc::new(SessionHealthClassifier),
+            clock: rig.clock.clone(),
+            pause: Arc::new(PersistedPause {
+                pool: pool.clone(),
+                alerts: Mutex::new(HashSet::new()),
+            }),
+            escalations: rig.cards.clone(),
+        });
+        rig.world.up.store(true, Ordering::SeqCst);
+        scheduler.tick().await;
+        rig.clock.0.fetch_add(10 * MIN, Ordering::SeqCst);
+        scheduler.tick().await;
+        let sent = usize::from(!settled);
+        assert_eq!(rig.world.sends_to(&rig.refs[0]), sent, "{settled}");
+        assert_eq!(rig.world.sends_to(&rig.refs[1]), 0, "no lane has it");
+    }
+}
+
+/// A resume that can never be sent after a limit reaches the owner, once.
+#[tokio::test]
+async fn a_limit_whose_resume_cannot_be_sent_asks_the_owner_once() {
+    let rig = rig(
+        vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
+        "",
+    );
+    rig.sched.tick().await;
+    rig.outbreak(LIMIT_WITHOUT_RESET);
+    rig.world.fail_send.store(true, Ordering::SeqCst);
+    rig.sched.tick().await;
+    for _ in 0..2 {
+        rig.step(10 * MIN).await;
+    }
+    assert!(rig.opened().is_empty());
+    for _ in 0..4 {
+        rig.step(10 * MIN).await;
+    }
+    assert_eq!(rig.opened().len(), 1);
+}
+
+/// While an outage lasts for one session, its row names only the sessions still in it.
+#[tokio::test]
+async fn an_open_outage_does_not_name_a_session_that_works_again() {
+    let rig = rig(four_claude_sessions(), "");
+    rig.sched.tick().await;
+    rig.outbreak(BAD_GATEWAY);
+    rig.sched.tick().await;
+    assert_eq!(rig.rows()[0].evidence.len(), 4);
+    // The probe works again, and nothing can be sent to the others.
+    rig.world.up.store(true, Ordering::SeqCst);
+    rig.step(MIN).await;
+    let sent: Vec<SessionRef> = rig
+        .refs
+        .iter()
+        .filter(|r| rig.world.sends_to(r) == 1)
+        .cloned()
+        .collect();
+    assert_eq!(sent.len(), 1, "one probe");
+    rig.world.fail_send.store(true, Ordering::SeqCst);
+    rig.step(MIN).await;
+    let rows = rig.rows();
+    assert!(rows[0].live);
+    assert_eq!(rows[0].evidence.len(), 3);
+    assert!(rows[0].evidence.iter().all(|e| e.id != sent[0].as_str()));
 }
 
 /// A legacy goal lane an earlier version deferred until the supervisor's usage limit reset is

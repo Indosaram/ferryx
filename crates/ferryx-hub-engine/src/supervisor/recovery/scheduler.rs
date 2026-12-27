@@ -120,6 +120,12 @@ struct Incident {
     choices: Vec<Choice>,
 }
 
+/// A row an earlier run left live, with its sessions this run has not seen yet.
+struct Interrupted {
+    row: ActionEntry,
+    waiting: HashSet<SessionRef>,
+}
+
 /// What moves while a running turn is alive: the agent's own reports and its terminal's output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Activity {
@@ -169,6 +175,12 @@ struct State {
     refused: HashMap<SessionRef, Incident>,
     /// The rows of an earlier run were read (M1).
     restored: bool,
+    /// Rows an earlier run left live. A fault that still stands in one of their sessions is
+    /// taken up again when the session is first seen.
+    interrupted: Vec<Interrupted>,
+    /// When the newest closed row of an earlier run that names a session was written: a fault
+    /// from before it was dealt with.
+    settled: HashMap<SessionRef, i64>,
     /// Fault generation per scope; bumped when an incident closes.
     gens: HashMap<String, u32>,
     /// When the first pass ran: a session first seen later whose typed state began after this
