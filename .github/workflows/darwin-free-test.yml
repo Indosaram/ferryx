@@ -189,7 +189,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$PWD" = "$MAC_ROOT"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-universal-apple-darwin.tar.gz" | tar xz -C "$HOME/.cargo/bin"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-universal-apple-darwin.tar.gz" | tar xz -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           bun install --frozen-lockfile
           bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
           git config --global user.name "ferryx-ci"
