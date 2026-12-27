@@ -53,7 +53,7 @@
  * Usage:
  *   node scripts/qa/phase4-handover-failure-injection.acceptance.mjs --list
  *   node scripts/qa/phase4-handover-failure-injection.acceptance.mjs \
- *     --daemon-binary src-tauri/target/release/ferryx \
+ *     --daemon-binary target/release/ferryx \
  *     [--case <id>]... [--root <dir>] [--keep] [--json] [--allow-partial]
  *
  * Exit codes: 0 exactly the gate's three cases ran and all passed; 1 at least one failed or was

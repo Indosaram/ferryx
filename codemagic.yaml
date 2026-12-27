@@ -18,7 +18,7 @@ workflows:
         CARGO_TERM_COLOR: always
         # Pinned by src-tauri/native_terminal/build_ghostty.rs; any other version fails the gate.
         ZIG_VERSION: "0.17.0"
-    # src-tauri/target is 4.7 GB, past Codemagic's 3 GB cache cap, so only the registry
+    # target is 4.7 GB, past Codemagic's 3 GB cache cap, so only the registry
     # and bun caches are kept; a cold compile is the accepted cost of a manual gate.
     cache:
       cache_paths:
@@ -92,10 +92,13 @@ workflows:
           set -eo pipefail
           . "$HOME/.cargo/env"
           cd src-tauri
-          cargo test --lib --test cli_help_version --no-fail-fast -- --test-threads=1 \
+          # Also builds the ferryx-cli that tests of the lib suite run.
+          cargo test --test integration -- --test-threads=1 cli_help_version:: \
+            2>&1 | tee "$CM_BUILD_DIR/test_lib.log"
+          cargo test --lib --no-fail-fast -- --test-threads=1 \
             --skip native_terminal::renderer:: \
             --skip terminal::tests::test_spawn_startup_command_omo \
-            2>&1 | tee "$CM_BUILD_DIR/test_lib.log"
+            2>&1 | tee -a "$CM_BUILD_DIR/test_lib.log"
           cd ..
           source scripts/lib/split-crates.sh
           split_list=$(fx_split_crates_list .)
@@ -184,7 +187,7 @@ workflows:
           EOF
           bun --bun ./node_modules/.bin/tauri build --target "$TARGET_TRIPLE" --bundles app -c /tmp/fx-cm-unsigned-overlay.json
           rm -f /tmp/fx-cm-unsigned-overlay.json
-          APP="$CM_BUILD_DIR/src-tauri/target/$TARGET_TRIPLE/release/bundle/macos/Ferryx.app"
+          APP="$CM_BUILD_DIR/target/$TARGET_TRIPLE/release/bundle/macos/Ferryx.app"
           test -d "$APP"
           echo "BUILT_VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
           ARCHS=$(lipo -archs "$APP/Contents/MacOS/ferryx")
@@ -201,7 +204,7 @@ workflows:
 
             const src = process.cwd();
             const triple = process.env.TARGET_TRIPLE || "aarch64-apple-darwin";
-            const targetDir = join(src, "src-tauri", "target");
+            const targetDir = join(src, "target");
             const builtAppBundle = join(targetDir, triple, "release", "bundle", "macos", "Ferryx.app");
             const builtAppBin = join(targetDir, triple, "release", "ferryx");
             const appVersion = JSON.parse(readFileSync(join(src, "src-tauri", "tauri.conf.json"), "utf8")).version;

@@ -8,8 +8,8 @@
 //! - `host_record_change_tears_down_live_tunnel`
 //! - `paired_peer_cannot_write_definitions`
 //!
-//! Run with `cargo test --manifest-path src-tauri/Cargo.toml --test ssh_tunnel_daemon --
-//! --test-threads=1`. Not under `--lib`.
+//! Run with `cargo test --manifest-path src-tauri/Cargo.toml --test integration ssh_tunnel_daemon::
+//! -- --test-threads=1`. Not under `--lib`.
 //!
 //! This file owns its fixtures on purpose: `bridge_tests.rs`'s `sshd_binary()` and
 //! `LOOPBACK_SSH_FIXTURE` live behind `#[cfg(test)]` in the lib crate and are not visible

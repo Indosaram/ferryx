@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 
 // Positional arguments are the binaries; flags must not be mistaken for a path.
 const positional = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
-const binary = path.resolve(positional[0] ?? "src-tauri/target/debug/ferryx");
+const binary = path.resolve(positional[0] ?? "target/debug/ferryx");
 const initialBinary = path.resolve(positional[1] ?? binary);
 const noIntermediateSession = process.argv.includes("--no-intermediate-session");
 const verifyAgentState = process.argv.includes("--agent-state");

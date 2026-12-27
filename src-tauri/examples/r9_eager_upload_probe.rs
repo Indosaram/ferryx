@@ -547,7 +547,7 @@ fn main() -> Result<()> {
     }
     // Parent has not constructed any library objects. Set child environment before exec,
     // keeping library lazy globals and OS home resolution away from canonical state.
-    let target = std::env::current_dir()?.join("src-tauri/target");
+    let target = std::env::current_dir()?.join("target");
     let root = tempfile::Builder::new()
         .prefix("r9-private-")
         .tempdir_in(target)?;

@@ -7,7 +7,7 @@
 //! (`cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay`), then:
 //!
 //! FERRYX_RELAY_BIN=<target>/debug/ferryx-relay FERRYX_BASE_BIN_DIR=<base target>/debug \
-//!   cargo test --manifest-path src-tauri/Cargo.toml --test relay_resume_matrix -- --ignored --nocapture
+//!   cargo test --manifest-path src-tauri/Cargo.toml --test integration relay_resume_matrix:: -- --ignored --nocapture
 //!
 //! `detached_streams_are_held_until_their_limit_and_then_freed` needs no base set (only
 //! `FERRYX_RELAY_BIN`); run it alone by giving its name as the test filter.

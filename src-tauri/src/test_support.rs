@@ -15,7 +15,7 @@ pub(crate) fn ferryx_cli_binary() -> &'static Path {
             .map(PathBuf::from)
             .or_else(|| cli_next_to_test(&exe))
             .expect("unknown Cargo test layout: pass the Cargo-built CLI in CARGO_BIN_EXE_ferryx-cli");
-        assert!(binary.is_file(), "missing {}: run cargo test --lib --test cli_help_version to build the CLI for this profile", binary.display());
+        assert!(binary.is_file(), "missing {}: run cargo build --bin ferryx-cli to build the CLI for this profile", binary.display());
         binary
     })
 }

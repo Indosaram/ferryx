@@ -381,10 +381,11 @@ test("Windows CI executes isolated nonzero platform-relevant contracts", () => {
   assert.equal(job['runs-on'], '${{ matrix.platform }}');
   const steps = job.steps.filter(step => step.if === "matrix.os_name == 'windows'" && /cargo test\b/.test(step.run ?? ''));
   assert.ok(steps.length > 0, 'Windows must execute tests, not just check/link');
-  const commands = steps.flatMap(step => step.run.split(/\n\s*\n/)).filter(command => /--test windows_edge_probe_contract/.test(command)).join('\n');
+  const commands = steps.flatMap(step => step.run.split(/\n\s*\n/)).filter(command => /windows_edge_probe_contract::/.test(command)).join('\n');
   assert.doesNotMatch(commands, /--no-run|--list|--lib|daemon_persistence_contract/);
+  assert.match(commands, /--test integration\b/);
   for (const target of ['windows_edge_probe_contract', 'windows_window_opacity_contract']) {
-    assert.match(commands, new RegExp(`--test ${target}\\b`));
+    assert.match(commands, new RegExp(`\\b${target}::`));
     const source = readFileSync(join(REPO_ROOT, 'src-tauri/tests', `${target}.rs`), 'utf8');
     assert.match(source, /#\[test\]/);
     assert.doesNotMatch(source, /#!\[cfg\((?:unix|target_os = "linux")\)\]/);
