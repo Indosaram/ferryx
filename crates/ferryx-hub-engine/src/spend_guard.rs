@@ -857,13 +857,13 @@ pub async fn observe_question(
 }
 
 /// Reads a failed run for a spend signal: an overage fences the harness; an exhausted quota
-/// blocks the goal's lane, or fences the harness when there is none.
+/// blocks the goal's lane, or fences the harness when there is none. Returns whether it was one.
 pub async fn observe_failure(
     pool: &SqlitePool,
     harness: &str,
     goal_id: Option<&str>,
     message: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let signal = serde_json::json!({"type": "provider_overage", "message": message});
     let now = chrono::Utc::now().timestamp_millis();
     let reason = if is_overage_signal(&signal) {
@@ -872,18 +872,18 @@ pub async fn observe_failure(
         if let Some(goal_id) = goal_id {
             if let Some(lane) = lane_of_goal(pool, goal_id).await? {
                 mark_quota_blocked(pool, &lane, message, now).await?;
-                return Ok(());
+                return Ok(true);
             }
         }
         "quota_blocked"
     } else {
-        return Ok(());
+        return Ok(false);
     };
     let session = harness_session(harness);
     if guard_request(pool, &session).await.allow() {
         fence_overage(pool, &session, reason, now).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Names the fence just raised on `session`, when it is a harness's, and keeps its line for the
@@ -2057,6 +2057,25 @@ mod tests {
         assert_eq!(hold(&pool, "other", None).await.unwrap(), None);
         assert!(resume(&pool).await.unwrap());
         assert_eq!(hold(&pool, "h", None).await.unwrap(), None);
+    }
+
+    /// A used-up quota is a limit also when it only blocks the lane of its task, which holds no
+    /// other run. An ordinary failure is none.
+    #[tokio::test]
+    async fn a_failed_run_says_whether_it_met_a_limit() {
+        let pool = crate::storage::memory().await.unwrap();
+        let goal = pinned_goal(&pool, "provider/large").await;
+        for (goal, message, limit) in [
+            (Some(goal.as_str()), "no answer", false),
+            (Some(goal.as_str()), "429 quota exceeded", true),
+            (None, "no answer", false),
+            (None, "429 quota exceeded", true),
+        ] {
+            let met = observe_failure(&pool, "h", goal, message).await.unwrap();
+            assert_eq!(met, limit, "{goal:?} {message}");
+            let fenced = !guard_request(&pool, &harness_session("h")).await.allow();
+            assert_eq!(fenced, limit && goal.is_none(), "{goal:?} {message}");
+        }
     }
 
     /// A job cut short ends without another wake of the scheduler, which forwards the line.

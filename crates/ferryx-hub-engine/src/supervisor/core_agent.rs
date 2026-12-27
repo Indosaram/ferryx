@@ -252,6 +252,8 @@ struct Failure {
     code: &'static str,
     reason: String,
     acted: bool,
+    /// The run met a used-up quota or an offer to spend.
+    limited: bool,
 }
 
 impl Failure {
@@ -260,6 +262,7 @@ impl Failure {
             code: CORE_STOPPED,
             reason: reason.to_string(),
             acted: false,
+            limited: false,
         }
     }
 
@@ -268,6 +271,7 @@ impl Failure {
             code: TURN_TIMED_OUT,
             reason: "the turn ran past its deadline and was stopped".to_owned(),
             acted,
+            limited: false,
         }
     }
 }
@@ -679,14 +683,15 @@ impl AgentCore {
         }
     }
 
-    /// Reads a failed run on `harness` for a spend signal.
-    pub async fn observe_failed(&self, harness: &str, message: &str) {
+    /// Reads a failed run on `harness` for a spend signal. Returns whether it was one.
+    pub async fn observe_failed(&self, harness: &str, message: &str) -> bool {
         let goal = current_goal();
         let observed =
             crate::spend_guard::observe_failure(&self.pool, harness, goal.as_deref(), message);
-        if let Err(error) = observed.await {
+        observed.await.unwrap_or_else(|error| {
             tracing::warn!(%error, "a failed run was not read for a spend signal");
-        }
+            false
+        })
     }
 
     /// The harness the core runs on and its program, for what calls an agent outside a turn.
@@ -882,6 +887,7 @@ impl AgentCore {
                                 info.label
                             ),
                             acted: false,
+                            limited: false,
                         });
                     };
                     choice.model = Some(model);
@@ -1020,7 +1026,10 @@ impl AgentCore {
                         // A spend offer is never put to the owner.
                         Ok(Some(refusal)) => {
                             acted = true;
-                            break Err(Failure::before(refusal.message()));
+                            break Err(Failure {
+                                limited: true,
+                                ..Failure::before(refusal.message())
+                            });
                         }
                         Err(error) => break Err(Failure::before(error)),
                     }
@@ -1030,8 +1039,10 @@ impl AgentCore {
                 }
                 RunEvent::Ended(RunEnd::Succeeded { response }) => break Ok(response),
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
-                    self.observe_failed(&log.harness, &message).await;
-                    break Err(Failure::before(format!("{code}: {message}")));
+                    break Err(Failure {
+                        limited: self.observe_failed(&log.harness, &message).await,
+                        ..Failure::before(format!("{code}: {message}"))
+                    });
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {
                     acted = true;
@@ -1309,7 +1320,13 @@ impl SupervisorCore for AgentCore {
                             self.collect(&key, &id, receiver, deadline, None, None, &mut log)
                                 .await
                         }
-                        Err(error) => Err(Failure::before(error)),
+                        Err(error) => {
+                            let failed = Failure::before(error);
+                            Err(Failure {
+                                limited: self.observe_failed(&log.harness, &failed.reason).await,
+                                ..failed
+                            })
+                        }
                     }
                 }
                 Err(failed) => {
@@ -1336,6 +1353,8 @@ impl SupervisorCore for AgentCore {
                     ));
                 }
                 Err(failed) => {
+                    // A limit its own run met leaves the check undone like one met before it.
+                    refused |= failed.limited;
                     reasons.push(format!("{}: {}", choice.harness, failed.reason));
                     if failed.code == TURN_TIMED_OUT {
                         code = TURN_TIMED_OUT;
@@ -2040,6 +2059,29 @@ mod tests {
             .unwrap();
         assert!(check().await);
         assert_eq!(missed().await, 1);
+    }
+
+    /// The run that finds the quota used up is as lost as one that is refused after it. A check
+    /// whose run fails for another reason is not one a limit held.
+    #[tokio::test]
+    async fn a_check_whose_own_run_meets_the_limit_is_missed() {
+        for (fails, held) in [(true, 0), (false, 1)] {
+            let pool = crate::storage::memory().await.unwrap();
+            let (core, host, _data) = super::super::fake_core_host::core(&pool).await;
+            if fails {
+                host.fail_runs();
+            }
+            let learned = core.decide("OVER_QUOTA", Duration::from_secs(5));
+            let answer = crate::usage::with_role("owner_ingest", learned).await;
+            assert!(answer.is_err());
+            let events = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+            let checks: Vec<_> = events
+                .iter()
+                .filter(|(key, _)| key.starts_with("held-check:"))
+                .collect();
+            assert_eq!(checks.len(), held, "{events:?}");
+            assert!(checks.iter().all(|(_, line)| line.contains("429")));
+        }
     }
 
     #[tokio::test]
