@@ -93,11 +93,7 @@ pub(super) async fn read_meta<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-pub async fn write_meta<T: Serialize>(
-    pool: &SqlitePool,
-    key: &str,
-    value: &T,
-) -> Result<()> {
+pub async fn write_meta<T: Serialize>(pool: &SqlitePool, key: &str, value: &T) -> Result<()> {
     let text = serde_json::to_string(value)
         .map_err(|error| HubError::message(format!("hub_meta {key}: {error}")))?;
     sqlx::query(

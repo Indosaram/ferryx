@@ -557,14 +557,18 @@ pub fn default_key_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(path));
     }
-    if cfg!(any(test, feature = "test-support")) {
-        return None;
-    }
-    crate::hub_env::home_dir().map(|home| {
+    let home = if cfg!(any(test, feature = "test-support")) {
+        std::env::var_os("FERRYX_HUB_ISOLATED_HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)?
+    } else {
+        crate::hub_env::home_dir()?
+    };
+    Some(
         crate::supervisor_home::supervisor_home_in(&home, &crate::hub_env::active_bot())
             .join("secrets")
-            .join("webhook.key")
-    })
+            .join("webhook.key"),
+    )
 }
 
 /// Loads or creates the hub's default webhook master key, falling back to an ephemeral key
