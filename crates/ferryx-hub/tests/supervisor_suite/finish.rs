@@ -38,6 +38,8 @@ const CONVERGED: &str =
 #[derive(Default)]
 struct Reviewer {
     requests: Mutex<Vec<RunRequest>>,
+    /// Every run ends on a used-up quota.
+    over_quota: bool,
     /// The first run ends because nobody is signed in.
     first_signed_out: bool,
 }
@@ -61,10 +63,15 @@ impl AgentHost for Reviewer {
             requests.len() == 1
         };
         let (events, receiver) = mpsc::channel(1);
-        if first && self.first_signed_out {
+        let failure = if self.over_quota {
+            Some("429 quota exceeded")
+        } else {
+            (first && self.first_signed_out).then_some("Internal error: api key revoked")
+        };
+        if let Some(message) = failure {
             let end = RunEnd::Failed {
                 code: "error".into(),
-                message: "Internal error: api key revoked".into(),
+                message: message.into(),
             };
             events.try_send(RunEvent::Ended(end)).unwrap();
             return Ok(receiver);
@@ -439,6 +446,61 @@ async fn a_reviewer_that_is_not_signed_in_is_replaced_by_another() {
     .unwrap();
     assert_eq!(reviewers.len(), 2);
     assert_ne!(reviewers[0], reviewers[1]);
+}
+
+/// A review whose own run meets the limit waits like one the limit kept from starting: once each
+/// harness is used up, no further attempt is spent and the owner is not asked.
+#[tokio::test]
+async fn a_review_that_meets_the_limit_waits_for_it() {
+    let split = Split::new("a.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer {
+        over_quota: true,
+        ..Reviewer::default()
+    });
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
+    let driver = split.driver(&answers, Arc::clone(&host));
+
+    let mut changes = split.rt.changes().subscribe();
+    let why = timeout(DEADLINE, async {
+        loop {
+            let pending = driver.verify(&split.parent).await.unwrap();
+            assert_eq!(
+                pending,
+                Verification::Skipped {
+                    code: REVIEW_PENDING.into()
+                }
+            );
+            let why: Option<String> = sqlx::query_scalar(
+                "SELECT l.queued_reason FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
+                  WHERE g.goal_id = ?",
+            )
+            .bind(&split.parent)
+            .fetch_one(&split.pool)
+            .await
+            .unwrap();
+            if let Some(why) = why {
+                break why;
+            }
+            loop {
+                changes.recv().await.unwrap();
+                let running: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'running'",
+                )
+                .fetch_one(&split.pool)
+                .await
+                .unwrap();
+                if running == 0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(why.starts_with("RUN_HELD: "), "{why}");
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

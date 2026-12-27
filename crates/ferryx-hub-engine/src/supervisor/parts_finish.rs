@@ -760,14 +760,27 @@ impl Finisher {
         Ok(())
     }
 
+    /// Reads a failed review for a spend signal. A limit fences the reviewer's harness and not the
+    /// lane, whose work it does not stop: a review that has no other harness then waits.
+    async fn observe_failed(&self, harness: &str, message: &str) {
+        let observed = crate::spend_guard::observe_failure(&self.pool, harness, None, message);
+        if let Err(error) = observed.await {
+            tracing::warn!(%error, harness, "a failed review was not read for a spend signal");
+        }
+    }
+
     /// One review turn: `Err` says why there is no verdict.
     async fn run(&self, request: RunRequest) -> Result<Verdict, String> {
         let run_id = request.run_id.clone();
-        let mut events = self
-            .host
-            .run(request)
-            .await
-            .map_err(|error| error.to_string())?;
+        let harness = request.harness_id.clone();
+        let mut events = match self.host.run(request).await {
+            Ok(events) => events,
+            Err(error) => {
+                let why = error.to_string();
+                self.observe_failed(&harness, &why).await;
+                return Err(why);
+            }
+        };
         let mut thread = None;
         let end = loop {
             match events.recv().await {
@@ -802,6 +815,7 @@ impl Finisher {
                         .ok_or_else(|| "the reviewer's answer held no verdict".to_owned());
                 }
                 Some(RunEvent::Ended(RunEnd::Failed { code, message })) => {
+                    self.observe_failed(&harness, &message).await;
                     break Err(format!("{code}: {message}"));
                 }
                 Some(RunEvent::Ended(RunEnd::Stopped)) => {
