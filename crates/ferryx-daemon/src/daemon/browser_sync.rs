@@ -815,6 +815,11 @@ impl DaemonBrowserSyncService {
     }
 
     async fn record_transient_or_terminal_error(&self, error: &SyncError) {
+        tracing::warn!(
+            code = error.code(),
+            transient = error.is_transient(),
+            "daemon browser sync cycle error"
+        );
         let data_dir = self.data_dir.clone();
         let err_clone = error.clone();
         let _ = ferryx_foundation::blocking::run_blocking(move || {
@@ -907,7 +912,12 @@ impl DaemonBrowserSyncService {
                 self.record_transient_or_terminal_error(&error).await;
                 if error.is_transient() {
                     let failures = self.runtime_state.lock().consecutive_failures;
-                    LoopStep::Backoff(self.providers.timings.backoff(failures))
+                    let delay = if matches!(error, SyncError::Conflict) && failures <= 2 {
+                        self.providers.timings.local_push_debounce
+                    } else {
+                        self.providers.timings.backoff(failures)
+                    };
+                    LoopStep::Backoff(delay)
                 } else {
                     LoopStep::IdleWait(self.providers.timings.poll_fallback_interval)
                 }
@@ -1103,7 +1113,7 @@ impl DaemonBrowserSyncService {
                 "browser sync is paused while an older desktop app is running",
             ));
         }
-        let _cycle = self.cycle_mutex.lock().await;
+        let cycle = self.cycle_mutex.lock().await;
         if self.should_pause().await {
             return Err(IpcError::new(
                 IpcErrorCode::Custom(BROWSER_SYNC_PAUSED_OLD_APP_CODE.into()),
@@ -1143,6 +1153,8 @@ impl DaemonBrowserSyncService {
                     rt.consecutive_failures = 0;
                 }
                 self.announce_report(&report);
+                drop(cycle);
+                self.immediate_wake.notify_one();
                 Ok(Some(report))
             }
             Ok(CycleOutcome::Idle {
@@ -1272,7 +1284,7 @@ impl DaemonBrowserSyncService {
                 "vault account mailbox is not attached to this daemon",
             ));
         };
-        let _cycle = self.cycle_mutex.lock().await;
+        let cycle = self.cycle_mutex.lock().await;
         let ctx_opt = self.build_context().ok().map(|(ctx, _)| ctx);
         let shared = self.shared_backend();
         let deleted = ferryx_foundation::blocking::run_blocking(move || {
@@ -1281,6 +1293,7 @@ impl DaemonBrowserSyncService {
                 .map_err(IpcError::from)
         })
         .await?;
+        drop(cycle);
         if enabled {
             self.immediate_wake.notify_one();
         }
@@ -1329,7 +1342,7 @@ impl DaemonBrowserSyncService {
                 "vault account mailbox is not attached to this daemon",
             ));
         };
-        let _cycle = self.cycle_mutex.lock().await;
+        let cycle = self.cycle_mutex.lock().await;
         let (ctx, _) = self.build_context().map_err(IpcError::from)?;
         let device_id = device_id.to_owned();
         let outcome = ferryx_foundation::blocking::run_blocking(move || {
@@ -1347,6 +1360,7 @@ impl DaemonBrowserSyncService {
                 }),
             );
         }
+        drop(cycle);
         self.immediate_wake.notify_one();
         Ok(outcome)
     }
@@ -1378,7 +1392,7 @@ impl DaemonBrowserSyncService {
                         "browser sync is paused while an older desktop app is running",
                     ));
                 }
-                let _cycle = self.cycle_mutex.lock().await;
+                let cycle = self.cycle_mutex.lock().await;
                 let (ctx, origin) = self.build_context().map_err(IpcError::from)?;
                 let daemon_meta = self.registry.daemon_sync_meta().await.unwrap_or_default();
                 let data_dir = self.data_dir.clone();
@@ -1437,6 +1451,7 @@ impl DaemonBrowserSyncService {
                                 EnableOutcome::NeedsKey => BrowserSyncLifecycleState::NeedsKey,
                             };
                         }
+                        drop(cycle);
                         self.immediate_wake.notify_one();
                         match outcome {
                             EnableOutcome::Created { recovery_secret } => {
@@ -1469,7 +1484,7 @@ impl DaemonBrowserSyncService {
                 }
             }
             BrowserSyncOp::Disable { delete_server_data } => {
-                let _cycle = self.cycle_mutex.lock().await;
+                let cycle = self.cycle_mutex.lock().await;
                 // Persist opt-out FIRST so daemon restarts never auto-rejoin.
                 self.registry
                     .set_sync_opt_out(true)
@@ -1507,6 +1522,7 @@ impl DaemonBrowserSyncService {
                     rt.lifecycle = BrowserSyncLifecycleState::Disabled;
                     rt.consecutive_failures = 0;
                 }
+                drop(cycle);
                 self.immediate_wake.notify_one();
                 Ok(Value::Null)
             }
@@ -1517,7 +1533,7 @@ impl DaemonBrowserSyncService {
                         "browser sync is paused while an older desktop app is running",
                     ));
                 }
-                let _cycle = self.cycle_mutex.lock().await;
+                let cycle = self.cycle_mutex.lock().await;
                 let (ctx, origin) = self.build_context().map_err(IpcError::from)?;
                 let data_dir = self.data_dir.clone();
                 let account_id = ferryx_foundation::blocking::run_blocking(move || {
@@ -1572,6 +1588,7 @@ impl DaemonBrowserSyncService {
                 let _ = self.registry.set_sync_account_id(Some(&account_id)).await;
                 let _ = self.registry.set_sync_enabled(true).await;
                 self.runtime_state.lock().lifecycle = BrowserSyncLifecycleState::Synced;
+                drop(cycle);
                 self.immediate_wake.notify_one();
                 Ok(Value::Null)
             }
@@ -1582,12 +1599,13 @@ impl DaemonBrowserSyncService {
                         "browser sync is paused while an older desktop app is running",
                     ));
                 }
-                let _cycle = self.cycle_mutex.lock().await;
+                let cycle = self.cycle_mutex.lock().await;
                 let (ctx, _) = self.build_context().map_err(IpcError::from)?;
                 let secret = ferryx_foundation::blocking::run_blocking(move || {
                     keys::reset_key(&ctx).map_err(IpcError::from)
                 })
                 .await?;
+                drop(cycle);
                 self.immediate_wake.notify_one();
                 Ok(Value::String(secret))
             }
