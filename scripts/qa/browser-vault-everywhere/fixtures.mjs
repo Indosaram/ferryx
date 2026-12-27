@@ -261,7 +261,7 @@ export async function startFixtureSuite({
   <input id="note" name="note" type="text" autocomplete="off">
   <button id="submit-note" type="submit">Save Note</button>
 </form>
-<div id="spacer" style="height:3000px">Scrollable content marker</div>
+<div id="spacer" style="position:relative;height:3000px">Scrollable content marker<div id="scroll-landmark" style="position:absolute;top:400px;left:16px;font-weight:bold">SCROLL_LANDMARK_Y420</div></div>
 <p id="bottom-marker">BOTTOM_OF_PAGE</p>`,
         );
       }

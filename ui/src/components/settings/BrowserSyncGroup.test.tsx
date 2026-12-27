@@ -187,16 +187,41 @@ describe("BrowserSyncGroup", () => {
     await vi.waitFor(() => expect(sync.recoverBrowserSync).toHaveBeenCalledWith("FXS1-AUTOJOIN"));
   });
 
-  it("surfaces accountMismatch state and lets the user turn off sync for the previous account", async () => {
+  it("surfaces accountMismatch state and lets the user switch sync to the current account or turn off sync", async () => {
     sync.getBrowserSyncStatus.mockResolvedValue({
       ...enabled,
       state: "accountMismatch",
       previousAccountId: "old-acct",
     });
+    sync.enableBrowserSync.mockResolvedValue({ outcome: "created", recoverySecret: "FXS1-SWITCHED" });
     sync.disableBrowserSync.mockResolvedValue(undefined);
     render(<BrowserSyncGroup />);
     expect(await screen.findByTestId("sync-account-mismatch")).toHaveTextContent(/different account/);
+    fireEvent.click(screen.getByTestId("sync-adopt-account"));
+    await vi.waitFor(() => expect(sync.enableBrowserSync).toHaveBeenCalledWith("Laptop", true));
+    expect(await screen.findByTestId("sync-recovery-secret")).toHaveTextContent("FXS1-SWITCHED");
     fireEvent.click(screen.getByTestId("sync-disconnect-account"));
     await vi.waitFor(() => expect(sync.disableBrowserSync).toHaveBeenCalledWith(false));
+  });
+
+  it("surfaces pausedOldApp state and disables Sync now", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue({
+      ...enabled,
+      state: "pausedOldApp",
+      pausedByOldApp: true,
+    });
+    render(<BrowserSyncGroup />);
+    expect(await screen.findByTestId("sync-paused-old-app")).toHaveTextContent(/older Ferryx app/);
+    expect(screen.getByTestId("sync-now")).toBeDisabled();
+  });
+
+  it("falls back to removeBrowserSyncDevice when an older daemon returns DAEMON_UPGRADE_REQUIRED", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue(enabled);
+    vault.removeSyncedMachine.mockRejectedValueOnce({ code: "DAEMON_UPGRADE_REQUIRED", message: "upgrade" });
+    sync.removeBrowserSyncDevice.mockResolvedValueOnce(undefined);
+    render(<BrowserSyncGroup />);
+    fireEvent.click(await screen.findByTestId("sync-device-remove"));
+    fireEvent.click(screen.getByTestId("sync-device-remove-confirm"));
+    await vi.waitFor(() => expect(sync.removeBrowserSyncDevice).toHaveBeenCalledWith("dev-b"));
   });
 });

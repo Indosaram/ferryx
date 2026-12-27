@@ -587,6 +587,7 @@ impl DaemonBrowserAgentHost {
                     profile_id: profile_id.map(str::to_string),
                     tab_id: None,
                     origin_engine: None,
+                    is_agent_tab: true,
                 },
                 None,
                 BrowserSecurityContext::Local,

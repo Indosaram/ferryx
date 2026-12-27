@@ -372,6 +372,8 @@ export type BrowserStoreActions = {
   dismissRemotelyClosedTab: (browserId: string) => BrowserStoreResult<{ tab: BrowserStoreTab; archived: boolean }>;
   /** Re-evaluates all `remotelyClosed` tabs and archives any whose protection has ended. */
   reapRemotelyClosedTabs: () => readonly BrowserArchiveEntry[];
+  /** Promotes a device-local agent tab from `"Agents"` into a real shared tab in `spaceId`. */
+  keepAgentTab: (tabId: string, spaceId?: string) => BrowserStoreResult<BrowserStoreTab>;
 };
 
 export type HydrateFromRegistrySnapshotOptions = {
@@ -2930,6 +2932,86 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         registryBridge?.onRemoteTabClosed?.(item.entry, item.liveBrowserId);
       }
       return reaped.reaped.map((item) => item.entry);
+    },
+
+    keepAgentTab(tabId, requestedSpaceId) {
+      const prev = getState();
+      const agentTab = (prev.agentTabs ?? []).find(
+        (candidate) => candidate.tabId === tabId || candidate.browserId === tabId,
+      );
+      if (!agentTab) return failure("unknown-tab");
+      const targetSpaceId = requestedSpaceId && prev.spaces[requestedSpaceId]
+        ? requestedSpaceId
+        : prev.activeSpaceId;
+      const targetSpace = prev.spaces[targetSpaceId];
+      if (!targetSpace) return failure("unknown-space");
+
+      const newTabId = (registryBridge !== null || prev.registryMode === "registry") && !hasCustomCreateId
+        ? createRegistryUuid()
+        : allocateSharedId("tab");
+      const existingToday = tabsInGroup(prev, targetSpaceId, "today", undefined);
+      const nextOrder = existingToday.length;
+      const lastRank = existingToday[existingToday.length - 1]?.rank;
+      const rank = lastRank ? rankAfter(lastRank) : rankInitial();
+      const profileId = agentTab.profileId && !isPrivateBrowserProfileId(agentTab.profileId)
+        ? agentTab.profileId
+        : targetSpace.profileId ?? DEFAULT_PROFILE_ID;
+      const url = agentTab.url?.trim() || "about:blank";
+      const title = agentTab.title?.trim() || "";
+      const isLive = agentTab.state === "live";
+
+      const keptTab: BrowserStoreTab = {
+        browserId: newTabId,
+        tabId: newTabId,
+        spaceId: targetSpaceId,
+        profileId,
+        section: "today",
+        order: nextOrder,
+        rank,
+        url,
+        title,
+        lastActiveAt: now(),
+        state: agentTab.state,
+        liveBrowserId: agentTab.browserId,
+        instanceOwner: agentTab.owner,
+        suspended: !isLive,
+        private: false,
+        agentControlled: false,
+        ...(registryBridge?.localDeviceId ? { originMachineId: registryBridge.localDeviceId } : {}),
+      };
+
+      const nextAgentTabs = (prev.agentTabs ?? []).filter(
+        (candidate) => candidate.tabId !== agentTab.tabId,
+      );
+      commit({
+        ...prev,
+        tabs: { ...prev.tabs, [newTabId]: keptTab },
+        agentTabs: nextAgentTabs,
+        activeBrowserIdBySpace: { ...prev.activeBrowserIdBySpace, [targetSpaceId]: newTabId },
+        mru: [newTabId, ...prev.mru.filter((id) => id !== newTabId)].slice(0, MAX_MRU_ENTRIES),
+      });
+
+      if (registryBridge) {
+        syncedTabIds.add(newTabId);
+        enqueueRegistryTx(
+          prev,
+          [
+            {
+              op: "keepAgentTab",
+              tabId: agentTab.tabId,
+              newTabId,
+              spaceId: targetSpaceId,
+              profileId,
+              section: "today",
+              rank,
+              ...(registryBridge.localDeviceId ? { originMachineId: registryBridge.localDeviceId } : {}),
+            },
+          ],
+          { onRollback: () => syncedTabIds.delete(newTabId) },
+        );
+      }
+
+      return success(keptTab);
     },
   };
 

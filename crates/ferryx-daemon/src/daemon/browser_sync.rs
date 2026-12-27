@@ -657,8 +657,11 @@ impl DaemonBrowserSyncService {
             // un-aware desktop streams and handover pause).
             self.refresh_old_app_pause().await;
             if *pause_rx.borrow() {
-                self.release_sync_lock();
-                self.library.close();
+                {
+                    let _cycle = self.cycle_mutex.lock().await;
+                    self.release_sync_lock();
+                    self.library.close();
+                }
                 tokio::select! {
                     _ = self.shutdown_notify.notified() => break,
                     changed = pause_rx.changed() => {
@@ -1608,11 +1611,27 @@ impl DaemonBrowserSyncService {
                 } else {
                     let _cycle = self.cycle_mutex.lock().await;
                     let (ctx, _) = self.build_context().map_err(IpcError::from)?;
+                    let target_device_id = device_id.clone();
                     ferryx_foundation::blocking::run_blocking(move || {
                         ctx.server.delete_device(&device_id).map_err(IpcError::from)
                     })
                     .await?;
-                    Ok(Value::Null)
+                    use ferryx_browser_host::vault_account_mailbox::{
+                        RemovalRotationStep, REMOVE_MACHINE_CONFIRM_TEXT,
+                    };
+                    let outcome = UnifiedRemovalOutcome {
+                        target_device_id,
+                        step: RemovalRotationStep::Done,
+                        locally_revoked: true,
+                        rotation_pending: false,
+                        recovery_secret_changed: false,
+                        new_recovery_secret: None,
+                        confirm_text: REMOVE_MACHINE_CONFIRM_TEXT.to_owned(),
+                        rotated_items: Vec::new(),
+                        revoked_principals: Vec::new(),
+                        last_error: None,
+                    };
+                    serde_json::to_value(outcome).map_err(|e| IpcError::internal(e.to_string()))
                 }
             }
             BrowserSyncOp::SetVaultAccountSync { enabled } => {

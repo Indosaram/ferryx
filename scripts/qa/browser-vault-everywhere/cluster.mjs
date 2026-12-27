@@ -1271,6 +1271,10 @@ export class IsolatedCluster {
           if (candidate && candidate.authStatus === 'paired' && candidate.online !== false) {
             return candidate;
           }
+          if (candidate && candidate.authStatus === 'paired' && candidate.online === false) {
+            // Wake the daemon's reachability probe loop (idle cadence is 5m) after a startup relay reconnect.
+            await client.daemonRpc({ type: 'pairedHostReachabilityList' }).catch(() => {});
+          }
           return null;
         },
         { timeoutMs, intervalMs: 250, label: `pair ${clientRole} -> ${targetRole}` },

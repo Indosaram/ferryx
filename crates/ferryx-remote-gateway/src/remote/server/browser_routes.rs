@@ -482,6 +482,7 @@ pub async fn open_headless_browser_session(
                 profile_id: body.profile_id,
                 tab_id: body.tab_id,
                 origin_engine,
+                is_agent_tab: false,
             },
             awake,
             crate::browser::security::BrowserSecurityContext::Remote,

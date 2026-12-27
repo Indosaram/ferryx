@@ -1328,3 +1328,27 @@ fn cli_parses_browser_login_send_browser_id_and_to_host() {
             .is_err()
     );
 }
+
+#[test]
+fn local_storage_import_script_guards_live_origin_in_js() {
+    use crate::browser::login_handoff::{build_local_storage_import_script, OriginLocalStorage};
+
+    let mut entries = BTreeMap::new();
+    entries.insert("session_token".to_owned(), "tok-123".to_owned());
+    let origins = vec![OriginLocalStorage {
+        origin: "https://app.example.com".to_owned(),
+        entries,
+    }];
+
+    let script = build_local_storage_import_script(&origins, "https://app.example.com/dashboard")
+        .expect("matching origin emits script");
+    assert!(
+        script.contains(r#"if (window.location.origin !== "https://app.example.com") return false;"#),
+        "script must guard window.location.origin atomically before localStorage.setItem: {script:?}"
+    );
+    assert!(script.contains("localStorage.setItem"));
+    assert!(
+        build_local_storage_import_script(&origins, "https://evil.example.com/login").is_none(),
+        "foreign origin must produce no import script"
+    );
+}

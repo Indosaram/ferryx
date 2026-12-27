@@ -39,7 +39,7 @@ import { listen } from "@tauri-apps/api/event";
 
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { openBrowserExtensionPage, openSettingsSection } from "../../../lib/browserExtensions";
-import { getBrowserScroll } from "../../../lib/browserHistory";
+import { getBrowserScroll, recordBrowserScroll } from "../../../lib/browserHistory";
 import {
   formatLoginHandoffHeadline,
   listSendLoginTargets,
@@ -68,12 +68,14 @@ import {
   createBrowser,
   focusAppWebview,
   focusBrowser,
+  getBrowserPageScroll,
   getBrowserSnapshotCapability,
   navigateBrowser,
   openBrowserDevtools,
   openExternalUrl,
   reloadBrowser,
   requestBrowserShortcut,
+  setBrowserPageScroll,
   type BrowserReloadOptions,
   type BrowserSnapshotCapability,
 } from "../../../lib/browserTauri";
@@ -100,9 +102,14 @@ import {
   selectTabsInSection,
   selectTodayTabs,
   useBrowserStore,
+  type BrowserAgentTab,
   type BrowserStore,
 } from "../../../state/browserStore";
-import { useGlobalBrowserStoreSync } from "../../../state/browserSessionHydration";
+import {
+  registerPendingBrowserScrollRestore,
+  takePendingBrowserScrollRestore,
+  useGlobalBrowserStoreSync,
+} from "../../../state/browserSessionHydration";
 import { remoteHostStore, selectHostList } from "../../../state/remoteHostStore";
 import { RemoteBrowserPane } from "../../RemoteBrowserPane";
 import { toast } from "../../ui/sonner";
@@ -291,11 +298,45 @@ export function useMahoBrowserRuntime(enabled: boolean, store: BrowserStore = br
         store.updateTabPageState(op.tabId, op.pageState ?? null);
       },
     });
+    const emitPageState = (
+      tabId: string,
+      scrollX: number,
+      scrollY: number,
+      zoom: number,
+      forUrl: string,
+    ) => {
+      pageStateThrottle.record(tabId, { scrollX, scrollY, zoom, forUrl });
+    };
+
+    const captureLiveScroll = (tabId: string, liveBrowserId: string, expectedUrl: string, fallbackZoom: number) => {
+      void getBrowserPageScroll(liveBrowserId).then((measured) => {
+        if (!measured) return;
+        const current = store.getState();
+        const latestTab = current.tabs[tabId];
+        if (
+          !latestTab
+          || current.registryMode !== "registry"
+          || latestTab.private
+          || isPrivateBrowserProfileId(latestTab.profileId)
+        ) {
+          return;
+        }
+        const effectiveUrl = measured.url || expectedUrl;
+        if (!effectiveUrl || (latestTab.url && latestTab.url !== effectiveUrl)) return;
+        recordBrowserScroll(liveBrowserId, effectiveUrl, { x: measured.x, y: measured.y });
+        const zoom = latestTab.pageState?.forUrl === effectiveUrl
+          ? latestTab.pageState.zoom
+          : fallbackZoom;
+        emitPageState(latestTab.browserId, measured.x, measured.y, zoom, effectiveUrl);
+      });
+    };
+
     const stopNavListener = onBrowserStateChanged((event) => {
       if (event.loading !== false) return;
       const current = store.getState();
       if (current.miniBrowserId === event.browserId) return;
-      const tab = current.tabs[event.browserId];
+      const tab = current.tabs[event.browserId]
+        ?? Object.values(current.tabs).find((candidate) => candidate.liveBrowserId === event.browserId);
       if (!tab) return;
       const profileId = tab.private || isPrivateBrowserProfileId(tab.profileId)
         ? PRIVATE_BROWSER_PROFILE.id
@@ -307,23 +348,87 @@ export function useMahoBrowserRuntime(enabled: boolean, store: BrowserStore = br
         && !isPrivateBrowserProfileId(tab.profileId)
         && event.url
       ) {
-        const scroll = getBrowserScroll(event.browserId, event.url);
         const rawZoom = (event as { zoomFactor?: unknown }).zoomFactor;
         const zoom = typeof rawZoom === "number" && Number.isFinite(rawZoom)
           ? rawZoom
           : (tab.pageState?.forUrl === event.url ? tab.pageState.zoom : 1);
-        pageStateThrottle.record(tab.browserId, {
-          scrollX: scroll?.x ?? (tab.pageState?.forUrl === event.url ? tab.pageState.scrollX : 0),
-          scrollY: scroll?.y ?? (tab.pageState?.forUrl === event.url ? tab.pageState.scrollY : 0),
-          zoom,
-          forUrl: event.url,
-        });
+        const pendingRestore = takePendingBrowserScrollRestore(event.browserId, event.url)
+          ?? takePendingBrowserScrollRestore(tab.browserId, event.url);
+        if (pendingRestore) {
+          recordBrowserScroll(event.browserId, event.url, {
+            x: pendingRestore.scrollX,
+            y: pendingRestore.scrollY,
+          });
+          void setBrowserPageScroll(
+            event.browserId,
+            pendingRestore.scrollX,
+            pendingRestore.scrollY,
+            event.url,
+          ).catch(() => undefined);
+          emitPageState(tab.browserId, pendingRestore.scrollX, pendingRestore.scrollY, zoom, event.url);
+          return;
+        }
+        const cachedScroll = getBrowserScroll(event.browserId, event.url);
+        if (cachedScroll) {
+          emitPageState(tab.browserId, cachedScroll.x, cachedScroll.y, zoom, event.url);
+        }
+        captureLiveScroll(tab.browserId, event.browserId, event.url, zoom);
       }
     });
+
+    // Capture live user scroll changes on the active non-private tab at most once every 5 s
+    // (throttled & deduplicated by `PageStateThrottle`) and whenever switching away from a tab.
+    let lastObservedActiveId = selectFocusedBrowserId(store.getState());
+    const stopStoreSub = store.subscribe(() => {
+      const current = store.getState();
+      const nextActiveId = selectFocusedBrowserId(current);
+      if (nextActiveId !== lastObservedActiveId) {
+        const prevId = lastObservedActiveId;
+        lastObservedActiveId = nextActiveId;
+        if (prevId && current.registryMode === "registry") {
+          const prevTab = current.tabs[prevId];
+          if (
+            prevTab
+            && !prevTab.suspended
+            && !prevTab.private
+            && !isPrivateBrowserProfileId(prevTab.profileId)
+            && prevTab.url
+          ) {
+            const zoom = prevTab.pageState?.forUrl === prevTab.url ? prevTab.pageState.zoom : 1;
+            captureLiveScroll(prevTab.browserId, prevTab.liveBrowserId ?? prevTab.browserId, prevTab.url, zoom);
+          }
+        }
+      }
+    });
+    const scrollPollInterval = typeof window !== "undefined"
+      ? window.setInterval(() => {
+          const current = store.getState();
+          if (current.registryMode !== "registry") return;
+          const activeId = selectFocusedBrowserId(current);
+          if (!activeId) return;
+          const tab = current.tabs[activeId];
+          if (
+            !tab
+            || tab.suspended
+            || tab.private
+            || isPrivateBrowserProfileId(tab.profileId)
+            || !tab.url
+          ) {
+            return;
+          }
+          const zoom = tab.pageState?.forUrl === tab.url ? tab.pageState.zoom : 1;
+          captureLiveScroll(tab.browserId, tab.liveBrowserId ?? tab.browserId, tab.url, zoom);
+        }, 5_000)
+      : null;
+
     const stopOpener = registerMiniBrowserLinkOpener(async (url) => {
       await openMiniBrowserTab(url, store).catch(() => undefined);
     });
     return () => {
+      if (scrollPollInterval !== null && typeof window !== "undefined") {
+        window.clearInterval(scrollPollInterval);
+      }
+      stopStoreSub();
       pageStateThrottle.dispose();
       stopOpener();
       void stopNavListener.then((stop) => stop(), () => undefined);
@@ -732,6 +837,44 @@ export function useMahoBrowserShell({
       landOnMahoTab(store, browserId);
     },
     [store],
+  );
+
+  const handleSelectAgentTab = useCallback(
+    (agentTab: BrowserAgentTab) => {
+      const current = store.getState();
+      if (current.tabs[agentTab.browserId]) {
+        activateTab(agentTab.browserId);
+        return;
+      }
+      if (agentTab.url && /^https?:\/\//i.test(agentTab.url)) {
+        // Inspect the agent tab in the transient mini browser without silently promoting it into
+        // a shared tab — only clicking "Keep" promotes an agent tab into the shared registry.
+        void openMiniBrowserTab(agentTab.url, store).catch(reportMahoActionFailure("Open agent tab"));
+        return;
+      }
+      void focusBrowser(agentTab.browserId).catch(() => undefined);
+    },
+    [activateTab, store],
+  );
+
+  const handleKeepAgentTab = useCallback(
+    (agentTab: BrowserAgentTab) => {
+      const kept = store.keepAgentTab(agentTab.tabId);
+      if (!kept.ok) {
+        toast.error("Could not keep agent tab");
+        return;
+      }
+      if (kept.value.pageState) {
+        registerPendingBrowserScrollRestore(
+          kept.value.browserId,
+          kept.value.pageState.scrollX,
+          kept.value.pageState.scrollY,
+          kept.value.pageState.forUrl,
+        );
+      }
+      activateTab(kept.value.browserId);
+    },
+    [activateTab, store],
   );
 
   const handleViewLiveOnMachine = useCallback(
@@ -1196,6 +1339,8 @@ export function useMahoBrowserShell({
           remoteLiveTabsByTabId={remoteLiveTabsByTabId}
           onViewLiveOnMachine={handleViewLiveOnMachine}
           syncedTabActions={effectiveSyncedTabActions}
+          onSelectAgentTab={handleSelectAgentTab}
+          onKeepAgentTab={handleKeepAgentTab}
           agentPanelOpen={agentPanelOpen}
           onToggleAgentPanel={() => setAgentPanelOpen((open) => !open)}
           controlActivity={(

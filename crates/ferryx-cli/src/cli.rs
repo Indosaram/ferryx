@@ -6747,6 +6747,77 @@ pub fn is_headless_browser_command(command: &BrowserCliCommand) -> bool {
         .is_some_and(crate::remote::headless_browser_backend::is_headless_browser_id)
 }
 
+/// Runs one browser command on a local daemon-owned headless tab (`headless-*`).
+///
+/// Prefers the daemon's unified local browser agent endpoint (`browser.sock.daemon`), which
+/// supports all verbs (`eval`, `screenshot`, `read`, `close`, `cookies`, `storage`, `console`,
+/// `network`, etc.) and enforces `controllerAuth` / `BROWSER_CONTROLLER_PAIRING_REQUIRED`.
+/// Falls back to legacy `DaemonRequest::Browser` (`run_browser_cli_on_daemon`) ONLY when the
+/// daemon lacks `browser.sock.daemon` (rolling upgrade against an older daemon).
+pub fn run_browser_cli_headless_local(command: BrowserCliCommand) -> Result<(), HostRefusal> {
+    let runtime = browser_cli_runtime().map_err(|message| HostRefusal {
+        code: "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
+        message,
+    })?;
+    let cwd = std::env::current_dir().map_err(|error| HostRefusal {
+        code: "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
+        message: format!("failed to read current directory: {error}"),
+    })?;
+    let home = cli_home_dir();
+    let prepared =
+        with_default_screenshot_path(command.clone()).map_err(|message| HostRefusal {
+            code: "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
+            message,
+        })?;
+    let request = absolutize_browser_cli_paths(
+        with_cli_postcondition(browser_cli_request(prepared.clone())).map_err(|message| {
+            HostRefusal {
+                code: "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
+                message,
+            }
+        })?,
+        &cwd,
+        home.as_deref(),
+    );
+    match runtime.block_on(crate::ipc::browser_cli::send_daemon_browser_cli_request(
+        request,
+    )) {
+        Ok(BrowserCliResponse::Error { code, message, .. }) => Err(HostRefusal {
+            code: leak_error_code(code),
+            message,
+        }),
+        Ok(response) => {
+            let output = format_browser_cli_response(&prepared, response).map_err(|message| {
+                HostRefusal {
+                    code: "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
+                    message,
+                }
+            })?;
+            println!("{output}");
+            Ok(())
+        }
+        Err(crate::browser::BrowserError::CliUnavailable(_)) => run_browser_cli_on_daemon(command),
+        Err(error) => Err(HostRefusal {
+            code: "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
+            message: error.to_string(),
+        }),
+    }
+}
+
+fn leak_error_code(code: String) -> &'static str {
+    match code.as_str() {
+        "BROWSER_CONTROLLER_PAIRING_REQUIRED" => "BROWSER_CONTROLLER_PAIRING_REQUIRED",
+        "BROWSER_FORBIDDEN" => "BROWSER_FORBIDDEN",
+        "BROWSER_NOT_FOUND" => "BROWSER_NOT_FOUND",
+        "BROWSER_DRIVER_BUSY" => "BROWSER_DRIVER_BUSY",
+        "BROWSER_UNAVAILABLE" => "BROWSER_UNAVAILABLE",
+        "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL" => "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL",
+        "APPROVAL_NEEDS_APP" => "APPROVAL_NEEDS_APP",
+        "OPERATION_OUTCOME_UNKNOWN" => "OPERATION_OUTCOME_UNKNOWN",
+        _ => "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
+    }
+}
+
 /// Runs one browser command on this machine's daemon-owned headless tab, through the daemon's
 /// own browser backend (`DaemonRequest::Browser` with no host): the same command whitelist,
 /// fences and refusal codes as on a paired host, with no desktop app needed.

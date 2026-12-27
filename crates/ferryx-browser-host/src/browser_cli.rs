@@ -2533,6 +2533,15 @@ pub async fn send_browser_cli_request(
     send_browser_cli_request_as(request, auth).await
 }
 
+/// Sends one browser CLI request directly to the daemon's local browser agent endpoint
+/// (`browser.sock.daemon`), preserving `controllerAuth` and full verb support.
+pub async fn send_daemon_browser_cli_request(
+    request: BrowserCliRequest,
+) -> Result<BrowserCliResponse, BrowserError> {
+    let auth = cli_controller_auth().await?;
+    send_browser_cli_request_at_path_as(request, &daemon_browser_cli_socket_path(), auth).await
+}
+
 /// Sends one request as the given controller (the pipe and MCP adapters pick their
 /// credential once per request), resolving desktop endpoint first and daemon endpoint second.
 pub async fn send_browser_cli_request_as(

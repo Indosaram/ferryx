@@ -1391,8 +1391,8 @@ impl LoginHandoffService {
                 let linked_device_id =
                     ferryx_vault::auto_sync::host_vault_device_id(&slot_vault_home, &host.host_id)
                         .await;
-                let target_device_id = match linked_device_id {
-                    Some(id) => id,
+                let (target_device_id, unverified_intro) = match linked_device_id {
+                    Some(id) => (id, None),
                     None => {
                         let intro_reply = paired_host_client::host_secure_request(
                             &service,
@@ -1410,12 +1410,17 @@ impl LoginHandoffService {
                         let intro: VaultDeviceIntroV1 =
                             serde_json::from_slice(&intro_reply.body)
                                 .map_err(|_| LoginHandoffError::UntrustedSigner)?;
-                        intro.sender_device_id
+                        (intro.sender_device_id.clone(), Some(intro))
                     }
                 };
                 let device = self
                     .lookup_enrolled_target_device(&vault, &target_device_id)
                     .await?;
+                if let Some(intro) = unverified_intro {
+                    intro
+                        .verify(&device.ed25519_pub)
+                        .map_err(|_| LoginHandoffError::UntrustedSigner)?;
+                }
                 (host.display_label, host.host_id, device)
             };
 
@@ -1713,6 +1718,7 @@ impl DaemonLoginHandoffBrowserAdapter {
                             profile_id: Some(payload.profile_id.clone()),
                             tab_id: payload.tab_id.clone(),
                             origin_engine: None,
+                            is_agent_tab: false,
                         },
                         None,
                         BrowserSecurityContext::Local,
@@ -1740,7 +1746,7 @@ impl DaemonLoginHandoffBrowserAdapter {
 
         // Ensure the tab is on the target origin before writing localStorage in memory.
         if !payload.local_storage.is_empty() {
-            let mut current_url = headless
+            let current_url = headless
                 .manager()
                 .get_state(&browser_id)
                 .map(|s| s.url)
@@ -1751,6 +1757,7 @@ impl DaemonLoginHandoffBrowserAdapter {
                     .await;
             }
             let origin_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut origin_matched = false;
             loop {
                 let live_origin = if cef_engine::is_cef_tab(&tab) {
                     cef_backend::eval(&tab, "String(window.location.origin || '')")
@@ -1766,6 +1773,7 @@ impl DaemonLoginHandoffBrowserAdapter {
                 if live_origin.as_deref().is_some_and(|raw| {
                     same_web_origin(raw.trim().trim_matches('"'), &payload.tab_url)
                 }) {
+                    origin_matched = true;
                     break;
                 }
                 if tokio::time::Instant::now() >= origin_deadline {
@@ -1773,19 +1781,16 @@ impl DaemonLoginHandoffBrowserAdapter {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            current_url = headless
-                .manager()
-                .get_state(&browser_id)
-                .map(|s| s.url)
-                .unwrap_or_else(|_| payload.tab_url.clone());
-            if let Some(script) =
-                build_local_storage_import_script(&payload.local_storage, &current_url)
-            {
-                let _ = if cef_engine::is_cef_tab(&tab) {
-                    cef_backend::eval(&tab, script.as_str()).await.ok()
-                } else {
-                    headless.engine().evaluate(&tab, script.as_str()).await.ok()
-                };
+            if origin_matched {
+                if let Some(script) =
+                    build_local_storage_import_script(&payload.local_storage, &payload.tab_url)
+                {
+                    let _ = if cef_engine::is_cef_tab(&tab) {
+                        cef_backend::eval(&tab, script.as_str()).await.ok()
+                    } else {
+                        headless.engine().evaluate(&tab, script.as_str()).await.ok()
+                    };
+                }
             }
         }
 
@@ -1817,8 +1822,9 @@ impl DaemonLoginHandoffBrowserAdapter {
         // local or remote pages are not prematurely classified as `Unknown`.
         let reload_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut status_code: Option<u16> = None;
+        let is_cef = cef_engine::is_cef_tab(&tab);
         loop {
-            if cef_engine::is_cef_tab(&tab) {
+            if is_cef {
                 if let Ok(listing) = cdp_automation::network_list(&tab, Some(32), false).await {
                     status_code = listing
                         .entries
@@ -1836,7 +1842,7 @@ impl DaemonLoginHandoffBrowserAdapter {
                 .get_state(&browser_id)
                 .map(|s| s.loading)
                 .unwrap_or(false);
-            if status_code.is_some() && !still_loading {
+            if (!is_cef || status_code.is_some()) && !still_loading {
                 break;
             }
             if tokio::time::Instant::now() >= reload_deadline {
@@ -1962,12 +1968,18 @@ pub fn parse_origin_local_storage_dump(
 }
 
 /// Builds an in-memory JS snippet writing ONLY `localStorage` entries whose origin matches
-/// `current_url`. Returns `None` when no entry matches.
+/// `current_url`, guarded atomically inside JS by `window.location.origin === expectedOrigin`.
+/// Returns `None` when no entry matches.
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub fn build_local_storage_import_script(
     origins: &[OriginLocalStorage],
     current_url: &str,
 ) -> Option<Zeroizing<String>> {
+    let expected_origin = url::Url::parse(current_url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())?;
+    let expected_origin_json = serde_json::to_string(&expected_origin).ok()?;
     let mut parts = Vec::new();
     for bucket in origins {
         if !same_web_origin(&bucket.origin, current_url) {
@@ -1983,7 +1995,7 @@ pub fn build_local_storage_import_script(
         return None;
     }
     Some(Zeroizing::new(format!(
-        "(() => {{\n{}\nreturn true;\n}})()",
+        "(() => {{\nif (window.location.origin !== {expected_origin_json}) return false;\n{}\nreturn true;\n}})()",
         parts.join("\n")
     )))
 }

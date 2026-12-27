@@ -21,6 +21,7 @@ import {
   onBrowserSessionResumed,
   onBrowserStateChanged,
   resolveCreateRequest,
+  setBrowserPageScroll,
   setBrowserZoom,
   setSuspendedBrowsers,
   type BrowserStateChangedPayload,
@@ -40,6 +41,35 @@ import { markBrowserSessionFailure, recoverBrowserSession } from "./browserSessi
 import type { WorkspaceState } from "./workspaceStore";
 
 export const BROWSER_SCROLL_RESTORED_EVENT = "ferryx:browser-scroll-restored";
+
+type PendingScrollRestore = {
+  scrollX: number;
+  scrollY: number;
+  forUrl: string;
+};
+
+const pendingBrowserScrollRestores = new Map<string, PendingScrollRestore>();
+
+export function registerPendingBrowserScrollRestore(
+  browserId: string,
+  scrollX: number,
+  scrollY: number,
+  forUrl: string,
+): void {
+  if (!browserId || !forUrl) return;
+  pendingBrowserScrollRestores.set(browserId, { scrollX, scrollY, forUrl });
+}
+
+export function takePendingBrowserScrollRestore(
+  browserId: string,
+  loadedUrl: string,
+): { scrollX: number; scrollY: number } | null {
+  const pending = pendingBrowserScrollRestores.get(browserId);
+  if (!pending) return null;
+  pendingBrowserScrollRestores.delete(browserId);
+  if (pending.forUrl !== loadedUrl) return null;
+  return { scrollX: pending.scrollX, scrollY: pending.scrollY };
+}
 
 export type { BrowserScrollPosition };
 
@@ -445,6 +475,15 @@ export async function ensureBrowserSessionOnShow(browserId: string, store: Brows
         y: restoredPageState.scrollY,
       };
       recordBrowserScroll(browserId, loadedUrl, scrollPosition);
+      registerPendingBrowserScrollRestore(
+        browserId,
+        scrollPosition.x,
+        scrollPosition.y,
+        loadedUrl,
+      );
+      void setBrowserPageScroll(browserId, scrollPosition.x, scrollPosition.y, loadedUrl).catch(
+        () => undefined,
+      );
       if (typeof window !== "undefined") {
         window.dispatchEvent(
           new CustomEvent(BROWSER_SCROLL_RESTORED_EVENT, {

@@ -603,6 +603,9 @@ async fn only_a_control_device_of_a_headless_host_is_offered_new_tabs() {
 
 #[tokio::test]
 async fn open_route_reports_profile_id_login_state_and_conflict_when_desktop_owns_profile() {
+    use crate::browser::profile_lock::{ProfileOwnerKind, ProfileOwnerLock};
+    use crate::daemon::protocol::AppSeenState;
+
     let root = tempfile::tempdir().unwrap();
     let engine = FakeEngine::ready();
     let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());

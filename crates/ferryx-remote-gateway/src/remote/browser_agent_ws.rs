@@ -576,25 +576,44 @@ fn record_audit(
         });
 }
 
-fn desktop_cli_socket_available() -> bool {
-    ferryx_browser_host::browser_cli::browser_cli_socket_path().exists()
+enum DesktopForwardOutcome<T> {
+    /// Pre-connect refusal: desktop GUI socket is absent, unreachable, or peer-unverified.
+    /// Safe to fall back because no request bytes were transmitted to desktop.
+    Unavailable,
+    /// Desktop GUI returned a concrete response.
+    Completed(T),
+    /// Request was transmitted to desktop GUI, then timed out or lost the connection.
+    /// Must NEVER fall back to re-executing on headless or starting a duplicate approval.
+    LostOutcome(String),
+}
+
+fn desktop_cli_socket_path_if_enabled() -> Option<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        if std::env::var_os("FERRYX_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            return None;
+        }
+    }
+    Some(ferryx_browser_host::browser_cli::browser_cli_socket_path())
 }
 
 async fn try_desktop_gui_approval(
     controller: Option<&ForwardedController>,
     tool: ToolId,
     file_path: Option<&str>,
-) -> Option<Result<(), (String, String, Option<Value>)>> {
-    if !desktop_cli_socket_available() {
-        return None;
-    }
-    let socket_path = ferryx_browser_host::browser_cli::browser_cli_socket_path();
+) -> DesktopForwardOutcome<Result<(), (String, String, Option<Value>)>> {
+    let Some(socket_path) = desktop_cli_socket_path_if_enabled() else {
+        return DesktopForwardOutcome::Unavailable;
+    };
     let req = BrowserCliRequest::DaemonAgentApproval {
         controller_id: controller.map(|c| c.controller_id.clone()),
         tool: tool.as_str().to_string(),
         file_path: file_path.map(str::to_string),
     };
-    let reply = tokio::time::timeout(
+    let reply = match tokio::time::timeout(
         Duration::from_secs(130),
         ferryx_browser_host::browser_cli::send_verified_browser_cli_request_at_path(
             req,
@@ -602,42 +621,57 @@ async fn try_desktop_gui_approval(
         ),
     )
     .await
-    .ok()?
-    .ok()?;
+    {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(crate::browser::BrowserError::CliUnavailable(_))) => {
+            return DesktopForwardOutcome::Unavailable;
+        }
+        Ok(Err(error)) => {
+            return DesktopForwardOutcome::LostOutcome(error.to_string());
+        }
+        Err(_) => {
+            return DesktopForwardOutcome::LostOutcome(
+                "timed out waiting for desktop approval response".to_string(),
+            );
+        }
+    };
     match reply {
         BrowserCliResponse::DaemonAgentApprovalResult {
             resolution: ApprovalResolution::ApproveOnce | ApprovalResolution::ApprovePersistent,
-        } => Some(Ok(())),
+        } => DesktopForwardOutcome::Completed(Ok(())),
         BrowserCliResponse::DaemonAgentApprovalResult {
             resolution: ApprovalResolution::Expired,
-        } => Some(Err((
+        } => DesktopForwardOutcome::Completed(Err((
             BROWSER_FORBIDDEN.to_string(),
             format!("approval request for {} expired", tool.as_str()),
             Some(json!({ "tool": tool.as_str(), "resolution": "expired" })),
         ))),
-        BrowserCliResponse::DaemonAgentApprovalResult { .. } => Some(Err((
-            BROWSER_FORBIDDEN.to_string(),
-            format!("approval request for {} was denied", tool.as_str()),
-            Some(json!({ "tool": tool.as_str(), "resolution": "deny" })),
-        ))),
-        BrowserCliResponse::Error { message, .. } => Some(Err((
+        BrowserCliResponse::DaemonAgentApprovalResult { .. } => {
+            DesktopForwardOutcome::Completed(Err((
+                BROWSER_FORBIDDEN.to_string(),
+                format!("approval request for {} was denied", tool.as_str()),
+                Some(json!({ "tool": tool.as_str(), "resolution": "deny" })),
+            )))
+        }
+        BrowserCliResponse::Error { message, .. } => DesktopForwardOutcome::Completed(Err((
             BROWSER_FORBIDDEN.to_string(),
             message,
             Some(json!({ "tool": tool.as_str() })),
         ))),
-        _ => None,
+        _ => DesktopForwardOutcome::LostOutcome("unexpected desktop approval response".to_string()),
     }
 }
 
-async fn try_forward_to_desktop_gui(request: BrowserCliRequest) -> Option<BrowserCliResponse> {
-    if !desktop_cli_socket_available() {
-        return None;
-    }
-    let socket_path = ferryx_browser_host::browser_cli::browser_cli_socket_path();
+async fn try_forward_to_desktop_gui(
+    request: BrowserCliRequest,
+) -> DesktopForwardOutcome<BrowserCliResponse> {
+    let Some(socket_path) = desktop_cli_socket_path_if_enabled() else {
+        return DesktopForwardOutcome::Unavailable;
+    };
     let req = BrowserCliRequest::DaemonAgentForward {
         request: Box::new(request),
     };
-    tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(30),
         ferryx_browser_host::browser_cli::send_verified_browser_cli_request_at_path(
             req,
@@ -645,8 +679,16 @@ async fn try_forward_to_desktop_gui(request: BrowserCliRequest) -> Option<Browse
         ),
     )
     .await
-    .ok()?
-    .ok()
+    {
+        Ok(Ok(reply)) => DesktopForwardOutcome::Completed(reply),
+        Ok(Err(crate::browser::BrowserError::CliUnavailable(_))) => {
+            DesktopForwardOutcome::Unavailable
+        }
+        Ok(Err(error)) => DesktopForwardOutcome::LostOutcome(error.to_string()),
+        Err(_) => DesktopForwardOutcome::LostOutcome(
+            "timed out waiting for desktop browser response".to_string(),
+        ),
+    }
 }
 
 async fn authorize_high_risk_operation(
@@ -671,9 +713,22 @@ async fn authorize_high_risk_operation(
 
     if host.is_headless() {
         // When a local desktop app is attached on this machine, show its interactive approval
-        // card first before falling back to remote headless approval offers.
-        if let Some(desktop_outcome) = try_desktop_gui_approval(controller, tool, file_path).await {
-            return desktop_outcome;
+        // card first before falling back to remote headless approval offers. Only fall back on
+        // pre-connect unavailability; a post-send timeout or drop fails closed so we never trigger
+        // a duplicate approval cycle.
+        match try_desktop_gui_approval(controller, tool, file_path).await {
+            DesktopForwardOutcome::Completed(desktop_outcome) => return desktop_outcome,
+            DesktopForwardOutcome::LostOutcome(message) => {
+                return Err((
+                    OPERATION_OUTCOME_UNKNOWN.to_string(),
+                    format!(
+                        "desktop approval for {} lost connection: {message}",
+                        tool.as_str()
+                    ),
+                    Some(json!({ "tool": tool.as_str() })),
+                ));
+            }
+            DesktopForwardOutcome::Unavailable => {}
         }
         if let Some(hook) = state.remote_browser_approval_hook() {
             return match hook.authorize(approval_req).await {
@@ -1022,7 +1077,7 @@ async fn execute_browser_ws_request(
         .is_some_and(|id| host.resolve_tab(id).is_some());
     let should_try_desktop = host.is_headless()
         && !target_in_local_host
-        && desktop_cli_socket_available()
+        && desktop_cli_socket_path_if_enabled().is_some()
         && (target_browser_id.is_some()
             || matches!(
                 request,
@@ -1035,8 +1090,13 @@ async fn execute_browser_ws_request(
 
     let raw_response = if should_try_desktop {
         match try_forward_to_desktop_gui(request.clone()).await {
-            Some(desktop_response) => desktop_response,
-            None => host.run_tool(request).await,
+            DesktopForwardOutcome::Completed(desktop_response) => desktop_response,
+            DesktopForwardOutcome::Unavailable => host.run_tool(request).await,
+            DesktopForwardOutcome::LostOutcome(message) => BrowserCliResponse::Error {
+                code: OPERATION_OUTCOME_UNKNOWN.to_string(),
+                message: format!("desktop browser command lost connection: {message}"),
+                details: Some(json!({ "tool": tool.as_str() })),
+            },
         }
     } else {
         host.run_tool(request).await

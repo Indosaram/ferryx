@@ -199,18 +199,24 @@ fn cycle(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
 static LEGACY_LOOP_HOLDS_SYNC_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-struct LegacyLoopSyncLockGuard(SyncLockFile);
+struct LegacyLoopSyncLockGuard(Option<SyncLockFile>);
 
 impl LegacyLoopSyncLockGuard {
     fn new(lock: SyncLockFile) -> Self {
+        let _cycle = CYCLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         LEGACY_LOOP_HOLDS_SYNC_LOCK.store(true, std::sync::atomic::Ordering::Release);
-        Self(lock)
+        Self(Some(lock))
     }
 }
 
 impl Drop for LegacyLoopSyncLockGuard {
     fn drop(&mut self) {
+        // Hold `CYCLE_LOCK` while clearing the flag and dropping the OS `SyncLockFile` so a
+        // concurrent `cmd_browser_sync_now -> run_cycle` can never remain inside `cycle(&ctx)`
+        // after `sync.lock` has been handed back to the daemon.
+        let _cycle = CYCLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         LEGACY_LOOP_HOLDS_SYNC_LOCK.store(false, std::sync::atomic::Ordering::Release);
+        let _ = self.0.take();
     }
 }
 
@@ -327,10 +333,17 @@ pub fn start_sync_loop<R: tauri::Runtime, L: DaemonLifecycle + 'static>(
                 }
                 continue;
             };
-            let _loop_lock = LegacyLoopSyncLockGuard::new(raw_loop_lock);
+            let loop_lock = ferryx_foundation::blocking::run_blocking(move || {
+                Ok::<_, IpcError>(LegacyLoopSyncLockGuard::new(raw_loop_lock))
+            })
+            .await
+            .ok();
+            let Some(loop_lock) = loop_lock else {
+                continue;
+            };
 
             // Inner legacy loop while holding `sync.lock`; breaks immediately if daemon acquires
-            // `browserSyncV1`, dropping `_loop_lock` before the daemon takes over.
+            // `browserSyncV1`, dropping `loop_lock` under `CYCLE_LOCK` before the daemon takes over.
             while !*daemon_owned_rx.borrow() {
                 let outcome = locked(&app, |local| {
                     let state = local.state()?;
@@ -386,6 +399,11 @@ pub fn start_sync_loop<R: tauri::Runtime, L: DaemonLifecycle + 'static>(
                     () = tokio::time::sleep(delay) => {}
                 }
             }
+            let _ = ferryx_foundation::blocking::run_blocking(move || {
+                drop(loop_lock);
+                Ok::<_, IpcError>(())
+            })
+            .await;
         }
     }));
 }
@@ -405,6 +423,10 @@ pub struct SyncStatusView {
     pub state: Option<BrowserSyncLifecycleState>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opted_out: bool,
+    #[serde(default)]
+    pub paused_by_old_app: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_account_id: Option<String>,
     #[serde(default)]
     pub vault_account_sync_enabled: bool,
     #[serde(default)]
@@ -436,6 +458,8 @@ pub async fn cmd_browser_sync_status<R: tauri::Runtime>(
             last_error: state.last_error()?,
             state: None,
             opted_out: false,
+            paused_by_old_app: false,
+            previous_account_id: None,
             vault_account_sync_enabled: false,
             vault_rotation_pending: false,
         })
@@ -456,13 +480,15 @@ pub async fn cmd_browser_sync_devices<R: tauri::Runtime>(
 pub async fn cmd_browser_sync_enable<R: tauri::Runtime>(
     app: AppHandle<R>,
     device_name: String,
+    adopt_different_account: Option<bool>,
 ) -> Result<EnableOutcome, IpcError> {
+    let adopt = adopt_different_account.unwrap_or(false);
     if let Some(result) = try_daemon_sync(
         &app,
         BrowserSyncOp::Enable {
             device_name: device_name.clone(),
             show_secret: true,
-            adopt_different_account: false,
+            adopt_different_account: adopt,
         },
     )
     .await
@@ -471,6 +497,9 @@ pub async fn cmd_browser_sync_enable<R: tauri::Runtime>(
     }
     let outcome = locked(&app, move |local| {
         let (ctx, origin) = local.context()?;
+        if adopt {
+            local.state()?.forget_server()?;
+        }
         let outcome = keys::enable(&ctx, &device_name, &origin)?;
         local.state()?.set_last_error(None)?;
         Ok(outcome)

@@ -36,7 +36,6 @@ use crate::daemon::protocol::{
 };
 use crate::ipc::browser_cli::{BrowserCliRequest, BrowserCliResponse, BrowserVaultCliAction};
 use crate::paired_host::service::PairedHostService;
-use crate::paired_host::test_e2e_relay::MockE2eRelay;
 use crate::remote::auth::{DeviceAccessScope, DevicePermission};
 use crate::remote::browser_agent_ws::*;
 use crate::remote::browser_backend::InProcessBrowserServiceBackend;
@@ -46,6 +45,7 @@ use crate::remote::server::create_remote_router;
 use crate::remote::state::RemoteGatewayState;
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
+use ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay;
 
 struct TestGateway {
     state: Arc<RemoteGatewayState>,
