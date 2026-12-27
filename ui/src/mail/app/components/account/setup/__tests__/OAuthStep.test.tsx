@@ -11,7 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   cancelOAuth: vi.fn<(state: string) => Promise<boolean>>(),
 }));
 
-vi.mock("../../../../api", () => apiMocks);
+vi.mock("../../../../api", () => ({ getAppSetting: vi.fn(async () => null), ...apiMocks }));
 
 vi.mock("../../../../events", () => ({
   listen: vi.fn((_event: string, _handler: (event: unknown) => void) =>

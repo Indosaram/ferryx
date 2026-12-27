@@ -147,6 +147,6 @@ export function useAccountDisplay(): Stored {
 
 /** Test hook: forget what this window loaded. */
 export function resetAccountDisplayForTests(): void {
-  loaded = false;
+  loadedFrom = null;
   publish(EMPTY);
 }

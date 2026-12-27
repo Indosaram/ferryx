@@ -175,7 +175,7 @@ export function getSmartDefaults(email: string, provider?: ProviderId | null): S
 export function hasMailPreset(email: string, provider?: ProviderId | null): boolean {
   const domain = emailDomain(email);
   if (!domain) return false;
-  return provider === 'proton' || PROTON_DOMAINS.includes(domain) || Object.hasOwn(SMART_DEFAULTS, domain);
+  return provider === 'proton' || PROTON_DOMAINS.includes(domain) || Object.prototype.hasOwnProperty.call(SMART_DEFAULTS, domain);
 }
 
 /** Mirrors the backend: only these hosts may carry a pinned certificate. */

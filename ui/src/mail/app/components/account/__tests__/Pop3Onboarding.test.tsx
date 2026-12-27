@@ -28,6 +28,7 @@ describe("POP3 onboarding", () => {
   it("sends an IMAP request without a protocol field", async () => {
     renderStep();
     fireEvent.change(screen.getAllByLabelText("Host")[0], { target: { value: "imap.example.com" } });
+    fireEvent.change(screen.getAllByLabelText("Host")[1], { target: { value: "smtp.example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
     await waitFor(() => expect(api.testConnection).toHaveBeenCalled());
     expect(vi.mocked(api.testConnection).mock.calls[0][0]).not.toHaveProperty("protocol");
@@ -41,6 +42,7 @@ describe("POP3 onboarding", () => {
     expect(screen.getByRole("note")).toHaveTextContent("POP3");
     expect(screen.getByRole("checkbox")).not.toBeChecked();
     fireEvent.change(screen.getAllByLabelText("Host")[0], { target: { value: "pop.example.com" } });
+    fireEvent.change(screen.getAllByLabelText("Host")[1], { target: { value: "smtp.example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
 
     await waitFor(() => expect(api.testConnection).toHaveBeenCalled());

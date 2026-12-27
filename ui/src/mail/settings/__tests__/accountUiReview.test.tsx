@@ -132,7 +132,7 @@ describe('account UI review', () => {
     fireEvent.keyDown(screen.getByLabelText('Incoming mail protocol'), {key: 'ArrowDown'});
     const pop3 = await screen.findByRole('option', {name: 'POP3'});
     await act(async () => { fireEvent.keyDown(pop3, {key: 'Enter'}); });
-    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(screen.getByRole('checkbox', {name: /^Delete mail from the server after download/})).not.toBeChecked();
     fireEvent.change(screen.getByLabelText('POP3 host'), {target: {value: 'pop.example.invalid'}});
     await click('Connect account');
     const incoming = {protocol: 'pop3', pop3_delete_after_download: false, imap_host: 'pop.example.invalid', imap_port: 995};

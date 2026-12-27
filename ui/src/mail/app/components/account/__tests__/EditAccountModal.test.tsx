@@ -13,6 +13,7 @@ const { toastMock, getAccountMock, testConnectionMock, updateAccountMock, probeM
 }));
 
 vi.mock("../../../api", () => ({
+  getAppSetting: vi.fn(async () => null),
   getAccount: getAccountMock,
   testConnection: testConnectionMock,
   updateAccount: updateAccountMock,
