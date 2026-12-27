@@ -94,7 +94,7 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features
 
 The compiled binaries will be located at:
 - `target/release/ferryx-relay`
-- `src-tauri/target/release/ferryx-cli`
+- `target/release/ferryx-cli`
 
 Install `ferryx-relay` to `/usr/local/bin`:
 

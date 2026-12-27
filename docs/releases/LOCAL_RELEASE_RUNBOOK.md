@@ -848,7 +848,7 @@ only its preflight.
 When the compile was already done on the build host, skip it here:
 
 ```bash
-scp -r "$HOST:<clone>/src-tauri/target/release/bundle/macos/Ferryx.app" /tmp/Ferryx.app
+scp -r "$HOST:<clone>/target/release/bundle/macos/Ferryx.app" /tmp/Ferryx.app
 rsync -r "$HOST:<clone>/src-tauri/resources/ffmpeg/payload/aarch64-apple-darwin/" /tmp/ffmpeg-payload/
 bun scripts/build-notarized-local.mjs --finalize-only /tmp/Ferryx.app --ffmpeg-payload /tmp/ffmpeg-payload
 ```

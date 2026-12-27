@@ -141,7 +141,7 @@ cargo build --offline --no-default-features \
   --features server --bin ferryx-cli --bin ferryx-relay --bin ferryx-account -j6
 ```
 
-Output lands in `src-tauri/target/debug/`. Copy the three binaries somewhere durable before any
+Output lands in `~/src/ferryx/target/debug/`. Copy the three binaries somewhere durable before any
 cleanup; they are reproducible from the vendored directory in a few minutes.
 
 ### Why the extra `--features` list
@@ -163,7 +163,7 @@ the seed call is gated.
 ## 4. Verify
 
 ```bash
-./target/debug/ferryx-cli --version        # ferryx-cli 2026.1101.1
+~/src/ferryx/target/debug/ferryx-cli --version        # ferryx-cli 2026.1101.1
 ```
 
 `ferryx-account` and `ferryx-relay` refuse to start without configuration:
@@ -177,7 +177,7 @@ A 48 GB root is enough for one repository at a time, not two.
 
 | Artifact | Size |
 | --- | --- |
-| `src-tauri/target` after a debug build | ~17 GB (12 GB `deps`, 4.1 GB `incremental`) |
+| `target` after a debug build | ~17 GB (12 GB `deps`, 4.1 GB `incremental`) |
 | `vendor/vendor-ferryx` | 1.5 GB of crate sources |
 | The three debug binaries | 2.9 GB together |
 
@@ -185,8 +185,9 @@ A second repository's `target` fills the volume and the build dies with
 `No space left on device (os error 28)` partway through `deps`. Reclaim space, in this order:
 
 ```bash
-rm -rf src-tauri/target/debug/incremental     # 4.1 GB, regenerated
-cp target/debug/ferryx-{cli,relay,account} ~/bin/ && rm -rf src-tauri/target
+cd ~/src/ferryx
+rm -rf target/debug/incremental     # 4.1 GB, regenerated
+cp target/debug/ferryx-{cli,relay,account} ~/bin/ && rm -rf target
 ```
 
 ## Sleeping and waking
