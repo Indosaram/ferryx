@@ -26,9 +26,12 @@ fn queue_identity_upgrade_preserves_mail_and_calendar() {
         "CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
          INSERT INTO schema_version VALUES(53);
          CREATE TABLE calendar_events(id TEXT PRIMARY KEY, dtstart TEXT NOT NULL, dtend TEXT);
+         CREATE TABLE accounts(id TEXT PRIMARY KEY);
+         CREATE TABLE emails(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_id TEXT NOT NULL);
+         CREATE TABLE send_later(id TEXT PRIMARY KEY);
          CREATE TABLE folders(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, path TEXT NOT NULL,
-             uid_validity INTEGER NOT NULL DEFAULT 0);
-         INSERT INTO folders VALUES('sent','acc1','Sent',1234);
+             uid_validity INTEGER NOT NULL DEFAULT 0, folder_type TEXT NOT NULL);
+         INSERT INTO folders VALUES('sent','acc1','Sent',1234,'sent');
          CREATE TABLE pending_mutations (
            id TEXT PRIMARY KEY, account_id TEXT NOT NULL, email_uid INTEGER,
            folder_path TEXT, mutation_type TEXT NOT NULL CHECK(mutation_type IN (

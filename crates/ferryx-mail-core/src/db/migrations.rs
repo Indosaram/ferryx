@@ -2172,7 +2172,7 @@ fn migrate_v61(conn: &Connection) -> Result<(), AppError> {
             "UPDATE mail_rules SET id = lower(hex(randomblob(16))) WHERE id IS NULL OR id = '';",
         )?;
     }
-    if table_exists(conn, "pending_mutations") && table_has_column(conn, "folders", "folder_type") {
+    if table_exists(conn, "pending_mutations") && table_exists(conn, "folders") {
         keep_old_rule_deletes(conn)?;
     }
     conn.execute_batch(
