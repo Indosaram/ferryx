@@ -76,6 +76,7 @@ jobs:
         uses: ShintoKosei/macos-cross-action/actions/setup@v1
         with:
           accept-apple-sdk-license: "true"
+          sdk-major-version: "15"
 
       - name: Full cargo build (src-tauri -> aarch64-apple-darwin)
         run: |
