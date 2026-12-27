@@ -2,10 +2,14 @@
 //! guidance into it (omo-gateway's `active_turns`). A turn registers for as long as it runs;
 //! the durable session id and hub-local turn id arrive after mhc opens the session.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
+
+use crate::running_bot::BotScope;
+use crate::supervisor_home::SupervisorId;
 
 #[derive(Debug)]
 struct Entry {
@@ -17,30 +21,41 @@ struct Entry {
     /// Alive while a [`stop_all`] waits for this turn ([`StoppedTurn`]).
     awaited: Weak<()>,
     generation: u64,
-    /// Tests share this registry; [`stop_all`] of one test must not end another's turn.
-    #[cfg(any(test, feature = "test-support"))]
-    thread: std::thread::ThreadId,
 }
 
-fn turns() -> &'static Mutex<(u64, HashMap<String, Entry>)> {
-    static TURNS: OnceLock<Mutex<(u64, HashMap<String, Entry>)>> = OnceLock::new();
-    TURNS.get_or_init(|| Mutex::new((0, HashMap::new())))
+/// What one hub runs. Hubs in one process name their turns alike, an app turn by the request id its
+/// client chose, so none finds or stops a turn of another.
+#[derive(Debug, Default)]
+struct HubTurns {
+    running: HashMap<String, Entry>,
+    /// Counts the [`CommandReply`]s, each a clone.
+    replies: Arc<()>,
 }
 
-/// Reads the count behind [`CommandReply`]. A test counts those of its own thread.
-fn command_replies<T>(read: impl FnOnce(&Arc<()>) -> T) -> T {
+/// The bot whose hub it is. A turn may outlive its hub: the next hub of that bot still stops it.
+#[cfg(not(any(test, feature = "test-support")))]
+type Hub = SupervisorId;
+/// Each test runs hubs of its own on its own thread.
+#[cfg(any(test, feature = "test-support"))]
+type Hub = (SupervisorId, std::thread::ThreadId);
+
+/// The hub of the calling task.
+fn hub() -> Hub {
+    let bot = BotScope::current().bot_id();
     #[cfg(not(any(test, feature = "test-support")))]
     {
-        static REPLIES: OnceLock<Arc<()>> = OnceLock::new();
-        read(REPLIES.get_or_init(Arc::default))
+        bot
     }
     #[cfg(any(test, feature = "test-support"))]
     {
-        thread_local! {
-            static REPLIES: Arc<()> = Arc::default();
-        }
-        REPLIES.with(read)
+        (bot, std::thread::current().id())
     }
+}
+
+fn with_turns<T>(hub: Hub, use_turns: impl FnOnce(&mut HubTurns) -> T) -> T {
+    static HUBS: LazyLock<Mutex<HashMap<Hub, HubTurns>>> = LazyLock::new(Mutex::default);
+    let mut hubs = HUBS.lock().expect("turn registry");
+    use_turns(hubs.entry(hub).or_default())
 }
 
 /// Held from before a command of the owner runs until its reply is stored: that reply shows the
@@ -53,7 +68,7 @@ pub struct CommandReply {
 impl CommandReply {
     pub fn begin() -> Self {
         Self {
-            _counted: command_replies(Arc::clone),
+            _counted: with_turns(hub(), |turns| Arc::clone(&turns.replies)),
         }
     }
 }
@@ -66,6 +81,7 @@ tokio::task_local! {
 /// turn that answers the owner holds it until his request is settled: [`settled`] waits for that.
 #[derive(Debug)]
 pub struct TurnGuard {
+    hub: Hub,
     key: String,
     generation: u64,
     stop: watch::Receiver<bool>,
@@ -80,36 +96,33 @@ impl TurnGuard {
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        let mut guard = turns().lock().expect("turn registry");
-        if guard
-            .1
-            .get(&self.key)
-            .is_some_and(|entry| entry.generation == self.generation)
-        {
-            guard.1.remove(&self.key);
-        }
+        with_turns(self.hub.clone(), |turns| {
+            let entry = turns.running.get(&self.key);
+            if entry.is_some_and(|entry| entry.generation == self.generation) {
+                turns.running.remove(&self.key);
+            }
+        });
     }
 }
 
 pub fn begin(key: &str, channel: &str) -> TurnGuard {
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
     let (cancel, stop) = watch::channel(false);
-    let mut guard = turns().lock().expect("turn registry");
-    guard.0 += 1;
-    let generation = guard.0;
-    guard.1.insert(
-        key.to_owned(),
-        Entry {
-            channel: channel.to_owned(),
-            thread_id: None,
-            owners: false,
-            cancel,
-            awaited: Weak::new(),
-            generation,
-            #[cfg(any(test, feature = "test-support"))]
-            thread: std::thread::current().id(),
-        },
-    );
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+    let entry = Entry {
+        channel: channel.to_owned(),
+        thread_id: None,
+        owners: false,
+        cancel,
+        awaited: Weak::new(),
+        generation,
+    };
+    let hub = hub();
+    with_turns(hub.clone(), |turns| {
+        turns.running.insert(key.to_owned(), entry);
+    });
     TurnGuard {
+        hub,
         key: key.to_owned(),
         generation,
         stop,
@@ -127,39 +140,31 @@ pub fn current_key() -> Option<String> {
 
 /// The harness accepted the turn: its thread is what `/omo-steer` names.
 pub fn started(key: &str, thread_id: &str, owners: bool) {
-    if let Some(entry) = turns().lock().expect("turn registry").1.get_mut(key) {
-        entry.thread_id = Some(thread_id.to_owned());
-        entry.owners = owners;
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    registry_changes().send_modify(|version| *version += 1);
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn registry_changes() -> &'static watch::Sender<u64> {
-    static CHANGES: OnceLock<watch::Sender<u64>> = OnceLock::new();
-    CHANGES.get_or_init(|| watch::channel(0).0)
+    with_turns(hub(), |turns| {
+        if let Some(entry) = turns.running.get_mut(key) {
+            entry.thread_id = Some(thread_id.to_owned());
+            entry.owners = owners;
+        }
+    });
 }
 
 /// Fires once `/omo-stop` asks for this session's turn to end.
 pub fn cancelled(key: &str) -> Option<watch::Receiver<bool>> {
-    turns()
-        .lock()
-        .expect("turn registry")
-        .1
-        .get(key)
-        .map(|entry| entry.cancel.subscribe())
+    with_turns(hub(), |turns| {
+        let entry = turns.running.get(key)?;
+        Some(entry.cancel.subscribe())
+    })
 }
 
 /// Asks the running turn of `key` to stop. False when nothing runs there.
 pub fn stop(key: &str) -> bool {
-    match turns().lock().expect("turn registry").1.get(key) {
+    with_turns(hub(), |turns| match turns.running.get(key) {
         Some(entry) => {
             entry.cancel.send_replace(true);
             true
         }
         None => false,
-    }
+    })
 }
 
 /// A turn that [`stop_all`] asked to stop. The stop waits for it for as long as this is held.
@@ -170,44 +175,36 @@ pub struct StoppedTurn {
     _awaited: Arc<()>,
 }
 
-/// Asks every running turn except `keep`, the one carrying the request, to stop. Returns them for
-/// [`settled`].
+/// Asks every running turn of this hub except `keep`, the one carrying the request, to stop.
+/// Returns them for [`settled`].
 pub fn stop_all(keep: Option<&str>) -> Vec<StoppedTurn> {
-    let mut registry = turns().lock().expect("turn registry");
-    let others = registry
-        .1
-        .iter_mut()
-        .filter(|(key, _)| Some(key.as_str()) != keep);
-    #[cfg(any(test, feature = "test-support"))]
-    let others = others.filter(|(_, entry)| entry.thread == std::thread::current().id());
-    others
-        .map(|(_, entry)| {
-            entry.cancel.send_replace(true);
-            // Two stops at once share the mark, so it lasts until both are done with the turn.
-            let awaited = entry.awaited.upgrade().unwrap_or_default();
-            entry.awaited = Arc::downgrade(&awaited);
-            StoppedTurn {
-                left: entry.cancel.subscribe(),
-                _awaited: awaited,
-            }
-        })
-        .collect()
+    with_turns(hub(), |turns| {
+        turns
+            .running
+            .iter_mut()
+            .filter(|(key, _)| Some(key.as_str()) != keep)
+            .map(|(_, entry)| {
+                entry.cancel.send_replace(true);
+                // Two stops at once share the mark, so it lasts until both are done with the turn.
+                let awaited = entry.awaited.upgrade().unwrap_or_default();
+                entry.awaited = Arc::downgrade(&awaited);
+                StoppedTurn {
+                    left: entry.cancel.subscribe(),
+                    _awaited: awaited,
+                }
+            })
+            .collect()
+    })
 }
 
-/// Whether a stop waits for a turn that is still registered, or the reply to a command that may
-/// show a question is not stored yet.
+/// Whether a stop of this hub waits for a turn that is still registered, or the reply to a command
+/// that may show a question is not stored yet.
 pub fn stop_waits() -> bool {
-    if command_replies(Arc::strong_count) > 1 {
-        return true;
-    }
-    let registry = turns().lock().expect("turn registry");
-    let entries = registry.1.values();
-    #[cfg(any(test, feature = "test-support"))]
-    let entries = entries.filter(|entry| entry.thread == std::thread::current().id());
-    entries
-        .map(|entry| entry.awaited.strong_count())
-        .sum::<usize>()
-        > 0
+    with_turns(hub(), |turns| {
+        let mut running = turns.running.values();
+        Arc::strong_count(&turns.replies) > 1
+            || running.any(|entry| entry.awaited.strong_count() > 0)
+    })
 }
 
 /// Waits at most `within` until each of `turns` left the registry; how many did not.
@@ -225,27 +222,28 @@ pub async fn settled(turns: Vec<StoppedTurn>, within: Duration) -> usize {
 }
 
 pub fn is_active(key: &str) -> bool {
-    turns().lock().expect("turn registry").1.contains_key(key)
+    with_turns(hub(), |turns| turns.running.contains_key(key))
 }
 
 /// The thread of the running turn, once the harness named it, and whether the turn has the
 /// owner's rights.
 pub fn thread(key: &str) -> Option<(String, bool)> {
-    let guard = turns().lock().expect("turn registry");
-    let entry = guard.1.get(key)?;
-    Some((entry.thread_id.clone()?, entry.owners))
+    with_turns(hub(), |turns| {
+        let entry = turns.running.get(key)?;
+        Some((entry.thread_id.clone()?, entry.owners))
+    })
 }
 
 /// Sessions with a running turn in `channel`, for a slash command typed at the channel's top level.
 pub fn active_in_channel(channel: &str) -> Vec<String> {
-    let mut keys: Vec<String> = turns()
-        .lock()
-        .expect("turn registry")
-        .1
-        .iter()
-        .filter(|(_, entry)| entry.channel == channel)
-        .map(|(key, _)| key.clone())
-        .collect();
+    let mut keys: Vec<String> = with_turns(hub(), |turns| {
+        turns
+            .running
+            .iter()
+            .filter(|(_, entry)| entry.channel == channel)
+            .map(|(key, _)| key.clone())
+            .collect()
+    });
     keys.sort();
     keys
 }
@@ -297,6 +295,30 @@ mod tests {
         assert!(stop_waits());
         drop(second);
         assert!(!stop_waits());
+    }
+
+    /// Two hubs in one process get the same request id from their clients.
+    #[test]
+    fn a_hub_neither_finds_nor_stops_a_turn_of_another() {
+        let other = BotScope::open(SupervisorId::parse("work").unwrap(), Some(Arc::default()));
+        let mine = begin("app:req", "app");
+        let theirs = other.scope_sync(|| begin("app:req", "app"));
+        drop(other.scope_sync(|| begin("app:req-2", "app")));
+        assert!(!other.scope_sync(|| is_active("app:req-2")));
+
+        let stopped = stop_all(None);
+        let reply = CommandReply::begin();
+        assert_eq!(stopped.len(), 1);
+        assert!(*mine.stop().borrow());
+        assert!(!*theirs.stop().borrow());
+        assert!(stop_waits());
+        assert!(!other.scope_sync(stop_waits));
+        drop((stopped, reply));
+
+        // Its registration ends where it began, whoever drops it.
+        drop(theirs);
+        assert!(is_active("app:req"));
+        assert!(!other.scope_sync(|| is_active("app:req")));
     }
 
     #[test]
