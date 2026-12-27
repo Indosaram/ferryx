@@ -20,15 +20,29 @@ use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 
-#[path = "support/free_port.rs"]
-mod ports;
-use ports::free_port;
+use crate::support::free_port::free_port;
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 const LOGIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(20);
+
+fn relay_bin() -> PathBuf {
+    let value = std::env::var_os("FERRYX_RELAY_BIN").unwrap_or_else(|| {
+        panic!(
+            "FERRYX_RELAY_BIN must be set to the path of a built ferryx-relay binary \
+             (build with `cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay`)"
+        )
+    });
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "FERRYX_RELAY_BIN does not point to an existing file: {}",
+        path.display()
+    );
+    path
+}
 
 /// A relay command that sees nothing of the caller's environment but `env`.
 fn relay(home: &Path, env: &[(&str, &str)]) -> Command {

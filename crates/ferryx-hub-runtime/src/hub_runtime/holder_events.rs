@@ -58,11 +58,11 @@ pub const HOLDER_EVENTS_PING: Duration = Duration::from_secs(30);
 pub const HOLDER_EVENTS_IDLE: Duration = Duration::from_secs(90);
 
 /// Key of a `supervisorChanged` payload: the owner stopped or resumed everything on the holder.
-pub(crate) const OWNER_STOP_CHANGED: &str = "ownerStop";
+pub const OWNER_STOP_CHANGED: &str = "ownerStop";
 
 /// Kind of the observation that hands the holder a stop or resume it has yet to hear; its other
 /// fields are those of the [`OwnerDecision`].
-pub(crate) const OWNER_DECISION: &str = "ownerDecision";
+pub const OWNER_DECISION: &str = "ownerDecision";
 
 /// The desktop event the UI's `onSupervisorPanelEvent` listens for.
 pub const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
@@ -85,7 +85,7 @@ pub type DesktopSink = dyn Fn(&'static str, Value) + Send + Sync;
 
 /// Relays the holder's panel events to the desktop and follows its owner stop for as long as the
 /// daemon runs, opening the holder's socket through `service`.
-pub(crate) async fn relay_holder_events(service: PairedHostService, desktop: Arc<DesktopSink>) {
+pub async fn relay_holder_events(service: PairedHostService, desktop: Arc<DesktopSink>) {
     let (holders_tx, holders) = watch::channel(None);
     let source = PairedEvents(service.clone());
     let told = Arc::new(tokio::sync::Notify::new());
@@ -106,7 +106,7 @@ pub(crate) async fn relay_holder_events(service: PairedHostService, desktop: Arc
 
 /// Whether the holder's owner stop may differ from the one this standby knows: the holder says it
 /// changed, or the socket was down until now.
-pub(crate) fn tells_of_owner_stop(event: &str, payload: &Value) -> bool {
+pub fn tells_of_owner_stop(event: &str, payload: &Value) -> bool {
     match event {
         SUPERVISOR_CHANGED_EVENT => payload.get(OWNER_STOP_CHANGED).is_some(),
         SUPERVISOR_PANEL_EVENT => {

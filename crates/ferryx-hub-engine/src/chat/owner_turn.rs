@@ -22,9 +22,8 @@ use tokio::sync::watch;
 use super::adapter::{adapter_for, Attachment, ChannelAdapter};
 use super::owner_reply::finish_reply;
 use super::session::SessionKey;
-use crate::supervisor::app_work::{
-    AppTurnGuard, OwnerChannel, QuestionAnswer, TurnOrigin, TurnRecord,
-};
+use crate::supervisor::admission::{ActorContext, AdmissionError, SubmitOutcome};
+use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, TurnOrigin, TurnRecord};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
 use crate::supervisor::owner_commands;
@@ -123,37 +122,35 @@ impl Conversation for AgentCore {
     }
 }
 
-/// The `missing` of a question record the core itself asked.
-const CORE_QUESTION: &str = "core";
-
 /// Whose turn it is and where in his chats: its questions are asked and answered here.
 #[derive(Clone, Copy)]
-pub struct Place<'a> {
-    pub owner: &'a str,
-    pub adapter: ChannelProvider,
-    pub conversation_id: &'a str,
-    pub channel_id: &'a str,
-    /// The thread its questions belong to, in a chat that has them; else empty.
-    pub thread_id: &'a str,
+pub(crate) struct Place<'a> {
+    pub(crate) owner: &'a str,
+    pub(crate) adapter: ChannelProvider,
+    pub(crate) conversation_id: &'a str,
+    pub(crate) channel_id: &'a str,
+    /// The thread the message is in (empty at the top level), in a chat that has threads.
+    pub(crate) thread_id: Option<&'a str>,
     /// The thread its answers are posted in.
     pub reply_thread: Option<&'a str>,
 }
 
-/// The owner's words `text` as an answer: the open question they answer, and what the core reads
-/// when it asked that question itself (then the hub has nothing left to match). The core's
-/// questions in `place` are closed: its next turn there answers them, whatever it says.
-pub async fn take_answer(
+/// What the core reads when `actor`'s message answers a question the core itself asked in `place`
+/// ([`core_answer`]). The core's questions there are closed: its next turn answers them, whatever
+/// the message says.
+pub(crate) async fn take_answer(
     pool: &SqlitePool,
     place: &Place<'_>,
-    session: &SessionKey,
-    text: &str,
-    reply_to: Option<&str>,
-    thread: Option<&str>,
-) -> (Option<QuestionAnswer>, Option<String>) {
-    let channel = OwnerChannel {
-        channel_key: format!("{}:{}", place.adapter, place.channel_id).into(),
-        adapter: place.adapter,
-        owner_authored: true,
+    actor: &ActorContext,
+    reference: Option<&questions::Reference>,
+    unnamed: bool,
+) -> Option<String> {
+    let conversation = match place.conversation(pool).await {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            tracing::warn!(%error, "the questions of an owner chat were not read");
+            return None;
+        }
     };
     let answer = core_answer(pool, actor, &conversation, reference, unnamed).await;
     close_core_questions(pool, &conversation, &questions::source_of(actor)).await;
@@ -234,6 +231,29 @@ impl Reply {
 }
 
 impl Place<'_> {
+    /// The conversation whose questions a message here answers.
+    async fn conversation(
+        &self,
+        pool: &SqlitePool,
+    ) -> std::result::Result<questions::Conversation, AdmissionError> {
+        let Some(thread) = self.thread_id else {
+            return Ok(questions::Conversation::channel(
+                self.adapter,
+                self.channel_id,
+            ));
+        };
+        let key = self.conversation_id.to_owned();
+        questions::Conversation::threaded(
+            pool,
+            self.owner,
+            self.adapter,
+            key,
+            self.channel_id,
+            thread,
+        )
+        .await
+    }
+
     fn thread(&self) -> Option<(&str, &str)> {
         self.reply_thread.map(|thread| (self.channel_id, thread))
     }
@@ -279,6 +299,10 @@ async fn record_question(
         .iter()
         .find_map(|key| prompt[*key].as_str())
         .unwrap_or(&reply.text);
+    let conversation = place
+        .conversation(pool)
+        .await
+        .map_err(|error| stored(&error))?;
     let work = serde_json::from_value(serde_json::json!({
         "title": asked, "instruction": "", "requirements": [],
     }))
@@ -292,8 +316,12 @@ async fn record_question(
             adapter: place.adapter,
             conversation_id: place.conversation_id.to_owned(),
             channel_id: place.channel_id.to_owned(),
-            thread_id: place.thread_id.to_owned(),
-            missing: CORE_QUESTION.to_owned(),
+            thread_id: conversation.thread_id().to_owned(),
+            missing: questions::CORE_QUESTION.to_owned(),
+            parts: Vec::new(),
+            // It replaces no question of the work the same turn submitted.
+            asked_by: None,
+            follows: None,
         },
         &options,
     )
@@ -309,37 +337,21 @@ async fn record_question(
     Ok(out)
 }
 
-/// What the core reads when `text` answers its question `question_id`; `None` when that is not a
-/// question of the core.
-pub async fn core_answer(pool: &SqlitePool, question_id: &str, text: &str) -> Option<String> {
-    let (draft, options): (String, String) = sqlx::query_as(
-        "SELECT draft_json, options_json FROM supervisor_questions
-         WHERE question_id = ? AND missing = ?",
-    )
-    .bind(question_id)
-    .bind(CORE_QUESTION)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "a core question was not read"))
-    .ok()??;
-    let draft: QuestionDraft = serde_json::from_str(&draft)
-        .map_err(|error| tracing::warn!(%error, "a core question is unreadable"))
-        .ok()?;
-    let options: Vec<QuestionOption> = serde_json::from_str(&options)
-        .map_err(|error| tracing::warn!(%error, "a core question's options are unreadable"))
-        .ok()?;
-    let answer = text.replace(question_id, "");
-    let answer = answer.trim();
-    let picked = answer
-        .trim_end_matches('.')
-        .parse::<usize>()
-        .ok()
-        .and_then(|number| number.checked_sub(1))
-        .and_then(|index| options.get(index))
-        .map_or(answer, |option| option.name.as_str());
+/// What the core reads when `actor`'s message answers a question of the core
+/// ([`questions::answer_core`]); `None` when it answers none.
+async fn core_answer(
+    pool: &SqlitePool,
+    actor: &ActorContext,
+    conversation: &questions::Conversation,
+    reference: Option<&questions::Reference>,
+    unnamed: bool,
+) -> Option<String> {
+    let (asked, picked) = questions::answer_core(pool, actor, conversation, reference, unnamed)
+        .await
+        .map_err(|error| tracing::warn!(%error, "a core question was not answered"))
+        .ok()??;
     Some(format!(
-        "The owner's answer to your question \"{}\": {picked}",
-        draft.work.title
+        "The owner's answer to your question \"{asked}\": {picked}"
     ))
 }
 
@@ -353,7 +365,7 @@ async fn close_core_questions(
     if let Err(error) = sqlx::query(
         "UPDATE supervisor_questions SET status = 'answered', answered_at = ?, answered_by = ?
          WHERE missing = ? AND status = 'open'
-           AND ((adapter = ? AND channel_id = ? AND thread_id = ?) OR question_id = ?)",
+           AND adapter = ? AND channel_id = ? AND thread_id = ?",
     )
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(source)
@@ -725,7 +737,10 @@ async fn name_files(
             |name| name.to_string_lossy().into_owned(),
         )
     };
-    let folder = files_dir().join(messenger.id()).join(plain(message_id));
+    let folder = files_dir()
+        .join(messenger.id())
+        // A Telegram id names its bot before a colon, which Windows takes in no file name.
+        .join(plain(&message_id.replace(':', "-")));
     for (index, file) in files.iter().enumerate() {
         let path = folder.join(format!("{index}-{}", plain(&file.name)));
         let saved = match messenger.download(file).await {
@@ -904,7 +919,7 @@ impl<'a> OwnerMessage<'a> {
                 .origin
                 .thread
                 .as_ref()
-                .map_or("", |(_, thread)| thread.as_str()),
+                .map(|(_, thread)| thread.as_str()),
             reply_thread: self.exchange.thread_id,
         }
     }
@@ -1061,12 +1076,12 @@ impl<'a> OwnerMessage<'a> {
         let reference = self.reference();
         // Only the owner's own words teach, answer a question or close record items he names;
         // quoted text does none of it.
-        let (question, answer) = if self.channel.owner_authored {
+        let answer = if self.channel.owner_authored {
             self.learn(&owner).await;
             let actor = self.actor(&owner);
             take_answer(pool, &place, &actor, reference.as_ref(), true).await
         } else {
-            (None, None)
+            None
         };
         let prompt = match (answer, self.context) {
             (Some(answer), _) => answer,
@@ -1090,7 +1105,7 @@ impl<'a> OwnerMessage<'a> {
             self.message_id,
             text,
             binding,
-            question,
+            reference,
             self.origin.clone(),
         );
         if let Some(context) = self.context {
@@ -1240,7 +1255,7 @@ impl<'a> OwnerMessage<'a> {
                     pool,
                     place.owner,
                     &super::turn_outcome::owner_failure_text(&error),
-                    guard.record(),
+                    record,
                     place.adapter,
                     place.thread(),
                 )
@@ -1302,139 +1317,6 @@ pub async fn bind(pool: &SqlitePool, address: &ChannelAddress) -> Option<String>
         }
     }
     None
-}
-
-/// The open question of the owner that his message in `channel` answers: the one whose message
-/// the owner replied to, the one whose id the text names, the newest one asked in `thread`, or,
-/// for a bare option number, the one the chat's last reply asked. A reply to the message of a
-/// question already answered still names it, so admission refuses it as stale. `Named` answers
-/// that pick no option are refused; `Bare` ones leave the message the request it is. A reply or a
-/// number that fits two open questions answers none.
-pub async fn answered_question(
-    pool: &SqlitePool,
-    owner: &str,
-    channel: &OwnerChannel,
-    session: &SessionKey,
-    text: &str,
-    reply_to: Option<&str>,
-    thread: Option<&str>,
-) -> Option<QuestionAnswer> {
-    // Questions belong to the owner: any channel of his may name one. A posted message id or a
-    // thread only means something in the channel it was in.
-    let questions: Vec<(String, bool, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT question_id, status = 'open',
-                CASE WHEN adapter = ? AND channel_id = ? THEN question_message_ts END,
-                CASE WHEN adapter = ? AND channel_id = ? THEN thread_id END
-         FROM supervisor_questions
-         WHERE owner_principal = ?
-         ORDER BY created_at DESC",
-    )
-    .bind(channel.adapter.as_str())
-    .bind(channel.question_channel_id())
-    .bind(channel.adapter.as_str())
-    .bind(channel.question_channel_id())
-    .bind(owner)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "open questions of an owner chat were not read"))
-    .ok()?;
-    let open: Vec<&(String, bool, Option<String>, Option<String>)> =
-        questions.iter().filter(|row| row.1).collect();
-    if let Some((named, ..)) = open.iter().find(|(id, ..)| text.contains(id.as_str())) {
-        return Some(QuestionAnswer::Named(named.clone()));
-    }
-    if let Some(reply_to) = reply_to {
-        let carried: Vec<&(String, bool, Option<String>, Option<String>)> = questions
-            .iter()
-            .filter(|(_, _, ts, _)| ts.as_deref() == Some(reply_to))
-            .collect();
-        let asking: Vec<&str> = carried
-            .iter()
-            .filter(|row| row.1)
-            .map(|row| row.0.as_str())
-            .collect();
-        match asking.as_slice() {
-            [only] => return Some(QuestionAnswer::Named((*only).to_owned())),
-            // One message may ask several questions; a reply to it then has to name one.
-            [_, _, ..] => return None,
-            [] => {
-                if let Some((id, ..)) = carried.first() {
-                    return Some(QuestionAnswer::Named(id.clone()));
-                }
-            }
-        }
-    }
-    if let Some(thread) = thread {
-        if let Some((id, ..)) = open.iter().find(|(.., at)| at.as_deref() == Some(thread)) {
-            return Some(QuestionAnswer::Bare(id.clone()));
-        }
-    }
-    let number = text.trim().trim_end_matches('.');
-    let bare_number =
-        !number.is_empty() && number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit());
-    if !bare_number || open.is_empty() {
-        return None;
-    }
-    let last_reply: Option<String> = sqlx::query_scalar(
-        "SELECT content FROM messages WHERE session_key = ? AND role = 'assistant'
-         ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(session.storage_key())
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| tracing::warn!(%error, "the last reply of an owner chat was not read"))
-    .ok()?;
-    let last_reply = last_reply?;
-    let mut asked = open
-        .into_iter()
-        .map(|(id, ..)| id)
-        .filter(|id| last_reply.contains(id.as_str()));
-    // A number after a reply that asked two questions names neither.
-    match (asked.next(), asked.next()) {
-        (Some(only), None) => Some(QuestionAnswer::Bare(only.clone())),
-        _ => None,
-    }
-}
-
-/// Remembers which posted message carried each open question of `channel` the reply names, so
-/// the owner's reply to that message answers it.
-async fn remember_question_messages(
-    pool: &SqlitePool,
-    adapter: ChannelProvider,
-    channel: &str,
-    reply: &str,
-    posted: &super::reply::PostedMessage,
-) {
-    let Some(message_id) = posted.ts.as_deref() else {
-        return;
-    };
-    let open: Vec<String> = match sqlx::query_scalar(
-        "SELECT question_id FROM supervisor_questions
-         WHERE adapter = ? AND channel_id = ? AND status = 'open' AND question_message_ts IS NULL",
-    )
-    .bind(adapter.as_str())
-    .bind(channel)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(open) => open,
-        Err(error) => {
-            tracing::warn!(%error, "open questions of an owner chat were not read");
-            return;
-        }
-    };
-    for question_id in open.into_iter().filter(|id| reply.contains(id.as_str())) {
-        if let Err(error) = sqlx::query(
-            "UPDATE supervisor_questions SET question_message_ts = ? WHERE question_id = ? AND status = 'open'",
-        )
-        .bind(message_id)
-        .bind(&question_id)
-        .execute(pool)
-        .await
-        {
-            tracing::warn!(%error, "the question message reference was not stored");
-        }
-    }
 }
 
 /// The words that hold or continue the lanes working in a chat thread.
@@ -1569,7 +1451,7 @@ mod tests {
             adapter: app,
             conversation_id: "app",
             channel_id: "app",
-            thread_id: "",
+            thread_id: None,
             reply_thread: None,
         };
         use crate::supervisor::transcript::{append, Role};
@@ -1585,6 +1467,13 @@ mod tests {
             adapter: app,
             owner_authored: true,
         };
+        let actor = channel.actor(owner, "m1", "2");
+        // A run again of the same message gives the same answer, and answers no older question.
+        for _ in 0..2 {
+            let answer = core_answer(&pool, &actor, &conversation, None, true).await;
+            let answer = answer.expect("a core question");
+            assert!(answer.ends_with(": b"), "{answer}");
+        }
         let open = || async {
             sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'",

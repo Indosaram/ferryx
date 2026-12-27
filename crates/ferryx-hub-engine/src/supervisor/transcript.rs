@@ -43,6 +43,8 @@ use super::ChannelProvider;
 use crate::chat::owner_turn::{self, Conversation};
 use crate::chat::turns;
 use crate::storage::WriteTx as _;
+use crate::supervisor::fault::SupervisorFault;
+use crate::supervisor::scope::ConversationScope;
 
 /// The conversation channel of the app transcript.
 pub const APP_CHANNEL: &str = "app";
@@ -124,7 +126,6 @@ pub trait AppConversation: Send + Sync {
 pub struct CoreAppTurn {
     pub core: std::sync::Arc<AgentCore>,
     pub pool: SqlitePool,
-    pub adapter: ChannelProvider,
     pub input: ConverseInput,
 }
 
@@ -145,23 +146,29 @@ impl AppConversation for CoreAppTurn {
         let input = &self.input;
         let text = input.text.trim();
         let runtime = self.core.runtime();
-        let answered = match &input.question_id {
-            Some(question_id) => owner_turn::core_answer(&self.pool, question_id, text).await,
-            None => None,
-        };
+        let mentions = addressed_sessions(message);
+        // Whatever client sent it, the turn and its questions are on the app's channel.
+        let channel = super::app_work::APP_TURNS;
         let owner = owner_turn::owner_principal(&self.pool).await;
         let place = owner.as_deref().map(|owner| owner_turn::Place {
             owner,
-            adapter: self.adapter,
+            adapter: channel.adapter,
             conversation_id: APP_CHANNEL,
             channel_id: APP_CHANNEL,
-            thread_id: "",
+            thread_id: None,
             reply_thread: None,
         });
-        if let Some(place) = &place {
-            let question = input.question_id.as_deref();
-            owner_turn::close_core_questions(&self.pool, place, question).await;
-        }
+        let answered = match &place {
+            Some(place) => {
+                let actor = channel.actor(place.owner, &input.request_id, text);
+                let reference = input.question_id.clone();
+                let reference = reference.map(questions::Reference::Question);
+                let unnamed = mentions.is_empty();
+                owner_turn::take_answer(&self.pool, place, &actor, reference.as_ref(), unnamed)
+                    .await
+            }
+            None => None,
+        };
         let guard = match (&input.question_id, &answered) {
             (Some(question_id), None) => AppTurnGuard::begin_for_question(
                 runtime.turns(),
@@ -173,7 +180,7 @@ impl AppConversation for CoreAppTurn {
                 runtime.turns(),
                 &input.request_id,
                 text,
-                addressed_sessions(message),
+                mentions,
             ),
         };
         let request = TurnRequest {
@@ -817,7 +824,6 @@ pub async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
     let engine = CoreAppTurn {
         core,
         pool: pool.clone(),
-        adapter,
         input: input.clone(),
     };
     let ctx = Converse {

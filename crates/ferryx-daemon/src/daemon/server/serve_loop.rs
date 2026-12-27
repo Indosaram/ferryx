@@ -1356,7 +1356,7 @@ impl DaemonServer {
             // the lease client started with the hub renews it (plan todo 9). The conversations it
             // learned from its agents are taken before anything here observes those agents.
             let manager = Arc::clone(&self.handover_manager);
-            match crate::ipc::run_blocking(move || {
+            match ferryx_foundation::blocking::run_blocking(move || {
                 manager.adopt_recorded_supervisor_lease(&legacy);
                 Ok(HandoverManager::recorded_agent_conversations(&legacy))
             })

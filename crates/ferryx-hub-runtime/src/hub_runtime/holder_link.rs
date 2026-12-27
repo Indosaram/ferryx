@@ -17,7 +17,7 @@ use crate::paired_host::inventory::{AuthStatus, GrantScope, HostView};
 use crate::paired_host::service::{
     PairedHostService, RedeemGrantRequest, Secret, ACCOUNT_SESSION_ENDED,
 };
-pub(crate) use ferryx_daemon_client::hub_runtime::holder_link::holder_writes;
+pub use ferryx_daemon_client::hub_runtime::holder_link::holder_writes;
 
 /// How long a failed pairing attempt is not repeated.
 pub const PAIRING_RETRY: Duration = Duration::from_secs(300);
@@ -46,7 +46,7 @@ pub trait PairedHosts: Send + Sync {
 }
 
 /// A grant on the holder issued by the account, before it is redeemed.
-pub(crate) struct AccountGrant {
+pub struct AccountGrant {
     pub request: RedeemGrantRequest,
     /// The grant was issued for the account session saved on this machine, so signing out ends
     /// it. A session the environment names is the owner's own setting and outlives a sign-out.
@@ -55,7 +55,7 @@ pub(crate) struct AccountGrant {
 
 /// Issues an account grant on the holder for this machine.
 #[async_trait]
-pub(crate) trait AccountGrants: Send + Sync {
+pub trait AccountGrants: Send + Sync {
     async fn grant_on(&self, holder_machine_id: &str) -> Result<AccountGrant, String>;
 }
 
@@ -552,7 +552,7 @@ pub fn chat_hosts() -> Box<dyn PairedHosts> {
 /// holder. The request carries this machine's enrolled-key proof, so the account vouches for
 /// it as a same-account machine in the grant the holder applies. A grant for the saved session
 /// is redeemed only while that session lasts ([`AccountGrant::saved_session`]).
-pub(crate) struct AccountService;
+pub struct AccountService;
 
 #[async_trait]
 impl AccountGrants for AccountService {
@@ -655,7 +655,7 @@ impl AccountGrants for AccountService {
 
 /// What [`grant_bearer_in`] resolves.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct GrantBearer {
+pub struct GrantBearer {
     pub origin: String,
     pub token: String,
     /// `token` is the session saved on this machine, also when the environment repeats it.
@@ -666,7 +666,7 @@ pub(crate) struct GrantBearer {
 /// `dir`: this machine's enrollment record names the origin; the bearer is the environment's
 /// session (`lookup`), else the session saved in `dir`. `Err` ("not paired to holder") without
 /// an enrollment or without either session. Blocking: reads files.
-pub(crate) fn grant_bearer_in<F>(dir: &std::path::Path, lookup: F) -> Result<GrantBearer, String>
+pub fn grant_bearer_in<F>(dir: &std::path::Path, lookup: F) -> Result<GrantBearer, String>
 where
     F: Fn(&str) -> Option<String>,
 {

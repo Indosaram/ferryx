@@ -17,7 +17,6 @@ use tokio::sync::Mutex;
 
 use super::inventory::HostView;
 use super::service::{PairedHostService, RedeemGrantRequest, Secret, ServiceError};
-use crate::remote::protocol::HomeRelay;
 pub use ferryx_daemon_client::paired_host::account_reconcile::{ReconcileReport, ReconcileSkip};
 use ferryx_remote_core::home_relay::HomeRelay;
 
@@ -180,14 +179,14 @@ pub(super) struct AccountSessionFence {
     /// (`ferryx-cli account login`) replaces it without this daemon counting an end.
     saved: Option<(
         std::path::PathBuf,
-        crate::account::enroll_client::StoredAccountSession,
+        ferryx_remote_core::enroll_client::StoredAccountSession,
     )>,
 }
 
 impl AccountSessionFence {
     /// Blocking: reads the session file.
     pub(super) fn is_current(&self) -> bool {
-        use crate::account::enroll_client::load_account_session_at;
+        use ferryx_remote_core::enroll_client::load_account_session_at;
         self.ended_sessions.load(Ordering::SeqCst) == self.seen
             && self.saved.as_ref().is_none_or(|(path, started)| {
                 load_account_session_at(path).is_some_and(|saved| saved == *started)
@@ -265,18 +264,18 @@ struct Credential {
 impl Credential {
     fn read(session: AccountSessionFence) -> Option<Self> {
         Self::read_from(
-            crate::account::enroll_client::account_session_path()?,
+            ferryx_remote_core::enroll_client::account_session_path()?,
             session,
         )
     }
 
     fn read_in(dir: &std::path::Path, session: AccountSessionFence) -> Option<Self> {
-        let path = dir.join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
+        let path = dir.join(ferryx_remote_core::enroll_client::ACCOUNT_SESSION_FILE);
         Self::read_from(path, session)
     }
 
     fn read_from(path: std::path::PathBuf, session: AccountSessionFence) -> Option<Self> {
-        let stored = crate::account::enroll_client::load_account_session_at(&path)?;
+        let stored = ferryx_remote_core::enroll_client::load_account_session_at(&path)?;
         let origin = stored.account_origin.trim_end_matches('/').to_owned();
         if origin.is_empty() || stored.session_token.trim().is_empty() {
             return None;
@@ -488,7 +487,7 @@ impl PairedHostService {
     /// [`PairedHostService::redeem_grant`] for a grant issued to the account session saved on this
     /// machine: nothing is stored once that session has ended or was replaced, also when that
     /// happened before the grant arrived here.
-    pub(crate) async fn redeem_saved_session_grant(
+    pub async fn redeem_saved_session_grant(
         &self,
         request: RedeemGrantRequest,
     ) -> Result<HostView, ServiceError> {
@@ -1840,9 +1839,9 @@ mod tests {
 
         let session_file = directory
             .path()
-            .join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
+            .join(ferryx_remote_core::enroll_client::ACCOUNT_SESSION_FILE);
         let sign_in = |token: &str| {
-            crate::account::enroll_client::save_account_session_at(
+            ferryx_remote_core::enroll_client::save_account_session_at(
                 &session_file,
                 &relay.origin,
                 token,
@@ -1948,7 +1947,7 @@ mod tests {
         let env = env_in(directory.path());
         let session_file = directory
             .path()
-            .join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
+            .join(ferryx_remote_core::enroll_client::ACCOUNT_SESSION_FILE);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let account = origin.clone();

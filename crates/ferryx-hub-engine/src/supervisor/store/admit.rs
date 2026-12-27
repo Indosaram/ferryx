@@ -398,7 +398,7 @@ pub(in crate::supervisor) async fn admit_in_tx(
     }
     if let Some(question_id) = &terms.answers {
         crate::supervisor::questions::require_answered_by(
-            &mut tx,
+            tx,
             question_id,
             &crate::supervisor::questions::source_id(
                 request.source_adapter,

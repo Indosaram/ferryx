@@ -160,7 +160,7 @@ mod native_transport_tests {
         };
         let shown = format!(
             "{:?}",
-            crate::daemon::protocol::DaemonRequest::PairedHostRedeemGrant {
+            ferryx_daemon_client::daemon::protocol::DaemonRequest::PairedHostRedeemGrant {
                 request,
                 saved_session: false,
             }

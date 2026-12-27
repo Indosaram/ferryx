@@ -31,13 +31,10 @@ use super::owner_turn::{
 };
 use super::router::{Inbound, ProfileRouter};
 use super::session::SessionKey;
-use super::telegram::{Conversation, Engine};
-pub use super::telegram::{ENGINE_UNAVAILABLE_NOTICE, NO_OWNER_NOTICE};
-use crate::meta::mhc_profile::ConversationScope;
-use crate::supervisor::admission::SubmitOutcome;
-use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
-use crate::supervisor::obligations::{self, OpenRequest, OwnerLanguage, Resume, TurnEnd};
-use crate::supervisor::{questions, ChannelProvider};
+use crate::supervisor::app_work::OwnerChannel;
+use crate::supervisor::obligations::{OpenRequest, OwnerLanguage, Resume, TurnEnd};
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::{ChannelAddress, ChannelProvider};
 
 pub const PLATFORM: &str = super::discord::PLATFORM;
 const CHANNEL_PREFIX: &str = "discord:";
@@ -468,164 +465,29 @@ pub fn lane_ack(language: OwnerLanguage, pane: &str, error: Option<&str>) -> Str
     }
 }
 
-/// The reply as the owner reads it: the model's answer, then what admission did this turn.
-pub(crate) fn render_reply(model: &str, outcomes: &[SubmitOutcome]) -> String {
-    let mut parts = vec![model.trim().to_owned()];
-    for outcome in outcomes {
-        let note = match outcome {
-            SubmitOutcome::Admitted(work) | SubmitOutcome::AwaitingOwner(work) => {
-                work.acknowledgment.clone()
-            }
-            SubmitOutcome::NeedsChoice { missing, detail } => {
-                crate::supervisor::questions::not_registered_note(missing, detail)
-            }
-            SubmitOutcome::Conversational { .. } => continue,
-        };
-        if !note.trim().is_empty() && !parts.iter().any(|part| part.contains(note.trim())) {
-            parts.push(note);
-        }
-    }
-    parts
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// The owner-facing line of a failed turn: its code, never the raw engine error.
-pub(crate) fn failure_text(error: &str) -> String {
-    let code = error
-        .split(':')
-        .next()
-        .map(str::trim)
-        .filter(|code| !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
-        .unwrap_or("SUPERVISOR_TURN_FAILED");
-    format!(
-        "The supervisor could not answer this message ({code}). Nothing new was registered by it."
-    )
-}
-
-/// One supervisor turn for the owner's message, answered in the same channel.
+/// Runs the message's supervisor turn ([`super::owner_turn`]) and swaps its read receipt for how
+/// the turn ended.
 async fn converse(
     turn: &owner_turn::OwnerMessage<'_>,
     request: &OpenRequest,
     engine: &dyn Conversation,
     binding: Option<String>,
 ) -> Handled {
-    let channel_id = inbound.channel_id.as_str();
-    if owner_principal(pool).await.is_none() {
-        request
-            .settle(
-                Some(&session(channel_id)),
-                TurnEnd::Refused(NO_OWNER_NOTICE),
-            )
-            .await;
-        return Handled::Refused;
+    let ended = turn.answer(request, engine, binding).await.ended;
+    let done = match ended {
+        Ended::NoOwner => return Handled::Refused,
+        Ended::Failed { .. } => Some("\u{274C}"),
+        Ended::Answered { .. } | Ended::Silent | Ended::Nothing => Some("\u{2705}"),
+        Ended::Stopped => None,
+    };
+    let channel = &turn.session.channel_id;
+    super::discord::react(channel, turn.message_id, READ_RECEIPT_EMOJI, false).await;
+    if let Some(done) = done {
+        super::discord::react(channel, turn.message_id, done, true).await;
     }
-    let lock = channel_lock(channel_id);
-    let _turn = lock.lock().await;
-    request.started().await;
-    let storage_key = session(channel_id).storage_key();
-    if let Err(error) = super::transcript::record_owner_message(
-        pool,
-        &storage_key,
-        PLATFORM,
-        &source_id(channel_id, message_id),
-        &inbound.text,
-    )
-    .await
-    {
-        tracing::warn!(%error, "discord owner message was not stored");
-    }
-    let owner_authored = !facts.forwarded;
-    let channel = if owner_authored {
-        owner_channel(channel_id)
-    } else {
-        quoted_channel(channel_id)
-    };
-    let scope = channel.scope();
-    let reference = inbound
-        .reply_to_message_id
-        .clone()
-        .map(questions::Reference::Message);
-    // Only the owner's own words close record items he names; a forward closes nothing.
-    let turn_text = if owner_authored {
-        crate::supervisor::project_record::owner_turn_message(
-            pool,
-            &inbound.text,
-            &inbound.text,
-            chrono::Utc::now(),
-        )
-        .await
-    } else {
-        super::telegram::quote_forwarded("a Discord forward", &inbound.text)
-    };
-    let guard = AppTurnGuard::begin_bound(
-        &engine.turns(),
-        channel,
-        message_id,
-        &inbound.text,
-        binding,
-        reference,
-    );
-    let cause = crate::usage::CallCause::new("owner_message:discord")
-        .events([format!("discord:{channel_id}/{message_id}")]);
-    let reply =
-        crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &turn_text)).await;
-    let outcomes = guard.outcomes();
-    drop(guard);
-    let mut failed = false;
-    let handled = match reply {
-        Ok(model) => {
-            let silent = super::reply::is_explicit_silence(&model);
-            let reply = render_reply(if silent { "" } else { &model }, &outcomes);
-            if reply.trim().is_empty() {
-                let end = if silent {
-                    TurnEnd::Silence
-                } else {
-                    TurnEnd::Nothing
-                };
-                request.settle(None, end).await;
-                Handled::Silent
-            } else {
-                record_reply(pool, &storage_key, &reply).await;
-                let posted = request
-                    .settle(Some(&session(channel_id)), TurnEnd::Answer(&reply))
-                    .await;
-                if let Some(ts) = posted.as_ref().and_then(|posted| posted.ts.as_deref()) {
-                    let adapter = ChannelProvider::Discord;
-                    questions::remember_message(pool, adapter, channel_id, &reply, ts).await;
-                }
-                Handled::Conversed {
-                    posted: posted.is_some(),
-                }
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "discord supervisor turn failed");
-            failed = true;
-            let notice = failure_text(&error);
-            record_reply(pool, &storage_key, &notice).await;
-            let end = TurnEnd::Failed {
-                error: &error,
-                notice: &notice,
-            };
-            let posted = request.settle(Some(&session(channel_id)), end).await;
-            Handled::Conversed {
-                posted: posted.is_some(),
-            }
-        }
-    };
-    super::discord::react(channel_id, message_id, READ_RECEIPT_EMOJI, false).await;
-    let done = if failed { "\u{274C}" } else { "\u{2705}" };
-    super::discord::react(channel_id, message_id, done, true).await;
-    continue_open_requests(pool, engine, channel_id, message_id).await;
-    handled
-}
-
-async fn record_reply(pool: &SqlitePool, storage_key: &str, reply: &str) {
-    if let Err(error) = super::transcript::record(pool, storage_key, "assistant", reply).await {
-        tracing::warn!(%error, "discord supervisor reply was not stored");
+    match ended {
+        Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
+        Ended::Silent | Ended::Nothing | Ended::NoOwner | Ended::Stopped => Handled::Silent,
     }
 }
 

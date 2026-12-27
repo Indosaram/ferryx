@@ -1400,7 +1400,7 @@ where
         if let Some(tuple) = attach_tuple.as_ref() {
             let served_epoch = attachment.epoch.to_string();
             let paired_epoch = if session_id.starts_with("daemon-session:") {
-                daemon_client
+                let descriptor = daemon_client
                     .paired_terminal_descriptor(session_id.clone())
                     .await
                     .ok()

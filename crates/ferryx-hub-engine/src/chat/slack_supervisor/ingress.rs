@@ -260,83 +260,28 @@ impl TurnContext for SlackContext<'_> {
             }
         }
     }
-    let (model, failure) = match reply {
-        Ok(text) => (super::slack_turn::outgoing_text(&text), None),
-        Err(error) => {
-            tracing::warn!(%error, "supervisor conversation turn failed");
-            (
-                crate::meta::omo_client::owner_failure_text(&error),
-                Some(error),
-            )
-        }
-    };
-    let (model, claims) = super::report_claims::strip_reply(&model);
-    let chose_silence = super::reply::is_explicit_silence(&model);
-    let cited = owned_goals_cited(pool, &routed.principal, &model).await;
-    record.cites_owned_goal = !cited.is_empty();
-    record.stalled = stalled_goal(
+}
+
+/// The owner's message as an exchange in its Slack thread. `text` is what he wrote himself.
+fn exchange<'a>(
+    pool: &'a SqlitePool,
+    admitted: &'a Admitted,
+    source_message_id: &str,
+    text: &'a str,
+) -> Exchange<'a> {
+    let thread_id = admitted.reply_thread.as_deref();
+    Exchange {
         pool,
-        &routed.principal,
-        &cited,
-        &admitted.channel,
-        admitted.reply_thread.as_deref(),
-    )
-    .await;
-    if failure.is_some() {
-        // The turn's questions are taken back with it, so its notice shows none to answer.
-        record
-            .outcomes
-            .retain(|outcome| !matches!(outcome, SubmitOutcome::NeedsChoice { .. }));
+        adapter: ChannelProvider::SLACK,
+        conversation_id: admitted.channel.clone(),
+        source_message_id: source_message_id.to_owned(),
+        channel_id: Some(&admitted.channel),
+        thread_id,
+        text,
+        transcript: admitted.key.storage_key(),
+        bot: String::new(),
+        reply: Some(reply_session(&admitted.channel, thread_id)),
     }
-    let text = render_reply(&model, &record);
-    if text.trim().is_empty() {
-        if chose_silence {
-            // The turn left nothing the owner must read: the silence is his answer.
-            request.settle(None, TurnEnd::Silence).await;
-            close_receipt(&admitted.channel, &admitted.message_ts, "white_check_mark").await;
-        } else {
-            // An empty turn answered nothing: the request stays open (and keeps its read
-            // receipt) and the lead continues once.
-            request.settle(None, TurnEnd::Nothing).await;
-        }
-        continue_open_requests(pool, admitted, &routed, conversation).await;
-        return Some(String::new());
-    }
-    let (end, done) = match &failure {
-        Some(error) => (
-            TurnEnd::Failed {
-                error,
-                notice: &text,
-            },
-            "x",
-        ),
-        None => (TurnEnd::Answer(&text), "white_check_mark"),
-    };
-    let posted = request.settle(Some(&session), end).await;
-    if let Some(ts) = posted
-        .and_then(|posted| posted.ts)
-        .filter(|_| failure.is_none())
-    {
-        let channel = &admitted.channel;
-        questions::remember_message(pool, ChannelProvider::Slack, channel, &text, &ts).await;
-    }
-    if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", &text).await {
-        tracing::warn!(%error, "supervisor slack reply was not stored");
-    }
-    let target = super::report_claims::Target {
-        session_key: storage_key.clone(),
-        channel: admitted.channel.clone(),
-        thread: admitted.reply_thread.clone(),
-        cwd: crate::hub_env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default(),
-    };
-    super::report_claims::record_and_schedule(pool, &target, claims, super::report_claims::delay())
-        .await;
-    super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", false).await;
-    super::slack_turn::react(&admitted.channel, &admitted.message_ts, done, true).await;
-    continue_open_requests(pool, admitted, &routed, conversation).await;
-    Some(text)
 }
 
 /// Acknowledges the owner's message and opens its request, which can run its turn again.

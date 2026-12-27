@@ -1150,7 +1150,6 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     let app_turn = CoreAppTurn {
         core,
         pool: pool.clone(),
-        adapter: ChannelProvider::DESKTOP,
         input: input.clone(),
     };
     let done = converse(
@@ -1214,10 +1213,11 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     {
         use std::sync::Arc;
 
+        use crate::chat::owner_turn::Engine;
         use crate::chat::telegram::stub_tests::{
             calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
         };
-        use crate::chat::telegram::{with_test_api, Engine, Handled, Telegram};
+        use crate::chat::telegram::{with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (core, _, _data) = fake_core_host::core(&pool).await;
@@ -1400,10 +1400,11 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
+    use crate::chat::owner_turn::Engine;
     use crate::chat::telegram::stub_tests::{
         calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
     };
-    use crate::chat::telegram::{with_test_api, Engine, Handled, Telegram, TelegramWorkTools};
+    use crate::chat::telegram::{with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
     let (core, host, _data) = fake_core_host::core(&pool).await;

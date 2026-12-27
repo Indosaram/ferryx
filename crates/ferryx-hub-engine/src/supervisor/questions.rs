@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::admission::{ActorContext, AdmissionError, SubmitWork};
+use super::orchestration::PlanPart;
 use super::{ChannelProvider, SupervisorError};
 use crate::chat::session::SessionKey;
 use crate::storage::WriteTx as _;
@@ -42,6 +43,9 @@ pub struct QuestionOption {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuestionDraft {
     pub work: SubmitWork,
+    /// The parts the work is split into; empty for a single goal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PlanPart>,
     pub supervisor_id: String,
     pub owner_principal: String,
     pub adapter: ChannelProvider,
@@ -108,8 +112,6 @@ pub async fn ask(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    // A new open question keeps the lead awake.
-    crate::meta::mhc_supervisor::poke_installed_lead();
     let message = render(&question_id, &draft.missing, options, None);
     Ok((question_id, message))
 }
@@ -607,7 +609,7 @@ async fn settle_source(
         .await?;
     }
     if ended != TurnEnded::RunsAgain {
-        reopen_answer(conn, source).await?;
+        reopen_answer(conn, source, ended).await?;
     }
     Ok(())
 }
@@ -627,6 +629,7 @@ async fn reopen_answer(
                 answered_option = NULL,
                 draft_json = json_set(draft_json, '$.reopened', ?4, '$.unseen', ?5)
           WHERE status = 'answered' AND answered_by = ?1
+            AND NOT (?2 AND missing = ?3)
             AND NOT EXISTS (
                 SELECT 1 FROM supervisor_requests r
                  WHERE r.owner_principal = supervisor_questions.owner_principal
@@ -954,8 +957,15 @@ impl Conversation {
         })
     }
 
+    pub(crate) fn adapter(&self) -> ChannelProvider {
+        self.adapter
+    }
+
+    pub(crate) fn channel_id(&self) -> &str {
+        &self.channel_id
+    }
+
     /// The thread a question asked in this conversation is recorded under.
-    #[cfg(feature = "hub-slack")]
     pub(crate) fn thread_id(&self) -> &str {
         &self.thread_id
     }
@@ -1667,7 +1677,6 @@ pub(super) async fn answered_again(
 
 /// Whether a reply to `reference`, or a message in that thread, replies to `question_id` or to a
 /// question whose answer led to it.
-#[cfg(feature = "hub-slack")]
 pub(crate) async fn replies_to(
     pool: &SqlitePool,
     question_id: &str,
@@ -1717,12 +1726,7 @@ async fn mark_answered(
     .bind(option_id)
     .execute(pool)
     .await?;
-    if changed.rows_affected() != 1 {
-        return Ok(false);
-    }
-    // An answered question no longer keeps the lead awake.
-    crate::meta::mhc_supervisor::poke_installed_lead();
-    Ok(true)
+    Ok(changed.rows_affected() == 1)
 }
 
 /// Marks the project question `question_id` answered with `project_id` by `actor`'s message, which
@@ -1757,13 +1761,14 @@ pub(crate) async fn answer_in_words(
 /// goal. That build recorded no source, so the turn, run again, would be refused as stale. Such a
 /// question is one a message of its chat, admitted before the answer, may have answered: the
 /// message still has a turn to run and no goal, and no message of that platform admitted a goal
-/// since the answer. An answer this build recorded is never touched. Idempotent; only the hub
+/// since the answer. An answer this build recorded is never touched, and neither is a question of
+/// the core, which any message of its chat closes. Idempotent; only the hub
 /// that runs owner requests may call it, so no turn of an older hub is between the two steps.
 pub async fn reopen_unsourced(pool: &SqlitePool) -> sqlx::Result<u64> {
     let opened = sqlx::query(
         "UPDATE supervisor_questions
             SET status = 'open', answered_at = NULL
-          WHERE status = 'answered' AND answered_by IS NULL
+          WHERE status = 'answered' AND answered_by IS NULL AND missing <> ?
             AND EXISTS (
                 SELECT 1 FROM owner_answer_obligations o
                  WHERE (o.adapter = supervisor_questions.adapter
@@ -1786,6 +1791,7 @@ pub async fn reopen_unsourced(pool: &SqlitePool) -> sqlx::Result<u64> {
                    AND r.source_adapter = supervisor_questions.adapter
                    AND julianday(r.created_at) >= julianday(supervisor_questions.answered_at))",
     )
+    .bind(CORE_QUESTION)
     .execute(pool)
     .await?;
     Ok(opened.rows_affected())

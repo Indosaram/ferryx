@@ -1109,9 +1109,8 @@ fn clipped(text: &str) -> String {
     text.chars().take(HISTORY_CHARS).collect()
 }
 
-#[async_trait]
-impl SupervisorCore for AgentCore {
-    async fn turn(
+impl AgentCore {
+    async fn run_turn(
         &self,
         scope: &ConversationScope,
         token: u64,
@@ -1248,6 +1247,24 @@ impl SupervisorCore for AgentCore {
         state.answered = saved.map(|id| (id, reply.clone()));
         self.save_state(&scope_key, &state).await?;
         Ok(reply)
+    }
+}
+
+#[async_trait]
+impl SupervisorCore for AgentCore {
+    async fn turn(
+        &self,
+        scope: &ConversationScope,
+        token: u64,
+        request: TurnRequest,
+    ) -> Result<TurnReply> {
+        let streamed = request.events.is_some();
+        let reply = self.run_turn(scope, token, request).await;
+        // A failed streamed turn never runs again, so nothing of it is finished.
+        if reply.is_ok() || !streamed {
+            core_tools::finish_turn(scope, token).await;
+        }
+        reply
     }
 
     async fn decide(&self, prompt: &str, deadline: Duration) -> Result<String> {

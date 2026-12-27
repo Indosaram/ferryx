@@ -809,8 +809,8 @@ pub async fn switch_hosted_bot(
 }
 
 /// Whether a handover gave this daemon's hub to its successor.
-pub(super) fn handed_over() -> bool {
-    #[cfg(test)]
+pub fn handed_over() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
     if TEST_HANDED_OVER.with(std::cell::Cell::get) {
         return true;
     }

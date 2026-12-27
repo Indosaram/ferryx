@@ -3112,7 +3112,7 @@ impl DaemonServer {
                             // two generations may ever write `vault.db` or the audit chain.
                             self.vault.drain_for_handover().await;
                             cron.await;
-                            #[cfg(all(unix, feature = "local-split-qa", feature = "native-terminal"))]
+                            #[cfg(all(unix, feature = "local-split-qa"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-committed", &self.handover_manager).await;
                             DaemonResponse::CommitHandoverOk
                         }

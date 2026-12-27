@@ -124,7 +124,10 @@ pub(super) async fn resolve_for_turn(
                 sessions,
                 question: question.as_ref(),
                 actor: Some(actor),
-                thread: None,
+                thread: origin
+                    .thread
+                    .as_ref()
+                    .map(|(chat, thread)| (chat.as_str(), thread.as_str())),
             };
             let Some(resolved) = resolve_project(
                 pool,
@@ -145,69 +148,36 @@ pub(super) async fn resolve_for_turn(
     if let Some(host_id) = resolved.host_id {
         work.host_id.get_or_insert(host_id);
     }
-    if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
-        work.cwd = validate_cwd_hint(pool, project_id, &cwd).await;
-    }
     Ok((work, inferred, resolved.answers))
 }
 
-/// The fields of a `submit_plan` work call.
-pub struct PlanCall {
-    pub title: String,
-    pub requirements: Vec<String>,
-    pub worker: WorkerPreference,
-    pub project: Option<String>,
-    pub cwd: Option<String>,
-    pub checks: Vec<Value>,
-    pub parts: Vec<Value>,
-}
-
-/// The parent proposal and the parts of a plan call, with the model's project hint and the
-/// owner's authenticated project and host applied as for a single submit.
-pub async fn plan_from_call(
+/// Puts the model's hints at the project and the working directory on `work`, when they name one
+/// project of `actor`'s owner.
+pub(super) async fn hint_project(
     pool: &SqlitePool,
     actor: &ActorContext,
-    call: PlanCall,
-) -> Result<(SubmitWork, Vec<PlanPart>), WorkToolRejection> {
-    let mut work = submit_from_call(
-        &call.title,
-        &call.requirements,
-        &call.checks,
-        call.worker,
-        actor,
-    )?;
-    let parts = plan_parts::parse_parts(&call.parts)
-        .map_err(|refusal| refused(&PlanError::from(refusal).into()))?;
-    if let Some(identity) = identity_of(pool, &actor.principal)
+    work: &mut SubmitWork,
+    project: Option<&str>,
+    cwd: Option<String>,
+) -> Result<(), WorkToolRejection> {
+    let Some(identity) = identity_of(pool, &actor.principal)
         .await
         .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-    {
-        if let Some(hinted) = project_of_hints(
-            pool,
-            &identity.supervisor_id,
-            call.project.as_deref(),
-            call.cwd.as_deref(),
-        )
+    else {
+        return Ok(());
+    };
+    let hinted = project_of_hints(pool, &identity.supervisor_id, project, cwd.as_deref())
         .await
-        .map_err(|error| refused(&error))?
-        {
-            work.project_id = Some(hinted);
-            work.cwd = call.cwd;
-        }
+        .map_err(|error| refused(&error))?;
+    if let Some(hinted) = hinted {
+        work.project_id = Some(hinted);
+        work.cwd = cwd;
     }
-    if let Some(project_id) = &actor.choices.project_id {
-        work.project_id = Some(project_id.clone());
-    }
-    if let Some(project_id) = work.project_id.clone() {
-        work.host_id = match &actor.choices.host_id {
-            Some(host_id) => Some(host_id.clone()),
-            None => single_host(pool, &project_id)
-                .await
-                .map_err(|error| refused(&error))?,
-        };
-        if let Some(cwd) = work.cwd.take() {
-            work.cwd = validate_cwd_hint(pool, &project_id, &cwd).await;
-        }
-    }
-    Ok((work, parts))
+    Ok(())
+}
+
+/// The answer of a submit: its outcome.
+pub(super) fn outcome_json(outcome: &SubmitOutcome) -> Result<Value, WorkToolRejection> {
+    serde_json::to_value(outcome)
+        .map_err(|error| WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string()))
 }

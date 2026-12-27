@@ -293,7 +293,7 @@ pub fn spawn_lane_oversight(
 /// `{supervisorConverse}` for an app request the hub answered by running it again. A lagged
 /// forwarder sends one `{lagged: true}` change: the views refetch everything. The owner's "stop"
 /// and "resume" go out as `{ownerStop: true}`, on which a standby follows them.
-pub(super) fn spawn_supervisor_change_forwarder(
+pub fn spawn_supervisor_change_forwarder(
     launch: &HubLaunch,
     supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
 ) -> tokio::task::JoinHandle<()> {

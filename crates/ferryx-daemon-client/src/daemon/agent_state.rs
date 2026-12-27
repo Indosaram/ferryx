@@ -159,7 +159,7 @@ pub struct IdentityCorrection {
 /// is idle reports nothing until its next turn, and its launch arguments still name the old one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LearnedConversation {
+pub struct LearnedConversation {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -169,7 +169,7 @@ pub(crate) struct LearnedConversation {
     pub released: bool,
 }
 
-pub(crate) struct AgentStateHub {
+pub struct AgentStateHub {
     retained: Mutex<HashMap<String, AgentState>>,
     /// Revision of the newest OSC 7501 summary seen per session. Locked only while `retained`
     /// is held, so the revision check and the state it guards change together.
@@ -742,7 +742,7 @@ impl AgentStateHub {
 
     /// The conversations a successor cannot find out by itself: all but those read only from the
     /// launch arguments.
-    pub(crate) fn learned_conversations(&self) -> Vec<LearnedConversation> {
+    pub fn learned_conversations(&self) -> Vec<LearnedConversation> {
         let retained = self.retained.lock();
         retained
             .values()
@@ -761,7 +761,7 @@ impl AgentStateHub {
     /// Successor side of [`Self::learned_conversations`]. It names the conversation only: the
     /// activity stays the screen's to infer, or what this daemon already knows. An identity this
     /// daemon has, or another agent's state, is newer and stays. Returns whether it was taken.
-    pub(crate) fn adopt_learned(&self, learned: LearnedConversation) -> bool {
+    pub fn adopt_learned(&self, learned: LearnedConversation) -> bool {
         let mut retained = self.retained.lock();
         let previous = retained.get(&learned.session_id);
         let incoming = AgentState {
@@ -783,7 +783,7 @@ impl AgentStateHub {
         let state = if let Some(previous) = previous {
             let other_agent = match (&previous.agent, &incoming.agent) {
                 (Some(held), Some(named)) => {
-                    !crate::terminal::foreground::same_agent_family(held, named)
+                    !ferryx_terminal::foreground::same_agent_family(held, named)
                 }
                 _ => false,
             };

@@ -32,13 +32,14 @@ use super::admission::{
 use super::discovery;
 use super::orchestration::PlanPart;
 use super::panel_contract::SessionRef;
-use super::plan_parts::{self, PlanError};
+use super::plan_parts::{self, PlanError, PlanRefusal};
 use super::{
     goal_of, handover, identity_of, ownership, questions, request, AdmitRequest, BoundSession,
     ChannelProvider, ExecutionKind, ExecutionTarget, SupervisorRuntime,
 };
 use crate::goals::contract::RequirementSpec;
 use crate::lanes::signals::DoneSignal;
+use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{
@@ -106,7 +107,25 @@ pub(crate) fn only_reads(call: &WorkToolCall) -> bool {
             | WorkToolCall::ListSessions
             | WorkToolCall::ReadSession { .. }
             | WorkToolCall::RecommendOption { .. }
+            | WorkToolCall::Memory(MemoryCall::Recall { .. })
     )
+}
+
+/// Whether `call` proposes work.
+fn submits(call: &WorkToolCall) -> bool {
+    matches!(
+        call,
+        WorkToolCall::Submit { .. } | WorkToolCall::SubmitPlan { .. }
+    )
+}
+
+/// Whether a refused `call` left work undone that the reply has to tell.
+fn changes_work(call: &WorkToolCall) -> bool {
+    submits(call)
+        || matches!(
+            call,
+            WorkToolCall::Correct { .. } | WorkToolCall::Cancel { .. }
+        )
 }
 
 /// The app conversation's channel.
@@ -193,9 +212,6 @@ struct AppTurn {
     /// What the turn's work tools did so far.
     record: TurnRecord,
     origin: TurnOrigin,
-    /// What the hub did after the model's reply ([`WorkToolHandler::finish_turn`]), so that reply
-    /// cannot tell it.
-    unseen: TurnRecord,
 }
 
 #[derive(Default)]
@@ -252,29 +268,40 @@ impl AppWorkTools {
         self
     }
 
-    /// Admits a turn's work: the owner's own turn through admission's rules, a hub event's
-    /// held for the owner whatever its scope ([`HUB_EVENT_NEEDS_OWNER`]). `engine_corrects` is
-    /// [`WorkToolRequest::engine_corrects`], `answers` the question the work answers
-    /// ([`super::AdmitTerms::answers`]).
+    /// What admission needs to know about this turn: the goals it already registered, the
+    /// owner's-approval hold of a hub event, [`WorkToolRequest::engine_corrects`], and the
+    /// question the work answers.
+    fn turn_submit<'a>(
+        &self,
+        admitted: &'a [String],
+        engine_corrects: bool,
+        answers: Option<&'a str>,
+    ) -> admission::TurnSubmit<'a> {
+        admission::TurnSubmit {
+            admitted,
+            owner_hold: (!self.channel.owner_authored).then(|| HUB_EVENT_NEEDS_OWNER.to_owned()),
+            engine_corrects: self.channel.owner_authored && engine_corrects,
+            answers,
+        }
+    }
+
+    /// Admits one piece of a turn's work, split into `parts` when it has any.
     async fn admit(
         &self,
         actor: &ActorContext,
         work: &SubmitWork,
+        parts: &[PlanPart],
         turn: Option<u64>,
         engine_corrects: bool,
         answers: Option<&str>,
-    ) -> Result<SubmitOutcome, admission::AdmissionError> {
-        let owner_authored = self.channel.owner_authored;
-        admission::submit_scoped(
-            &self.pool,
-            &self.runtime,
-            actor,
-            work,
-            (!owner_authored).then(|| HUB_EVENT_NEEDS_OWNER.to_owned()),
-            owner_authored && engine_corrects,
-            answers,
-        )
-        .await
+    ) -> Result<SubmitOutcome, AdmissionError> {
+        let admitted = self.runtime.turns().admitted(turn);
+        let submit = self.turn_submit(&admitted, engine_corrects, answers);
+        if parts.is_empty() {
+            admission::submit_turn_work(&self.pool, &self.runtime, actor, work, submit).await
+        } else {
+            admission::submit_turn_plan(&self.pool, &self.runtime, actor, work, parts, submit).await
+        }
     }
 
     /// The conversation whose questions the message of the live turn `turn` answers.
@@ -306,12 +333,12 @@ impl AppWorkTools {
         &self,
         actor: &ActorContext,
         turn: Option<u64>,
-    ) -> Result<Option<questions::Bound>, admission::AdmissionError> {
+    ) -> Result<Option<questions::Bound>, AdmissionError> {
         let live = turn.and_then(|token| {
             let turns = self.runtime.turns().lock();
             let live = turns.live.get(&token)?;
             Some((
-                live.outcomes.is_empty(),
+                live.record.outcomes.is_empty(),
                 live.reference.clone(),
                 live.mentions.is_empty(),
             ))
@@ -320,6 +347,10 @@ impl AppWorkTools {
             return Ok(None);
         };
         if let Some(question_id) = questions::answered_by(&self.pool, actor).await? {
+            // The core read that answer as this turn's message.
+            if questions::is_core(&self.pool, &question_id).await? {
+                return Ok(None);
+            }
             return Ok(Some(questions::Bound {
                 question_id,
                 named: true,
@@ -410,10 +441,10 @@ impl AppWorkTools {
         actor: &ActorContext,
         turn: Option<u64>,
         question: &questions::Bound,
+        answer: &str,
         engine_corrects: bool,
     ) -> Result<Option<SubmitOutcome>, WorkToolRejection> {
         let question_id = question.question_id.as_str();
-        let answer = &actor.source_body;
         let answered = questions::answer_question(&self.pool, actor, question_id, answer)
             .await
             .map_err(|error| refused(&error))?;
@@ -424,12 +455,7 @@ impl AppWorkTools {
         } = match answered {
             Some(answered) => answered,
             None if !question.named => return Ok(None),
-            None => {
-                return Err(WorkToolRejection::new(
-                    "SUPERVISOR_QUESTION_INVALID",
-                    "That clarification is stale or the answer is invalid.",
-                ));
-            }
+            None => return Err(invalid_answer()),
         };
         // The turn may have been stopped before the answer was recorded.
         if !turn_current(self.runtime.turns(), &self.channel, turn) {
@@ -437,11 +463,7 @@ impl AppWorkTools {
             return Err(refused(&ended));
         }
         let work = &mut draft.work;
-        let typo_project = if by_typo && draft.missing == "project" {
-            Some(selected.clone())
-        } else {
-            None
-        };
+        let typo_project = (by_typo && draft.missing == "project").then(|| selected.clone());
         match draft.missing.as_str() {
             "project" => {
                 work.project_id = Some(selected.clone());
@@ -460,7 +482,14 @@ impl AppWorkTools {
             }
         }
         let mut outcome = self
-            .admit(actor, &draft.work, engine_corrects, Some(question_id))
+            .admit(
+                actor,
+                &draft.work,
+                &draft.parts,
+                turn,
+                engine_corrects,
+                Some(question_id),
+            )
             .await
             .map_err(|error| refused(&error))?;
         // A typo the hub read as a project name is named in the reply.
@@ -477,11 +506,6 @@ impl AppWorkTools {
                 .map_err(|error| refused(&error))?;
             if let Some(next) = next {
                 let next = questions::QuestionDraft {
-                    adapter: self.channel.adapter,
-                    conversation_id: actor.source_message_id.clone(),
-                    channel_id: self.channel.question_channel_id().to_owned(),
-                    thread_id: String::new(),
-                    asked_by: Some(questions::source_of(actor)),
                     follows: Some(question_id.to_owned()),
                     ..next
                 };
@@ -495,8 +519,8 @@ impl AppWorkTools {
         Ok(Some(outcome))
     }
 
-    /// Asks the owner the question `draft` misses an answer to ([`ask_choice`]) and returns its
-    /// text. A turn that ended meanwhile asks nothing.
+    /// Asks the owner, where the turn came from, the question `draft` misses an answer to
+    /// ([`ask_choice`]) and returns its text. A turn that ended meanwhile asks nothing.
     async fn ask_owner(
         &self,
         actor: &ActorContext,
@@ -505,6 +529,26 @@ impl AppWorkTools {
         owner_text: &str,
         confirming: Option<&str>,
     ) -> Result<String, WorkToolRejection> {
+        let origin = self.runtime.turns().origin(turn);
+        let threaded = origin.thread.is_some();
+        let (channel_id, thread_id) = match origin.thread {
+            Some((channel, _)) => {
+                let conversation = self.conversation(actor, turn).await;
+                let conversation = conversation.map_err(|error| refused(&error))?;
+                (channel, conversation.thread_id().to_owned())
+            }
+            None => (self.channel.question_channel_id().to_owned(), String::new()),
+        };
+        let draft = questions::QuestionDraft {
+            adapter: self.channel.adapter,
+            conversation_id: origin
+                .conversation_id
+                .unwrap_or_else(|| actor.source_message_id.clone()),
+            channel_id,
+            thread_id,
+            asked_by: Some(questions::source_of(actor)),
+            ..draft
+        };
         let asked = ask_choice(&self.pool, &draft, owner_text, confirming).await;
         let (question_id, question) = asked.map_err(|error| refused(&error))?;
         if !turn_current(self.runtime.turns(), &self.channel, turn) {
@@ -527,12 +571,17 @@ impl AppWorkTools {
     async fn finish_answer(&self, turn: u64) -> Result<(), WorkToolRejection> {
         let turns = self.runtime.turns();
         let acted = match turns.lock().live.get(&turn) {
-            Some(live) if live.channel == self.channel && live.outcomes.is_empty() => live.acted,
+            Some(live) if live.channel == self.channel && live.record.outcomes.is_empty() => {
+                live.record.acted || !live.record.rejected.is_empty()
+            }
             _ => return Ok(()),
         };
-        let owner = admission::installation_owner(&self.pool)
-            .await
-            .map_err(|error| refused(&error))?;
+        let owner = match turns.origin(Some(turn)).principal {
+            Some(principal) => principal,
+            None => admission::installation_owner(&self.pool)
+                .await
+                .map_err(|error| refused(&error))?,
+        };
         let Some(actor) = turn_actor(turns, &self.channel, &owner, Some(turn)) else {
             return Ok(());
         };
@@ -568,11 +617,141 @@ impl AppWorkTools {
             .await?;
         if let Some(outcome) = &outcome {
             turns.push_outcome(Some(turn), outcome);
-            if let Some(live) = turns.lock().live.get_mut(&turn) {
-                live.unseen.outcomes.push(outcome.clone());
-            }
         }
         Ok(())
+    }
+
+    /// The message went to work that already runs: a question an earlier run of it answered or
+    /// asked asks nothing more. One this turn itself asked or answered stands: its reply shows it.
+    async fn supersede_unanswered(
+        &self,
+        actor: &ActorContext,
+        turn: Option<u64>,
+    ) -> Result<(), WorkToolRejection> {
+        let nothing_yet = turn.is_some_and(|token| {
+            let turns = self.runtime.turns().lock();
+            let live = turns.live.get(&token);
+            live.is_some_and(|live| live.record.outcomes.is_empty())
+        });
+        if nothing_yet {
+            questions::supersede_unfinished(&self.pool, actor)
+                .await
+                .map_err(|error| refused(&error))?;
+        }
+        Ok(())
+    }
+
+    /// Registers the work of a submit, split into `parts` when it has any: its project and host
+    /// are resolved, a project the hub inferred for a destructive or external request is confirmed
+    /// by the owner first, and a choice only the owner can make becomes a question he answers.
+    async fn register(
+        &self,
+        actor: &ActorContext,
+        turn: Option<u64>,
+        engine_corrects: bool,
+        work: SubmitWork,
+        parts: Vec<PlanPart>,
+    ) -> Result<SubmitOutcome, WorkToolRejection> {
+        let turns = self.runtime.turns();
+        let owner = &actor.principal;
+        let conversation = self
+            .conversation(actor, turn)
+            .await
+            .map_err(|error| refused(&error))?;
+        let (mut work, inferred, answers) = resolve_for_turn(
+            &self.pool,
+            turns,
+            &self.channel,
+            owner,
+            actor,
+            &work,
+            turn,
+            self.sessions.as_deref(),
+            &conversation,
+        )
+        .await
+        .map_err(|error| refused(&error))?;
+        if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
+            work.cwd = validate_cwd_hint(&self.pool, project_id, &cwd).await;
+        }
+        // The turn may have been stopped before its words were recorded as the answer.
+        if answers.is_some() && !turn_current(turns, &self.channel, turn) {
+            let ended = questions::withdraw(&self.pool, actor, None).await;
+            return Err(refused(&ended));
+        }
+        let confirm = inferred
+            .then(|| inferred_needs_confirmation(&actor.source_body, &work))
+            .flatten();
+        // The project the owner confirms first: option 1 of the question it asks.
+        let mut confirming = None;
+        let outcome = match (confirm, work.project_id.clone()) {
+            // Nothing is admitted until the owner confirmed the project the hub chose.
+            (Some(why), Some(project_id)) => {
+                work.project_id = None;
+                work.host_id = None;
+                let outcome = confirm_inferred(&self.pool, &project_id, why).await;
+                confirming = Some(project_id);
+                outcome.map_err(|error| refused(&error))?
+            }
+            _ => {
+                let mut outcome = self
+                    .admit(
+                        actor,
+                        &work,
+                        &parts,
+                        turn,
+                        engine_corrects,
+                        answers.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| refused(&error))?;
+                if let (true, Some(project_id)) = (inferred, work.project_id.as_deref()) {
+                    let named = announce_inferred(&self.pool, project_id, &mut outcome);
+                    if let Err(error) = named.await {
+                        tracing::warn!(%error, "the inferred project was not named in the reply");
+                    }
+                }
+                outcome
+            }
+        };
+        let (missing, detail) = match outcome {
+            // Only the owner can answer a question; a hub event's choice stays open.
+            SubmitOutcome::NeedsChoice { missing, detail }
+                if self.channel.owner_authored && (missing == "project" || missing == "host") =>
+            {
+                (missing, detail)
+            }
+            outcome => return Ok(outcome),
+        };
+        let identity = identity_of(&self.pool, owner)
+            .await
+            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+            .ok_or_else(|| {
+                WorkToolRejection::new(
+                    "SUPERVISOR_IDENTITY_MISSING",
+                    "no supervisor identity for this owner",
+                )
+            })?;
+        let draft = questions::QuestionDraft {
+            work,
+            parts,
+            supervisor_id: identity.supervisor_id,
+            owner_principal: owner.clone(),
+            // The place and the asking message are the turn's ([`Self::ask_owner`]).
+            adapter: self.channel.adapter,
+            conversation_id: String::new(),
+            channel_id: String::new(),
+            thread_id: String::new(),
+            missing: missing.clone(),
+            asked_by: None,
+            follows: answers,
+        };
+        let text = &actor.source_body;
+        let asked = self
+            .ask_owner(actor, turn, draft, text, confirming.as_deref())
+            .await?;
+        let detail = format!("{detail}\n{asked}");
+        Ok(SubmitOutcome::NeedsChoice { missing, detail })
     }
 }
 
@@ -582,15 +761,7 @@ impl WorkToolHandler for AppWorkTools {
         let turn = request.turn;
         // A refused or failed piece of work is part of the turn: the reply must say that
         // nothing was registered by it.
-        let changes_work = matches!(
-            request.call,
-            WorkToolCall::Submit { .. }
-                | WorkToolCall::SubmitPlan { .. }
-                | WorkToolCall::Correct { .. }
-                | WorkToolCall::Cancel { .. }
-                | WorkToolCall::BacklogAdd { .. }
-                | WorkToolCall::BacklogUpdate { .. }
-        );
+        let changes_work = changes_work(&request.call);
         let answer = self.dispatch(request).await;
         if let Err(rejection) = &answer {
             if changes_work {
@@ -613,12 +784,11 @@ impl WorkToolHandler for AppWorkTools {
         }
         if let Err(rejection) = self.finish_answer(turn).await {
             tracing::warn!(code = %rejection.code, message = %rejection.message, "an answered question was not finished");
-            if let Some(live) = turns.lock().live.get_mut(&turn) {
-                live.unseen.rejected.push(rejection.code.clone());
-                if !live.record.rejected.contains(&rejection.code) {
-                    live.record.rejected.push(rejection.code);
+            turns.update(Some(turn), |record| {
+                if !record.rejected.contains(&rejection.code) {
+                    record.rejected.push(rejection.code);
                 }
-            }
+            });
         }
     }
 }
@@ -645,8 +815,26 @@ impl AppWorkTools {
         };
         let turn = request.turn;
         let turns = self.runtime.turns();
-        if !only_reads(&request.call) && !matches!(request.call, WorkToolCall::Submit { .. }) {
+        let submits = submits(&request.call);
+        if !submits && !only_reads(&request.call) {
             turns.mark_acted(turn);
+        }
+        let actor = turn_actor(turns, &self.channel, &owner, turn);
+        if let Some(actor) = actor.filter(|_| submits || origin.thread.is_some()) {
+            let settled = self
+                .settled_first(&actor, turn, &request.call, request.engine_corrects)
+                .await
+                .inspect_err(|rejection| {
+                    // The other calls record their own refusal ([`WorkToolHandler::handle`]).
+                    if !changes_work(&request.call) {
+                        let code = rejection.code.clone();
+                        turns.update(turn, |record| record.rejected.push(code));
+                    }
+                })?;
+            if let Some(outcome) = settled {
+                turns.push_outcome(turn, &outcome);
+                return outcome_json(&outcome);
+            }
         }
         match request.call {
             WorkToolCall::Submit {
@@ -659,67 +847,19 @@ impl AppWorkTools {
             } => {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
-                // A turn run again gets the goal its first run admitted, whatever else that run
-                // had already settled (an answered question, a confirmation).
-                if let Some(outcome) = admission::admitted_before(&self.pool, &actor)
-                    .await
-                    .map_err(|error| refused(&error))?
-                {
-                    turns.push_outcome(turn, &outcome);
-                    return serde_json::to_value(outcome).map_err(|error| {
-                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                    });
-                }
-                if let Some(identity) = identity_of(&self.pool, &owner)
-                    .await
-                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                {
-                    if let Some(hinted) = project_of_hints(
-                        &self.pool,
-                        &identity.supervisor_id,
-                        project.as_deref(),
-                        cwd.as_deref(),
-                    )
-                    .await
-                    .map_err(|error| refused(&error))?
-                    {
-                        work.project_id = Some(hinted);
-                        work.cwd = cwd;
-                    }
-                }
-                // The question this message answers comes before the model's own reading of it.
-                let question = self
-                    .bound_question(&actor, turn)
-                    .await
-                    .map_err(|error| refused(&error))?;
-                if let Some(question) = &question {
-                    let answered = self
-                        .answer(&actor, turn, question, request.engine_corrects)
-                        .await?;
-                    if let Some(outcome) = answered {
-                        turns.push_outcome(turn, &outcome);
-                        return serde_json::to_value(outcome).map_err(|error| {
-                            WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                        });
-                    }
-                }
+                hint_project(&self.pool, &actor, &mut work, project.as_deref(), cwd).await?;
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
                 let command = OwnershipCommand::of(&actor.source_body);
                 let outcome = if let Some(command) = command.filter(|_| self.channel.owner_authored)
                 {
-                    let outcome = ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
+                    ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
                         .await
-                        .map_err(|error| refused(&error))?;
-                    turns.push_outcome(turn, &outcome);
-                    return serde_json::to_value(&outcome).map_err(|error| {
-                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                    });
-                }
-                // The owner hands an already running session over in its own words, for exactly
-                // one addressed session; admission observes it and types nothing into it.
-                if self.channel.owner_authored && asks_for_handover(&actor.source_body) {
-                    let outcome = handover_turn(
+                        .map_err(|error| refused(&error))?
+                } else if self.channel.owner_authored && asks_for_handover(&actor.source_body) {
+                    // The owner hands an already running session over in its own words, for exactly
+                    // one addressed session; admission observes it and types nothing into it.
+                    handover_turn(
                         &self.pool,
                         &self.runtime,
                         &owner,
@@ -729,110 +869,13 @@ impl AppWorkTools {
                         self.sessions.as_deref(),
                     )
                     .await
-                    .map_err(|error| refused(&error))?;
-                    turns.push_outcome(turn, &outcome);
-                    return serde_json::to_value(&outcome).map_err(|error| {
-                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                    });
-                }
-                let (mut work, inferred, answers) = match resolve_for_turn(
-                    &self.pool,
-                    turns,
-                    &self.channel,
-                    &owner,
-                    &actor,
-                    &work,
-                    turn,
-                    self.sessions.as_deref(),
-                    &self.conversation(),
-                )
-                .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(error) => return Err(refused(&error)),
-                };
-                // The turn may have been stopped before its words were recorded as the answer.
-                if answers.is_some() && !turn_current(turns, &self.channel, turn) {
-                    let ended = questions::withdraw(&self.pool, &actor, None).await;
-                    return Err(refused(&ended));
-                }
-                let confirm = if inferred {
-                    inferred_needs_confirmation(&actor.source_body, &work)
+                    .map_err(|error| refused(&error))?
                 } else {
-                    None
-                };
-                // The project the owner confirms first: option 1 of the question it asks.
-                let mut confirming = None;
-                let outcome = match (confirm, work.project_id.clone()) {
-                    // A destructive or external request waits for the owner to confirm the
-                    // project the hub chose; nothing is admitted yet.
-                    (Some(why), Some(project_id)) => {
-                        work.project_id = None;
-                        work.host_id = None;
-                        let outcome = confirm_inferred(&self.pool, &project_id, why).await;
-                        confirming = Some(project_id);
-                        outcome
-                    }
-                    _ => {
-                        let mut outcome = self
-                            .admit(&actor, &work, request.engine_corrects, answers.as_deref())
-                            .await;
-                        if let (true, Ok(admitted), Some(project_id)) =
-                            (inferred, outcome.as_mut(), work.project_id.as_deref())
-                        {
-                            if let Err(error) =
-                                announce_inferred(&self.pool, project_id, admitted).await
-                            {
-                                tracing::warn!(%error, "the inferred project was not named in the reply");
-                            }
-                        }
-                        outcome
-                    }
-                };
-                let outcome = match outcome {
-                    // Only the owner can answer a question; a hub event's choice stays open.
-                    Ok(SubmitOutcome::NeedsChoice { missing, detail })
-                        if self.channel.owner_authored
-                            && (missing == "project" || missing == "host") =>
-                    {
-                        let identity = identity_of(&self.pool, &owner)
-                            .await
-                            .map_err(|error| {
-                                WorkToolRejection::new(error.code(), &error.to_string())
-                            })?
-                            .ok_or_else(|| {
-                                WorkToolRejection::new(
-                                    "SUPERVISOR_IDENTITY_MISSING",
-                                    "no supervisor identity for this owner",
-                                )
-                            })?;
-                        let draft = questions::QuestionDraft {
-                            work: work.clone(),
-                            supervisor_id: identity.supervisor_id,
-                            owner_principal: owner.clone(),
-                            // Asked where the turn came from, so the owner answers there: a
-                            // Telegram chat's question is that chat's.
-                            adapter: self.channel.adapter,
-                            conversation_id: actor.source_message_id.clone(),
-                            channel_id: self.channel.question_channel_id().to_owned(),
-                            thread_id: String::new(),
-                            missing: missing.clone(),
-                            asked_by: Some(questions::source_of(&actor)),
-                            follows: answers,
-                        };
-                        let text = &actor.source_body;
-                        let asked = self
-                            .ask_owner(&actor, turn, draft, text, confirming.as_deref())
-                            .await?;
-                        let detail = format!("{detail}\n{asked}");
-                        SubmitOutcome::NeedsChoice { missing, detail }
-                    }
-                    result => result.map_err(|error| refused(&error))?,
+                    self.register(&actor, turn, request.engine_corrects, work, Vec::new())
+                        .await?
                 };
                 turns.push_outcome(turn, &outcome);
-                serde_json::to_value(&outcome).map_err(|error| {
-                    WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-                })
+                outcome_json(&outcome)
             }
             WorkToolCall::SubmitPlan {
                 title,
@@ -843,17 +886,20 @@ impl AppWorkTools {
                 checks,
                 parts,
             } => {
-                let call = PlanCall {
-                    title,
-                    requirements,
-                    worker,
-                    project,
-                    cwd,
-                    checks,
-                    parts,
-                };
-                self.submit_plan(&owner, turn, request.engine_corrects, call)
-                    .await
+                let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
+                let parts = plan_parts::parse_parts(&parts)
+                    .and_then(|parts| match parts.is_empty() {
+                        true => Err(PlanRefusal::Empty),
+                        false => Ok(parts),
+                    })
+                    .map_err(|refusal| refused(&PlanError::from(refusal).into()))?;
+                hint_project(&self.pool, &actor, &mut work, project.as_deref(), cwd).await?;
+                let outcome = self
+                    .register(&actor, turn, request.engine_corrects, work, parts)
+                    .await?;
+                turns.push_outcome(turn, &outcome);
+                outcome_json(&outcome)
             }
             WorkToolCall::RecommendOption {
                 question_id,
@@ -887,25 +933,24 @@ impl AppWorkTools {
                     // work registered now; the reply names the pick so he can redirect it.
                     let actor =
                         turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                    let answered = super::questions::answer_question(
-                        &self.pool,
-                        &owner,
-                        &question_id,
-                        &option_index.to_string(),
-                    )
-                    .await
-                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                    .ok_or_else(invalid_answer)?;
-                    turns.update(turn, |record| {
-                        record.outcomes.retain(|outcome| !asked(outcome))
-                    });
-                    let outcome = self
-                        .admit_answer(&actor, answered, turn, request.engine_corrects)
+                    let question = questions::Bound {
+                        question_id: question_id.clone(),
+                        named: true,
+                        exact: true,
+                    };
+                    let option = option_index.to_string();
+                    let answered = self
+                        .answer(&actor, turn, &question, &option, request.engine_corrects)
                         .await
-                        .inspect_err(|rejection| {
-                            let code = rejection.code.clone();
-                            turns.update(turn, |record| record.rejected.push(code));
-                        })?;
+                        .and_then(|outcome| outcome.ok_or_else(invalid_answer));
+                    turns.update(turn, |record| {
+                        record.outcomes.retain(|outcome| !asked(outcome));
+                        match &answered {
+                            Ok(outcome) => record.outcomes.push(outcome.clone()),
+                            Err(rejection) => record.rejected.push(rejection.code.clone()),
+                        }
+                    });
+                    let outcome = answered?;
                     if let Some(option) = super::questions::rendered_option(&now, option_index) {
                         let picked = format!(
                             "Picked the {missing} {option}: {}. Say so if it should be another one.",
@@ -928,18 +973,44 @@ impl AppWorkTools {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message
                 // was refused above.
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                let corrected =
-                    correct_for_actor(&self.pool, &self.runtime, &actor, &goal_id, &text).await?;
-                // A question this turn itself asked or answered stands: its reply shows it.
-                let nothing_yet = turn
-                    .and_then(|token| Some(turns.lock().live.get(&token)?.outcomes.is_empty()))
+                let corrected = correct_for_actor(
+                    &self.pool,
+                    &self.runtime,
+                    &actor,
+                    &goal_id,
+                    Some(&text),
+                    self.sessions.as_deref(),
+                )
+                .await?;
+                let revision = corrected
+                    .get("revision")
+                    .and_then(Value::as_i64)
                     .unwrap_or_default();
-                if nothing_yet {
-                    questions::supersede_unfinished(&self.pool, &actor)
-                        .await
-                        .map_err(|error| refused(&error))?;
-                }
+                self.supersede_unanswered(&actor, turn).await?;
+                turns.update(turn, |record| {
+                    record.corrected.push((goal_id.clone(), revision))
+                });
                 Ok(corrected)
+            }
+            WorkToolCall::Cancel { goal_id } => {
+                // Only the owner's own live turn cancels: a hub event or a forwarded message
+                // was refused above.
+                let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                let cancelled = correct_for_actor(
+                    &self.pool,
+                    &self.runtime,
+                    &actor,
+                    &goal_id,
+                    None,
+                    self.sessions.as_deref(),
+                )
+                .await?;
+                self.supersede_unanswered(&actor, turn).await?;
+                turns.update(turn, |record| {
+                    record.status_used = true;
+                    record.picked.push(format!("Stopped goal {goal_id}."));
+                });
+                Ok(cancelled)
             }
             WorkToolCall::Secretary(call) => {
                 // The owner's own live turn only: a hub event or a forwarded message was refused
@@ -1175,15 +1246,6 @@ impl AppWorkTools {
                     )),
                 }
             }
-        }
-    }
-
-    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
-        if *scope != self.channel.scope() || !self.channel.owner_authored {
-            return;
-        }
-        if let Err(rejection) = self.finish_answer(turn).await {
-            tracing::warn!(code = %rejection.code, message = %rejection.message, "an answered question was not finished");
         }
     }
 }

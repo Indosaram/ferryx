@@ -4143,6 +4143,7 @@ dependencies = [
  "ferryx-notify",
  "ferryx-remote-chat",
  "ferryx-terminal-runtime",
+ "futures-util",
  "libc",
  "notify-rust",
  "objc2 0.6.4",

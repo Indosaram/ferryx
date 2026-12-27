@@ -3,7 +3,7 @@
 //! A due job is claimed with a lease. A run whose owner process is gone is failed at
 //! once for a job of this machine, else when its lease has expired; the stale-lease
 //! safety net ends the rest. Retries back off. Delivery targets come from the job
-//! payload (`slack:CHANNEL:THREAD`, `discord:ID`, `origin`).
+//! payload (`<messenger>:CHAT`, `origin`).
 //! The scheduler sleeps until the next `next_run_at`; it does not poll.
 use crate::chat::adapter::{adapter_for, imported_home, ADAPTERS};
 use crate::storage::WriteTx;
@@ -2122,6 +2122,10 @@ async fn claim_due_with(
     recover_dead_owner_runs(pool, now, pinning, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
     clear_resumed_retirements(pool, now).await?;
+    // Held while the owner has everything stopped; the jobs stay due.
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(Vec::new());
+    }
     // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
     // offsets (e.g. `+09:00`) or `Z` suffixes agree with `next_wait` and never cause a 0ms spin.
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
@@ -2241,9 +2245,6 @@ pub async fn start_claim(pool: &SqlitePool, run_id: &str) -> Result<bool> {
 /// Maximum window (in seconds) a claimed cron job waits/retries for a busy lane before
 /// settling as `skipped` and advancing to its next future occurrence.
 pub const BUSY_RETRY_WINDOW_SECS: i64 = 600;
-
-/// When a `once:` job whose run did not start is due again.
-const ONCE_RETRY: TimeDelta = TimeDelta::minutes(10);
 
 /// Payload keys recorded while a claimed run is waiting in the busy-retry window.
 pub use crate::runtime_signals::{BUSY_RETRY_ATTEMPTS_KEY, BUSY_RETRY_CLAIMED_AT_KEY};
@@ -2457,8 +2458,9 @@ async fn roll_back_claim(
 /// Settles a claimed cron run that did not start, because its lane stayed busy past the
 /// busy-retry window or a stop, a limit or a fence held it: marks `cron_runs.status = 'skipped'`
 /// and reschedules `scheduled_jobs.next_run_at` to the next future occurrence without
-/// incrementing `consecutive_failures`. A `once:` job has no other occurrence, so it is due
-/// again after [`ONCE_RETRY`].
+/// incrementing `consecutive_failures`. A job that runs once has no later occurrence and never
+/// started, so it stays due: it is tried again after [`SKIPPED_ONCE_RETRY`], unless it expires
+/// before that.
 pub async fn settle_busy_skipped_run(
     pool: &SqlitePool,
     job_id: &str,
@@ -2509,14 +2511,15 @@ pub async fn settle_busy_skipped_run(
         }
         let next = if enabled != 1 {
             None
-        } else if expression.starts_with("once:") {
-            Some(now + ONCE_RETRY)
+        } else if runs_once(&expression, &payload) {
+            let retry = now + SKIPPED_ONCE_RETRY;
+            (!expired_by(&payload, retry)).then_some(retry)
         } else {
             next_run_tz(&expression, now, tz.as_deref())
                 .ok()
                 .filter(|next| *next > now)
         };
-        let next_enabled = if next.is_some() { enabled } else { 0 };
+        let next_enabled = if next.is_none() { 0_i64 } else { enabled };
         let updated_payload = serde_json::to_string(&payload).unwrap_or(payload_json);
         sqlx::query(
             "UPDATE scheduled_jobs \
@@ -7554,7 +7557,7 @@ mod tests {
             .unwrap();
         assert_eq!(run_row(&pool, &run_id).await.0, "skipped");
         assert!(claim_as(&pool, now, 1).await.is_empty());
-        assert_eq!(claim_as(&pool, now + ONCE_RETRY, 1).await.len(), 1);
+        assert_eq!(claim_as(&pool, now + SKIPPED_ONCE_RETRY, 1).await.len(), 1);
     }
 
     /// Cron starts before the hub's core, and a standby never gets the hub's core: the job waits

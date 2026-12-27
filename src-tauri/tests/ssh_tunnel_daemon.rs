@@ -23,13 +23,9 @@
 //! `FERRYX_DAEMON_READY` on stdout and serves until Shutdown), so `Command::child.id()` is
 //! the daemon itself and a SIGKILL of that pid proves what these cases claim.
 
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
-#[path = "support/free_port.rs"]
-mod ports;
-
+use crate::support::free_port::free_port;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::daemon::protocol::{
     DaemonRequest, DaemonResponse, TunnelForgetHostRequest, TunnelListResponse,
     TunnelSpecsSaveRequest, TunnelStartRequest, TunnelStopRequest, DAEMON_PROTOCOL_VERSION,
@@ -48,8 +44,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-
-use ports::free_port;
 
 const READY: &str = "FERRYX_DAEMON_READY";
 /// Boot, handshake and one full observer tick must fit comfortably inside this.

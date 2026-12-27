@@ -10,10 +10,11 @@
 //!   user, a bot) is ignored and logged at debug, and nothing is ever sent back to it.
 //! - **Long polling only.** `getUpdates` with `offset`, `timeout=50` and
 //!   `allowed_updates=["message","callback_query"]`; no webhook and no public endpoint. The
-//!   next offset is written to `hub_meta.telegram_update_offset` before any update of a batch
-//!   is handled, so a restart never replays one; an owner message cut short by a crash runs
-//!   again from its stored request ([`obligations::Resume`]). HTTP 409 (another poller or a webhook holds the bot) backs off and
-//!   warns; the hub keeps running.
+//!   next offset is written to `hub_meta.telegram_update_offset` only once every owner message
+//!   of the batch is stored as a request or finished. A crash before that replays the batch,
+//!   where a stored request is not taken again; an unfinished one runs again from storage
+//!   ([`Resume`]). HTTP 409 (another poller or a webhook holds the bot) backs off and warns; the
+//!   hub keeps running.
 //! - **Message ids.** Each bot numbers a chat's messages itself, so a stored message id names
 //!   its bot ([`message_ref`]) and an update keeps the bot it was fetched for. A notice an older
 //!   build stored by its number alone takes a reply only when the message replied to is that
@@ -424,113 +425,6 @@ pub fn channel_of_scope(scope: &ConversationScope) -> Option<OwnerChannel> {
     let chat = scope.channel_key.strip_prefix(CHANNEL_PREFIX)?;
     let numeric = !chat.is_empty() && chat.bytes().all(|byte| byte.is_ascii_digit());
     (scope.project_id.is_none() && numeric).then(|| owner_channel(chat))
-}
-
-/// The typed work tools of Telegram and Discord owner conversations. A request of a
-/// `telegram:<chat id>` or `discord:<channel id>` scope is
-/// answered by the app's handler on that chat's channel ([`AppWorkTools`]): the same
-/// scope-to-actor path as the app and the hub's own events, acting only for the live Telegram
-/// turn the request carries. Every other scope is refused.
-pub struct TelegramWorkTools {
-    pool: SqlitePool,
-    /// The hub generation the tools act in (its turns and its admissions).
-    runtime: Arc<crate::supervisor::SupervisorRuntime>,
-    sessions: Option<Arc<SessionTools>>,
-}
-
-impl TelegramWorkTools {
-    pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
-        Self {
-            pool,
-            runtime,
-            sessions: None,
-        }
-    }
-
-    /// Serves the session tools (list, read, answer, send, stop) too.
-    pub fn with_sessions(mut self, sessions: Arc<SessionTools>) -> Self {
-        self.sessions = Some(sessions);
-        self
-    }
-}
-
-#[async_trait]
-impl WorkToolHandler for TelegramWorkTools {
-    async fn handle(
-        &self,
-        request: WorkToolRequest,
-    ) -> std::result::Result<Value, WorkToolRejection> {
-        // A Discord owner channel (`discord:<channel id>`) takes the same path: the owner chats
-        // share one scope-to-actor handler, registered separately for both kinds by the router.
-        let Some(channel) = channel_of_scope(&request.scope)
-            .or_else(|| super::discord_supervisor::channel_of_scope(&request.scope))
-        else {
-            return Err(WorkToolRejection::new(
-                "SUPERVISOR_WORK_SCOPE",
-                "no authenticated owner message is in flight for this conversation turn",
-            ));
-        };
-        // The live turn says whether this is the owner's own message or one he forwarded.
-        let channel =
-            crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), request.turn)
-                .filter(|live| live.channel_key == channel.channel_key)
-                .unwrap_or(channel);
-        if !channel.owner_authored && !forwarded_allows(&request.call) {
-            return Err(WorkToolRejection::new(
-                "SUPERVISOR_WORK_SCOPE",
-                "a forwarded message is quoted text from someone else: it can read and report \
-                 status, not start, hand over, pause, resume or answer anything",
-            ));
-        }
-        let mut tools = AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel);
-        if let Some(sessions) = &self.sessions {
-            tools = tools.with_sessions(sessions.clone());
-        }
-        tools.handle(request).await
-    }
-
-    async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
-        let live = crate::supervisor::app_work::live_turn_channel(self.runtime.turns(), Some(turn));
-        if let Some(channel) = live.filter(|live| live.channel_key == scope.channel_key) {
-            AppWorkTools::on(self.pool.clone(), Arc::clone(&self.runtime), channel)
-                .finish_turn(scope, turn)
-                .await;
-        }
-    }
-}
-
-/// Splits `text` into `sendMessage` parts of at most [`MESSAGE_LIMIT`] UTF-16 units, at the last
-/// line break of a full part when one is in its second half, else exactly at the limit.
-pub fn split_message(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut units = 0usize;
-    for ch in text.chars() {
-        let width = ch.len_utf16();
-        if units + width > MESSAGE_LIMIT {
-            let cut = current.rfind('\n').filter(|at| *at > current.len() / 2);
-            match cut {
-                Some(at) => {
-                    let rest = current[at + 1..].to_owned();
-                    current.truncate(at);
-                    parts.push(std::mem::take(&mut current));
-                    units = rest.encode_utf16().count();
-                    current = rest;
-                }
-                None => {
-                    parts.push(std::mem::take(&mut current));
-                    units = 0;
-                }
-            }
-        }
-        current.push(ch);
-        units += width;
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    parts.retain(|part| !part.trim().is_empty());
-    parts
 }
 
 /// `ap:<prompt_id>:<index>`, refused when it would exceed Telegram's 64-byte `callback_data`
@@ -950,9 +844,13 @@ pub struct OwnerText {
     pub message_id: i64,
     pub text: String,
     pub owner_authored: bool,
-    /// The message it replies to.
+    /// The files that came with it.
     #[serde(default)]
-    pub reply_to: Option<i64>,
+    pub files: Vec<Attachment>,
+    /// The message it replies to ([`message_ref`]): a notice's pane takes the reply instead of a
+    /// turn.
+    #[serde(default)]
+    pub reply_to: Option<String>,
     /// The user id of the bot that got the message. Empty without a configured bot and in a
     /// request stored before the bot was recorded, which keeps the source id it was stored under.
     #[serde(default)]
@@ -1012,7 +910,7 @@ async fn unnamed_notices(
     let is_replied = |text: &str, parts: Option<&str>, created: &str, delivered: &str| {
         let parts: Vec<String> = parts
             .and_then(|parts| serde_json::from_str(parts).ok())
-            .unwrap_or_else(|| split_message(&crate::outbound_redact::redact(text)));
+            .unwrap_or_else(|| ADAPTER.split(&crate::outbound_redact::redact(text), false));
         let same_text = parts
             .first()
             .is_some_and(|first| words(first) == words(&replied.text));
@@ -1125,35 +1023,35 @@ impl Telegram {
                 ..
             } => {
                 let chat = chat_id.to_string();
-                // Someone else's words never reach a pane, even as a reply to a notice.
-                if let Some(origin) = forwarded_from {
-                    return Ok(self
-                        .converse(&OwnerText {
-                            chat,
-                            message_id,
-                            text: quote_forwarded(&origin, text),
-                            owner_authored: false,
-                            reply_to: None,
-                            bot,
-                        })
-                        .await);
-                }
-                let replied = reply_to.as_ref().map(|notice| notice.message_id);
-                if let Some(notice) = reply_to {
+                let message = incoming(
+                    &bot,
+                    chat_id,
+                    private,
+                    from_id,
+                    from_bot,
+                    message_id,
+                    text,
+                    reply_to.as_ref().map(|replied| replied.message_id),
+                    forwarded_from,
+                );
+                // No control: typing a notice reply into its pane can take long, so it waits in
+                // the queue with the turns ([`Self::run`]) and never holds up the poller.
+                let (prompt, owner_authored) =
+                    match intake(&self.pool, None, &ADAPTER, &self.owner_id, &message).await {
+                        Intake::Ignored => {
+                            tracing::debug!(chat_id, private, "telegram message ignored");
+                            return done(Handled::Ignored);
+                        }
+                        Intake::Duplicate => return done(Handled::Ignored),
+                        Intake::NoticeReply => return done(Handled::NoticeReply),
+                        Intake::Turn {
+                            prompt,
+                            owner_authored,
+                        } => (prompt, owner_authored),
+                    };
+                if let Some(notice) = reply_to.filter(|_| owner_authored) {
                     if let Err(error) = name_notice(&self.pool, &bot, &chat, &notice).await {
                         tracing::warn!(%error, "a notice stored without its bot was not read");
-                    }
-                    if super::notice_reply::deliver_watch_reply(
-                        self.control.as_ref(),
-                        &self.pool,
-                        PLATFORM,
-                        &chat,
-                        &message_ref(&bot, notice.message_id),
-                        text,
-                    )
-                    .await
-                    {
-                        return Ok(Handled::NoticeReply);
                     }
                 }
                 let message = OwnerText {
@@ -1296,52 +1194,26 @@ impl Telegram {
             turn.unavailable(&request).await;
             return Handled::Unavailable;
         };
-        let owner = match crate::supervisor::admission::installation_owner(&self.pool).await {
-            Ok(owner) => owner,
-            Err(error) => {
-                tracing::warn!(%error, "a Telegram owner message has no supervisor owner to act for");
-                request
-                    .settle(Some(&session), TurnEnd::Refused(NO_OWNER_NOTICE))
-                    .await;
-                return Handled::Unavailable;
-            }
-        };
-        let binding = self.binding(chat, &owner).await;
-        let _turn = turn_lock().lock().await;
-        request.started().await;
-        let storage_key = session.storage_key();
-        // A request stored before its bot was recorded had its message stored under the bot too.
-        let transcript_source = if message.bot.is_empty() {
-            format!("{}:{source}", current_bot())
-        } else {
-            source.clone()
-        };
-        if let Err(error) = super::transcript::record_owner_message(
-            &self.pool,
-            &storage_key,
-            PLATFORM,
-            &transcript_source,
-            text,
-        )
-        .await
-        {
-            tracing::warn!(%error, "telegram owner message was not stored");
+        let binding = self.binding(&message.chat).await;
+        let ended = turn.answer(&request, engine.as_ref(), binding).await.ended;
+        if !request.recorded() {
+            super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
         }
         handled(ended)
     }
 
-    /// Cataly's stop gate for this chat: when the lead turn settled and requests here are still
-    /// unanswered, it continues once with the notice listing them, and a delivered answer
-    /// answers all of them. The notice is the hub's text, not the owner's: the continuation runs
-    /// as a quoted turn, which reads and reports status but starts nothing.
-    async fn continue_open_requests(
-        &self,
-        engine: &dyn Conversation,
-        settled: &OwnerText,
-        conversation: &str,
-    ) {
-        let chat = settled.chat.as_str();
-        let continuation = match obligations::take_continuation(
+    /// Whether the message was the owner's reply to a notice and went to that notice's pane.
+    async fn answered_notice(&self, message: &OwnerText) -> bool {
+        // Someone else's words never reach a pane, even as a reply to a notice.
+        let Some(notice) = message
+            .reply_to
+            .as_deref()
+            .filter(|_| message.owner_authored)
+        else {
+            return false;
+        };
+        super::notice_reply::deliver_watch_reply(
+            self.control.as_ref(),
             &self.pool,
             PLATFORM,
             &message.chat,
@@ -1349,22 +1221,6 @@ impl Telegram {
             &message.text,
         )
         .await
-        {
-            Ok(Some(continuation)) => continuation,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%error, "open Telegram owner requests were not read");
-                return;
-            }
-        };
-        let cause = crate::usage::CallCause::new("owner_continuation:telegram")
-            .events([format!("telegram:{chat}/{}", settled.message_id)]);
-        let message = format!("{}:continue", settled.turn_id());
-        let turn = continue_as_quoted(engine, quoted_channel(chat), &message, &continuation);
-        let end = crate::usage::with_cause(cause, turn).await;
-        continuation
-            .settle(&self.pool, &Self::session(chat), end.as_turn_end())
-            .await;
     }
 
     async fn answer_click(&self, callback_id: &str, data: &str) -> Result<Handled> {
@@ -1475,7 +1331,7 @@ fn attachments_of(message: &Value) -> Vec<Attachment> {
 /// Runs the owner's message again: its earlier turn failed or was cut off.
 pub async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, message: &OwnerText) {
     let telegram = Telegram::new(pool.clone(), control, &message.chat, Engine::Installed);
-    let id = message.message_id.to_string();
+    let id = message.turn_id();
     let turn = telegram.owner_message(message, &id);
     let request = telegram.open(&turn, message).await;
     let message = message.clone();
@@ -1693,6 +1549,12 @@ impl Api {
     fn sent_ref(&self, sent: &Value) -> Option<String> {
         let id = sent.get("message_id").and_then(Value::as_i64)?;
         Some(message_ref(self.bot_id(), id))
+    }
+
+    /// The number of the message `message` names ([`message_ref`]) when this bot has it.
+    fn own_message<'a>(&self, message: &'a str) -> Option<&'a str> {
+        let (bot, number) = message.split_once(':')?;
+        (bot == self.bot_id()).then_some(number)
     }
 
     fn client() -> &'static reqwest::Client {
@@ -1926,13 +1788,21 @@ impl ChannelAdapter for TelegramAdapter {
             max_text: MESSAGE_LIMIT,
             unit: LengthUnit::Utf16,
         }
-        return match api.call("sendMessage", &body, SEND_TIMEOUT).await {
-            Ok(sent) => SlackSend::Posted(PostedMessage {
-                channel: session.channel_id.clone(),
-                ts: api.sent_ref(&sent),
-            }),
-            Err(error @ (ApiError::Refused { .. } | ApiError::Unsent(_))) => {
-                SlackSend::Rejected(error.into())
+    }
+
+    /// The owner talks to the bot in his private chat only.
+    fn is_owner(&self, message: &Incoming, owner_id: &str) -> bool {
+        message.private
+            && !message.sender_is_bot
+            && !owner_id.is_empty()
+            && message.sender == owner_id
+    }
+
+    async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            if !crate::holder::is_holder_now() {
+                return Ok(None);
             }
             let Some(api) = Api::current() else {
                 return Ok(None);
@@ -1970,10 +1840,7 @@ impl ChannelAdapter for TelegramAdapter {
             return match api.call("sendMessage", &body, SEND_TIMEOUT).await {
                 Ok(sent) => SlackSend::Posted(PostedMessage {
                     channel: session.channel_id.clone(),
-                    ts: sent
-                        .get("message_id")
-                        .and_then(Value::as_i64)
-                        .map(|id| id.to_string()),
+                    ts: api.sent_ref(&sent),
                 }),
                 Err(error @ (ApiError::Refused { .. } | ApiError::Unsent(_))) => {
                     SlackSend::Rejected(error.into())
@@ -1988,6 +1855,7 @@ impl ChannelAdapter for TelegramAdapter {
         }
     }
 
+    /// A plain message when the configured bot is not the one that has `message_id`.
     async fn reply(&self, channel: &str, message_id: &str, text: &str) -> Result<()> {
         #[cfg(feature = "hub-telegram")]
         {
@@ -1997,7 +1865,8 @@ impl ChannelAdapter for TelegramAdapter {
             let Some(api) = Api::current() else {
                 return Ok(());
             };
-            api.send_text(channel, text, Some(message_id), None).await?;
+            let own = api.own_message(message_id);
+            api.send_text(channel, text, own, None).await?;
         }
         #[cfg(not(feature = "hub-telegram"))]
         {
@@ -2143,6 +2012,7 @@ impl ChannelAdapter for TelegramAdapter {
     /// One `getUpdates` entry.
     fn receive(&self, event: &Value) -> Vec<Received> {
         let Some(Update::Message {
+            bot,
             chat_id,
             private,
             from_id,
@@ -2153,19 +2023,20 @@ impl ChannelAdapter for TelegramAdapter {
             forwarded_from,
             files,
             ..
-        }) = parse_update(event)
+        }) = parse_update(event, &current_bot())
         else {
             return Vec::new();
         };
         vec![Received {
             message: incoming(
+                &bot,
                 chat_id,
                 private,
                 from_id,
                 from_bot,
                 message_id,
                 text,
-                reply_to,
+                reply_to.map(|replied| replied.message_id),
                 forwarded_from,
             ),
             thread: None,
@@ -2183,9 +2054,13 @@ impl ChannelAdapter for TelegramAdapter {
             let Some(api) = Api::current().filter(|_| crate::holder::is_holder_now()) else {
                 return Ok(false);
             };
-            let id: i64 = message_id.parse().map_err(|_| {
-                DeliveryError::Permanent(HubError::message("a telegram message id is a number"))
-            })?;
+            let id = api
+                .own_message(message_id)
+                .and_then(|number| number.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    let error = "the telegram message is not one of the configured bot's";
+                    DeliveryError::Permanent(HubError::message(error))
+                })?;
             let body = json!({ "chat_id": chat, "message_id": id, "text": text });
             api.call("editMessageText", &body, SEND_TIMEOUT)
                 .await
@@ -2293,30 +2168,6 @@ pub async fn deliver(chat_id: &str, text: &str) -> crate::Result<bool> {
     }
 }
 
-/// Posts `text` into `chat` as a reply to the message `message_id` names ([`message_ref`]), or as
-/// a plain message when the configured bot is not the one that has that message.
-pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-telegram")]
-    {
-        if !crate::holder::is_holder_now() {
-            return Ok(false);
-        }
-        let Some(api) = Api::current() else {
-            return Ok(false);
-        };
-        let own = message_id
-            .split_once(':')
-            .filter(|(bot, _)| *bot == api.bot_id())
-            .map(|(_, number)| number);
-        return Ok(api.send_text(chat, text, own, None).await?.is_some());
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = (chat, message_id, text);
-        Ok(false)
-    }
-}
-
 #[cfg(feature = "hub-telegram")]
 impl Telegram {
     /// One `getUpdates` round. Button clicks are answered at once. Adds the owner's messages, in
@@ -2391,7 +2242,7 @@ impl Telegram {
             }
         }
         if let Some(next) = next {
-            store_offset(&self.pool, next + 1, fresh.is_none()).await?;
+            store_offset(&self.pool, api.bot_id(), next + 1, fresh.is_none()).await?;
         }
         Ok(())
     }
@@ -3258,37 +3109,6 @@ pub mod stub_tests {
         );
         let delivered: i64 = count(&pool, "SELECT COUNT(*) FROM chat_outbox WHERE platform = 'telegram' AND delivered_at IS NOT NULL").await;
         assert_eq!(delivered, 1);
-        // A submit in the same chat goes through the shared scope-to-actor path as the owner,
-        // with adapter telegram and the chat's binding, so its report comes back here.
-        let work = with_test_api(base, TOKEN.into(), async {
-            telegram
-                .handle_update(parsed(&private(2, OWNER_ID, 78, "WORK please")))
-                .await
-                .unwrap()
-        })
-        .await;
-        assert!(matches!(work, Handled::Conversed { .. }), "{work:?}");
-        let (adapter, source, binding, principal): (String, String, Option<String>, String) = sqlx::query_as(
-            "SELECT r.source_adapter, r.source_message_id, r.channel_binding_id, g.owner_principal
-               FROM supervisor_requests r JOIN supervisor_goals g ON g.goal_id = r.goal_id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            (adapter.as_str(), source.as_str(), principal.as_str()),
-            ("telegram", "telegram:4242:123456:78", OWNER)
-        );
-        let bound_id: String =
-            sqlx::query_scalar("SELECT binding_id FROM supervisor_channel_bindings")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(binding.as_deref(), Some(bound_id.as_str()));
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await,
-            1
-        );
     }
 
     #[tokio::test]
@@ -3340,6 +3160,7 @@ pub mod stub_tests {
             message_id: 5,
             text: "anything new?".into(),
             owner_authored: true,
+            files: Vec::new(),
             reply_to: None,
             bot: String::new(),
         };

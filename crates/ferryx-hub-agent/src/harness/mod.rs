@@ -1185,27 +1185,17 @@ pub async fn execute_turn_with_control(
                         on_event,
                     )
                     .await;
-                // What the hub did with the message after the model's words is part of the reply.
-                let mhc_result = mhc_result.map(|outcome| match outcome {
-                    crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(reply) => {
-                        crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(
-                            guard.with_unseen(reply),
-                        )
-                    }
-                    cancelled => cancelled,
-                });
-                drop(guard);
-                let tool_calls = recorded_tools
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match mhc_result {
-                    Ok(crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(reply)) => {
-                        Ok(CliExecutionOutcome::Completed {
-                            reply,
-                            exit_code: 0,
-                            tool_calls,
-                        })
+                    if let Err(error) = &ran {
+                        let message = error.to_string();
+                        let observed = crate::spend_guard::observe_failure(
+                            pool,
+                            &profile.id,
+                            goal.as_deref(),
+                            &message,
+                        );
+                        if let Err(error) = observed.await {
+                            tracing::warn!(%error, "a failed run was not read for a spend signal");
+                        }
                     }
                     ran
                 }

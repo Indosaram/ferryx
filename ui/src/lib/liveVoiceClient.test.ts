@@ -67,17 +67,13 @@ const sampleSession: LiveVoiceSessionStartResponse = {
   wsUrl: "ws://127.0.0.1:43210/api/v1/voice/live/live-sess-1",
 };
 
-/** A LiveVoiceSocketLike whose state and handlers the test itself drives. */
-type FakeSocket = Omit<LiveVoiceSocketLike, "readyState" | "onopen" | "onmessage" | "onclose"> & {
-  readyState: number;
-  onopen: ((event: Event) => void) | null;
-  onmessage: ((event: MessageEvent) => void) | null;
-  onclose: ((event: CloseEvent) => void) | null;
-};
-
 function makeFakeSocket(initialState = 1) {
   const sent: Array<string | Uint8Array> = [];
-  const socket: FakeSocket & {
+  const socket: Omit<LiveVoiceSocketLike, "readyState" | "onopen" | "onmessage" | "onclose"> & {
+    readyState: number;
+    onopen: ((event: Event) => void) | null;
+    onmessage: ((event: MessageEvent) => void) | null;
+    onclose: ((event: CloseEvent) => void) | null;
     emitMessage: (data: unknown) => void;
     emitOpen: () => void;
     emitClose: (reason?: string) => void;

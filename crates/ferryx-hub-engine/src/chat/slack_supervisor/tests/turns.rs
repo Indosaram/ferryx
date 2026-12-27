@@ -767,7 +767,7 @@ async fn a_slack_answer_cut_off_before_admission_is_finished_once() {
         // The first run got as far as marking the question answered.
         let actor = ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::Slack,
+            source_adapter: ChannelProvider::SLACK,
             source_message_id: format!("{channel}/8301.000003"),
             source_body: "1".into(),
             original_body: None,
@@ -885,6 +885,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
         channel_id: "D9".into(),
         thread_id: "".into(),
         missing: "project".into(),
+        parts: Vec::new(),
         asked_by: None,
         follows: None,
     };
@@ -1172,7 +1173,7 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
 fn slack_actor(id: &str, body: &str) -> ActorContext {
     ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: id.into(),
         source_body: body.into(),
         original_body: None,
@@ -1206,11 +1207,12 @@ async fn ask_for_project(
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: scope.key(),
         channel_id: "D17".into(),
         thread_id: QUESTION_THREAD.into(),
         missing: "project".into(),
+        parts: Vec::new(),
         asked_by: None,
         follows: None,
     };
@@ -1272,7 +1274,7 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
         (Some(QUESTION_THREAD), true),
     ] {
         let (pool, supervisor_id, project_id) = owner_pool().await;
-        let tools = SlackWorkTools::new(
+        let tools = ChatWorkTools::new(
             pool.clone(),
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         );
@@ -1280,9 +1282,9 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
             project_id: None,
             channel_key: "slack:T1:UBOT:D17:cut".into(),
         };
-        let first = TurnGuard::register(&scope, slack_actor("D17/1.1", WORK), None);
+        let first = slack_turn(&scope, slack_actor("D17/1.1", WORK), None);
         let submitted = tools
-            .handle(work_call(&scope, first.generation, submit_result()))
+            .handle(work_call(&scope, first.token(), submit_result()))
             .await
             .unwrap();
         drop(first);
@@ -1295,22 +1297,22 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
             .unwrap()
             .expect("option 1 answers the question");
 
-        let again = TurnGuard::register(&scope, answer, reference.map(str::to_owned));
+        let again = slack_turn(&scope, answer, reference.map(str::to_owned));
         let correct = WorkToolCall::Correct {
             goal_id: goal_id.clone(),
             text: "Take option 1".into(),
         };
         let reply = tools
-            .handle(work_call(&scope, again.generation, correct))
+            .handle(work_call(&scope, again.token(), correct))
             .await
             .unwrap();
         // A later call of the turn changes nothing.
         let status = WorkToolCall::Status { goal_id: None };
         tools
-            .handle(work_call(&scope, again.generation, status))
+            .handle(work_call(&scope, again.token(), status))
             .await
             .unwrap();
-        tools.finish_turn(&scope, again.generation).await;
+        tools.finish_turn(&scope, again.token()).await;
         let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
         let status = question_status(&pool, &question_id).await;
         if starts {
@@ -1334,7 +1336,7 @@ async fn a_cut_off_slack_answer_that_corrects_first_is_finished_only_for_a_reply
 async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
     for reference in [Some(QUESTION_TS), Some(QUESTION_THREAD), None] {
         let (pool, supervisor_id, project_id) = owner_pool().await;
-        let tools = SlackWorkTools::new(
+        let tools = ChatWorkTools::new(
             pool.clone(),
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         );
@@ -1356,13 +1358,13 @@ async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
         .execute(&pool)
         .await
         .unwrap();
-        let stopped = TurnGuard::register(
+        let stopped = slack_turn(
             &scope,
             slack_actor("D17/2.1", "1"),
             reference.map(str::to_owned),
         );
         let refused = tools
-            .handle(work_call(&scope, stopped.generation, submit_result()))
+            .handle(work_call(&scope, stopped.token(), submit_result()))
             .await
             .unwrap_err();
         assert_eq!(refused.code, "SUPERVISOR_WORK_STALE", "{reference:?}");
@@ -1374,13 +1376,13 @@ async fn a_stop_between_a_slack_answer_and_its_admission_starts_no_goal() {
             .execute(&pool)
             .await
             .unwrap();
-        let next = TurnGuard::register(
+        let next = slack_turn(
             &scope,
             slack_actor("D17/2.2", "1"),
             Some(QUESTION_TS.to_owned()),
         );
         let admitted = tools
-            .handle(work_call(&scope, next.generation, submit_result()))
+            .handle(work_call(&scope, next.token(), submit_result()))
             .await
             .unwrap();
         assert_eq!(admitted["outcome"], "admitted", "{admitted}");
@@ -1507,7 +1509,7 @@ async fn a_slack_project_and_its_host_are_picked_by_two_numbers() {
 async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
     for reference in [Some(QUESTION_TS), Some(QUESTION_THREAD), None] {
         let (pool, supervisor_id, project_id) = owner_pool().await;
-        let tools = SlackWorkTools::new(
+        let tools = ChatWorkTools::new(
             pool.clone(),
             crate::supervisor::SupervisorRuntime::of_test_thread(),
         );
@@ -1517,8 +1519,8 @@ async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
         };
         let question_id = ask_for_project(&pool, supervisor_id, project_id, &scope).await;
         let reference = reference.map(str::to_owned);
-        let turn = TurnGuard::register(&scope, slack_actor("D17/4.1", "1"), reference.clone());
-        let generation = turn.generation;
+        let turn = slack_turn(&scope, slack_actor("D17/4.1", "1"), reference.clone());
+        let generation = turn.token();
         // The turn is gone by the time the call's first write to the question returns.
         let mut stopped = Some(turn);
         {
@@ -1538,13 +1540,13 @@ async fn a_stop_before_a_slack_answer_is_recorded_starts_no_goal() {
         assert_eq!(goals(&pool).await, 0);
         assert_eq!(question_status(&pool, &question_id).await, "open");
 
-        let next = TurnGuard::register(
+        let next = slack_turn(
             &scope,
             slack_actor("D17/4.2", "1"),
             Some(QUESTION_TS.to_owned()),
         );
         let admitted = tools
-            .handle(work_call(&scope, next.generation, submit_result()))
+            .handle(work_call(&scope, next.token(), submit_result()))
             .await
             .unwrap();
         assert_eq!(admitted["outcome"], "admitted", "{admitted}");

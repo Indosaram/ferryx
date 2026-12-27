@@ -10,7 +10,6 @@ use super::{
     HarnessTurnRequest, PermissionMode, Unattendee,
 };
 use crate::chat::owner_turn::{self, Place};
-use crate::chat::session::SessionKey;
 use crate::error::{HubError, Result};
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
 use crate::supervisor::core_agent::{self, SupervisorCore, TurnRequest};
@@ -105,29 +104,24 @@ pub(super) async fn execute(
         adapter: crate::supervisor::ChannelProvider::DESKTOP,
         conversation_id: &channel_key,
         channel_id: &req.thread_id,
-        thread_id: "",
+        thread_id: None,
         reply_thread: None,
     });
     // Every chat is its own channel, so the owner's words there answer what it last asked.
-    let (question, answer) = match &place {
-        Some(place) if !req.tainted => {
-            let chat = SessionKey::new("app", None::<String>, &req.thread_id, None::<String>, "");
-            owner_turn::take_answer(pool, place, &chat, &req.prompt, None, Some("")).await
-        }
-        _ => (None, None),
+    let channel = OwnerChannel {
+        channel_key: std::borrow::Cow::Owned(channel_key.clone()),
+        adapter: crate::supervisor::ChannelProvider::DESKTOP,
+        owner_authored: !req.tainted,
     };
-    let guard = AppTurnGuard::begin_bound_for_question(
-        runtime.turns(),
-        OwnerChannel {
-            channel_key: std::borrow::Cow::Owned(channel_key.clone()),
-            adapter: crate::supervisor::ChannelProvider::DESKTOP,
-            owner_authored: !req.tainted,
-        },
-        req.request_id.as_deref().unwrap_or(&req.turn_id),
-        &req.prompt,
-        None,
-        question,
-    );
+    let request_id = req.request_id.as_deref().unwrap_or(&req.turn_id);
+    let answer = match &place {
+        Some(place) if !req.tainted => {
+            let actor = channel.actor(place.owner, request_id, &req.prompt);
+            owner_turn::take_answer(pool, place, &actor, None, true).await
+        }
+        _ => None,
+    };
+    let guard = AppTurnGuard::begin_on(runtime.turns(), channel, request_id, &req.prompt);
     let said = answer.as_deref().unwrap_or(&req.prompt);
     let message = prompt_with_context(req.system_context.as_deref(), said);
     let (events, mut received) = mpsc::channel(EVENT_BUFFER);

@@ -8,8 +8,8 @@
 use super::*;
 
 /// Concurrency of the scheduler: fast `no_agent` jobs and long-running or agent-backed ones.
-pub(super) struct CronLanes {
-    fast: Arc<tokio::sync::Semaphore>,
+pub struct CronLanes {
+    pub fast: Arc<tokio::sync::Semaphore>,
     slow: Arc<tokio::sync::Semaphore>,
     /// Read by every claim until its job starts or is given back.
     waiting: Arc<tokio::sync::RwLock<()>>,
@@ -35,13 +35,13 @@ impl CronLanes {
 
 /// The lanes of this daemon's scheduler, kept across its restarts: a job outlives the scheduler
 /// that started it. One set per thread under `cfg(test)`, as [`cron_runs`].
-fn cron_lanes() -> &'static CronLanes {
-    #[cfg(not(test))]
+pub fn cron_lanes() -> &'static CronLanes {
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         static LANES: std::sync::LazyLock<CronLanes> = std::sync::LazyLock::new(Default::default);
         &LANES
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         thread_local! {
             static LANES: &'static CronLanes = Box::leak(Box::default());
@@ -440,7 +440,7 @@ pub async fn settle_unpinned_for(
 
 /// After a standby stored the holder's checkpoint: merges its job definitions into this
 /// machine's database (`ferryx_hub::cron_pin::merge_checkpoint`), once per checkpoint.
-pub(super) async fn merge_pulled_definitions() {
+pub async fn merge_pulled_definitions() {
     let Some(pool) = slot_get(&CRON_POOL) else {
         return;
     };
@@ -506,7 +506,7 @@ pub async fn cron_model_reply(
 }
 
 /// Forgets the scheduler's pool when the hub parks.
-pub(super) fn forget_cron_pool() {
+pub fn forget_cron_pool() {
     slot_set(&CRON_POOL, None);
 }
 
@@ -531,12 +531,12 @@ pub fn cron_runs() -> &'static ferryx_hub::lifecycle::Runs {
 /// [`end_cron`] and [`settle_cron`] while they end the scheduler: one aborted in between would
 /// leave a claim that no task gives back. One per thread under `cfg(test)`, as [`cron_runs`].
 fn claiming() -> &'static tokio::sync::Mutex<()> {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         &CLAIMING
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         thread_local! {
             static CLAIMING: &'static tokio::sync::Mutex<()> = Box::leak(Box::default());
@@ -548,7 +548,7 @@ fn claiming() -> &'static tokio::sync::Mutex<()> {
 /// Ends cron with a hub that parks or switches its bot: the scheduler, the sockets and every run
 /// still going, each told to its caller and recorded as interrupted. The caller closes the
 /// database after it, where no later step of a run could be recorded.
-pub(super) async fn end_cron() {
+pub async fn end_cron() {
     let _claiming = claiming().lock().await;
     CRON_TASKS.abort_all();
     ferryx_hub::supervisor::core_agent::clear_for_jobs();
@@ -574,7 +574,7 @@ type CronSettled = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send
 /// Handover commit, its synchronous half: no job starts here any more, so every claim that has
 /// not started is given back. A scheduler in the middle of a pass is left to
 /// [`hand_over_cron`], which waits for the pass. Returns how many tasks were aborted.
-pub(super) fn retire_cron() -> usize {
+pub fn retire_cron() -> usize {
     cron_lanes().close();
     match claiming().try_lock() {
         Ok(_claiming) => CRON_TASKS.retire().unwrap_or(0),
@@ -587,7 +587,7 @@ pub(super) fn retire_cron() -> usize {
 /// occurrences this one claimed and did not start are due again. `exiting` is whether this daemon
 /// ends with the commit. Work that takes longer goes on, and [`settle_cron_before_exit`] waits
 /// for it.
-pub(crate) fn hand_over_cron(exiting: bool) -> CronSettled {
+pub fn hand_over_cron(exiting: bool) -> CronSettled {
     let pool = slot_get(&CRON_POOL).filter(|_| HUB_TASKS.is_retired());
     settle_cron(pool, exiting, HANDOVER_CRON_WAIT)
 }
@@ -596,7 +596,7 @@ pub(crate) fn hand_over_cron(exiting: bool) -> CronSettled {
 /// not started, then ends the started runs and records them as interrupted, so no row holds its
 /// job until its lease runs out. Starts at once; the caller waits for the returned future, at most
 /// [`EXIT_CRON_WAIT`] from this call.
-pub(crate) fn settle_cron_before_exit() -> CronSettled {
+pub fn settle_cron_before_exit() -> CronSettled {
     settle_cron(slot_get(&CRON_POOL), true, EXIT_CRON_WAIT)
 }
 
@@ -905,7 +905,7 @@ const CLAIM_RECORD_RETRY: std::time::Duration = std::time::Duration::from_secs(1
 /// One scheduler pass: claims the due jobs `pinning` owns and starts each on its lane. Returns
 /// the started runs, `None` when the owner stopped the hub or a handover gave it to the successor
 /// (nothing is claimed).
-pub(super) async fn run_pass(
+pub async fn run_pass(
     pool: &ferryx_hub::goals::SqlitePool,
     pinning: &ferryx_hub::cron_pin::Pinning,
     lanes: &CronLanes,

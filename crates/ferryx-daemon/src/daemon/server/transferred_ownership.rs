@@ -132,9 +132,9 @@ impl DaemonServer {
         if candidates.is_empty() {
             return;
         }
-        let learned = crate::ipc::run_blocking(move || {
+        let learned = ferryx_foundation::blocking::run_blocking(move || {
             let (panes, conversations): (Vec<_>, Vec<_>) = candidates.into_iter().unzip();
-            let learned = crate::ipc::agents::ids_learned_after_launch(&panes);
+            let learned = ferryx_scope::agent_discovery::ids_learned_after_launch(&panes);
             Ok(conversations
                 .into_iter()
                 .zip(learned)

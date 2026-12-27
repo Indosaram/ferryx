@@ -778,6 +778,9 @@ pub struct AdmitTerms {
     /// source message still answers it inside the transaction, the admission is refused
     /// ([`SupervisorError::AnswerReopened`]): a stop that opened the question again starts no goal.
     pub answers: Option<String>,
+    /// The digest of one work item of the source message. With it, the message may admit
+    /// several distinct items, each once; without it the message admits one goal.
+    pub work_item: Option<String>,
 }
 
 /// `(revision, turns_used)` of a legacy lane's `lane_goal`, or `None` when it has none: what

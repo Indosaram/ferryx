@@ -31,7 +31,7 @@ use crate::supervisor::{
 fn slack_turn(
     scope: &ConversationScope,
     actor: ActorContext,
-    question: Option<QuestionAnswer>,
+    reference: Option<String>,
 ) -> AppTurnGuard {
     let part = |index| scope.channel_key.split(':').nth(index).unwrap_or_default();
     AppTurnGuard::begin_from(
@@ -44,7 +44,7 @@ fn slack_turn(
         &actor.source_message_id,
         &actor.source_body,
         actor.channel_binding_id,
-        question,
+        reference.map(crate::supervisor::questions::Reference::Message),
         TurnOrigin {
             principal: Some(actor.principal),
             source_message_id: Some(actor.source_message_id.clone()),
@@ -67,9 +67,9 @@ struct FakeConversation {
     submit: bool,
     /// Whether a turn asks for its own status, before any submit.
     status: bool,
-    /// What the engine advertised at its handshake: an older, non-correcting engine's set
-    /// unless the test builds a [`Self::correcting`] one.
-    capabilities: Vec<String>,
+    /// Whether the turn can send a follow-up to running work as a correction, as the core
+    /// does; off unless the test builds a [`Self::correcting`] one.
+    corrects: bool,
     reply: String,
     fail: AtomicBool,
     error: Mutex<Option<String>>,
@@ -94,7 +94,7 @@ impl FakeConversation {
             ),
             submit,
             status: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: reply.into(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -123,7 +123,7 @@ impl FakeConversation {
             ),
             submit: false,
             status: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(Some(error.to_owned())),
@@ -145,7 +145,7 @@ impl FakeConversation {
             ),
             submit: false,
             status: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -190,7 +190,7 @@ impl Conversation for FakeConversation {
         if self.status {
             self.tools
                 .handle(WorkToolRequest {
-                    engine_corrects: crate::meta::mhc_profile::engine_corrects(&self.capabilities),
+                    engine_corrects: self.corrects,
                     request_id: "req-0".into(),
                     scope: scope.clone(),
                     turn: Some(turn),

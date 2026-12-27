@@ -64,7 +64,7 @@ Every text the hub says in a chat goes through `chat_outbox` (`reply::queue_and_
 
 ## Which question a message answers
 
-`chat_posts` (migration 0954) holds every message the hub put in a messenger, whoever wrote it:
+`chat_posts` (migration 0955) holds every message the hub put in a messenger, whoever wrote it:
 turn replies, notices, reports, cron output, files. The function that calls the messenger's API
 records it (`chat/posts.rs`), so a new sender needs no code of its own. A deleted message is taken
 out again; an edit or a message only one person sees is no post.
