@@ -2421,7 +2421,10 @@ async fn mirror_device_blocked_from_goal_report_and_chat_reply_while_machine_rec
             state: ferryx_hub::supervisor::RunState::Completed,
             title: "Goal done".into(),
         };
-        assert_eq!(state.push_goal_report(&notice, Instant::now()).await, 1);
+        assert_eq!(
+            crate::hub_runtime::push_goal_report(&state, &notice, Instant::now()).await,
+            1
+        );
         let goal_sends = mock.flush_and_receive(&state).await;
         assert_eq!(goal_sends.len(), 1);
         assert_eq!(
