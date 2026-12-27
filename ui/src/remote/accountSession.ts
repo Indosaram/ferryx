@@ -633,32 +633,88 @@ export function storeAccountSessionToken(token: string, origin: string = getConf
   dispatchAccountSessionChanged(issuer);
 }
 
-function isIosTauriShell(): boolean {
+export interface CarAccountMachineCredential {
+  readonly machineId: string;
+  readonly machineRecordId: string;
+  readonly displayName: string;
+  readonly enrollmentEpoch: string;
+  readonly attachPublicKey: string;
+  readonly relayOrigin?: string | null;
+  readonly homeRelayOrigin?: string | null;
+  readonly online: boolean;
+}
+
+export interface DirectCarCredentials {
+  readonly mode: "direct";
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly label?: string | null;
+}
+
+export interface AccountCarCredentials {
+  readonly mode: "account";
+  readonly accountOrigin: string;
+  readonly relayOrigin: string;
+  readonly accountSessionToken: string;
+  readonly installationId: string;
+  readonly holderMachineId?: string | null;
+  readonly botId?: string | null;
+  readonly machines: readonly CarAccountMachineCredential[];
+}
+
+export type CarCredentials = DirectCarCredentials | AccountCarCredentials;
+
+/** True when running inside the iOS or Android Tauri mobile WebView shell. */
+export function isMobileTauriShell(): boolean {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false;
   const nav = typeof navigator !== "undefined" ? navigator : null;
   const ua = nav?.userAgent ?? "";
   const platform = nav?.platform ?? "";
-  return /iPhone|iPad|iPod/i.test(ua) || /iPhone|iPad|iPod/i.test(platform);
+  return /iPhone|iPad|iPod|Android/i.test(ua) || /iPhone|iPad|iPod|Android/i.test(platform);
 }
 
 /**
- * Mirrors the connected supervisor host's gateway base URL and device bearer token into
- * the iOS CarPlay credentials file (`Application Support/Ferryx/carplay-credentials.json`).
- * Never pass an account session token: the host gateway only accepts a device bearer token.
+ * Mirrors direct-host or signed-in account credentials to the native mobile bridge
+ * so CarPlay and Android Auto can reach the supervisor host. No-op outside the mobile Tauri shell.
  */
-export function writeCarPlayCredentials(baseUrl: string, token: string): void {
-  if (!baseUrl || !token || !isIosTauriShell()) return;
+export function syncCarCredentials(credentials: CarCredentials): void {
+  if (!isMobileTauriShell()) return;
+  if (credentials.mode === "direct") {
+    if (!credentials.baseUrl || !credentials.token) return;
+  } else {
+    if (
+      !credentials.accountOrigin ||
+      !credentials.relayOrigin ||
+      !credentials.accountSessionToken ||
+      !credentials.installationId
+    ) {
+      return;
+    }
+  }
   void import("@tauri-apps/api/core")
-    .then(({ invoke }) => invoke("write_carplay_credentials", { baseUrl, token }))
+    .then(({ invoke }) => invoke("sync_car_credentials", { credentials }))
     .catch(() => {});
 }
 
-/** Clears the iOS CarPlay credentials file. No-op outside the iOS Tauri shell. */
-export function clearCarPlayCredentials(): void {
-  if (!isIosTauriShell()) return;
+/** Clears native CarPlay / Android Auto credentials. No-op outside the mobile Tauri shell. */
+export function clearCarCredentials(): void {
+  if (!isMobileTauriShell()) return;
   void import("@tauri-apps/api/core")
-    .then(({ invoke }) => invoke("clear_carplay_credentials"))
+    .then(({ invoke }) => invoke("clear_car_credentials"))
     .catch(() => {});
+}
+
+/**
+ * Thin compatibility wrapper for direct-mode car credentials sync.
+ */
+export function writeCarPlayCredentials(baseUrl: string, token: string, label?: string | null): void {
+  if (!baseUrl || !token) return;
+  syncCarCredentials({ mode: "direct", baseUrl, token, ...(label ? { label } : {}) });
+}
+
+/** Thin compatibility wrapper for clearing native car credentials. */
+export function clearCarPlayCredentials(): void {
+  clearCarCredentials();
 }
 
 /** Tauri command (mobile shell) that forgets the native direct-route pin for one machine. */
@@ -687,7 +743,7 @@ export function clearStoredAccountSessionToken(): void {
     clearAccountLastSelectedTarget();
   }
   if (issuer) clearStoredAccountEntitlementSnapshot(issuer);
-  clearCarPlayCredentials();
+  clearCarCredentials();
   dispatchAccountSessionChanged(issuer ?? getConfiguredAccountOrigin());
 }
 

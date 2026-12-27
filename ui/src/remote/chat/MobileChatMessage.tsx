@@ -27,8 +27,6 @@ import {
 import {
   ActivityIndicator,
   ActivityState,
-  ApprovalActionCard,
-  ApprovalActionCardProps,
   AttachmentList,
   ChatAttachment,
   ChatWorkItem,
@@ -58,7 +56,6 @@ export interface MobileChatMessageProps {
   senderName?: string;
   attachments?: ChatAttachment[];
   toolCalls?: ChatWorkItem[];
-  approvalAction?: ApprovalActionCardProps;
   activityState?: ActivityState;
   /** Optional label for the live activity indicator (e.g. active tool name). */
   activityLabel?: string;
@@ -172,7 +169,6 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   timestamp,
   attachments = [],
   toolCalls = [],
-  approvalAction,
   activityState,
   activityLabel,
   isStreaming = false,
@@ -627,12 +623,6 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               />
             </div>
           ) : null}
-
-          {approvalAction && (
-            <div className="w-full mt-1.5">
-              <ApprovalActionCard {...approvalAction} />
-            </div>
-          )}
 
           {activityState && activityState !== "idle" && (
             <div className="mt-2">

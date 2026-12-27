@@ -536,7 +536,7 @@ describe("machine spawn admission mirror", () => {
     // A drift here re-opens the destructive gap: the UI would offer a paired resume the host
     // rejects after the old backend is already closed.
     const rust = readFileSync(
-      resolve(process.cwd(), "../src-tauri/src/terminal/resume_cwd.rs"),
+      resolve(process.cwd(), "../crates/ferryx-terminal-runtime/src/resume_cwd.rs"),
       "utf8",
     );
     const list = (name: string): string[] => {

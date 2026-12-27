@@ -9,6 +9,6 @@
 
 pub const TCP_FORWARD_CAPABILITY: &str = "tcp_forward_v1";
 
-pub const TCP_FORWARD_TARGET: &str = "/api/v1/tunnel/tcp";
-
-pub const PREVIEW_FORWARD_TARGET: &str = "/api/v1/tunnel/tcp/preview";
+pub use ferryx_remote_core::gateway_targets::{
+    validate_forward_target, PREVIEW_FORWARD_TARGET, TCP_FORWARD_TARGET,
+};

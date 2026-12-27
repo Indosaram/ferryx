@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { it, expect } from "vitest";
 import { ControlClient, opaqueTarget } from "./client";
 it("uses the actual host-qualified endpoint and bearer mutation envelope", async () => {

@@ -3,17 +3,77 @@
 A separate Tauri v2 shell embeds the existing RemoteApp bundle. It does not run
 PTYs, the desktop daemon, native GPU terminals, or desktop filesystem commands.
 Use an existing Ferryx desktop/relay to sign in and control remote sessions.
-Production network access is HTTPS/WSS only; insecure LAN HTTP hosts are
-intentionally not supported yet.
+Production network access is HTTPS/WSS only; remote insecure LAN HTTP hosts are
+intentionally not supported yet. The only cleartext traffic permitted is local
+loopback `127.0.0.1` for the companion's own dev-server preview proxy
+(`src-tauri/src/preview_proxy.rs`), which tunnels over an authenticated Noise IK
+stream (`android-templates/network_security_config.xml`,
+`ios-templates/Info-local-networking.plist`).
 
-Native capabilities: `tauri-plugin-opener` (`=2.7.2`, requires tauri
-`^2.12`), scoped in `src-tauri/capabilities/mobile.json` to `opener:allow-open-url`
-for `https://*` and `mailto:*` (privacy policy, support mail), plus `core:default`; and
-the app command `share_text_file` (`src-tauri/src/share.rs`), the supervisor transcript
-export route (the shell has no browser download handler). On iOS it stages text as a file
-and opens the share sheet (Files, AirDrop, Mail); on Android it opens the system save dialog
-(`ACTION_CREATE_DOCUMENT`, via `android-templates/TranscriptExportBridge.kt`) and writes the
-file where the user chose. A dismissed sheet or cancelled dialog reports that nothing was saved.
+## Native capabilities
+
+- **Opener & base permissions**: `tauri-plugin-opener` (`=2.7.2`, requires tauri
+  `^2.12`), scoped in `src-tauri/capabilities/mobile.json` to `opener:allow-open-url`
+  for `https://*` and `mailto:*` (privacy policy, support mail), plus `core:default`.
+- **Rust modules (`src-tauri/src/`)**:
+  - `src-tauri/src/apns.rs` — APNs registration at launch, push permission requests,
+    push-seal key provisioning, pending notification deep-link URLs, and iOS
+    screen-capture state.
+  - `src-tauri/src/android_notify.rs` — Android notification tap deep-link handoff
+    into the Tauri webview.
+  - `src-tauri/src/push_seal.rs` — Sealed-push key management and payload
+    cryptography shared with mobile notification handlers.
+  - `src-tauri/src/biometric/` (`mod.rs`, `ios.rs`, `android.rs`, `unsupported.rs`)
+    — Biometric-gated secret store that unlocks and seals saved secrets entirely in
+    Rust (X25519 + HKDF-SHA256 + XChaCha20-Poly1305) and returns only the sealed
+    envelope to the webview.
+  - `src-tauri/src/haptics.rs` — Native haptic feedback triggers (`trigger_haptic`)
+    for iOS and Android.
+  - `src-tauri/src/carplay_credentials.rs` — Stores and clears credentials for the
+    optional CarPlay extension.
+  - `src-tauri/src/attach_bridge.rs` — Native Noise IK direct-route attach probe
+    and machine attach key pinning via `crates/ferryx-attach-core`.
+  - `src-tauri/src/preview_proxy.rs` — Companion-only loopback `127.0.0.1:0`
+    dev-server preview proxy tunnelled over authenticated Noise IK streams.
+  - `src-tauri/src/share.rs` — `share_text_file` supervisor transcript export route
+    (the shell has no browser download handler). On iOS it stages text as a file and
+    opens the share sheet (Files, AirDrop, Mail); on Android it opens the system
+    save dialog (`ACTION_CREATE_DOCUMENT`, via
+    `android-templates/TranscriptExportBridge.kt`) and writes where the user chose.
+    A dismissed sheet or cancelled dialog reports that nothing was saved.
+- **iOS extensions (`ios-templates/`)**:
+  - `ios-templates/extensions/activity/AgentActivityAttributes.swift` and
+    `ios-templates/extensions/activity/AnswerIntent.swift` — Live Activities and
+    interactive prompt-answer App Intent.
+  - `ios-templates/extensions/notify/NotificationService.swift` — Notification
+    Service Extension for decrypting incoming sealed push notifications.
+  - `ios-templates/extensions/shared/SealedPush.swift` — Shared sealed-push
+    decryption and decoding helper used across iOS extensions.
+  - `ios-templates/extensions/share/ShareViewController.swift` — iOS Share
+    Extension for sending shared text/files into Ferryx.
+  - `ios-templates/CarPlay/` — Optional CarPlay voice-conversation templates,
+    wired only when `FERRYX_CARPLAY=1` is set during `ios:init`.
+- **Android native bridges (`android-templates/`)**:
+  - `android-templates/FerryxMessagingService.kt` — Firebase Cloud Messaging
+    service for receiving push notifications.
+  - `android-templates/PushPayloadDecoder.kt` — Sealed push payload decryption and
+    decoding on Android.
+  - `android-templates/LiveUpdateManager.kt` — Ongoing live-update notifications
+    for active agent runs.
+  - `android-templates/HapticsBridge.kt` — Native haptic feedback bridge invoked
+    from Rust.
+  - `android-templates/BiometricSecretBridge.kt` — Android Keystore and
+    BiometricPrompt secret storage/unlock bridge.
+  - `android-templates/NotificationTapBridge.kt` — Captures notification tap
+    deep-link intents for the webview.
+  - `android-templates/ShareReceiveActivity.kt` and
+    `android-templates/ReceivedShareStore.kt` — Share-target activity and staging
+    store for incoming shared content.
+  - `android-templates/TranscriptExportBridge.kt` — System
+    `ACTION_CREATE_DOCUMENT` save dialog for transcript export.
+  - `android-templates/network_security_config.xml` — Release network security
+    policy disabling cleartext traffic everywhere except loopback `127.0.0.1` for
+    `preview_proxy.rs`.
 
 ## Identity and versioning
 
@@ -21,13 +81,13 @@ file where the user chose. A dismissed sheet or cancelled dialog reports that no
 | --- | --- |
 | Bundle / application id | `com.ferryx.mobile` (permanent once published) |
 | Display name | `Ferryx` (`productName`) |
-| Store version | `1.0.0` (semver; `versionName` / `CFBundleShortVersionString`) |
-| Android `versionCode` | `FERRYX_ANDROID_VERSION_CODE`, else Tauri's value derived from the version (1.0.0 -> 1000000) |
+| Store version | `1.4.0` (semver; `versionName` / `CFBundleShortVersionString`) |
+| Android `versionCode` | `FERRYX_ANDROID_VERSION_CODE`, else Tauri's value derived from the version (1.4.0 -> 1004000) |
 | iOS build number | `--build-number <n>` on `ios:build` |
 
 Desktop releases use calendar versions (`2026.1024.1`); the stores get plain
-semver so the first public build is `1.0.0`. Every upload must raise the
-versionCode / build number, even when the version string is unchanged.
+semver, and the current store package version is `1.4.0`. Every upload must raise
+the versionCode / build number, even when the version string is unchanged.
 
 ## Prerequisites
 
@@ -147,7 +207,7 @@ A relative `storeFile` resolves against the directory containing `keystore.prope
 
 ```sh
 cd mobile
-export FERRYX_ANDROID_VERSION_CODE=1000000   # must increase on every upload
+export FERRYX_ANDROID_VERSION_CODE=1004000   # must increase on every upload
 bun run android:init                          # only after gen/ was removed
 bun run android:build -- --aab --target aarch64 --target armv7 --target x86_64
 AAB=src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab

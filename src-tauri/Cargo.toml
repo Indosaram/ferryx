@@ -9,6 +9,7 @@ homepage = "https://ferryx.app"
 edition = "2021"
 rust-version = "1.89"
 default-run = "ferryx"
+autotests = false
 
 [lib]
 name = "ferryx_lib"
@@ -23,16 +24,6 @@ required-features = ["desktop"]
 name = "ferryx-cli"
 path = "src/bin/cli.rs"
 required-features = []
-
-[[bin]]
-name = "ferryx-account"
-path = "src/bin/account.rs"
-required-features = ["server"]
-
-[[bin]]
-name = "ferryx-relay"
-path = "src/bin/relay.rs"
-required-features = ["server"]
 
 [[example]]
 name = "native_terminal_renderer_poc"
@@ -51,6 +42,14 @@ name = "install_engine_e2e"
 required-features = ["desktop"]
 
 [[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "scoped_control"
+path = "tests/scoped_control.rs"
+
+[[test]]
 name = "native_terminal_macos_background"
 harness = false
 required-features = ["desktop"]
@@ -60,19 +59,6 @@ required-features = ["desktop"]
 name = "wry_delegate_classes_macos"
 harness = false
 required-features = ["desktop"]
-
-[[test]]
-name = "relay_node_processes"
-required-features = ["server"]
-
-[[test]]
-name = "relay_two_node"
-required-features = ["server"]
-
-# Needs the base revision's programs in FERRYX_BASE_BIN_DIR, see scripts/relay-two-node-evidence.sh.
-[[test]]
-name = "relay_mixed_versions"
-required-features = ["server"]
 
 [build-dependencies]
 # `codegen` generates the app context in build.rs (see build.rs) instead of in generate_context!.
@@ -84,18 +70,18 @@ default = ["desktop", "hub", "mail", "calendar", "cloud-host", "hub-slack", "hub
 # Full desktop/workstation CLIs (`ferryx-cli-linux-amd64`, `ferryx-cli-darwin-*`,
 # `ferryx-cli-windows-amd64.exe`) enable `cli-full`; thin headless server CLIs
 # (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`) build with `--no-default-features`.
-cli-full = ["hub", "mail", "calendar", "cloud-host"]
+cli-full = ["hub", "mail", "calendar", "cloud-host", "ferryx-cli/cli-full"]
 # Supervisor hub daemon, MCP server, chat, memory sync, and checkpoint move.
-hub = ["dep:ferryx-hub", "calendar"]
+hub = ["dep:ferryx-hub", "dep:ferryx-hub-runtime", "calendar", "ferryx-agent-accounts/hub", "ferryx-daemon/hub", "ferryx-cli/hub"]
 # Local encrypted mail store, IMAP/SMTP sync, and mail CLI/API.
-mail = ["dep:ferryx-mail"]
+mail = ["dep:ferryx-mail", "ferryx-hub-runtime?/mail", "ferryx-daemon/mail", "ferryx-cli/mail"]
 # Calendar registry and CLI.
-calendar = ["dep:ferryx-calendar"]
+calendar = ["dep:ferryx-calendar", "ferryx-hub-runtime?/calendar", "ferryx-daemon/calendar", "ferryx-cli/calendar"]
 # Cloud sandbox orchestrator (`ferryx-cli cloud`).
-cloud-host = ["dep:ferryx-cloud-host"]
+cloud-host = ["dep:ferryx-cloud-host", "ferryx-cli/cloud-host"]
 # The Tauri GUI stack: tauri and its plugins, rodio playback, and on Linux GTK, WebKitGTK and
-# JavaScriptCore. `ferryx-cli`, `ferryx-relay` and `ferryx-account` build without it
-# (`--no-default-features`), so the Linux CLI links none of the desktop libraries.
+# JavaScriptCore. `ferryx-cli` builds without it (`--no-default-features`), so the Linux CLI links
+# none of the desktop libraries.
 # `desktop` implies `native-terminal` and `cli-full`. The native surface host is a Tauri module,
 # so enable `desktop` rather than `native-terminal` alone. The reverse edge must not exist:
 # tauri-cli resolves features recursively and overflows its stack on a cycle.
@@ -103,6 +89,13 @@ desktop = [
     "cli-full",
     "native-terminal",
     "ferryx-browser/desktop",
+    "ferryx-browser-host/desktop",
+    "ferryx-daemon/desktop-host",
+    "ferryx-cli/desktop-host",
+    "dep:ferryx-browser-desktop",
+    "dep:ferryx-desktop-notify",
+    "dep:ferryx-rd-viewer",
+    "ferryx-rd-viewer/desktop",
     "dep:tauri",
     # The cross-platform tray (src/tray) and its summon hotkey are GUI-only.
     "tauri/tray-icon",
@@ -133,26 +126,31 @@ local-split-qa = [
     "ferryx-foundation/local-split-qa",
     "ferryx-terminal/local-split-qa",
     "ferryx-daemon-client/local-split-qa",
+    "ferryx-paired-host-runtime/local-split-qa",
+    "ferryx-ssh/local-split-qa",
+    "ferryx-terminal-runtime/local-split-qa",
+    "ferryx-remote-gateway/local-split-qa",
+    "ferryx-hub-runtime?/local-split-qa",
+    "ferryx-daemon/local-split-qa",
+    "ferryx-cli/local-split-qa",
     "ferryx-native-terminal?/local-split-qa",
+    "ferryx-native-terminal-host?/local-split-qa",
 ]
-# Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
-# tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
-# bundle. Build them with `--no-default-features --features server`.
-server = []
 # Todo 9 QA only: a genuinely incompatible daemon (DAEMON_PROTOCOL_VERSION 6) used as the old owner
 # against a normal build, so the update-pending path is exercised against a real process.
-qa-protocol-bump = ["local-split-qa", "ferryx-daemon-client/qa-protocol-bump"]
+qa-protocol-bump = ["local-split-qa", "ferryx-daemon-client/qa-protocol-bump", "ferryx-daemon/qa-protocol-bump", "ferryx-cli/qa-protocol-bump"]
 # Phase 3 QA only: the same build with the *next* daemon protocol revision (DAEMON_PROTOCOL_VERSION
 # 7), used as the newer generation in the Phase 3 mixed-generation replacement case. It implies no
 # feature on purpose: `qa-protocol-bump` also turns on `local-split-qa`, which changes QA-barrier,
 # launchd-job, gateway-port and owner-probe behaviour, so a pair of those builds would differ in much
 # more than the protocol revision the case measures. Never enabled in a default or release build.
-qa-protocol-next = ["ferryx-daemon-client/qa-protocol-next"]
+qa-protocol-next = ["ferryx-daemon-client/qa-protocol-next", "ferryx-daemon/qa-protocol-next", "ferryx-cli/qa-protocol-next"]
 # Native GPU presentation is optional; real libghostty-vt parsing is always built.
 apple-web-browser-entitlement = []
 native-terminal = [
     "ferryx-terminal/native-terminal",
     "dep:ferryx-native-terminal",
+    "dep:ferryx-native-terminal-host",
     "dep:dpi",
     "dep:wgpu",
     "dep:raw-window-handle",
@@ -162,18 +160,18 @@ native-terminal = [
 ]
 # Hub connectors. Cargo cannot scope default features to macOS, so every OS build
 # includes them. They stay idle until a token or speech key is present.
-hub-slack = ["hub", "ferryx-hub/hub-slack"]
-hub-discord = ["hub", "ferryx-hub/hub-discord"]
-hub-voice = ["hub", "ferryx-hub/hub-voice"]
+hub-slack = ["hub", "ferryx-hub/hub-slack", "ferryx-hub-runtime?/hub-slack", "ferryx-daemon/hub-slack", "ferryx-cli/hub-slack"]
+hub-discord = ["hub", "ferryx-hub/hub-discord", "ferryx-hub-runtime?/hub-discord", "ferryx-daemon/hub-discord", "ferryx-cli/hub-discord"]
+hub-voice = ["hub", "ferryx-hub/hub-voice", "ferryx-hub-runtime?/hub-voice", "ferryx-daemon/hub-voice", "ferryx-cli/hub-voice"]
 # Telegram long polling: idle until a bot token and the owner's numeric user id are set.
-hub-telegram = ["hub", "ferryx-hub/hub-telegram"]
+hub-telegram = ["hub", "ferryx-hub/hub-telegram", "ferryx-hub-runtime?/hub-telegram", "ferryx-daemon/hub-telegram", "ferryx-cli/hub-telegram"]
 # External MCP HTTP client (SSRF-pinned discovery and tool execution).
-hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client"]
+hub-mcp-client = ["hub", "ferryx-hub/hub-mcp-client", "ferryx-hub-runtime?/hub-mcp-client", "ferryx-daemon/hub-mcp-client", "ferryx-cli/hub-mcp-client"]
 # Remote desktop (ferryx-rd engine): the daemon-owned host, the gateway RD routes and the GUI
-# client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Only the
-# relay/account server binaries (`ferryx-relay`, `ferryx-account`) leave it out. Viewer audio
-# (`ferryx-rd-render`, cpal/ALSA) belongs to the GUI client and comes with `desktop`, so the
-# headless CLI never links libasound.
+# client. Enabled by default in both desktop `ferryx` and `ferryx-cli` daemon builds. Thin
+# headless CLI builds (`--no-default-features`) leave it out. Viewer audio (`ferryx-rd-render`,
+# cpal/ALSA) belongs to the GUI client and comes with `desktop`, so the headless CLI never links
+# libasound.
 remote-desktop = [
     "dep:ferryx-rd-proto",
     "dep:ferryx-rd-net",
@@ -181,11 +179,16 @@ remote-desktop = [
     "ferryx-rd-host/cli",
     "dep:ferryx-rd-decode",
     "dep:ferryx-rd-app",
+    "dep:ferryx-remote-rd-gateway",
+    "ferryx-remote-gateway/remote-desktop",
+    "ferryx-daemon/remote-desktop",
+    "ferryx-cli/remote-desktop",
+    "ferryx-rd-viewer?/remote-desktop",
 ]
 # QA-only presence script for the in-process broker. Never enabled in a default or release build.
 # The plan calls this `--features qa-scripted-presence`; that name is an alias of this feature so
 # both spellings build the same gate and neither can drift from the other.
-vault-scripted-presence = ["keyferryx-core/scripted-presence"]
+vault-scripted-presence = ["keyferryx-core/scripted-presence", "ferryx-vault/vault-scripted-presence", "ferryx-cli/vault-scripted-presence"]
 qa-scripted-presence = ["vault-scripted-presence"]
 
 [dependencies]
@@ -196,6 +199,24 @@ ferryx-daemon-protocol = { path = "../crates/ferryx-daemon-protocol" }
 ferryx-daemon-client = { path = "../crates/ferryx-daemon-client" }
 # The direct QUIC path and path selection (`paired_host` re-exports them).
 ferryx-paired-host = { path = "../crates/ferryx-paired-host" }
+ferryx-paired-host-runtime = { path = "../crates/ferryx-paired-host-runtime" }
+ferryx-terminal-runtime = { path = "../crates/ferryx-terminal-runtime" }
+ferryx-browser-host = { path = "../crates/ferryx-browser-host" }
+ferryx-browser-desktop = { path = "../crates/ferryx-browser-desktop", optional = true }
+ferryx-native-terminal-host = { path = "../crates/ferryx-native-terminal-host", optional = true }
+ferryx-desktop-notify = { path = "../crates/ferryx-desktop-notify", optional = true }
+ferryx-reference-chat = { path = "../crates/ferryx-reference-chat" }
+ferryx-remote-push = { path = "../crates/ferryx-remote-push" }
+ferryx-remote-rd-gateway = { path = "../crates/ferryx-remote-rd-gateway", optional = true }
+ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client" }
+ferryx-remote-direct = { path = "../crates/ferryx-remote-direct" }
+ferryx-remote-ssh-server = { path = "../crates/ferryx-remote-ssh-server" }
+ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway" }
+ferryx-hub-runtime = { path = "../crates/ferryx-hub-runtime", optional = true }
+ferryx-daemon = { path = "../crates/ferryx-daemon" }
+ferryx-cli = { path = "../crates/ferryx-cli" }
+ferryx-file-preview = { path = "../crates/ferryx-file-preview" }
+ferryx-rd-viewer = { path = "../crates/ferryx-rd-viewer", optional = true }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-notify = { path = "../crates/ferryx-notify" }
@@ -214,9 +235,19 @@ ferryx-native-vt = { path = "../crates/ferryx-native-vt" }
 ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", optional = true }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
 ferryx-terminal = { path = "../crates/ferryx-terminal" }
+ferryx-dag = { path = "../crates/ferryx-dag" }
+ferryx-power = { path = "../crates/ferryx-power" }
+ferryx-session = { path = "../crates/ferryx-session" }
+ferryx-mcp-server = { path = "../crates/ferryx-mcp-server" }
+ferryx-theme = { path = "../crates/ferryx-theme" }
+ferryx-worktree = { path = "../crates/ferryx-worktree" }
+ferryx-agent-accounts = { path = "../crates/ferryx-agent-accounts" }
+ferryx-scope = { path = "../crates/ferryx-scope" }
+ferryx-ssh = { path = "../crates/ferryx-ssh" }
+ferryx-agent-control = { path = "../crates/ferryx-agent-control" }
 ferryx-calendar = { path = "../crates/ferryx-calendar", optional = true }
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
-keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
+keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
 postcard = { version = "1", features = ["alloc"] }
 ferryx-rd-proto = { path = "../crates/ferryx-rd/ferryx-rd-proto", optional = true }
 ferryx-rd-net = { path = "../crates/ferryx-rd/ferryx-rd-net", optional = true, default-features = false }
@@ -311,13 +342,12 @@ aes = "0.8.4"
 sha1 = "0.10.7"
 dirs = "6"
 aes-gcm = "0.10.3"
-zeroize = { version = "1.9", features = ["zeroize_derive"] }
+zeroize = { version = "1.9", features = ["serde", "zeroize_derive"] }
 tempfile = "3.17"
 # Direct offer v2 host (LAN) candidates; the same version ferryx-rd-net uses.
 if-addrs = "0.13"
 quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = "=1.15.1"
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
 # Host WebRTC DataChannel endpoint for browser and mobile direct sessions
 # (src/remote/webrtc_direct.rs). str0m's default aws-lc backend stays off in favour of its
@@ -326,10 +356,9 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", 
 # included) from ring to aws-lc-rs; accepted by the owner 2026-12-16, since aws-lc-rs was
 # already compiled through rustls and adds no new toolchain requirement.
 str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
-# Direct TLS termination for ferryx-relay (src/remote/relay_tls.rs). Both stay on ring; never
-# enable their aws-lc defaults.
+# TLS acceptor for the cloud-host credential proxy (`src/cloud_host/credential_proxy.rs`).
+# Stays on ring; never enable its aws-lc default.
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
-rustls-acme = { version = "=0.15.4", default-features = false, features = ["ring", "webpki-roots"] }
 # APNs provider tokens (remote/apns.rs): jwt-simple on its pure-Rust (RustCrypto p256) backend
 # instead of BoringSSL.
 jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
@@ -488,6 +517,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 
 [dev-dependencies]
 # Test-only hooks of the split terminal crates.
+ferryx-foundation = { path = "../crates/ferryx-foundation", features = ["test-support"] }
 ferryx-native-vt = { path = "../crates/ferryx-native-vt", features = ["test-support"] }
 ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", features = ["test-support"] }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types", features = ["test-support"] }
@@ -495,13 +525,39 @@ ferryx-terminal = { path = "../crates/ferryx-terminal", features = ["test-suppor
 ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"] }
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 ferryx-paired-host = { path = "../crates/ferryx-paired-host", features = ["test-support"] }
+ferryx-paired-host-runtime = { path = "../crates/ferryx-paired-host-runtime", features = ["test-support"] }
+ferryx-terminal-runtime = { path = "../crates/ferryx-terminal-runtime", features = ["test-support"] }
+ferryx-browser-host = { path = "../crates/ferryx-browser-host", features = ["test-support"] }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-support"] }
+ferryx-account = { path = "../crates/ferryx-account", features = ["test-support"] }
+ferryx-relay = { path = "../crates/ferryx-relay", features = ["test-support"] }
 ferryx-daemon-client = { path = "../crates/ferryx-daemon-client", features = ["test-support"] }
+ferryx-power = { path = "../crates/ferryx-power", features = ["test-support"] }
+ferryx-worktree = { path = "../crates/ferryx-worktree", features = ["test-support"] }
+ferryx-scope = { path = "../crates/ferryx-scope", features = ["test-support"] }
+ferryx-ssh = { path = "../crates/ferryx-ssh", features = ["test-support"] }
+ferryx-agent-control = { path = "../crates/ferryx-agent-control", features = ["test-support"] }
+ferryx-notify = { path = "../crates/ferryx-notify", features = ["test-support"] }
+ferryx-browser-desktop = { path = "../crates/ferryx-browser-desktop", features = ["test-support"] }
+ferryx-native-terminal-host = { path = "../crates/ferryx-native-terminal-host", features = ["test-support"] }
+ferryx-desktop-notify = { path = "../crates/ferryx-desktop-notify", features = ["test-support"] }
+ferryx-reference-chat = { path = "../crates/ferryx-reference-chat", features = ["test-support"] }
+ferryx-remote-push = { path = "../crates/ferryx-remote-push", features = ["test-support"] }
+ferryx-remote-rd-gateway = { path = "../crates/ferryx-remote-rd-gateway", features = ["test-support"] }
+ferryx-remote-relay-client = { path = "../crates/ferryx-remote-relay-client", features = ["test-support"] }
+ferryx-remote-direct = { path = "../crates/ferryx-remote-direct", features = ["test-support"] }
+ferryx-remote-gateway = { path = "../crates/ferryx-remote-gateway", features = ["test-support"] }
+ferryx-hub-runtime = { path = "../crates/ferryx-hub-runtime", features = ["test-support"] }
+ferryx-daemon = { path = "../crates/ferryx-daemon", features = ["test-support"] }
+ferryx-cli = { path = "../crates/ferryx-cli", features = ["test-support"] }
+ferryx-file-preview = { path = "../crates/ferryx-file-preview", features = ["test-support"] }
+ferryx-rd-viewer = { path = "../crates/ferryx-rd-viewer", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
-keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
+keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
 proptest = "1"
 tempfile = "3.17"
 tokio-test = "0.4"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1.53", features = ["test-util"] }
 # The remote-desktop loopback contract tests drive a real HostServer over TLS-PSK and
 # encrypted UDP without a physical display. The `testing` feature opens the synthetic
@@ -519,106 +575,3 @@ wry = { version = "0.55", default-features = false }
 # browser::webview2_host tests create WebView2 webviews directly with the wry tauri runs on.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 wry = { version = "0.55", default-features = false }
-
-[profile.release]
-lto = "thin"
-# Parallel LLVM codegen across 16 CGUs while ThinLTO still optimizes across units.
-# `codegen-units = 1` serialized `ferryx_lib` onto a single core (25-30 min per pass x 3 passes).
-codegen-units = 16
-strip = "symbols"
-
-# `strip = "symbols"` is also applied to proc-macro dylibs. On macOS that
-# corrupts libsqlx_macros ("mis-aligned LINKEDIT") and the notarized app
-# build fails. Build scripts and proc-macros stay unstripped.
-[profile.release.build-override]
-strip = "none"
-
-# Thin static-musl headless Linux CLI (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`).
-# Keeps `panic = "unwind"` because `crates/ferryx-native-vt` relies on `std::panic::catch_unwind`
-# across `libghostty-vt` C callbacks so malformed Kitty PNG input cannot crash the daemon.
-[profile.release-headless]
-inherits = "release"
-opt-level = "s"
-lto = "fat"
-codegen-units = 1
-strip = "symbols"
-
-[profile.release-headless.build-override]
-strip = "none"
-
-# Xcode 27.1 applies the same strip to proc-macro dylibs in dev and test
-# builds (`mis-aligned LINKEDIT` on libsqlx_macros). Keep those unstripped too.
-[profile.dev.build-override]
-strip = "none"
-
-[profile.test.build-override]
-strip = "none"
-
-# The daemon SHA-256 hashes its own executable for its generation key before it binds the
-# control endpoint and reports FERRYX_DAEMON_READY (owner_admission::current_generation_key).
-# A Linux debug binary is ~900 MB, and unoptimized sha2 takes ~14 s to hash it, past the
-# 10 s readiness bound. `test` inherits this from `dev`.
-[profile.dev.package.sha2]
-opt-level = 3
-
-# ffmpeg-sys-next (default feature `remote-desktop`) runs bindgen over the FFmpeg headers in its
-# build script. On Windows an unoptimized bindgen overflows the build script's 1 MiB main
-# thread stack (STATUS_STACK_OVERFLOW); optimized frames are small enough.
-[profile.dev.package.bindgen]
-opt-level = 3
-
-# The remote desktop viewer (default feature `remote-desktop`) converts every decoded NV12 frame to RGB
-# and encodes it as JPEG. Unoptimized, that costs over a second per desktop-sized frame, so a
-# dev build presents about one frame per second. Optimizing just these packages keeps the
-# viewer at its frame-rate cap.
-[profile.dev.package.image]
-opt-level = 3
-
-[profile.dev.package.ferryx-rd-app]
-opt-level = 3
-
-# Strip DWARF debug info from third-party dependency crates in dev/test builds.
-# Dependency crates rarely need debugger symbols, and stripping them cuts Linux/macOS
-# debug binary sizes and link times dramatically while keeping `ferryx` itself at
-# `line-tables-only` below for file:line backtraces. `test` inherits this from `dev`.
-[profile.dev.package."*"]
-debug = 0
-
-# A COFF archive addresses its members with 32-bit offsets, so MSVC link.exe cannot read a
-# library past 4 GiB: it ignores it (LNK4003) and every `ferryx_lib` symbol the `ferryx` bin
-# and the integration tests use is unresolved (LNK1120). With full debug info the Windows
-# `libferryx_lib` rlib measured 4,305,028,448 bytes on 2026-12-14. Line tables keep file:line
-# in backtraces and the debugger's stepping, and drop the type and local-variable info that
-# makes up most of that size. `test` inherits this from `dev`.
-[profile.dev.package.ferryx]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-browser]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-agent-control-proto]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-agent-detect]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-native-vt]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-terminal-types]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-terminal]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-foundation]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-remote-chat]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-cloud-host]
-debug = "line-tables-only"
-
-[profile.dev.package.ferryx-vault]
-debug = "line-tables-only"

@@ -1,25 +1,27 @@
 // Lane 10 (plan goat-supervisor-lease-chat-ui rev 4): harness kind, model or CLI, executing
 // machine, BYOK provider/env var status and duration. The props are frozen by task 1.
 import { cn } from "../../lib/cn";
-import type { HarnessKind, RuntimeStamp } from "../../lib/supervisorChatTypes";
+import type { HarnessView, RuntimeStamp } from "../../lib/supervisorChatTypes";
 
 export type RuntimeStampPillProps = {
   readonly stamp: RuntimeStamp;
+  /** The hub's harness profiles, which name the harness. */
+  readonly harnesses: readonly HarnessView[];
   /** The assistant turn's run time; null while running or when unknown. */
   readonly durationMs?: number | null;
   /** One line for the phone's turn rows. */
   readonly compact?: boolean;
 };
 
-export const KIND_LABEL: Record<HarnessKind, string> = {
-  mhc: "mhc",
-  claude_code: "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  cursor: "Cursor",
-  acp: "ACP",
-  custom: "Custom",
-};
+/**
+ * What the hub calls the harness a stamp ran on: the label of its profile, else of a profile of the
+ * same kind. A stamp no profile explains any more (or from an older hub) shows its stored kind,
+ * with "claude_code" reading as "claude code".
+ */
+export function stampHarnessLabel(stamp: RuntimeStamp, harnesses: readonly HarnessView[]): string {
+  const profile = harnesses.find((harness) => harness.id === stamp.harnessId) ?? harnesses.find((harness) => harness.kind === stamp.harnessKind);
+  return profile?.label || stamp.harnessKind.replace(/_/g, " ");
+}
 
 /** A duration in the shortest whole unit that still reads right (never a raw millisecond count). */
 export function formatStampDuration(durationMs: number): string {
@@ -41,11 +43,12 @@ export function byokLabel(stamp: RuntimeStamp): string {
   return `BYOK ${name} · ${configured ? "configured" : "not configured"}`;
 }
 
-export function RuntimeStampPill({ stamp, durationMs, compact = false }: RuntimeStampPillProps) {
+export function RuntimeStampPill({ stamp, harnesses, durationMs, compact = false }: RuntimeStampPillProps) {
+  const harnessLabel = stampHarnessLabel(stamp, harnesses);
   const cli = stamp.cliVersion ? `${stamp.cliBinary} ${stamp.cliVersion}` : stamp.cliBinary;
   const runner = stamp.model ?? cli;
   const duration = durationMs === null || durationMs === undefined ? "" : formatStampDuration(durationMs);
-  const parts = [KIND_LABEL[stamp.harnessKind], runner, stamp.hostId, byokLabel(stamp), duration].filter(Boolean);
+  const parts = [harnessLabel, runner, stamp.hostId, byokLabel(stamp), duration].filter(Boolean);
 
   return (
     <div
@@ -58,7 +61,7 @@ export function RuntimeStampPill({ stamp, durationMs, compact = false }: Runtime
       )}
     >
       <span className={cn("shrink-0 font-medium text-chat-foreground-secondary", compact && "truncate")}>
-        {KIND_LABEL[stamp.harnessKind]}
+        {harnessLabel}
       </span>
       <span aria-hidden className="shrink-0">·</span>
       <span className={cn("min-w-0 font-mono", compact ? "truncate" : "break-all")}>{runner}</span>

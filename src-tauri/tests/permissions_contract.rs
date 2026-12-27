@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 #[cfg(not(target_os = "macos"))]
 use ferryx_lib::permissions::request_accessibility;
 use ferryx_lib::permissions::{

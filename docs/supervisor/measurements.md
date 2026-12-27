@@ -44,7 +44,7 @@ its source table, and the exact definition applied by `rollup_day`.
 | `model_calls_total` | `supervisor_model_calls` | calls whose `created_at` is in `[day T00:00:00+00:00, next day T00:00:00+00:00)` |
 | `model_calls_ok` | `supervisor_model_calls` | of those, `outcome = 'ok'` |
 | `model_calls_failed` | `supervisor_model_calls` | of those, `outcome <> 'ok'` |
-| `model_calls_by_cause_json` | `supervisor_model_calls` | failed calls grouped by the typed `outcome` code (`MHC_PROTOCOL`, `MHC_PROVIDER`, `MHC_QUOTA`, `MHC_ENGINE_EXITED`, `MHC_TIMEOUT`, ...), keys sorted |
+| `model_calls_by_cause_json` | `supervisor_model_calls` | failed calls grouped by the recorded `outcome` (`failed`, `timeout`, `cancelled`; codes such as `MHC_PROVIDER` on older days), keys sorted |
 | `judge_calls_total` | `judge_calls` | judge calls created that day |
 | `judge_calls_capped` | `judge_calls` | of those, `used_fallback = 1`: the judge could not decide (cap, timeout, failure) and the caller used the conservative answer |
 | `owner_messages_total` | `owner_answer_obligations` | owner messages admitted that day, each of which carries a reply obligation |
@@ -55,20 +55,17 @@ its source table, and the exact definition applied by `rollup_day`.
 | `lanes_rejected` | `lanes` | lanes whose status is `not_done` or `failed` and whose `updated_at` is that day |
 | `reminders_sent` | `owner_answer_obligations` | owner messages whose last SLA reminder (`last_reminded_at`) falls on that day |
 | `holds_confirmed` | `lane_events` | distinct lanes with a `held_lane_active` notice that day; counting lanes, not notices, keeps a retried notice from inflating the day |
-| `engine_exits` | `supervisor_model_calls` | calls that failed with `outcome = 'MHC_ENGINE_EXITED'` that day |
 | `wake_latency_p50_ms` | `supervisor_wake_latencies` | median of that day's samples |
 | `wake_latency_p95_ms` | `supervisor_wake_latencies` | 95th percentile of that day's samples |
 | `memory_model_calls` | `supervisor_model_calls` | calls with `role = 'owner_ingest'` that day: owner-memory digests and explicit learning requests (0079). The target is 0 on a day nothing new was queued and at most `FERRYX_HUB_OWNER_MEMORY_DIGESTS_PER_DAY` (default 4) otherwise |
-| `owner_memories_stored` | `supervisor_owner_memory` | owner-memory rows created that day (mirrored agent memory, stated preferences, digest facts) |
+| `owner_memories_stored` | `supervisor_memory` | owner-memory rows created that day (mirrored agent memory, stated preferences, digest facts) |
 
-Two definitions deserve the caveat.
+One definition deserves the caveat.
 
 - `reminders_sent` counts owner-message SLA reminders. The lane quiet-lane reminders
   (`lanes::oversight`, 10 and 20 quiet minutes) are a per-run counter
   (`lane_oversight.reminders_sent`) with no timestamp, so they cannot be attributed to a day and
   are not in this row.
-- `engine_exits` is the durable proxy: an engine exit that happened while a call was in flight.
-  A launch that died before producing any call is visible in supervisor setup health, not here.
 
 ### Wake latency
 

@@ -246,6 +246,7 @@ function ticketed(inner: typeof fetch): typeof fetch {
     // probes above: left to fall through, it consumes a response the test queued for its own
     // read sequence and every read-count assertion sees one extra request.
     if (url.includes("/api/v1/voice/status")) return jsonResponse({ available: false, sttSource: null, speakAvailable: false, speakReason: null });
+    if (url.includes("/api/v1/voice/live/capabilities")) return jsonResponse({ available: false });
     const sidebar = sidebarFixtureResponse(url);
     if (sidebar !== null) return sidebar;
     return inner(input, init);

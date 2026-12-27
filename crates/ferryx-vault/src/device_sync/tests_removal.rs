@@ -104,6 +104,8 @@ fn removed_device_cannot_decrypt_new_items_and_rotation_list_is_returned() {
                 blob_b64: BASE64.encode(blob.unwrap()),
                 writer_device_id: device_a.device_id(),
                 signature_b64: String::new(),
+                tombstone_blob_b64: None,
+                tombstone_signature_b64: None,
             },
             &device_a,
         )],

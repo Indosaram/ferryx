@@ -91,9 +91,6 @@ fn a_bot_other_than_default_sees_the_machine_and_nothing_of_default() {
         ferryx_hub::meta::supervisor::local_mhc_bin(),
         Some(mhc.clone())
     );
-    let engine = ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env().unwrap();
-    assert_eq!(engine.binary, mhc);
-    assert_eq!(engine.thinking_level, None, "a setting of default");
 
     assert_eq!(var_os("HOME").map(PathBuf::from), Some(home.clone()));
     assert_eq!(var_os("PATH"), machine_path);

@@ -126,11 +126,11 @@ async fn serve_test_hub() {
 
 #[tokio::test]
 async fn the_peer_chat_route_is_end_to_end_only() {
-    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let state = ferryx_relay::relay_server::RelayState::new(vec![]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+        let _ = axum::serve(listener, ferryx_relay::relay_server::relay_router(state)).await;
     });
     let response = reqwest::Client::builder()
         .no_proxy()

@@ -46,7 +46,7 @@ async fn conflict_holder_wire(holder: Holder) {
         // socket would race teardown and make this fallback test nondeterministic.
         let services = fixture.state.machine_services.as_ref().unwrap();
         let lease = DaemonSessionService::acquire_machine_controller(
-            &mut *services.sessions.machine_controllers.lock().await,
+            &mut *services.sessions.machine_controllers().lock().await,
             id,
             &holder_id,
         )
@@ -88,7 +88,7 @@ async fn conflict_holder_wire(holder: Holder) {
         let expected = format!("CONTROL_CONFLICT\n{expected_name}");
         assert_eq!(response.body().as_deref(), Some(expected.as_bytes()));
         assert_eq!(
-            services.sessions.machine_controllers.lock().await[id].device,
+            services.sessions.machine_controllers().lock().await[id].device,
             holder_id
         );
         assert!(

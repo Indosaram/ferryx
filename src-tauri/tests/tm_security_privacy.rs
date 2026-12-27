@@ -4,8 +4,8 @@
 //! or an equivalent hostile input at a public `ferryx_lib` / `ferryx_hub` boundary and asserts
 //! the boundary fails closed. Each refusal is paired with a positive control so no assertion
 //! can pass vacuously, and the canary scanner itself is tamper-checked first.
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,11 +46,11 @@ use ferryx_lib::remote::device_logs::{
 use ferryx_lib::remote::push::{
     format_agent_push_payload_with_loudness, scrub_push_text, AgentStateNotification, AlertLoudness,
 };
-use ferryx_lib::remote::relay_server::{relay_router, RelayState};
 use ferryx_lib::remote::tcp_forward::{validate_preview_target, PREVIEW_FORWARD_TARGET};
 use ferryx_lib::terminal::output_hub::retained_history::{
     query_spans, strip_replay_queries, RetainedHistory, RetentionBudget,
 };
+use ferryx_relay::relay_server::{relay_router, RelayState};
 
 /// The synthetic secret every containment check scans for. Never a real credential.
 const CANARY: &str = "CANARY_SECRET_9F3A_DO_NOT_LEAK";
@@ -1112,9 +1112,9 @@ mod guard {
 
 #[cfg(feature = "hub")]
 #[test]
-fn spend_guard_refuses_account_switch_outside_chain_and_enforces_model_pins() {
+fn spend_guard_refuses_account_switch_outside_chain() {
     use ferryx_hub::spend_guard::{
-        authorize_account_switch, check_lane_pin, Refusal, DEFAULT_SUMMARY_DAILY_CAP_MICROUSD,
+        authorize_account_switch, Refusal, DEFAULT_SUMMARY_DAILY_CAP_MICROUSD,
     };
     const PROVIDER: &str = "tm-security-provider";
     assert_eq!(
@@ -1142,25 +1142,6 @@ fn spend_guard_refuses_account_switch_outside_chain_and_enforces_model_pins() {
         ),
         Ok(())
     );
-
-    const OPUS: &str = "mahoquot/claude-opus-5-5";
-    const SMALL: &str = "mahoquot/gpt-6-luna";
-    assert!(check_lane_pin("owner_dm", Some(OPUS), Some(OPUS)).is_ok());
-    let drift =
-        check_lane_pin("owner_dm", Some(OPUS), Some(SMALL)).expect_err("owner DM pin holds");
-    assert_eq!(
-        (
-            drift.lane.as_str(),
-            drift.expected.as_str(),
-            drift.actual.as_str()
-        ),
-        ("owner_dm", OPUS, SMALL)
-    );
-    assert!(
-        check_lane_pin("owner_dm", Some(OPUS), None).is_err(),
-        "an unreported model is refused"
-    );
-    assert!(check_lane_pin("small", Some(SMALL), Some(OPUS)).is_err());
 }
 
 struct ExactLedger(String);

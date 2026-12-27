@@ -476,13 +476,7 @@ pub enum Permission {
     View,
     Control,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Platform {
-    Linux,
-    Macos,
-    Windows,
-}
+pub use ferryx_remote_core::machine_error::Platform;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limits {

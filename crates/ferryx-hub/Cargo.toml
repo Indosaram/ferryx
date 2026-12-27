@@ -3,65 +3,114 @@ name = "ferryx-hub"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Always-on Ferryx hub: meta-agent, chat ingress, lanes, tracker, and cron"
+description = "Always-on Ferryx hub facade: meta-agent, chat ingress, lanes, tracker, and cron"
 license = "MIT"
 publish = false
 
 [features]
 default = []
 # Slack Socket Mode ingress and egress. Off unless the daemon is built with this feature.
-hub-slack = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
+hub-slack = [
+    "ferryx-hub-core/hub-slack",
+    "ferryx-hub-engine/hub-slack",
+    "ferryx-hub-agent/hub-slack",
+    "ferryx-hub-http/hub-slack",
+]
 # Discord gateway adapter. Off unless the daemon is built with this feature.
-hub-discord = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:songbird"]
+hub-discord = [
+    "ferryx-hub-core/hub-discord",
+    "ferryx-hub-engine/hub-discord",
+    "ferryx-hub-agent/hub-discord",
+    "ferryx-hub-http/hub-discord",
+]
 # Speech client: Codex sign-in dictation and Realtime spoken replies. The huddle sidecar is bun.
-hub-voice = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
+hub-voice = [
+    "ferryx-hub-core/hub-voice",
+    "ferryx-hub-voice/hub-voice",
+    "ferryx-hub-engine/hub-voice",
+    "ferryx-hub-agent/hub-voice",
+    "ferryx-hub-http/hub-voice",
+]
 # Telegram Bot API connector (long polling, no public endpoint). Off unless the daemon is built
 # with this feature; it runs only when FERRYX_HUB_TELEGRAM_TOKEN resolves.
-hub-telegram = ["dep:reqwest"]
+hub-telegram = [
+    "ferryx-hub-core/hub-telegram",
+    "ferryx-hub-engine/hub-telegram",
+    "ferryx-hub-agent/hub-telegram",
+    "ferryx-hub-http/hub-telegram",
+]
 # External MCP HTTP client (SSRF-pinned discovery and tool execution). Off unless enabled.
-hub-mcp-client = ["dep:reqwest"]
+hub-mcp-client = [
+    "ferryx-hub-core/hub-mcp-client",
+    "ferryx-hub-engine/hub-mcp-client",
+    "ferryx-hub-agent/hub-mcp-client",
+    "ferryx-hub-http/hub-mcp-client",
+]
 # Test seam: `chat::telegram::with_test_api` points the Bot API at a stand-in. Only the app's
 # dev-dependencies turn it on, so a shipped hub always talks to api.telegram.org.
-telegram-stub-api = []
+telegram-stub-api = [
+    "ferryx-hub-engine/telegram-stub-api",
+    "ferryx-hub-http/telegram-stub-api",
+]
 # Test seam: the hub env file is never read from its default path (`env` in the bot home), as in this
 # crate's own tests. Only the app's dev-dependencies turn it on, so the app's tests on a machine
 # that runs the hub never see its live Slack token, home channel or FERRYX_HUB_WORKSPACE.
-test-env-isolation = []
+test-env-isolation = [
+    "ferryx-hub-core/test-env-isolation",
+    "ferryx-hub-engine/test-env-isolation",
+    "ferryx-hub-http/test-env-isolation",
+]
 
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-chrono-tz = "0.10"
-cron = "0.15"
-ferryx-calendar = { path = "../ferryx-calendar" }
+ferryx-hub-agent = { path = "../ferryx-hub-agent" }
+ferryx-hub-checkpoint = { path = "../ferryx-hub-checkpoint" }
+ferryx-hub-core = { path = "../ferryx-hub-core" }
+ferryx-hub-engine = { path = "../ferryx-hub-engine" }
+ferryx-hub-http = { path = "../ferryx-hub-http" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
-hmac = "=0.12.1"
+ferryx-hub-sync = { path = "../ferryx-hub-sync" }
+ferryx-hub-voice = { path = "../ferryx-hub-voice" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
-sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate", "macros"] }
-tar = { version = "0.4", default-features = false }
-thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tracing = "0.1"
-libc = "0.2"
 uuid = { version = "1", features = ["v4"] }
-url = "2.5.8"
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
-tokio-tungstenite = { version = "0.26", optional = true, features = ["rustls-tls-webpki-roots"] }
-futures-util = { version = "0.3", optional = true }
-base64 = "0.22"
-songbird = { version = "0.5.0", optional = true, default-features = false, features = ["driver", "gateway", "rustls", "receive", "tungstenite"] }
-plist = "1.10"
-usvg = "0.48.1"
-resvg = "0.48.1"
-zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
+chrono-tz = "0.10"
+ferryx-hub-agent = { path = "../ferryx-hub-agent", features = ["test-support"] }
+ferryx-hub-checkpoint = { path = "../ferryx-hub-checkpoint", features = ["test-support"] }
+ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
+ferryx-hub-engine = { path = "../ferryx-hub-engine", features = ["test-support"] }
+ferryx-hub-http = { path = "../ferryx-hub-http", features = ["test-support"] }
+ferryx-hub-sync = { path = "../ferryx-hub-sync", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 
-[workspace]
+# Replay binaries with no unit tests skip test-harness compilation/linking during `cargo test`/`nextest`.
+[[bin]]
+name = "commitment_replay"
+path = "src/bin/commitment_replay.rs"
+test = false
+
+[[bin]]
+name = "feedback_replay"
+path = "src/bin/feedback_replay.rs"
+test = false
+
+[[bin]]
+name = "remediation_replay"
+path = "src/bin/remediation_replay.rs"
+test = false
+
+[[bin]]
+name = "report_replay"
+path = "src/bin/report_replay.rs"
+
+[[bin]]
+name = "supervisor_eval"
+path = "src/bin/supervisor_eval.rs"

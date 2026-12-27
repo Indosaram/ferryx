@@ -139,10 +139,12 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 log "building ferryx-relay and the harness"
-(cd "$REPO/src-tauri" && cargo build --release --no-default-features --features server --bin ferryx-relay --example relay_perf)
-target=${CARGO_TARGET_DIR:-$REPO/src-tauri/target}
+(cd "$REPO" && cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay)
+(cd "$REPO" && cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --example relay_perf)
+relay_target=${CARGO_TARGET_DIR:-$REPO/crates/ferryx-relay/target}
+harness_target=${CARGO_TARGET_DIR:-$REPO/src-tauri/target}
 # Copies, because another build in a shared target directory may replace the originals.
-cp "$target/release/ferryx-relay" "$target/release/examples/relay_perf" "$state/"
+(cd "$REPO" && cp "$relay_target/release/ferryx-relay" "$harness_target/release/examples/relay_perf" "$state/")
 harness=$state/relay_perf
 
 umask 077
@@ -155,7 +157,7 @@ start_relay() {
   local name=$1 relay_on=$2; shift 2
   mkdir -p "$state/$name"
   taskset -c "$relay_on" env -i HOME="$state/$name" MALLOC_ARENA_MAX=2 NO_COLOR=1 \
-    RUST_LOG=warn,ferryx_lib::remote::relay_server=debug \
+    RUST_LOG=warn,ferryx_relay::relay_server=debug \
     FERRYX_RELAY_AUDIENCE=127.0.0.1 "$@" \
     "$state/ferryx-relay" >"$out/$name.log" 2>&1 &
   started=$!

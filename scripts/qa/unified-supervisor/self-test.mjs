@@ -99,8 +99,8 @@ function makeFixture(evidence, nonce) {
   mkdirSync(foreignRoot, { recursive: true });
   writeFileSync(join(foreignRoot, 'state.json'), '{}\n');
   const good = {
-    $comment: 'Self-test fixture: the binary fields point at the Bun runtime because self-test scenarios exercise the harness, not Ferryx or mhc.',
-    ferryxCli: process.execPath, ferryxApp: process.execPath, mhcBin: process.execPath,
+    $comment: 'Self-test fixture: the binary fields point at the Bun runtime because self-test scenarios exercise the harness, not Ferryx.',
+    ferryxCli: process.execPath, ferryxApp: process.execPath,
     dataRoot, memoryRoot, projectRoot, ownerPrincipal: 'qa-owner',
   };
   const write = (name, value) => {
@@ -109,7 +109,7 @@ function makeFixture(evidence, nonce) {
     return path;
   };
   const missing = { ...good };
-  delete missing.mhcBin;
+  delete missing.ferryxApp;
   // [label, config path, expected error code, extra stderr substring]
   const refusals = [
     ['config-missing-field', write('config.missing-field.json', missing), 'CONFIG_INVALID'],

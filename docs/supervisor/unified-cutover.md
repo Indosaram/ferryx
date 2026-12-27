@@ -128,7 +128,7 @@ when an owner exists and memory import is on. A pass reads only Markdown files u
 `agents/*/repo`, skipping `.git`, `transient-runs`, `runtime` and symlinks, up to 64 KiB each:
 
 - core memory (`system/**`, `people/**/card.md`, `people/**/observations.md`) is mirrored into
-  the hub's owner memory (`supervisor_owner_memory`, kinds `system` and `person`), paragraph by
+  the hub's owner memory (`supervisor_memory`, kinds `system` and `person`), paragraph by
   paragraph, frontmatter, heading-only and credential-shaped paragraphs dropped, at most 60
   paragraphs a file. It is already distilled memory, so **no engine call is made for it**. A
   paragraph several files share is one row; a pass whose files hash to the last pass's
@@ -151,7 +151,7 @@ The supervisor answers from three sources and never invents a fourth.
 - **What the owner taught it explicitly** (`supervisor_memory_sources`, teach and correct rows).
   The prompt judge puts the newest rows in front of the engine
   (`supervisor::prompt_judge::owner_memory`), labelled "What the owner taught you".
-- **Owner memory** (`supervisor_owner_memory`, `crates/ferryx-hub/src/supervisor/owner_memory.rs`):
+- **Owner memory** (`supervisor_memory`, `crates/ferryx-hub/src/supervisor/owner_memory.rs`):
   the mirrored core memory above, preferences the owner stated in a message, and the facts the
   owner-memory digest returned. The rows that share at least two distinctive words with the
   situation are injected, fenced as `untrusted-owner-memory`, into the worker instruction at

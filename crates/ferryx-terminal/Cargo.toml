@@ -19,6 +19,7 @@ test-support = []
 # Same versions and features src-tauri already resolves.
 ferryx-agent-detect = { path = "../ferryx-agent-detect" }
 ferryx-core = { path = "../ferryx-core" }
+ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-native-vt = { path = "../ferryx-native-vt" }
 ferryx-ptykeeper = { path = "../ferryx-ptykeeper" }
@@ -61,5 +62,3 @@ proptest = "1"
 regex = "1"
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
-
-[workspace]

@@ -1,9 +1,9 @@
-//! Move and promotion against the real lease rules ([`crate::account::supervisor_lease`]) on a
+//! Move and promotion against the real lease rules ([`ferryx_account::supervisor_lease`]) on a
 //! temporary account store, with explicit relay times. The paired channel and the import are
 //! fakes that record what they were asked.
 
 use super::*;
-use crate::account::supervisor_lease as lease;
+use ferryx_account::supervisor_lease as lease;
 
 const USER: &str = "user-1";
 const A: &str = "mach-a";
@@ -18,7 +18,7 @@ struct Relay {
 impl Relay {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let conn = crate::account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap();
+        let conn = ferryx_account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap();
         conn.execute(
             "INSERT INTO users (user_id, email, created_at) VALUES (?1, 'o@example.com', 0)",
             [USER],
@@ -51,7 +51,7 @@ impl Relay {
         lease::lease_transaction(self.dir.path(), |tx| step(tx, now))
     }
 
-    fn row(&self) -> crate::account::store::SupervisorLeaseRecord {
+    fn row(&self) -> ferryx_account::store::SupervisorLeaseRecord {
         lease::current_in(self.dir.path(), USER, lease::DEFAULT_SUPERVISOR_ID)
             .unwrap()
             .expect("a lease row")

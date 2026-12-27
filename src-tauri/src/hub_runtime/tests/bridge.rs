@@ -86,7 +86,7 @@ async fn a_paired_send_is_refused_when_the_goal_moved_after_its_claim() {
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.into(),
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         source_message_id: "paired-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id,
@@ -192,7 +192,6 @@ async fn an_ended_generation_leaves_no_paired_transport_fence_gate_or_runtime_be
     });
     Generation {
         tasks: vec![task],
-        mhc_supervisor: None,
         supervisor: Arc::clone(&supervisor),
         installed: mine,
     }
@@ -237,7 +236,6 @@ async fn an_ending_generation_keeps_a_newer_generations_transport_and_fence_gate
     slot_set(&FENCE_GATE, Some(Arc::clone(&new_gate)));
     Generation {
         tasks: vec![tokio::spawn(std::future::pending::<()>())],
-        mhc_supervisor: None,
         supervisor: old,
         installed: Installed {
             paired: Some(old_host),

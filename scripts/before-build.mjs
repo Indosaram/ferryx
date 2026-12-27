@@ -39,6 +39,9 @@ function run(command, args) {
 
 run("bun", ["scripts/fetch-ffmpeg.mjs"]);
 
+// The pinned Bun + fap-drivers the macOS and Linux apps bundle (nothing on Windows).
+run("bun", ["scripts/fetch-fap.mjs", "--from-env", "--prune"]);
+
 // The FerryxMic virtual microphone driver: staged only from a verified signed package, otherwise
 // the payload is emptied and the bundle carries no driver (never an unsigned one).
 run("bun", ["scripts/drivers/stage-mic-drivers.mjs"]);

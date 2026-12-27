@@ -1,10 +1,10 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_lib::paired_host::attach::attach_relay_session;
 use ferryx_lib::remote::attach_crypto::WebSocketByteStream;
-use ferryx_lib::remote::relay_server::{relay_router, RelayState};
 use ferryx_lib::remote::session_transport::{establish_session, SessionTransport};
+use ferryx_relay::relay_server::{relay_router, RelayState};
 use std::time::Duration;
 use tokio::time::timeout;
 

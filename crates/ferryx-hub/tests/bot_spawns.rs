@@ -71,7 +71,8 @@ fn bare_spawns(text: &str) -> Vec<(usize, String)> {
                 && !argument.starts_with(')')
                 && !line.starts_with("//");
             let carries = before.ends_with("running_bot::")
-                || argument.starts_with("crate::running_bot::carry");
+                || argument.starts_with("crate::running_bot::carry")
+                || argument.starts_with("ferryx_hub_core::running_bot::carry");
             if starts_work && !carries {
                 let number = text[..at].matches('\n').count() + 1;
                 found.push((number, line.to_owned()));
@@ -94,24 +95,44 @@ fn walk(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn every_spawn_of_the_hub_keeps_its_bot() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    walk(&root, &mut files);
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut roots = Vec::new();
+    for entry in std::fs::read_dir(crates_dir).unwrap() {
+        let dir = entry.unwrap().path();
+        let Some(fname) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname == "ferryx-hub"
+            || (fname.starts_with("ferryx-hub-")
+                && fname != "ferryx-hub-proto"
+                && fname != "ferryx-hub-runtime")
+        {
+            let src = dir.join("src");
+            if src.is_dir() {
+                roots.push(src);
+            }
+        }
+    }
+    roots.sort();
     let mut bare = Vec::new();
     let mut used = vec![false; EXCEPTIONS.len()];
-    for path in files {
-        let name = path.strip_prefix(&root).unwrap().to_string_lossy();
-        let name = name.replace('\\', "/");
-        if is_test_file(&name) {
-            continue;
-        }
-        for (number, line) in bare_spawns(&std::fs::read_to_string(&path).unwrap()) {
-            let exception = EXCEPTIONS
-                .iter()
-                .position(|(file, text, _)| *file == name && line.contains(text));
-            match exception {
-                Some(index) => used[index] = true,
-                None => bare.push(format!("{name}:{number}: {line}")),
+    for root in &roots {
+        let mut files = Vec::new();
+        walk(root, &mut files);
+        for path in files {
+            let name = path.strip_prefix(root).unwrap().to_string_lossy();
+            let name = name.replace('\\', "/");
+            if is_test_file(&name) {
+                continue;
+            }
+            for (number, line) in bare_spawns(&std::fs::read_to_string(&path).unwrap()) {
+                let exception = EXCEPTIONS
+                    .iter()
+                    .position(|(file, text, _)| *file == name && line.contains(text));
+                match exception {
+                    Some(index) => used[index] = true,
+                    None => bare.push(format!("{name}:{number}: {line}")),
+                }
             }
         }
     }

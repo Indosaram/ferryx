@@ -7,9 +7,7 @@ import { SetupChecklist } from "./SetupChecklist";
 afterEach(cleanup);
 
 const base = {
-  engineEnabled: true,
-  engineInstalled: true,
-  engineState: "ready",
+  core: { harness: "codex", available: true },
   owner: { supervisorId: "sup-1", ownerPrincipal: "slack:T1:U1" },
   projects: 2,
   intake: { unifiedOpen: true, legacy: "stopped", origin: "cutover", legacyHistory: true },
@@ -24,27 +22,27 @@ describe("SetupChecklist", () => {
     const list = screen.getByRole("list", { name: "Supervisor setup steps" });
     const items = within(list).getAllByRole("listitem");
     expect(items.map((item) => item.getAttribute("data-state"))).toEqual(Array(7).fill("done"));
-    expect(items[0]).toHaveTextContent("Done:Engine onOn");
+    expect(items[0]).toHaveTextContent("Done:Supervisor corecodex");
     expect(screen.getByTestId("setup-checklist-owner-detail")).toHaveTextContent("slack:T1:U1");
     expect(screen.getByTestId("setup-checklist-memory-detail")).toHaveTextContent("3 sessions, 12 notes");
   });
 
   it("spins only on the stage in progress and marks a fault as blocked", () => {
     const { rerender, container } = render(
-      <SetupChecklist status={normalizeSetupStatus({ ...base, engineState: "starting", nextAction: "wait_engine" })!} />,
+      <SetupChecklist status={normalizeSetupStatus({ ...base, core: { available: false }, nextAction: "wait_core" })!} />,
     );
     expect(container.querySelectorAll(".animate-spin")).toHaveLength(1);
-    expect(screen.getByTestId("setup-checklist-engine_ready")).toHaveAttribute("data-state", "active");
+    expect(screen.getByTestId("setup-checklist-core")).toHaveAttribute("data-state", "active");
 
     rerender(
       <SetupChecklist
-        status={normalizeSetupStatus({ ...base, engineState: "degraded", engineFault: { code: "MHC_X", message: "m" }, nextAction: "fix_engine" })!}
+        status={normalizeSetupStatus({ ...base, supervisorHealthy: false, fault: { code: "MHC_X", message: "m" }, nextAction: "none" })!}
       />,
     );
     expect(container.querySelectorAll(".animate-spin")).toHaveLength(0);
-    expect(screen.getByTestId("setup-checklist-engine_ready")).toHaveAttribute("data-state", "blocked");
-    expect(screen.getByTestId("setup-checklist-engine_ready")).toHaveTextContent("Needs attention:");
-    expect(screen.getByTestId("setup-checklist-engine_ready-detail")).toHaveTextContent("MHC_X");
+    expect(screen.getByTestId("setup-checklist-core")).toHaveAttribute("data-state", "blocked");
+    expect(screen.getByTestId("setup-checklist-core")).toHaveTextContent("Needs attention:");
+    expect(screen.getByTestId("setup-checklist-core-detail")).toHaveTextContent("MHC_X");
   });
 
   it("puts the adopt action on the earlier-jobs row only while jobs wait", () => {

@@ -1,0 +1,66 @@
+{
+  "kinds": {
+    "mhc": { "core": true },
+    "claude_code": {
+      "aliases": ["claude-code"],
+      "harness": "claude",
+      "byok": { "provider": "anthropic", "envVar": "ANTHROPIC_API_KEY" }
+    },
+    "codex": {
+      "harness": "codex",
+      "byok": { "provider": "openai", "envVar": "OPENAI_API_KEY" }
+    },
+    "opencode": {
+      "aliases": ["open_code"],
+      "harness": "opencode",
+      "presets": { "auto": "read-only" }
+    },
+    "cursor": {
+      "oneShot": {
+        "command": "cursor-agent",
+        "args": ["-p", "--output-format", "text", "{prompt}"],
+        "output": {
+          "format": "stream-json",
+          "flag": "--output-format",
+          "replaces": "text",
+          "after": ["-p", "--print"]
+        }
+      },
+      "byok": { "provider": "cursor", "envVar": "CURSOR_API_KEY" }
+    },
+    "acp": { "oneShot": {} },
+    "custom": { "oneShot": {} }
+  },
+  "unattended": {
+    "claude": { "auto": "auto", "readOnly": "read-only" },
+    "claude-acp": { "reason": "no limit on what it runs without asking has been verified" },
+    "codex": { "reason": "configured MCP tools are not shown to be confined by its read-only mode" },
+    "opencode": { "reason": "no limit on what it runs without asking has been verified" },
+    "agy": { "reason": "no limit on what it runs without asking has been verified" },
+    "agy-acp": { "reason": "no limit on what it runs without asking has been verified" },
+    "fx": { "reason": "no limit on what it runs without asking has been verified" },
+    "omp": { "reason": "no limit on what it runs without asking has been verified" },
+    "omo": { "reason": "no limit on what it runs without asking has been verified" },
+    "omo-compatible": {
+      "auto": "auto",
+      "readOnly": "read-only",
+      "tools": {
+        "flag": "--tools",
+        "names": ["read", "write", "edit", "bash", "eval", "todo", "web_search", "webfetch"]
+      }
+    },
+    "cline": { "reason": "no limit on what it runs without asking has been verified" },
+    "t3code": { "reason": "no limit on what it runs without asking has been verified" }
+  },
+  "presets": {
+    "supervised": "read-only",
+    "plan": "read-only",
+    "auto": "auto",
+    "full_access": "full-access"
+  },
+  "configuredModel": ["codex", "codex-app", "omp"],
+  "unlistedModels": {
+    "claude": ["claude-", "opus", "sonnet", "haiku"],
+    "claude-acp": ["claude-", "opus", "sonnet", "haiku"]
+  }
+}

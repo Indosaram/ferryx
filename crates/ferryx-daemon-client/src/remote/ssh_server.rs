@@ -16,4 +16,4 @@
 
 pub const SSH_CAPABILITY: &str = "ssh_v1";
 
-pub const SSH_TARGET: &str = "/api/v1/tunnel/ssh";
+pub use ferryx_remote_core::gateway_targets::SSH_TARGET;

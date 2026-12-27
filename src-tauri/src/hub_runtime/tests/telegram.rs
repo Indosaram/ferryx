@@ -1,117 +1,5 @@
 use super::*;
 
-/// Telegram starts only with a bot token and the owner's numeric id; without a token it is
-/// off whatever else is set.
-#[test]
-fn the_telegram_connector_starts_only_with_a_token_and_an_owner() {
-    assert_eq!(telegram_owner_to_serve(false, Some("42")), None);
-    assert_eq!(telegram_owner_to_serve(false, None), None);
-    assert_eq!(telegram_owner_to_serve(true, None), None);
-    assert_eq!(telegram_owner_to_serve(true, Some("@owner")), None);
-    assert_eq!(
-        telegram_owner_to_serve(true, Some(" 42 ")).as_deref(),
-        Some("42")
-    );
-}
-
-/// `set-owner` writes the hub env file; the next generation reads it from disk, after the
-/// daemon environment and before the config the daemon opened with.
-#[test]
-fn the_telegram_owner_is_read_fresh_in_the_hub_config_order() {
-    let file = std::collections::BTreeMap::from([(TELEGRAM_OWNER_KEY.to_owned(), "7".to_owned())]);
-    let empty = std::collections::BTreeMap::new();
-    assert_eq!(
-        telegram_owner_now(Some("5".into()), &file, Some("9")).as_deref(),
-        Some("5")
-    );
-    assert_eq!(
-        telegram_owner_now(None, &file, Some("9")).as_deref(),
-        Some("7")
-    );
-    assert_eq!(
-        telegram_owner_now(Some("@me".into()), &empty, Some("9")).as_deref(),
-        Some("9")
-    );
-    assert_eq!(telegram_owner_now(None, &empty, None), None);
-}
-
-/// `hub status` reports Telegram as not configured without a token, and raises no Telegram
-/// problem for it; a configured token is reported only by a build with the connector.
-#[cfg(unix)]
-#[tokio::test]
-async fn hub_status_reports_telegram_unconfigured_without_a_token() {
-    let pool = ferryx_hub::storage::memory().await.unwrap();
-    let config = HubConfig::default();
-    let setup = TelegramSetup {
-        token: false,
-        owner: Some("42".into()),
-    };
-    let live = live_hub(
-        true,
-        &config,
-        ferryx_hub::control::LiveLease::default(),
-        &setup,
-    );
-    assert!(!live.telegram_configured);
-    assert!(live.telegram_owner);
-    let report = ferryx_hub::control::status_report(&pool, &live).await;
-    assert_eq!(report["telegram"]["configured"], false, "{report}");
-    assert_eq!(report["telegram"]["uncertain_outbox"], 0);
-    assert!(
-        !report["problems"]
-            .to_string()
-            .to_lowercase()
-            .contains("telegram"),
-        "{report}"
-    );
-    let with_token = live_hub(
-        true,
-        &HubConfig::default(),
-        ferryx_hub::control::LiveLease::default(),
-        &TelegramSetup {
-            token: true,
-            owner: None,
-        },
-    );
-    assert_eq!(
-        with_token.telegram_configured,
-        cfg!(feature = "hub-telegram")
-    );
-    assert!(!with_token.telegram_owner);
-    assert_eq!(
-        with_token.telegram.is_some(),
-        cfg!(feature = "hub-telegram")
-    );
-}
-
-/// The app's snapshot carries no Telegram object without a token; with one it shows the
-/// connector state and the held-row count (counted by the hub crate's tests).
-#[tokio::test]
-async fn the_snapshot_shows_telegram_only_when_a_token_is_set() {
-    let pool = ferryx_hub::storage::memory().await.unwrap();
-    let off = TelegramSetup {
-        token: false,
-        owner: Some("42".into()),
-    };
-    assert!(snapshot_telegram(&pool, &off).await.is_null());
-    let shown = snapshot_telegram(
-        &pool,
-        &TelegramSetup {
-            token: true,
-            owner: None,
-        },
-    )
-    .await;
-    assert_eq!(shown["configured"], true);
-    assert_eq!(shown["owner"], false);
-    assert_eq!(shown["uncertainOutbox"], 0);
-    assert!(
-        shown["running"].is_boolean() && shown["owner"].is_boolean(),
-        "{shown}"
-    );
-    assert!(shown["conflict"].is_null() || shown["conflict"].is_string());
-}
-
 /// `ferryx hub telegram set-token` stores only a bot-token-shaped value, in the private hub
 /// secret file, and never quotes it in an error; `set-owner` takes only a numeric id.
 #[test]
@@ -204,13 +92,13 @@ async fn the_slack_spawn_waits_out_the_takeover_before_connecting() {
         slack_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::Instant::now()
     });
-    let discord_task = spawn_discord_gateway(async move {
+    let discord_task = spawn_after_takeover(async move {
         discord_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::Instant::now()
     });
     let telegram = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let telegram_flag = Arc::clone(&telegram);
-    let telegram_task = spawn_telegram_poller(async move {
+    let telegram_task = spawn_after_takeover(async move {
         telegram_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::Instant::now()
     });
@@ -278,39 +166,46 @@ async fn one_telegram_poller_runs_per_generation_and_none_without_a_token() {
     let pool = ferryx_hub::storage::connect(&dir.path().join("hub.db"))
         .await
         .unwrap();
-    let (launch, _) = test_launch(pool, HubConfig::default(), &CountingEffects::new());
-    let no_token = TelegramSetup {
-        token: false,
-        owner: Some("4242".into()),
+    use ferryx_hub::chat::adapter::ChannelAdapter;
+    let owned = HubConfig {
+        messengers: ferryx_hub::config::messenger_settings([("ownerTelegramId", "4242")]),
+        ..HubConfig::default()
     };
+    let (launch, _) = test_launch(pool.clone(), owned, &CountingEffects::new());
+    let adapter = ferryx_hub::chat::telegram::TelegramAdapter;
     assert!(
-        telegram_connector(&launch, &no_token).is_none(),
+        adapter.connect(&listen_context(&launch)).await.is_none(),
         "no token, no poller"
     );
-    let no_owner = TelegramSetup {
-        token: true,
-        owner: None,
-    };
+    let (ownerless, _) = test_launch(pool, HubConfig::default(), &CountingEffects::new());
+    let context = listen_context(&ownerless);
     assert!(
-        telegram_connector(&launch, &no_owner).is_none(),
+        ferryx_hub::chat::telegram::with_test_api(
+            base.clone(),
+            TOKEN.to_owned(),
+            adapter.connect(&context),
+        )
+        .await
+        .is_none(),
         "no owner, no poller"
     );
 
-    let setup = TelegramSetup {
-        token: true,
-        owner: Some("4242".into()),
-    };
+    let context = listen_context(&launch);
     for generation in 1..=2 {
-        let telegram =
-            telegram_connector(&launch, &setup).expect("a token and an owner start Telegram");
-        let poller = spawn_telegram_poller(ferryx_hub::chat::telegram::with_test_api(
+        let mut listener = ferryx_hub::chat::telegram::with_test_api(
             base.clone(),
             TOKEN.to_owned(),
-            telegram.serve(),
+            adapter.connect(&context),
+        )
+        .await
+        .expect("a token and an owner start Telegram");
+        let poller = spawn_after_takeover(ferryx_hub::chat::telegram::with_test_api(
+            base.clone(),
+            TOKEN.to_owned(),
+            (listener.run)(),
         ));
         let running = Generation {
             tasks: vec![poller],
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         };

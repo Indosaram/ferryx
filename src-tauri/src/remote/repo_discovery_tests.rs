@@ -281,11 +281,11 @@ fn query_accepts_only_path_depth_and_include_hidden() {
 
 #[tokio::test]
 async fn relay_refuses_plaintext_discovery_requests_with_e2e_required() {
-    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let state = ferryx_relay::relay_server::RelayState::new(vec![]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+        let _ = axum::serve(listener, ferryx_relay::relay_server::relay_router(state)).await;
     });
     let response = reqwest::Client::builder()
         .no_proxy()

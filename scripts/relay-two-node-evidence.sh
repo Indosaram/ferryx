@@ -6,7 +6,7 @@
 #
 # Run it in the checkout under test, on a macOS or Linux build host where no Ferryx daemon runs.
 # EVIDENCE_DIR must be new. It defaults to .omo/evidence/relay-scale-out/task-11 and gets
-#   e2e-1.log e2e-2.log e2e-3.log base-build.log matrix.log
+#   relay-build.log e2e-1.log e2e-2.log e2e-3.log base-build.log matrix.log
 #       raw output, with the command, the revision, the host and the exit code
 #   node-kill.json suspension.json revocation.json
 #       the times that the last run of relay_two_node measured
@@ -48,11 +48,24 @@ logged() {
 suite() {
   local log=$1 target=$2
   logged "$log" cargo test --manifest-path src-tauri/Cargo.toml --no-default-features \
-    --features server --test "$target" -- --test-threads=1 || return 1
+    --test "$target" -- --test-threads=1 || return 1
   grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$out/$log" || {
     echo "$log: no test ran, or one was ignored" >&2
     return 1
   }
+}
+
+# Builds the standalone ferryx-relay binary and exports FERRYX_RELAY_BIN for the suites.
+build_relay() {
+  logged relay-build.log cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay || return 1
+  local target_dir=${CARGO_TARGET_DIR:-$root/crates/ferryx-relay/target}
+  case "$target_dir" in
+    /*) ;;
+    *) target_dir=$root/$target_dir ;;
+  esac
+  FERRYX_RELAY_BIN="$target_dir/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}debug/ferryx-relay"
+  export FERRYX_RELAY_BIN
+  [ -x "$FERRYX_RELAY_BIN" ]
 }
 
 # Builds the base revision's programs in a worktree of their own and sets FERRYX_BASE_BIN_DIR.
@@ -72,13 +85,17 @@ trap 'git worktree remove --force "$base" 2>/dev/null || true; git worktree prun
 [ -d ui/node_modules ] || bun install --cwd ui --frozen-lockfile
 
 failed=()
-for run in 1 2 3; do
-  suite "e2e-$run.log" relay_two_node || failed+=("e2e-$run")
-done
-if build_base; then
-  suite matrix.log relay_mixed_versions || failed+=("matrix")
+if build_relay; then
+  for run in 1 2 3; do
+    suite "e2e-$run.log" relay_two_node || failed+=("e2e-$run")
+  done
+  if build_base; then
+    suite matrix.log relay_mixed_versions || failed+=("matrix")
+  else
+    failed+=("base-build")
+  fi
 else
-  failed+=("base-build")
+  failed+=("relay-build")
 fi
 
 if [ ${#failed[@]} -gt 0 ]; then

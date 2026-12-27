@@ -3,19 +3,18 @@
 //! Real `ferryx` daemons, `ferryx-cli` and `ferryx-relay` on loopback, every combination of the
 //! base and current builds of client, host and relay, with faults injected by TCP proxies in
 //! front of the relay. Build the base set from the base revision in its own worktree as a debug
-//! build (release daemons refuse a plain-HTTP relay), then:
+//! build (release daemons refuse a plain-HTTP relay), build the current `ferryx-relay` binary
+//! (`cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay`), then:
 //!
-//! FERRYX_BASE_BIN_DIR=<base target>/debug cargo test --manifest-path src-tauri/Cargo.toml \
-//!   --features server --test relay_resume_matrix -- --ignored --nocapture
+//! FERRYX_RELAY_BIN=<target>/debug/ferryx-relay FERRYX_BASE_BIN_DIR=<base target>/debug \
+//!   cargo test --manifest-path src-tauri/Cargo.toml --test relay_resume_matrix -- --ignored --nocapture
 //!
-//! `detached_streams_are_held_until_their_limit_and_then_freed` needs no base set; run it alone
-//! by giving its name as the test filter.
+//! `detached_streams_are_held_until_their_limit_and_then_freed` needs no base set (only
+//! `FERRYX_RELAY_BIN`); run it alone by giving its name as the test filter.
 //!
 //! Host daemons of the base set are normal builds and listen on the fixed gateway port, so no other
 //! Ferryx daemon may run beside `connections_resume_across_versions_and_faults`. Current daemons are
 //! built with the crate's test features and take any free port.
-
-#![cfg(unix)]
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt as _;
@@ -34,8 +33,8 @@ use ferryx_lib::remote::machine_protocol::{CreateSessionRequest, RegisterRequest
 use ferryx_lib::remote::state::{RemoteGatewayConfig, RemoteNetworkMode, REMOTE_GATEWAY_PORT};
 use ferryx_lib::terminal::paired_daemon::Descriptor;
 
-#[path = "support/account_grant.rs"]
-mod account_grant;
+#[allow(unused_imports)]
+use crate::support::account_grant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -104,13 +103,26 @@ struct Set {
 
 impl Set {
     fn current() -> Self {
-        // `option_env!` keeps a plain `cargo test`, which builds no relay, compiling.
-        let built =
-            |path: Option<&str>| PathBuf::from(path.expect("run this test with --features server"));
+        let built = |name: &str, path: Option<&str>| {
+            PathBuf::from(path.unwrap_or_else(|| {
+                panic!("CARGO_BIN_EXE_{name} is unset; build this test with the `{name}` binary")
+            }))
+        };
+        let relay = PathBuf::from(std::env::var_os("FERRYX_RELAY_BIN").unwrap_or_else(|| {
+            panic!(
+                "FERRYX_RELAY_BIN must be set to the path of a built ferryx-relay binary \
+                 (build with `cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay`)"
+            )
+        }));
+        assert!(
+            relay.is_file(),
+            "FERRYX_RELAY_BIN does not point to an existing file: {}",
+            relay.display()
+        );
         Self {
-            daemon: built(option_env!("CARGO_BIN_EXE_ferryx")),
-            cli: built(option_env!("CARGO_BIN_EXE_ferryx-cli")),
-            relay: built(option_env!("CARGO_BIN_EXE_ferryx-relay")),
+            daemon: built("ferryx", option_env!("CARGO_BIN_EXE_ferryx")),
+            cli: built("ferryx-cli", option_env!("CARGO_BIN_EXE_ferryx-cli")),
+            relay,
         }
     }
 

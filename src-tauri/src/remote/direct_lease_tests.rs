@@ -7,6 +7,7 @@ use crate::remote::direct_lease::{
     spawn_lease_cancellation_watch, unix_now_secs, HostLeaseContext, HostLeaseState,
     HostLeaseWiring, LeaseAttempt,
 };
+use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 
 #[test]

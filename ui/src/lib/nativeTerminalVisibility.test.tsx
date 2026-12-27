@@ -22,6 +22,7 @@ import {
   useNativeSurfaceUnobstructed,
   useNativeTerminalVisibility,
   useNativeTerminalVisibilityState,
+  useTerminalToastInset,
 } from "./nativeTerminalVisibility";
 
 /**
@@ -797,6 +798,39 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
     expect(mainHook.result.current).toBe(true);
     expect(splitHook.result.current).toBe(true);
     expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+  });
+
+  it.each([
+    { platform: "non-Mac", mac: false, overlapping: "0px 0px 108px 0px" },
+    { platform: "Mac", mac: true, overlapping: "0px" },
+  ])("moves only the terminal under a short-lived toast off it ($platform)", async ({ mac, overlapping }) => {
+    vi.mocked(isMacShortcutPlatform).mockReturnValue(mac);
+    const underToast = document.createElement("div");
+    underToast.getBoundingClientRect = () => rect(700, 400, 500, 400);
+    const besideToast = document.createElement("div");
+    besideToast.getBoundingClientRect = () => rect(0, 0, 500, 800);
+    const underRef = { current: underToast };
+    const besideRef = { current: besideToast };
+    const toaster = document.createElement("div");
+    toaster.className = "ferryx-toaster";
+    const toastEl = document.createElement("li");
+    toastEl.setAttribute("data-sonner-toast", "");
+    toastEl.getBoundingClientRect = () => rect(840, 700, 340, 72);
+    toaster.append(toastEl);
+    document.body.append(underToast, besideToast);
+    const under = renderHook(() => useTerminalToastInset(underRef));
+    const beside = renderHook(() => useTerminalToastInset(besideRef));
+
+    await act(async () => {
+      document.body.append(toaster);
+    });
+    expect(under.result.current).toBe(overlapping);
+    expect(beside.result.current).toBe("0px");
+
+    await act(async () => {
+      toastEl.remove();
+    });
+    expect(under.result.current).toBe("0px");
   });
 
   it("masks only browser surfaces overlapped by a visible toast without yielding terminals", async () => {

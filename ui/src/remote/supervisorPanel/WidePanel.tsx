@@ -13,6 +13,7 @@ import { HandlingFeedCard, PausedNotice, SessionFeedCard, UnsupervisedNotice } f
 import { FeedbackLine, useSupervisorControls } from "../../components/supervisorPanel/controls";
 import { SUPERVISOR_COPY, undoneNotice } from "../../components/supervisorPanel/copy";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
+import { OrchestrationPanel } from "../../components/supervisorPanel/OrchestrationPanel";
 import { logLine, PanelSurface } from "../../components/supervisorPanel/PanelSurface";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
@@ -23,6 +24,8 @@ import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
+import type { HubMessenger } from "../../lib/supervisorModel";
+import type { UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
 import { panelErrorText } from "./PhoneSupervisorHome";
@@ -39,6 +42,12 @@ export type WidePanelProps = {
   readonly switcher?: ReactNode;
   /** Supervisor lease cards (standby computers, lease warnings), shown above the panel. */
   readonly lease?: ReactNode;
+  /** The shown host's client for parts and limits; omitted while it cannot be reached. */
+  readonly orchestration?: {
+    readonly client: UnifiedSupervisorClient;
+    readonly changed: unknown;
+    readonly messengers?: readonly HubMessenger[];
+  } | null;
   /** Supervisor chat on the account's machines; omitted, no chat panel. */
   readonly chat?: PhoneChatInputs | null;
   /** A chat deep link's thread, opened in the chat panel. */
@@ -53,6 +62,7 @@ export function WidePanel({
   transcript,
   switcher,
   lease,
+  orchestration,
   chat,
   chatThreadId,
 }: WidePanelProps) {
@@ -67,6 +77,7 @@ export function WidePanel({
   }, [moodBotId, view?.decisions.length, view?.handling.length]);
   const { feedback, pausing, togglePause } = useSupervisorControls(actions, view?.paused ?? false);
   const useChat = Boolean(state.kind === "ready" && chat && view && !state.snapshot.setupRequired);
+  const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} messengers={orchestration.messengers} /> : null;
 
   let body: ReactNode;
   if (state.kind !== "ready") {
@@ -135,6 +146,7 @@ export function WidePanel({
     const rulesOnCount = activeRuleCount(state.snapshot.rules);
     const wideActivityContent = (
       <>
+        {parts}
         <ActionLog
           entries={view.log.all.map((entry) => logLine(entry, now))}
           onUndo={undo}
@@ -181,13 +193,16 @@ export function WidePanel({
     );
   } else {
     body = (
-      <PanelSurface
-        snapshot={state.snapshot}
-        actions={actions}
-        nowMs={now}
-        computerLabel={computerLabel}
-        transcript={transcript}
-      />
+      <>
+        <PanelSurface
+          snapshot={state.snapshot}
+          actions={actions}
+          nowMs={now}
+          computerLabel={computerLabel}
+          transcript={transcript}
+        />
+        {state.snapshot.setupRequired ? null : parts}
+      </>
     );
   }
 

@@ -2,11 +2,10 @@
 //
 // Machine API traffic crosses the relay only end to end encrypted.
 // All peers use loopback sockets, synthetic identities/capabilities and temporary stores.
-#[path = "support/e2e_device.rs"]
-mod e2e_device;
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
-
+#[allow(unused_imports)]
+use crate::support::e2e_device;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use axum::{http::StatusCode, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use e2e_device::PairedDevice;
@@ -16,9 +15,9 @@ use ferryx_lib::remote::{
     attach_client::load_or_generate_client_attach_identity,
     auth::{sign_control_challenge, MachineIdentity},
     protocol::{ControlAuth, ControlAuthResponse, ControlChallenge},
-    relay_server::{relay_router, RelayState},
     session_transport::{establish_session, proxy_secure_to_gateway, SessionTransport},
 };
+use ferryx_relay::relay_server::{relay_router, RelayState};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use std::future::IntoFuture;
 use std::{net::SocketAddr, time::Duration};

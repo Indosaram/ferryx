@@ -1,13 +1,12 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
+#[allow(unused_imports)]
+use crate::support::private_supervisor as supervisor;
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-#[path = "support/private_supervisor.rs"]
-mod supervisor;
-
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -288,7 +287,10 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
             backend.close_session(&id).await.unwrap();
         }
         if let Some(services) = state.machine_services.as_ref() {
-            services.sessions.wait_machine_lifecycle(&id).await.unwrap();
+            ferryx_lib::daemon::session_service::daemon_sessions(services.sessions.as_ref())
+                .wait_machine_lifecycle(&id)
+                .await
+                .unwrap();
         }
         if let Some(pty) = pty {
             assert!(pty.is_reaped());

@@ -2,8 +2,8 @@
 //! (scripts/install.sh) runs the downloaded binary to prove it executes, and wrappers check the
 //! version. Both must exit 0, and the help text must list `up`, the command the installer runs.
 
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::process::Command;
 
 fn run(arg: &str) -> std::process::Output {
@@ -181,6 +181,7 @@ fn vault_mcp_stdio_answers_initialize_and_tools_list_with_pure_json() {
             "http_request",
             "lease_status",
             "list_items",
+            "need_secret",
             "request_access",
             "revoke_my_leases",
         ]

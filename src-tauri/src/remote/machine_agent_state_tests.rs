@@ -67,7 +67,7 @@ impl Fixture {
         let mut tasks = tokio::task::JoinSet::new();
         let relay_path = root.join("relay-keys.json");
         let relay = ferryx_foundation::blocking::run_blocking(move || {
-            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path).map_err(
+            ferryx_relay::relay_server::RelayState::new_with_key_store(vec![], relay_path).map_err(
                 |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
             )
         })
@@ -78,7 +78,7 @@ impl Fixture {
         tasks.spawn(async move {
             axum::serve(
                 relay_listener,
-                crate::remote::relay_server::relay_router(relay)
+                ferryx_relay::relay_server::relay_router(relay)
                     .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await
@@ -1395,7 +1395,15 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
             target: session.target.clone(), after_sequence: None,
         };
         let terminal = desktop.owner.terminal_service();
-        let sessions = &desktop.state.machine_services.as_ref().unwrap().sessions;
+        let sessions = crate::daemon::session_service::daemon_sessions(
+            desktop
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        );
         let mut proxy = Proxy::new(descriptor.clone(), terminal.output_hub().clone()).unwrap();
         let id = proxy.id().to_owned();
         assert_eq!(terminal.paired().install(proxy).unwrap(), id);

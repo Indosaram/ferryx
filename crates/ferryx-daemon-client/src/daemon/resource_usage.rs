@@ -129,3 +129,153 @@ pub struct HostResourceSnapshot {
     /// of rendering a missing number as zero. Empty when every field above is populated.
     pub unavailable: Vec<String>,
 }
+
+/// Maximum number of host-wide processes returned in one snapshot.
+pub const MAX_REPORTED_PROCESSES: usize = 1000;
+
+/// Strips control and bidirectional override characters and trims whitespace.
+fn strip_control_and_bidi(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Sanitizes a host name without applying process-path or shell-wrapper stripping rules.
+pub fn sanitize_host_name(raw: &str) -> String {
+    strip_control_and_bidi(raw)
+}
+
+/// Sorts `processes` by resident memory descending, then CPU descending, then PID ascending,
+/// and caps the slice at `max_rows` while reserving room for active CPU consumers (>= 0.5%) and
+/// Ferryx session processes so runaway low-RSS workers are not hidden on >1,000-process hosts.
+pub fn truncate_process_list(processes: &mut Vec<ProcessResourceInfo>, max_rows: usize) -> bool {
+    let cmp_rows = |left: &ProcessResourceInfo, right: &ProcessResourceInfo| {
+        right
+            .resident_bytes
+            .cmp(&left.resident_bytes)
+            .then_with(|| {
+                let r_cpu = right.cpu_percent.unwrap_or(-1.0);
+                let l_cpu = left.cpu_percent.unwrap_or(-1.0);
+                r_cpu.total_cmp(&l_cpu)
+            })
+            .then_with(|| left.pid.cmp(&right.pid))
+    };
+    processes.sort_by(cmp_rows);
+    if processes.len() <= max_rows {
+        return false;
+    }
+    let is_priority = |p: &ProcessResourceInfo| {
+        p.session_id.is_some() || p.cpu_percent.is_some_and(|cpu| cpu >= 0.5)
+    };
+    let tail = processes.split_off(max_rows);
+    let mut promoted: Vec<ProcessResourceInfo> =
+        tail.into_iter().filter(|p| is_priority(p)).collect();
+    if !promoted.is_empty() {
+        promoted.sort_by(|left, right| {
+            let r_cpu = right.cpu_percent.unwrap_or(-1.0);
+            let l_cpu = left.cpu_percent.unwrap_or(-1.0);
+            right
+                .session_id
+                .is_some()
+                .cmp(&left.session_id.is_some())
+                .then_with(|| r_cpu.total_cmp(&l_cpu))
+                .then_with(|| left.pid.cmp(&right.pid))
+        });
+        let reserve = (max_rows / 4).max(1);
+        promoted.truncate(reserve);
+        // Replace the lowest-RSS non-priority entries at the end of `processes`.
+        let mut replace_idx = processes.len();
+        for candidate in promoted {
+            while replace_idx > 0 && is_priority(&processes[replace_idx - 1]) {
+                replace_idx -= 1;
+            }
+            if replace_idx == 0 {
+                break;
+            }
+            replace_idx -= 1;
+            processes[replace_idx] = candidate;
+        }
+        processes.sort_by(cmp_rows);
+    }
+    true
+}
+
+const MAX_PROCESS_NAME_CHARS: usize = 128;
+
+/// Strips control/bidi characters and any leading filesystem path from a process name, keeping
+/// non-path slashes such as Linux kernel thread names (`kworker/0:1`).
+pub fn sanitize_process_name(raw: &str) -> String {
+    let trimmed = strip_control_and_bidi(raw);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Login shells sometimes appear as `-/bin/zsh`.
+    let candidate = trimmed
+        .strip_prefix('-')
+        .filter(|rest| looks_like_path(rest))
+        .unwrap_or(&trimmed);
+    let base = if looks_like_path(candidate) {
+        candidate
+            .rsplit(['/', '\\'])
+            .find(|segment| !segment.is_empty())
+            .unwrap_or(candidate)
+    } else {
+        candidate
+    };
+    let base = base.trim();
+    let cleaned = if is_shell_wrapper(base) {
+        base.trim_start_matches('-')
+    } else {
+        base
+    };
+    cleaned.chars().take(MAX_PROCESS_NAME_CHARS).collect()
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.starts_with('/')
+        || value.starts_with("~/")
+        || value.starts_with('\\')
+        || value.contains('\\')
+        || (value.len() >= 3
+            && value.as_bytes()[0].is_ascii_alphabetic()
+            && value.as_bytes()[1] == b':'
+            && matches!(value.as_bytes()[2], b'\\' | b'/'))
+}
+
+pub fn is_shell_wrapper(name: &str) -> bool {
+    let base = name.trim().trim_start_matches('-').to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "pwsh.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "cmd"
+            | "cmd.exe"
+            | "login"
+            | "su"
+            | "sudo"
+            | "env"
+            | "script"
+            | "conhost.exe"
+            | "openconsole.exe"
+    )
+}

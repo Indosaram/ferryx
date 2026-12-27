@@ -75,7 +75,7 @@ fn confirm(home: &Path, bot: &SupervisorId, token: &str) {
     let claims = Claims {
         unchecked: false,
         tokens: vec![Claim::new(
-            chat_gate::SLACK,
+            ferryx_hub::chat::slack::PLATFORM,
             ferryx_hub::usage::sha256_hex(token),
         )],
     };
@@ -107,84 +107,87 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(async {
-        let pool = ferryx_hub::storage::memory().await.unwrap();
-        let context = McpContext {
-            runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
-            control: Arc::new(RecordingControl::default()),
-            launcher: Arc::new(FixedLauncher::new("pane")),
-            pool: pool.clone(),
-            meta_session_id: "meta".into(),
-            tracker_token: "t".into(),
-            owner_route: None,
-            cron_deliver: None,
-        };
-        let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "cron");
-
-        // Unconfirmed: the reply stays queued and `ferryx-cli mcp` posts nothing.
-        assert!(ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").is_none());
-        let queued = reply::queue_and_post(&pool, &session, "stored").await;
-        assert!(queued.unwrap().is_none());
-        mcp_reply(&context, "task:first", "from mcp").await;
-        reply::flush_pending(&pool).await.unwrap();
-        assert_eq!(posts.load(Ordering::SeqCst), 0);
-        assert!(!reply::pending(&pool).await.unwrap().is_empty());
-
-        // Confirmed: the queued rows go out and the next one posts at once.
-        confirm(&home, &work, "xoxb-work");
-        reply::flush_pending(&pool).await.unwrap();
-        assert!(reply::pending(&pool).await.unwrap().is_empty());
-        let flushed = posts.load(Ordering::SeqCst);
-        assert!(flushed > 0);
-        mcp_reply(&context, "task:second", "after confirmation").await;
-        assert!(posts.load(Ordering::SeqCst) > flushed);
-
-        // After a bot switch the other bot's claims file decides.
-        ferryx_hub::hub_env::set_active_bot(lab.clone());
-        assert!(ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").is_none());
-        confirm(&home, &lab, "xoxb-lab");
-        assert_eq!(
-            ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").as_deref(),
-            Some("xoxb-lab")
-        );
-
-        // Both Discord names set to different values: one token under either name, and only its
-        // confirmation counts.
-        let lab_home = supervisor_home_in(&home, &lab);
-        std::fs::write(
-            lab_home.join("env"),
-            "DISCORD_TOKEN=discord-second\nDISCORD_BOT_TOKEN=discord-first\n",
-        )
-        .unwrap();
-        let read = |token: &str| {
-            let sha = ferryx_hub::usage::sha256_hex(token);
-            let claims = Claims {
-                unchecked: false,
-                tokens: vec![Claim::new(chat_gate::DISCORD, sha)],
+    runtime.block_on(ferryx_hub::locale::scope(
+        ferryx_hub::locale::OwnerLocale::english_utc(),
+        async {
+            let pool = ferryx_hub::storage::memory().await.unwrap();
+            let context = McpContext {
+                runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
+                control: Arc::new(RecordingControl::default()),
+                launcher: Arc::new(FixedLauncher::new("pane")),
+                pool: pool.clone(),
+                meta_session_id: "meta".into(),
+                tracker_token: "t".into(),
+                owner_route: None,
+                cron_deliver: None,
             };
-            chat_gate::store_claims(&lab_home, &claims).unwrap();
-            ["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"]
-                .map(|name| ferryx_hub::config::usable_secret_for(name, &lab))
-        };
-        assert_eq!(read("discord-second"), [None, None]);
-        let first = Some("discord-first".to_owned());
-        assert_eq!(read("discord-first"), [first.clone(), first]);
+            let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "cron");
 
-        // A token lent to the task is read for a bot other than default too.
-        std::fs::remove_file(lab_home.join("secrets/slack-bot-token")).unwrap();
-        let lent = std::collections::BTreeMap::from([(
-            "SLACK_BOT_TOKEN".to_owned(),
-            "xoxb-lent".to_owned(),
-        )]);
-        let read = || ferryx_hub::config::configured_secret_for("SLACK_BOT_TOKEN", &lab);
-        assert_eq!(read(), None);
-        assert_eq!(
-            ferryx_hub::hub_env::with_fallback(lent, async { read() })
-                .await
-                .as_deref(),
-            Some("xoxb-lent")
-        );
-    });
+            // Unconfirmed: the reply stays queued and `ferryx-cli mcp` posts nothing.
+            assert!(ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").is_none());
+            let queued = reply::queue_and_post(&pool, &session, "stored").await;
+            assert!(queued.unwrap().is_none());
+            mcp_reply(&context, "task:first", "from mcp").await;
+            reply::flush_pending(&pool).await.unwrap();
+            assert_eq!(posts.load(Ordering::SeqCst), 0);
+            assert!(!reply::pending(&pool).await.unwrap().is_empty());
+
+            // Confirmed: the queued rows go out and the next one posts at once.
+            confirm(&home, &work, "xoxb-work");
+            reply::flush_pending(&pool).await.unwrap();
+            assert!(reply::pending(&pool).await.unwrap().is_empty());
+            let flushed = posts.load(Ordering::SeqCst);
+            assert!(flushed > 0);
+            mcp_reply(&context, "task:second", "after confirmation").await;
+            assert!(posts.load(Ordering::SeqCst) > flushed);
+
+            // After a bot switch the other bot's claims file decides.
+            ferryx_hub::hub_env::set_active_bot(lab.clone());
+            assert!(ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").is_none());
+            confirm(&home, &lab, "xoxb-lab");
+            assert_eq!(
+                ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").as_deref(),
+                Some("xoxb-lab")
+            );
+
+            // Both Discord names set to different values: one token under either name, and only its
+            // confirmation counts.
+            let lab_home = supervisor_home_in(&home, &lab);
+            std::fs::write(
+                lab_home.join("env"),
+                "DISCORD_TOKEN=discord-second\nDISCORD_BOT_TOKEN=discord-first\n",
+            )
+            .unwrap();
+            let read = |token: &str| {
+                let sha = ferryx_hub::usage::sha256_hex(token);
+                let claims = Claims {
+                    unchecked: false,
+                    tokens: vec![Claim::new(ferryx_hub::chat::discord::PLATFORM, sha)],
+                };
+                chat_gate::store_claims(&lab_home, &claims).unwrap();
+                ["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"]
+                    .map(|name| ferryx_hub::config::usable_secret_for(name, &lab))
+            };
+            assert_eq!(read("discord-second"), [None, None]);
+            let first = Some("discord-first".to_owned());
+            assert_eq!(read("discord-first"), [first.clone(), first]);
+
+            // A token lent to the task is read for a bot other than default too.
+            std::fs::remove_file(lab_home.join("secrets/slack-bot-token")).unwrap();
+            let lent = std::collections::BTreeMap::from([(
+                "SLACK_BOT_TOKEN".to_owned(),
+                "xoxb-lent".to_owned(),
+            )]);
+            let read = || ferryx_hub::config::configured_secret_for("SLACK_BOT_TOKEN", &lab);
+            assert_eq!(read(), None);
+            assert_eq!(
+                ferryx_hub::hub_env::with_fallback(lent, async { read() })
+                    .await
+                    .as_deref(),
+                Some("xoxb-lent")
+            );
+        },
+    ));
     std::fs::remove_dir_all(&home).unwrap();
 }
 

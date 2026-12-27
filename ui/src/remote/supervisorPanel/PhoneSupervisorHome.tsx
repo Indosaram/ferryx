@@ -1,4 +1,5 @@
 import {
+  Bot,
   ChevronLeft,
   ChevronRight,
   Ellipsis,
@@ -52,9 +53,11 @@ import { buildPrLaneView } from "../../lib/supervisorPanel/prLane";
 import { clockTime } from "../../lib/supervisorPanel/timeFormat";
 import { useSessionTriage, useSnoozeWake, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
+import type { HubMessenger } from "../../lib/supervisorModel";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import { useVoiceConversation } from "../../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { ORCHESTRATION_COPY, OrchestrationPanel } from "../../components/supervisorPanel/OrchestrationPanel";
 import { useFocusedDecision } from "../decisionDeepLink";
 import { HOME_HEADER_ICON, PhoneHomeHeader } from "../home/PhoneHomeHeader";
 import { PullToRefreshIndicator } from "../home/PullToRefreshIndicator";
@@ -104,6 +107,12 @@ export type PhoneSupervisorHomeProps = {
   readonly machineId?: string | null;
   /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
   readonly onSnoozeWake?: () => void;
+  /** The shown host's client for parts and limits; omitted while it cannot be reached. */
+  readonly orchestration?: {
+    readonly client: UnifiedSupervisorClient;
+    readonly changed: unknown;
+    readonly messengers?: readonly HubMessenger[];
+  } | null;
   /** The bot switcher, drawn beside the title. */
   readonly switcher?: ReactNode;
   /** The shown bot and its computer: the screen is remounted when it changes. */
@@ -116,7 +125,7 @@ export type PhoneSupervisorHomeProps = {
   readonly chatThreadId?: string | null;
 };
 
-type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules";
+type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules" | "agents";
 
 /** How many running sessions the home screen previews before "See all". */
 const RUNNING_PREVIEW = 3;
@@ -428,6 +437,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       { label: SUPERVISOR_COPY.doneToday, icon: <History aria-hidden className="size-4" />, onSelect: () => setSubview("activity"), testId: "phone-supervisor-open-activity" },
       { label: `${SUPERVISOR_COPY.rules} (${rulesOnCount} on)`, icon: <Shield aria-hidden className="size-4" />, onSelect: () => setSubview("rules"), testId: "phone-supervisor-open-rules" },
     );
+    if (props.orchestration) {
+      supervisorMenu.push({ label: ORCHESTRATION_COPY.title, icon: <Bot aria-hidden className="size-4" />, onSelect: () => setSubview("agents"), testId: "phone-supervisor-open-agents" });
+    }
     if (messages.length > 0) {
       supervisorMenu.push({ label: SUPERVISOR_COPY.conversation, icon: <MessageSquare aria-hidden className="size-4" />, onSelect: () => setSubview("conversation"), testId: "phone-supervisor-open-conversation" });
     }
@@ -670,6 +682,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               )
             : null}
           {navRow("phone-supervisor-open-rules", <Shield aria-hidden className="size-4" />, SUPERVISOR_COPY.rules, `${rulesOnCount} on`, () => setSubview("rules"), 3)}
+          {props.orchestration
+            ? navRow("phone-supervisor-open-agents", <Bot aria-hidden className="size-4" />, ORCHESTRATION_COPY.title, null, () => setSubview("agents"), 4)
+            : null}
         </nav>
 
         {prView ? <PrSection view={prView} actions={actions} touch /> : null}
@@ -1095,6 +1110,15 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <div data-testid="phone-supervisor-subview" className={cn("flex flex-col gap-3.5", SUBVIEW_ENTER)}>
                 <SubviewHeader title={SUPERVISOR_COPY.conversation} onBack={back} />
                 <TranscriptSection touch hideHeading limit={200} messages={props.transcript.messages} onExport={props.transcript.exportFile} />
+              </div>
+            ) : subview === "agents" ? (
+              <div data-testid="phone-supervisor-subview" className={cn("flex flex-col gap-3.5", SUBVIEW_ENTER)}>
+                <SubviewHeader title={ORCHESTRATION_COPY.title} onBack={back} />
+                {props.orchestration ? (
+                  <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} messengers={props.orchestration.messengers} />
+                ) : (
+                  <p role="status" className="px-1 text-sm text-chat-foreground-secondary">{ORCHESTRATION_COPY.offline}</p>
+                )}
               </div>
             ) : subview === "rules" && snapshot ? (
               <div data-testid="phone-supervisor-subview" className={cn("flex flex-col gap-3.5", SUBVIEW_ENTER)}>

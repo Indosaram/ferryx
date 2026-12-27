@@ -1,0 +1,35 @@
+[package]
+name = "ferryx-hub-voice"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Voice, realtime speech, Discord surface, and Live Voice V2 subsystem for Ferryx hub"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+hub-voice = ["ferryx-hub-core/hub-voice", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ferryx-hub-core = { path = "../ferryx-hub-core" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+futures-util = { version = "0.3", optional = true }
+regex = "1"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", optional = true, features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+url = "2.5.8"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["json", "ws"] }
+ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

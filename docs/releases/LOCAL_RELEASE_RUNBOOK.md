@@ -385,15 +385,41 @@ The matching opt-ins elsewhere: `bun scripts/build-notarized-local.mjs <worktree
 
 The hub prefers a bundled mhc over the installed one, so an offline package never downloads.
 
+### Agent runtime (Bun + fap-drivers): bundled on macOS and Linux
+
+The macOS arm64 and Linux apps ship a pinned Bun (1.5.0 or newer) and
+`sisyphuslabs/fap-drivers` at a pinned commit (`src-tauri/resources/fap/pin.json`), so users
+install nothing. Windows packages ship neither. `scripts/fetch-fap.mjs` verifies the sha256 of
+the source archive, the Bun zip (also against `SHASUMS256.txt`) and Bun's licence; the release
+builds run it themselves, so there is no manual step. The build hosts need access to github.com
+and raw.githubusercontent.com.
+
+Release checks, all of which fail the build:
+
+- macOS: a Developer ID finalize refuses an app without the whole runtime and its licence files,
+  and signs the nested `Resources/fap/<triple>/bun/bun` with
+  `src-tauri/resources/mhc/bun.entitlements.plist` before sealing the app.
+- Linux: `fetch-fap.mjs --verify-linux` checks that the `.deb` lists every file and that the Bun
+  extracted from the AppImage runs and reports the pinned version.
+
+To move a pin, review the upstream changes and licences, then:
+
+```bash
+bun scripts/bump-fap.mjs --bun-tag bun-vX.Y.Z --fap-commit <40-hex sha>
+git add src-tauri/resources/fap/pin.json && git commit -m "chore(fap): bump the agent runtime pin"
+```
+
+A source checkout used with `cargo tauri dev` needs `bun scripts/fetch-fap.mjs` once.
+
 ### Remote desktop: the LGPL FFmpeg payload
 
 The remote desktop engine (`crates/ferryx-rd`, cargo feature `remote-desktop`, part of the
 default features in `src-tauri/Cargo.toml`) links FFmpeg 9 dynamically, so every desktop release
 ships FFmpeg's shared libraries. There is no opt-in: each `build` stage builds FFmpeg from the
 pinned source on its host, links against that prefix (`FFMPEG_DIR`, which overrides the dev SDK
-path in `.cargo/config.toml`), and bundles it. `ferryx-account` and `ferryx-relay` are built with
-`--no-default-features --features server` and link no FFmpeg. `ferryx-cli` links it where an LGPL
-FFmpeg can be built for its target:
+path in `.cargo/config.toml`), and bundles it. `ferryx-account` and `ferryx-relay` are built from
+their standalone crates (`crates/ferryx-account` and `crates/ferryx-relay`) and link no FFmpeg.
+`ferryx-cli` links it where an LGPL FFmpeg can be built for its target:
 
 | `ferryx-cli` asset | `remote-desktop` | Why |
 | --- | --- | --- |
@@ -1414,22 +1440,19 @@ operation succeeded.
 ## Production relay build
 
 The production relay (`relay.ferryx.dev`) runs the standalone `ferryx-relay` binary. Build it with
-the release profile:
+the release profile from the repository root:
 
 ```bash
-cd src-tauri && cargo build --release --no-default-features --features server --bin ferryx-relay
-# output: $CARGO_TARGET_DIR/release/ferryx-relay (default src-tauri/target/release/ferryx-relay)
+cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay
+# output: $CARGO_TARGET_DIR/release/ferryx-relay (default crates/ferryx-relay/target/release/ferryx-relay)
 ```
 
-`--no-default-features` leaves out the desktop GUI and remote desktop stacks (WebKitGTK, FFmpeg,
-PipeWire), which the relay never uses.
+`crates/ferryx-relay` is a standalone crate with no desktop GUI or remote desktop dependencies
+(WebKitGTK, FFmpeg, PipeWire).
 
 This replaces the earlier dev-profile build with optimization overrides
-(`CARGO_PROFILE_DEV_OPT_LEVEL=3` and related settings) used for the 2026-10-22 deploy. The release
-profile runs the bundled-helper freshness gate in `src-tauri/build.rs`, so build from a checkout
-whose `src-tauri/resources/helpers/manifest.json` matches the staged helpers; if the gate fails,
-fix the staging rather than falling back to the dev profile. Build on the Linux x86_64 relay host
-or an equivalent builder, never in hosted CI.
+(`CARGO_PROFILE_DEV_OPT_LEVEL=3` and related settings) used for the 2026-10-22 deploy. Build on the
+Linux x86_64 relay host or an equivalent builder, never in hosted CI.
 
 Redeploying is an owner action. On the relay host, back up the running binary, install the new one,
 and restart the unit; keep the existing `FERRYX_DEPLOYMENT_MODE` drop-in, without which the relay

@@ -3,23 +3,8 @@ target/
 src-tauri/target/
 **/*.rs.bk
 Cargo.lock
-!/src-tauri/Cargo.lock
-!/crates/ferryx-core/Cargo.lock
+!/Cargo.lock
 !/crates/ferryx-rd/Cargo.lock
-!/crates/ferryx-ptykeeper/Cargo.lock
-!/crates/ferryx-browser/Cargo.lock
-!/crates/ferryx-foundation/Cargo.lock
-!/crates/ferryx-remote-chat/Cargo.lock
-!/crates/ferryx-agent-control-proto/Cargo.lock
-!/crates/ferryx-agent-detect/Cargo.lock
-!/crates/ferryx-terminal-types/Cargo.lock
-!/crates/ferryx-native-vt/Cargo.lock
-!/crates/ferryx-daemon-protocol/Cargo.lock
-!/crates/ferryx-daemon-client/Cargo.lock
-!/crates/ferryx-paired-host/Cargo.lock
-!/crates/ferryx-remote-core/Cargo.lock
-!/crates/ferryx-native-terminal/Cargo.lock
-!/crates/ferryx-notify/Cargo.lock
 
 # Keeper release state: the ledger is tracked deliberately, but the in-flight publish intent and
 # the atomic-write temp files are per-machine and must never be committed (see
@@ -75,6 +60,9 @@ keystore.properties
 /src-tauri/resources/mhc/payload/*
 !/src-tauri/resources/mhc/payload/.gitkeep
 /src-tauri/resources/mhc/.staging-*
+# Bundled Bun + fap-drivers, fetched by scripts/fetch-fap.mjs from pinned public sources (never committed)
+/src-tauri/resources/fap/payload/*
+!/src-tauri/resources/fap/payload/.gitkeep
 
 # LGPL FFmpeg for the remote-desktop feature: the dev/CI SDK fetched by scripts/fetch-ffmpeg.mjs
 # and the release payload staged by scripts/stage-ffmpeg.mjs (never committed)

@@ -6,13 +6,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-#[allow(dead_code)]
-#[path = "../native_terminal/build_ghostty.rs"]
-mod build_ghostty;
+use crate::helpers::build_ghostty;
 
-#[path = "ghostty_build_info_ffi.rs"]
-mod ghostty_build_info_ffi;
-use ghostty_build_info_ffi::*;
+use crate::ghostty_build_info_ffi::*;
 
 fn assert_err(res: Result<String, String>, subs: &[&str]) {
     let err = res.unwrap_err();

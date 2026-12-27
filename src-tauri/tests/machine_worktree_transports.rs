@@ -1,10 +1,9 @@
 //! Actual owning Git service through forced relay and DaemonClient UDS.
 //! The exact-selected child contains every async task in one owned runtime.
-#![cfg(unix)]
-#[path = "support/e2e_device.rs"]
-mod e2e_device;
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::e2e_device;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use e2e_device::PairedDevice;
 use ferryx_lib::{
     daemon::{
@@ -12,13 +11,9 @@ use ferryx_lib::{
         protocol::{DaemonRequest, DaemonResponse},
         server::DaemonServer,
     },
-    remote::{
-        auth::MachineIdentity,
-        relay_client::RelayClient,
-        relay_server::{relay_router, RelayState},
-        server::create_remote_router,
-    },
+    remote::{auth::MachineIdentity, relay_client::RelayClient, server::create_remote_router},
 };
+use ferryx_relay::relay_server::{relay_router, RelayState};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::{

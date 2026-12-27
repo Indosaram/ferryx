@@ -7,7 +7,9 @@ use crate::remote::direct_api::{lease_cancel_callback, DirectHostConfig, DirectH
 use crate::remote::direct_lease::spawn_lease_cancellation_watch;
 use crate::terminal::TerminalService;
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use ed25519_dalek::SigningKey;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 

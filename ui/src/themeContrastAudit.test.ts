@@ -10,14 +10,20 @@ import {
   relativeLuminance,
   type ThemeMode,
 } from "./lib/contrastAudit";
+import { parseLegacyThemeDocument, parseThemeColor } from "./lib/themeDocument";
 import {
+  createVividThemeColors,
   CURATED_THEMES,
   getThemeModes,
   resolveDocumentRoles,
+  T3_CODE_DARK_THEME_COLORS,
+  T3_CODE_LIGHT_THEME_COLORS,
   themeColorsToFerryxTokens,
   themeColorToHex,
   themeDefinitionToDocument,
+  type ThemeColors,
 } from "./lib/themePalettes";
+import { parseAnyThemeImport } from "./lib/vscodeThemeImport";
 
 function readSource(relativeUrl: string): string {
   return readFileSync(new URL(relativeUrl, import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -172,6 +178,46 @@ describe("built-in CSS theme WCAG 2.1 contrast audit", () => {
   }
 });
 
+const BRIDGE_AA_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["--foreground", "--background"],
+  ["--foreground", "--card"],
+  ["--popover-foreground", "--popover"],
+  ["--muted-foreground", "--background"],
+  ["--muted-foreground", "--card"],
+  ["--muted-foreground", "--popover"],
+  ["--primary-foreground", "--primary"],
+  ["--destructive-foreground", "--destructive"],
+  ["--destructive", "--background"],
+  ["--destructive", "--card"],
+  ["--status-working", "--background"],
+  ["--status-working", "--card"],
+  ["--status-warning", "--background"],
+  ["--status-warning", "--card"],
+  ["--status-success", "--background"],
+  ["--status-success", "--card"],
+  ["--status-working-on-container", "--status-working-container"],
+  ["--status-warning-on-container", "--status-warning-container"],
+  ["--status-success-on-container", "--status-success-container"],
+  ["--status-idle-on-container", "--status-idle-container"],
+  ["--chat-link", "--chat-screen"],
+];
+
+function auditBridgedTokens(label: string, colors: ThemeColors, summary: string[]) {
+  const tokens = themeColorsToFerryxTokens(colors);
+  for (const [fgKey, bgKey] of BRIDGE_AA_PAIRS) {
+    const fgHex = themeColorToHex(tokens[fgKey]);
+    const bgHex = themeColorToHex(tokens[bgKey]);
+    expect(fgHex, `${label} ${fgKey} failed hex conversion`).not.toBeNull();
+    expect(bgHex, `${label} ${bgKey} failed hex conversion`).not.toBeNull();
+    assertPair(`${label} ${fgKey}/${bgKey}`, fgHex!, bgHex!, 4.5, summary);
+  }
+  const destHex = themeColorToHex(tokens["--destructive"]);
+  const popHex = themeColorToHex(tokens["--popover"]);
+  expect(destHex, `${label} --destructive failed hex conversion`).not.toBeNull();
+  expect(popHex, `${label} --popover failed hex conversion`).not.toBeNull();
+  assertPair(`${label} --destructive/--popover`, destHex!, popHex!, 3.0, summary);
+}
+
 describe("CURATED_THEMES WCAG 2.1 contrast audit", () => {
   const summary: string[] = [];
 
@@ -180,23 +226,91 @@ describe("CURATED_THEMES WCAG 2.1 contrast audit", () => {
     for (const mode of getThemeModes(theme)) {
       it(`meets AA text (>= 4.5:1) for curated theme ${theme.id} (${mode})`, () => {
         const resolvedRoles = resolveDocumentRoles(doc, mode);
-        const tokens = themeColorsToFerryxTokens(resolvedRoles);
-        const pairs: ReadonlyArray<readonly [string, string]> = [
-          ["--foreground", "--background"],
-          ["--foreground", "--card"],
-          ["--primary-foreground", "--primary"],
-        ];
-
-        for (const [fgKey, bgKey] of pairs) {
-          const fgHex = themeColorToHex(tokens[fgKey]);
-          const bgHex = themeColorToHex(tokens[bgKey]);
-          expect(fgHex, `${theme.id}(${mode}) ${fgKey} failed hex conversion`).not.toBeNull();
-          expect(bgHex, `${theme.id}(${mode}) ${bgKey} failed hex conversion`).not.toBeNull();
-          assertPair(`${theme.id}(${mode}) ${fgKey}/${bgKey}`, fgHex!, bgHex!, 4.5, summary);
-        }
+        auditBridgedTokens(`${theme.id}(${mode})`, resolvedRoles, summary);
       });
     }
   }
+
+  it("meets AA contrast for T3 defaults, vivid seeds, VS Code imports, and legacy themes", () => {
+    const extraSummary: string[] = [];
+    auditBridgedTokens("T3_CODE_LIGHT", T3_CODE_LIGHT_THEME_COLORS, extraSummary);
+    auditBridgedTokens("T3_CODE_DARK", T3_CODE_DARK_THEME_COLORS, extraSummary);
+    auditBridgedTokens("vivid-dark", createVividThemeColors("dark", "#1a1b26", "#7aa2f7"), extraSummary);
+    auditBridgedTokens("vivid-light", createVividThemeColors("light", "#faf8fb", "#a84370"), extraSummary);
+
+    const vscDark = parseAnyThemeImport(JSON.stringify({
+      name: "Dracula Audit",
+      type: "dark",
+      colors: {
+        "editor.background": "#282a36",
+        "editor.foreground": "#f8f8f2",
+        "button.background": "#bd93f9",
+        "editorError.foreground": "#ff5555",
+        "editorWarning.foreground": "#f1fa8c",
+        "sideBar.background": "#21222c",
+      },
+    }));
+    expect(vscDark.ok).toBe(true);
+    if (vscDark.ok) auditBridgedTokens("vscode-dracula", resolveDocumentRoles(vscDark.doc, "dark"), extraSummary);
+
+    const vscLight = parseAnyThemeImport(JSON.stringify({
+      name: "GitHub Light Audit",
+      type: "light",
+      colors: {
+        "editor.background": "#ffffff",
+        "editor.foreground": "#24292f",
+        "button.background": "#0969da",
+        "editorError.foreground": "#cf222e",
+        "editorWarning.foreground": "#9a6700",
+        "sideBar.background": "#f6f8fa",
+      },
+    }));
+    expect(vscLight.ok).toBe(true);
+    if (vscLight.ok) auditBridgedTokens("vscode-gh-light", resolveDocumentRoles(vscLight.doc, "light"), extraSummary);
+
+    const legacy = parseLegacyThemeDocument({
+      version: 1,
+      id: "legacy-slate",
+      name: "Legacy Slate",
+      base: "dark",
+      tokens: { "--background": "#1e293b", "--primary": "#38bdf8" },
+    });
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) auditBridgedTokens("legacy-slate", resolveDocumentRoles(legacy.doc, "dark"), extraSummary);
+  });
+
+  it("handles mid-luminance reds, translucent errors, and inverted-polarity popovers safely", () => {
+    for (const errorHex of ["#e61a2e", "#dc2626", "#ef4444", "#f7086c", "#fb414a", "#9d174d"]) {
+      for (const base of [T3_CODE_DARK_THEME_COLORS, T3_CODE_LIGHT_THEME_COLORS]) {
+        const tokens = themeColorsToFerryxTokens({ ...base, error: errorHex });
+        const fgHex = themeColorToHex(tokens["--destructive-foreground"])!;
+        const bgHex = themeColorToHex(tokens["--destructive"])!;
+        expect(contrastRatio(fgHex, bgHex), `${errorHex}: ${fgHex} on ${bgHex}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
+    for (const translucentError of ["rgb(251 65 74 / 50%)", "transparent"]) {
+      const base = T3_CODE_DARK_THEME_COLORS;
+      const tokens = themeColorsToFerryxTokens({ ...base, error: translucentError });
+      const err = parseThemeColor(tokens["--destructive"])!;
+      const overlay = parseThemeColor(tokens["--popover"])!;
+      const compositedHex = `#${[0, 1, 2]
+        .map((i) => Math.round(err[i] * err[3] + overlay[i] * (1 - err[3])).toString(16).padStart(2, "0"))
+        .join("")}`;
+      const fgHex = themeColorToHex(tokens["--destructive-foreground"])!;
+      expect(contrastRatio(fgHex, compositedHex), `${translucentError}: ${fgHex} on ${compositedHex}`).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const invertedPopover = themeColorsToFerryxTokens({
+      ...T3_CODE_LIGHT_THEME_COLORS,
+      canvas: "#ffffff",
+      surface: "#fafafa",
+      surfaceOverlay: "#111111",
+    });
+    const mutedHex = themeColorToHex(invertedPopover["--muted-foreground"])!;
+    expect(contrastRatio(mutedHex, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(mutedHex, "#fafafa")).toBeGreaterThanOrEqual(4.5);
+  });
 
   it("logs curated theme contrast summary", () => {
     expect(summary.length).toBeGreaterThan(0);

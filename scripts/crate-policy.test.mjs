@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { forbiddenEdges, testedCrates } from "./crate-policy.mjs";
+import { FORBIDDEN, forbiddenEdges, testedCrates } from "./crate-policy.mjs";
 
 const tree = crates => {
   const root = mkdtempSync(join(tmpdir(), "crate-policy-"));
@@ -29,4 +29,40 @@ test("the repository has no forbidden edge", () => {
 test("a crate with a test is listed, one without is not", () => {
   const files = ["crates/a/Cargo.toml", "crates/a/src/lib.rs", "crates/b/Cargo.toml", "crates/b/src/lib.rs"];
   expect(testedCrates(files, f => (f.startsWith("crates/a") ? "#[tokio::test]" : ""))).toEqual(["crates/a/Cargo.toml"]);
+});
+
+test("server crates forbid app, UI, daemon client, and terminal dependencies", () => {
+  for (const crate of ["crates/ferryx-account", "crates/ferryx-relay"]) {
+    const clean = tree({
+      [crate]: '[dependencies]\nferryx-remote-core = { path = "../ferryx-remote-core" }\n',
+      "crates/ferryx-remote-core": "[dependencies]\n",
+    });
+    expect(forbiddenEdges(clean, FORBIDDEN)).toEqual([]);
+
+    for (const banned of ["ferryx", "tauri", "ferryx-daemon-client", "ferryx-terminal", "ferryx-native-vt"]) {
+      const direct = tree({ [crate]: `[dependencies]\n${banned} = "1"\n` });
+      expect(forbiddenEdges(direct, FORBIDDEN)).toEqual([
+        expect.stringContaining(`${crate} must not depend on ${banned}:`),
+      ]);
+    }
+  }
+});
+
+test("src-tauri forbids normal dependencies on server crates while allowing dev-dependencies", () => {
+  const devOnly = tree({
+    "src-tauri": '[dev-dependencies]\nferryx-account = { path = "../crates/ferryx-account" }\nferryx-relay = { path = "../crates/ferryx-relay" }\n',
+    "crates/ferryx-account": "[dependencies]\n",
+    "crates/ferryx-relay": "[dependencies]\n",
+  });
+  expect(forbiddenEdges(devOnly, FORBIDDEN)).toEqual([]);
+
+  const normalDeps = tree({
+    "src-tauri": '[dependencies]\nferryx-account = { path = "../crates/ferryx-account" }\n[build-dependencies]\nferryx-relay = { path = "../crates/ferryx-relay" }\n',
+    "crates/ferryx-account": "[dependencies]\n",
+    "crates/ferryx-relay": "[dependencies]\n",
+  });
+  expect(forbiddenEdges(normalDeps, FORBIDDEN)).toEqual([
+    expect.stringContaining("src-tauri must not depend on ferryx-account:"),
+    expect.stringContaining("src-tauri must not depend on ferryx-relay:"),
+  ]);
 });

@@ -59,6 +59,7 @@ const BROWSER_ONLY_RECT_OCCLUDER_SELECTOR = [
 // Marks the toaster while it shows a toast that stays until dismissed. Masking the page for that
 // long would freeze it, so a browser pane gives the toast stack a strip of its own instead.
 const PERSISTENT_TOASTS_SELECTOR = '[data-persistent-toasts="true"]';
+const TOASTER_SELECTOR = ".ferryx-toaster";
 /** Space between the page and the toast stack below it. */
 const TOAST_GUTTER_GAP_PX = 8;
 /** The least pane worth keeping above the stack, or else beside it. With neither, the toast masks the page. */
@@ -202,14 +203,14 @@ function boxOf(element: Element): OcclusionRect {
   return { left, top, right, bottom, element };
 }
 
-/** CSS padding that keeps `target`'s content off the toast stack while it holds a persistent toast. */
-function persistentToastPadding(occluders: readonly Occluder[], target: Element | null): string {
+/** CSS box offsets that keep `target`'s content off the toasts inside `toasterSelector`. */
+function toastInset(occluders: readonly Occluder[], target: Element | null, toasterSelector: string): string {
   if (target === null) return "0px";
   const box = target.getBoundingClientRect();
   let top = box.bottom;
   let left = box.right;
   for (const occluder of occluders) {
-    if (occluder === "viewport" || occluder.element.closest(PERSISTENT_TOASTS_SELECTOR) === null) continue;
+    if (occluder === "viewport" || occluder.element.closest(toasterSelector) === null) continue;
     if (
       occluder.left < box.right &&
       occluder.right > box.left &&
@@ -225,6 +226,15 @@ function persistentToastPadding(occluders: readonly Occluder[], target: Element 
   // A short pane keeps its page live to the left of the stack.
   if (left - box.left >= MIN_PANE_WIDTH_BESIDE_TOASTS_PX) return `0px ${Math.ceil(box.right - left)}px 0px 0px`;
   return "0px";
+}
+
+function persistentToastPadding(occluders: readonly Occluder[], target: Element | null): string {
+  return toastInset(occluders, target, PERSISTENT_TOASTS_SELECTOR);
+}
+
+/** macOS terminals sit below the DOM, so toasts already paint over them there. */
+function terminalToastInset(occluders: readonly Occluder[], target: Element | null): string {
+  return isMacShortcutPlatform() ? "0px" : toastInset(occluders, target, TOASTER_SELECTOR);
 }
 
 /** Whether any occluder covers part of `target`. An unmeasured target counts as covered. */
@@ -573,6 +583,15 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
  */
 export function usePersistentToastPadding(target: RefObject<Element | null>): string {
   return useOcclusionMeasure(target, persistentToastPadding);
+}
+
+/**
+ * CSS margin that keeps a native terminal surface off every toast outside macOS, where the surface
+ * paints above the DOM. The terminal stays visible and keeps its input. `target` is the whole pane,
+ * whose box the margin does not change.
+ */
+export function useTerminalToastInset(target: RefObject<Element | null>): string {
+  return useOcclusionMeasure(target, terminalToastInset);
 }
 
 /**

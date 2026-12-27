@@ -151,14 +151,20 @@ pub fn ensure_push_seal_key_with_store(
     Ok(generated)
 }
 
+// security-framework-sys does not declare these two.
+#[cfg(target_os = "ios")]
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    static kSecAttrAccessible: core_foundation::string::CFStringRef;
+    static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: core_foundation::string::CFStringRef;
+}
+
 #[cfg(target_os = "ios")]
 struct IosKeychainSealStore;
 
 #[cfg(target_os = "ios")]
 impl IosKeychainSealStore {
-    fn cf_key(
-        constant: security_framework_sys::base::CFStringRef,
-    ) -> core_foundation::string::CFString {
+    fn cf_key(constant: core_foundation::string::CFStringRef) -> core_foundation::string::CFString {
         use core_foundation::base::TCFType;
         // SAFETY: Security.framework key constants are immortal CFStrings.
         unsafe { core_foundation::string::CFString::wrap_under_get_rule(constant) }
@@ -208,7 +214,7 @@ impl SealKeyStore for IosKeychainSealStore {
         use core_foundation::data::{CFData, CFDataRef};
         use core_foundation::dictionary::CFDictionary;
         use security_framework_sys::base::{errSecItemNotFound, errSecSuccess};
-        use security_framework_sys::item::{kSecMatchLimit, kSecMatchLimitOne, kSecReturnData};
+        use security_framework_sys::item::kSecReturnData;
         use security_framework_sys::keychain_item::SecItemCopyMatching;
 
         let account = seal_key_account(grant);
@@ -216,10 +222,6 @@ impl SealKeyStore for IosKeychainSealStore {
         pairs.push((
             Self::cf_key(unsafe { kSecReturnData }),
             CFBoolean::true_value().as_CFType(),
-        ));
-        pairs.push((
-            Self::cf_key(unsafe { kSecMatchLimit }),
-            Self::cf_key(unsafe { kSecMatchLimitOne }).as_CFType(),
         ));
         let query = CFDictionary::from_CFType_pairs(&pairs);
         let mut result: CFTypeRef = std::ptr::null();
@@ -245,9 +247,7 @@ impl SealKeyStore for IosKeychainSealStore {
         use core_foundation::data::CFData;
         use core_foundation::dictionary::CFDictionary;
         use security_framework_sys::base::{errSecDuplicateItem, errSecSuccess};
-        use security_framework_sys::item::{
-            kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, kSecValueData,
-        };
+        use security_framework_sys::item::kSecValueData;
         use security_framework_sys::keychain_item::{SecItemAdd, SecItemDelete, SecItemUpdate};
 
         let raw = decode_key_b64(seal_key_b64).map_err(|e| e.to_string())?;

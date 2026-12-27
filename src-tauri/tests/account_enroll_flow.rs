@@ -1,17 +1,17 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::SigningKey;
-use ferryx_lib::account::mailer::FileMailer;
-use ferryx_lib::account::service::AccountState;
-use ferryx_lib::account::store::{now_secs, AccountStore};
+use ferryx_account::mailer::FileMailer;
+use ferryx_account::service::AccountState;
+use ferryx_account::store::{now_secs, AccountStore};
 use ferryx_lib::remote::auth::{enrollment_code_hash, sign_account_enrollment, MachineIdentity};
 use serde_json::{json, Value};
 
-#[path = "support/account_store_scan.rs"]
-mod account_store_scan;
+#[allow(unused_imports)]
+use crate::support::account_store_scan;
 use account_store_scan::persisted;
 
 const ORIGIN: &str = "https://account.example";
@@ -33,7 +33,7 @@ async fn spawn(state: AccountState) -> Server {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let handle = tokio::spawn(async move {
-        let _ = ferryx_lib::account::service::serve(listener, Arc::new(state)).await;
+        let _ = ferryx_account::service::serve(listener, Arc::new(state)).await;
     });
     Server {
         base: format!("http://{addr}"),

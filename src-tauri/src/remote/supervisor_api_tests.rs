@@ -567,7 +567,7 @@ async fn populate(gateway: &Gateway) -> (ferryx_hub::goals::SqlitePool, String, 
     let request = sv::AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: OWNER.into(),
-        source_adapter: sv::ChannelProvider::Desktop,
+        source_adapter: sv::ChannelProvider::DESKTOP,
         source_message_id: "qa-fixture-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id.clone(),
@@ -597,7 +597,9 @@ async fn populate(gateway: &Gateway) -> (ferryx_hub::goals::SqlitePool, String, 
     .expect("admit")
     .receipt
     .goal_id;
-    *gateway.state().supervisor_test_hub.write() = Some((pool.clone(), OWNER.into()));
+    *crate::hub_runtime::supervisor_ext(gateway.state())
+        .test_hub
+        .write() = Some((pool.clone(), OWNER.into()));
     (pool, goal_id, project.project_id)
 }
 
@@ -757,7 +759,7 @@ async fn adopt_all_adopts_nothing_when_no_legacy_lane_is_adoptable() {
 }
 
 #[tokio::test]
-async fn memory_without_an_engine_and_a_closed_hub_are_503() {
+async fn memory_needs_the_hub_but_no_engine() {
     let gateway = Gateway::start().await;
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
     let pause = r#"{"requestId":"qa-closed","goalId":"g","expectedRevision":1,"action":"pause","payload":{}}"#;
@@ -772,15 +774,18 @@ async fn memory_without_an_engine_and_a_closed_hub_are_503() {
 
     populate(&gateway).await;
     let (status, _, body) = gateway.get("/api/v1/supervisor/memory", &token).await;
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["error"]["code"], "MEMORY_UNAVAILABLE");
+    assert_eq!(status, 200, "{body}");
     let teach =
         r#"{"requestId":"qa-teach","action":"teach","payload":{"text":"use the QA remote host"}}"#;
     let (status, _, body) = gateway
         .post_to("/api/v1/supervisor/memory", &token, teach)
         .await;
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["error"]["code"], "MEMORY_UNAVAILABLE");
+    assert_eq!(status, 200, "{body}");
+    let (_, _, body) = gateway.get("/api/v1/supervisor/memory", &token).await;
+    assert!(
+        body.to_string().contains("use the QA remote host"),
+        "{body}"
+    );
     gateway.stop().await;
 }
 
@@ -827,9 +832,9 @@ struct EchoEngine;
 impl ferryx_hub::supervisor::transcript::AppConversation for EchoEngine {
     async fn converse(
         &self,
-        scope: &ferryx_hub::meta::mhc_profile::ConversationScope,
+        scope: &ferryx_hub::supervisor::scope::ConversationScope,
         message: &str,
-    ) -> Result<String, ferryx_hub::meta::mhc_fault::SupervisorFault> {
+    ) -> Result<String, ferryx_hub::supervisor::fault::SupervisorFault> {
         assert_eq!(scope.channel_key, "app");
         Ok(format!("heard: {message}"))
     }
@@ -837,8 +842,12 @@ impl ferryx_hub::supervisor::transcript::AppConversation for EchoEngine {
 
 async fn converse_hub(gateway: &Gateway) -> ferryx_hub::goals::SqlitePool {
     let pool = ferryx_hub::storage::memory().await.expect("hub db");
-    *gateway.state().supervisor_test_hub.write() = Some((pool.clone(), OWNER.into()));
-    *gateway.state().supervisor_test_engine.write() = Some(std::sync::Arc::new(EchoEngine));
+    *crate::hub_runtime::supervisor_ext(gateway.state())
+        .test_hub
+        .write() = Some((pool.clone(), OWNER.into()));
+    *crate::hub_runtime::supervisor_ext(gateway.state())
+        .test_engine
+        .write() = Some(std::sync::Arc::new(EchoEngine));
     pool
 }
 
@@ -1677,7 +1686,7 @@ async fn archived_hub() -> (tempfile::TempDir, String, String) {
     .expect("owner setup");
     let context = RequestContext {
         principal: OWNER.into(),
-        adapter: ferryx_hub::supervisor::ChannelProvider::Desktop,
+        adapter: ferryx_hub::supervisor::ChannelProvider::DESKTOP,
         channel_binding_id: None,
         control: None,
         memory: None,
@@ -1712,7 +1721,9 @@ async fn archived_hub() -> (tempfile::TempDir, String, String) {
 async fn adopt_archived_refuses_a_view_only_device() {
     let gateway = Gateway::start().await;
     let (dir, _, goal_id) = archived_hub().await;
-    *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
+    *crate::hub_runtime::supervisor_ext(gateway.state())
+        .test_hub_dir
+        .write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
     let device = gateway
         .state()
@@ -1759,13 +1770,17 @@ async fn adopt_archived_submits_an_archived_goal_in_process_for_an_owner_control
     )
     .await
     .expect("holder owner setup");
-    *gateway.state().supervisor_test_hub.write() = Some((holder.clone(), OWNER.into()));
+    *crate::hub_runtime::supervisor_ext(gateway.state())
+        .test_hub
+        .write() = Some((holder.clone(), OWNER.into()));
     let (dir, archived_supervisor, goal_id) = archived_hub().await;
     assert_ne!(
         holder_identity.supervisor_id, archived_supervisor,
         "two identities before adoption"
     );
-    *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
+    *crate::hub_runtime::supervisor_ext(gateway.state())
+        .test_hub_dir
+        .write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
     let path = "/api/v1/supervisor/adopt-archived";
     let source = format!("archived:{archived_supervisor}:{goal_id}");
@@ -1823,7 +1838,9 @@ async fn adopt_archived_submits_an_archived_goal_in_process_for_an_owner_control
 async fn adopt_archived_answers_a_refused_send_with_its_typed_error() {
     let gateway = Gateway::start().await;
     let (dir, _, goal_id) = archived_hub().await;
-    *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
+    *crate::hub_runtime::supervisor_ext(gateway.state())
+        .test_hub_dir
+        .write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
 
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));

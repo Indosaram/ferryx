@@ -3,46 +3,29 @@ pub use ferryx_paired_host::{
     direct, direct_connect, direct_metrics, direct_route, direct_wire, local_route, path_select,
     relay_mux, resume_link, route_view,
 };
-pub mod account_reconcile;
-pub mod attach;
-pub mod client;
-pub mod direct_autotrust;
-pub mod direct_client;
-pub mod direct_trust;
-pub mod file_read;
-pub mod file_tree;
-pub mod file_write;
-pub mod fleet_watcher;
-pub mod home_route;
-pub mod inventory;
-pub mod platform_view;
-pub mod projects;
-pub mod reachability;
-pub mod secure_http;
-pub mod service;
-pub mod socket_forward;
-pub mod ssh_config;
-pub mod ssh_forward;
-pub mod upload;
+pub use ferryx_paired_host_runtime::{
+    account_reconcile, attach, client, direct_autotrust, direct_client, direct_trust, file_read,
+    file_tree, file_write, fleet_watcher, home_route, inventory, platform_view, projects,
+    reachability, secure_http, service, socket_forward, ssh_config, ssh_forward, upload,
+};
 
 #[cfg(test)]
 pub(crate) mod test_e2e_relay;
 
 #[cfg(test)]
-mod proxy_tests;
+mod client_tests;
 
 #[cfg(test)]
-mod inventory_tests;
+mod probe_tests;
+
+#[cfg(test)]
+mod proxy_tests;
 
 #[cfg(test)]
 mod platform_view_tests;
 
-#[cfg(all(test, unix))]
-mod native_ambiguity_tests;
-
-// Integration tests of the extracted direct path that need the machine client and paired service.
 #[cfg(test)]
-mod direct_liveness_tests;
+mod ssh_forward_tests;
 
 #[cfg(test)]
 mod route_view_wire_tests;

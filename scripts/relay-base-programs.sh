@@ -25,7 +25,12 @@ git -C "$base" submodule update --init --recursive --depth 1 >&2
 export CARGO_TARGET_DIR=$base/target
 # Debug information would take several GB.
 export CARGO_PROFILE_DEV_DEBUG=0
-(cd "$base" && cargo build --manifest-path src-tauri/Cargo.toml --no-default-features \
-  --features server --bin ferryx-relay --bin ferryx-cli) >&2
+if [ -f "$base/crates/ferryx-relay/Cargo.toml" ]; then
+  (cd "$base" && cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --bin ferryx-cli) >&2
+  (cd "$base" && cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay) >&2
+else
+  (cd "$base" && cargo build --manifest-path src-tauri/Cargo.toml --no-default-features \
+    --features server --bin ferryx-relay --bin ferryx-cli) >&2
+fi
 trap - EXIT
 echo "$base/target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}debug"

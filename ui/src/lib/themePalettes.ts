@@ -2,7 +2,7 @@
 // packages/shared/src/themePreview.ts, and apps/web/src/themePalette.ts.
 // Pure zero-dependency OKLCH palette derivation, curated T3 Code presets, and Ferryx token mapping.
 
-import { parseThemeColor, parseThemeColorUnclipped, THEME_TOKEN_ALLOWLIST, type ThemeDocumentV1, type T3ThemeBridgeDocument } from "./themeDocument";
+import { parseThemeColor, parseThemeColorUnclipped, THEME_TOKEN_ALLOWLIST, type ThemeColor, type ThemeDocumentV1, type T3ThemeBridgeDocument } from "./themeDocument";
 
 export const CURATED_THEME_IDS = ["t3-chat", "grove", "ocean", "ember", "iris"] as const;
 export type CuratedThemeId = (typeof CURATED_THEME_IDS)[number];
@@ -1401,6 +1401,46 @@ export function createVividThemeColors(
   };
 }
 
+const THEME_INK_DARK: ThemeRgbColor = { r: 10, g: 10, b: 10 };
+const THEME_INK_LIGHT: ThemeRgbColor = { r: 250, g: 250, b: 250 };
+
+function accessibleButtonInk(background: ThemeRgbColor): ThemeRgbColor {
+  const lightContrast = contrastRatio(background, THEME_INK_LIGHT);
+  const darkContrast = contrastRatio(background, THEME_INK_DARK);
+  if (Math.max(lightContrast, darkContrast) >= 4.5) {
+    return lightContrast >= darkContrast ? THEME_INK_LIGHT : THEME_INK_DARK;
+  }
+  return contrastRatio(background, THEME_WHITE_FOREGROUND) >=
+    contrastRatio(background, THEME_BLACK_FOREGROUND)
+    ? THEME_WHITE_FOREGROUND
+    : THEME_BLACK_FOREGROUND;
+}
+
+function compositeOverRgb(foreground: ThemeColor | null, background: ThemeRgbColor): ThemeRgbColor {
+  if (!foreground) return background;
+  const alpha = foreground[3];
+  return {
+    r: foreground[0] * alpha + background.r * (1 - alpha),
+    g: foreground[1] * alpha + background.g * (1 - alpha),
+    b: foreground[2] * alpha + background.b * (1 - alpha),
+  };
+}
+
+function solveReadableTokenOn(
+  value: string,
+  surfaces: ReadonlyArray<ThemeRgbColor>,
+  minContrast: number,
+  dark: boolean,
+): string {
+  if (surfaces.length === 0) return value;
+  const parsed = parseThemeColor(value);
+  if (!parsed || parsed[3] < 0.999) return value;
+  const rgb: ThemeRgbColor = { r: parsed[0], g: parsed[1], b: parsed[2] };
+  if (surfaces.every((surface) => contrastRatio(rgb, surface) >= minContrast)) return value;
+  const solved = solveOklchLightness(rgbToOklch(rgb), surfaces, minContrast, dark ? "lighter" : "darker");
+  return rgbToHex(oklchToRgb(solved));
+}
+
 /** Maps a 61-role T3 Code ThemeColors object into Ferryx's allowlisted CSS token map. */
 export function themeColorsToFerryxTokens(colors: ThemeColors): Record<string, string> {
   const hex = (v: string) => v;
@@ -1409,19 +1449,58 @@ export function themeColorsToFerryxTokens(colors: ThemeColors): Record<string, s
   const chatForeground = colors.text;
   const chatPrimary = colors.accent;
   const chatPrimaryForeground = colors.accentForeground;
-  const chatLink = colors.messageAction;
   const chatCode = colors.codeForeground;
-  const workingSolid = hex(colors.update);
-  const workingContainer = hex(colors.updateSurface);
-  const warningSolid = hex(colors.warning);
-  const warningContainer = hex(colors.warningSurface);
-  const errorSolid = hex(colors.error);
   const canvasRgb = parseColorToRgb(chatScreen) ?? { r: 10, g: 10, b: 10 };
   const dark = relativeLuminance(canvasRgb) < 0.179;
-  const successSolid = dark ? "#86efac" : "#15803d";
-  const successContainer = rgbToHex(mixRgb(canvasRgb, parseColorToRgb(successSolid)!, dark ? 0.16 : 0.1));
+  const cardRgb = compositeOverRgb(parseThemeColor(chatSurface), canvasRgb);
+  const popoverRgb = compositeOverRgb(parseThemeColor(colors.surfaceOverlay), canvasRgb);
+  const samePolarity = (surface: ThemeRgbColor) => (relativeLuminance(surface) < 0.179) === dark;
+  const primarySurfaces = [canvasRgb, cardRgb].filter(samePolarity);
+  const allSurfaces = [canvasRgb, cardRgb, popoverRgb].filter(samePolarity);
+
+  const errorBase = solveReadableTokenOn(hex(colors.error), primarySurfaces, 4.5, dark);
+  const errorSolid = solveReadableTokenOn(errorBase, allSurfaces, 3.0, dark);
+  const errorRenderedRgb = compositeOverRgb(parseThemeColor(errorSolid), popoverRgb);
+  const destructiveForeground = rgbToHex(accessibleButtonInk(errorRenderedRgb));
+
+  const workingSolid = solveReadableTokenOn(hex(colors.update), primarySurfaces, 4.5, dark);
+  const workingContainer = hex(colors.updateSurface);
+  const workingContainerRgb = compositeOverRgb(parseThemeColor(workingContainer), canvasRgb);
+  const workingOnContainer = solveReadableTokenOn(
+    colors.updateForeground,
+    [workingContainerRgb],
+    4.5,
+    relativeLuminance(workingContainerRgb) < 0.179,
+  );
+  const warningSolid = solveReadableTokenOn(hex(colors.warning), primarySurfaces, 4.5, dark);
+  const warningContainer = hex(colors.warningSurface);
+  const warningContainerRgb = compositeOverRgb(parseThemeColor(warningContainer), canvasRgb);
+  const warningOnContainer = solveReadableTokenOn(
+    colors.warningForeground,
+    [warningContainerRgb],
+    4.5,
+    relativeLuminance(warningContainerRgb) < 0.179,
+  );
+  const successSolid = solveReadableTokenOn(dark ? "#86efac" : "#15803d", primarySurfaces, 4.5, dark);
+  const successContainerRgb = mixRgb(canvasRgb, parseColorToRgb(successSolid)!, dark ? 0.16 : 0.1);
+  const successContainer = rgbToHex(successContainerRgb);
+  const successOnContainer = solveReadableTokenOn(
+    successSolid,
+    [successContainerRgb],
+    4.5,
+    relativeLuminance(successContainerRgb) < 0.179,
+  );
+  const mutedForeground = solveReadableTokenOn(hex(colors.mutedForeground), allSurfaces, 4.5, dark);
   const idleSolid = hex(colors.textMuted);
   const idleContainer = hex(colors.muted);
+  const idleContainerRgb = compositeOverRgb(parseThemeColor(idleContainer), canvasRgb);
+  const idleOnContainer = solveReadableTokenOn(
+    colors.mutedForeground,
+    [idleContainerRgb],
+    4.5,
+    relativeLuminance(idleContainerRgb) < 0.179,
+  );
+  const chatLink = solveReadableTokenOn(colors.messageAction, primarySurfaces, 4.5, dark);
 
   const raw: Record<string, string> = {
     "--background": hex(colors.canvas),
@@ -1436,12 +1515,12 @@ export function themeColorsToFerryxTokens(colors: ThemeColors): Record<string, s
     "--secondary": hex(colors.secondary),
     "--secondary-foreground": hex(colors.secondaryForeground),
     "--muted": hex(colors.muted),
-    "--muted-foreground": hex(colors.mutedForeground),
+    "--muted-foreground": mutedForeground,
     "--accent": hex(colors.accentSurface),
     "--accent-foreground": hex(colors.accentSurfaceForeground),
     "--surface-hover": hex(colors.toolbarControlHover),
     "--destructive": errorSolid,
-    "--destructive-foreground": colors.errorForeground,
+    "--destructive-foreground": destructiveForeground,
     "--border": hex(colors.border),
     "--input": hex(colors.input),
     "--ring": hex(colors.focus),
@@ -1465,22 +1544,22 @@ export function themeColorsToFerryxTokens(colors: ThemeColors): Record<string, s
     "--status-working-solid": workingSolid,
     "--status-working-container": workingContainer,
     "--status-working-border": workingSolid,
-    "--status-working-on-container": colors.updateForeground,
+    "--status-working-on-container": workingOnContainer,
     "--status-warning": warningSolid,
     "--status-warning-solid": warningSolid,
     "--status-warning-container": warningContainer,
     "--status-warning-border": warningSolid,
-    "--status-warning-on-container": colors.warningForeground,
+    "--status-warning-on-container": warningOnContainer,
     "--status-success": successSolid,
     "--status-success-solid": successSolid,
     "--status-success-container": successContainer,
     "--status-success-border": successSolid,
-    "--status-success-on-container": successSolid,
+    "--status-success-on-container": successOnContainer,
     "--status-idle": idleSolid,
     "--status-idle-solid": idleSolid,
     "--status-idle-container": idleContainer,
     "--status-idle-border": idleSolid,
-    "--status-idle-on-container": idleSolid,
+    "--status-idle-on-container": idleOnContainer,
     "--chat-screen": chatScreen,
     "--chat-surface": chatSurface,
     "--chat-surface-raised": hex(colors.surfaceRaised),

@@ -4461,6 +4461,8 @@ function WorkspaceApp({
     if (item.key.type === "system") {
       if (item.key.kind === "mcp") {
         handleOpenSettingsRef.current("mcp");
+      } else if (item.key.kind === "vaultApproval") {
+        handleOpenSettingsRef.current("vault");
       } else if (item.key.kind === "remoteMicrophone") {
         handleOpenSettingsRef.current("remote");
       } else {

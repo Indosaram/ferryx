@@ -1,7 +1,11 @@
 #!/usr/bin/env bun
 // The features src-tauri's default build (its dev-dependencies included) enables, from cargo
 // metadata, so that a crate tested on its own compiles the same code and the same tests.
-//   bun scripts/lib/crate-features.mjs CRATE_MANIFEST    prints `--features a,b`, or nothing
+//   bun scripts/lib/crate-features.mjs CRATE_MANIFEST          prints `--features a,b`, or nothing
+//   bun scripts/lib/crate-features.mjs --batch [MANIFEST...]   one `cargo metadata` call; reads
+//                                                              manifests from args or stdin and prints
+//                                                              `<manifest> <features>` per line
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 function capture(cmd) {
@@ -26,4 +30,20 @@ export function featureFlag(meta, manifest) {
   return on.length ? `--features ${on.join(",")}` : "";
 }
 
-if (import.meta.main) console.log(featureFlag(metadata(), process.argv[2]));
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  if (args[0] === "--batch") {
+    const manifests = args.length > 1
+      ? args.slice(1)
+      : readFileSync(0, "utf8").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (manifests.length) {
+      const meta = metadata();
+      for (const m of manifests) {
+        const flag = featureFlag(meta, m);
+        console.log(flag ? `${m} ${flag}` : m);
+      }
+    }
+  } else {
+    console.log(featureFlag(metadata(), args[0]));
+  }
+}

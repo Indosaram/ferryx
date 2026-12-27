@@ -109,6 +109,8 @@ done
 # The FerryxMic driver ships only from the verified, notarized package; without one the payload is
 # emptied and the app carries no driver (scripts/drivers/stage-mic-drivers.mjs).
 bun scripts/drivers/stage-mic-drivers.mjs --target "$triple"
+# The bundle overlay empties beforeBuildCommand, so the bundled Bun + fap-drivers are fetched here.
+bun scripts/fetch-fap.mjs --target "$triple" --prune
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features cli-full,remote-desktop --target "$triple" --bin ferryx-cli
@@ -116,7 +118,8 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features
 # arm64 Only"). It keeps cli-full while leaving out remote-desktop, which would need an x86_64
 # FFmpeg build that the same rule forbids.
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features cli-full --target x86_64-apple-darwin --bin ferryx-cli
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --target "$triple" --bin ferryx-account --bin ferryx-relay
+cargo build --manifest-path crates/ferryx-account/Cargo.toml --release --target "$triple" --bin ferryx-account
+cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --target "$triple" --bin ferryx-relay
 # crates/ferryx-rd resolves openssl-src to a different build-script hash than src-tauri, so keep
 # its target directory separate from CARGO_TARGET_DIR (matching Windows and Linux).
 rd_target_dir="$CARGO_TARGET_DIR/ferryx-rd"

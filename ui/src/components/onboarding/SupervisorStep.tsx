@@ -143,7 +143,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
   return (
     <div data-testid="onboarding-supervisor" data-kind={status.nextAction} data-readiness={state} className="space-y-4">
       <p className="text-[13px] leading-relaxed text-foreground">
-        The supervisor takes requests from you (here, on your phone, or in Slack), runs them in your projects, and asks you
+        The supervisor takes requests from you (here, on your phone, or in a connected messenger), runs them in your projects, and asks you
         when something needs a decision. It never types while you do.
       </p>
 
@@ -239,7 +239,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
 
           <Button type="button" size="sm" data-testid="onboarding-supervisor-run" disabled={running} onClick={() => void turnOn()}>
             {running ? <Loader2 aria-hidden="true" className="animate-spin" /> : null}
-            {started ? "Finish setup" : "Turn on supervisor"}
+            {started ? "Finish setup" : "Set up supervisor"}
           </Button>
         </>
       ) : null}

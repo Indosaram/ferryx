@@ -72,9 +72,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/../xenobox-target
-          key: xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('src-tauri/Cargo.lock', 'crates/**/Cargo.lock') }}-${{ github.run_id }}
+          key: xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock', 'crates/**/Cargo.lock') }}-${{ github.run_id }}
           restore-keys: |
-            xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('src-tauri/Cargo.lock', 'crates/**/Cargo.lock') }}-
+            xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'src-tauri/Cargo.lock', 'crates/**/Cargo.lock') }}-
             xenobox-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Ghostty revision

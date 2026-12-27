@@ -408,6 +408,202 @@ pub fn agent_state_socket_path() -> String {
     get_agent_state_socket_path().to_string_lossy().into_owned()
 }
 
+/// Home directory used for `~` expansion. `HOME` is not set for GUI-launched
+/// processes on Windows, where `USERPROFILE` is authoritative.
+pub fn home_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            if !profile.is_empty() {
+                return Some(PathBuf::from(profile));
+            }
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Environment variable overriding the resolved `ferryx-cli` executable path.
+pub const FERRYX_CLI_PATH_ENV: &str = "FERRYX_CLI_PATH";
+
+/// Resolves the stable `ferryx-cli` alias written into MCP configs and hooks.
+///
+/// The daemon runs from a generation-keyed staged copy whose path changes on every update, so an
+/// MCP entry naming `current_exe()` would go stale after one upgrade. Registrations therefore name
+/// the install alias `scripts/install.sh` writes (`$HOME/.local/bin/ferryx-cli`, or
+/// `/usr/local/bin/ferryx-cli`), which survives updates the way `hook_command` survives them:
+/// 1. `$FERRYX_CLI_PATH` when set and non-empty (packagers and tests pin the alias this way).
+/// 2. `<home>/.local/bin/ferryx-cli` when that alias exists.
+/// 3. `/usr/local/bin/ferryx-cli` when that alias exists.
+/// 4. Bare `ferryx-cli` / `ferryx-cli.exe` for `PATH` lookup, which is stable without a path.
+///
+/// A sibling of `current_exe()` is deliberately not used: that is the build artifact path the plan
+/// rules out.
+#[must_use]
+pub fn stable_ferryx_cli_path(home: Option<&Path>) -> PathBuf {
+    if let Some(raw) = std::env::var_os(FERRYX_CLI_PATH_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    #[cfg(unix)]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(home) = home {
+            candidates.push(home.join(".local").join("bin").join("ferryx-cli"));
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/ferryx-cli"));
+        for alias in candidates {
+            if alias.is_file() {
+                return alias;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = home;
+    PathBuf::from(if cfg!(windows) {
+        "ferryx-cli.exe"
+    } else {
+        "ferryx-cli"
+    })
+}
+
+pub fn daemon_ssh_store_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("FERRYX_DATA_DIR") {
+        return PathBuf::from(dir).join("ssh_hosts.json");
+    }
+    let base = dirs_next()
+        .unwrap_or_else(get_runtime_dir)
+        .join("com.ferryx.app");
+    if is_dev_runtime() {
+        base.join("dev/ssh_hosts.json")
+    } else {
+        base.join("ssh_hosts.json")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum RuntimeNodeKind {
+    Directory,
+    RegularFile,
+    Socket,
+}
+
+#[cfg(unix)]
+pub fn validate_safe_ownership_and_type_for_uid(
+    path: &Path,
+    kind: RuntimeNodeKind,
+    expected_uid: libc::uid_t,
+) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Path {} is a symlink, which is prohibited for daemon runtime",
+            path.display()
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(format!(
+            "Path {} is owned by UID {} (expected current UID {})",
+            path.display(),
+            meta.uid(),
+            expected_uid
+        ));
+    }
+    let valid_type = match kind {
+        RuntimeNodeKind::Directory => meta.file_type().is_dir(),
+        RuntimeNodeKind::RegularFile => meta.file_type().is_file(),
+        RuntimeNodeKind::Socket => meta.file_type().is_socket(),
+    };
+    if !valid_type {
+        return Err(format!(
+            "Path {} has an invalid runtime node type",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn validate_safe_ownership_and_type_for_uid(
+    path: &Path,
+    kind: RuntimeNodeKind,
+    _expected_uid: u32,
+) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Path {} is a symlink, which is prohibited for daemon runtime",
+            path.display()
+        ));
+    }
+    let valid_type = match kind {
+        RuntimeNodeKind::Directory => meta.file_type().is_dir(),
+        RuntimeNodeKind::RegularFile | RuntimeNodeKind::Socket => !meta.file_type().is_dir(),
+    };
+    if !valid_type {
+        return Err(format!(
+            "Path {} has an invalid runtime node type",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
+    // SAFETY:
+    // Category: Foreign Function Interface (FFI).
+    // Invariant: `libc::getuid` is a stateless, side-effect-free POSIX syscall wrapper that
+    // takes no arguments, dereferences no pointers, and always returns the current process's UID.
+    validate_safe_ownership_and_type_for_uid(path, kind, unsafe { libc::getuid() })
+}
+
+#[cfg(not(unix))]
+pub fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
+    validate_safe_ownership_and_type_for_uid(path, kind, 0)
+}
+
+pub fn ensure_runtime_directory(path: &Path) -> Result<(), String> {
+    match fs::create_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to create daemon runtime directory {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    validate_safe_ownership_and_type(path, RuntimeNodeKind::Directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!(
+                "Failed to secure daemon runtime directory {}: {error}",
+                path.display()
+            )
+        })?;
+        let mode = fs::symlink_metadata(path)
+            .map_err(|error| format!("Failed to verify {}: {error}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o700 {
+            return Err(format!(
+                "Daemon runtime directory {} has mode {mode:o}, expected 700",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

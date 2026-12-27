@@ -1,3 +1,4 @@
+// @vitest-environment node
 import net from "node:net";
 import { once } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";

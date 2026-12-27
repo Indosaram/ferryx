@@ -19,7 +19,7 @@
 //! learns this inner path.
 
 /// Socket route a socket-forward ticket may be minted against.
-pub const SOCKET_FORWARD_TARGET: &str = "/api/v1/cloud/socket";
+pub use ferryx_remote_core::gateway_targets::SOCKET_FORWARD_TARGET;
 
 /// Capability a host advertises once it can forward its RPC socket.
 pub const SOCKET_FORWARD_CAPABILITY: &str = "socket_forward_v1";

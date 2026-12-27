@@ -10,14 +10,15 @@ use crate::remote::protocol::{
     SupervisorBotDelete, SupervisorBotOutcome, SupervisorBotRequest, SupervisorLeaseAcquire,
     SupervisorLeaseOutcome, SupervisorLeaseRelease, SupervisorLeaseRequest,
 };
-use crate::remote::relay_server::tests::{RelayMachine, ReleaseFault};
 use crate::supervisor_checkpoint as cp;
 use crate::supervisor_final_release as final_release;
 use ferryx_hub::supervisor_home::{load_supervisors_in, save_supervisors_in, SupervisorId};
+use relay_machine::{RelayMachine, ReleaseFault};
 use rusqlite::OptionalExtension;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+mod relay_machine;
 mod takeover;
 
 fn bot(id: &str) -> SupervisorId {
@@ -87,7 +88,7 @@ fn open_leased(
             .map_err(|error| error.to_string())?;
         let (launch, _) = test_launch(hub.pool.clone(), config, &CountingEffects::new());
         let launch = HubLaunch { hub, ..launch };
-        let handover = Arc::clone(&launch.server.handover_manager);
+        let host = Arc::clone(&launch.server);
         let facts = BootLeaseFacts {
             enrolled: true,
             persisted: None,
@@ -106,9 +107,9 @@ fn open_leased(
                     recorded_sync: sync.clone(),
                     ..LeaseClientConfig::system_for(machine, Some("acct".into()), leased.clone())
                 };
-                let handover = Arc::clone(&handover);
+                let host = Arc::clone(&host);
                 async move {
-                    let bound = bind_lease_client(config, relay, wanted, handover).await;
+                    let bound = bind_lease_client(config, relay, wanted, host).await;
                     if GRANT_FIRST.get() {
                         let mut roles = lease_handle().expect("a lease client").subscribe();
                         within("the relay grants", roles.wait_for(|role| role.runs_hub()))
@@ -1284,8 +1285,10 @@ impl Machine {
             database_path: Some(home.path().join(".ferryx/hubs/home/hub.sqlite")),
             ..HubConfig::default()
         };
+        let server = Arc::new(DaemonServer::new());
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let (launch, _) = test_launch(pool, config, &CountingEffects::new());
+        let (mut launch, _) = test_launch(pool, config, &CountingEffects::new());
+        launch.server = Arc::clone(&server) as Arc<dyn HubDaemonHost>;
         let running = Arc::new(tokio::sync::Mutex::new(None));
         publish_hub(&launch, &running);
         let inputs = HubInputs {
@@ -1314,7 +1317,7 @@ impl Machine {
         }));
         Self {
             home,
-            server: Arc::clone(&launch.server),
+            server,
             relay,
             opened,
             previous,

@@ -9,8 +9,8 @@
   "scripts": {
     "dev": "bun --bun vite",
     "build": "bun --bun tsc && bun --bun vite build",
-    "test": "bun --bun vitest run --maxWorkers=1",
-    "test:coverage": "bun --bun vitest run --maxWorkers=1 --coverage",
+    "test": "bun --bun vitest run",
+    "test:coverage": "bun --bun vitest run --coverage",
     "doctor": "bun --bun react-doctor",
     "lint": "bun --bun eslint src",
     "typecheck:test": "bun --bun tsc --noEmit -p tsconfig.test.json",

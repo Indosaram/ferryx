@@ -5,16 +5,19 @@ use super::*;
 async fn machine_bridge() -> (tempfile::TempDir, DaemonBridge) {
     ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().expect("temporary daemon root");
-        let server = crate::daemon::server::DaemonServer::new_with_paths(
+        let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
             Some(root.path().join("config")),
             Some(root.path().join("auth")),
-        );
+        ));
         let gateway = Arc::clone(server.remote_state());
         assert!(
             gateway.machine_services.is_some(),
             "the daemon state carries machine services"
         );
-        Ok((root, DaemonBridge::new(DaemonClient::new(), Some(gateway))))
+        Ok((
+            root,
+            DaemonBridge::new(DaemonClient::new(), Some(gateway)).with_host(server),
+        ))
     })
     .await
     .expect("machine bridge")
@@ -214,7 +217,6 @@ fn pending_generation() -> (Generation, tokio::sync::oneshot::Receiver<()>) {
     (
         Generation {
             tasks: vec![task],
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         },
@@ -228,7 +230,6 @@ async fn counting_spawn(calls: &std::sync::atomic::AtomicUsize) -> Generation {
     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Generation {
         tasks: Vec::new(),
-        mhc_supervisor: None,
         supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
         installed: Default::default(),
     }
@@ -239,7 +240,7 @@ fn counting_open(
     launch: &HubLaunch,
     opens: &Arc<std::sync::atomic::AtomicUsize>,
     result: Result<(), String>,
-) -> impl FnOnce(Arc<DaemonServer>, HubConfig) -> std::future::Ready<Result<(), String>> {
+) -> impl FnOnce(Arc<dyn HubDaemonHost>, HubConfig) -> std::future::Ready<Result<(), String>> {
     let (launch, opens) = (launch.clone(), Arc::clone(opens));
     move |_server, _config| {
         opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -382,7 +383,6 @@ impl GenerationEffects for CountingEffects {
         self.spawned.send_modify(|spawned| *spawned += 1);
         Generation {
             tasks: Vec::new(),
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         }
@@ -512,7 +512,6 @@ impl GenerationEffects for FlushingEffects {
     async fn spawn(&self, _launch: &HubLaunch) -> Generation {
         Generation {
             tasks: Vec::new(),
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         }

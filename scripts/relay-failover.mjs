@@ -685,7 +685,7 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
   const marker = `${s.dataDir}/${STANDBY_MARKER}`;
   const pushToStandby = `sudo rsync -a --rsync-path=${q("sudo rsync")} --chown=${q(`${s.user}:${s.user}`)}`;
   const enrollUrl = httpsUrl(s.directHostname, config.port, "/api/account/v1/machines/enroll");
-  const binary = relayBin ?? "src-tauri/target/release/ferryx-relay";
+  const binary = relayBin ?? "crates/ferryx-relay/target/release/ferryx-relay";
   return {
     command: "deploy-standby",
     publicHostname: config.publicHostname,
@@ -699,7 +699,7 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
       run(sh, "standby-secrets-present", "standby has the object-store credentials and relay env", "sudo test -s /etc/ferryx/litestream.env && sudo test -s /etc/ferryx/relay.env"),
       ...(relayBin
         ? []
-        : [local("build-relay", "release-profile relay binary", "cd src-tauri && cargo build --release --no-default-features --features server --bin ferryx-relay")]),
+        : [local("build-relay", "release-profile relay binary", "cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay")]),
       verifyBinary(binary, sh),
       litestreamInstall("primary-install-litestream", ph, config.litestream.version),
       file(ph, "primary-litestream-config", "/etc/litestream.yml", litestreamYml(config, p)),

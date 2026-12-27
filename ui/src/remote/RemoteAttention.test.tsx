@@ -192,6 +192,7 @@ function ticketed(inner: typeof fetch): typeof fetch {
     // probes above: left to fall through, it consumes one response from the sequence a test
     // queued, so the read after the selection answers with the pre-selection snapshot.
     if (url.includes("/api/v1/voice/status")) return jsonResponse({ available: false, sttSource: null, speakAvailable: false, speakReason: null });
+    if (url.includes("/api/v1/voice/live/capabilities")) return jsonResponse({ available: false });
     const sidebar = sidebarFixtureResponse(url);
     if (sidebar !== null) return sidebar;
     return inner(input, init);

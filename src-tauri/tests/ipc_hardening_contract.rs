@@ -1,6 +1,5 @@
-#![cfg(unix)]
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::daemon::{DaemonClient, DaemonServer};
 use ferryx_lib::ipc::{
     cmd_terminal_close, cmd_terminal_spawn, cmd_worktree_create, cmd_worktree_delete,

@@ -44,23 +44,26 @@ const LIMITS = { linux: { deadline: 3600, hedge: 1800 }, windows: { deadline: 54
 // The gate, as codemagic.yaml and build-test.yml run it.
 const GATE = {
   clippy: "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features",
-  check: "cargo check --locked --manifest-path src-tauri/Cargo.toml --features server",
-  // The unit tests inside the binaries; ferryx-relay needs the server feature.
-  bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --features server --bins --no-fail-fast",
-  fmt: 'bad=0; for m in src-tauri/Cargo.toml crates/*/Cargo.toml; do cargo fmt --manifest-path "$m" --all -- --check || bad=1; done; [ $bad = 0 ]',
-  ui: "bun run --cwd ui build && { bad=0; bun run --cwd ui typecheck:test || bad=1; bun run --cwd ui test || bad=1; [ $bad = 0 ]; }",
+  check: "cargo check --locked --manifest-path src-tauri/Cargo.toml",
+  // The unit tests inside the src-tauri binaries (`ferryx`, `ferryx-cli`).
+  bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --bins --no-fail-fast",
+  fmt: `{ if [ -f Cargo.toml ]; then printf "%s\\n" Cargo.toml crates/ferryx-rd/Cargo.toml crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml; else printf "%s\\n" src-tauri/Cargo.toml crates/*/Cargo.toml; fi; } | xargs -P "\${FERRYX_FMT_JOBS:-8}" -I{} sh -c '[ ! -f "$1" ] || (cd "$(dirname "$1")" && cargo fmt --all -- --check) || { echo "fmt failed: $1" >&2; exit 1; }' _ {}`,
+  ui: "bun run --cwd ui build && bun run --cwd ui typecheck:test",
   policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs && python3 scripts/ci_native_tests_test.py",
 };
-const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "cargo test --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract" };
+const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "bash scripts/lib/cargo-test-run.sh --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract" };
 
 // ferryx-rd's virtual-mic tests need a PipeWire session, which a hosted runner does not run. A
 // machine without PipeWire still runs the other tests, and the mic tests fail there by name.
 const CRATE_UNDER = { "crates/ferryx-rd/Cargo.toml": "$(command -v wireplumber >/dev/null && echo bash crates/ferryx-rd/ferryx-rd-host/tests/support/with-pipewire.sh) " };
 
-function crateCommand(manifest) {
+function crateCommand(manifest, extra = "") {
   const lock = manifest.replace(/Cargo\.toml$/, "Cargo.lock");
   // The features src-tauri builds the crate with: tests behind one would silently not exist.
-  const test = `f=$(bun scripts/lib/crate-features.mjs ${manifest}) && ${CRATE_UNDER[manifest] ?? ""}cargo test $([ -f ${lock} ] && echo --locked) --manifest-path ${manifest} $f --no-fail-fast -- --test-threads=1`;
+  // Workspace members share root Cargo.lock (--locked); excluded standalone sub-workspaces use
+  // their own Cargo.lock when present. cargo-test-run.sh runs cargo-nextest across all cores.
+  const extraFlag = extra ? ` ${extra}` : "";
+  const test = `f=$(bun scripts/lib/crate-features.mjs ${manifest}) && ${CRATE_UNDER[manifest] ?? ""}bash scripts/lib/cargo-test-run.sh $({ [ -f ${lock} ] || { [ -f Cargo.lock ] && ! grep -q '^\\[workspace\\]' ${manifest}; }; } && echo --locked) --manifest-path ${manifest}${extraFlag} $f`;
   return CRATE_ALSO[manifest] ? `${test} && ${CRATE_ALSO[manifest]}` : test;
 }
 
@@ -98,14 +101,66 @@ export const KNOWN_FAILURES = [
 
 const knownFailure = (known, os, test, machine) => known.find(k => k.test === test && k.os === os && String(machine).startsWith(k.machine ?? ""));
 
-export function jobList({ os, shards, crates, gha, integration = 4 }) {
+export const PURE_RUST_CRATES = new Set([
+  "browser-engine-protocol", "ferryx-account", "ferryx-agent-control-proto", "ferryx-agent-detect",
+  "ferryx-attach-core", "ferryx-browser", "ferryx-browser-import", "ferryx-calendar", "ferryx-core",
+  "ferryx-daemon-protocol", "ferryx-foundation", "ferryx-hub", "ferryx-hub-agent",
+  "ferryx-hub-checkpoint", "ferryx-hub-core", "ferryx-hub-engine", "ferryx-hub-http",
+  "ferryx-hub-proto", "ferryx-hub-sync", "ferryx-hub-voice", "ferryx-mail", "ferryx-mail-core",
+  "ferryx-mail-proto", "ferryx-mcp-server", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
+  "ferryx-ptykeeper", "ferryx-relay", "ferryx-remote-chat", "ferryx-remote-core",
+  "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "session-core",
+]);
+
+export const VT_RUST_CRATES = new Set([
+  "ferryx-agent-accounts", "ferryx-agent-control", "ferryx-browser-host", "ferryx-cloud-host",
+  "ferryx-daemon-client", "ferryx-dag", "ferryx-file-preview", "ferryx-native-vt",
+  "ferryx-paired-host-runtime", "ferryx-reference-chat", "ferryx-remote-direct",
+  "ferryx-remote-relay-client", "ferryx-remote-ssh-server", "ferryx-scope", "ferryx-session",
+  "ferryx-terminal-runtime", "ferryx-vault", "ferryx-worktree",
+]);
+
+// Runner setup tier for a command job (mirrors scripts/farm-test/ferryx-test.sh):
+// pure-rust skips WebKit/FFmpeg/PipeWire/Zig/swap/submodules (~8s setup);
+// vt-rust skips WebKit/FFmpeg/PipeWire/swap (~15s setup with cached Zig).
+export function jobMode(job) {
+  if (!job) return "full";
+  if (job.group === "ui" || job.group === "policy") return "js";
+  if (job.group === "fmt") return "fmt";
+  if (job.group === "crates") {
+    const base = job.id.replace(/-\d+$/, "");
+    if (PURE_RUST_CRATES.has(base)) return "pure-rust";
+    if (VT_RUST_CRATES.has(base)) return "vt-rust";
+  }
+  return "full";
+}
+
+export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4, hubShards = 4, daemonShards = 2 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
   const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
+  const uiTests = Array.from({ length: uiShards }, (_, i) => command(`ui-test-${i}`, `bun run --cwd ui test -- --shard=${i + 1}/${uiShards}`, "ui"));
+  const crateJobs = crates.filter(m => !NOT_ON_LINUX[m]).flatMap(m => {
+    const name = m.split("/").at(-2);
+    if (name === "ferryx-hub-engine" && hubShards > 1) {
+      return Array.from({ length: hubShards }, (_, i) =>
+        command(`ferryx-hub-engine-${i}`, crateCommand(m, `--partition hash:${i + 1}/${hubShards}`), "crates"),
+      );
+    }
+    if (name === "ferryx-daemon" && daemonShards > 1) {
+      return Array.from({ length: daemonShards }, (_, i) =>
+        command(`ferryx-daemon-${i}`, crateCommand(m, `--partition hash:${i + 1}/${daemonShards}`), "crates"),
+      );
+    }
+    return [command(name, crateCommand(m), "crates")];
+  });
   const linux = os !== "linux" ? [] : [
     command("clippy", GATE.clippy), command("check", GATE.check),
-    ...crates.filter(m => !NOT_ON_LINUX[m]).map(m => command(m.split("/").at(-2), crateCommand(m), "crates")),
+    ...crateJobs,
     command("bins", GATE.bins),
-    command("fmt", GATE.fmt), command("ui", GATE.ui), command("policy", GATE.policy),
+    command("fmt", GATE.fmt),
+    command("ui-build", GATE.ui, "ui"),
+    ...uiTests,
+    command("policy", GATE.policy),
   ];
   // Only a GitHub build can be run elsewhere: its binaries embed the runner's checkout path.
   const build = gha ? [{ id: "lib-build", group: "lib", kind: "build" }] : [];
@@ -127,21 +182,49 @@ export function select(jobs, only) {
 
 // Slowest successful seconds per command job on a hosted Ubuntu runner (2026-12-25). Jobs are packed
 // into one run up to PACK_SECONDS; a job that has no figure yet counts as 300 s.
-export const SECONDS = {"ferryx-foundation":21,"ferryx-remote-chat":29,"ferryx-cloud-host":44,"ferryx-vault":171,"ferryx-hub":1120,"ferryx-rd":424,"ferryx-core":18,"fmt":46,"policy":5,"browser-engine-protocol":9,"ferryx-agent-control-proto":134,"ferryx-agent-detect":32,"ferryx-attach-core":18,"ferryx-browser":114,"ferryx-browser-import":55,"ferryx-calendar":39,"ferryx-daemon-client":531,"ferryx-daemon-protocol":114,"ferryx-host":231,"ferryx-mail":224,"ferryx-native-vt":291,"ferryx-paired-host":135,"ferryx-ptykeeper":129,"ferryx-remote-core":43,"ferryx-terminal":333,"ferryx-terminal-types":21,"ferryx-vt":307,"fxsh":19,"session-core":73,"bins":641,"ferryx-mail-core":172,"ferryx-native-terminal":321,"check":644,"clippy":897,"ui":1041,"ferryx-browser-engine":177};
+export const SECONDS = {
+  "ferryx-foundation": 21, "ferryx-remote-chat": 29, "ferryx-cloud-host": 44, "ferryx-vault": 171,
+  "ferryx-hub": 110,
+  "ferryx-hub-core": 45, "ferryx-hub-voice": 25, "ferryx-hub-sync": 25,
+  "ferryx-hub-engine": 210, "ferryx-hub-engine-0": 90, "ferryx-hub-engine-1": 90, "ferryx-hub-engine-2": 90, "ferryx-hub-engine-3": 90,
+  "ferryx-hub-checkpoint": 45, "ferryx-hub-agent": 75, "ferryx-hub-http": 50,
+  "ferryx-rd": 320, "ferryx-core": 18, "fmt": 14, "policy": 10,
+  "browser-engine-protocol": 9, "ferryx-agent-control-proto": 134, "ferryx-agent-detect": 32,
+  "ferryx-attach-core": 18, "ferryx-browser": 114, "ferryx-browser-import": 55, "ferryx-calendar": 39,
+  "ferryx-daemon-client": 360, "ferryx-daemon-protocol": 114, "ferryx-host": 231, "ferryx-mail": 224,
+  "ferryx-native-vt": 291, "ferryx-paired-host": 135, "ferryx-ptykeeper": 129, "ferryx-remote-core": 43,
+  "ferryx-terminal": 333, "ferryx-terminal-types": 21, "ferryx-vt": 307, "fxsh": 19, "session-core": 73,
+  "bins": 480, "ferryx-mail-core": 172, "ferryx-native-terminal": 321, "check": 480, "clippy": 650,
+  "ui": 240, "ui-build": 45, "ui-test-0": 150, "ui-test-1": 150, "ui-test-2": 150, "ui-test-3": 150,
+  "ferryx-browser-engine": 177, "ferryx-account": 120, "ferryx-relay": 180,
+  "ferryx-hub-proto": 25, "ferryx-mail-proto": 20, "ferryx-dag": 25, "ferryx-power": 30,
+  "ferryx-session": 35, "ferryx-mcp-server": 35, "ferryx-theme": 20, "ferryx-worktree": 90,
+  "ferryx-agent-accounts": 45, "ferryx-scope": 65, "ferryx-ssh": 110, "ferryx-agent-control": 90,
+  "ferryx-paired-host-runtime": 120, "ferryx-terminal-runtime": 180, "ferryx-browser-host": 110,
+  "ferryx-browser-desktop": 160, "ferryx-notify": 85, "ferryx-native-terminal-host": 150,
+  "ferryx-desktop-notify": 95, "ferryx-reference-chat": 95, "ferryx-remote-push": 75,
+  "ferryx-remote-rd-gateway": 110, "ferryx-remote-relay-client": 95, "ferryx-remote-direct": 110,
+  "ferryx-remote-ssh-server": 120, "ferryx-remote-gateway": 220, "ferryx-hub-runtime": 240,
+  "ferryx-daemon": 300, "ferryx-daemon-0": 170, "ferryx-daemon-1": 170, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 240,
+};
 const PACK_SECONDS = 900;
 
-// The command jobs one runner takes at once. A job being run again, and an integration slice, goes alone.
+// The command jobs one runner takes at once. Retries, integration slices, sharded crates, and
+// lightweight non-Rust jobs run alone so shards fan out in parallel and non-Rust jobs stay on the
+// fast-boot path in farm-test.yml. Packed crate jobs share the exact same runner setup mode
+// (`pure-rust`, `vt-rust`, or `full`) so a pure-Rust batch never pulls WebKit/FFmpeg/Zig/swap.
 function pack(queue, seconds) {
   const [head] = queue;
-  const alone = j => j.attempts || j.group === "integration";
+  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-engine-") || j.id.startsWith("ferryx-daemon-");
   if (!head || !seconds || alone(head)) return queue.slice(0, 1);
+  const headMode = jobMode(head);
   const cost = j => seconds[j.id] ?? 300;
   let total = cost(head);
-  return [head, ...queue.slice(1).filter(j => !alone(j) && total + cost(j) <= PACK_SECONDS && (total += cost(j)))];
+  return [head, ...queue.slice(1).filter(j => !alone(j) && jobMode(j) === headMode && total + cost(j) <= PACK_SECONDS && (total += cost(j)))];
 }
 
 // Deadlines a job may take: an integration slice compiles up to twice more than other commands, the
-// server targets and the base programs.
+// split helper binaries and the integration test targets.
 const weight = j => (j.group === "integration" ? 2 : 1);
 
 // What a free machine takes. live: every lane that can still run something.
@@ -329,8 +412,8 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
   }
 }
 
-// What a failed command's log names as the failing tests (libtest and bun test).
-export const failedTests = log => [...new Set([...log.matchAll(/(?:^|[\t ])test (\S+) \.\.\. FAILED|\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/gm)].map(m => m[1] ?? m[2]))].slice(0, 20);
+// What a failed command's log names as the failing tests (libtest, cargo-nextest, bun test, and Vitest).
+export const failedTests = log => [...new Set([...log.matchAll(/(?:^|[\t ])test (\S+) \.\.\. FAILED|\(fail\) (.+?)(?: \[[\d.]+m?s\])?$|(?:^|[\t ])FAIL \[[^\]]+\] (\S+ \S+)|^\s*FAIL\s+(.+\.(?:test|spec)\.[cm]?[jt]sx?(?: > .+)?)$/gm)].map(m => m[1] ?? m[2] ?? m[3] ?? m[4]))].slice(0, 20);
 
 // leftovers: what the cleanup found, or null when it never ran to its end.
 export function verdict(jobs, { sha, shards, results, integration = [], leftovers = [], groups = [], targets = [], os = "linux", known = KNOWN_FAILURES }) {
@@ -385,7 +468,15 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
   return { problems: [...problems, ...(leftovers ?? [])], lib, itests, moves, unstable, knownFailures };
 }
 
-export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_NO_METERED: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
+export const hostEnv = (env = {}) => {
+  const raw = typeof env?.FERRYX_BUILD_RAM_FLOOR_GB === "string" ? env.FERRYX_BUILD_RAM_FLOOR_GB.trim() : "";
+  return {
+    ...env,
+    FERRYX_BUILD_NO_CLOUD: "1",
+    FERRYX_BUILD_NO_METERED: "1",
+    FERRYX_BUILD_RAM_FLOOR_GB: /^[1-9][0-9]*$/.test(raw) ? raw : HOST_RAM_FLOOR_GB,
+  };
+};
 
 // The environment as the caller gave it: machines and tools we start never get the provider keys.
 let childEnv = process.env;
@@ -469,7 +560,8 @@ export async function onGha(batch, ctx, alive, signal) {
     ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${bundle} fleet.tgz`
     : batch.length > 1 ? `rc=0\n${packScript(batch, ctx.deadline)}` : job.cmd;
   const name = batch.length > 1 ? `${job.id}+${batch.length - 1}` : job.id;
-  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name }, alive, signal);
+  const mode = job.kind === "build" ? "full" : jobMode(job);
+  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name, mode }, alive, signal);
   const log = await runLog(ctx, id);
   writeFileSync(join(ctx.dir, `${job.id}-${id}.log`), log);
   const machine = `gha-${RUNNER[ctx.os]}#${id}`;
@@ -559,6 +651,11 @@ async function onSandbox(provider, batch, ctx, alive) {
 const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
 
 export function hostScript({ sha, shards, index, slug, jobs, deadline }) {
+  const needsUiBuild = !jobs || jobs.some(j => !["crates", "fmt", "policy", "ui"].includes(j.group));
+  const needsUiDeps = needsUiBuild || jobs.some(j => j.group === "ui");
+  const needsRootBun = needsUiBuild || jobs.some(j => j.group === "policy");
+  const needsSubmodules = !jobs || jobs.some(j => !["fmt", "policy", "ui"].includes(j.group));
+  const needsNextest = !jobs || jobs.some(j => j.group === "crates");
   const payload = jobs
     ? packScript(jobs, deadline)
     : `bun scripts/test-fleet/shard.mjs build --out fleet-out
@@ -566,20 +663,7 @@ rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fl
 for f in fleet-results/shard-*.log; do [ -e "$f" ] || continue; n="$(basename "$f" .log)"; j="fleet-results/$n.json"; grep -q '"failed":\\[\\]' "$j" 2>/dev/null && grep -q '"complete":true' "$j" && continue; echo "FLEET_LOG $n $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
 for f in fleet-results/shard-*.json; do [ -e "$f" ] || continue; echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
 exit $rc`;
-  return `set -e
-${SUBMODULE_LIB}
-c=""
-for cand in "\${FERRYX_CANONICAL_ROOT:-}" "$HOME/code/ferryx" "$HOME/code/project/ferryx" "$HOME/ferryx"; do
-  [ -n "$cand" ] && [ -d "$cand/.git" ] && { c="$cand"; break; }
-done
-[ -n "$c" ] || { echo "fleet: no canonical ferryx clone found on $(uname -n)" >&2; exit 1; }
-w="$(dirname "$c")/ferryx-wt/${slug}"; export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
-git -C "$c" cat-file -e "${sha}^{commit}" 2>/dev/null || git -C "$c" fetch -q origin ${sha}
-trap 'cd "$HOME" || true; git -C "$c" worktree remove --force "$w" >/dev/null 2>&1 || rm -rf -- "$w"; git -C "$c" worktree prune >/dev/null 2>&1 || true' EXIT
-git -C "$c" worktree add -q --detach "$w" ${sha}
-cd "$w"
-[ ! -f scripts/sccache/ci-profile.sh ] || sh scripts/sccache/ci-profile.sh
-if [ -f .gitmodules ]; then
+  const submodSetup = !needsSubmodules ? "" : `if [ -f .gitmodules ]; then
   submods="$(git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$' 2>/dev/null || true)"
   while read -r key p; do
     [ -n "$p" ] || continue
@@ -610,15 +694,44 @@ $submods
 EOF_SUBMOD
 fi
 [ ! -f scripts/zig-prefetch.sh ] || bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty >&2 || echo 'fleet: zig package prefetch failed; the ghostty build fetches them itself' >&2
-bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null; bun run --cwd ui build >/dev/null
-sdk="$w/src-tauri/resources/ffmpeg/sdk"
+`;
+  const bunSetup = needsUiBuild
+    ? "bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null; bun run --cwd ui build >/dev/null\n"
+    : needsUiDeps && needsRootBun
+      ? "bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null\n"
+      : needsUiDeps
+        ? "bun install --cwd ui --frozen-lockfile >/dev/null\n"
+        : needsRootBun
+          ? "bun install --frozen-lockfile >/dev/null\n"
+          : "";
+  const ffmpegSetup = !needsSubmodules ? "" : `sdk="$w/src-tauri/resources/ffmpeg/sdk"
 if [ -z "\${FFMPEG_DIR:-}" ] && [ -f "$w/scripts/fetch-ffmpeg.mjs" ]; then
   if [ -d "$c/src-tauri/resources/ffmpeg/sdk" ] && cmp -s "$c/src-tauri/resources/ffmpeg/pin.json" "$w/src-tauri/resources/ffmpeg/pin.json"; then
     mkdir -p "$sdk" && cp -R "$c/src-tauri/resources/ffmpeg/sdk/." "$sdk/"
   fi
   bun scripts/fetch-ffmpeg.mjs >/dev/null
 fi
-export PATH="\${FFMPEG_DIR:-$sdk}/bin:$PATH" LD_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" DYLD_FALLBACK_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib" CARGO_INCREMENTAL=0
+export PATH="\${FFMPEG_DIR:-$sdk}/bin:$PATH" LD_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" DYLD_FALLBACK_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib"
+`;
+  const nextestSetup = !needsNextest ? "" : `if ! command -v cargo-nextest >/dev/null 2>&1 && [ -f scripts/farm-test/lib.sh ]; then
+  (source scripts/farm-test/lib.sh >/dev/null 2>&1 && ensure_nextest >/dev/null 2>&1) || true
+fi
+for _nd in "$HOME/.build-farm"/nextest-*; do [ -d "$_nd" ] && PATH="$_nd:$PATH"; done
+`;
+  return `set -e
+${SUBMODULE_LIB}
+c=""
+for cand in "\${FERRYX_CANONICAL_ROOT:-}" "$HOME/code/ferryx" "$HOME/code/project/ferryx" "$HOME/ferryx"; do
+  [ -n "$cand" ] && [ -d "$cand/.git" ] && { c="$cand"; break; }
+done
+[ -n "$c" ] || { echo "fleet: no canonical ferryx clone found on $(uname -n)" >&2; exit 1; }
+w="$(dirname "$c")/ferryx-wt/${slug}"; export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
+git -C "$c" cat-file -e "${sha}^{commit}" 2>/dev/null || git -C "$c" fetch -q origin ${sha}
+trap 'cd "$HOME" || true; git -C "$c" worktree remove --force "$w" >/dev/null 2>&1 || rm -rf -- "$w"; git -C "$c" worktree prune >/dev/null 2>&1 || true' EXIT
+git -C "$c" worktree add -q --detach "$w" ${sha}
+cd "$w"
+[ ! -f scripts/sccache/ci-profile.sh ] || sh scripts/sccache/ci-profile.sh
+${submodSetup}${bunSetup}${ffmpegSetup}${nextestSetup}export PATH CARGO_INCREMENTAL=0
 rc=0
 ${payload}`;
 }
@@ -737,11 +850,11 @@ function report(table, dir) {
 
 const USAGE = `usage: fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...] [--gha 8] [--hosts 1]
   [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 24]
-  [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+  [--integration-jobs 8] [--ui-shards 4] [--hub-shards 4] [--daemon-shards 2] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
   fleet.mjs verdict RUN_DIR`;
 
 // The smallest value of each numeric option.
-const MINIMUM = { gha: 0, hosts: 0, xeno: 0, shards: 1, "integration-jobs": 1, batch: 1, "host-jobs": 1, "host-shards": 1, ttl: 60, deadline: 1, hedge: 1 };
+const MINIMUM = { gha: 0, hosts: 0, xeno: 0, shards: 1, "integration-jobs": 1, "ui-shards": 1, "hub-shards": 1, "daemon-shards": 1, batch: 1, "host-jobs": 1, "host-shards": 1, ttl: 60, deadline: 1, hedge: 1 };
 
 function badUsage(why) {
   console.error(`fleet: ${why}\n${USAGE}`);
@@ -763,7 +876,7 @@ async function main() {
     return Bun.write(args[1], res);
   }
   if (mode === "--help" || mode === "-h") return console.log(USAGE);
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 8, "ui-shards": 4, "hub-shards": 4, "daemon-shards": 2, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
@@ -787,7 +900,7 @@ async function main() {
   const blobs = new Map();
   for (const f of (await sh(["git", "grep", "-lE", "#\\[(tokio::)?test", sha, "--", "crates"], false)).split("\n")) blobs.set(f.slice(sha.length + 1), "#[test]");
   const crates = testedCrates(tree, f => blobs.get(f) ?? "");
-  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"] }), o.only);
+  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"], uiShards: o["ui-shards"], hubShards: o["hub-shards"], daemonShards: o["daemon-shards"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });
   const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, deadline: o.deadline, workflowRef: o["workflow-ref"], seq: 0, boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
@@ -841,7 +954,8 @@ async function main() {
   // What the verdict holds the run to, taken from the request and the revision, not from the jobs.
   const groups = o.only ? o.only.split(",") : o.os === "linux" ? [...Object.keys(GATE), "crates", "integration", "lib"] : ["integration", "lib"];
   // Off Linux only what gates on that OS runs, so the Linux run is the one held to every target.
-  const targets = o.os !== "linux" ? [] : testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]));
+  const integrationRs = o.os === "linux" ? await sh(["git", "show", `${sha}:src-tauri/tests/integration.rs`], false) : "";
+  const targets = o.os !== "linux" ? [] : testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]), integrationRs);
   const table = { sha, os: o.os, shards: o.shards, groups, targets, jobs };
   let files = 0;
   const record = results => {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::{Emitter, State};
 
-pub const PAIRED_HOST_INVENTORY_CHANGED_EVENT: &str = "paired_host_inventory_changed";
+pub use ferryx_paired_host_runtime::service::PAIRED_HOST_INVENTORY_CHANGED_EVENT;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

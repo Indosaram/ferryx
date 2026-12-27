@@ -602,7 +602,7 @@ async fn a_promotion_reopens_the_hub_on_the_staged_database_before_the_first_gen
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.into(),
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         source_message_id: "d-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id,
@@ -1147,10 +1147,11 @@ async fn the_daemon_wire_hub_start_starts_the_stopped_hub_for_the_owner_only() {
     let pool = ferryx_hub::storage::memory().await.unwrap();
     ferryx_hub::control::mark_stopped(&pool).await.unwrap();
     let effects = CountingEffects::new();
-    let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &effects);
+    let server = Arc::new(DaemonServer::new());
+    let (mut launch, _) = test_launch(pool.clone(), HubConfig::default(), &effects);
+    launch.server = Arc::clone(&server) as Arc<dyn HubDaemonHost>;
     let running = Arc::new(tokio::sync::Mutex::new(None));
     publish_hub(&launch, &running);
-    let server = Arc::clone(&launch.server);
     let exchange = |origin: Option<PeerOrigin>| {
         let server = Arc::clone(&server);
         async move {

@@ -7,6 +7,16 @@ pub enum AccountHomeEnv {
     Codex(PathBuf),
 }
 
+impl AccountHomeEnv {
+    /// The variable the provider's CLI reads its home from, and that home.
+    pub fn variable(&self) -> (&'static str, &Path) {
+        match self {
+            Self::Claude(path) => ("CLAUDE_CONFIG_DIR", path),
+            Self::Codex(path) => ("CODEX_HOME", path),
+        }
+    }
+}
+
 /// Trusted paths resolved by the spawning daemon (or by the remote staging layer).
 #[derive(Debug, Clone, Default)]
 pub struct PaneEnvInputs {
@@ -212,10 +222,7 @@ pub fn compose_pane_env(
         }
     }
     if let Some(home) = &inputs.resolved_account_home {
-        let (key, path) = match home {
-            AccountHomeEnv::Claude(path) => ("CLAUDE_CONFIG_DIR", path),
-            AccountHomeEnv::Codex(path) => ("CODEX_HOME", path),
-        };
+        let (key, path) = home.variable();
         if windows_path_sep {
             env.retain(|name, _| !name.eq_ignore_ascii_case(key));
         }

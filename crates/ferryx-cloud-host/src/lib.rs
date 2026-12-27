@@ -1,12 +1,17 @@
-//! Cloud sandbox providers, the machine catalog, the idle lifecycle and the slot pool. The
-//! `ferryx-cli cloud` command and box enrollment stay in `ferryx`, which re-exports these
-//! modules as `ferryx_lib::cloud_host`.
+//! Cloud sandbox providers, the machine catalog, the idle lifecycle, the slot pool, relay
+//! enrollment, the credential proxy/tunnel, and the `ferryx-cli cloud` command. Desktop Tauri
+//! command wrappers stay in `ferryx`, which re-exports these modules as `ferryx_lib::cloud_host`.
 
 pub mod bootstrap;
 pub mod catalog;
+pub mod cli;
+pub mod credential_proxy;
+pub mod credential_rules;
+pub mod enroll;
 pub mod lifecycle;
 pub mod pool;
 pub mod provider;
+pub mod proxy_tunnel;
 pub mod reaper;
 pub mod slots;
 pub mod sync;

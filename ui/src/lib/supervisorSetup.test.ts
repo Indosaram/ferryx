@@ -30,12 +30,11 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: ipc.invok
 
 function wireStatus(nextAction: string, over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    engineEnabled: true,
-    engineInstalled: true,
-    engineState: "ready",
-    engineFault: null,
-    missingCapabilities: [],
-    restartRequired: false,
+    core: { harness: "codex", available: true, reason: null, fallback: null },
+    coreModel: null,
+    modelRequired: false,
+    signInRequired: false,
+    fault: null,
     owner: { supervisorId: "sup-1", ownerPrincipal: "local:me" },
     projects: 2,
     intake: { unifiedOpen: true, legacy: "stopped", origin: "cutover", legacyHistory: true },
@@ -60,13 +59,12 @@ afterEach(() => localStorage.clear());
 describe("normalizeSetupStatus", () => {
   it("reads the full contract", () => {
     expect(normalizeSetupStatus(wireStatus("none"))).toEqual({
-      engineEnabled: true,
-      engineInstalled: true,
-      engineState: "ready",
-      engineFault: null,
+      core: { harness: "codex", available: true, reason: null, fallback: null },
+      coreModel: null,
+      modelRequired: false,
+      signInRequired: false,
+      fault: null,
       supervisorHealthy: true,
-      missingCapabilities: [],
-      restartRequired: false,
       owner: { supervisorId: "sup-1", ownerPrincipal: "local:me" },
       projects: 2,
       intake: { unifiedOpen: true, legacy: "stopped", origin: "cutover", legacyHistory: true },
@@ -79,7 +77,7 @@ describe("normalizeSetupStatus", () => {
   });
 
   it("reads a failed runtime install and words it for the person", () => {
-    const parsed = status("fix_engine", { mhcInstall: { code: "MHC_INSTALL_FAILED", message: "the supervisor runtime (mhc) was not installed: timed out" } });
+    const parsed = status("fix_core", { mhcInstall: { code: "MHC_INSTALL_FAILED", message: "the supervisor runtime (mhc) was not installed: timed out" } });
     expect(parsed.mhcInstall).toEqual({ code: MHC_INSTALL_FAILED, message: "the supervisor runtime (mhc) was not installed: timed out" });
     expect(setupErrorText(parsed.mhcInstall!)).toMatch(/^Couldn't download the agent runtime\..*try again\. \(the supervisor runtime \(mhc\) was not installed: timed out\)$/);
     expect(setupErrorText({ code: "FORBIDDEN", message: "view device" })).toBe("FORBIDDEN: view device");
@@ -90,7 +88,7 @@ describe("normalizeSetupStatus", () => {
     ["null", null],
     ["an array", []],
     ["a string", "none"],
-    ["no nextAction", { engineEnabled: true }],
+    ["no nextAction", { modelRequired: true }],
     ["an unknown nextAction", wireStatus("launch_rockets")],
   ])("is null (unknown) for %s", (_label, raw) => {
     expect(normalizeSetupStatus(raw)).toBeNull();
@@ -98,21 +96,19 @@ describe("normalizeSetupStatus", () => {
 
   it("tolerates malformed fields without throwing", () => {
     const parsed = normalizeSetupStatus({
-      nextAction: "fix_engine",
-      engineFault: { code: 7 },
-      missingCapabilities: ["memory_receipts", 3, ""],
+      nextAction: "fix_core",
+      fault: { code: 7 },
       owner: { supervisorId: "" },
       projects: -4,
       adoptable: "9",
       memoryImport: null,
       intake: "open",
     })!;
-    expect(parsed.engineState).toBe("absent");
-    expect(parsed.engineFault).toEqual({ code: "", message: "" });
+    expect(parsed.core).toEqual({ harness: null, available: false, reason: null, fallback: null });
+    expect(parsed.fault).toEqual({ code: "", message: "" });
     // An older daemon that does not report it reads as healthy: unknown never nags.
     expect(parsed.supervisorHealthy).toBe(true);
     expect(normalizeSetupStatus({ ...wireStatus("none"), supervisorHealthy: false })!.supervisorHealthy).toBe(false);
-    expect(parsed.missingCapabilities).toEqual(["memory_receipts"]);
     expect(parsed.owner).toBeNull();
     expect(parsed.projects).toBe(0);
     expect(parsed.adoptable).toBe(0);
@@ -122,7 +118,7 @@ describe("normalizeSetupStatus", () => {
 
   it("rides the supervisor snapshot and stays absent for an older daemon", () => {
     const base = { hub: { available: true, running: true } };
-    expect(normalizeSnapshot({ ...base, setup: wireStatus("enable_engine") }).setup?.nextAction).toBe("enable_engine");
+    expect(normalizeSnapshot({ ...base, setup: wireStatus("create_owner") }).setup?.nextAction).toBe("create_owner");
     expect(normalizeSnapshot(base).setup).toBeUndefined();
     expect(normalizeSnapshot({ ...base, setup: { bogus: true } }).setup).toBeUndefined();
   });
@@ -130,10 +126,11 @@ describe("normalizeSetupStatus", () => {
 
 describe("readiness and actionFor", () => {
   const table: Array<[SetupNextAction, string, string, "run_setup" | "adopt" | null]> = [
-    ["enable_engine", "needs_setup", "Turn on the supervisor", "run_setup"],
-    ["restart_required", "working", "Restarting the supervisor...", null],
-    ["wait_engine", "working", "Starting the supervisor engine", null],
-    ["fix_engine", "blocked", "The supervisor engine needs attention", null],
+    ["unsupported_platform", "blocked", "The supervisor can't run on this computer", null],
+    ["wait_core", "working", "Starting the supervisor core", null],
+    ["sign_in", "needs_setup", "Sign in to codex", null],
+    ["fix_core", "blocked", "The supervisor core can't run", null],
+    ["choose_model", "needs_setup", "Choose a model for codex", null],
     ["create_owner", "needs_setup", "Finish supervisor setup", "run_setup"],
     ["map_projects", "needs_setup", "Finish supervisor setup", "run_setup"],
     ["cutover", "needs_setup", "Finish supervisor setup", "run_setup"],
@@ -162,7 +159,7 @@ describe("readiness and actionFor", () => {
 
   it("needs attention only for needs_setup and blocked", () => {
     const asks = SETUP_NEXT_ACTIONS.filter((kind) => setupNeedsAttention(status(kind)));
-    expect(asks).toEqual(["enable_engine", "fix_engine", "create_owner", "map_projects", "cutover", "adopt"]);
+    expect(asks).toEqual(["unsupported_platform", "sign_in", "fix_core", "choose_model", "create_owner", "map_projects", "cutover", "adopt"]);
   });
 
   it("counts setup finished once the supervisor runs on its own, adoption offers included", () => {
@@ -185,48 +182,36 @@ describe("readiness and actionFor", () => {
     expect(action.description).toContain("ferryx hub cutover");
   });
 
-  it("explains an engine fault with its missing capabilities and fault code", () => {
+  it("explains a core that cannot run with its reason and fault code", () => {
     const description = actionFor(
-      status("fix_engine", {
-        engineState: "degraded",
-        engineFault: { code: "MHC_CAPABILITY_MISSING", message: "Engine refused the profile." },
-        missingCapabilities: ["memory_receipts", "tools_exclude"],
+      status("fix_core", {
+        core: { harness: "codex", available: false, reason: "binary not found" },
+        fault: { code: "GOAL_LAUNCH_FAILED", message: "1 goal(s) failed to launch." },
       }),
     ).description;
-    expect(description).toContain("Engine refused the profile.");
-    expect(description).toContain("memory_receipts, tools_exclude");
-    expect(description).toContain("MHC_CAPABILITY_MISSING");
+    expect(description).toContain("binary not found");
+    expect(description).toContain("GOAL_LAUNCH_FAILED");
   });
 
-  it("falls back to the engine state when a fault carries nothing", () => {
-    expect(actionFor(status("fix_engine", { engineState: "stopped" })).description).toContain('"stopped"');
+  it.each<SetupNextAction>(["none", "adopt", "cutover"])("blocks nextAction %s while the core's recorded calls are failing", (kind) => {
+    const current = status(kind, {
+      supervisorHealthy: false,
+      fault: { code: "MHC_PROVIDER", message: "4 of the last 6 supervisor core calls failed (MHC_PROVIDER)" },
+    });
+    expect(readiness(current)).toBe("blocked");
+    expect(setupNeedsAttention(current)).toBe(true);
+    expect(setupFinished(current)).toBe(false);
+    const action = actionFor(current);
+    expect(action.label).toBe("The supervisor is failing");
+    expect(action.description).toContain("MHC_PROVIDER");
+    expect(action.primary).toBeNull();
+    expect(row(current, "core")).toMatchObject({ state: "blocked", detail: "MHC_PROVIDER" });
   });
 
-  // The engine's own calls decide this, not its self-report: a ready-looking engine whose turns
-  // keep failing is blocked and every step waits on it.
-  it.each<SetupNextAction>(["none", "adopt", "cutover", "fix_engine"])(
-    "blocks nextAction %s while the engine's recorded calls are failing",
-    (kind) => {
-      const current = status(kind, {
-        supervisorHealthy: false,
-        engineState: "degraded",
-        engineFault: { code: "MHC_PROVIDER", message: "4 of the last 6 supervisor engine calls failed (MHC_PROVIDER)" },
-      });
-      expect(readiness(current)).toBe("blocked");
-      expect(setupNeedsAttention(current)).toBe(true);
-      expect(setupFinished(current)).toBe(false);
-      const action = actionFor(current);
-      expect(action.label).toBe("The supervisor engine is failing");
-      expect(action.description).toContain("MHC_PROVIDER");
-      expect(action.primary).toBeNull();
-      expect(row(current, "engine_ready")).toMatchObject({ state: "blocked", detail: "MHC_PROVIDER" });
-    },
-  );
-
-  it("leaves a healthy engine's setup order alone", () => {
+  it("leaves a healthy core's setup order alone", () => {
     expect(readiness(status("adopt", { supervisorHealthy: true }))).toBe("needs_setup");
     expect(actionFor(status("adopt", { supervisorHealthy: true })).kind).toBe("adopt");
-    expect(row(status("adopt", { supervisorHealthy: true }), "engine_ready")).toMatchObject({ state: "done", detail: "Ready" });
+    expect(row(status("adopt", { supervisorHealthy: true }), "core")).toMatchObject({ state: "done", detail: "codex" });
   });
 });
 
@@ -234,9 +219,7 @@ describe("readiness and actionFor", () => {
 function bare(nextAction: SetupNextAction, over: Record<string, unknown> = {}): SetupStatus {
   return normalizeSetupStatus({
     nextAction,
-    engineEnabled: false,
-    engineInstalled: true,
-    engineState: "absent",
+    core: { harness: "codex", available: true, reason: null, fallback: null },
     owner: null,
     projects: 0,
     intake: { unifiedOpen: false, legacy: "open", origin: "upgrade", legacyHistory: true },
@@ -253,9 +236,9 @@ function row(status: SetupStatus, id: SetupChecklistRowId) {
 
 describe("setupChecklist", () => {
   it("lists the stages in order and hides memory when import was not chosen", () => {
-    expect(setupChecklist(bare("enable_engine")).map((item) => item.id)).toEqual([
-      "engine_on",
-      "engine_ready",
+    expect(setupChecklist(bare("create_owner")).map((item) => item.id)).toEqual([
+      "core",
+      "model",
       "owner",
       "projects",
       "cutover",
@@ -265,25 +248,25 @@ describe("setupChecklist", () => {
   });
 
   it.each<[string, Record<string, unknown>, SetupNextAction, string, string]>([
-    ["off", {}, "enable_engine", "pending", "Off"],
-    ["on", { engineEnabled: true }, "wait_engine", "done", "On"],
-    ["enabled but not installed", { engineEnabled: true, engineInstalled: false }, "fix_engine", "blocked", "Not included in this install"],
-    ["restarting now", { engineEnabled: true, restartRequired: true }, "restart_required", "active", "Restarting to apply the change"],
-    ["restart pending", { engineEnabled: true, restartRequired: true }, "create_owner", "pending", "Restarting to apply the change"],
-  ])("engine on: %s", (_label, over, next, state, detail) => {
-    expect(row(bare(next, over), "engine_on")).toMatchObject({ state, detail });
+    ["ready", {}, "none", "done", "codex"],
+    ["starting", { core: { available: false } }, "wait_core", "active", "Starting"],
+    ["unsupported", { core: { available: false } }, "unsupported_platform", "blocked", "No supervisor core can run on this computer"],
+    ["signed out", { core: { harness: "codex", available: false }, signInRequired: true }, "sign_in", "blocked", "Sign in to codex"],
+    [
+      "down with a fallback",
+      { core: { harness: "codex", available: false, reason: "binary not found", fallback: "pi" } },
+      "fix_core",
+      "blocked",
+      "binary not found; pi answers meanwhile",
+    ],
+  ])("core: %s", (_label, over, next, state, detail) => {
+    expect(row(bare(next, over), "core")).toMatchObject({ state, detail });
   });
 
-  it.each<[string, Record<string, unknown>, SetupNextAction, string, string]>([
-    ["ready", { engineState: "ready" }, "none", "done", "Ready"],
-    ["starting", { engineEnabled: true, engineState: "starting" }, "wait_engine", "active", "Starting"],
-    ["fault with code", { engineState: "degraded", engineFault: { code: "MHC_CAPABILITY_MISSING", message: "x" } }, "fix_engine", "blocked", "MHC_CAPABILITY_MISSING"],
-    ["fault without code", { engineState: "degraded", engineFault: { message: "x" } }, "fix_engine", "blocked", "degraded"],
-    ["fix without a fault", { engineState: "stopped" }, "fix_engine", "blocked", "stopped"],
-    ["engine off", {}, "enable_engine", "pending", "Waits for the engine to be on"],
-    ["enabled, not started", { engineEnabled: true, engineState: "stopped" }, "create_owner", "pending", "stopped"],
-  ])("engine ready: %s", (_label, over, next, state, detail) => {
-    expect(row(bare(next, over), "engine_ready")).toMatchObject({ state, detail });
+  it("model: asks for a choice only when the harness refused without one", () => {
+    expect(row(bare("choose_model", { modelRequired: true }), "model")).toMatchObject({ state: "blocked", detail: "Choose a model" });
+    expect(row(bare("none", { coreModel: "a/b" }), "model")).toMatchObject({ state: "done", detail: "a/b" });
+    expect(row(bare("none"), "model")).toMatchObject({ state: "done", detail: "The harness's default" });
   });
 
   it("owner: pending without one, done with the principal", () => {
@@ -311,8 +294,8 @@ describe("setupChecklist", () => {
     expect(row(bare("cutover", { intake }), "cutover")).toMatchObject({ state, detail });
   });
 
-  it("cutover: waits for the engine when it cuts over automatically", () => {
-    expect(row(bare("wait_engine", { autoCutover: true }), "cutover")).toMatchObject({ state: "pending", detail: "waiting for the engine" });
+  it("cutover: waits for the core when it cuts over automatically", () => {
+    expect(row(bare("wait_core", { autoCutover: true }), "cutover")).toMatchObject({ state: "pending", detail: "waiting for the core" });
   });
 
   it.each<[string, Record<string, unknown>, SetupNextAction, string, string]>([
@@ -331,15 +314,13 @@ describe("setupChecklist", () => {
 
   it("has at most one active row: the stage in progress", () => {
     for (const next of SETUP_NEXT_ACTIONS) {
-      const status = bare(next, { engineEnabled: true, restartRequired: next === "restart_required", memoryImport: { enabled: true } });
+      const status = bare(next, { memoryImport: { enabled: true } });
       expect(setupChecklist(status).filter((item) => item.state === "active").length).toBeLessThanOrEqual(1);
     }
   });
 
   it("is all done after an upgrade that cut over, imported and has nothing to adopt", () => {
     const done = bare("none", {
-      engineEnabled: true,
-      engineState: "ready",
       owner: { supervisorId: "sup-1", ownerPrincipal: "local:me" },
       projects: 2,
       intake: { unifiedOpen: true, legacy: "stopped", origin: "cutover", legacyHistory: true },
@@ -383,10 +364,10 @@ describe("adopt-all parsing", () => {
 describe("desktop IPC wrappers", () => {
   it("runs setup with the options and refetches the snapshot", async () => {
     ipc.invoke.mockImplementation(async (command: string) =>
-      command === "cmd_supervisor_setup_run" ? wireStatus("wait_engine") : { hub: { available: true, running: true }, setup: wireStatus("wait_engine") },
+      command === "cmd_supervisor_setup_run" ? wireStatus("wait_core") : { hub: { available: true, running: true }, setup: wireStatus("wait_core") },
     );
     const result = await runSetup({ importMemory: false, projects: [{ name: "ferryx", path: "/code/ferryx" }] });
-    expect(result).toMatchObject({ kind: "ok", status: { nextAction: "wait_engine" } });
+    expect(result).toMatchObject({ kind: "ok", status: { nextAction: "wait_core" } });
     expect(ipc.invoke.mock.calls).toEqual([
       ["cmd_supervisor_setup_run", { importMemory: false, projects: [{ name: "ferryx", path: "/code/ferryx" }] }],
       ["cmd_supervisor_snapshot"],
@@ -402,7 +383,7 @@ describe("desktop IPC wrappers", () => {
   });
 
   it("maps an unparseable status to INVALID_RESPONSE", async () => {
-    ipc.invoke.mockResolvedValue({ engineEnabled: true });
+    ipc.invoke.mockResolvedValue({ modelRequired: true });
     await expect(getSetupStatus()).resolves.toMatchObject({ kind: "error", code: "INVALID_RESPONSE" });
   });
 
@@ -415,10 +396,10 @@ describe("desktop IPC wrappers", () => {
 
 describe("banner dismissal storage", () => {
   it("remembers dismissed kinds once each under the ferryx key", () => {
-    dismissSetupKind("enable_engine");
-    dismissSetupKind("enable_engine");
+    dismissSetupKind("create_owner");
+    dismissSetupKind("create_owner");
     dismissSetupKind("adopt");
-    expect(loadDismissedSetupKinds()).toEqual(["enable_engine", "adopt"]);
+    expect(loadDismissedSetupKinds()).toEqual(["create_owner", "adopt"]);
     expect(SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY.startsWith("ferryx.")).toBe(true);
   });
 

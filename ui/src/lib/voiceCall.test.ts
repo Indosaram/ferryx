@@ -41,7 +41,6 @@ function view(goals: UnifiedGoal[]): UnifiedSupervisorView {
     identity: { supervisorId: "s1", ownerPrincipal: "owner" },
     projects: [{ projectId: "p1", name: "Ferryx" }],
     goals,
-    health: null,
     error: null,
   };
 }

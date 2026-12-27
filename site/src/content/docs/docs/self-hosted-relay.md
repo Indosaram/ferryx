@@ -70,15 +70,15 @@ In a unified single-binary deployment, both roles run inside `ferryx-relay` on p
 
 ## Building and Installing the Binaries
 
-The repository provides two dedicated server binaries defined in `src-tauri/Cargo.toml`:
+The repository provides two dedicated standalone server crates:
 
-- `ferryx-relay`: Unified server containing both the tunnel proxy and the embedded account service router.
-- `ferryx-account`: Standalone account management service (if run independently).
+- `ferryx-relay` (`crates/ferryx-relay`): Unified server containing both the tunnel proxy and the embedded account service router.
+- `ferryx-account` (`crates/ferryx-account`): Standalone account management service (if run independently).
 
 ### Prerequisites
 
-- Rust stable (at least 1.82), Zig 0.17.0, and initialized repository submodules for the pinned Ghostty build
-- `pkg-config` and a C compiler. Building with `--no-default-features` leaves out the desktop GUI and remote desktop stacks, so GTK, WebKitGTK and FFmpeg are not needed
+- Rust stable (at least 1.82); Zig 0.17.0 and initialized repository submodules are also needed if you build `ferryx-cli` from `src-tauri`
+- `pkg-config` and a C compiler. The standalone server crates (and `ferryx-cli` with `--no-default-features`) leave out the desktop GUI and remote desktop stacks, so GTK, WebKitGTK and FFmpeg are not needed
 
 ### Compilation
 
@@ -86,20 +86,20 @@ Build the release binaries from the project root:
 
 ```bash
 # Build the unified relay binary
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --bin ferryx-relay
+cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay
 
 # Build the headless client CLI if needed (from the same checkout)
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli
 ```
 
 The compiled binaries will be located at:
-- `src-tauri/target/release/ferryx-relay`
+- `crates/ferryx-relay/target/release/ferryx-relay`
 - `src-tauri/target/release/ferryx-cli`
 
 Install `ferryx-relay` to `/usr/local/bin`:
 
 ```bash
-sudo install -m 755 src-tauri/target/release/ferryx-relay /usr/local/bin/ferryx-relay
+sudo install -m 755 crates/ferryx-relay/target/release/ferryx-relay /usr/local/bin/ferryx-relay
 ```
 
 ---

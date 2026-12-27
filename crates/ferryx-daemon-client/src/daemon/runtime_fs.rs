@@ -10,8 +10,13 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+pub use ferryx_foundation::runtime_paths::{
+    ensure_runtime_directory, validate_safe_ownership_and_type,
+    validate_safe_ownership_and_type_for_uid, RuntimeNodeKind,
+};
 
 /// True when a daemon from before the rename still holds the legacy directory's `daemon.lock`.
 #[cfg(unix)]
@@ -34,93 +39,6 @@ pub fn legacy_owner_socket_path() -> Option<PathBuf> {
 #[cfg(not(unix))]
 pub fn legacy_owner_socket_path() -> Option<PathBuf> {
     None
-}
-
-#[derive(Clone, Copy)]
-pub enum RuntimeNodeKind {
-    Directory,
-    RegularFile,
-    Socket,
-}
-
-#[cfg(unix)]
-pub fn validate_safe_ownership_and_type_for_uid(
-    path: &Path,
-    kind: RuntimeNodeKind,
-    expected_uid: libc::uid_t,
-) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Path {} is a symlink, which is prohibited for daemon runtime",
-            path.display()
-        ));
-    }
-    if meta.uid() != expected_uid {
-        return Err(format!(
-            "Path {} is owned by UID {} (expected current UID {})",
-            path.display(),
-            meta.uid(),
-            expected_uid
-        ));
-    }
-    let valid_type = match kind {
-        RuntimeNodeKind::Directory => meta.file_type().is_dir(),
-        RuntimeNodeKind::RegularFile => meta.file_type().is_file(),
-        RuntimeNodeKind::Socket => meta.file_type().is_socket(),
-    };
-    if !valid_type {
-        return Err(format!(
-            "Path {} has an invalid runtime node type",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn validate_safe_ownership_and_type_for_uid(
-    path: &Path,
-    kind: RuntimeNodeKind,
-    _expected_uid: u32,
-) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Path {} is a symlink, which is prohibited for daemon runtime",
-            path.display()
-        ));
-    }
-    let valid_type = match kind {
-        RuntimeNodeKind::Directory => meta.file_type().is_dir(),
-        RuntimeNodeKind::RegularFile | RuntimeNodeKind::Socket => !meta.file_type().is_dir(),
-    };
-    if !valid_type {
-        return Err(format!(
-            "Path {} has an invalid runtime node type",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
-    // SAFETY:
-    // Category: Foreign Function Interface (FFI).
-    // Invariant: `libc::getuid` is a stateless, side-effect-free POSIX syscall wrapper that
-    // takes no arguments, dereferences no pointers, and always returns the current process's UID.
-    validate_safe_ownership_and_type_for_uid(path, kind, unsafe { libc::getuid() })
-}
-
-#[cfg(not(unix))]
-pub fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
-    validate_safe_ownership_and_type_for_uid(path, kind, 0)
 }
 
 #[cfg(unix)]

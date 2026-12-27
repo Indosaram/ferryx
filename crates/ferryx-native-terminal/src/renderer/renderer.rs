@@ -256,6 +256,7 @@ impl NativeTerminalRenderer {
         selection: Option<&SelectionSnapshot>,
     ) -> Result<OffscreenFrame, NativeTerminalError> {
         let (width_px, height_px) = self.validate_and_dims(snapshot)?;
+        let errors = self.gpu.error_scope();
         let (atlas_handle, atlas_is_shared) = self.atlas_handle();
         let mut atlas = atlas_handle.lock();
         let (rebuilt, reused) =
@@ -332,9 +333,10 @@ impl NativeTerminalRenderer {
         self.gpu.queue.submit(Some(encoder.finish()));
         drop(atlas);
 
-        self.gpu.check_error()?;
+        errors.finish()?;
+        let errors = self.gpu.error_scope();
         let mut frame = target.readback_frame(&self.gpu.device, snapshot.rows)?;
-        self.gpu.check_error()?;
+        errors.finish()?;
 
         frame.rebuilt_row_count = rebuilt;
         frame.reused_row_count = reused;
@@ -352,6 +354,7 @@ impl NativeTerminalRenderer {
         format: wgpu::TextureFormat,
     ) -> Result<(u16, u16), NativeTerminalError> {
         let (_, _) = self.validate_and_dims(snapshot)?;
+        let errors = self.gpu.error_scope();
         let (atlas_handle, atlas_is_shared) = self.atlas_handle();
         let mut atlas = atlas_handle.lock();
         let (rebuilt, reused) =
@@ -413,7 +416,7 @@ impl NativeTerminalRenderer {
             },
         );
         self.gpu.queue.submit(Some(encoder.finish()));
-        self.gpu.check_error()?;
+        errors.finish()?;
 
         Ok((rebuilt, reused))
     }
@@ -444,6 +447,7 @@ impl NativeTerminalRenderer {
             attention_frame,
         } = options;
         let (terminal_width_px, terminal_height_px) = self.validate_and_dims(snapshot)?;
+        let errors = self.gpu.error_scope();
         let right = viewport
             .x
             .checked_add(viewport.width)
@@ -574,7 +578,7 @@ impl NativeTerminalRenderer {
             },
         );
         self.gpu.queue.submit(Some(encoder.finish()));
-        self.gpu.check_error()?;
+        errors.finish()?;
         Ok((rebuilt, reused))
     }
 
@@ -634,6 +638,7 @@ impl NativeTerminalRenderer {
             scrollbar_overlay,
             attention_frame,
         } = options;
+        let errors = self.gpu.error_scope();
         let target = RenderTarget::new(&self.gpu.device, surface_width_px, surface_height_px);
         let (rebuilt, reused) = self.render_to_surface_viewport_internal(
             snapshot,
@@ -658,10 +663,11 @@ impl NativeTerminalRenderer {
             });
         target.copy_to_staging(&mut encoder);
         self.gpu.queue.submit(Some(encoder.finish()));
-        self.gpu.check_error()?;
+        errors.finish()?;
 
+        let errors = self.gpu.error_scope();
         let mut frame = target.readback_frame(&self.gpu.device, snapshot.rows)?;
-        self.gpu.check_error()?;
+        errors.finish()?;
 
         frame.rebuilt_row_count = rebuilt;
         frame.reused_row_count = reused;
@@ -742,6 +748,43 @@ mod tests {
         ));
         assert!(std::sync::Arc::ptr_eq(&first.gpu.queue, &second.gpu.queue));
         assert!(std::sync::Arc::ptr_eq(&first.pipelines, &second.pipelines));
+    }
+
+    #[test]
+    fn a_gpu_error_from_another_thread_does_not_fail_a_terminal_frame() {
+        let mut renderer = NativeTerminalRenderer::new(dense_config()).expect("real GPU");
+        let snapshot = dense_snapshot(2, 1, 0, 1);
+        let device = std::sync::Arc::clone(&renderer.gpu.device);
+        // Remote desktop video uses this device from its own thread.
+        std::thread::spawn(move || {
+            let _invalid = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("invalid buffer of another surface"),
+                size: 4,
+                usage: wgpu::BufferUsages::empty(),
+                mapped_at_creation: false,
+            });
+        })
+        .join()
+        .unwrap();
+        renderer
+            .render_snapshot(&snapshot, None)
+            .expect("another surface's GPU error must not drop this frame");
+    }
+
+    #[test]
+    fn a_terminal_frame_reports_its_own_gpu_error_once() {
+        let mut renderer = NativeTerminalRenderer::new(dense_config()).expect("real GPU");
+        let snapshot = dense_snapshot(2, 1, 0, 1);
+        let target = RenderTarget::new(&renderer.gpu.device, 64, 64);
+        let mismatched = wgpu::TextureFormat::Bgra8Unorm;
+        assert_ne!(mismatched, TARGET_FORMAT);
+        assert!(matches!(
+            renderer.render_to_surface_view(&snapshot, None, &target.view, 64, 64, mismatched),
+            Err(NativeTerminalError::GpuPipelineError(_))
+        ));
+        renderer
+            .render_to_surface_view(&snapshot, None, &target.view, 64, 64, TARGET_FORMAT)
+            .expect("a reported error must not fail the next frame");
     }
 
     // Shared-surface tests use cell sizes no other test uses, so their atlas keys stay private.
@@ -1252,6 +1295,7 @@ mod tests {
             let snapshot = dense_snapshot(2, 1, 0, 1);
             let mut renderer = NativeTerminalRenderer::new(config).unwrap();
             renderer.atlas().max_dimension = 1024;
+            let errors = renderer.gpu.error_scope();
             // When/Then: a real render rejects before texture upload/target creation.
             assert!(matches!(
                 renderer.render_snapshot(&snapshot, None),
@@ -1259,7 +1303,7 @@ mod tests {
             ));
             assert_eq!(renderer.atlas().stats(&config).entry_count, 0);
             assert!(renderer.target.is_none());
-            renderer.gpu.check_error().unwrap();
+            errors.finish().unwrap();
             // The final non-power-of-two candidate is also considered, not skipped.
             renderer.atlas().max_dimension = 1500;
             let actual = renderer.render_snapshot(&snapshot, None).unwrap();
@@ -1407,6 +1451,7 @@ mod tests {
                     )
                     .unwrap();
             }
+            let errors = renderer.gpu.error_scope();
             let mut encoder = renderer
                 .gpu
                 .device
@@ -1414,7 +1459,7 @@ mod tests {
             target.copy_to_staging(&mut encoder);
             renderer.gpu.queue.submit(Some(encoder.finish()));
             let actual = target.readback_frame(&renderer.gpu.device, 25).unwrap();
-            renderer.gpu.check_error().unwrap();
+            errors.finish().unwrap();
             // Then: all terminal pixels equal the independently rendered offscreen frame.
             assert_eq!(renderer.atlas().growth_count, 1);
             assert_eq!(

@@ -1,6 +1,14 @@
-use super::*;
-use crate::ssh::{SshAuthMethod, SshHostSource};
+use crate::ipc::ssh::SshHostStore;
+use crate::ssh::projects::{
+    enabled_host, guard_reveal, identity, persist, resolve, save, store_path, unregister,
+    RemoteProject,
+};
+use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
 use crate::worktree::WorkspaceRegistry;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn fixture() -> (tempfile::TempDir, PathBuf, SshHost) {
     let dir = tempfile::tempdir().unwrap();

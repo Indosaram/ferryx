@@ -2,12 +2,14 @@
 use super::tests::FakeEngine;
 use super::*;
 use crate::remote::auth::DevicePermission;
+use crate::remote::browser_backend::{DesktopScope, RemoteBrowserError};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::server::{browser_scope_of, create_remote_router};
 use crate::remote::state::RemoteGatewayState;
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
 use axum::http::StatusCode;
+use std::sync::Arc;
 
 struct Gateway {
     state: Arc<RemoteGatewayState>,

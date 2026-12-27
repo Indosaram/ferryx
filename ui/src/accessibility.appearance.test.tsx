@@ -348,6 +348,7 @@ describe("appearance AA contrast enforcement", () => {
         ["--chat-foreground", "--chat-user-bubble"],
         // --chat-screen is the shipped canvas token (there is no --chat-background).
         ["--chat-foreground", "--chat-screen"],
+        ["--destructive-foreground", "--destructive"],
       ]) {
         const fg = computed.getPropertyValue(foreground).trim();
         const bg = computed.getPropertyValue(background).trim();

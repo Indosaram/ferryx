@@ -20,5 +20,3 @@ thiserror = "2.0"
 
 [dev-dependencies]
 uuid = { version = "1.26", features = ["v4"] }
-
-[workspace]

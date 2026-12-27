@@ -422,6 +422,7 @@ add_persistent_target() {
 
 [ -n "${FERRYX_TARGET_DIR:-}" ] && add_persistent_target "$FERRYX_TARGET_DIR"
 add_persistent_target "$WORKTREE_ROOT/.target"
+add_persistent_target "$CANONICAL/target"
 add_persistent_target "$CANONICAL/src-tauri/target"
 
 if [ -d "$WORKTREE_ROOT" ]; then

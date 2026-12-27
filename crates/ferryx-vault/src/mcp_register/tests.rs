@@ -531,7 +531,7 @@ fn unparsable_config_returns_config_unparsable_and_creates_no_backup() {
 }
 
 #[test]
-fn stub_claude_and_codex_cli_runners_record_exact_argv() {
+fn claude_registers_through_its_cli_and_codex_with_a_tool_timeout() {
     let home = TempDir::new().unwrap();
 
     let runner = RecordingCliRunner::with_available(&["claude", "codex"]);
@@ -555,10 +555,32 @@ fn stub_claude_and_codex_cli_runners_record_exact_argv() {
         &runner,
     )
     .unwrap();
-    assert_eq!(codex.method, InstallMethod::Cli);
+    assert_eq!(
+        codex.method,
+        InstallMethod::ConfigFile,
+        "the Codex CLI cannot set the tool timeout"
+    );
+    let codex_config = home.path().join(".codex").join("config.toml");
+    let written = fs::read_to_string(&codex_config).unwrap();
+    let timeout = "tool_timeout_sec = 360\n";
+    assert!(written.contains(timeout), "{written}");
+
+    // An entry of an older build gains the timeout; the next install leaves it alone.
+    fs::write(&codex_config, written.replace(timeout, "")).unwrap();
+    for method in [InstallMethod::ConfigFile, InstallMethod::AlreadyInstalled] {
+        let again = install_at(
+            McpAgent::Codex,
+            home.path(),
+            "/usr/local/bin/ferryx-cli",
+            &runner,
+        )
+        .unwrap();
+        assert_eq!(again.method, method);
+        assert_eq!(fs::read_to_string(&codex_config).unwrap(), written);
+    }
 
     let calls = runner.recorded();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "claude");
     assert_eq!(
         calls[0].1,
@@ -567,19 +589,6 @@ fn stub_claude_and_codex_cli_runners_record_exact_argv() {
             "add",
             "--scope",
             "user",
-            "ferryx-vault",
-            "--",
-            "/usr/local/bin/ferryx-cli",
-            "vault",
-            "mcp"
-        ]
-    );
-    assert_eq!(calls[1].0, "codex");
-    assert_eq!(
-        calls[1].1,
-        vec![
-            "mcp",
-            "add",
             "ferryx-vault",
             "--",
             "/usr/local/bin/ferryx-cli",

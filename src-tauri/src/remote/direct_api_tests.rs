@@ -13,6 +13,7 @@ use crate::paired_host::direct_wire::{
 };
 use crate::remote::auth::load_or_generate_machine_identity;
 use crate::terminal::TerminalService;
+use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use std::net::{Ipv4Addr, SocketAddrV4};
 

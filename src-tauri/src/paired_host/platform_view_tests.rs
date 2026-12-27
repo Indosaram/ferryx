@@ -233,7 +233,7 @@ async fn daemon_capability_gates_platform_list() {
         if supported {
             caps.push(PAIRED_HOST_PLATFORM_CAPABILITY);
         }
-        let (_root, client, task) = super::client::probe_tests::fake_daemon(caps).await;
+        let (_root, client, task) = super::probe_tests::fake_daemon(caps).await;
         let view = tokio::time::timeout(
             Duration::from_secs(10),
             crate::ipc::paired_host::platform_list_view(&client),

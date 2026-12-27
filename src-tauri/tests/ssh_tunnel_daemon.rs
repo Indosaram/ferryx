@@ -23,10 +23,8 @@
 //! `FERRYX_DAEMON_READY` on stdout and serves until Shutdown), so `Command::child.id()` is
 //! the daemon itself and a SIGKILL of that pid proves what these cases claim.
 
-#![cfg(unix)]
-
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::daemon::protocol::{
     DaemonRequest, DaemonResponse, TunnelForgetHostRequest, TunnelListResponse,
     TunnelSpecsSaveRequest, TunnelStartRequest, TunnelStopRequest, DAEMON_PROTOCOL_VERSION,

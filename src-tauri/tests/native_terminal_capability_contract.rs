@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::native_terminal::{ColorRgb, NativeTerminal, ScrollViewport, TerminalEngine};
 
 fn first_row(term: &dyn TerminalEngine) -> String {

@@ -51,14 +51,14 @@
       "host": "local",
       "kind": "run",
       "description": "release-profile relay binary",
-      "command": "cd src-tauri && cargo build --release --no-default-features --features server --bin ferryx-relay"
+      "command": "cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay"
     },
     {
       "id": "verify-binary",
       "host": "local",
       "kind": "run",
       "description": "the relay binary is a Linux executable for the standby's architecture",
-      "command": "file='src-tauri/target/release/ferryx-relay'; header=$(od -An -v -tx1 -N20 \"$file\" | tr -d ' \\n'); host=$(ssh 'root@standby.example.net' 'uname -sm') || exit 1; case \"$header\" in 7f454c460201010[03]*) ;; *) echo \"BINARY_MISMATCH: $file is not a 64-bit Linux executable (the standby is $host)\" >&2; exit 1 ;; esac; case \"$host/${header:36:4}\" in \"Linux x86_64/3e00\"|\"Linux aarch64/b700\") ;; *) echo \"BINARY_MISMATCH: $file does not run on the standby ($host)\" >&2; exit 1 ;; esac"
+      "command": "file='crates/ferryx-relay/target/release/ferryx-relay'; header=$(od -An -v -tx1 -N20 \"$file\" | tr -d ' \\n'); host=$(ssh 'root@standby.example.net' 'uname -sm') || exit 1; case \"$header\" in 7f454c460201010[03]*) ;; *) echo \"BINARY_MISMATCH: $file is not a 64-bit Linux executable (the standby is $host)\" >&2; exit 1 ;; esac; case \"$host/${header:36:4}\" in \"Linux x86_64/3e00\"|\"Linux aarch64/b700\") ;; *) echo \"BINARY_MISMATCH: $file does not run on the standby ($host)\" >&2; exit 1 ;; esac"
     },
     {
       "id": "primary-install-litestream",
@@ -236,7 +236,7 @@
       "host": "local",
       "kind": "run",
       "description": "ship the release binary",
-      "command": "scp 'src-tauri/target/release/ferryx-relay' 'root@standby.example.net:/tmp/ferryx-relay'"
+      "command": "scp 'crates/ferryx-relay/target/release/ferryx-relay' 'root@standby.example.net:/tmp/ferryx-relay'"
     },
     {
       "id": "install-binary",

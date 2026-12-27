@@ -19,8 +19,8 @@ use ferryx_lib::remote::attach_client::{
 };
 use ferryx_lib::remote::attach_identity::AttachIdentity;
 use ferryx_lib::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission};
-use ferryx_lib::remote::relay_server::SessionKind;
 use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
+use ferryx_remote_core::relay_protocol::SessionKind;
 use futures_util::StreamExt as _;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
@@ -33,7 +33,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::WebSocketStream;
 
-use crate::suite::{answer, http, WAIT};
+use super::relay_suite::{answer, http, WAIT};
 
 /// Bounds one attempt of the desktop client, which bounds each of its own steps with 30 s.
 const DESKTOP_DIAL: Duration = Duration::from_secs(70);
@@ -41,7 +41,11 @@ const DESKTOP_DIAL: Duration = Duration::from_secs(70);
 /// The data directory of this process: the desktop client in it keeps its key there. Emptied once,
 /// before the first use.
 pub static DATA: LazyLock<PathBuf> = LazyLock::new(|| {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(env!("CARGO_CRATE_NAME"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "{}-{}",
+        env!("CARGO_CRATE_NAME"),
+        std::process::id()
+    ));
     match std::fs::remove_dir_all(&dir) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             panic!("cannot empty {}: {error}", dir.display())

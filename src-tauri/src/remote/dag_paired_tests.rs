@@ -13,8 +13,9 @@ use crate::daemon::{
 use crate::paired_host::service::PairedHostService;
 use std::{path::Path, sync::Arc, time::Duration};
 
-const CHECKPOINT: &str =
-    include_str!("../dag/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json");
+const CHECKPOINT: &str = include_str!(
+    "../../../crates/ferryx-dag/src/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json"
+);
 const RUN_ID: &str = "dag_081e597f-0aa8-4a20-a826-4e3d045aacef";
 
 /// One absolute bound per wait. Timing out frame-by-frame would let an unrelated but busy
@@ -45,7 +46,7 @@ impl Fixture {
         let mut tasks = tokio::task::JoinSet::new();
         let relay_path = root.join("relay-keys.json");
         let relay = ferryx_foundation::blocking::run_blocking(move || {
-            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path).map_err(
+            ferryx_relay::relay_server::RelayState::new_with_key_store(vec![], relay_path).map_err(
                 |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
             )
         })
@@ -56,7 +57,7 @@ impl Fixture {
         tasks.spawn(async move {
             axum::serve(
                 relay_listener,
-                crate::remote::relay_server::relay_router(relay)
+                ferryx_relay::relay_server::relay_router(relay)
                     .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await

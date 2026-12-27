@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::native_terminal::{
     MouseAction, MouseButton, MouseEvent, MousePosition, MouseRendererSize, NativeTerminal,
     TerminalEngine,

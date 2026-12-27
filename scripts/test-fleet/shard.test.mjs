@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { chunk, lastStarted, merge, parseList, parseRun, runNames, shardOf } from "./shard.mjs";
+import { chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -21,6 +21,13 @@ test("shards cover every test once and chunks keep the order", () => {
 
 test("the list drops benchmarks and the GPU suite", () => {
   expect(parseList("b::two: test\r\na::one: test\nx: bench\nnative_terminal::renderer::g: test\n")).toEqual(["a::one", "b::two"]);
+});
+
+test("relay integration targets request the split ferryx-relay binary", () => {
+  for (const name of ["relay_two_node", "relay_node_processes", "relay_mixed_versions", "relay_resume_matrix"]) {
+    expect(RELAY_BIN_TARGETS.has(name)).toBe(true);
+  }
+  expect(RELAY_BIN_TARGETS.has("backend_hardening")).toBe(false);
 });
 
 test("a run is complete only when the summary accounts for every test", () => {
@@ -347,6 +354,26 @@ test("a roster floor cannot lower the RAM a fleet host job needs", () => {
   expect(pick({ a: ["3 24", 0, 20] }, hostEnv({})).code).toBe(3);
 });
 
+test("an explicit positive FERRYX_BUILD_RAM_FLOOR_GB overrides the fleet host default", () => {
+  const small = { a: ["3 4", 0, 5] };
+  expect(pick(small, hostEnv()).code).toBe(3);
+  expect(pick(small, hostEnv({})).code).toBe(3);
+  expect(pick(small, hostEnv({ FERRYX_BUILD_RAM_FLOOR_GB: "4" })).host).toBe("a");
+  for (const ignored of ["0", "00", "", "   ", "bogus"]) {
+    expect(pick(small, hostEnv({ FERRYX_BUILD_RAM_FLOOR_GB: ignored })).code).toBe(3);
+  }
+});
+
+test("FERRYX_BUILD_RELAY_PROBE_TIMEOUT rejects leading zeros, non-positives, and overflow values", () => {
+  const ok = { a: ["3 4", 0, 16] };
+  expect(pick(ok, { FERRYX_BUILD_RELAY_PROBE_TIMEOUT: "45" }).host).toBe("a");
+  for (const bad of ["0", "00", "000", "08", "09", "030", "3601", "99999999999999999999", "-1", "abc", "$(id)"]) {
+    const r = pick(ok, { FERRYX_BUILD_RELAY_PROBE_TIMEOUT: bad });
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("FERRYX_BUILD_RELAY_PROBE_TIMEOUT");
+  }
+});
+
 test("a fleet host job never lands on a metered line", () => {
   for (const transport of ["instabox", "codespace"]) {
     const refused = pick({ a: ["", 0, 32, transport] }, hostEnv({}));
@@ -418,6 +445,59 @@ test("a binary that dies after or before its summary is never counted as passed"
       expect(JSON.parse(readFileSync(join(dir, "out", "shard-0.json"), "utf8")).complete).toBe(!status);
       if (status) expect(out).toContain(`exited with ${status} without reporting a failed test`);
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runPool bounds concurrency and preserves input order", async () => {
+  let active = 0, peak = 0;
+  const out = await runPool([1, 2, 3, 4, 5, 6], 2, async n => {
+    active++;
+    peak = Math.max(peak, active);
+    await Bun.sleep(15);
+    active--;
+    return n * 10;
+  });
+  expect(peak).toBe(2);
+  expect(out).toEqual([10, 20, 30, 40, 50, 60]);
+});
+
+test.skipIf(process.platform === "win32")("shard run with concurrency > 1 runs shards concurrently in isolated temp dirs", async () => {
+  const root = resolve(import.meta.dir, "../..");
+  const head = Bun.spawn(["git", "rev-parse", "HEAD"], { cwd: root, stdout: "pipe" });
+  const commit = (await new Response(head.stdout).text()).trim();
+  const names = ["a::one", "a::two"];
+  const listSha = new Bun.CryptoHasher("sha256").update(names.join("\n")).digest("hex");
+  const dir = mkdtempSync(join(tmpdir(), "shard-conc-test-"));
+  try {
+    const exe = join(dir, "exe");
+    const envLog = join(dir, "envs.log");
+    writeFileSync(exe, `#!/bin/sh
+if [ "$1" = "--list" ]; then
+  printf 'a::one: test\\na::two: test\\n'
+  exit 0
+fi
+printf '%s|%s\\n' "$TMPDIR" "$FERRYX_RUNTIME_DIR" >> '${envLog}'
+sleep 0.4
+echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+`);
+    chmodSync(exe, 0o755);
+    writeFileSync(join(dir, "bins.json"), JSON.stringify({ exe, commit, listSha }));
+    const started = Date.now();
+    const run = Bun.spawn(
+      ["bun", "scripts/test-fleet/shard.mjs", "run", "--from", dir, "--shards", "2", "--index", "0,1", "--concurrency", "2", "--out", join(dir, "out")],
+      { cwd: root, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(await run.exited).toBe(0);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(2000);
+    const envs = readFileSync(envLog, "utf8").trim().split("\n");
+    expect(envs).toHaveLength(2);
+    expect(new Set(envs).size).toBe(2);
+    const s0 = JSON.parse(readFileSync(join(dir, "out", "shard-0.json"), "utf8"));
+    const s1 = JSON.parse(readFileSync(join(dir, "out", "shard-1.json"), "utf8"));
+    expect([s0.passed, s1.passed, s0.complete, s1.complete]).toEqual([1, 1, true, true]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -2,7 +2,7 @@
 //! Linux build host that reaches a firewalled staging relay through an SSH local forward, or with
 //! `--topology` against a control relay and a data node on that host.
 //!
-//!   cargo run --release --example relay_perf --no-default-features --features server -- <mode> [--flag value ...]
+//!   cargo run --release --example relay_perf --no-default-features -- <mode> [--flag value ...]
 //!
 //! Modes:
 //! - `daemon`: a harness daemon. The real token-mode `RelayClient` tunnels the relay's sessions to

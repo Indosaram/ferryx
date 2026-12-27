@@ -9,8 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{McpAgent, McpRegisterError};
 
-/// Environment variable overriding the resolved `ferryx-cli` executable path.
-pub const FERRYX_CLI_PATH_ENV: &str = "FERRYX_CLI_PATH";
+pub use ferryx_foundation::runtime_paths::{stable_ferryx_cli_path, FERRYX_CLI_PATH_ENV};
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -70,46 +69,6 @@ pub fn legacy_config_path_for(agent: McpAgent, home: &Path, isolated: bool) -> O
         return None;
     }
     Some(home.join(".maho").join("agent").join("mcp.json"))
-}
-
-/// Resolves the stable `ferryx-cli` alias written into MCP configs.
-///
-/// The daemon runs from a generation-keyed staged copy whose path changes on every update, so an
-/// MCP entry naming `current_exe()` would go stale after one upgrade. Registrations therefore name
-/// the install alias `scripts/install.sh` writes (`$HOME/.local/bin/ferryx-cli`, or
-/// `/usr/local/bin/ferryx-cli`), which survives updates the way `hook_command` survives them:
-/// 1. `$FERRYX_CLI_PATH` when set and non-empty (packagers and tests pin the alias this way).
-/// 2. `<home>/.local/bin/ferryx-cli` when that alias exists.
-/// 3. `/usr/local/bin/ferryx-cli` when that alias exists.
-/// 4. Bare `ferryx-cli` / `ferryx-cli.exe` for `PATH` lookup, which is stable without a path.
-///
-/// A sibling of `current_exe()` is deliberately not used: that is the build artifact path the plan
-/// rules out.
-#[must_use]
-pub fn stable_ferryx_cli_path(home: Option<&Path>) -> PathBuf {
-    if let Some(raw) = std::env::var_os(FERRYX_CLI_PATH_ENV).filter(|v| !v.is_empty()) {
-        return PathBuf::from(raw);
-    }
-    #[cfg(unix)]
-    {
-        let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
-        if let Some(home) = home {
-            candidates.push(home.join(".local").join("bin").join("ferryx-cli"));
-        }
-        candidates.push(PathBuf::from("/usr/local/bin/ferryx-cli"));
-        for alias in candidates {
-            if alias.is_file() {
-                return alias;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = home;
-    PathBuf::from(if cfg!(windows) {
-        "ferryx-cli.exe"
-    } else {
-        "ferryx-cli"
-    })
 }
 
 /// Reads an existing config file as UTF-8. Missing files return `Ok(None)`; non-UTF-8 files map

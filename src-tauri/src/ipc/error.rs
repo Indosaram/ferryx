@@ -41,36 +41,6 @@ impl From<crate::ipc::cli_install::CliInstallError> for IpcError {
     }
 }
 
-impl From<crate::daemon::resource_usage::KillProcessError> for IpcError {
-    fn from(error: crate::daemon::resource_usage::KillProcessError) -> Self {
-        use crate::daemon::resource_usage::KillProcessError;
-        let message = error.to_string();
-        match error {
-            KillProcessError::InvalidPid { pid } => {
-                Self::new(IpcErrorCode::InvalidArgument, message)
-                    .with_details(json!({ "pid": pid }))
-            }
-            KillProcessError::Protected { pid, reason } => {
-                Self::new(IpcErrorCode::ProcessProtected, message)
-                    .with_details(json!({ "pid": pid, "reason": reason }))
-            }
-            KillProcessError::NotFound { pid } => Self::new(IpcErrorCode::ProcessNotFound, message)
-                .with_details(json!({ "pid": pid })),
-            KillProcessError::IdentityMismatch { pid } => {
-                Self::new(IpcErrorCode::ProcessIdentityMismatch, message)
-                    .with_details(json!({ "pid": pid }))
-            }
-            KillProcessError::PermissionDenied { pid } => {
-                Self::new(IpcErrorCode::PermissionDenied, message)
-                    .with_details(json!({ "pid": pid }))
-            }
-            KillProcessError::Io { pid, .. } => {
-                Self::new(IpcErrorCode::IoError, message).with_details(json!({ "pid": pid }))
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod conversion_tests {
     use super::*;

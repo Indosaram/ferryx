@@ -5,11 +5,6 @@ edition = "2021"
 description = "Reads bookmarks, history, cookies and passwords from other browsers for the Ferryx browser"
 license = "MPL-2.0"
 publish = false
-
-# Ported from Maho's maho-import crate (same owner). Not part of a parent workspace, like
-# browser-engine-protocol: src-tauri uses it as a path dependency.
-[workspace]
-
 [features]
 # Exposes the COM decrypt seam (`decrypt::win_app_bound::COM_DECRYPT_OVERRIDE`) so a dependent
 # crate's tests can force the app-bound refusal path without a browser, its elevation service,

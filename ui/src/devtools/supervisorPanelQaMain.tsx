@@ -53,7 +53,6 @@ const qaUnifiedView: UnifiedSupervisorView = {
   identity: { supervisorId: "sup-qa", ownerPrincipal: "owner" },
   projects: [{ projectId: "ferryx", name: "ferryx" }],
   goals: [],
-  health: null,
   error: null,
 };
 

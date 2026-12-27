@@ -2,8 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { dragDropPositionToLogical } from "./NativeTerminalPane";
-import { isMacHost } from "../lib/platform";
-import { isMacShortcutPlatform } from "../lib/shortcuts";
+import { isMacHost, isWindowsHost } from "../lib/platform";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { lastFocusedPageId, trackPageFocus } from "../lib/browserPageFocus";
@@ -816,7 +815,7 @@ export function BrowserPane({
         const el = containerRef.current;
         if (!el) return;
         const rect = el.getBoundingClientRect();
-        // The event carries a physical position; the pane rect and the tab bounds are logical.
+        // Windows reports a physical position; the pane rect and the tab bounds are logical.
         const scale =
           typeof window !== "undefined" && typeof window.devicePixelRatio === "number"
             ? window.devicePixelRatio
@@ -824,7 +823,7 @@ export function BrowserPane({
         const logical = dragDropPositionToLogical(
           event.payload.position,
           scale,
-          isMacShortcutPlatform(),
+          isWindowsHost(),
         );
         const x = logical.x;
         const y = logical.y;

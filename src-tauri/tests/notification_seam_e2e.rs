@@ -1,4 +1,3 @@
-#![cfg(feature = "desktop")]
 //! Full-stack Notification & Attention Seam E2E Regression Suite (WP-11).
 //!
 //! Covers all 10 mandatory regression scenarios wiring `ferryx_notify`
@@ -1228,11 +1227,8 @@ async fn scenario_09_capture_guard_suppresses_all_four_push_paths() {
         actor
             .dispatch_goal_report(
                 &state,
-                &ReportNotice {
-                    goal_id: "g-open".into(),
-                    state: ferryx_hub::supervisor::RunState::Completed,
-                    title: "Goal done".into(),
-                },
+                "g-open",
+                "completed",
                 &ReportPush {
                     title: "Goal done".into(),
                     body: "Report".into(),
@@ -1304,11 +1300,8 @@ async fn scenario_09_capture_guard_suppresses_all_four_push_paths() {
             actor
                 .dispatch_goal_report(
                     &state,
-                    &ReportNotice {
-                        goal_id: format!("g-{suffix}"),
-                        state: ferryx_hub::supervisor::RunState::Completed,
-                        title: "Goal done".into(),
-                    },
+                    &format!("g-{suffix}"),
+                    "completed",
                     &ReportPush {
                         title: "Goal done".into(),
                         body: "Report".into(),

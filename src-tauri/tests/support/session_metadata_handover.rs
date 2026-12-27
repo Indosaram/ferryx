@@ -1,4 +1,4 @@
-//! Real predecessor route, with no gateway-local PTY or remote path probe.
+// Real predecessor route, with no gateway-local PTY or remote path probe.
 use ferryx_lib::daemon::server::DaemonServer;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};

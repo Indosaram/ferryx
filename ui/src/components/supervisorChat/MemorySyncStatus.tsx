@@ -3,14 +3,21 @@
 import { cn } from "../../lib/cn";
 import type { MemorySync, MemorySyncHarness, MemorySyncIdentity } from "../../lib/supervisorChatTypes";
 import { MEMORY_SYNC_COPY as COPY } from "../supervisorPanel/copy";
-import { KIND_LABEL } from "./RuntimeStampPill";
 
 type IdentityLine = { readonly key: string; readonly name: string; readonly notes: readonly string[]; readonly settled: boolean };
 
 /** The stable code an error starts with. */
 const codeOf = (error: string) => error.split(":", 1)[0];
 
-const labelOf = (harness: string) => new Map<string, string>(Object.entries(KIND_LABEL)).get(harness) ?? harness;
+/** The names of the memory adapters the hub syncs, by the ids it stores their notes under. */
+const ADAPTER_NAMES = new Map([
+  ["claude_code", "Claude Code"],
+  ["codex", "Codex"],
+  ["opencode", "OpenCode"],
+  ["cursor", "Cursor"],
+]);
+
+const labelOf = (harness: string) => ADAPTER_NAMES.get(harness) ?? harness;
 
 /** Why a harness does not sync. */
 function harnessProblem({ harness: id, error }: MemorySyncHarness): string | null {

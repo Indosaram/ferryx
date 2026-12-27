@@ -5,11 +5,8 @@
 //! `FERRYX_BASE_BIN_DIR` names the directory with the base revision's `ferryx-relay` and
 //! `ferryx-cli`. A client is a `ferryx-cli` with a daemon of its own, and it works when it runs a
 //! command on the machine.
-#![cfg(unix)]
-
-#[path = "support/relay_suite.rs"]
-mod suite;
-
+#[allow(unused_imports)]
+use crate::support::relay_suite as suite;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,7 +18,7 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use suite::{answer, command, evidence, free_port, http, run, until, Control, Process, RELAY};
+use suite::{answer, command, evidence, free_port, http, relay_bin, run, until, Control, Process};
 
 const WORKS: &str = "WORKS";
 /// Bounds one request to a daemon, which gives itself 45 s to redeem a grant.
@@ -333,7 +330,7 @@ async fn every_combination_works_or_is_refused_with_its_code() {
     };
     let new = Build {
         name: "new",
-        relay: RELAY.into(),
+        relay: relay_bin(),
         cli: env!("CARGO_BIN_EXE_ferryx-cli").into(),
     };
     let programs = json!({ "old": old.hashes(), "new": new.hashes() });

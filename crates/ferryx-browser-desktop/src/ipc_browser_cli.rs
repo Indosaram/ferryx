@@ -1,0 +1,5840 @@
+//! Desktop Tauri browser CLI server, framed remote IPC loop, remote browser operations, and
+//! CLI command dispatch.
+//!
+//! Pure wire types, validation helpers, and UDS/TCP client functions live in
+//! `ferryx_browser_host::browser_cli`; daemon-side lock & peer-verification helpers live in
+//! `ferryx_daemon::daemon::browser_cli_endpoint` and are wired through [`crate::hooks::DesktopHooks`].
+
+use ferryx_browser_host::browser_cli::*;
+
+use crate::browser::{
+    BrowserDialogHandleRequest, BrowserDownloadRequest, BrowserError, BrowserManager,
+    BrowserSessionCreatedPayload, BrowserSessionSummary, CreateBrowserRequest,
+};
+use crate::ipc_browser::{
+    browser_automation_act, browser_automation_snapshot, browser_download_with_session,
+    browser_get_dialogs, browser_handle_dialog, browser_set_dialog_policy, close_browser_session,
+    create_browser_session, focus_browser_session, highlight_browser_session,
+    highlight_browser_session_with_duration, identify_browser_session, navigate_browser_session,
+    navigate_browser_session_with_context, switch_to_browser_tab,
+};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use std::fs;
+#[cfg(unix)]
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::BufReader;
+
+pub use crate::browser::agent::page::{browser_read_content, browser_text_snapshot};
+
+pub async fn execute_remote_operation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    op: RemoteBrowserOperation,
+) -> Result<serde_json::Value, IpcError> {
+    op.validate()?;
+    // Direct mutations carry no driver lease or identity fence; only `execute` runs the
+    // command guard. They are refused after their parameters were validated.
+    let refused = || {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()),
+            "direct remote mutations are refused; use the execute operation with a driver lease",
+        )
+    };
+    if matches!(
+        op,
+        RemoteBrowserOperation::Navigate { .. }
+            | RemoteBrowserOperation::Back { .. }
+            | RemoteBrowserOperation::Forward { .. }
+            | RemoteBrowserOperation::Click { .. }
+            | RemoteBrowserOperation::Fill { .. }
+            | RemoteBrowserOperation::Keypress { .. }
+    ) {
+        return Err(refused());
+    }
+    match op {
+        // A paired remote reloads through the GUI executor's driver path.
+        RemoteBrowserOperation::Reload { .. } => Err(refused()),
+        RemoteBrowserOperation::Navigate { browser_id, url } => {
+            // A framed remote operation: the Remote URL policy applies (file:// denied).
+            // A scheme denial is a policy refusal; a malformed URL stays a bad request.
+            navigate_browser_session_with_context(
+                app,
+                manager,
+                &browser_id,
+                &url,
+                crate::browser::security::BrowserSecurityContext::Remote,
+            )
+            .await
+            .map_err(remote_url_error_to_ipc)?;
+            serde_json::to_value(())
+                .map_err(|e| IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string()))
+        }
+        RemoteBrowserOperation::Back { browser_id } => {
+            crate::ipc_browser::history_navigation(app, manager, &browser_id, false)?;
+            let state = manager.get_state(&browser_id)?;
+            serde_json::to_value(&state)
+                .map_err(|e| IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string()))
+        }
+        RemoteBrowserOperation::Forward { browser_id } => {
+            crate::ipc_browser::history_navigation(app, manager, &browser_id, true)?;
+            let state = manager.get_state(&browser_id)?;
+            serde_json::to_value(&state)
+                .map_err(|e| IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string()))
+        }
+        RemoteBrowserOperation::Click {
+            browser_id,
+            reference,
+            snapshot_id,
+            map_revision,
+            u,
+            v,
+            stream_id,
+            sequence_number,
+            document_generation,
+            viewport_revision,
+            capture_rect,
+            geometry_source,
+            x,
+            y,
+        } => {
+            let state = manager.get_state(&browser_id)?;
+
+            // Geometry and document generation fencing against referenced frame metadata:
+            if let Some(frame_gen) = document_generation {
+                if state.generation != frame_gen {
+                    return Err(IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_STALE_GENERATION".into()),
+                        format!(
+                            "stale click document generation: referenced frame has generation {frame_gen}, but manager generation is {}",
+                            state.generation
+                        ),
+                    ));
+                }
+            }
+
+            let (bounds, _zoom, current_vp_rev) = manager.get_geometry(&browser_id)?;
+
+            if let Some(frame_vp_rev) = viewport_revision {
+                if current_vp_rev != frame_vp_rev {
+                    return Err(IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_STALE_VIEWPORT".into()),
+                        format!(
+                            "stale click viewport revision: referenced frame has revision {frame_vp_rev}, but manager revision is {current_vp_rev}"
+                        ),
+                    ));
+                }
+            }
+
+            let (script, click_x, click_y) = if let Some(ref_str) = reference {
+                let (snap_id, map_rev) = match (snapshot_id, map_revision) {
+                    (Some(sid), Some(rev)) if !sid.trim().is_empty() => (sid, rev),
+                    _ => {
+                        return Err(IpcError::new(
+                            IpcErrorCode::Custom("BROWSER_INVALID_SNAPSHOT".into()),
+                            "remote reference click requires valid snapshot_id and map_revision",
+                        ));
+                    }
+                };
+                let selector = manager
+                    .verify_remote_target(&browser_id, &snap_id, map_rev, &ref_str)
+                    .map_err(|e| match e {
+                        BrowserError::AutomationSnapshotStale
+                        | BrowserError::AutomationTargetNotFound(_) => IpcError::new(
+                            IpcErrorCode::Custom("BROWSER_INVALID_SNAPSHOT".into()),
+                            "remote snapshot reference missing, stale, or target not found",
+                        ),
+                        other => IpcError::from(other),
+                    })?;
+                let selector_json = serde_json::to_string(&selector).map_err(|e| {
+                    IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string())
+                })?;
+                (
+                    crate::browser::remote_input::build_selector_click_script(&selector_json),
+                    None,
+                    None,
+                )
+            } else if let (Some(px), Some(py)) = (x, y) {
+                (
+                    crate::browser::remote_input::build_point_click_script(px, py),
+                    Some(px),
+                    Some(py),
+                )
+            } else if let (Some(u_val), Some(v_val)) = (u, v) {
+                let rect = capture_rect
+                    .or(bounds)
+                    .unwrap_or(crate::browser::model::LogicalRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1024.0,
+                        height: 768.0,
+                    });
+                let pt = crate::browser::remote_input::map_point_mainframe(
+                    u_val, v_val, &rect, false, false, false,
+                )
+                .map_err(|e| IpcError::new(e.ipc_error_code(), e.to_string()))?;
+                (
+                    crate::browser::remote_input::build_point_click_script(pt.x, pt.y),
+                    Some(pt.x),
+                    Some(pt.y),
+                )
+            } else {
+                return Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "missing click target",
+                ));
+            };
+
+            let webview = app
+                .get_webview(&state.webview_label)
+                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+            let res_str = crate::ipc_browser::eval_webview(webview, script).await?;
+            crate::browser::remote_input::decode_point_click_result(&res_str)
+                .map_err(point_click_decode_error_to_ipc)?;
+            let mut res_map = serde_json::Map::new();
+            res_map.insert("clicked".into(), serde_json::json!(true));
+            if let Some(sid) = stream_id {
+                res_map.insert("streamId".into(), serde_json::json!(sid));
+            }
+            if let Some(seq) = sequence_number {
+                res_map.insert("sequenceNumber".into(), serde_json::json!(seq));
+            }
+            res_map.insert(
+                "documentGeneration".into(),
+                serde_json::json!(state.generation),
+            );
+            res_map.insert("viewportRevision".into(), serde_json::json!(current_vp_rev));
+            if let Some(gs) = geometry_source {
+                res_map.insert("geometrySource".into(), serde_json::Value::String(gs));
+            }
+            if let Some(cx) = click_x {
+                res_map.insert("x".into(), serde_json::json!(cx));
+            }
+            if let Some(cy) = click_y {
+                res_map.insert("y".into(), serde_json::json!(cy));
+            }
+            Ok(serde_json::Value::Object(res_map))
+        }
+        RemoteBrowserOperation::Fill {
+            browser_id,
+            reference,
+            value,
+            snapshot_id,
+            map_revision,
+        } => {
+            let state = manager.get_state(&browser_id)?;
+            let (snap_id, map_rev) = match (snapshot_id, map_revision) {
+                (Some(sid), Some(rev)) if !sid.trim().is_empty() => (sid, rev),
+                _ => {
+                    return Err(IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_INVALID_SNAPSHOT".into()),
+                        "remote fill requires valid snapshot_id and map_revision",
+                    ));
+                }
+            };
+            let selector = manager
+                .verify_remote_target(&browser_id, &snap_id, map_rev, &reference)
+                .map_err(|e| match e {
+                    BrowserError::AutomationSnapshotStale
+                    | BrowserError::AutomationTargetNotFound(_) => IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_INVALID_SNAPSHOT".into()),
+                        "remote snapshot reference missing, stale, or target not found",
+                    ),
+                    other => IpcError::from(other),
+                })?;
+            let webview = app
+                .get_webview(&state.webview_label)
+                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+            let selector_json = serde_json::to_string(&selector)
+                .map_err(|e| IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string()))?;
+            let value_json = serde_json::to_string(&value)
+                .map_err(|e| IpcError::new(IpcErrorCode::BrowserAutomationFailed, e.to_string()))?;
+            let script = format!(
+                r#"(function() {{
+                    const el = document.querySelector({});
+                    if (!el) return JSON.stringify({{ ok: false, code: "not_found", error: "element not found" }});
+                    el.value = {};
+                    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                    return JSON.stringify({{ ok: true }});
+                }})()"#,
+                selector_json, value_json
+            );
+            let res_str = crate::ipc_browser::eval_webview(webview, script).await?;
+            crate::browser::remote_input::decode_action_result(&res_str).map_err(|err| {
+                use crate::browser::remote_input::ActionDecodeError;
+                match err {
+                    ActionDecodeError::NotFound(message) => IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_TARGET_NOT_FOUND".into()),
+                        message,
+                    ),
+                    other => {
+                        IpcError::new(IpcErrorCode::BrowserAutomationFailed, other.to_string())
+                    }
+                }
+            })?;
+            Ok(serde_json::json!({ "filled": true }))
+        }
+        RemoteBrowserOperation::Keypress { browser_id, key } => {
+            let state = manager.get_state(&browser_id)?;
+            let webview = app
+                .get_webview(&state.webview_label)
+                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+            let script = keypress_operation_script(&key)?;
+            let _ = crate::ipc_browser::eval_webview(webview, script).await?;
+            Ok(serde_json::json!({ "dispatched": true }))
+        }
+        RemoteBrowserOperation::Wait {
+            browser_id,
+            condition,
+            timeout_ms,
+            ..
+        } => {
+            let timeout =
+                timeout_ms.map(|ms| std::time::Duration::from_millis(clamp_wait_timeout_ms(ms)));
+            crate::ipc_browser::wait_browser_session_with_timeout(
+                app,
+                manager,
+                &browser_id,
+                condition,
+                timeout,
+            )
+            .await?;
+            Ok(serde_json::json!({ "conditionMet": true }))
+        }
+        RemoteBrowserOperation::Eval {
+            browser_id, script, ..
+        } => {
+            let state = manager.get_state(&browser_id)?;
+            let webview = app
+                .get_webview(&state.webview_label)
+                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+            let raw = crate::ipc_browser::eval_webview(webview, script).await?;
+            let (truncated, was_truncated) =
+                crate::browser::remote_input::truncate_eval_result(&raw);
+            Ok(serde_json::json!({
+                "result": truncated,
+                "truncated": was_truncated,
+            }))
+        }
+        RemoteBrowserOperation::GetState { browser_id } => {
+            let (state, instance_id, bounds, viewport_revision) =
+                manager.get_identity_snapshot(&browser_id)?;
+            let (service_epoch, desktop_epoch) =
+                if let Some(svc) =
+                    app.try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                {
+                    (svc.service_epoch(), svc.desktop_epoch())
+                } else if let Some(backend) = app.try_state::<Arc<
+                    ferryx_browser_host::remote::browser_backend::InProcessBrowserServiceBackend,
+                >>() {
+                    (
+                        backend.remote_service.service_epoch(),
+                        backend.remote_service.desktop_epoch(),
+                    )
+                } else if let Some(epoch) = crate::hooks::remote_gateway_browser_service_epoch(app)
+                {
+                    (epoch, 1)
+                } else {
+                    (1, 1)
+                };
+            Ok(serde_json::json!({
+                "browserId": state.browser_id,
+                "browserInstanceId": instance_id,
+                "browserServiceEpoch": service_epoch.to_string(),
+                "desktopEpoch": desktop_epoch.to_string(),
+                "documentGeneration": state.generation.to_string(),
+                "url": state.url,
+                "title": state.title,
+                "loading": state.loading,
+                "visible": state.visible,
+                "generation": state.generation.to_string(),
+                "viewportRevision": viewport_revision.to_string(),
+                "bounds": bounds,
+            }))
+        }
+        RemoteBrowserOperation::List {
+            workspace_id,
+            worktree_slug,
+        } => {
+            let sessions = manager.list_sessions();
+            let filtered: Vec<_> = sessions
+                .into_iter()
+                .filter(|s| {
+                    let ws_match = match &workspace_id {
+                        Some(ws) if !ws.is_empty() => s.workspace_id.as_deref() == Some(ws),
+                        _ => true,
+                    };
+                    let wt_path = manager
+                        .get_state(&s.browser_id)
+                        .ok()
+                        .and_then(|st| st.worktree_path);
+                    let wt_match = match &worktree_slug {
+                        Some(wt) if !wt.is_empty() => {
+                            ferryx_browser_host::remote::browser_backend::matches_worktree_slug(
+                                wt_path.as_deref(),
+                                wt,
+                            )
+                        }
+                        _ => true,
+                    };
+                    ws_match && wt_match
+                })
+                .map(|s| {
+                    let wt_path = manager
+                        .get_state(&s.browser_id)
+                        .ok()
+                        .and_then(|st| st.worktree_path);
+                    serde_json::json!({
+                        "browserId": s.browser_id,
+                        "title": s.title,
+                        "url": s.url,
+                        "visible": s.visible,
+                        "workspaceId": s.workspace_id,
+                        "worktreePath": wt_path,
+                    })
+                })
+                .collect();
+            Ok(serde_json::Value::Array(filtered))
+        }
+        RemoteBrowserOperation::Execute {
+            browser_id,
+            command,
+            params,
+            document_generation,
+            browser_instance_id,
+            desktop_epoch,
+            lease_epoch,
+            device_id,
+            connection_id,
+        } => {
+            let is_mutation = command != "getState" && command != "snapshot";
+            let service = app
+                .try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                .map(|s| Arc::clone(&s))
+                .or_else(|| {
+                    app.try_state::<Arc<
+                        ferryx_browser_host::remote::browser_backend::InProcessBrowserServiceBackend,
+                    >>()
+                    .map(|b| Arc::clone(&b.remote_service))
+                });
+
+            if is_mutation {
+                if let Some(service) = service {
+                    let lease_ep = lease_epoch
+                        .as_deref()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let dt_ep = desktop_epoch
+                        .as_deref()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let gen = document_generation
+                        .as_deref()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let dev = device_id.as_deref().unwrap_or("");
+                    let conn = connection_id.as_deref().unwrap_or("");
+                    let inst = browser_instance_id.as_deref().unwrap_or("");
+
+                    service
+                        .execute_command_guard(
+                            crate::browser::remote_service::CommandGuardParams {
+                                browser_id: &browser_id,
+                                lease_epoch: lease_ep,
+                                device_id: dev,
+                                connection_id: conn,
+                                instance_id: inst,
+                                desktop_epoch: dt_ep,
+                                generation: gen,
+                            },
+                        )
+                        .map_err(|e| match e {
+                            crate::browser::remote_service::RemoteServiceError::BrowserNotFound(
+                                id,
+                            ) => IpcError::new(IpcErrorCode::Custom("BROWSER_NOT_FOUND".into()), id),
+                            crate::browser::remote_service::RemoteServiceError::StaleLease
+                            | crate::browser::remote_service::RemoteServiceError::DesktopReclaimed => {
+                                IpcError::new(
+                                    IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()),
+                                    e.to_string(),
+                                )
+                            }
+                            crate::browser::remote_service::RemoteServiceError::StaleInstance => {
+                                IpcError::new(
+                                    IpcErrorCode::Custom("BROWSER_STALE_IDENTITY".into()),
+                                    e.to_string(),
+                                )
+                            }
+                            crate::browser::remote_service::RemoteServiceError::StaleGeneration => {
+                                IpcError::new(
+                                    IpcErrorCode::Custom("BROWSER_STALE_GENERATION".into()),
+                                    e.to_string(),
+                                )
+                            }
+                            other => IpcError::new(
+                                IpcErrorCode::Custom("BROWSER_EXECUTION_FAILED".into()),
+                                other.to_string(),
+                            ),
+                        })?;
+                } else {
+                    let broker =
+                        app.try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>();
+                    let lease_ep = lease_epoch
+                        .as_deref()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let dev = device_id.as_deref().unwrap_or("");
+                    let conn = connection_id.as_deref().unwrap_or("");
+                    if let Some(broker) = broker {
+                        broker.validate_lease(&browser_id, lease_ep, dev, conn)
+                            .map_err(|e| match e {
+                                crate::browser::remote_driver::RemoteDriverError::DesktopReclaimed => {
+                                    IpcError::new(IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()), "Desktop reclaimed")
+                                }
+                                _ => IpcError::new(IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()), "Active driver lease required for mutation"),
+                            })?;
+                    } else {
+                        // No broker means no lease can be checked; never fail open.
+                        return Err(browser_unavailable(
+                            "remote driver broker unavailable; mutation refused",
+                        ));
+                    }
+                }
+            }
+
+            if let Some(ref inst) = browser_instance_id {
+                let actual_inst = manager.get_instance_id(&browser_id)?;
+                if inst != &actual_inst {
+                    return Err(IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_STALE_IDENTITY".into()),
+                        format!("Stale instance ID: expected {actual_inst}, got {inst}"),
+                    ));
+                }
+            }
+            if let Some(ref gen_str) = document_generation {
+                let state = manager.get_state(&browser_id)?;
+                if gen_str != &state.generation.to_string() {
+                    return Err(IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_STALE_GENERATION".into()),
+                        format!(
+                            "Stale document generation: expected {}, got {gen_str}",
+                            state.generation
+                        ),
+                    ));
+                }
+            }
+
+            // R6-2: Route click/fill/keypress/snapshot/eval/wait through the shared guarded executor
+            let executor = crate::ipc_browser::GuiBrowserCommandExecutor::new(
+                app.clone(),
+                Arc::clone(manager),
+            );
+            let ctx = ferryx_browser_host::remote::browser_backend::BrowserCommandContext {
+                browser_id,
+                command,
+                params,
+                document_generation,
+                browser_instance_id,
+                desktop_epoch,
+                lease_epoch,
+                device_id,
+                connection_id,
+            };
+            let exec_res =
+                ferryx_browser_host::remote::browser_backend::BrowserCommandExecutor::execute(
+                    &executor, ctx,
+                )
+                .await;
+            match exec_res {
+                Ok(result) => Ok(result
+                    .value
+                    .unwrap_or_else(|| serde_json::json!({ "success": true }))),
+                Err(e) => Err(remote_browser_error_to_ipc(e)),
+            }
+        }
+        RemoteBrowserOperation::SubscribeViewer {
+            browser_id,
+            device_id,
+            viewer_instance_id,
+            options,
+        } => {
+            let service = app
+                .try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                .map(|s| Arc::clone(&s))
+                .or_else(|| {
+                    app.try_state::<Arc<
+                        ferryx_browser_host::remote::browser_backend::InProcessBrowserServiceBackend,
+                    >>()
+                    .map(|b| Arc::clone(&b.remote_service))
+                });
+            if let Some(service) = service {
+                let requested_profile = options.as_ref().map(|opt| {
+                    let format = match opt.format {
+                        ferryx_browser::remote::browser_protocol::BrowserImageFormat::Png => {
+                            crate::browser::snapshot_source::SnapshotFormat::Png
+                        }
+                        ferryx_browser::remote::browser_protocol::BrowserImageFormat::Jpeg => {
+                            crate::browser::snapshot_source::SnapshotFormat::Jpeg {
+                                quality: opt.quality.unwrap_or(70).clamp(1, 100),
+                            }
+                        }
+                    };
+                    crate::browser::remote_service::NegotiatedCaptureProfile {
+                        format,
+                        quality: opt.quality.unwrap_or(70).clamp(1, 100),
+                        interval_ms: opt.interval_ms.unwrap_or(80).clamp(50, 5000),
+                        max_edge: opt.max_edge.unwrap_or(2048).clamp(64, 2048),
+                    }
+                });
+
+                let (sub_id, negotiated_prof) = service
+                    .subscribe_with_profile(
+                        &browser_id,
+                        &device_id,
+                        &viewer_instance_id,
+                        requested_profile,
+                    )
+                    .map_err(|e| {
+                        IpcError::new(
+                            IpcErrorCode::Custom("BROWSER_SUBSCRIPTION_FAILED".into()),
+                            e.to_string(),
+                        )
+                    })?;
+                let stream_id = service.active_stream_id(&browser_id).unwrap_or(1);
+                // The subscription is live from here on: a failure must not leave it behind.
+                let (state, instance_id, _, _) = match manager.get_identity_snapshot(&browser_id) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        service.unsubscribe(&browser_id, &sub_id);
+                        return Err(error.into());
+                    }
+                };
+
+                let negotiated_options =
+                    ferryx_browser::remote::browser_protocol::BrowserSubscribeOptions {
+                        format: match negotiated_prof.format {
+                            crate::browser::snapshot_source::SnapshotFormat::Png => {
+                                ferryx_browser::remote::browser_protocol::BrowserImageFormat::Png
+                            }
+                            crate::browser::snapshot_source::SnapshotFormat::Jpeg { .. } => {
+                                ferryx_browser::remote::browser_protocol::BrowserImageFormat::Jpeg
+                            }
+                        },
+                        quality: match negotiated_prof.format {
+                            crate::browser::snapshot_source::SnapshotFormat::Jpeg { quality } => {
+                                Some(quality)
+                            }
+                            _ => None,
+                        },
+                        interval_ms: Some(negotiated_prof.interval_ms),
+                        max_edge: Some(negotiated_prof.max_edge),
+                    };
+
+                let identity =
+                    ferryx_browser_host::remote::browser_backend::BrowserSubscribeIdentity {
+                        browser_instance_id: instance_id,
+                        browser_service_epoch: service.service_epoch().to_string(),
+                        desktop_epoch: service.desktop_epoch().to_string(),
+                        document_generation: state.generation.to_string(),
+                    };
+
+                Ok(serde_json::json!({
+                    "subscriptionId": sub_id,
+                    "streamId": stream_id,
+                    "options": negotiated_options,
+                    "identity": identity,
+                }))
+            } else {
+                Err(browser_unavailable(
+                    "browser remote service unavailable; cannot stream frames",
+                ))
+            }
+        }
+        RemoteBrowserOperation::UnsubscribeViewer {
+            browser_id,
+            subscription_id,
+        } => {
+            let service = app
+                .try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                .map(|s| Arc::clone(&s))
+                .or_else(|| {
+                    app.try_state::<Arc<
+                        ferryx_browser_host::remote::browser_backend::InProcessBrowserServiceBackend,
+                    >>()
+                    .map(|b| Arc::clone(&b.remote_service))
+                });
+            if let Some(service) = service {
+                service.unsubscribe(&browser_id, &subscription_id);
+            }
+            Ok(serde_json::json!({ "unsubscribed": true }))
+        }
+        RemoteBrowserOperation::ClaimDriver {
+            browser_id,
+            device_id,
+            connection_id,
+            subscription_id,
+            lease_epoch,
+        } => {
+            let broker = app
+                .try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
+                .map(|b| Arc::clone(&b))
+                .or_else(|| {
+                    app.try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                        .map(|s| s.driver_broker().clone())
+                });
+            if let Some(broker) = broker {
+                let lease = broker
+                    .claim_with_epoch(
+                        &device_id,
+                        &connection_id,
+                        &subscription_id,
+                        &browser_id,
+                        true,
+                        lease_epoch.unwrap_or(0),
+                    )
+                    .map_err(driver_error_to_ipc)?;
+                // `expires_at` is a future Instant, so report the remaining lifetime.
+                let expires_in = lease
+                    .expires_at
+                    .saturating_duration_since(std::time::Instant::now());
+                Ok(serde_json::json!({
+                    "leaseEpoch": lease.lease_epoch.to_string(),
+                    "expiresInMs": expires_in.as_millis() as u64,
+                }))
+            } else {
+                Err(browser_unavailable("remote driver broker unavailable"))
+            }
+        }
+        RemoteBrowserOperation::ReleaseDriver {
+            subscription_id,
+            lease_epoch,
+        } => {
+            let broker = app
+                .try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
+                .map(|b| Arc::clone(&b))
+                .or_else(|| {
+                    app.try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                        .map(|s| s.driver_broker().clone())
+                });
+            if let Some(broker) = broker {
+                let _ = broker.release(&subscription_id, lease_epoch.unwrap_or(0));
+                Ok(serde_json::json!({ "status": "ok" }))
+            } else {
+                Err(browser_unavailable("remote driver broker unavailable"))
+            }
+        }
+        RemoteBrowserOperation::HeartbeatDriver {
+            device_id,
+            connection_id,
+            subscription_id,
+            lease_epoch,
+        } => {
+            let broker = app
+                .try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
+                .map(|b| Arc::clone(&b))
+                .or_else(|| {
+                    app.try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                        .map(|s| s.driver_broker().clone())
+                });
+            if let Some(broker) = broker {
+                broker
+                    .heartbeat(
+                        &device_id,
+                        &connection_id,
+                        &subscription_id,
+                        lease_epoch.unwrap_or(0),
+                    )
+                    .map_err(driver_error_to_ipc)?;
+                Ok(serde_json::json!({ "status": "ok" }))
+            } else {
+                Err(browser_unavailable("remote driver broker unavailable"))
+            }
+        }
+        RemoteBrowserOperation::Snapshot { browser_id } => {
+            let state = manager.get_state(&browser_id)?;
+            // Both engines: the Chromium engine over its DevTools API, the webview directly.
+            let result = crate::browser::agent::page::eval(
+                app,
+                manager,
+                &browser_id,
+                crate::ipc_browser::AUTOMATION_SNAPSHOT_SCRIPT.to_string(),
+            )
+            .await?;
+            let snapshot_json: String = serde_json::from_str(&result).map_err(|error| {
+                BrowserError::AutomationFailed(format!("invalid snapshot callback result: {error}"))
+            })?;
+            let snapshot: crate::ipc_browser::AutomationSnapshotResult =
+                serde_json::from_str(&snapshot_json).map_err(|error| {
+                    BrowserError::AutomationFailed(format!("invalid snapshot response: {error}"))
+                })?;
+            let targets = snapshot
+                .elements
+                .iter()
+                .map(|element| crate::browser::model::BrowserAutomationTarget {
+                    reference: element.reference.clone(),
+                    selector: element.selector.clone(),
+                })
+                .collect();
+            let (snapshot_id, map_revision) = manager
+                .record_remote_snapshot(&browser_id, state.generation, targets)
+                .map_err(|e| match e {
+                    BrowserError::AutomationSnapshotStale => IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_INVALID_SNAPSHOT".into()),
+                        "document generation changed during snapshot capture",
+                    ),
+                    other => IpcError::from(other),
+                })?;
+
+            let elements_catalogue: Vec<serde_json::Value> = snapshot
+                .elements
+                .iter()
+                .map(|element| {
+                    serde_json::json!({
+                        "ref": element.reference,
+                        "role": element.role,
+                        "name": element.name,
+                        "tagName": element.tag_name,
+                    })
+                })
+                .collect();
+
+            Ok(serde_json::json!({
+                "snapshotId": snapshot_id,
+                "mapRevision": map_revision,
+                "mapRevisionString": map_revision.to_string(),
+                "documentGeneration": state.generation.to_string(),
+                "elementsCount": elements_catalogue.len(),
+                "elements": elements_catalogue,
+            }))
+        }
+    }
+}
+
+/// Closes a tab for `ferryx browser close` / `tab close`, then tells the GUI the tab is gone the
+/// same way a page's own `window.close()` does, so the window drops its tab row and moves
+/// selection instead of keeping a tab whose session no longer exists.
+async fn close_cli_browser_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+) -> BrowserCliResponse {
+    let session_sequence = manager.session_sequence(browser_id);
+    if let Err(error) = close_browser_session(app, manager, browser_id, None).await {
+        return error_response(error);
+    }
+    if let Err(error) = app.emit(
+        crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
+        crate::browser::model::BrowserCloseRequestedPayload {
+            browser_id: browser_id.to_string(),
+            reason: crate::browser::model::BrowserCloseReason::Closed,
+            session_sequence,
+        },
+    ) {
+        tracing::warn!(%browser_id, %error, "could not tell the GUI a CLI-closed tab is gone");
+    }
+    BrowserCliResponse::Closed
+}
+
+#[cfg(unix)]
+pub fn start_browser_cli_server<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_cli_server_at_path(app, manager, &browser_cli_socket_path())
+}
+
+#[cfg(unix)]
+fn start_browser_cli_server_at_path<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    socket_path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir = socket_path
+        .parent()
+        .ok_or_else(|| BrowserError::Internal("browser CLI socket path has no parent".into()))?;
+    fs::create_dir_all(runtime_dir).map_err(|error| BrowserError::Internal(error.to_string()))?;
+    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    let Some(endpoint_lock) = crate::hooks::claim_browser_cli_endpoint(socket_path)? else {
+        tracing::info!(
+            path = %socket_path.display(),
+            "Another Ferryx instance serves the browser CLI socket; leaving it untouched"
+        );
+        return Ok(BrowserCliServerStart::ServedByPeer);
+    };
+    match fs::symlink_metadata(socket_path) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(socket_path)
+            .map_err(|error| BrowserError::Internal(error.to_string()))?,
+        Ok(_) => {
+            return Err(BrowserError::Internal(
+                "browser CLI socket path is not a socket".into(),
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(BrowserError::Internal(error.to_string())),
+    }
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    let token = Arc::new(generate_browser_cli_token());
+    write_token_file(&token_path_for(socket_path), token.as_str())?;
+    // Publish this process's identity so the daemon can verify the peer it talks to before it
+    // sends a broker-authorized fill. A daemon that cannot read this record still verifies a GUI
+    // running the same image; a published record also covers a staged or relocated GUI. Publishing
+    // is never allowed to break the endpoint: the daemon fails closed without a verified peer.
+    if let Err(error) = publish_endpoint_record(socket_path) {
+        tracing::warn!(%error, "browser CLI could not publish its identity beside the endpoint");
+    }
+
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+        // Held for as long as this listener serves: releasing it is what allows a later
+        // start to replace the endpoint.
+        let _endpoint_lock = endpoint_lock;
+        let listener = match tokio::net::UnixListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::error!("Failed to register browser CLI socket with Tokio: {error}");
+                return;
+            }
+        };
+        let listener = &listener;
+        serve_accept_loop(
+            move || async move { listener.accept().await.map(|(stream, _)| stream) },
+            move |stream| {
+                let app = app.clone();
+                let manager = Arc::clone(&manager);
+                let token = Arc::clone(&token);
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+                    let daemon_peer = daemon_peer_verified(&stream).await;
+                    log_connection_result(
+                        handle_connection(stream, app, manager, token, daemon_peer).await,
+                    );
+                }));
+            },
+        )
+        .await;
+    }));
+    Ok(BrowserCliServerStart::Serving)
+}
+
+#[cfg(not(unix))]
+pub fn start_browser_cli_server<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_cli_server_at_path(app, manager, &browser_cli_socket_path())
+}
+
+/// Test seam: serves the browser CLI endpoint at `path` (a socket on Unix, a port file elsewhere).
+#[cfg(any(test, feature = "test-support"))]
+pub fn start_browser_cli_server_for_test<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_cli_server_at_path(app, manager, path)
+}
+
+#[cfg(not(unix))]
+fn start_browser_cli_server_at_path<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    port_path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    use std::net::TcpListener;
+
+    let runtime_dir = port_path
+        .parent()
+        .ok_or_else(|| BrowserError::Internal("browser CLI socket path has no parent".into()))?;
+    fs::create_dir_all(runtime_dir).map_err(|error| BrowserError::Internal(error.to_string()))?;
+    let Some(endpoint_lock) = crate::hooks::claim_browser_cli_endpoint(port_path)? else {
+        tracing::info!(
+            path = %port_path.display(),
+            "Another Ferryx instance serves the browser CLI port; leaving it untouched"
+        );
+        return Ok(BrowserCliServerStart::ServedByPeer);
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|error| BrowserError::Internal(format!("Failed to bind TCP listener: {error}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| BrowserError::Internal(format!("Failed to get local port: {error}")))?
+        .port();
+
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+
+    write_port_file(port_path, port)?;
+    let token = Arc::new(generate_browser_cli_token());
+    write_token_file(&token_path_for(port_path), token.as_str())?;
+
+    #[cfg(windows)]
+    let record_path = port_path.to_path_buf();
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+        #[cfg(windows)]
+        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
+            publish_endpoint_record(&record_path)
+                .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
+        })
+        .await
+        {
+            tracing::warn!(%error, "Failed to publish browser CLI GUI identity");
+        }
+        // Held for as long as this listener serves: releasing it is what allows a later
+        // start to replace the endpoint.
+        let _endpoint_lock = endpoint_lock;
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::error!("Failed to register browser CLI TCP listener with Tokio: {error}");
+                return;
+            }
+        };
+        let listener = &listener;
+        serve_accept_loop(
+            move || async move { listener.accept().await.map(|(stream, _)| stream) },
+            move |stream| {
+                let app = app.clone();
+                let manager = Arc::clone(&manager);
+                let token = Arc::clone(&token);
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+                    let daemon_peer = daemon_peer_verified(&stream).await;
+                    log_connection_result(
+                        handle_connection(stream, app, manager, token, daemon_peer).await,
+                    );
+                }));
+            },
+        )
+        .await;
+    }));
+    Ok(BrowserCliServerStart::Serving)
+}
+
+#[cfg(unix)]
+async fn daemon_peer_verified(stream: &tokio::net::UnixStream) -> bool {
+    crate::hooks::daemon_peer_verified_unix(stream).await
+}
+
+#[cfg(windows)]
+async fn daemon_peer_verified(stream: &tokio::net::TcpStream) -> bool {
+    crate::hooks::daemon_peer_verified_windows(stream).await
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn daemon_peer_verified(stream: &tokio::net::TcpStream) -> bool {
+    crate::hooks::daemon_peer_verified_other(stream).await
+}
+
+/// Holds an adapter's presence connection ([`AgentRequest::Presence`]): registers the
+/// controller, answers `present`, and when the adapter's process ends (the connection closes)
+/// tells the authority it departed.
+///
+/// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
+async fn serve_agent_presence<R, W, Rt>(
+    app: &AppHandle<Rt>,
+    auth: Option<&ControllerAuth>,
+    reader: &mut R,
+    mut writer: W,
+) -> Result<(), BrowserError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+    Rt: tauri::Runtime,
+{
+    use crate::browser::agent::wire::AgentResponse;
+    use tokio::io::AsyncWriteExt;
+
+    let attended = match auth {
+        Some(auth) => crate::browser::agent::service::attend(auth).await,
+        None => Err(IpcError::from(
+            crate::browser::agent::AuthorityError::PairingRequired,
+        )),
+    };
+    let response = match &attended {
+        Ok(_) => AgentResponse::Present,
+        Err(error) => crate::browser::agent::wire::error(error.clone()),
+    };
+    let mut text = serde_json::to_string(&response)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    text.push('\n');
+    let written = async {
+        writer.write_all(text.as_bytes()).await?;
+        writer.flush().await
+    }
+    .await;
+    if let Ok(controller) = attended {
+        if written.is_ok() {
+            peer_gone(reader).await;
+        }
+        crate::browser::agent::service::depart(app, controller);
+    }
+    written.map_err(|error| BrowserError::Internal(error.to_string()))
+}
+
+/// Serves one accepted browser CLI connection. `daemon_peer` is the accept path's verdict from
+/// [`daemon_peer_verified`]; only a connection it verified may reach the daemon-internal requests.
+async fn handle_connection<S, R: tauri::Runtime>(
+    stream: S,
+    app: AppHandle<R>,
+    manager: Arc<BrowserManager>,
+    expected_token: Arc<String>,
+    daemon_peer: bool,
+) -> Result<(), BrowserError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let unauthorized = || BrowserCliResponse::Error {
+        code: BROWSER_CLI_UNAUTHORIZED.into(),
+        details: None,
+        message: "browser CLI requires the capability token of the running Ferryx app".into(),
+    };
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut is_remote_attach = false;
+    let request_line = match tokio::time::timeout(
+        REQUEST_READ_TIMEOUT,
+        read_limited_line(&mut reader, MAX_REQUEST_BYTES),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            return Err(BrowserError::Internal(
+                "browser CLI request line not received in time".into(),
+            ))
+        }
+    };
+    let response = match request_line {
+        Ok(RequestLine::Eof) => return Ok(()),
+        Ok(RequestLine::TooLarge) => BrowserCliResponse::Error {
+            code: "BROWSER_CLI_REQUEST_TOO_LARGE".into(),
+            details: None,
+            message: format!(
+                "request exceeds the maximum of {MAX_REQUEST_BYTES} bytes per connection"
+            ),
+        },
+        Ok(RequestLine::Line(line)) => {
+            // Authorization is decided before the command is interpreted, so an
+            // unauthorized peer learns nothing about which commands exist or
+            // whether its arguments named a real browser session.
+            let extras = serde_json::from_str::<serde_json::Value>(line.trim())
+                .ok()
+                .filter(|value| {
+                    value
+                        .get("token")
+                        .and_then(|token| token.as_str())
+                        .is_some_and(|token| tokens_match(expected_token.as_str(), token))
+                })
+                .map(|value| {
+                    serde_json::from_value::<BrowserCliEnvelopeExtras>(value).unwrap_or_default()
+                });
+            if let Some(agent) = extras.as_ref().and_then(|extras| extras.agent.clone()) {
+                let auth = extras
+                    .as_ref()
+                    .and_then(|extras| extras.controller_auth.clone());
+                use crate::browser::agent::wire::AgentRequest;
+                let response = match agent {
+                    AgentRequest::Presence => {
+                        return serve_agent_presence(&app, auth.as_ref(), &mut reader, writer)
+                            .await;
+                    }
+                    // A requester that disconnects while waiting will never read the answer:
+                    // its request ends so the approval card closes (F3 r2, todo 68).
+                    AgentRequest::Await { approval_id } => {
+                        let request = AgentRequest::Await {
+                            approval_id: approval_id.clone(),
+                        };
+                        tokio::select! {
+                            response = crate::browser::agent::wire::execute(&app, auth.as_ref(), request) => response,
+                            () = peer_gone(&mut reader) => {
+                                crate::browser::agent::service::withdraw_approval(&app, &approval_id);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    other => crate::browser::agent::wire::execute(&app, auth.as_ref(), other).await,
+                };
+                let mut text = serde_json::to_string(&response)
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
+                text.push('\n');
+                writer
+                    .write_all(text.as_bytes())
+                    .await
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
+                writer
+                    .flush()
+                    .await
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
+                return Ok(());
+            }
+            match serde_json::from_str::<BrowserCliEnvelope>(line.trim()) {
+                Ok(envelope) if tokens_match(expected_token.as_str(), &envelope.token) => {
+                    let auth = extras.and_then(|extras| extras.controller_auth);
+                    // Every request goes through admission, including the daemon-internal broker
+                    // fill. `classify_cli` refuses `VaultBrokerFill`/`VaultTabOrigin` for every
+                    // caller, so they pass only when this connection is the kernel-attested
+                    // daemon (`daemon_peer`), never because a token holder asked for one.
+                    let admission = if daemon_peer && is_daemon_internal(&envelope.request) {
+                        crate::browser::agent::service::Admission::Allowed(Default::default())
+                    } else {
+                        crate::browser::agent::service::admit_cli(
+                            &manager,
+                            auth.as_ref(),
+                            &envelope.request,
+                        )
+                        .await
+                    };
+                    match admission {
+                        crate::browser::agent::service::Admission::Refused(error) => {
+                            error_response(error)
+                        }
+                        crate::browser::agent::service::Admission::Allowed(admitted) => {
+                            use crate::browser::agent::service as agent;
+                            if matches!(envelope.request, BrowserCliRequest::RemoteAttach { .. }) {
+                                is_remote_attach = true;
+                            }
+                            let request =
+                                agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
+                            // Admission takes or renews the controller's tab lease and a release
+                            // ends one: the app chrome shows which tabs are being acted on.
+                            let acting = admitted.controller.is_some();
+                            if acting {
+                                agent::announce_lease_changes(&app);
+                            }
+                            let spent = admitted.spent;
+                            let execute = async {
+                                match admitted.fence {
+                                    Some(fence) => {
+                                        agent::ACT_FENCE
+                                            .scope(fence, execute_request(&app, &manager, request))
+                                            .await
+                                    }
+                                    None => execute_request(&app, &manager, request).await,
+                                }
+                            };
+                            // A request that reaches into an embedded frame checks that frame's
+                            // own origin grant for this controller.
+                            let response = match admitted.controller {
+                                Some(controller) => {
+                                    agent::ADMITTED_CONTROLLER.scope(controller, execute).await
+                                }
+                                None => execute.await,
+                            };
+                            agent::settle_spent_capability(spent, &response);
+                            if acting {
+                                agent::announce_lease_changes(&app);
+                            }
+                            agent::filter_response(admitted.listing, &manager, response)
+                        }
+                    }
+                }
+                Ok(_) => unauthorized(),
+                Err(error) => {
+                    // Only a caller holding the token learns why its request is malformed.
+                    let authorized = serde_json::from_str::<serde_json::Value>(line.trim())
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("token")
+                                .and_then(|token| token.as_str())
+                                .map(|token| tokens_match(expected_token.as_str(), token))
+                        })
+                        .unwrap_or(false);
+                    if !authorized {
+                        unauthorized()
+                    } else {
+                        BrowserCliResponse::Error {
+                            code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                            details: None,
+                            message: error.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+        Err(error) => return Err(BrowserError::Internal(error.to_string())),
+    };
+    let mut response_str = serde_json::to_string(&response)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    response_str.push('\n');
+    writer
+        .write_all(response_str.as_bytes())
+        .await
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+
+    if is_remote_attach && matches!(response, BrowserCliResponse::RemoteAttached { .. }) {
+        return run_framed_ipc_loop(&mut reader, &mut writer, &app, &manager).await;
+    }
+
+    Ok(())
+}
+
+async fn run_framed_ipc_loop<R, W, Rt: tauri::Runtime>(
+    reader: &mut R,
+    writer: &mut W,
+    app: &AppHandle<Rt>,
+    manager: &Arc<BrowserManager>,
+) -> Result<(), BrowserError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut header = [0u8; 5];
+    loop {
+        match reader.read_exact(&mut header).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(e) => return Err(BrowserError::Internal(e.to_string())),
+        }
+
+        let payload_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let content_type = header[4];
+
+        let max_len = if content_type
+            == crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON
+        {
+            crate::browser::remote_bridge_protocol::MAX_JSON_PAYLOAD_BYTES
+        } else if content_type == crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_IMAGE {
+            crate::browser::remote_bridge_protocol::MAX_FRAME_PAYLOAD_BYTES
+        } else {
+            return Err(BrowserError::Internal(format!(
+                "Invalid IPC content type: 0x{:02x}",
+                content_type
+            )));
+        };
+
+        if payload_len > max_len {
+            return Err(BrowserError::Internal(format!(
+                "Framed IPC payload too large: {} bytes (max {})",
+                payload_len, max_len
+            )));
+        }
+
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            reader
+                .read_exact(&mut payload)
+                .await
+                .map_err(|e| BrowserError::Internal(e.to_string()))?;
+        }
+
+        if content_type == crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON {
+            let parsed_op = serde_json::from_slice::<RemoteBrowserOperation>(&payload);
+            let subscribed_browser_id = match &parsed_op {
+                Ok(RemoteBrowserOperation::SubscribeViewer { browser_id, .. }) => {
+                    Some(browser_id.clone())
+                }
+                _ => None,
+            };
+
+            let resp_payload = match parsed_op {
+                Ok(op) => match execute_remote_operation(app, manager, op).await {
+                    Ok(val) => {
+                        let resp = serde_json::json!({
+                            "type": "remoteResult",
+                            "status": "ok",
+                            "result": val,
+                        });
+                        serde_json::to_vec(&resp).unwrap_or_default()
+                    }
+                    Err(e) => {
+                        let resp = framed_error_response(e);
+                        serde_json::to_vec(&resp).unwrap_or_default()
+                    }
+                },
+                Err(e) => {
+                    let resp = BrowserCliResponse::Error {
+                        code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                        details: None,
+                        message: format!("invalid remote operation: {e}"),
+                    };
+                    serde_json::to_vec(&resp).unwrap_or_default()
+                }
+            };
+
+            let frame = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+                crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+                &resp_payload,
+            )
+            .map_err(|e| BrowserError::Internal(e.to_string()))?;
+
+            // R6-1: a successful SubscribeViewer turns this connection into a frame stream.
+            // The frame receiver is registered before the response is written, so a client
+            // that has read the response is guaranteed to get every later frame.
+            let stream_target = subscribed_browser_id.and_then(|b_id| {
+                let sub_id = serde_json::from_slice::<serde_json::Value>(&resp_payload)
+                    .ok()?
+                    .get("result")?
+                    .get("subscriptionId")?
+                    .as_str()?
+                    .to_string();
+                let service = app
+                    .try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
+                    .map(|s| Arc::clone(&s))
+                    .or_else(|| {
+                        app.try_state::<Arc<
+                            ferryx_browser_host::remote::browser_backend::InProcessBrowserServiceBackend,
+                        >>()
+                        .map(|b| Arc::clone(&b.remote_service))
+                    })?;
+                let frame_rx = service.subscribe_frames(&b_id);
+                Some((service, b_id, sub_id, frame_rx))
+            });
+
+            let written = match writer.write_all(&frame).await {
+                Ok(()) => writer.flush().await,
+                Err(error) => Err(error),
+            };
+            if let Err(e) = written {
+                // The client is gone: a subscription made for it must not outlive it.
+                if let Some((service, b_id, sub_id, _)) = stream_target {
+                    service.unsubscribe(&b_id, &sub_id);
+                }
+                return Err(BrowserError::Internal(e.to_string()));
+            }
+
+            if let Some((service, b_id, sub_id, mut frame_rx)) = stream_target {
+                // While streaming, any inbound byte or EOF from the client ends the stream.
+                // A one-byte read is cancel-safe and never allocates from a client length.
+                let mut probe = [0u8; 1];
+                loop {
+                    tokio::select! {
+                        frame_res = frame_rx.recv() => {
+                            match frame_res {
+                                Ok(frame_data) => {
+                                    if let Ok(img_frame) = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+                                        crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_IMAGE,
+                                        &frame_data,
+                                    ) {
+                                        if writer.write_all(&img_frame).await.is_err() || writer.flush().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                        _ = reader.read(&mut probe) => break,
+                    }
+                }
+                service.unsubscribe(&b_id, &sub_id);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// CLI reload, matching `cmd_browser_reload` without a hard reload: the GUI toolbar is told
+/// about the loading state, and a failed reload clears `loading` and records the error
+/// instead of leaving the session stuck. The webview is resolved first, so a missing one
+/// leaves the session untouched. An engine (CEF) tab has no webview: it goes through
+/// [`crate::ipc_browser::reload_engine_tab`], which also reopens a tab its engine gave up on.
+async fn reload_browser_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+) -> Result<(), IpcError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::ipc_browser::reload_engine_tab(app, manager, browser_id, false)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    // As in `cmd_browser_reload`: after a failed load the failed address is loaded again.
+    if let Some(url) = manager.failed_load_url(browser_id)? {
+        return crate::ipc_browser::navigate_browser_session(app, manager, browser_id, &url).await;
+    }
+    let emit_state = |state: &crate::browser::BrowserState| {
+        let _ = app.emit(
+            crate::ipc_browser::BROWSER_STATE_CHANGED_EVENT,
+            crate::browser::BrowserStateChangedPayload::from(state),
+        );
+    };
+    let reload_failed = |message: String| -> IpcError {
+        if let Ok(error_state) = manager.update_navigation_state(
+            browser_id,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            Some(message.clone()),
+        ) {
+            emit_state(&error_state);
+        }
+        BrowserError::NavigationFailed(message).into()
+    };
+    let label = manager.get_webview_label(browser_id)?;
+    let webview = app
+        .get_webview(&label)
+        .ok_or_else(|| BrowserError::WebviewNotFound(label.clone()))?;
+    let state = manager.begin_reload(browser_id)?;
+    emit_state(&state);
+    webview
+        .reload()
+        .map_err(|error| reload_failed(error.to_string()))
+}
+
+/// The reader view: the tab's main content distilled to markdown on-device by the same observe.js
+/// `read` the agent uses (nothing leaves the machine). It is the user's own action on their own
+/// tab, so no agent grant applies; like every read it runs without focusing or showing the tab
+/// and never changes the page. A page with no article comes back with `distilled: false`.
+pub async fn cmd_browser_reader_read<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: tauri::State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<crate::browser::agent::observe::ReadResult, IpcError> {
+    use crate::browser::agent::{observe, page};
+    let script = observe::read_script(
+        page::agent_world_isolated(&browser_id),
+        observe::DistillFormat::Markdown,
+        Some(observe::MAX_TEXT_CHARS),
+    );
+    page::read_page(&app, manager.inner(), &browser_id, script).await
+}
+
+/// A lease on a tab the UI holds without a session (restored off screen, or unloaded). The lease
+/// is claimed first, so the session that appears is the caller's to drive; then the tab is
+/// created hidden on its own id with its URL, profile and zoom, as the UI's restore would, and
+/// the UI is told it is live. A create that fails gives the lease back. `create` is
+/// [`create_browser_session`] in the app.
+pub async fn lease_suspended_tab<R, F, Fut>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    lease_epoch: Option<u64>,
+    create: F,
+) -> BrowserCliResponse
+where
+    R: tauri::Runtime,
+    F: FnOnce(CreateBrowserRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::browser::BrowserState, IpcError>>,
+{
+    use crate::browser::agent::service::execute_tab_lease;
+
+    let acquired = match execute_tab_lease(browser_id, "acquire", lease_epoch) {
+        Ok(response) => response,
+        Err(error) => return error_response(error),
+    };
+    let Some(tab) = manager.suspended_tab(browser_id) else {
+        // It came back on its own meanwhile (the UI showed it).
+        return acquired;
+    };
+    if let Err(error) = create(tab.create_request()).await {
+        // A concurrent restore of the same id (the UI showing the tab) may have won the create.
+        if manager.get_state(browser_id).is_err() {
+            let epoch = match &acquired {
+                BrowserCliResponse::TabLeaseAcquired { lease_epoch, .. } => Some(*lease_epoch),
+                _ => None,
+            };
+            if let Err(release) = execute_tab_lease(browser_id, "release", epoch) {
+                tracing::warn!(browser_id, error = %release.message, "could not give back the lease of a tab that failed to restore");
+            }
+            return error_response(error);
+        }
+    }
+    if let Err(error) = app.emit(
+        crate::browser::guest::BROWSER_SESSION_RESUMED_EVENT,
+        serde_json::json!({ "browserId": browser_id }),
+    ) {
+        // The session is live either way; the UI adopts it when it shows the tab.
+        tracing::warn!(browser_id, error = %error, "could not tell the UI a suspended tab resumed");
+    }
+    acquired
+}
+
+async fn execute_request<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    request: BrowserCliRequest,
+) -> BrowserCliResponse {
+    // Every request here is an agent or CLI command (pipe and MCP arrive the same way); one
+    // that drives a tab starts its dialog capture, a close does not.
+    if let Ok(crate::browser::agent::Classification {
+        tool,
+        target: crate::browser::agent::Target::Browser(browser_id),
+        ..
+    }) = crate::browser::agent::classify_cli(&request)
+    {
+        if tool != crate::browser::agent::ToolId::Close {
+            crate::ipc_browser::arm_agent_dialogs(&browser_id).await;
+        }
+    }
+    match request {
+        BrowserCliRequest::Vault { browser_id, action } => {
+            match crate::browser::agent::service::execute_vault(app, manager, &browser_id, action)
+                .await
+            {
+                Ok(reply) => BrowserCliResponse::Vault(reply),
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::VaultBrokerFill {
+            browser_id,
+            origin,
+            item_id,
+            username,
+            lease_id,
+        } => {
+            match execute_vault_broker_fill(
+                app,
+                manager,
+                &browser_id,
+                &origin,
+                &item_id,
+                username.as_deref(),
+                &lease_id,
+            )
+            .await
+            {
+                Ok(filled) => BrowserCliResponse::VaultBrokerFilled { filled },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::VaultTabOrigin { browser_id } => {
+            match resolve_vault_tab_origin(manager, &browser_id) {
+                Ok(origin) => BrowserCliResponse::TabOrigin { origin },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::List => BrowserCliResponse::List {
+            sessions: crate::ipc_browser::list_tabs(app, manager).await,
+        },
+        BrowserCliRequest::Snapshot { browser_id } => {
+            match browser_automation_snapshot(app.clone(), manager, browser_id).await {
+                Ok(snapshot) => BrowserCliResponse::Snapshot { snapshot },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::SnapshotText {
+            browser_id,
+            max_chars,
+        } => match browser_text_snapshot(app, manager, browser_id, max_chars).await {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        },
+        BrowserCliRequest::Act { mut request } => {
+            // A postcondition wait is bounded like `wait`, inside the CLI's response timeout.
+            request.postcondition = request.postcondition.map(clamp_cli_wait_condition);
+            match browser_automation_act(app.clone(), manager, request).await {
+                Ok(outcome) => BrowserCliResponse::Acted { outcome },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Open {
+            url,
+            workspace_id,
+            worktree_path,
+        } => {
+            if let Err(browser_error) = crate::browser::validate_url(&url) {
+                let ipc_error = IpcError::from(browser_error);
+                return error_response(ipc_error);
+            }
+            let create_req = CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: workspace_id.clone(),
+                worktree_path,
+                url,
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            };
+            match create_browser_session(app, manager, create_req).await {
+                Ok(state) => {
+                    let payload = BrowserSessionCreatedPayload {
+                        browser: state.clone(),
+                        workspace_id,
+                        background: false,
+                    };
+                    // The waiter must exist before the GUI can answer this event.
+                    let adoption_rx = crate::browser::adoption::expect(&state.browser_id);
+                    if let Err(error) = app.emit(
+                        crate::browser::guest::BROWSER_SESSION_CREATED_EVENT,
+                        payload,
+                    ) {
+                        crate::browser::adoption::forget(&state.browser_id);
+                        // The session exists but no tab will own it: do not leave it behind.
+                        if let Err(close_error) =
+                            close_browser_session(app, manager, &state.browser_id, None).await
+                        {
+                            tracing::warn!(browser_id = %state.browser_id, error = %close_error.message, "could not close an undelivered browser session");
+                        }
+                        return BrowserCliResponse::Error {
+                            code: ipc_error_code_string(IpcErrorCode::BrowserHostUnavailable),
+                            details: None,
+                            message: format!(
+                                "failed to deliver the browser session to the GUI: {error}"
+                            ),
+                        };
+                    }
+                    let adoption =
+                        crate::browser::adoption::await_ack(&state.browser_id, adoption_rx).await;
+                    BrowserCliResponse::Opened {
+                        browser: BrowserSessionSummary::from(state),
+                        adoption,
+                    }
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Navigate { browser_id, url } => {
+            if let Err(browser_error) = crate::browser::validate_url(&url) {
+                let ipc_error = IpcError::from(browser_error);
+                return error_response(ipc_error);
+            }
+            match navigate_browser_session(app, manager, &browser_id, &url).await {
+                Ok(()) => BrowserCliResponse::Navigated,
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Back { browser_id } => {
+            match crate::ipc_browser::history_navigation(app, manager, &browser_id, false) {
+                Ok(()) => BrowserCliResponse::Navigated,
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Forward { browser_id } => {
+            match crate::ipc_browser::history_navigation(app, manager, &browser_id, true) {
+                Ok(()) => BrowserCliResponse::Navigated,
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Reload { browser_id } => {
+            match reload_browser_session(app, manager, &browser_id).await {
+                Ok(()) => BrowserCliResponse::Navigated,
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Close { browser_id } => {
+            close_cli_browser_session(app, manager, &browser_id).await
+        }
+        BrowserCliRequest::Identify => BrowserCliResponse::Identified {
+            browser: identify_browser_session(manager),
+        },
+        BrowserCliRequest::Read {
+            browser_id,
+            format,
+            max_chars,
+        } => match crate::browser::agent::service::execute_read(
+            app,
+            manager,
+            &browser_id,
+            format,
+            max_chars,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        },
+        BrowserCliRequest::Eval { browser_id, script } => {
+            match crate::ipc_browser::eval_browser_session(app, manager, &browser_id, &script).await
+            {
+                Ok((result, truncated)) => BrowserCliResponse::Evaluated { result, truncated },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Wait {
+            browser_id,
+            condition,
+        } => {
+            match crate::ipc_browser::wait_browser_session(
+                app,
+                manager,
+                &browser_id,
+                clamp_cli_wait_condition(condition),
+            )
+            .await
+            {
+                Ok(()) => BrowserCliResponse::Waited,
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Console {
+            browser_id,
+            errors_only,
+            clear,
+        } => {
+            match crate::ipc_browser::console_browser_session(
+                app,
+                manager,
+                &browser_id,
+                errors_only.unwrap_or(false),
+                clear.unwrap_or(false),
+            )
+            .await
+            {
+                Ok(entries) => BrowserCliResponse::ConsoleEntries { entries },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Focus { browser_id } => {
+            match focus_browser_session(app, manager, &browser_id, false) {
+                Ok(()) => BrowserCliResponse::Focused,
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Screenshot {
+            browser_id,
+            out_path,
+        } => {
+            match crate::ipc_browser::screenshot_browser_session(
+                app,
+                manager,
+                &browser_id,
+                &out_path,
+            )
+            .await
+            {
+                Ok(path) => BrowserCliResponse::ScreenshotSaved { path },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Cookies {
+            browser_id,
+            action,
+            name,
+            value,
+            domain,
+            path,
+        } => {
+            match crate::ipc_browser::cookies_browser_session(
+                app,
+                manager,
+                &browser_id,
+                crate::ipc_browser::BrowserCookieParams {
+                    action: &action,
+                    name: name.as_deref(),
+                    value: value.as_deref(),
+                    domain: domain.as_deref(),
+                    path: path.as_deref(),
+                },
+            )
+            .await
+            {
+                Ok(cookies) => BrowserCliResponse::CookieEntries { cookies },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Storage {
+            browser_id,
+            kind,
+            action,
+            key,
+            value,
+            clear_all,
+            url,
+            domain,
+        } => {
+            match crate::ipc_browser::storage_browser_session_extended(
+                app,
+                manager,
+                &browser_id,
+                crate::ipc_browser::BrowserStorageParams {
+                    kind: &kind,
+                    action: &action,
+                    key: key.as_deref(),
+                    value: value.as_deref(),
+                    clear_all: clear_all.unwrap_or(false),
+                    url: url.as_deref(),
+                    domain: domain.as_deref(),
+                },
+            )
+            .await
+            {
+                Ok(value) => BrowserCliResponse::StorageValue { value },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::TabList => BrowserCliResponse::List {
+            sessions: manager.list_sessions(),
+        },
+        BrowserCliRequest::TabNew {
+            url,
+            workspace_id,
+            worktree_path,
+        } => {
+            let target_url = url.unwrap_or_else(|| "http://localhost:3000".to_string());
+            if let Err(browser_error) = crate::browser::validate_url(&target_url) {
+                let ipc_error = IpcError::from(browser_error);
+                return error_response(ipc_error);
+            }
+            let create_req = CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: workspace_id.clone(),
+                worktree_path,
+                url: target_url,
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            };
+            match create_browser_session(app, manager, create_req).await {
+                Ok(state) => {
+                    let payload = BrowserSessionCreatedPayload {
+                        browser: state.clone(),
+                        workspace_id,
+                        background: false,
+                    };
+                    // The waiter must exist before the GUI can answer this event.
+                    let adoption_rx = crate::browser::adoption::expect(&state.browser_id);
+                    if let Err(error) = app.emit(
+                        crate::browser::guest::BROWSER_SESSION_CREATED_EVENT,
+                        payload,
+                    ) {
+                        crate::browser::adoption::forget(&state.browser_id);
+                        // The session exists but no tab will own it: do not leave it behind.
+                        if let Err(close_error) =
+                            close_browser_session(app, manager, &state.browser_id, None).await
+                        {
+                            tracing::warn!(browser_id = %state.browser_id, error = %close_error.message, "could not close an undelivered browser session");
+                        }
+                        return BrowserCliResponse::Error {
+                            code: ipc_error_code_string(IpcErrorCode::BrowserHostUnavailable),
+                            details: None,
+                            message: format!(
+                                "failed to deliver the browser session to the GUI: {error}"
+                            ),
+                        };
+                    }
+                    let adoption =
+                        crate::browser::adoption::await_ack(&state.browser_id, adoption_rx).await;
+                    BrowserCliResponse::Opened {
+                        browser: BrowserSessionSummary::from(state),
+                        adoption,
+                    }
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::TabSwitch { browser_id, index } => {
+            let sessions = manager.list_sessions();
+            let target_session = if let Some(idx) = index {
+                if idx == 0 || idx > sessions.len() {
+                    return BrowserCliResponse::Error {
+                        code: "BROWSER_TAB_OUT_OF_RANGE".into(),
+                        details: None,
+                        message: format!(
+                            "tab index {idx} out of range (total tabs: {})",
+                            sessions.len()
+                        ),
+                    };
+                }
+                Some((sessions[idx - 1].clone(), idx))
+            } else if let Some(ref id) = browser_id {
+                sessions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| &s.browser_id == id)
+                    .map(|(i, s)| (s.clone(), i + 1))
+            } else {
+                None
+            };
+
+            let (session, final_index) = match target_session {
+                Some(pair) => pair,
+                None => {
+                    let identifier = browser_id
+                        .or_else(|| index.map(|i| i.to_string()))
+                        .unwrap_or_else(|| "unspecified".into());
+                    return BrowserCliResponse::Error {
+                        code: "BROWSER_NOT_FOUND".into(),
+                        details: None,
+                        message: format!("browser tab '{identifier}' not found"),
+                    };
+                }
+            };
+
+            if let Err(error) = switch_to_browser_tab(app, manager, &session.browser_id) {
+                return error_response(error);
+            }
+
+            BrowserCliResponse::TabSwitched {
+                browser: session,
+                index: final_index,
+            }
+        }
+        BrowserCliRequest::TabClose { browser_id, index } => {
+            let sessions = manager.list_sessions();
+            let target_id = if let Some(idx) = index {
+                if idx == 0 || idx > sessions.len() {
+                    return BrowserCliResponse::Error {
+                        code: "BROWSER_TAB_OUT_OF_RANGE".into(),
+                        details: None,
+                        message: format!(
+                            "tab index {idx} out of range (total tabs: {})",
+                            sessions.len()
+                        ),
+                    };
+                }
+                sessions[idx - 1].browser_id.clone()
+            } else if let Some(id) = browser_id {
+                if !sessions.iter().any(|s| s.browser_id == id) {
+                    return BrowserCliResponse::Error {
+                        code: "BROWSER_NOT_FOUND".into(),
+                        details: None,
+                        message: format!("browser tab '{id}' not found"),
+                    };
+                }
+                id
+            } else {
+                match identify_browser_session(manager) {
+                    Some(s) => s.browser_id,
+                    None => {
+                        return BrowserCliResponse::Error {
+                            code: "BROWSER_NOT_FOUND".into(),
+                            details: None,
+                            message: "no active browser tab to close".into(),
+                        };
+                    }
+                }
+            };
+
+            close_cli_browser_session(app, manager, &target_id).await
+        }
+        BrowserCliRequest::StateSave {
+            browser_id,
+            out_path,
+        } => {
+            match crate::ipc_browser::save_browser_state_session(
+                app,
+                manager,
+                &browser_id,
+                &out_path,
+            )
+            .await
+            {
+                Ok(path) => BrowserCliResponse::StateSaved { path },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::StateLoad {
+            browser_id,
+            in_path,
+        } => {
+            match crate::ipc_browser::load_browser_state_session(
+                app,
+                manager,
+                &browser_id,
+                &in_path,
+            )
+            .await
+            {
+                Ok(()) => BrowserCliResponse::StateLoaded,
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Dialog {
+            browser_id,
+            action,
+            prompt_text,
+            policy,
+        } => match action.as_str() {
+            "accept" | "dismiss" => {
+                let request = BrowserDialogHandleRequest {
+                    browser_id: browser_id.clone(),
+                    action: action.clone(),
+                    prompt_text,
+                };
+                // With no pending dialog the webview reports `no_active_dialog`,
+                // which `browser_handle_dialog` maps to the structured
+                // BROWSER_DIALOG_NOT_FOUND code instead of faking a success.
+                match browser_handle_dialog(app, manager, request).await {
+                    Ok(dialog) => BrowserCliResponse::DialogHandled { dialog },
+                    Err(error) => error_response(error),
+                }
+            }
+            "list" => match browser_get_dialogs(app, manager, &browser_id).await {
+                Ok(dialogs) => BrowserCliResponse::DialogEntries { dialogs },
+                Err(error) => error_response(error),
+            },
+            "policy" => match policy {
+                Some(policy) => {
+                    match browser_set_dialog_policy(app, manager, &browser_id, &policy).await {
+                        Ok(()) => BrowserCliResponse::DialogPolicySet { policy },
+                        Err(error) => error_response(error),
+                    }
+                }
+                None => BrowserCliResponse::Error {
+                    code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                    details: None,
+                    message: "dialog policy requires a policy value".into(),
+                },
+            },
+            other => BrowserCliResponse::Error {
+                code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                details: None,
+                message: format!(
+                    "unknown dialog action `{other}`: expected accept, dismiss, list, or policy"
+                ),
+            },
+        },
+        BrowserCliRequest::Download {
+            browser_id,
+            url,
+            path,
+            id,
+            action,
+        } => match action.as_str() {
+            "start" => match (browser_id, url, path) {
+                (Some(browser_id), Some(url), Some(path)) => {
+                    let request = BrowserDownloadRequest {
+                        url,
+                        file_path: path,
+                        browser_id: Some(browser_id),
+                        cookies: None,
+                    };
+                    match browser_download_with_session(app, manager, request).await {
+                        Ok(download) => BrowserCliResponse::DownloadStarted { download },
+                        Err(error) => error_response(error),
+                    }
+                }
+                _ => BrowserCliResponse::Error {
+                    code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                    details: None,
+                    message: "download start requires browserId, url, and path".into(),
+                },
+            },
+            "list" => BrowserCliResponse::Downloads {
+                downloads: crate::browser::download::list_downloads(),
+            },
+            "cancel" => match id {
+                Some(id) => {
+                    let cancelled = crate::browser::download::cancel_download(&id);
+                    BrowserCliResponse::DownloadCancelled { id, cancelled }
+                }
+                None => BrowserCliResponse::Error {
+                    code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                    details: None,
+                    message: "download cancel requires an id".into(),
+                },
+            },
+            other => BrowserCliResponse::Error {
+                code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                details: None,
+                message: format!(
+                    "unknown download action `{other}`: expected start, list, or cancel"
+                ),
+            },
+        },
+        BrowserCliRequest::Highlight {
+            browser_id,
+            selector,
+            duration_ms,
+        } => {
+            let result = match duration_ms {
+                Some(duration_ms) => {
+                    highlight_browser_session_with_duration(
+                        app,
+                        manager,
+                        &browser_id,
+                        &selector,
+                        duration_ms,
+                    )
+                    .await
+                }
+                None => highlight_browser_session(app, manager, &browser_id, &selector).await,
+            };
+            match result {
+                Ok(highlight) => BrowserCliResponse::Highlighted { highlight },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::DropFiles {
+            browser_id,
+            path,
+            x,
+            y,
+        } => {
+            if !(cfg!(debug_assertions) || std::env::var_os("FERRYX_DATA_DIR").is_some()) {
+                return error_response(IpcError::new(
+                    IpcErrorCode::Unsupported,
+                    "drop-files is a QA probe: debug builds or isolated runs (FERRYX_DATA_DIR) only",
+                ));
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (browser_id, path, x, y);
+                error_response(IpcError::new(
+                    IpcErrorCode::Unsupported,
+                    "drop-files needs the Chromium engine",
+                ))
+            }
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            {
+                let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else {
+                    return error_response(IpcError::new(
+                        IpcErrorCode::InvalidArgument,
+                        "drop-files needs numeric --x and --y",
+                    ));
+                };
+                let calls = crate::browser::cef_engine::drop_files(&browser_id, &[path], x, y)
+                    .await
+                    .into_iter()
+                    .map(|(event, result)| match result {
+                        Ok(result) => {
+                            serde_json::json!({"event": event, "ok": true, "result": result})
+                        }
+                        Err(error) => {
+                            serde_json::json!({"event": event, "ok": false, "error": error})
+                        }
+                    })
+                    .collect();
+                BrowserCliResponse::FilesDropped {
+                    calls: serde_json::Value::Array(calls),
+                }
+            }
+        }
+        BrowserCliRequest::RemoteAttach { protocol_version } => {
+            BrowserCliResponse::RemoteAttached {
+                service_epoch: "1".into(),
+                protocol_version: protocol_version.unwrap_or(1),
+            }
+        }
+        BrowserCliRequest::Extensions {
+            action,
+            extension_id,
+            profile,
+        } => {
+            use crate::ipc_browser_extensions::{list_extensions, remove_extension};
+            let result = match (action.as_str(), extension_id) {
+                ("list", _) => list_extensions(app.clone(), profile).await,
+                ("remove", Some(extension_id)) => {
+                    remove_extension(app.clone(), manager, profile, extension_id).await
+                }
+                ("remove", None) => Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "extensions remove needs an extension id",
+                )),
+                (other, _) => Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    format!("unknown extensions action: {other}"),
+                )),
+            };
+            match result.and_then(|listing| {
+                serde_json::to_value(listing)
+                    .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error.to_string()))
+            }) {
+                Ok(listing) => BrowserCliResponse::Extensions { listing },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::NetworkList {
+            browser_id,
+            limit,
+            clear,
+        } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            match crate::browser::agent::page::network_list(
+                &browser_id,
+                limit,
+                clear.unwrap_or(false),
+            )
+            .await
+            {
+                Ok(listing) => BrowserCliResponse::NetworkLog { listing },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::NetworkBody {
+            browser_id,
+            request_id,
+            max_bytes,
+        } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            match crate::browser::agent::page::network_body(&browser_id, &request_id, max_bytes)
+                .await
+            {
+                Ok(body) => BrowserCliResponse::NetworkBody { body },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::ViewportSet {
+            browser_id,
+            width,
+            height,
+            device_scale_factor,
+            mobile,
+            touch,
+            user_agent,
+        } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            let viewport = crate::browser::agent::page::ViewportOverride {
+                width,
+                height,
+                device_scale_factor: device_scale_factor
+                    .map(|scale| scale.as_f64().unwrap_or(f64::NAN)),
+                mobile: mobile.unwrap_or(false),
+                touch: touch.unwrap_or(false),
+                user_agent,
+            };
+            match crate::browser::agent::page::viewport_set(&browser_id, &viewport).await {
+                Ok(()) => BrowserCliResponse::ViewportChanged { reset: false },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::ViewportReset { browser_id } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            match crate::browser::agent::page::viewport_reset(&browser_id).await {
+                Ok(()) => BrowserCliResponse::ViewportChanged { reset: true },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::OpenInboundUrl { url } => {
+            if crate::ipc_default_browser::deliver_inbound_url(app, &url) {
+                BrowserCliResponse::InboundUrlOpened
+            } else {
+                error_response(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "an inbound URL must be http or https",
+                ))
+            }
+        }
+        BrowserCliRequest::Upload {
+            browser_id,
+            path,
+            reference,
+            generation,
+        } => {
+            let Some(generation) = generation else {
+                return error_response(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "upload requires `generation` from observe",
+                ));
+            };
+            let expect = manager.observed_ref(&browser_id, generation, &reference);
+            match expect {
+                Ok(expect) => {
+                    match crate::browser::agent::page::upload_file(
+                        app,
+                        manager,
+                        &browser_id,
+                        &reference,
+                        &expect,
+                        &path,
+                    )
+                    .await
+                    {
+                        Ok((name, bytes, sha256)) => BrowserCliResponse::Uploaded {
+                            browser_id,
+                            name,
+                            bytes,
+                            sha256,
+                        },
+                        Err(error) => error_response(error.into()),
+                    }
+                }
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::NativeInput { browser_id, action } => {
+            match manager.get_state(&browser_id) {
+                Ok(_) => {
+                    match crate::browser::agent::page::native_input(
+                        app,
+                        manager,
+                        &browser_id,
+                        &action,
+                    )
+                    .await
+                    {
+                        Ok(input_mode) => BrowserCliResponse::NativeInputDispatched {
+                            browser_id,
+                            input_mode: input_mode.to_string(),
+                        },
+                        Err(error) => error_response(error.into()),
+                    }
+                }
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::RequestHelp { browser_id, reason } => {
+            match manager.get_state(&browser_id) {
+                Ok(_) => match crate::browser::agent::service::request_help(
+                    app,
+                    &browser_id,
+                    reason.as_deref(),
+                ) {
+                    Ok(()) => BrowserCliResponse::HelpRequested {
+                        browser_id,
+                        handed_off: true,
+                        reason,
+                    },
+                    Err(error) => error_response(error),
+                },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::TabLease {
+            browser_id,
+            action,
+            lease_epoch,
+        } if action == "acquire" && manager.suspended_tab(&browser_id).is_some() => {
+            lease_suspended_tab(app, manager, &browser_id, lease_epoch, |request| {
+                create_browser_session(app, manager, request)
+            })
+            .await
+        }
+        BrowserCliRequest::TabLease {
+            browser_id,
+            action,
+            lease_epoch,
+        } => match manager.get_state(&browser_id) {
+            Ok(_) => match crate::browser::agent::service::execute_tab_lease(
+                &browser_id,
+                &action,
+                lease_epoch,
+            ) {
+                Ok(response) => response,
+                Err(error) => error_response(error),
+            },
+            Err(error) => error_response(error.into()),
+        },
+        BrowserCliRequest::OpenFile { path, line, col } => {
+            let path_clone = path.clone();
+            let validation = ferryx_foundation::blocking::run_blocking(move || {
+                let p = Path::new(&path_clone);
+                if !p.is_absolute() {
+                    return Err(IpcError::new(
+                        IpcErrorCode::InvalidArgument,
+                        "open file requires an absolute path",
+                    ));
+                }
+                match fs::metadata(p) {
+                    Ok(meta) if meta.is_file() => Ok(()),
+                    _ => Err(IpcError::new(IpcErrorCode::NotFound, "file not found")),
+                }
+            })
+            .await;
+
+            if let Err(error) = validation {
+                return error_response(error);
+            }
+
+            let payload = CliOpenFilePayload {
+                path: path.clone(),
+                line,
+                col,
+            };
+
+            // The file opens in the window the user works in; other windows must not open it too.
+            let target = crate::hooks::focused_window(app);
+            let delivered = match target.as_ref() {
+                Some(window) => app.emit_to(window.label(), CLI_OPEN_FILE_EVENT, payload),
+                None => app.emit(CLI_OPEN_FILE_EVENT, payload),
+            };
+            if let Err(error) = delivered {
+                return BrowserCliResponse::Error {
+                    code: ipc_error_code_string(IpcErrorCode::BrowserHostUnavailable),
+                    details: None,
+                    message: format!("failed to deliver open file event to the GUI: {error}"),
+                };
+            }
+
+            if let Some(window) = target {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+
+            BrowserCliResponse::FileOpened { path }
+        }
+    }
+}
+
+/// Daemon-broker fill execution in the GUI process. The broker has already performed policy,
+/// presence, approval and lease checks; this path re-checks live tab origin and the F6 eval-block,
+/// then redeems the bound lease over the daemon owner channel and dispatches the
+/// same isolated-world fill script as the browser-agent vault path. Returns metadata only.
+///
+/// The caller's request carries no secret and no guess: `lease_id` names the broker's
+/// authorization and is checked by the broker, so a request for an item cannot be
+/// used to test whether a string equals the stored password. Every refusal below is the same
+/// closed `BROWSER_CREDENTIAL_BLOCKED` whatever the caller knew.
+async fn execute_vault_broker_fill<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    origin: &str,
+    item_id: &str,
+    username: Option<&str>,
+    lease_id: &str,
+) -> Result<bool, IpcError> {
+    use crate::browser::vault::store::VaultCredential;
+    use crate::browser::vault::{fill_for_page, origin_of_page, VaultError};
+    use crate::browser::{BrowserEngine, TrustedBridgeKind};
+
+    let blocked = |reason: &'static str| {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            reason,
+        )
+    };
+    let state = manager
+        .get_state(browser_id)
+        .map_err(|_| blocked("tab unavailable"))?;
+    let current_origin =
+        origin_of_page(&state.url).map_err(|_| blocked("tab origin unavailable"))?;
+    if current_origin.as_str() != origin {
+        return Err(blocked("origin mismatch"));
+    }
+    // F6 parity: eval can read page-world values after a fill. Terminal-agent broker fills have
+    // no controller identity, so block on any eval grant for the live origin (fail-closed).
+    if crate::browser::agent::service::origin_has_eval_grant(origin) {
+        return Err(blocked("eval grant blocks vault fill"));
+    }
+
+    let expected_origin = origin.to_owned();
+    let item_id_owned = item_id.to_owned();
+    let lease_id_owned = lease_id.to_owned();
+    let username_owned = username.map(str::to_owned);
+    let script = crate::ipc_browser_vault::with_store(app, move |store, _| {
+        let credential =
+            store.leased_credential(&item_id_owned, &lease_id_owned, &expected_origin)?;
+        if credential.origin.as_str() != expected_origin {
+            return Err(VaultError::InvalidArgument(
+                "credential origin mismatch".to_owned(),
+            ));
+        }
+        let script_credential = VaultCredential {
+            origin: credential.origin,
+            username: username_owned
+                .map(zeroize::Zeroizing::new)
+                .unwrap_or(credential.username),
+            password: credential.password,
+        };
+        fill_for_page(&script_credential, &format!("{expected_origin}/"))
+    })
+    .await
+    .map_err(|_| blocked("credential unavailable"))?;
+
+    let current = manager
+        .get_state(browser_id)
+        .map_err(|_| blocked("tab unavailable"))?;
+    if current.generation != state.generation
+        || origin_of_page(&current.url).ok().as_ref() != Some(&current_origin)
+        || crate::browser::agent::service::origin_has_eval_grant(origin)
+    {
+        return Err(blocked("tab authority changed"));
+    }
+
+    match state.engine {
+        BrowserEngine::Chromium => {
+            crate::ipc_browser_vault::fill_chromium(browser_id, script.to_string())?;
+            Ok(true)
+        }
+        BrowserEngine::System => {
+            if state.trusted_bridge != TrustedBridgeKind::Isolated {
+                return Err(IpcError::new(
+                    IpcErrorCode::UnsupportedCapability,
+                    "isolated bridge required",
+                ));
+            }
+            let webview = app.get_webview(&state.webview_label).ok_or_else(|| {
+                crate::browser::BrowserError::WebviewNotFound(state.webview_label.clone())
+            })?;
+            let _ = crate::browser::bridge::eval_in_world(webview, script.to_string()).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Daemon-internal live origin probe for broker fill. No secret, metadata only.
+fn resolve_vault_tab_origin(
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<String, IpcError> {
+    let state = manager.get_state(browser_id).map_err(|_| {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            "tab unavailable",
+        )
+    })?;
+    let origin = crate::browser::vault::origin_of_page(&state.url).map_err(|_| {
+        IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            "tab origin unavailable",
+        )
+    })?;
+    Ok(origin.as_str().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::{BrowserProfileId, BrowserSessionSummary, CreateBrowserRequest};
+
+    // This fixture uses the production connection handler over an actual owned
+    // TCP socket on every platform. No desktop, daemon or global runtime path.
+    async fn p12_raw_tcp_request(request: serde_json::Value) -> BrowserCliResponse {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("p12-owned-browser".into()),
+                workspace_id: Some("p12-owned-workspace".into()),
+                worktree_path: None,
+                url: "https://example.test/p12-private".into(),
+                profile: Some(BrowserProfileId::Default),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register owned browser");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind owned listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = async {
+            let (stream, _) = listener.accept().await.expect("accept independent peer");
+            handle_connection(
+                stream,
+                app.handle().clone(),
+                manager,
+                Arc::new("p12-owned-capability-token".to_string()),
+                false,
+            )
+            .await
+            .expect("handle actual TCP connection");
+        };
+        let client = async {
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect independent peer");
+            let mut bytes = serde_json::to_vec(&request).expect("serialize raw request");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.expect("write raw request");
+            let mut response = String::new();
+            BufReader::new(stream)
+                .read_line(&mut response)
+                .await
+                .expect("read authorization result");
+            serde_json::from_str(&response).expect("parse authorization result")
+        };
+        // Joining scoped futures, rather than spawning, guarantees that timeout
+        // and panic drop the listener and both streams; there is no orphan task.
+        let (_, response) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("bounded socket exchange");
+        response
+    }
+
+    #[tokio::test]
+    async fn p12_tcp_rejects_unauthenticated_commands() {
+        // Given an actual listener and a registered private browser, when a peer
+        // sends each supported command without credentials, then dispatch is denied.
+        for request in [
+            serde_json::json!({"command": "list"}),
+            serde_json::json!({"command": "snapshot", "browser_id": "missing-browser"}),
+            serde_json::json!({"command": "act", "request": {
+                "browserId": "missing-browser", "generation": 1,
+                "action": {"type": "click", "reference": "e1"}
+            }}),
+        ] {
+            let response = p12_raw_tcp_request(request.clone()).await;
+            assert!(
+                matches!(&response, BrowserCliResponse::Error { code, .. }
+                    if code == "BROWSER_CLI_UNAUTHORIZED"),
+                "unauthenticated {request} reached dispatch: {response:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p12_tcp_rejects_forged_credential() {
+        // Given a peer without the capability, when it supplies a forged token,
+        // then the actual socket must not disclose the registered browser URL.
+        let response = p12_raw_tcp_request(serde_json::json!({
+            "command": "list", "token": "p12-forged-not-a-capability"
+        }))
+        .await;
+        assert!(
+            matches!(&response, BrowserCliResponse::Error { code, .. }
+                if code == "BROWSER_CLI_UNAUTHORIZED"),
+            "forged credential reached dispatch: {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p12_tcp_accepts_the_capability_token() {
+        // Given the capability token this server instance minted, when a peer
+        // presents it, then the command is dispatched normally. This is what
+        // proves the rejection tests above fail on authorization, not on the
+        // envelope shape.
+        let response = p12_raw_tcp_request(serde_json::json!({
+            "command": "list", "token": "p12-owned-capability-token"
+        }))
+        .await;
+        let BrowserCliResponse::List { sessions } = response else {
+            panic!("authorized list must dispatch: {response:?}");
+        };
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].browser_id, "p12-owned-browser");
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_send_over_stream_round_trip() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+
+        let manager = Arc::new(BrowserManager::new());
+        let registered_session = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: Some("workspace-duplex".to_string()),
+                worktree_path: Some("/worktree/alpha".to_string()),
+                url: "https://ferryx.dev".to_string(),
+                profile: Some(BrowserProfileId::Default),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let app_handle = app.handle().clone();
+        let manager_clone = Arc::clone(&manager);
+        let server_task = tokio::spawn(async move {
+            handle_connection(
+                server_stream,
+                app_handle,
+                manager_clone,
+                Arc::new("duplex-capability-token".to_string()),
+                false,
+            )
+            .await
+        });
+
+        let response = send_over_stream(
+            client_stream,
+            BrowserCliRequest::List,
+            "duplex-capability-token".to_string(),
+        )
+        .await
+        .expect("send request over stream");
+
+        let server_result = server_task.await.expect("server task completed");
+        assert!(server_result.is_ok());
+
+        let expected_summary = BrowserSessionSummary {
+            browser_id: registered_session.browser_id,
+            webview_label: registered_session.webview_label,
+            workspace_id: Some("workspace-duplex".to_string()),
+            profile_id: BrowserProfileId::Default,
+            url: registered_session.url,
+            title: None,
+            visible: true,
+            engine: crate::browser::BrowserEngine::System,
+            zoom_factor: 1.0,
+            suspended: false,
+        };
+
+        assert_eq!(
+            response,
+            BrowserCliResponse::List {
+                sessions: vec![expected_summary],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_oversized_request_gets_too_large_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let app_handle = app.handle().clone();
+        let server_task = tokio::spawn(async move {
+            handle_connection(
+                server_stream,
+                app_handle,
+                manager,
+                Arc::new("oversize-capability-token".to_string()),
+                false,
+            )
+            .await
+        });
+
+        let (client_reader, mut client_writer) = tokio::io::split(client_stream);
+        let mut oversized_line = vec![b'a'; MAX_REQUEST_BYTES + 16];
+        oversized_line.push(b'\n');
+        // The server stops reading once the cap is exceeded and closes its half,
+        // so the tail of this write may surface as a broken pipe; either way the
+        // oversized line must never be accepted.
+        let _ = client_writer.write_all(&oversized_line).await;
+        let _ = client_writer.flush().await;
+
+        let mut response_line = String::new();
+        BufReader::new(client_reader)
+            .read_line(&mut response_line)
+            .await
+            .expect("read too-large response line");
+        let response: BrowserCliResponse =
+            serde_json::from_str(response_line.trim()).expect("deserialize response");
+        assert_eq!(
+            response,
+            BrowserCliResponse::Error {
+                code: "BROWSER_CLI_REQUEST_TOO_LARGE".into(),
+                details: None,
+                message: format!(
+                    "request exceeds the maximum of {MAX_REQUEST_BYTES} bytes per connection"
+                ),
+            }
+        );
+
+        let server_result = server_task.await.expect("server task completed");
+        assert!(server_result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_error_code_matches_ipc_wire_format() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+
+        let response = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::Snapshot {
+                browser_id: "missing-browser".into(),
+            },
+        )
+        .await;
+
+        let wire_code =
+            serde_json::to_value(IpcErrorCode::BrowserNotFound).expect("serialize IPC error code");
+        let wire_code = wire_code.as_str().expect("IPC code serializes to string");
+        assert_eq!(wire_code, "BROWSER_NOT_FOUND");
+
+        match response {
+            BrowserCliResponse::Error { code, message, .. } => {
+                assert_eq!(code, wire_code);
+                assert_ne!(code, "BrowserNotFound");
+                assert!(!message.is_empty());
+            }
+            other => panic!("expected error response, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_browser_cli_list_round_trip_unix_stream() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+
+        let manager = Arc::new(BrowserManager::new());
+        let registered_session = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: Some("workspace-regression".to_string()),
+                worktree_path: Some("/worktree/alpha".to_string()),
+                url: "https://ferryx.dev".to_string(),
+                profile: Some(BrowserProfileId::Default),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        let (mut client_stream, server_stream) =
+            tokio::net::UnixStream::pair().expect("unix stream pair");
+
+        let app_handle = app.handle().clone();
+        let manager_clone = Arc::clone(&manager);
+        let handler_task = tokio::spawn(async move {
+            handle_connection(
+                server_stream,
+                app_handle,
+                manager_clone,
+                Arc::new("unix-pair-capability-token".to_string()),
+                false,
+            )
+            .await
+        });
+
+        client_stream
+            .write_all(b"{\"command\":\"list\",\"token\":\"unix-pair-capability-token\"}\n")
+            .await
+            .expect("write request line");
+        client_stream.flush().await.expect("flush request");
+
+        let (client_reader, _) = client_stream.into_split();
+        let mut response_line = String::new();
+        BufReader::new(client_reader)
+            .read_line(&mut response_line)
+            .await
+            .expect("read response line");
+
+        let handler_result = handler_task.await.expect("handler task completed");
+        assert!(handler_result.is_ok());
+
+        let response: BrowserCliResponse =
+            serde_json::from_str(&response_line).expect("deserialize response");
+
+        let expected_summary = BrowserSessionSummary {
+            browser_id: registered_session.browser_id,
+            webview_label: registered_session.webview_label,
+            workspace_id: Some("workspace-regression".to_string()),
+            profile_id: BrowserProfileId::Default,
+            url: registered_session.url,
+            title: None,
+            visible: true,
+            engine: crate::browser::BrowserEngine::System,
+            zoom_factor: 1.0,
+            suspended: false,
+        };
+
+        assert_eq!(
+            response,
+            BrowserCliResponse::List {
+                sessions: vec![expected_summary],
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_cli_server_starts_without_tokio_reactor() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("browser.sock");
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+
+        start_browser_cli_server_at_path(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &socket_path,
+        )
+        .expect("browser CLI startup succeeds without Tokio reactor");
+        assert_eq!(
+            fs::metadata(&socket_path)
+                .expect("socket metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+        );
+
+        let mut client = UnixStream::connect(&socket_path).expect("connect to browser CLI socket");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set response timeout");
+        // The server minted this token at startup; reading it back is exactly what
+        // an authorized caller does, and the file must be owner-only.
+        let token_path = token_path_for(&socket_path);
+        assert_eq!(
+            fs::metadata(&token_path)
+                .expect("token metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+        );
+        let token = read_token_file(&token_path).expect("read capability token");
+        client
+            .write_all(format!("{{\"command\":\"list\",\"token\":\"{token}\"}}\n").as_bytes())
+            .expect("write list request");
+        let mut response = String::new();
+        BufReader::new(client)
+            .read_line(&mut response)
+            .expect("read browser CLI list response");
+        assert_eq!(
+            serde_json::from_str::<BrowserCliResponse>(response.trim())
+                .expect("parse browser CLI list response"),
+            BrowserCliResponse::List {
+                sessions: Vec::new()
+            },
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn browser_cli_server_starts_without_tokio_reactor() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("browser.port");
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+
+        start_browser_cli_server_at_path(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &port_path,
+        )
+        .expect("browser CLI startup succeeds without Tokio reactor");
+
+        assert!(port_path.exists());
+        let port = read_port_from_file(&port_path).expect("read port from file");
+        assert!(port > 0);
+
+        let mut client =
+            TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect to browser CLI port");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set response timeout");
+        let token = read_token_file(&token_path_for(&port_path)).expect("read capability token");
+        client
+            .write_all(format!("{{\"command\":\"list\",\"token\":\"{token}\"}}\n").as_bytes())
+            .expect("write list request");
+        let mut response = String::new();
+        BufReader::new(client)
+            .read_line(&mut response)
+            .expect("read browser CLI list response");
+        assert_eq!(
+            serde_json::from_str::<BrowserCliResponse>(response.trim())
+                .expect("parse browser CLI list response"),
+            BrowserCliResponse::List {
+                sessions: Vec::new()
+            },
+        );
+    }
+
+    fn manager_with_session(workspace_id: &str) -> Arc<BrowserManager> {
+        let manager = Arc::new(BrowserManager::new());
+        manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: Some(workspace_id.to_string()),
+                worktree_path: None,
+                url: "https://ferryx.dev".to_string(),
+                profile: Some(BrowserProfileId::Default),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+        manager
+    }
+
+    /// Workspace ids of the listed sessions. They identify which instance's manager answered.
+    fn listed_workspaces(response: BrowserCliResponse) -> Vec<Option<String>> {
+        match response {
+            BrowserCliResponse::List { sessions } => sessions
+                .into_iter()
+                .map(|session| session.workspace_id)
+                .collect(),
+            other => panic!("expected a list response, got {other:?}"),
+        }
+    }
+
+    fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_cli_second_start_leaves_the_live_endpoint_and_token_untouched() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("browser.sock");
+        let token_path = token_path_for(&socket_path);
+
+        let first_app = mock_app();
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                first_app.handle().clone(),
+                manager_with_session("workspace-first"),
+                &socket_path,
+            )
+            .expect("first start"),
+            BrowserCliServerStart::Serving,
+        );
+        let socket_inode = fs::symlink_metadata(&socket_path)
+            .expect("socket metadata")
+            .ino();
+        let token = fs::read(&token_path).expect("read first token");
+
+        let second_app = mock_app();
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                second_app.handle().clone(),
+                manager_with_session("workspace-second"),
+                &socket_path,
+            )
+            .expect("second start"),
+            BrowserCliServerStart::ServedByPeer,
+        );
+
+        assert_eq!(
+            fs::symlink_metadata(&socket_path)
+                .expect("socket metadata after second start")
+                .ino(),
+            socket_inode,
+        );
+        assert_eq!(
+            fs::read(&token_path).expect("read token after second start"),
+            token
+        );
+        let response = send_browser_cli_request_at_path(BrowserCliRequest::List, &socket_path)
+            .await
+            .expect("first instance still answers with its token");
+        assert_eq!(
+            listed_workspaces(response),
+            vec![Some("workspace-first".to_string())]
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn browser_cli_second_start_leaves_the_live_endpoint_and_token_untouched() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("browser.port");
+        let token_path = token_path_for(&port_path);
+
+        let first_app = mock_app();
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                first_app.handle().clone(),
+                manager_with_session("workspace-first"),
+                &port_path,
+            )
+            .expect("first start"),
+            BrowserCliServerStart::Serving,
+        );
+        let port_file = fs::read(&port_path).expect("read first port file");
+        let token = fs::read(&token_path).expect("read first token");
+
+        let second_app = mock_app();
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                second_app.handle().clone(),
+                manager_with_session("workspace-second"),
+                &port_path,
+            )
+            .expect("second start"),
+            BrowserCliServerStart::ServedByPeer,
+        );
+
+        assert_eq!(
+            fs::read(&port_path).expect("read port file after second start"),
+            port_file
+        );
+        assert_eq!(
+            fs::read(&token_path).expect("read token after second start"),
+            token
+        );
+        let response = send_browser_cli_request_at_path(BrowserCliRequest::List, &port_path)
+            .await
+            .expect("first instance still answers on its port with its token");
+        assert_eq!(
+            listed_workspaces(response),
+            vec![Some("workspace-first".to_string())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_cli_start_reclaims_the_endpoint_only_after_the_lock_is_released() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("browser.sock");
+        let token_path = token_path_for(&socket_path);
+        // An exited holder leaves its socket node behind.
+        stale_unix_socket_for_test(&socket_path);
+        let stale_inode = fs::symlink_metadata(&socket_path)
+            .expect("stale socket metadata")
+            .ino();
+
+        let held = crate::hooks::claim_browser_cli_endpoint(&socket_path)
+            .expect("open endpoint lock")
+            .expect("hold endpoint lock");
+        let app = mock_app();
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                app.handle().clone(),
+                manager_with_session("workspace-blocked"),
+                &socket_path,
+            )
+            .expect("start while the lock is held"),
+            BrowserCliServerStart::ServedByPeer,
+        );
+        assert_eq!(
+            fs::symlink_metadata(&socket_path)
+                .expect("socket metadata while held")
+                .ino(),
+            stale_inode,
+        );
+        assert!(!token_path.exists());
+
+        drop(held);
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                app.handle().clone(),
+                manager_with_session("workspace-reclaimed"),
+                &socket_path,
+            )
+            .expect("start after the lock is released"),
+            BrowserCliServerStart::Serving,
+        );
+        // The stale socket refuses connections, so a successful list proves it was replaced.
+        let response = send_browser_cli_request_at_path(BrowserCliRequest::List, &socket_path)
+            .await
+            .expect("reclaimed endpoint answers");
+        assert_eq!(
+            listed_workspaces(response),
+            vec![Some("workspace-reclaimed".to_string())]
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn browser_cli_start_reclaims_the_endpoint_only_after_the_lock_is_released() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("browser.port");
+        let token_path = token_path_for(&port_path);
+        // An exited holder leaves its port and token files behind.
+        fs::write(&port_path, "1").expect("write stale port file");
+        fs::write(&token_path, "stale-token").expect("write stale token");
+
+        let held = crate::hooks::claim_browser_cli_endpoint(&port_path)
+            .expect("open endpoint lock")
+            .expect("hold endpoint lock");
+        let app = mock_app();
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                app.handle().clone(),
+                manager_with_session("workspace-blocked"),
+                &port_path,
+            )
+            .expect("start while the lock is held"),
+            BrowserCliServerStart::ServedByPeer,
+        );
+        assert_eq!(fs::read_to_string(&port_path).expect("read port file"), "1");
+        assert_eq!(
+            fs::read_to_string(&token_path).expect("read token"),
+            "stale-token"
+        );
+
+        drop(held);
+        assert_eq!(
+            start_browser_cli_server_at_path(
+                app.handle().clone(),
+                manager_with_session("workspace-reclaimed"),
+                &port_path,
+            )
+            .expect("start after the lock is released"),
+            BrowserCliServerStart::Serving,
+        );
+        let response = send_browser_cli_request_at_path(BrowserCliRequest::List, &port_path)
+            .await
+            .expect("reclaimed endpoint answers");
+        assert_eq!(
+            listed_workspaces(response),
+            vec![Some("workspace-reclaimed".to_string())]
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn test_browser_cli_list_round_trip_tcp() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+
+        let manager = Arc::new(BrowserManager::new());
+        let registered_session = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: Some("workspace-tcp".to_string()),
+                worktree_path: Some("/worktree/alpha".to_string()),
+                url: "https://ferryx.dev".to_string(),
+                profile: Some(BrowserProfileId::Default),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let port_path = temp_dir.path().join("browser.port");
+
+        start_browser_cli_server_at_path(app.handle().clone(), Arc::clone(&manager), &port_path)
+            .expect("start browser CLI server");
+
+        let response = send_browser_cli_request_at_path(BrowserCliRequest::List, &port_path)
+            .await
+            .expect("send browser CLI list request");
+
+        let expected_summary = BrowserSessionSummary {
+            browser_id: registered_session.browser_id,
+            webview_label: registered_session.webview_label,
+            workspace_id: Some("workspace-tcp".to_string()),
+            profile_id: BrowserProfileId::Default,
+            url: registered_session.url,
+            title: None,
+            visible: true,
+            engine: crate::browser::BrowserEngine::System,
+            zoom_factor: 1.0,
+            suspended: false,
+        };
+
+        assert_eq!(
+            response,
+            BrowserCliResponse::List {
+                sessions: vec![expected_summary],
+            }
+        );
+    }
+
+    async fn send_raw_line<R: tauri::Runtime>(
+        app_handle: AppHandle<R>,
+        manager: Arc<BrowserManager>,
+        token: &str,
+        raw_json: &str,
+    ) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_stream, server_stream) = tokio::io::duplex(8192);
+        let token_clone = Arc::new(token.to_string());
+        let handler_task = tokio::spawn(async move {
+            handle_connection(server_stream, app_handle, manager, token_clone, false).await
+        });
+
+        let (client_reader, mut client_writer) = tokio::io::split(client_stream);
+        let mut line = raw_json.as_bytes().to_vec();
+        line.push(b'\n');
+        client_writer
+            .write_all(&line)
+            .await
+            .expect("write raw json line");
+        client_writer.flush().await.expect("flush raw json line");
+
+        let mut response_line = String::new();
+        BufReader::new(client_reader)
+            .read_line(&mut response_line)
+            .await
+            .expect("read response line");
+
+        let handler_result = handler_task.await.expect("handler task completed");
+        assert!(handler_result.is_ok());
+
+        serde_json::from_str(response_line.trim()).expect("deserialize response JSON")
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_open_round_trip() {
+        use tauri::Listener;
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let token = "test-token";
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        app.listen("browser_session_created", move |event| {
+            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                let _ = event_tx.send(payload);
+            }
+        });
+
+        // The mock app has no "main" window to host the browser webview, so create fails.
+        // A mock "main" window cannot stand in: on Linux the child attach calls
+        // `default_vbox`, which MockRuntime leaves unimplemented.
+        let raw_req = format!(
+            "{{\"command\":\"open\",\"url\":\"https://example.com\",\"workspaceId\":\"ws-a\",\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw_req).await;
+
+        assert_eq!(resp["type"], "error", "unexpected response: {resp:?}");
+        assert_eq!(
+            resp["code"], "BROWSER_CREATE_FAILED",
+            "unexpected response: {resp:?}"
+        );
+
+        // A failed create leaves no session behind and announces nothing to the GUI.
+        let list_req = format!("{{\"command\":\"list\",\"token\":\"{token}\"}}");
+        let list_resp =
+            send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &list_req).await;
+        assert_eq!(list_resp["type"], "list");
+        let sessions = list_resp["sessions"].as_array().expect("sessions array");
+        assert!(
+            sessions.is_empty(),
+            "failed create left a session: {sessions:?}"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "a failed create must not emit browser_session_created"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_open_rejects_file_scheme() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let token = "test-token";
+
+        let raw_req = format!(
+            "{{\"command\":\"open\",\"url\":\"file:///etc/passwd\",\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw_req).await;
+
+        assert_eq!(resp["type"], "error", "unexpected response: {resp:?}");
+        assert_eq!(
+            resp["code"], "BROWSER_URL_SCHEME_DENIED",
+            "unexpected response: {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_open_rejects_javascript_scheme() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let token = "test-token";
+
+        let raw_req = format!(
+            "{{\"command\":\"open\",\"url\":\"javascript:alert(1)\",\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw_req).await;
+
+        assert_eq!(resp["type"], "error", "unexpected response: {resp:?}");
+        assert_eq!(
+            resp["code"], "BROWSER_URL_SCHEME_DENIED",
+            "unexpected response: {resp:?}"
+        );
+    }
+
+    /// A framed remote navigate is a remote operation: the Remote URL policy applies,
+    /// so a local file document is a scheme denial even though the desktop allows it.
+    #[tokio::test]
+    async fn test_remote_operation_navigate_denies_file_scheme() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let state = manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("b-remote-op-nav".into()),
+                workspace_id: Some("ws1".into()),
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .unwrap();
+        let op = RemoteBrowserOperation::Navigate {
+            browser_id: state.browser_id.clone(),
+            url: "file:///tmp/x.html".into(),
+        };
+        let err = execute_remote_operation(&app.handle().clone(), &manager, op)
+            .await
+            .expect_err("remote navigate to a local file must be refused");
+        assert_eq!(
+            ipc_error_code_string(err.code.clone()),
+            "BROWSER_URL_SCHEME_DENIED",
+            "{err:?}"
+        );
+        assert_eq!(manager.get_state(&state.browser_id).unwrap().url, state.url);
+
+        let credentialed = RemoteBrowserOperation::Navigate {
+            browser_id: state.browser_id.clone(),
+            url: "https://user:pw@example.com".into(),
+        };
+        let err = execute_remote_operation(&app.handle().clone(), &manager, credentialed)
+            .await
+            .expect_err("credentialed URL must be refused");
+        assert_eq!(
+            ipc_error_code_string(err.code.clone()),
+            "BROWSER_INVALID_REQUEST",
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_navigate_round_trip() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let token = "test-token";
+
+        // Navigate to unknown browserId -> Error BROWSER_NOT_FOUND
+        let raw_req_unknown = format!(
+            "{{\"command\":\"navigate\",\"browserId\":\"unknown-browser-id\",\"url\":\"https://example.com\",\"token\":\"{token}\"}}"
+        );
+        let resp_unknown = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_req_unknown,
+        )
+        .await;
+        assert_eq!(
+            resp_unknown["type"], "error",
+            "unexpected response: {resp_unknown:?}"
+        );
+        assert_eq!(
+            resp_unknown["code"], "BROWSER_NOT_FOUND",
+            "unexpected response: {resp_unknown:?}"
+        );
+
+        // Navigate existing (register one via manager.register_session) -> Navigated and url updates in list
+        let registered = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://initial.example.com".to_string(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+        // Navigation needs the session's webview to exist.
+        let _webview =
+            tauri::WebviewWindowBuilder::new(&app, &registered.webview_label, Default::default())
+                .build()
+                .expect("mock webview");
+
+        let raw_req_existing = format!(
+            "{{\"command\":\"navigate\",\"browserId\":\"{}\",\"url\":\"https://updated.example.com\",\"token\":\"{token}\"}}",
+            registered.browser_id
+        );
+        let resp_existing = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_req_existing,
+        )
+        .await;
+        assert_eq!(
+            resp_existing["type"], "navigated",
+            "unexpected response: {resp_existing:?}"
+        );
+
+        // List confirms updated url
+        let list_req = format!("{{\"command\":\"list\",\"token\":\"{token}\"}}");
+        let list_resp =
+            send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &list_req).await;
+        let sessions = list_resp["sessions"].as_array().expect("sessions array");
+        let found = sessions
+            .iter()
+            .find(|s| s["browserId"] == registered.browser_id);
+        assert!(found.is_some(), "session not found in list");
+        assert!(
+            found.unwrap()["url"] == "https://updated.example.com"
+                || found.unwrap()["url"] == "https://updated.example.com/",
+            "unexpected updated url: {:?}",
+            found.unwrap()["url"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_close_round_trip() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let token = "test-token";
+
+        let registered = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".to_string(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        // Close existing -> Closed then list is empty
+        let raw_req_close = format!(
+            "{{\"command\":\"close\",\"browserId\":\"{}\",\"token\":\"{token}\"}}",
+            registered.browser_id
+        );
+        let resp_close = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_req_close,
+        )
+        .await;
+        assert_eq!(
+            resp_close["type"], "closed",
+            "unexpected response: {resp_close:?}"
+        );
+
+        let list_req = format!("{{\"command\":\"list\",\"token\":\"{token}\"}}");
+        let list_resp =
+            send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &list_req).await;
+        let sessions = list_resp["sessions"].as_array().expect("sessions array");
+        assert!(
+            sessions.is_empty(),
+            "expected empty list after close, got: {sessions:?}"
+        );
+
+        // Close again -> Error BROWSER_NOT_FOUND
+        let resp_close_again = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_req_close,
+        )
+        .await;
+        assert_eq!(
+            resp_close_again["type"], "error",
+            "unexpected response: {resp_close_again:?}"
+        );
+        assert_eq!(
+            resp_close_again["code"], "BROWSER_NOT_FOUND",
+            "unexpected response: {resp_close_again:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_identify_round_trip() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let token = "test-token";
+
+        // Identify with empty manager -> Identified with None (browser == null)
+        let raw_req_identify = format!("{{\"command\":\"identify\",\"token\":\"{token}\"}}");
+        let resp_empty = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_req_identify,
+        )
+        .await;
+        assert_eq!(
+            resp_empty["type"], "identified",
+            "unexpected response: {resp_empty:?}"
+        );
+        assert!(
+            resp_empty["browser"].is_null(),
+            "expected null browser for empty manager"
+        );
+
+        // Identify with a registered visible session -> Identified with Some
+        let registered = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".to_string(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        let resp_visible = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_req_identify,
+        )
+        .await;
+        assert_eq!(
+            resp_visible["type"], "identified",
+            "unexpected response: {resp_visible:?}"
+        );
+        assert!(
+            !resp_visible["browser"].is_null(),
+            "expected Some browser for visible session"
+        );
+        assert_eq!(resp_visible["browser"]["browserId"], registered.browser_id);
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_phase3_registered_missing_webview_round_trip() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let token = "test-token";
+
+        let registered = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".to_string(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        let b_id = &registered.browser_id;
+
+        // Eval on registered session without webview -> WEBVIEW_NOT_FOUND
+        let raw = format!(
+            "{{\"command\":\"eval\",\"browserId\":\"{b_id}\",\"script\":\"1+1\",\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["type"], "error");
+        assert!(resp["code"] == "WEBVIEW_NOT_FOUND" || resp["code"] == "BROWSER_WEBVIEW_NOT_FOUND");
+
+        // Wait on registered session without webview -> WEBVIEW_NOT_FOUND
+        let raw = format!(
+            "{{\"command\":\"wait\",\"browserId\":\"{b_id}\",\"condition\":{{\"condition\":\"selector\",\"selector\":\"#none\"}},\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["type"], "error");
+        assert!(resp["code"] == "WEBVIEW_NOT_FOUND" || resp["code"] == "BROWSER_WEBVIEW_NOT_FOUND");
+
+        // Console on registered session without webview -> WEBVIEW_NOT_FOUND
+        let raw =
+            format!("{{\"command\":\"console\",\"browserId\":\"{b_id}\",\"token\":\"{token}\"}}");
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["type"], "error");
+        assert!(resp["code"] == "WEBVIEW_NOT_FOUND" || resp["code"] == "BROWSER_WEBVIEW_NOT_FOUND");
+
+        // Focus on registered session without webview -> WEBVIEW_NOT_FOUND
+        let raw =
+            format!("{{\"command\":\"focus\",\"browserId\":\"{b_id}\",\"token\":\"{token}\"}}");
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["type"], "error");
+        assert!(resp["code"] == "WEBVIEW_NOT_FOUND" || resp["code"] == "BROWSER_WEBVIEW_NOT_FOUND");
+
+        // Screenshot on registered session without webview -> WEBVIEW_NOT_FOUND
+        let raw = format!(
+            "{{\"command\":\"screenshot\",\"browserId\":\"{b_id}\",\"outPath\":\"/tmp/test.png\",\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["type"], "error");
+        assert!(resp["code"] == "WEBVIEW_NOT_FOUND" || resp["code"] == "BROWSER_WEBVIEW_NOT_FOUND");
+
+        // Cookies on registered session without webview -> WEBVIEW_NOT_FOUND
+        let raw = format!(
+            "{{\"command\":\"cookies\",\"browserId\":\"{b_id}\",\"action\":\"get\",\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["type"], "error");
+        assert!(resp["code"] == "WEBVIEW_NOT_FOUND" || resp["code"] == "BROWSER_WEBVIEW_NOT_FOUND");
+
+        // Storage on registered session without webview -> WEBVIEW_NOT_FOUND
+        let raw = format!(
+            "{{\"command\":\"storage\",\"browserId\":\"{b_id}\",\"kind\":\"local\",\"action\":\"get\",\"key\":\"k\",\"token\":\"{token}\"}}"
+        );
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["type"], "error");
+        assert!(resp["code"] == "WEBVIEW_NOT_FOUND" || resp["code"] == "BROWSER_WEBVIEW_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn test_browser_cli_focus_returns_structured_errors() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+
+        let registered = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".to_string(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        let b_id = &registered.browser_id;
+
+        // (1) A registered session whose webview does not exist (mock app) produces
+        // BrowserCliResponse::Error with code WEBVIEW_NOT_FOUND without panicking or silent success.
+        let resp = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::Focus {
+                browser_id: b_id.clone(),
+            },
+        )
+        .await;
+
+        match resp {
+            BrowserCliResponse::Error { code, message, .. } => {
+                assert_eq!(code, "WEBVIEW_NOT_FOUND");
+                assert!(!message.is_empty());
+            }
+            other => {
+                panic!("expected BrowserCliResponse::Error with WEBVIEW_NOT_FOUND, got {other:?}")
+            }
+        }
+
+        // (2) An unknown browser id produces BrowserCliResponse::Error with BROWSER_NOT_FOUND.
+        let resp_unknown = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::Focus {
+                browser_id: "unknown-browser-id".to_string(),
+            },
+        )
+        .await;
+
+        match resp_unknown {
+            BrowserCliResponse::Error { code, message, .. } => {
+                assert_eq!(code, "BROWSER_NOT_FOUND");
+                assert!(!message.is_empty());
+            }
+            other => {
+                panic!("expected BrowserCliResponse::Error with BROWSER_NOT_FOUND, got {other:?}")
+            }
+        }
+
+        // Also assert the wire round-trip via send_raw_line matching the model test helper.
+        let token = "test-token";
+        let raw_registered =
+            format!("{{\"command\":\"focus\",\"browserId\":\"{b_id}\",\"token\":\"{token}\"}}");
+        let wire_resp_registered = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_registered,
+        )
+        .await;
+        assert_eq!(wire_resp_registered["type"], "error");
+        assert_eq!(wire_resp_registered["code"], "WEBVIEW_NOT_FOUND");
+
+        let raw_unknown = format!(
+            "{{\"command\":\"focus\",\"browserId\":\"unknown-browser-id\",\"token\":\"{token}\"}}"
+        );
+        let wire_resp_unknown = send_raw_line(
+            app.handle().clone(),
+            Arc::clone(&manager),
+            token,
+            &raw_unknown,
+        )
+        .await;
+        assert_eq!(wire_resp_unknown["type"], "error");
+        assert_eq!(wire_resp_unknown["code"], "BROWSER_NOT_FOUND");
+
+        // (3) Both cases returned cleanly rather than unwinding (reaching here proves no panic).
+    }
+
+    #[tokio::test]
+    async fn test_phase4_remote_attach_handshake_and_framed_mode() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let registered = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("b1".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+        let token = "test-token";
+
+        // 1. Successful handshake -> framed mode round-trip
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let app_handle = app.handle().clone();
+        let mgr = Arc::clone(&manager);
+        let tok = Arc::new(token.to_string());
+        let _server_task = tokio::spawn(async move {
+            handle_connection(server_stream, app_handle, mgr, tok, false).await
+        });
+
+        let (mut client_reader, mut client_writer) = tokio::io::split(client_stream);
+
+        // Send one-line JSON handshake
+        let handshake_raw = format!(r#"{{"command":"remoteAttach","token":"{token}"}}"#);
+        let mut line = handshake_raw.into_bytes();
+        line.push(b'\n');
+        client_writer
+            .write_all(&line)
+            .await
+            .expect("write handshake");
+        client_writer.flush().await.expect("flush handshake");
+
+        let mut resp_line = String::new();
+        let mut buf_reader = BufReader::new(&mut client_reader);
+        buf_reader
+            .read_line(&mut resp_line)
+            .await
+            .expect("read handshake response");
+        let resp_json: serde_json::Value =
+            serde_json::from_str(resp_line.trim()).expect("parse handshake json");
+        assert_eq!(
+            resp_json["type"], "remoteAttached",
+            "handshake must respond with remoteAttached"
+        );
+        assert_eq!(resp_json["protocolVersion"], 1);
+
+        // Under R4: legacy BrowserCliRequest::List over framed IPC must be rejected with BROWSER_CLI_REQUEST_INVALID!
+        let list_req_bytes = serde_json::to_vec(&BrowserCliRequest::List).unwrap();
+        let framed_req = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+            &list_req_bytes,
+        )
+        .expect("encode framed request");
+        client_writer
+            .write_all(&framed_req)
+            .await
+            .expect("send framed request");
+        client_writer.flush().await.expect("flush framed request");
+
+        // Read framed response
+        let mut resp_header = [0u8; 5];
+        buf_reader
+            .read_exact(&mut resp_header)
+            .await
+            .expect("read framed response header");
+        let resp_payload_len = u32::from_le_bytes([
+            resp_header[0],
+            resp_header[1],
+            resp_header[2],
+            resp_header[3],
+        ]) as usize;
+        let resp_content_type = resp_header[4];
+        assert_eq!(
+            resp_content_type,
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON
+        );
+
+        let mut resp_payload = vec![0u8; resp_payload_len];
+        buf_reader
+            .read_exact(&mut resp_payload)
+            .await
+            .expect("read framed payload");
+        let framed_resp: BrowserCliResponse =
+            serde_json::from_slice(&resp_payload).expect("parse framed response");
+        assert!(matches!(
+            framed_resp,
+            BrowserCliResponse::Error {
+                ref code,
+                ..
+            } if code == "BROWSER_CLI_REQUEST_INVALID"
+        ));
+
+        // And valid RemoteBrowserOperation (e.g. GetState) succeeds over framed IPC
+        let get_state_bytes = serde_json::to_vec(&RemoteBrowserOperation::GetState {
+            browser_id: registered.browser_id.clone(),
+        })
+        .unwrap();
+        let framed_get_state = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+            &get_state_bytes,
+        )
+        .unwrap();
+        client_writer.write_all(&framed_get_state).await.unwrap();
+        client_writer.flush().await.unwrap();
+
+        buf_reader.read_exact(&mut resp_header).await.unwrap();
+        let len = u32::from_le_bytes([
+            resp_header[0],
+            resp_header[1],
+            resp_header[2],
+            resp_header[3],
+        ]) as usize;
+        let mut resp_buf = vec![0u8; len];
+        buf_reader.read_exact(&mut resp_buf).await.unwrap();
+        let resp_val: serde_json::Value = serde_json::from_slice(&resp_buf).unwrap();
+        assert_eq!(resp_val["type"], "remoteResult");
+        assert_eq!(resp_val["status"], "ok");
+
+        // 2. Unauthenticated handshake rejected before framed mode
+        let (bad_client_stream, bad_server_stream) = tokio::io::duplex(4096);
+        let app_handle2 = app.handle().clone();
+        let mgr2 = Arc::clone(&manager);
+        let tok2 = Arc::new(token.to_string());
+        let _server_task2 = tokio::spawn(async move {
+            handle_connection(bad_server_stream, app_handle2, mgr2, tok2, false).await
+        });
+
+        let (bad_reader, mut bad_writer) = tokio::io::split(bad_client_stream);
+        let bad_handshake = r#"{"command":"remoteAttach","token":"wrong-token"}"#;
+        let mut bad_line = bad_handshake.as_bytes().to_vec();
+        bad_line.push(b'\n');
+        bad_writer.write_all(&bad_line).await.unwrap();
+        bad_writer.flush().await.unwrap();
+
+        let mut bad_resp_line = String::new();
+        let mut bad_buf_reader = BufReader::new(bad_reader);
+        bad_buf_reader.read_line(&mut bad_resp_line).await.unwrap();
+        let bad_resp: serde_json::Value = serde_json::from_str(bad_resp_line.trim()).unwrap();
+        assert_eq!(bad_resp["type"], "error");
+        assert_eq!(bad_resp["code"], "BROWSER_CLI_UNAUTHORIZED");
+        // Server must close connection, EOF on next read
+        let mut eof_check = [0u8; 1];
+        let n = bad_buf_reader.read(&mut eof_check).await.unwrap();
+        assert_eq!(n, 0, "unauthenticated connection must close immediately");
+
+        // 3. Verify public DTOs do not disclose local credential or internal paths
+        let summary = BrowserSessionSummary {
+            browser_id: "b1".into(),
+            webview_label: "label".into(),
+            workspace_id: Some("ws".into()),
+            profile_id: BrowserProfileId::Default,
+            url: "https://example.com".into(),
+            title: Some("Title".into()),
+            visible: true,
+            engine: crate::browser::BrowserEngine::System,
+            zoom_factor: 1.0,
+            suspended: false,
+        };
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        assert!(!summary_json.contains(token));
+        assert!(!summary_json.contains("/Users/"));
+        assert!(!summary_json.contains("worktreePath"));
+    }
+
+    #[tokio::test]
+    async fn test_r4_framed_ipc_eliminates_legacy_fallback_and_rejects_legacy_commands() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+
+        let app_handle = app.handle().clone();
+        let mgr_clone = Arc::clone(&manager);
+        let loop_handle = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            run_framed_ipc_loop(&mut reader, &mut writer, &app_handle, &mgr_clone).await
+        });
+
+        // 1. Send legacy "list" command in framed IPC mode
+        let legacy_list = br#"{"command":"list"}"#;
+        let frame = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+            legacy_list,
+        )
+        .unwrap();
+        client_io.write_all(&frame).await.unwrap();
+
+        // Read framed response
+        let mut header = [0u8; 5];
+        client_io.read_exact(&mut header).await.unwrap();
+        let payload_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut resp_payload = vec![0u8; payload_len];
+        client_io.read_exact(&mut resp_payload).await.unwrap();
+        let resp: serde_json::Value = serde_json::from_slice(&resp_payload).unwrap();
+
+        // MUST be error BROWSER_CLI_REQUEST_INVALID, NOT legacy list output!
+        assert_eq!(resp["type"], "error");
+        assert_eq!(resp["code"], "BROWSER_CLI_REQUEST_INVALID");
+
+        // 2. Send legacy "close" command in framed IPC mode
+        let legacy_close = br#"{"command":"close","browserId":"b1"}"#;
+        let frame2 = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+            legacy_close,
+        )
+        .unwrap();
+        client_io.write_all(&frame2).await.unwrap();
+
+        client_io.read_exact(&mut header).await.unwrap();
+        let payload_len2 =
+            u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut resp_payload2 = vec![0u8; payload_len2];
+        client_io.read_exact(&mut resp_payload2).await.unwrap();
+        let resp2: serde_json::Value = serde_json::from_slice(&resp_payload2).unwrap();
+
+        assert_eq!(resp2["type"], "error");
+        assert_eq!(resp2["code"], "BROWSER_CLI_REQUEST_INVALID");
+
+        // 3. Send invalid / unparseable payload
+        let bad_payload = b"not-json-at-all";
+        let frame3 = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+            bad_payload,
+        )
+        .unwrap();
+        client_io.write_all(&frame3).await.unwrap();
+
+        client_io.read_exact(&mut header).await.unwrap();
+        let payload_len3 =
+            u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut resp_payload3 = vec![0u8; payload_len3];
+        client_io.read_exact(&mut resp_payload3).await.unwrap();
+        let resp3: serde_json::Value = serde_json::from_slice(&resp_payload3).unwrap();
+
+        assert_eq!(resp3["type"], "error");
+        assert_eq!(resp3["code"], "BROWSER_CLI_REQUEST_INVALID");
+
+        drop(client_io);
+        let _ = loop_handle.await;
+    }
+
+    #[tokio::test]
+    async fn test_r9_remote_reference_requires_valid_snapshot_and_rejects_legacy_targets() {
+        use crate::browser::BrowserAutomationTarget;
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let b = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("b-r9".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        // Record a legacy automation target
+        let legacy_targets = vec![BrowserAutomationTarget {
+            reference: "btn-submit".into(),
+            selector: "#legacy-btn".into(),
+        }];
+        manager
+            .record_automation_targets(&b.browser_id, b.generation, legacy_targets)
+            .unwrap();
+
+        // 1. Click with reference but missing snapshot_id -> validation returns BROWSER_INVALID_SNAPSHOT
+        let click_no_snap = RemoteBrowserOperation::Click {
+            browser_id: b.browser_id.clone(),
+            reference: Some("btn-submit".into()),
+            snapshot_id: None,
+            map_revision: None,
+            u: None,
+            v: None,
+            stream_id: None,
+            sequence_number: None,
+            document_generation: None,
+            viewport_revision: None,
+            capture_rect: None,
+            geometry_source: None,
+            x: None,
+            y: None,
+        };
+        let err_click = click_no_snap.validate().unwrap_err();
+        assert_eq!(
+            ipc_error_code_string(err_click.code),
+            "BROWSER_INVALID_SNAPSHOT"
+        );
+
+        // 2. Fill with missing snapshot_id -> validation returns BROWSER_INVALID_SNAPSHOT
+        let fill_no_snap = RemoteBrowserOperation::Fill {
+            browser_id: b.browser_id.clone(),
+            reference: "btn-submit".into(),
+            value: "test".into(),
+            snapshot_id: None,
+            map_revision: None,
+        };
+        let err_fill = fill_no_snap.validate().unwrap_err();
+        assert_eq!(
+            ipc_error_code_string(err_fill.code),
+            "BROWSER_INVALID_SNAPSHOT"
+        );
+
+        // 3. A direct Click or Fill that passes validation is refused before it can resolve
+        // any target: direct mutations bypass the driver-lease guard (only `execute` runs it),
+        // so no legacy automation target can be reached through them.
+        let click_fake_snap = RemoteBrowserOperation::Click {
+            browser_id: b.browser_id.clone(),
+            reference: Some("btn-submit".into()),
+            snapshot_id: Some("fake-snap-id".into()),
+            map_revision: Some(1),
+            u: None,
+            v: None,
+            stream_id: None,
+            sequence_number: None,
+            document_generation: None,
+            viewport_revision: None,
+            capture_rect: None,
+            geometry_source: None,
+            x: None,
+            y: None,
+        };
+        let exec_err = execute_remote_operation(&app.handle().clone(), &manager, click_fake_snap)
+            .await
+            .unwrap_err();
+        assert_eq!(ipc_error_code_string(exec_err.code), "BROWSER_FORBIDDEN");
+
+        let fill_fake_snap = RemoteBrowserOperation::Fill {
+            browser_id: b.browser_id.clone(),
+            reference: "btn-submit".into(),
+            value: "test".into(),
+            snapshot_id: Some("fake-snap-id".into()),
+            map_revision: Some(1),
+        };
+        let exec_err2 = execute_remote_operation(&app.handle().clone(), &manager, fill_fake_snap)
+            .await
+            .unwrap_err();
+        assert_eq!(ipc_error_code_string(exec_err2.code), "BROWSER_FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn test_r8_r9_click_frame_metadata_fencing_and_decimal_string_conversion() {
+        // 1. Verify JSON deserialization of decimal string vs u64 for map_revision, document_generation, viewport_revision
+        let json_decimal_str = serde_json::json!({
+            "operation": "click",
+            "browserId": "b1",
+            "reference": "btn-ok",
+            "snapshotId": "snap-123",
+            "mapRevision": "42",
+            "streamId": 10,
+            "sequenceNumber": 100,
+            "documentGeneration": "5",
+            "viewportRevision": "8"
+        });
+        let op_from_str: RemoteBrowserOperation = serde_json::from_value(json_decimal_str).unwrap();
+        match op_from_str {
+            RemoteBrowserOperation::Click {
+                map_revision,
+                stream_id,
+                sequence_number,
+                document_generation,
+                viewport_revision,
+                ..
+            } => {
+                assert_eq!(map_revision, Some(42));
+                assert_eq!(stream_id, Some(10));
+                assert_eq!(sequence_number, Some(100));
+                assert_eq!(document_generation, Some(5));
+                assert_eq!(viewport_revision, Some(8));
+            }
+            _ => panic!("Expected Click operation"),
+        }
+
+        let json_numbers = serde_json::json!({
+            "operation": "click",
+            "browserId": "b1",
+            "reference": "btn-ok",
+            "snapshotId": "snap-123",
+            "mapRevision": 42,
+            "streamId": 10,
+            "sequenceNumber": 100,
+            "documentGeneration": 5,
+            "viewportRevision": 8
+        });
+        let op_from_num: RemoteBrowserOperation = serde_json::from_value(json_numbers).unwrap();
+        match op_from_num {
+            RemoteBrowserOperation::Click {
+                map_revision,
+                document_generation,
+                viewport_revision,
+                ..
+            } => {
+                assert_eq!(map_revision, Some(42));
+                assert_eq!(document_generation, Some(5));
+                assert_eq!(viewport_revision, Some(8));
+            }
+            _ => panic!("Expected Click operation"),
+        }
+
+        // Fill with decimal string mapRevision
+        let fill_decimal = serde_json::json!({
+            "operation": "fill",
+            "browserId": "b1",
+            "reference": "txt-name",
+            "value": "Ferryx",
+            "snapshotId": "snap-123",
+            "mapRevision": "99"
+        });
+        let fill_op: RemoteBrowserOperation = serde_json::from_value(fill_decimal).unwrap();
+        match fill_op {
+            RemoteBrowserOperation::Fill { map_revision, .. } => {
+                assert_eq!(map_revision, Some(99));
+            }
+            _ => panic!("Expected Fill operation"),
+        }
+
+        // Invalid non-decimal string fails deserialization (no legacy fallback)
+        let bad_json = serde_json::json!({
+            "operation": "click",
+            "browserId": "b1",
+            "reference": "btn-ok",
+            "snapshotId": "snap-123",
+            "mapRevision": "invalid-non-number"
+        });
+        assert!(serde_json::from_value::<RemoteBrowserOperation>(bad_json).is_err());
+
+        // 2. Test geometry / generation fencing in Click execution
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let b = manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("fenced-b1".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: Some(crate::browser::model::LogicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                }),
+                visible: Some(true),
+            })
+            .unwrap();
+
+        // A direct click is refused before any fencing runs (its stale generation and stale
+        // viewport never get the chance to matter); `execute` fences clicks instead.
+        let stale_gen_click = RemoteBrowserOperation::Click {
+            browser_id: b.browser_id.clone(),
+            reference: None,
+            snapshot_id: None,
+            map_revision: None,
+            u: Some(0.5),
+            v: Some(0.5),
+            stream_id: Some(1),
+            sequence_number: Some(1),
+            document_generation: Some(b.generation + 99), // Stale!
+            viewport_revision: Some(1),
+            capture_rect: None,
+            geometry_source: None,
+            x: None,
+            y: None,
+        };
+        let err_gen = execute_remote_operation(&app.handle().clone(), &manager, stale_gen_click)
+            .await
+            .unwrap_err();
+        assert_eq!(ipc_error_code_string(err_gen.code), "BROWSER_FORBIDDEN");
+
+        let stale_vp_click = RemoteBrowserOperation::Click {
+            browser_id: b.browser_id.clone(),
+            reference: None,
+            snapshot_id: None,
+            map_revision: None,
+            u: Some(0.5),
+            v: Some(0.5),
+            stream_id: Some(1),
+            sequence_number: Some(1),
+            document_generation: Some(b.generation),
+            viewport_revision: Some(999), // Stale!
+            capture_rect: None,
+            geometry_source: None,
+            x: None,
+            y: None,
+        };
+        let err_vp = execute_remote_operation(&app.handle().clone(), &manager, stale_vp_click)
+            .await
+            .unwrap_err();
+        assert_eq!(ipc_error_code_string(err_vp.code), "BROWSER_FORBIDDEN");
+
+        // 3. RemoteBrowserOperation::Snapshot validation
+        let snap_empty = RemoteBrowserOperation::Snapshot {
+            browser_id: "  ".into(),
+        };
+        assert!(snap_empty.validate().is_err());
+
+        let snap_valid = RemoteBrowserOperation::Snapshot {
+            browser_id: "fenced-b1".into(),
+        };
+        assert!(snap_valid.validate().is_ok());
+    }
+
+    fn identity_request(browser_id: &str) -> CreateBrowserRequest {
+        CreateBrowserRequest {
+            browser_id: Some(browser_id.into()),
+            workspace_id: Some("ws1".into()),
+            worktree_path: None,
+            url: "https://example.com".into(),
+            profile: None,
+            zoom_factor: None,
+            bounds: None,
+            visible: Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_state_reports_the_session_identity_and_refuses_a_closed_browser() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        manager
+            .register_session(identity_request("b-identity"))
+            .unwrap();
+        let bounds = crate::browser::LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 480.0,
+        };
+        manager.set_bounds("b-identity", bounds).unwrap();
+        let instance_id = manager.get_instance_id("b-identity").unwrap();
+
+        let get_state = || RemoteBrowserOperation::GetState {
+            browser_id: "b-identity".into(),
+        };
+        let value = execute_remote_operation(&app.handle().clone(), &manager, get_state())
+            .await
+            .expect("live browser state");
+        assert_eq!(value["browserInstanceId"], instance_id.as_str());
+        assert_eq!(value["viewportRevision"], "2");
+        assert_eq!(value["bounds"]["width"], 640.0);
+
+        // A viewer is told the page is hidden from this field alone.
+        for visible in [false, true] {
+            manager.set_visible("b-identity", visible).unwrap();
+            let value = execute_remote_operation(&app.handle().clone(), &manager, get_state())
+                .await
+                .expect("live browser state");
+            assert_eq!(value["visible"], visible);
+        }
+
+        manager.remove_session("b-identity");
+        let err = execute_remote_operation(&app.handle().clone(), &manager, get_state())
+            .await
+            .expect_err("a closed browser must not report an identity");
+        assert_eq!(err.code, IpcErrorCode::BrowserNotFound);
+    }
+
+    #[tokio::test]
+    async fn subscribe_identity_carries_the_session_instance_and_leaves_no_viewer_on_failure() {
+        use crate::browser::BrowserRemoteService;
+        use tauri::Manager;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
+        let service = Arc::new(BrowserRemoteService::new((*manager).clone(), broker));
+        app.manage(Arc::clone(&service));
+        manager
+            .register_session(identity_request("b-sub-identity"))
+            .unwrap();
+        let instance_id = manager.get_instance_id("b-sub-identity").unwrap();
+
+        let subscribe = |browser_id: &str| RemoteBrowserOperation::SubscribeViewer {
+            browser_id: browser_id.into(),
+            device_id: "dev".into(),
+            viewer_instance_id: "viewer".into(),
+            options: None,
+        };
+        let value =
+            execute_remote_operation(&app.handle().clone(), &manager, subscribe("b-sub-identity"))
+                .await
+                .expect("subscribe to a live browser");
+        assert_eq!(value["identity"]["browserInstanceId"], instance_id.as_str());
+        let sub_id = value["subscriptionId"].as_str().unwrap().to_string();
+        service.unsubscribe("b-sub-identity", &sub_id);
+
+        manager.remove_session("b-sub-identity");
+        let err =
+            execute_remote_operation(&app.handle().clone(), &manager, subscribe("b-sub-identity"))
+                .await
+                .expect_err("a closed browser must not yield a subscription identity");
+        assert_eq!(
+            ipc_error_code_string(err.code),
+            "BROWSER_SUBSCRIPTION_FAILED"
+        );
+        assert_eq!(service.subscriber_count("b-sub-identity"), 0);
+    }
+
+    #[tokio::test]
+    async fn test_r6_2_execute_envelope_routes_all_commands_and_fences_writes() {
+        use crate::browser::BrowserRemoteService;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
+        use tauri::Manager;
+        app.manage(Arc::clone(&service));
+        app.manage(Arc::clone(&broker));
+
+        manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("b-exec-test".into()),
+                workspace_id: Some("ws1".into()),
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .unwrap();
+
+        // 1. Snapshot / read-only is authorized WITHOUT a driver lease
+        let snap_op = RemoteBrowserOperation::Execute {
+            browser_id: "b-exec-test".into(),
+            command: "getState".into(),
+            params: None,
+            document_generation: Some("1".into()),
+            browser_instance_id: None,
+            desktop_epoch: None,
+            lease_epoch: None,
+            device_id: None,
+            connection_id: None,
+        };
+        let res_state = execute_remote_operation(&app.handle().clone(), &manager, snap_op).await;
+        assert!(
+            res_state.is_ok(),
+            "getState/read-only must not require a driver lease"
+        );
+
+        // 2. Click (mutation) WITHOUT a driver lease must fail with BROWSER_FORBIDDEN
+        let click_no_lease = RemoteBrowserOperation::Execute {
+            browser_id: "b-exec-test".into(),
+            command: "click".into(),
+            params: Some(serde_json::json!({ "selector": "#btn" })),
+            document_generation: Some("1".into()),
+            browser_instance_id: None,
+            desktop_epoch: None,
+            lease_epoch: None,
+            device_id: None,
+            connection_id: None,
+        };
+        let err_click = execute_remote_operation(&app.handle().clone(), &manager, click_no_lease)
+            .await
+            .unwrap_err();
+        assert_ne!(
+            err_click.message, "unsupported bridge execute command: click",
+            "click must be routed through guarded executor, not rejected as unsupported"
+        );
+        assert_eq!(ipc_error_code_string(err_click.code), "BROWSER_FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn test_r6_6_execute_preserves_typed_target_not_found_and_stale_frame() {
+        use crate::browser::BrowserRemoteService;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
+        use tauri::Manager;
+        app.manage(Arc::clone(&service));
+        app.manage(Arc::clone(&broker));
+
+        manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("b-err-test".into()),
+                workspace_id: Some("ws1".into()),
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .unwrap();
+
+        // Claim lease so mutation guard passes
+        let lease = broker
+            .claim("dev1", "conn1", "sub1", "b-err-test", true)
+            .unwrap();
+        let lease_epoch_str = lease.lease_epoch.to_string();
+        let instance_id = manager.get_instance_id("b-err-test").unwrap();
+
+        // 1. Viewport revision mismatch -> must produce BROWSER_STALE_FRAME
+        let stale_click = RemoteBrowserOperation::Execute {
+            browser_id: "b-err-test".into(),
+            command: "click".into(),
+            params: Some(serde_json::json!({ "selector": "#btn", "viewportRevision": 9999 })),
+            document_generation: Some("1".into()),
+            browser_instance_id: Some(instance_id.clone()),
+            desktop_epoch: Some("1".into()),
+            lease_epoch: Some(lease_epoch_str.clone()),
+            device_id: Some("dev1".into()),
+            connection_id: Some("conn1".into()),
+        };
+        let err_stale = execute_remote_operation(&app.handle().clone(), &manager, stale_click)
+            .await
+            .unwrap_err();
+        assert_eq!(ipc_error_code_string(err_stale.code), "BROWSER_STALE_FRAME");
+
+        // 2. Snapshot target missing -> must produce BROWSER_TARGET_NOT_FOUND
+        let missing_target_click = RemoteBrowserOperation::Execute {
+            browser_id: "b-err-test".into(),
+            command: "click".into(),
+            params: Some(
+                serde_json::json!({ "reference": "missing-ref", "snapshotId": "snap1", "mapRevision": 1 }),
+            ),
+            document_generation: Some("1".into()),
+            browser_instance_id: Some(instance_id),
+            desktop_epoch: Some("1".into()),
+            lease_epoch: Some(lease_epoch_str.clone()),
+            device_id: Some("dev1".into()),
+            connection_id: Some("conn1".into()),
+        };
+        let err_target =
+            execute_remote_operation(&app.handle().clone(), &manager, missing_target_click)
+                .await
+                .unwrap_err();
+        let target_code = ipc_error_code_string(err_target.code);
+        assert!(
+            target_code == "BROWSER_TARGET_NOT_FOUND" || target_code == "BROWSER_INVALID_REQUEST",
+            "Target resolution failure must preserve structured code, got {}",
+            target_code
+        );
+        assert_ne!(target_code, "BROWSER_EXECUTION_FAILED");
+    }
+
+    #[tokio::test]
+    async fn test_r6_1_gui_framed_subscription_forwards_frames_and_cleans_up() {
+        use crate::browser::BrowserRemoteService;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
+        use tauri::Manager;
+        app.manage(Arc::clone(&service));
+        app.manage(Arc::clone(&broker));
+
+        manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("b-gui-stream".into()),
+                workspace_id: Some("ws1".into()),
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .unwrap();
+
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let expected_token = Arc::new("test-token".to_string());
+        let app_handle = app.handle().clone();
+        let mgr_clone = Arc::clone(&manager);
+
+        let server_task = tokio::spawn(async move {
+            let _ = handle_connection(server_stream, app_handle, mgr_clone, expected_token, false)
+                .await;
+        });
+
+        let (reader, mut writer) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(reader);
+
+        // 1. Send handshake
+        let handshake = serde_json::json!({
+            "command": "remoteAttach",
+            "token": "test-token"
+        });
+        let mut hs_bytes = serde_json::to_vec(&handshake).unwrap();
+        hs_bytes.push(b'\n');
+        writer.write_all(&hs_bytes).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut hs_line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reader.read_line(&mut hs_line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(hs_line.contains("remoteAttached"));
+
+        // 2. Send SubscribeViewer
+        let sub_op = RemoteBrowserOperation::SubscribeViewer {
+            browser_id: "b-gui-stream".into(),
+            device_id: "dev-sub".into(),
+            viewer_instance_id: "view-sub".into(),
+            options: None,
+        };
+        let sub_bytes = serde_json::to_vec(&sub_op).unwrap();
+        let frame = crate::browser::remote_bridge_protocol::encode_ipc_frame(
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+            &sub_bytes,
+        )
+        .unwrap();
+        writer.write_all(&frame).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // 3. Read SubscribeViewer response JSON
+        let mut header = [0u8; 5];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reader.read_exact(&mut header),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let p_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut p_buf = vec![0u8; p_len];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reader.read_exact(&mut p_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let resp_val: serde_json::Value = serde_json::from_slice(&p_buf).unwrap();
+        assert_eq!(resp_val["status"], "ok");
+
+        // 4. Producer is now active. The server registers its frame receiver before it
+        // writes the subscribe response, so having read the response proves it exists.
+        assert!(service.is_producer_active("b-gui-stream"));
+        let sender = service
+            .frame_broadcaster()
+            .lock()
+            .get("b-gui-stream")
+            .cloned()
+            .unwrap();
+        assert!(
+            sender.receiver_count() > 0,
+            "Server must have subscribed to frames broadcaster"
+        );
+
+        let dummy_frame = vec![0xCA, 0xFE, 0xBA, 0xBE];
+        sender.send(dummy_frame.clone()).unwrap();
+
+        // 5. Client receives the image frame over the persistent connection
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reader.read_exact(&mut header),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let img_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        assert_eq!(
+            header[4],
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_IMAGE
+        );
+        let mut img_buf = vec![0u8; img_len];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reader.read_exact(&mut img_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(img_buf, dummy_frame);
+
+        // 6. Client shuts down and drops connection
+        let _ = writer.shutdown().await;
+        drop(writer);
+        drop(reader);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+            .await
+            .unwrap();
+
+        // Producer pauses on disconnect cleanup
+        assert!(!service.is_producer_active("b-gui-stream"));
+    }
+
+    #[tokio::test]
+    async fn tab_switch_reports_a_failed_focus_instead_of_a_silent_success() {
+        // Given a registered tab whose webview does not exist, when the CLI switches to it, then
+        // the failure to raise its window reaches the caller as a structured error, not as a
+        // successful switch.
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("tab-switch-focus-fails".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com/".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session");
+
+        let response = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::TabSwitch {
+                browser_id: Some("tab-switch-focus-fails".into()),
+                index: None,
+            },
+        )
+        .await;
+
+        match response {
+            BrowserCliResponse::Error { code, message, .. } => {
+                assert_eq!(code, "WEBVIEW_NOT_FOUND");
+                assert!(!message.is_empty());
+            }
+            other => panic!("expected a structured focus failure, got {other:?}"),
+        }
+    }
+
+    /// D9: the first CLI command that drives a Chromium tab arms its dialog capture, once; the
+    /// commands after it do not arm again.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn the_first_cli_command_on_an_engine_tab_arms_dialog_capture_once() {
+        use ferryx_browser_engine_protocol::{Command as EngineCommand, Event as EngineEvent};
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let calls = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
+        let recorded = Arc::clone(&calls);
+        crate::browser::cef_engine::fake::install(
+            "cli-arms-profile",
+            &["cli-arms"],
+            Arc::new(move |line: &str| {
+                let Some(EngineCommand::Devtools {
+                    tab,
+                    id,
+                    method,
+                    params,
+                }) = EngineCommand::parse(line)
+                else {
+                    return Some(Vec::new());
+                };
+                let params: serde_json::Value =
+                    serde_json::from_str(&params).expect("CDP params are JSON");
+                recorded.lock().unwrap().push((method, params));
+                let result =
+                    serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } })
+                        .to_string();
+                Some(vec![EngineEvent::Devtools {
+                    tab,
+                    id,
+                    ok: true,
+                    result,
+                }
+                .to_line()])
+            }),
+        );
+        for _ in 0..2 {
+            let response = execute_request(
+                app.handle(),
+                &manager,
+                BrowserCliRequest::Eval {
+                    browser_id: "cli-arms".into(),
+                    script: "void 0".into(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(response, BrowserCliResponse::Evaluated { .. }),
+                "{response:?}"
+            );
+        }
+        let calls = calls.lock().unwrap().clone();
+        let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+        // Arming (install + run in the current document), then the two evals.
+        assert_eq!(
+            methods,
+            [
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.evaluate",
+                "Runtime.evaluate",
+                "Runtime.evaluate"
+            ]
+        );
+        assert!(calls[0].1["source"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("__ferryxDialogCapture"));
+        crate::browser::cef_engine::fake::remove("cli-arms-profile");
+        crate::browser::agent::cef_backend::forget("cli-arms");
+    }
+
+    #[tokio::test]
+    async fn tab_switch_leaves_showing_the_page_view_to_the_gui() {
+        // Given a background tab whose page view is hidden, when the CLI switches to it, then the
+        // switch succeeds without revealing that page view itself: the GUI shows it in the same
+        // handoff that hides the page it was showing, so both are never on screen together.
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let state = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("tab-switch-background".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com/".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(false),
+            })
+            .expect("register session");
+        let _webview =
+            tauri::WebviewWindowBuilder::new(&app, &state.webview_label, Default::default())
+                .build()
+                .expect("mock webview");
+
+        let response = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::TabSwitch {
+                browser_id: Some("tab-switch-background".into()),
+                index: None,
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(response, BrowserCliResponse::TabSwitched { .. }),
+            "expected a switch, got {response:?}"
+        );
+        assert!(!manager
+            .is_visible("tab-switch-background")
+            .expect("session stays registered"));
+    }
+
+    #[tokio::test]
+    async fn tab_switch_reports_an_out_of_range_index() {
+        // Given two tabs, when the CLI asks for index 5, then the range check answers with the
+        // documented code instead of switching to an arbitrary tab.
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        for browser_id in ["tab-range-1", "tab-range-2"] {
+            manager
+                .register_session(CreateBrowserRequest {
+                    browser_id: Some(browser_id.into()),
+                    workspace_id: None,
+                    worktree_path: None,
+                    url: "https://example.com/".into(),
+                    profile: None,
+                    zoom_factor: None,
+                    bounds: None,
+                    visible: Some(true),
+                })
+                .expect("register session");
+        }
+
+        let response = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::TabSwitch {
+                browser_id: None,
+                index: Some(5),
+            },
+        )
+        .await;
+
+        match response {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, "BROWSER_TAB_OUT_OF_RANGE");
+            }
+            other => panic!("expected an out-of-range error, got {other:?}"),
+        }
+    }
+
+    fn register_remote_session(
+        manager: &BrowserManager,
+        browser_id: &str,
+    ) -> crate::browser::BrowserState {
+        manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some(browser_id.into()),
+                workspace_id: Some("ws1".into()),
+                worktree_path: None,
+                url: "https://example.com/".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register session")
+    }
+
+    async fn read_ipc_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> (u8, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 5];
+        reader.read_exact(&mut header).await.expect("frame header");
+        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut payload = vec![0u8; len];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .expect("frame payload");
+        (header[4], payload)
+    }
+
+    fn json_frame(op: &RemoteBrowserOperation) -> Vec<u8> {
+        crate::browser::remote_bridge_protocol::encode_ipc_frame(
+            crate::browser::remote_bridge_protocol::IPC_CONTENT_TYPE_JSON,
+            &serde_json::to_vec(op).expect("serialize op"),
+        )
+        .expect("encode frame")
+    }
+
+    #[tokio::test]
+    async fn f2_direct_remote_mutations_are_refused_even_with_a_live_webview() {
+        // Given a session whose webview exists (so a direct mutation could run), when a framed
+        // client sends each direct mutation, then it is refused and the session is unchanged.
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let state = register_remote_session(&manager, "b-direct-mutation");
+        let _webview =
+            tauri::WebviewWindowBuilder::new(&app, &state.webview_label, Default::default())
+                .build()
+                .expect("mock webview");
+        let id = state.browser_id.clone();
+        let ops = vec![
+            RemoteBrowserOperation::Navigate {
+                browser_id: id.clone(),
+                url: "https://other.example.com/".into(),
+            },
+            RemoteBrowserOperation::Back {
+                browser_id: id.clone(),
+            },
+            RemoteBrowserOperation::Forward {
+                browser_id: id.clone(),
+            },
+            RemoteBrowserOperation::Reload {
+                browser_id: id.clone(),
+            },
+            RemoteBrowserOperation::Keypress {
+                browser_id: id.clone(),
+                key: "a".into(),
+            },
+        ];
+        for op in ops {
+            let err = execute_remote_operation(app.handle(), &manager, op.clone())
+                .await
+                .expect_err("a direct mutation must be refused");
+            assert_eq!(
+                ipc_error_code_string(err.code),
+                "BROWSER_FORBIDDEN",
+                "{op:?}"
+            );
+        }
+        let after = manager.get_state(&id).expect("session still exists");
+        assert_eq!(after.url, state.url);
+        assert_eq!(after.generation, state.generation);
+
+        // Validation still runs first: an invalid direct op keeps its validation code.
+        let bad_key = RemoteBrowserOperation::Keypress {
+            browser_id: id,
+            key: "Cmd+Q".into(),
+        };
+        let err = execute_remote_operation(app.handle(), &manager, bad_key)
+            .await
+            .expect_err("invalid key");
+        assert_eq!(err.code, IpcErrorCode::InvalidArgument);
+    }
+
+    fn app_with_remote_service(
+        manager: &Arc<BrowserManager>,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        Arc<crate::browser::BrowserRemoteService>,
+    ) {
+        use tauri::Manager;
+        let app = mock_app();
+        let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
+        let service = Arc::new(crate::browser::BrowserRemoteService::new(
+            (**manager).clone(),
+            Arc::clone(&broker),
+        ));
+        app.manage(Arc::clone(&service));
+        app.manage(broker);
+        (app, service)
+    }
+
+    #[tokio::test]
+    async fn f3_any_inbound_byte_ends_the_frame_stream_without_reading_a_length() {
+        // Given a streaming subscription, when the client sends a single byte (not a whole
+        // frame header), then the stream ends and the subscription is released.
+        use tokio::io::AsyncWriteExt;
+        let manager = Arc::new(BrowserManager::new());
+        let (app, service) = app_with_remote_service(&manager);
+        register_remote_session(&manager, "b-stream-close");
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let app_handle = app.handle().clone();
+        let mgr = Arc::clone(&manager);
+        let server_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server);
+            run_framed_ipc_loop(&mut reader, &mut writer, &app_handle, &mgr).await
+        });
+        let (mut client_reader, mut client_writer) = tokio::io::split(client);
+        client_writer
+            .write_all(&json_frame(&RemoteBrowserOperation::SubscribeViewer {
+                browser_id: "b-stream-close".into(),
+                device_id: "dev".into(),
+                viewer_instance_id: "view".into(),
+                options: None,
+            }))
+            .await
+            .expect("send subscribe");
+        let (_, payload) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_ipc_frame(&mut client_reader),
+        )
+        .await
+        .expect("subscribe response in time");
+        let resp: serde_json::Value = serde_json::from_slice(&payload).expect("json");
+        assert_eq!(resp["status"], "ok", "{resp}");
+        assert!(service.is_producer_active("b-stream-close"));
+
+        client_writer
+            .write_all(&[0xFF])
+            .await
+            .expect("send one byte");
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("the stream must end on the first inbound byte")
+            .expect("server task")
+            .expect("clean end");
+        assert!(!service.is_producer_active("b-stream-close"));
+        drop(client_writer);
+    }
+
+    #[tokio::test]
+    async fn f4_subscription_is_released_when_its_response_cannot_be_written() {
+        // Given a client that sends SubscribeViewer and disconnects at once, when the server
+        // fails to write the response, then the subscription it made is released.
+        use tokio::io::AsyncWriteExt;
+        let manager = Arc::new(BrowserManager::new());
+        let (app, service) = app_with_remote_service(&manager);
+        register_remote_session(&manager, "b-sub-leak");
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        client
+            .write_all(&json_frame(&RemoteBrowserOperation::SubscribeViewer {
+                browser_id: "b-sub-leak".into(),
+                device_id: "dev".into(),
+                viewer_instance_id: "view".into(),
+                options: None,
+            }))
+            .await
+            .expect("send subscribe");
+        drop(client);
+        let (mut reader, mut writer) = tokio::io::split(server);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_framed_ipc_loop(&mut reader, &mut writer, app.handle(), &manager),
+        )
+        .await
+        .expect("loop ends");
+        assert!(
+            result.is_err(),
+            "the response write must fail on a closed peer"
+        );
+        assert!(!service.is_producer_active("b-sub-leak"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f7_server_closes_a_connection_that_never_sends_a_request() {
+        // Given a peer that connects and stays silent, then the server gives up after
+        // REQUEST_READ_TIMEOUT instead of holding the connection forever.
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let (_client, server) = tokio::io::duplex(4096);
+        let result = tokio::time::timeout(
+            REQUEST_READ_TIMEOUT * 2,
+            handle_connection(
+                server,
+                app.handle().clone(),
+                manager,
+                Arc::new("t".into()),
+                false,
+            ),
+        )
+        .await
+        .expect("the server must stop waiting for the request line");
+        assert!(result.is_err());
+    }
+
+    /// R3: `ferryx browser reload` on a tab its crashed engine gave up on goes to the reopen,
+    /// like the desktop Reload button, instead of failing with a missing webview. With no
+    /// engine to reopen it in (this test), the load ends with the reason.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn cli_reload_of_a_gone_engine_tab_reopens_it() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let state = register_remote_session(&manager, "b-reload-gone");
+        manager
+            .set_engine(&state.browser_id, crate::browser::BrowserEngine::Chromium)
+            .expect("engine");
+        let resp = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::Reload {
+                browser_id: state.browser_id.clone(),
+            },
+        )
+        .await;
+        let BrowserCliResponse::Error { code, message, .. } = &resp else {
+            panic!("no engine to reopen the tab in: {resp:?}");
+        };
+        assert_ne!(code, "WEBVIEW_NOT_FOUND", "{resp:?}");
+        let after = manager.get_state(&state.browser_id).expect("state");
+        assert!(
+            after.generation > state.generation,
+            "the reload started a load"
+        );
+        assert!(!after.loading, "the reopen failure ends the load");
+        assert_eq!(after.load_error.as_deref(), Some(message.as_str()));
+        assert!(!crate::browser::cef_engine::is_opening(&state.browser_id));
+    }
+
+    #[tokio::test]
+    async fn f8_cli_reload_reports_state_and_leaves_a_missing_webview_session_untouched() {
+        use tauri::Listener;
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+
+        // Without a webview the session's generation and loading flag stay as they were.
+        let orphan = register_remote_session(&manager, "b-reload-orphan");
+        let resp = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::Reload {
+                browser_id: orphan.browser_id.clone(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&resp, BrowserCliResponse::Error { code, .. } if code == "WEBVIEW_NOT_FOUND"),
+            "{resp:?}"
+        );
+        let after = manager.get_state(&orphan.browser_id).expect("state");
+        assert_eq!(after.generation, orphan.generation);
+        assert_eq!(after.loading, orphan.loading);
+
+        // With a webview the GUI is told about the reload.
+        let live = register_remote_session(&manager, "b-reload-live");
+        let _webview =
+            tauri::WebviewWindowBuilder::new(&app, &live.webview_label, Default::default())
+                .build()
+                .expect("mock webview");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        app.listen(
+            crate::ipc_browser::BROWSER_STATE_CHANGED_EVENT,
+            move |event| {
+                let _ = tx.send(event.payload().to_owned());
+            },
+        );
+        let resp = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::Reload {
+                browser_id: live.browser_id.clone(),
+            },
+        )
+        .await;
+        assert_eq!(resp, BrowserCliResponse::Navigated);
+        let payload: serde_json::Value = serde_json::from_str(
+            &rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("browser_state_changed after a CLI reload"),
+        )
+        .expect("payload json");
+        assert_eq!(payload["browserId"], live.browser_id);
+        assert_eq!(payload["loading"], true);
+    }
+
+    #[tokio::test]
+    async fn f10_f11_driver_operations_map_errors_by_variant_and_report_remaining_ttl() {
+        let manager = Arc::new(BrowserManager::new());
+        let (app, _service) = app_with_remote_service(&manager);
+        register_remote_session(&manager, "b-driver");
+        let claim = |device: &str| RemoteBrowserOperation::ClaimDriver {
+            browser_id: "b-driver".into(),
+            device_id: device.into(),
+            connection_id: format!("conn-{device}"),
+            subscription_id: format!("sub-{device}"),
+            lease_epoch: None,
+        };
+        let lease = execute_remote_operation(app.handle(), &manager, claim("dev1"))
+            .await
+            .expect("first claim");
+        let ttl_ms = lease["expiresInMs"].as_u64().expect("remaining TTL in ms");
+        assert!(ttl_ms > 0, "{lease}");
+        assert!(
+            ttl_ms <= crate::browser::remote_driver::LEASE_TTL.as_millis() as u64,
+            "{lease}"
+        );
+        let epoch: u64 = lease["leaseEpoch"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .expect("lease epoch");
+
+        let busy = execute_remote_operation(app.handle(), &manager, claim("dev2"))
+            .await
+            .expect_err("a second device must not take a live lease");
+        assert_eq!(ipc_error_code_string(busy.code), "BROWSER_DRIVER_BUSY");
+
+        let stale = execute_remote_operation(
+            app.handle(),
+            &manager,
+            RemoteBrowserOperation::HeartbeatDriver {
+                device_id: "dev1".into(),
+                connection_id: "conn-dev1".into(),
+                subscription_id: "sub-dev1".into(),
+                lease_epoch: Some(epoch + 100),
+            },
+        )
+        .await
+        .expect_err("a heartbeat for a stale lease must be refused");
+        assert_eq!(ipc_error_code_string(stale.code), "BROWSER_FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn f12_driver_and_stream_operations_fail_closed_without_their_services() {
+        // Given an app with neither a remote service nor a driver broker, every operation
+        // that would need them is refused instead of answering with a fake success.
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        register_remote_session(&manager, "b-no-service");
+        let ops = vec![
+            RemoteBrowserOperation::ClaimDriver {
+                browser_id: "b-no-service".into(),
+                device_id: "dev".into(),
+                connection_id: "conn".into(),
+                subscription_id: "sub".into(),
+                lease_epoch: None,
+            },
+            RemoteBrowserOperation::ReleaseDriver {
+                subscription_id: "sub".into(),
+                lease_epoch: Some(1),
+            },
+            RemoteBrowserOperation::HeartbeatDriver {
+                device_id: "dev".into(),
+                connection_id: "conn".into(),
+                subscription_id: "sub".into(),
+                lease_epoch: Some(1),
+            },
+            RemoteBrowserOperation::SubscribeViewer {
+                browser_id: "b-no-service".into(),
+                device_id: "dev".into(),
+                viewer_instance_id: "view".into(),
+                options: None,
+            },
+            RemoteBrowserOperation::Execute {
+                browser_id: "b-no-service".into(),
+                command: "click".into(),
+                params: Some(serde_json::json!({ "selector": "#btn" })),
+                document_generation: None,
+                browser_instance_id: None,
+                desktop_epoch: None,
+                lease_epoch: Some("7".into()),
+                device_id: Some("dev".into()),
+                connection_id: Some("conn".into()),
+            },
+        ];
+        for op in ops {
+            let err = execute_remote_operation(app.handle(), &manager, op.clone())
+                .await
+                .expect_err("must fail closed");
+            assert_eq!(
+                ipc_error_code_string(err.code),
+                "BROWSER_UNAVAILABLE",
+                "{op:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f15_open_file_rejects_a_relative_path_as_invalid_argument() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let resp = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::OpenFile {
+                path: "relative/file.txt".into(),
+                line: None,
+                col: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&resp, BrowserCliResponse::Error { code, .. } if code == "INVALID_ARGUMENT"),
+            "{resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn f16_unauthenticated_malformed_requests_learn_nothing() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let token = "f16-token";
+        // Without the token, an unknown command and a known one get the same answer.
+        for raw in [
+            r#"{"command":"noSuchCommand"}"#.to_string(),
+            r#"{"command":"navigate","browserId":"b1"}"#.to_string(),
+            r#"not json at all"#.to_string(),
+        ] {
+            let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+            assert_eq!(resp["code"], BROWSER_CLI_UNAUTHORIZED, "{raw}: {resp}");
+        }
+        // A caller holding the token still learns why its request is malformed.
+        let raw = format!(r#"{{"command":"noSuchCommand","token":"{token}"}}"#);
+        let resp = send_raw_line(app.handle().clone(), Arc::clone(&manager), token, &raw).await;
+        assert_eq!(resp["code"], "BROWSER_CLI_REQUEST_INVALID", "{resp}");
+    }
+
+    /// A request for an item must never answer "is this string the stored password?". The reply to
+    /// a fill whose caller knows nothing, whose caller guesses wrong, and whose caller guesses
+    /// right is byte-identical, and none of them reaches the comparison that used to exist.
+    ///
+    /// These connections are verified as the daemon (`true`), so the fill really executes and the
+    /// handler really runs through to the origin check — the path the old
+    /// `credential.password != secret` comparison sat on. The point is the *equivalence*: nothing
+    /// the caller sends can change what comes back, because there is no longer a value to compare.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_broker_fill_answers_a_right_and_a_wrong_guess_identically() {
+        let app = mock_app();
+        // A tab that is not open: the handler's first check refuses, so the reply never depends on
+        // a vault the mock app cannot open. Admission still runs for each attempt.
+        let manager = manager_with_session("workspace-fill-oracle");
+        let browser_id = manager
+            .list_sessions()
+            .first()
+            .expect("registered session")
+            .browser_id
+            .clone();
+        let token = "oracle-capability-token";
+
+        let fill = |lease: &'static str, username: Option<&'static str>| {
+            BrowserCliRequest::VaultBrokerFill {
+                // The session exists, but not under this id: the handler refuses before the store
+                // read, identically for every request.
+                browser_id: format!("{browser_id}-absent"),
+                origin: "https://ferryx.dev".to_owned(),
+                item_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                username: username.map(str::to_owned),
+                lease_id: lease.to_owned(),
+            }
+        };
+        // Three attempts that a guess-based oracle would have told apart. All three carry only
+        // metadata now, so they are indistinguishable by construction.
+        let attempts = [
+            fill("lease-right", Some("alice")),
+            fill("lease-wrong", Some("alice")),
+            fill("lease-wrong", None),
+        ];
+
+        let mut replies = Vec::new();
+        for request in attempts {
+            let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+            let app_handle = app.handle().clone();
+            let manager_clone = Arc::clone(&manager);
+            let token_owned = Arc::new(token.to_string());
+            let server = tokio::spawn(async move {
+                handle_connection(server_stream, app_handle, manager_clone, token_owned, true).await
+            });
+            let response = send_over_stream(client_stream, request, token.to_owned())
+                .await
+                .expect("transport completes");
+            server.await.expect("handler task").expect("handler ok");
+            replies.push(serde_json::to_string(&response).expect("serialize reply"));
+        }
+
+        assert_eq!(
+            replies[0], replies[1],
+            "a wrong guess and the stored password must not be distinguishable"
+        );
+        assert_eq!(
+            replies[0], replies[2],
+            "omitting the username must not change the answer either"
+        );
+        assert!(
+            replies[0].contains("BROWSER_CREDENTIAL_BLOCKED"),
+            "the fill is refused, not answered: {}",
+            replies[0]
+        );
+    }
+
+    /// The daemon-internal fill is refused for a connection that is not the verified daemon, even
+    /// when it holds the transport token. This is the oracle's other half: a token holder can no
+    /// longer reach the fill path at all, so it cannot probe the store through it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_broker_fill_is_refused_for_a_token_holder_that_is_not_the_daemon() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let token = "not-the-daemon-token";
+        let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let server = tokio::spawn({
+            let app_handle = app.handle().clone();
+            let manager = Arc::clone(&manager);
+            let token = Arc::new(token.to_string());
+            async move {
+                // `false`: the accept path did not verify this peer as the daemon.
+                handle_connection(server_stream, app_handle, manager, token, false).await
+            }
+        });
+        let response = send_over_stream(
+            client_stream,
+            BrowserCliRequest::VaultBrokerFill {
+                browser_id: "any-tab".to_owned(),
+                origin: "https://example.test".to_owned(),
+                item_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                username: None,
+                lease_id: "lease".to_owned(),
+            },
+            token.to_owned(),
+        )
+        .await
+        .expect("transport completes");
+        server.await.expect("handler task").expect("handler ok");
+        let BrowserCliResponse::Error { code, .. } = response else {
+            panic!("a token holder must not reach the broker fill path: {response:?}");
+        };
+        assert_eq!(code, "BROWSER_FORBIDDEN", "admission must refuse it");
+    }
+
+    /// F3 r2 todo 68: a controller's approval card closes when its requester goes away. An
+    /// `await` connection that closes withdraws the card it was waiting on, and when the
+    /// controller's last presence connection (held by `ferryx browser mcp|pipe|repl` for its
+    /// lifetime) closes, its remaining cards close too. Before, both stayed until the 60 s TTL.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_requester_that_goes_away_closes_its_approval_cards() {
+        use crate::browser::agent::service::{with_state_for_test, BROWSER_AGENT_APPROVALS_EVENT};
+        use crate::browser::agent::{ApprovalId, ApprovalResolution, ControllerId, GrantScope};
+        use tauri::Listener;
+        use tokio::io::AsyncWriteExt;
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        app.listen_any(BROWSER_AGENT_APPROVALS_EVENT, move |_| {
+            let _ = changed.send(());
+        });
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = temp_dir.path().join("browser.sock");
+        start_browser_cli_server_for_test(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &endpoint,
+        )
+        .expect("start browser CLI server");
+
+        let now = std::time::Instant::now();
+        let id = ControllerId::generate();
+        let (awaited, held) = with_state_for_test(|state| {
+            let pairing = state
+                .request_pairing(id, "requester-gone", SECRET, now)
+                .expect("pairing request");
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .expect("pairing approved");
+            let card = |state: &mut crate::browser::agent::authority::AuthorityState,
+                        origin: &str| {
+                state
+                    .request_origin_grant(id, origin, &[GrantScope::Read], now)
+                    .expect("grant request")
+            };
+            (
+                card(state, "https://awaited.test"),
+                card(state, "https://held.test"),
+            )
+        });
+        let open = |card: ApprovalId| {
+            with_state_for_test(|state| {
+                state
+                    .pending_approvals(std::time::Instant::now())
+                    .iter()
+                    .any(|pending| pending.id == card)
+            })
+        };
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+        // Waits (bounded) for approval-list changes until `closed` holds; events of other
+        // tests' leases may arrive too, so each one only prompts a re-check.
+        async fn until(
+            changes: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+            closed: impl Fn() -> bool,
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !closed() {
+                    changes.recv().await.expect("approval events flow");
+                }
+            })
+            .await
+            .expect("the card closed without waiting for its TTL");
+        }
+
+        // The presence connection of a running adapter.
+        let (stream, token) = connect_browser_endpoint_at(&endpoint)
+            .await
+            .expect("connect presence");
+        let presence = open_agent_presence(stream, &token, auth.clone())
+            .await
+            .expect("presence registered");
+        let live = || async {
+            crate::browser::agent::service::controller_summary(&auth)
+                .await
+                .expect("own summary")[0]
+                .live
+        };
+        assert!(live().await, "a controller holding presence is live");
+
+        // A requester sends `await` and goes away before the user answers.
+        let (mut stream, token) = connect_browser_endpoint_at(&endpoint)
+            .await
+            .expect("connect await");
+        let mut line = serde_json::json!({
+            "token": token,
+            "agent": { "op": "await", "approvalId": awaited.to_string() },
+            "controllerAuth": auth,
+        })
+        .to_string();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.expect("send await");
+        stream.flush().await.expect("flush await");
+        drop(stream);
+        until(&mut changes, || !open(awaited)).await;
+        assert!(
+            open(held),
+            "only the awaited card closes while the adapter runs"
+        );
+
+        // The adapter process ends: its other card closes too.
+        drop(presence);
+        until(&mut changes, || !open(held)).await;
+        assert!(
+            !live().await,
+            "a controller whose process ended is not live"
+        );
+        let paired = with_state_for_test(|state| {
+            state
+                .controllers()
+                .into_iter()
+                .any(|record| record.id == id && !record.revoked)
+        });
+        assert!(paired, "leaving keeps the pairing");
+    }
+
+    /// F3 r3b todo 76: the app must not learn "the controller is gone" while its adapter
+    /// process is still alive. `hold_agent_presence` registers presence and keeps registering
+    /// it: a held connection that drops (the app restarted, its accept loop died) and a
+    /// registration that fails while the app is down are each followed by another
+    /// registration, not by silence for the rest of the adapter's lifetime. Before, one lost
+    /// registration departed the controller and freed the leases its requests kept renewing.
+    ///
+    /// The holder runs against the real endpoint, but each of its registration attempts goes
+    /// through a connector the test answers: the test decides whether the attempt reaches the
+    /// app or fails, and can sever a connection it let through. A holder that gives up after a
+    /// lost registration never asks for another connection, which fails the test at once.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_presence_reregisters_while_the_adapter_lives() {
+        use crate::browser::agent::service::with_state_for_test;
+        use crate::browser::agent::{ApprovalResolution, ControllerId};
+        use tokio::sync::{mpsc, oneshot};
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = temp_dir.path().join("browser.sock");
+        start_browser_cli_server_for_test(
+            app.handle().clone(),
+            Arc::new(BrowserManager::new()),
+            &endpoint,
+        )
+        .expect("start browser CLI server");
+
+        let now = std::time::Instant::now();
+        let id = ControllerId::generate();
+        with_state_for_test(|state| {
+            let pairing = state
+                .request_pairing(id, "presence-retry", SECRET, now)
+                .expect("pairing request");
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .expect("pairing approved");
+        });
+        let auth = ControllerAuth {
+            id: id.to_string(),
+            secret: SECRET.into(),
+        };
+        // Waits (bounded) until the controller's live flag becomes `want`; polls the flag
+        // itself so no fixed sleep stands in for the event. Every flip below happens while the
+        // holder is parked in the connector, so the awaited state cannot be overtaken.
+        async fn until_live(auth: &ControllerAuth, want: bool) {
+            let live = || async {
+                crate::browser::agent::service::controller_summary(auth)
+                    .await
+                    .expect("own summary")[0]
+                    .live
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while live().await != want {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the live flag never became {want}"));
+        }
+
+        // How the test answers one registration attempt.
+        enum Attempt {
+            /// Nothing listens (the app is down or restarting).
+            Fail,
+            /// Reach the app through a relay that drops both sides when `sever` fires.
+            Connect { sever: oneshot::Receiver<()> },
+        }
+        // One registration attempt: asks the test how to answer it, then fails or connects.
+        async fn attempt(
+            attempts: mpsc::UnboundedSender<oneshot::Sender<Attempt>>,
+            endpoint: std::path::PathBuf,
+        ) -> Result<(tokio::io::DuplexStream, String), String> {
+            let (decide, decision) = oneshot::channel();
+            if attempts.send(decide).is_err() {
+                return Err("the test is over".into());
+            }
+            let sever = match decision.await {
+                Ok(Attempt::Connect { sever }) => sever,
+                Ok(Attempt::Fail) => return Err("the Ferryx app is not running".into()),
+                Err(_) => return Err("the test is over".into()),
+            };
+            let (mut app_side, token) = connect_browser_endpoint_at(&endpoint)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (holder_side, mut relay_side) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut app_side, &mut relay_side) => {}
+                    _ = sever => {}
+                }
+            });
+            Ok((holder_side, token))
+        }
+        let (attempts_tx, mut attempts) = mpsc::unbounded_channel();
+        let connect = {
+            let endpoint = endpoint.clone();
+            move || attempt(attempts_tx.clone(), endpoint.clone())
+        };
+        // The next registration attempt the holder makes; a holder that stopped registering
+        // drops the connector, which ends the stream of attempts.
+        async fn next_attempt(
+            attempts: &mut mpsc::UnboundedReceiver<oneshot::Sender<Attempt>>,
+        ) -> oneshot::Sender<Attempt> {
+            tokio::time::timeout(std::time::Duration::from_secs(10), attempts.recv())
+                .await
+                .expect("the holder asked for a connection in time")
+                .expect("the holder stopped registering while the adapter lives")
+        }
+
+        // The holder runs as the adapter runs it and registers with the app.
+        let holder = tokio::spawn(hold_agent_presence_with(connect, auth.clone()));
+        let (sever_first, severed_first) = oneshot::channel();
+        let first = next_attempt(&mut attempts).await;
+        let sent = first.send(Attempt::Connect {
+            sever: severed_first,
+        });
+        assert!(sent.is_ok(), "the holder waits for the first answer");
+        until_live(&auth, true).await;
+
+        // The held connection drops while the adapter lives: the app departs the controller.
+        sever_first.send(()).expect("the relay is running");
+        until_live(&auth, false).await;
+
+        // The holder registers again. The app is still down for that attempt, so the
+        // registration fails; the holder keeps trying and the next attempt reaches the app.
+        let failed = next_attempt(&mut attempts).await;
+        assert!(failed.send(Attempt::Fail).is_ok(), "the holder waits");
+        let (_sever_last, severed_last) = oneshot::channel();
+        let last = next_attempt(&mut attempts).await;
+        let sent = last.send(Attempt::Connect {
+            sever: severed_last,
+        });
+        assert!(sent.is_ok(), "the holder waits for the last answer");
+        until_live(&auth, true).await;
+        holder.abort();
+        let _ = holder.await;
+    }
+}

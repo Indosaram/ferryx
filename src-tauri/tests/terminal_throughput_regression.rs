@@ -1,5 +1,5 @@
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
+#[allow(unused_imports)]
+use crate::support::hermetic_home;
 use ferryx_lib::daemon::DaemonStreamMessage;
 use ferryx_lib::terminal::output_hub::TerminalOutputHub;
 use serde_json::to_string;

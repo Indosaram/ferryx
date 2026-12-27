@@ -12,10 +12,10 @@ import type { SidebarDensity } from "./SidebarWorktreeRow";
 const MONOGRAM_TONE_CLASS: Record<MonogramTone, string> = {
   accent: "bg-accent text-accent-foreground",
   primary: "bg-primary text-primary-foreground",
-  "status-success": "bg-status-success text-status-success-foreground",
-  "status-warning": "bg-status-warning text-status-warning-foreground",
+  "status-success": "bg-status-success text-background",
+  "status-warning": "bg-status-warning text-background",
   destructive: "bg-destructive text-destructive-foreground",
-  "status-idle": "bg-status-idle text-status-idle-foreground",
+  "status-idle": "bg-status-idle-container text-status-idle-on",
 };
 
 export type SidebarProjectHeaderProps = {

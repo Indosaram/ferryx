@@ -38,7 +38,7 @@ pub mod linux_file_drop;
 pub mod macos_file_drop;
 pub mod mcp;
 #[cfg(feature = "hub")]
-pub mod mhc_install;
+pub use ferryx_hub_runtime::mhc_install;
 pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
@@ -59,11 +59,11 @@ pub mod ssh;
 #[cfg(feature = "hub")]
 pub mod supervisor_checkpoint;
 #[cfg(feature = "hub")]
-pub mod supervisor_final_release;
+pub use ferryx_hub_runtime::supervisor_final_release;
 #[cfg(feature = "hub")]
-pub mod supervisor_move;
+pub use ferryx_hub_runtime::supervisor_move;
 #[cfg(feature = "hub")]
-pub mod supervisor_takeover;
+pub use ferryx_hub_runtime::supervisor_takeover;
 #[cfg(feature = "desktop")]
 pub mod system_file_drop;
 pub mod terminal;
@@ -104,56 +104,12 @@ pub use fd_limit::{
     file_descriptor_limit_target, raise_file_descriptor_limit, FILE_DESCRIPTOR_LIMIT_CAP,
 };
 pub use ferryx_foundation::fd_limit;
+pub use ferryx_remote_core::install_crypto_provider;
 
-/// Installs the process-wide rustls `CryptoProvider`.
-///
-/// rustls 0.23 only infers a provider when the crate features name exactly one of `ring` and
-/// `aws-lc-rs` and `custom-provider` is off; otherwise `from_crate_features()` returns `None`
-/// and the first handshake panics instead of returning an error. The shipped daemon hit that
-/// panic on every relay reconnect (`relayConnected=false`, 213 occurrences in `daemon.log` on
-/// 2026-12-04), so the supervisor lease could never be queried. Feature resolution there
-/// depended on the whole dependency graph and is not reproducible from this tree alone, so
-/// instead of relying on it, the provider is installed once at process start; every later TLS
-/// use — relay client, relay server, paired-host QUIC — then resolves deterministically.
-///
-/// Safe to call more than once and from any thread: rustls ignores a lost install race.
-pub fn install_crypto_provider() {
-    // Both providers can be compiled in at once (quinn enables rustls-ring, the relay enables
-    // rustls-acme), so the features alone cannot answer this. Ring is the repo's single
-    // provider everywhere else: `relay_tls::crypto_provider()` builds ring configs by hand.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-/// Async worker threads of the long-lived daemon and GUI runtimes.
-///
-/// Tokio defaults to one worker per core (16 on a 16-core Mac), but both processes spend nearly all
-/// their time waiting on sockets and send blocking work to the separate blocking pool
-/// (`ipc::run_blocking`), so four workers serve the same load with a quarter of the threads.
-pub(crate) fn runtime_worker_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .min(4)
-}
-
-/// Blocking-pool ceiling of the daemon and GUI runtimes (tokio's default is 512). Mostly short
-/// disk, git and keeper calls (and native dialogs in the GUI). The cap is shared with
-/// `block_in_place`, which hands its worker off through the same pool. It does not leave room for
-/// every job to hang at once: when more than 64 jobs are stalled together (for example
-/// keeper-bound calls waiting out their ~30 s permit plus ~30 s verb deadlines), further blocking
-/// work queues for up to those deadlines until a slot frees.
-///
-/// The cap is deliberately generous; a runtime's idle thread count is bounded by
-/// [`RUNTIME_BLOCKING_KEEP_ALIVE`], not by this ceiling, so a handful of stuck keeper calls never
-/// starves other blocking work (`daemon_runtime_runs_new_blocking_work_beside_stuck_jobs`).
-pub(crate) const RUNTIME_MAX_BLOCKING_THREADS: usize = 64;
-
-/// How long an idle blocking-pool thread lingers before it exits. A pane restore bursts the pool
-/// (11 threads for 50 panes on a 16-core Linux host, cpu-mem plan todo 22); 2 s lets that burst
-/// drain before the process settles, so an idle daemon with 50 panes holds only its workers, the
-/// PTY reactor and two service threads, while a busy pool keeps reusing its threads. Tokio's 10 s
-/// default would keep a GUI layout restore's threads alive five times as long.
-pub(crate) const RUNTIME_BLOCKING_KEEP_ALIVE: std::time::Duration =
-    std::time::Duration::from_secs(2);
+pub use ferryx_foundation::runtime_config;
+pub use runtime_config::{
+    runtime_worker_threads, RUNTIME_BLOCKING_KEEP_ALIVE, RUNTIME_MAX_BLOCKING_THREADS,
+};
 
 /// Raises the soft descriptor limit before a test binary reaches `main`.
 ///
@@ -221,27 +177,6 @@ mod test_descriptor_limit {
 #[cfg(test)]
 mod file_descriptor_limit_tests {
     use super::{file_descriptor_limit_target, FILE_DESCRIPTOR_LIMIT_CAP};
-
-    #[test]
-    fn the_process_default_crypto_provider_is_installed() {
-        // This is the exact call that panicked on every relay reconnect: it resolves the
-        // process-default provider and aborts when the crate features are ambiguous. A test
-        // that only checked `get_default()` would pass while the client path still panicked,
-        // so build a real client config through the default-provider constructor.
-        super::install_crypto_provider();
-        assert!(
-            rustls::crypto::CryptoProvider::get_default().is_some(),
-            "the process default CryptoProvider must be installed"
-        );
-        let roots = rustls::RootCertStore::empty();
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        assert!(
-            config.alpn_protocols.is_empty(),
-            "a freshly built client config carries no ALPN"
-        );
-    }
 
     #[test]
     fn launchd_default_is_raised_to_the_cap() {
@@ -2205,6 +2140,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                                 | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                                 | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED
                                 | crate::daemon::server::SUPERVISOR_PANEL_EVENT
+                                | crate::vault::broker_host::VAULT_APPROVALS_EVENT
                         ) {
                             if let Some(actor) = relay_app.try_state::<DesktopNotificationActor>() {
                                 actor.ingest_remote_event(event.clone());
@@ -3503,6 +3439,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 | "cmd_voice_call_speak"
                 | "cmd_voice_call_key_state"
                 | "cmd_voice_call_set_key"
+                | "cmd_voice_live_capabilities"
+                | "cmd_voice_live_key_states"
+                | "cmd_voice_live_set_provider_key"
+                | "cmd_voice_live_set_settings"
+                | "cmd_voice_live_start"
+                | "cmd_voice_live_stop"
         ) {
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
                 crate::ipc::voice_call::cmd_voice_call_status,
@@ -3510,6 +3452,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 crate::ipc::voice_call::cmd_voice_call_set_key,
                 crate::ipc::voice_call::cmd_voice_call_transcribe,
                 crate::ipc::voice_call::cmd_voice_call_speak,
+                crate::ipc::voice_call::cmd_voice_live_capabilities,
+                crate::ipc::voice_call::cmd_voice_live_key_states,
+                crate::ipc::voice_call::cmd_voice_live_set_provider_key,
+                crate::ipc::voice_call::cmd_voice_live_set_settings,
+                crate::ipc::voice_call::cmd_voice_live_start,
+                crate::ipc::voice_call::cmd_voice_live_stop,
             ]);
             return handler(invoke);
         }
@@ -4352,7 +4300,7 @@ mod tests {
 
         // Use the real relay protocol locally so persistence coverage never depends on the
         // production service.
-        let relay_state = remote::relay_server::RelayState::new_with_key_store(
+        let relay_state = ferryx_relay::relay_server::RelayState::new_with_key_store(
             vec![],
             dir.path().join("relay-keys.json"),
         )
@@ -4364,7 +4312,7 @@ mod tests {
         let relay_task = tokio::spawn(async move {
             axum::serve(
                 relay_listener,
-                remote::relay_server::relay_router(relay_state)
+                ferryx_relay::relay_server::relay_router(relay_state)
                     .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await
@@ -4795,6 +4743,7 @@ pub fn run() {
 
 #[cfg(feature = "desktop")]
 pub fn run_with_options(options: GuiRunOptions) {
+    crate::daemon::client::ensure_server_lifecycle_registered();
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(tracing::Level::INFO)

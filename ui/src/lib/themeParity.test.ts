@@ -170,6 +170,30 @@ describe("App-wide CSS sanitizer & appearance runtime parity fixes", () => {
     expect(document.querySelector("style[data-custom-theme-remote-mirror]")).toBeNull();
   });
 
+  it("applies AA-readable destructive and muted popover tokens for ocean dark/light while keeping --app-theme-error-foreground intact", () => {
+    const ocean = themeDefinitionToDocument(CURATED_THEMES.find((theme) => theme.id === "ocean")!);
+    for (const mode of ["dark", "light"] as const) {
+      saveAppearanceSettings({ theme: mode, customThemes: [], activeCustomThemeId: ocean.id });
+      applyAppearanceSettings(loadAppearanceSettings());
+
+      const rootStyle = document.documentElement.style;
+      const destBg = parseColorToRgb(rootStyle.getPropertyValue("--destructive"))!;
+      const destFg = parseColorToRgb(rootStyle.getPropertyValue("--destructive-foreground"))!;
+      const popoverBg = parseColorToRgb(rootStyle.getPropertyValue("--popover"))!;
+      const mutedFg = parseColorToRgb(rootStyle.getPropertyValue("--muted-foreground"))!;
+      expect(contrastRatio(destFg, destBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(mutedFg, popoverBg)).toBeGreaterThanOrEqual(4.5);
+      expect(rootStyle.getPropertyValue("--destructive-foreground-rgb")).toBe(`${destFg.r} ${destFg.g} ${destFg.b}`);
+
+      const resolved = resolveDocumentRoles(ocean, mode);
+      expect(rootStyle.getPropertyValue("--app-theme-error-foreground")).toBe(resolved.errorForeground);
+
+      const mirror = document.querySelector("style[data-custom-theme-remote-mirror]");
+      expect(mirror?.textContent).toContain(`--destructive-foreground: ${rootStyle.getPropertyValue("--destructive-foreground")};`);
+      expect(mirror?.textContent).toContain(`--destructive-foreground-rgb: ${destFg.r} ${destFg.g} ${destFg.b};`);
+    }
+  });
+
   it("supports independent light/dark theme halves, draft preview rollback, and terminal palette extraction", () => {
     const lightDoc = themeDefinitionToDocument(CURATED_THEMES[0]);
     const darkDoc = themeDefinitionToDocument(CURATED_THEMES[2]);

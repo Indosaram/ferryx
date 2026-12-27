@@ -162,14 +162,17 @@ async fn layout_route_rejects_invalid_workspace_ids_on_reads_and_writes() {
         let body: crate::remote::machine_protocol::ErrorEnvelope = write.json().await.unwrap();
         assert_eq!(body.error.code, "INVALID_REQUEST");
         assert_eq!(
-            fixture
-                .state
-                .machine_services
-                .as_ref()
-                .unwrap()
-                .sessions
-                .layout(&workspace_id)
-                .revision,
+            crate::daemon::session_service::daemon_sessions(
+                fixture
+                    .state
+                    .machine_services
+                    .as_ref()
+                    .unwrap()
+                    .sessions
+                    .as_ref(),
+            )
+            .layout(&workspace_id)
+            .revision,
             0
         );
     }
@@ -213,14 +216,17 @@ async fn layout_route_rejects_oversized_or_invalid_tabs_without_storing() {
         let body: crate::remote::machine_protocol::ErrorEnvelope = write.json().await.unwrap();
         assert_eq!(body.error.code, "INVALID_REQUEST");
         assert_eq!(
-            fixture
-                .state
-                .machine_services
-                .as_ref()
-                .unwrap()
-                .sessions
-                .layout("ws")
-                .revision,
+            crate::daemon::session_service::daemon_sessions(
+                fixture
+                    .state
+                    .machine_services
+                    .as_ref()
+                    .unwrap()
+                    .sessions
+                    .as_ref(),
+            )
+            .layout("ws")
+            .revision,
             0
         );
     }
@@ -272,14 +278,17 @@ async fn layout_route_refuses_a_view_device_for_reads_and_writes() {
     assert_eq!(write_body.error.code, "MACHINE_ACCESS_REQUIRED");
     // A refused write never reached the store.
     assert_eq!(
-        fixture
-            .state
-            .machine_services
-            .as_ref()
-            .unwrap()
-            .sessions
-            .layout("ws")
-            .revision,
+        crate::daemon::session_service::daemon_sessions(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .as_ref(),
+        )
+        .layout("ws")
+        .revision,
         0
     );
     fixture.close().await;
@@ -321,13 +330,15 @@ async fn layout_route_retires_the_read_capability_from_view_devices() {
 async fn layout_route_round_trips_a_publish_and_a_stale_base_conflict() {
     let fixture = fixture().await;
     let client = Fixture::client();
-    let stored = fixture
-        .state
-        .machine_services
-        .as_ref()
-        .unwrap()
-        .sessions
-        .clone();
+    let stored = crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .sessions
+            .as_ref(),
+    );
 
     let publish = client
         .put(fixture.url("/api/v1/workspace/layout"))
@@ -394,13 +405,15 @@ async fn layout_route_round_trips_a_publish_and_a_stale_base_conflict() {
 async fn layout_route_keeps_worktree_buckets_independent() {
     let fixture = fixture().await;
     let client = Fixture::client();
-    let stored = fixture
-        .state
-        .machine_services
-        .as_ref()
-        .unwrap()
-        .sessions
-        .clone();
+    let stored = crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .sessions
+            .as_ref(),
+    );
 
     for (key, tab_id) in [("main", "main-1"), ("wt:feature-a", "feature-1")] {
         let write = client
@@ -470,13 +483,15 @@ async fn layout_route_keeps_worktree_buckets_independent() {
 async fn layout_route_rejects_path_like_worktree_keys_and_file_paths() {
     let fixture = fixture().await;
     let client = Fixture::client();
-    let stored = fixture
-        .state
-        .machine_services
-        .as_ref()
-        .unwrap()
-        .sessions
-        .clone();
+    let stored = crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .sessions
+            .as_ref(),
+    );
 
     for key in [
         "",
@@ -578,13 +593,15 @@ async fn layout_route_rejects_path_like_worktree_keys_and_file_paths() {
 async fn layout_route_round_trips_legacy_json_and_leaf_metadata() {
     let fixture = fixture().await;
     let client = Fixture::client();
-    let stored = fixture
-        .state
-        .machine_services
-        .as_ref()
-        .unwrap()
-        .sessions
-        .clone();
+    let stored = crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .sessions
+            .as_ref(),
+    );
 
     // Exactly the bytes a legacy `layoutSyncV1` publisher writes: no `worktreeKey`, no leaf
     // metadata. It lands in the workspace-level bucket.

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "fapDrivers": {
+    "repo": "sisyphuslabs/fap-drivers",
+    "commit": "171784a3271f16dba979a82a4a6c000ee62ba64f",
+    "sha256": "47a3c9095571e3ba5dc113ae4163ed53fec2c8582258e4d45bc58dbb7936ddd8"
+  },
+  "bun": {
+    "repo": "oven-sh/bun",
+    "tag": "bun-v1.5.0",
+    "licenseSha256": "16f24303cf09bbea532339982d76693e126fc8baa86238279419fa86926eb1ff",
+    "assets": {
+      "aarch64-apple-darwin": { "name": "bun-darwin-aarch64.zip", "sha256": "f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67" },
+      "x86_64-unknown-linux-gnu": { "name": "bun-linux-x64.zip", "sha256": "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e" },
+      "aarch64-unknown-linux-gnu": { "name": "bun-linux-aarch64.zip", "sha256": "24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159" }
+    }
+  }
+}

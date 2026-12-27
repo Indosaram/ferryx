@@ -54,13 +54,14 @@ async fn stub_relay() -> String {
 /// An account store holding exactly one user, one session and one enrolled machine, built with
 /// the same records and indexes the real enrollment path writes.
 fn seed_account(
-    state: &crate::account::service::AccountState,
+    state: &ferryx_account::service::AccountState,
     attach_public_key: &str,
     relay_origin: &str,
-) -> (String, crate::account::store::MachineRecord) {
-    use crate::account::store::{
-        now_secs, random_token, token_hash, MachineRecord, SessionRecord, UserRecord,
+) -> (String, ferryx_account::store::MachineRecord) {
+    use ferryx_account::store::{
+        random_token, token_hash, MachineRecord, SessionRecord, UserRecord,
     };
+    use ferryx_foundation::util::now_secs;
 
     let now = now_secs();
     let user_id = uuid::Uuid::new_v4().to_string();
@@ -112,7 +113,7 @@ pub(crate) async fn issue_and_apply(
     auth: &crate::remote::AuthManager,
     scope: AccountGrantScope,
 ) -> String {
-    use crate::account::service::{issue_grant, AccountState};
+    use ferryx_account::service::{issue_grant, AccountState};
 
     let relay_origin = stub_relay().await;
     let attach_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
@@ -126,7 +127,7 @@ pub(crate) async fn issue_and_apply(
     let state = std::sync::Arc::new(AccountState::new(
         tmp.path(),
         "https://account.test",
-        std::sync::Arc::new(crate::account::mailer::FileMailer::with_dir(
+        std::sync::Arc::new(ferryx_account::mailer::FileMailer::with_dir(
             tmp.path().join("mail"),
         )),
     ));
@@ -170,7 +171,7 @@ pub(crate) async fn issue_and_apply(
         enrollment_epoch: enrollment_epoch.clone(),
         sealed: sealed_offer.sealed,
     };
-    let now = crate::account::store::now_secs();
+    let now = ferryx_foundation::util::now_secs();
     let account_vouched = false;
     let ack = crate::account::offer_sink::apply_grant_offer(
         auth,

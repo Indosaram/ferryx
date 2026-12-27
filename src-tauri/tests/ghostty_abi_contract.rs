@@ -2,9 +2,8 @@
 //! pinned libghostty-vt headers must equal the value the headers declare.
 //! Headers and Rust sources are parsed at test time; no bindgen, no FFI calls.
 
-#[path = "support/ghostty_header_abi.rs"]
-mod ghostty_header_abi;
-
+#[allow(unused_imports)]
+use crate::support::ghostty_header_abi;
 use ghostty_header_abi::{header_values, parse_int, rust_consts};
 use std::collections::BTreeMap;
 use std::fs;
