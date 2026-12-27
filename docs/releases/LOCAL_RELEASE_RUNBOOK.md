@@ -1450,7 +1450,7 @@ the release profile from the repository root:
 
 ```bash
 cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay
-# output: $CARGO_TARGET_DIR/release/ferryx-relay (default crates/ferryx-relay/target/release/ferryx-relay)
+# output: $CARGO_TARGET_DIR/release/ferryx-relay (default target/release/ferryx-relay)
 ```
 
 `crates/ferryx-relay` is a standalone crate with no desktop GUI or remote desktop dependencies

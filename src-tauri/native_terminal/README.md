@@ -33,4 +33,4 @@ This directory defines the Phase 1 build contract and verification harness for e
 
 5. **Miri Boundary Limitations**:
    - Miri interprets Rust MIR in a virtual machine and cannot execute compiled foreign machine code inside external static libraries (`libghostty-vt.a`).
-   - Contract verification is therefore achieved through deterministic host integration tests (`cargo test --test ghostty_build_contract`).
+   - Contract verification is therefore achieved through deterministic host integration tests (`cargo test --test integration ghostty_build_contract::`).

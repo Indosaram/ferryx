@@ -63,7 +63,8 @@ bun run --cwd ui test
 
 # Rust core
 cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml --lib --test cli_help_version
+cargo test --manifest-path src-tauri/Cargo.toml --test integration cli_help_version::
+cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 # Site and docs
 BASE_URL=/ bun run --cwd site build

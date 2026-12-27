@@ -2055,7 +2055,7 @@ mod tests {
     }
 
     /// A line that a goal was held is not sent once that has run or is gone, and a new hold on the
-    /// same day is told again. A held job is not tried again: its line is sent whatever comes after.
+    /// same day is told again. A held job is not tried again: its line stays whatever comes after.
     #[tokio::test]
     async fn only_a_goal_that_has_run_or_is_gone_takes_its_held_line_back() {
         const RAN: &str = "INSERT INTO cron_runs(id, job_id, status, started_at)
