@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
@@ -64,6 +64,14 @@ test("ferryx-hub-engine shards fan out across runners with nextest --partition h
   const gha = { cls: "gha", name: "g1" };
   const picked = claim(gha, hubJobs, [gha], { seconds: SECONDS });
   expect(picked.map(j => j.id)).toEqual(["ferryx-hub-engine-0"]);
+});
+
+test("crates named like a sharded crate share a runner with any crate of their setup mode", () => {
+  const gha = { cls: "gha", name: "g1" };
+  for (const pair of [["ferryx-hub-proto", "ferryx-daemon-protocol"], ["ferryx-daemon-client", "ferryx-vault"], ["ferryx-hub-runtime", "ferryx-rd"]]) {
+    const jobs = list({ crates: pair.map(n => `crates/${n}/Cargo.toml`) }).filter(j => j.group === "crates");
+    expect(ids(claim(gha, jobs, [gha], { seconds: SECONDS }))).toEqual(pair);
+  }
 });
 
 test("ferryx-daemon shards fan out across runners and pack isolates pure-rust from full crates", () => {
@@ -500,21 +508,33 @@ test("runs that GitHub does not let us cancel are named instead of waited for", 
 
 test("giving up on a host ends the ssh its script waits for, so that the script's trap runs", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fleet-host-")), path = process.env.PATH;
+  const abort = new AbortController();
+  const procs = new Set();
   try {
-    // Stands for build-remote.sh: a trap, and a child in the foreground that never ends by itself.
-    writeFileSync(join(dir, "box"), `#!/usr/bin/env bash\ntrap 'echo released; exit 143' TERM\n: >'${dir}/ready'\ntail -f /dev/null\n`);
-    chmodSync(join(dir, "box"), 0o755);
+    // Stands for the bash that runs build-remote.sh: a trap, and a child in the foreground that never
+    // ends by itself and loses the first signal, as one that bash is just starting does.
+    const ready = join(dir, "ready");
+    expect(Bun.spawnSync(["mkfifo", ready]).exitCode).toBe(0);
+    writeFileSync(join(dir, "bash"), `#!/bin/bash
+[ "$1" != -c ] || exec /bin/bash "$@"
+trap 'echo released; exit 143' TERM
+/bin/bash -c 'trap "trap - TERM" TERM; : >"$0"; while :; do tail -f /dev/null; done' '${ready}'
+`);
+    chmodSync(join(dir, "bash"), 0o755);
     process.env.PATH = `${dir}:${path}`;
-    const ready = new Promise(resolve => {
-      const watcher = watch(dir, () => existsSync(join(dir, "ready")) && (watcher.close(), resolve()));
-    });
-    const abort = new AbortController();
-    const done = onHost([{ id: "fmt", kind: "cmd", group: "fmt", cmd: "true" }], { sha: SHA, os: "darwin", dir }, "slug", true, abort.signal);
-    await ready;
+    const done = onHost([{ id: "fmt", kind: "cmd", group: "fmt", cmd: "true" }], { sha: SHA, os: "darwin", dir, procs }, "slug", false, abort.signal);
+    // Ends once the child has opened the pipe, after its trap is set.
+    await Bun.spawn(["cat", ready], { stdout: "ignore" }).exited;
     abort.abort();
     expect(await done).toEqual([]);
     expect(readFileSync(join(dir, "host-slug.log"), "utf8")).toContain("released");
   } finally {
+    abort.abort();
+    for (const p of procs) {
+      try {
+        process.kill(-p.pid, "SIGKILL");
+      } catch {}
+    }
     process.env.PATH = path;
     rmSync(dir, { recursive: true, force: true });
   }

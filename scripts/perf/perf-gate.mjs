@@ -13,7 +13,7 @@
 //
 // Flags: --sessions N (20), --minutes D (10), --bytes-per-tick B (busy 12288, else 0),
 //   --gui-serve-dist <dir>, --daemon-bin (default: $CARGO_TARGET_DIR/debug or
-//   src-tauri/target/debug), --gui-bin (default: --daemon-bin), --out <dir>
+//   target/debug), --gui-bin (default: --daemon-bin), --out <dir>
 //   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
 //   --compare, else none), --settle-s (10: startup settle before the child baseline and first
 //   sample), --sample-ms (1000).
@@ -186,7 +186,7 @@ function freeLoopbackPort() {
 /** The binary next to `--daemon-bin`, else in the cargo debug dir. Never a PATH lookup. */
 export function defaultBin(name, { daemonBin = null, env = process.env } = {}) {
   if (daemonBin) return path.join(path.dirname(path.resolve(daemonBin)), `${name}${EXE}`);
-  const target = env.CARGO_TARGET_DIR ? path.resolve(env.CARGO_TARGET_DIR) : path.join(REPO_ROOT, 'src-tauri', 'target');
+  const target = env.CARGO_TARGET_DIR ? path.resolve(env.CARGO_TARGET_DIR) : path.join(REPO_ROOT, 'target');
   return path.join(target, 'debug', `${name}${EXE}`);
 }
 

@@ -1,6 +1,4 @@
 pub mod adapter;
-#[cfg(test)]
-mod adapter_contract_tests;
 pub mod approval;
 pub mod buttons;
 pub mod claims;
@@ -9,8 +7,6 @@ pub mod debounce;
 pub mod discord;
 pub mod discord_supervisor;
 pub mod fence;
-#[cfg(test)]
-mod id_literal_tests;
 pub mod intake;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory_adapter;
@@ -18,6 +14,7 @@ pub mod mrkdwn;
 pub mod notice_reply;
 pub mod owner_reply;
 pub mod owner_turn;
+pub mod posts;
 pub mod reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;

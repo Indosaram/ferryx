@@ -2,10 +2,12 @@
 # Applied only by run.mjs --self-test-reload inside a throwaway worktree; never committed to product code.
 # The client.rs hunk targets classify_silent_handshake (e4bc115f), the path Q04's stalled but
 # connectable owner takes; `git apply` fails loudly on a tree without it.
-diff --git a/src-tauri/src/daemon/client.rs b/src-tauri/src/daemon/client.rs
---- a/src-tauri/src/daemon/client.rs
-+++ b/src-tauri/src/daemon/client.rs
-@@ -188,12 +188,22 @@ async fn classify_silent_handshake(socket_path: &Path) -> IpcError {
+diff --git a/crates/ferryx-daemon/src/daemon/client.rs b/crates/ferryx-daemon/src/daemon/client.rs
+--- a/crates/ferryx-daemon/src/daemon/client.rs
++++ b/crates/ferryx-daemon/src/daemon/client.rs
+@@ -82,17 +82,27 @@ async fn classify_silent_handshake(socket_path: &Path) -> IpcError {
+     })
+     .await;
      match state {
          Ok(owner_admission::OwnerState::Absent) => {
              IpcError::new(IpcErrorCode::IoError, "Handshake timed out")
@@ -33,18 +35,23 @@ diff --git a/src-tauri/src/daemon/client.rs b/src-tauri/src/daemon/client.rs
          Err(error) => error,
      }
  }
-diff --git a/src-tauri/src/daemon/supervisor.rs b/src-tauri/src/daemon/supervisor.rs
-index acfde386..88b3e731 100644
---- a/src-tauri/src/daemon/supervisor.rs
-+++ b/src-tauri/src/daemon/supervisor.rs
-@@ -518,10 +518,23 @@ mod backend {
+ 
+ /// The one DAEMON_BUSY shape for a live or unidentifiable owner that did not answer.
+ fn daemon_busy(message: String, cause: &str, state: &owner_admission::OwnerState) -> IpcError {
+diff --git a/crates/ferryx-daemon/src/daemon/supervisor.rs b/crates/ferryx-daemon/src/daemon/supervisor.rs
+--- a/crates/ferryx-daemon/src/daemon/supervisor.rs
++++ b/crates/ferryx-daemon/src/daemon/supervisor.rs
+@@ -749,13 +749,23 @@ mod backend {
              .map(|dir| dir.join(format!("{}.plist", label_base(env))))
      }
  
 -    /// Reloading would unload the job that holds the live daemon; per-generation jobs are only ever
 -    /// bootstrapped or kickstarted for an Absent owner (`ensure`).
 -    pub fn reload(_env: Env<'_>) -> Result<()> {
--        Err("Reloading a launchd daemon job is not supported; it would stop the live daemon".to_string())
+-        Err(
+-            "Reloading a launchd daemon job is not supported; it would stop the live daemon"
+-                .to_string(),
+-        )
 +    /// HARNESS SELF-TEST ONLY: the pre-plan reload, which restarts the job holding the live daemon.
 +    pub fn reload(env: Env<'_>) -> Result<()> {
 +        let executable =
@@ -65,7 +72,7 @@ index acfde386..88b3e731 100644
      }
  
      /// Explicit user uninstall: unloads and removes every generation job and the legacy job.
-@@ -753,7 +766,21 @@ mod backend {
+@@ -1063,7 +1073,21 @@ mod backend {
      }
  
      pub fn reload(env: Env<'_>) -> Result<()> {

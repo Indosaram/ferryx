@@ -72,7 +72,7 @@ test('OS job parsers', () => {
 });
 
 test('hook probe marks absent product hooks and gates the scenarios that need them', () => {
-  const files = new Map([['src-tauri/src/daemon/qa_producers.rs', 'FERRYX_QA_DISABLE_CONTROL']]);
+  const files = new Map([['crates/ferryx-daemon/src/daemon/qa_producers.rs', 'FERRYX_QA_DISABLE_CONTROL']]);
   const hooks = probeHooks('/repo', 'linux', (f) => files.get(f.replace('/repo/', '')) ?? '', (f) => files.has(f.replace('/repo/', '')));
   assert.ok(Object.keys(hooks).length === HOOKS.length);
   assert.equal(hooks.macPlistForwardsIsolationEnv.notApplicable, true);
@@ -93,7 +93,7 @@ test('every product hook exists in this checkout (todos 8, 9, 12 merged); no sce
 });
 
 test('todo 8 receipt names match qa_producers.rs and every server.rs authority stage', () => {
-  const src = (f) => readFileSync(new URL(`../../../src-tauri/src/${f}`, import.meta.url), 'utf8');
+  const src = (f) => readFileSync(new URL(`../../../crates/ferryx-daemon/src/${f}`, import.meta.url), 'utf8');
   const producers = src('daemon/qa_producers.rs');
   const constant = (name) => new RegExp(`pub const ${name}: &str = "([^"]+)"`).exec(producers)?.[1];
   assert.equal(constant('AUTHORITY_STAGE'), AUTHORITY_STAGE);
@@ -130,7 +130,7 @@ test('handover fault names are todo 8 FERRYX_QA_HANDOVER_FAULT values', () => {
 });
 
 test('Q08 runs todo 8 four transfer failure variants from the product, plus the forced commit failure', () => {
-  const producers = readFileSync(new URL('../../../src-tauri/src/daemon/qa_producers.rs', import.meta.url), 'utf8');
+  const producers = readFileSync(new URL('../../../crates/ferryx-daemon/src/daemon/qa_producers.rs', import.meta.url), 'utf8');
   const transfer = [...producers.matchAll(/pub const TRANSFER_FAULT_[A-Z_]+: &str = "([a-z-]+)"/g)].map((m) => m[1]);
   assert.deepEqual(transfer, [...TRANSFER_FAULTS]);
   assert.equal(TRANSFER_FAULTS.length, 4);

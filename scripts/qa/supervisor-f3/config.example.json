@@ -1,5 +1,5 @@
 {
-  "$comment": "F3 real-surface acceptance config. Copy outside the repo, fill every value, never commit secrets. Paths are on the named host; mahordExecutable, tesseract and sshExecutable are on the control host. sessionHost runs the relay, web-front.mjs in front of it and the fixture daemon (the agent sessions), and its uiDist must exist there because web-front.mjs serves it; relayOrigin must be https:// with a DNS name the session host's certificate covers (iOS Web Push needs a secure context) and must reach web-front.mjs from the phone, both desktops and the control host. With relayFront tailscale-serve, relayOrigin's port is publicPort and web-front.mjs listens on backendPort.",
+  "$comment": "F3 real-surface acceptance config. Copy outside the repo, fill every value, never commit secrets. Paths are on the named host; mahordExecutable, tesseract and sshExecutable are on the control host. sessionHost runs the relay, web-front.mjs in front of it and the fixture daemon (the agent sessions), and its uiDist must exist there because web-front.mjs serves it; relayOrigin must be https:// with a DNS name the session host's certificate covers (Safari gives the web client WebCrypto only in a secure context) and must reach web-front.mjs from the phone, both desktops and the control host. With relayFront tailscale-serve, relayOrigin's port is publicPort and web-front.mjs listens on backendPort.",
   "ownerEmail": "owner@example.invalid",
   "mahordExecutable": "/Users/indo/.cargo/bin/maho-client",
   "tesseract": "/opt/homebrew/bin/tesseract",
@@ -14,11 +14,12 @@
     "worktree": "/home/indo/code/ferryx-wt/supv-f3-final",
     "hostHelper": "/home/indo/code/ferryx-wt/supv-f3-final/scripts/qa/supervisor-f3/host-helper.mjs",
     "remoteAgent": "/home/indo/code/ferryx-wt/supv-f3-final/scripts/qa/fixtures/native-remote-agent.mjs",
-    "binary": "/home/indo/code/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-cli",
-    "cli": "/home/indo/code/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-cli",
-    "relay": "/home/indo/code/ferryx-wt/supv-f3-final/crates/ferryx-relay/target/debug/ferryx-relay",
+    "binary": "/home/indo/code/ferryx-wt/supv-f3-final/target/debug/ferryx-cli",
+    "cli": "/home/indo/code/ferryx-wt/supv-f3-final/target/debug/ferryx-cli",
+    "relay": "/home/indo/code/ferryx-wt/supv-f3-final/target/debug/ferryx-relay",
     "uiDist": "/home/indo/code/ferryx-wt/supv-f3-final/ui/dist",
     "buildManifest": "/home/indo/code/ferryx-wt/supv-f3-final/scripts/qa/fixtures/candidate-manifest.json",
+    "mhcBin": "/home/indo/.local/bin/mhc",
     "relayFront": {
       "kind": "tailscale-serve",
       "publicPort": 47930,
@@ -39,8 +40,8 @@
       "worktree": "C:\\Users\\sook\\ferryx-wt\\supvf3final",
       "hostHelper": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\scripts\\qa\\supervisor-f3\\host-helper.mjs",
       "remoteAgent": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\scripts\\qa\\fixtures\\native-remote-agent.mjs",
-      "binary": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\src-tauri\\target\\debug\\ferryx.exe",
-      "cli": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\src-tauri\\target\\debug\\ferryx-cli.exe",
+      "binary": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\target\\debug\\ferryx.exe",
+      "cli": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\target\\debug\\ferryx-cli.exe",
       "uiDist": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\ui\\dist",
       "buildManifest": "C:\\Users\\sook\\ferryx-wt\\supvf3final\\scripts\\qa\\fixtures\\candidate-manifest.json",
       "exportLabel": "Export transcript",
@@ -58,10 +59,11 @@
       "worktree": "/Users/<user>/ferryx-wt/supv-f3-final",
       "hostHelper": "/Users/<user>/ferryx-wt/supv-f3-final/scripts/qa/supervisor-f3/host-helper.mjs",
       "remoteAgent": "/Users/<user>/ferryx-wt/supv-f3-final/scripts/qa/fixtures/native-remote-agent.mjs",
-      "binary": "/Users/<user>/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx",
-      "cli": "/Users/<user>/ferryx-wt/supv-f3-final/src-tauri/target/debug/ferryx-cli",
+      "binary": "/Users/<user>/ferryx-wt/supv-f3-final/target/debug/ferryx",
+      "cli": "/Users/<user>/ferryx-wt/supv-f3-final/target/debug/ferryx-cli",
       "uiDist": "/Users/<user>/ferryx-wt/supv-f3-final/ui/dist",
       "buildManifest": "/Users/<user>/ferryx-wt/supv-f3-final/scripts/qa/fixtures/candidate-manifest.json",
+      "mhcBin": "/Users/<user>/.local/bin/mhc",
       "exportLabel": "Export transcript",
       "viewerLabel": "Open in Viewer",
       "viewerMarker": "<text only the Viewer surface shows, e.g. its window title>"
@@ -71,7 +73,6 @@
     "serial": "<iPhone UDID>",
     "driverEndpoint": "http://127.0.0.1:8100",
     "model": null,
-    "osVersion": null,
-    "pushPermissionWaitMs": 300000
+    "osVersion": null
   }
 }

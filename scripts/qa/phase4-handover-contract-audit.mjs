@@ -10,7 +10,7 @@
  *   ownership, or the three Phase 4 failure injections. Those need
  *   `scripts/qa/phase4-handover-failure-injection.acceptance.mjs` (a concurrent, separately
  *   owned file this one neither imports nor replaces) or the in-tree `#[tokio::test]` cases in
- *   `src-tauri/src/daemon/handover_accounting_tests.rs`. What this adds is (1) a deterministic
+ *   `crates/ferryx-daemon/src/daemon/handover_accounting_tests.rs`. What this adds is (1) a deterministic
  *   checker a captured record set can be run through, and (2) the per-case record obligations
  *   stated as data, so real evidence is judged against the plan rather than against prose.
  *

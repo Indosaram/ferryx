@@ -47,9 +47,9 @@ pub use crate::archive::{
     ARCHIVE_DATABASE, ARCHIVE_ENV, ARCHIVE_MANIFEST, ARCHIVE_MEMORY_BUNDLE, ARCHIVE_PROFILE,
 };
 
-/// Regenerable bulk tables emptied in the copy (schema kept). Measured with dbstat on the
-/// owner's hub DB: inbox_digests ~30 MiB, messages ~20 MiB of 80 MB.
-pub const EXCLUDED_TABLES: &[&str] = &["inbox_digests", "messages"];
+/// Tables emptied in the copy (schema kept): regenerable bulk (measured with dbstat on the owner's
+/// hub DB: inbox_digests ~30 MiB, messages ~20 MiB of 80 MB), and the name of this computer.
+pub const EXCLUDED_TABLES: &[&str] = &["inbox_digests", "messages", "supervisor_computer"];
 /// Tables whose `host_id` column is rewritten to machine-scoped ids (when the column exists).
 pub use crate::archive::HOST_ID_TABLES;
 
@@ -709,6 +709,10 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+        sqlx::query("INSERT INTO supervisor_computer(id, computer) VALUES(1, 'this-one')")
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     fn request(dir: &Path) -> ExportRequest {
@@ -959,7 +963,7 @@ mod tests {
     async fn large_hub_with_bulk_tables_exports_under_budget() {
         let dir = TempDir::new();
         let pool = hub(dir.path()).await;
-        // ~26 MB each of incompressible text in the two excluded tables, ~28 MB kept.
+        // ~26 MB each of incompressible text in the two bulk tables, ~28 MB kept.
         for (table, columns, values) in [
             (
                 "inbox_digests",

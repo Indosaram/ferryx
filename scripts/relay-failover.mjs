@@ -685,7 +685,7 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
   const marker = `${s.dataDir}/${STANDBY_MARKER}`;
   const pushToStandby = `sudo rsync -a --rsync-path=${q("sudo rsync")} --chown=${q(`${s.user}:${s.user}`)}`;
   const enrollUrl = httpsUrl(s.directHostname, config.port, "/api/account/v1/machines/enroll");
-  const binary = relayBin ?? "crates/ferryx-relay/target/release/ferryx-relay";
+  const binary = relayBin ?? "target/release/ferryx-relay";
   return {
     command: "deploy-standby",
     publicHostname: config.publicHostname,

@@ -3,7 +3,9 @@
 //! while the agent is idle (at most two), one stall alert to the lead at 40, the stuck rule (20
 //! minutes busy, 20 minutes without new evidence and an unchanged worktree fingerprint: one
 //! alert to the lead), and per-run ceilings that post an obstacle report and hold the lane
-//! through [`crate::supervisor::hold::hold_lane`]. Exhausted quota suppresses all of it.
+//! through [`crate::supervisor::hold::hold_lane`]. All of it applies only while the agent could
+//! work or its grading could run: time in which anything else holds the run, or in which no hub
+//! was running, counts toward none of it ([`held::held_by_us`]).
 //!
 //! "Quiet" is measured from the run's last new evidence ([`super::evidence`]), never from report
 //! text or screen output. The agent's idle/working state comes from typed agent events only; a
@@ -14,10 +16,12 @@
 
 use serde::Serialize;
 
+mod held;
 mod store;
 mod tick;
 pub use store::{
-    ensure_run_in, note_report_in, record_usage, record_usage_total, start_run, status, totals, Row,
+    ensure_run_in, note_report_in, record_usage, record_usage_total, start_run, status,
+    stop_clocks_in, totals, Row,
 };
 pub use tick::{
     serve, FleetLaneStates, LaneReading, LaneRef, LaneStates, Oversight, OversightEffects,
@@ -41,6 +45,8 @@ pub const DEFAULT_WALL_MINUTES: i64 = 240;
 pub const STALL_EVENT: &str = "lane_stall";
 pub const OBSTACLE_EVENT: &str = "lane_obstacle";
 pub const STUCK_EVENT: &str = "lane_stuck";
+/// Who a lane held at its ceiling is held by.
+const CEILING_HOLD: &str = "oversight:ceiling";
 
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -203,7 +209,7 @@ impl AgentState {
 pub enum StateSource {
     /// mhc RPC agent event, or a Ferryx agent hook / agent-state Observation event.
     TypedEvent,
-    /// A screen reading. Never used for supervisor state.
+    /// A screen reading. Never acted on; a question it shows only stops a run's clocks.
     Screen,
     /// No trustworthy source (older peer, missing source, or a sequence gap before resync).
     ObserveOnly,
@@ -451,6 +457,7 @@ pub fn status_of(row: &Row, totals: &Totals, now: i64) -> OversightStatus {
             unknown.join(" and ")
         ));
     }
+    let now = row.stopped_at_ms.unwrap_or(now);
     let used_minutes = now.saturating_sub(row.snapshot.run_started_at_ms) / MINUTE_MS;
     OversightStatus {
         backend,

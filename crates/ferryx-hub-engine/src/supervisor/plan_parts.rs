@@ -555,6 +555,3 @@ pub async fn goal_status(
     }
     Ok(status)
 }
-
-#[cfg(test)]
-mod tests;

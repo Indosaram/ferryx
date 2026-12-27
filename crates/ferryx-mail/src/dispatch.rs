@@ -2131,7 +2131,16 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             // Optional second argument: the message's From, for `signer_matches_from` (B11).
             let from_address = cstr(args.str(1, "from_address")?)?;
             call(method, |cb, ud| {
-                MahoMailVerifyEmailSmimeFrom(signed_body.as_ptr(), from_address.as_ptr(), cb, ud)
+                // SAFETY: both pointers come from `CString`s that outlive this synchronous call;
+                // `cb` and `ud` are the matching pair `call` provides for it.
+                unsafe {
+                    MahoMailVerifyEmailSmimeFrom(
+                        signed_body.as_ptr(),
+                        from_address.as_ptr(),
+                        cb,
+                        ud,
+                    )
+                }
             })
         }
         "MailSyncConfigure" | "MailSyncCreate" | "MailSyncDisable" | "MailSyncJoin"
@@ -2917,7 +2926,9 @@ async fn call_backend(command: &str, body: Body) -> Result<Value, DispatchError>
             let a0 = cstr(body.str_or_empty("signed_body"))?;
             let a1 = cstr(body.str_or_empty("from_address"))?;
             call(command, |cb, ud| {
-                MahoMailVerifyEmailSmimeFrom(a0.as_ptr(), a1.as_ptr(), cb, ud)
+                // SAFETY: both pointers come from `CString`s that outlive this synchronous call;
+                // `cb` and `ud` are the matching pair `call` provides for it.
+                unsafe { MahoMailVerifyEmailSmimeFrom(a0.as_ptr(), a1.as_ptr(), cb, ud) }
             })
         }
         "StartAutoSync" => {

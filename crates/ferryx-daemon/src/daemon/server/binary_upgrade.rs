@@ -366,7 +366,9 @@ impl DaemonServer {
                             "Restarting idle daemon: successor spawned, releasing locks and exiting"
                         );
                         ferryx_foundation::task::spawn(async move {
+                            let cron = crate::hub_runtime::settle_cron_before_exit();
                             tokio::time::sleep(Duration::from_millis(500)).await;
+                            cron.await;
                             std::process::exit(0);
                         });
                         DaemonResponse::UpgradeScheduled

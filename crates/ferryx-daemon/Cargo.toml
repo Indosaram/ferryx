@@ -114,6 +114,7 @@ dirs = "6"
 futures-util = "0.3"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "service"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
 libc = "0.2"
 parking_lot = "0.12"
@@ -147,12 +148,15 @@ windows-sys = { version = "0.59", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+memchr = "2"
+notify = "8"
 ferryx-account = { path = "../ferryx-account", features = ["test-support"] }
 ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
 ferryx-browser = { path = "../ferryx-browser", features = ["test-support"] }
-ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-support"] }
+ferryx-browser-host = { path = "../ferryx-browser-host", features = ["desktop", "test-support"] }
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
+ferryx-hub = { path = "../ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
 ferryx-hub-runtime = { path = "../ferryx-hub-runtime", features = ["test-support"] }
 ferryx-native-vt = { path = "../ferryx-native-vt", features = ["test-support"] }
 ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
@@ -169,15 +173,71 @@ ferryx-remote-rd-gateway = { path = "../ferryx-remote-rd-gateway", features = ["
 ferryx-remote-relay-client = { path = "../ferryx-remote-relay-client", features = ["test-support"] }
 ferryx-scope = { path = "../ferryx-scope", features = ["test-support"] }
 ferryx-ssh = { path = "../ferryx-ssh", features = ["test-support"] }
-ferryx-terminal = { path = "../ferryx-terminal", features = ["test-support"] }
+ferryx-terminal = { path = "../ferryx-terminal", features = ["native-terminal", "test-support"] }
 ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime", features = ["test-support"] }
 ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-support"] }
 ferryx-vault = { path = "../ferryx-vault", features = ["test-support"] }
 ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
 anyhow = "1.0"
+blake2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ferryx-browser-engine-protocol = { path = "../browser-engine-protocol" }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c", features = ["scripted-presence"] }
 proptest = "1"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1.53", features = ["test-util"] }
+toml = "0.9"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+url = "2"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[[test]]
+name = "hub_runtime_daemon"
+path = "tests/hub_runtime_daemon/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "paired_and_agent_daemon"
+path = "tests/paired_and_agent_daemon/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "remote_gateway_http"
+path = "tests/remote_gateway_http/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "remote_workspace_events"
+path = "tests/remote_workspace_events/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "remote_agent_control"
+path = "tests/remote_agent_control/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "remote_security_paired"
+path = "tests/remote_security_paired/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "remote_supervisor_api"
+path = "tests/remote_supervisor_api/main.rs"
+required-features = ["test-support", "hub", "mail", "remote-desktop"]
+
+[[test]]
+name = "daemon_client_transport"
+path = "tests/daemon_client_transport/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_handover_control"
+path = "tests/daemon_handover_control/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_paired_supervisor"
+path = "tests/daemon_paired_supervisor/main.rs"
+required-features = ["test-support"]

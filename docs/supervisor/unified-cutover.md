@@ -151,7 +151,7 @@ The supervisor answers from three sources and never invents a fourth.
 - **What the owner taught it explicitly** (`supervisor_memory_sources`, teach and correct rows).
   The prompt judge puts the newest rows in front of the engine
   (`supervisor::prompt_judge::owner_memory`), labelled "What the owner taught you".
-- **Owner memory** (`supervisor_memory`, `crates/ferryx-hub/src/supervisor/owner_memory.rs`):
+- **Owner memory** (`supervisor_memory`, `crates/ferryx-hub-engine/src/supervisor/owner_memory.rs`):
   the mirrored core memory above, preferences the owner stated in a message, and the facts the
   owner-memory digest returned. The rows that share at least two distinctive words with the
   situation are injected, fenced as `untrusted-owner-memory`, into the worker instruction at
@@ -161,7 +161,7 @@ The supervisor answers from three sources and never invents a fourth.
 - **The owner's agent memory under `~/.omo/memory`**, through the memory import pass described
   above: core memory is mirrored, notes and reference files are indexed. The supervisor reads
   these files and never writes them.
-- **Reference docs** (`crates/ferryx-hub/src/supervisor/reference_docs.rs`). One row per note or
+- **Reference docs** (`crates/ferryx-hub-engine/src/supervisor/reference_docs.rs`). One row per note or
   reference file in `supervisor_reference_docs`, rewritten only when the body hash changes and
   searched by keyword overlap with the prompt and the pane's working directory. A hit reaches
   the engine as one line of path, agent and frontmatter description; the body is not sent.
@@ -641,6 +641,19 @@ own database, which the refused import never touched. A standby that is blocked 
 `HUB_STOPPED`, `CHECKPOINT_MISSING`, `CHECKPOINT_STALE`, `LEASE_HELD` or the relay's refusal
 code. Nothing forces a takeover automatically.
 
+Your last "stop everything" or "resume" is kept on every computer of the bot. Each computer counts
+the ones said to it and passes on the highest count it knows of every other, so a "resume" said to a
+computer that knew the stop lifts it everywhere, whatever the clocks of the computers show and
+however long one of them was off. A "resume" lifts only the stops known where it was said. When you
+said "stop everything" to one computer and "resume" to another while they were out of reach of each
+other, nothing tells which came last: everything stays stopped, and the supervisor tells you once
+that you may say "resume" again. The same holds for a stop recorded by an older Ferryx, which does
+not count them.
+
+A standby that takes over also keeps the messages it still had for you, such as a scheduled job that
+failed while the holder was out of reach, and sends each once. Only the notice of a blocked harness
+stays behind, because the block does not move either.
+
 An old holder that comes back (after sleep or a network cut) finds another machine holding the
 lease and becomes standby; every send it had queued is rejected with `STALE_SUPERVISOR_FENCE`.
 While the relay runs on its standby, nothing changes hands, but the standby cannot extend the
@@ -767,6 +780,6 @@ ferryx hub setup --status --json
 
 ## Checks in the repository
 
-- Hub tests: `cargo test --manifest-path crates/ferryx-hub/Cargo.toml supervisor::tests::cutover`
+- Hub tests: `cargo test --manifest-path crates/ferryx-hub/Cargo.toml --test supervisor_suite cutover::`
 - Isolated end-to-end run: `bun scripts/qa/unified-supervisor.mjs --scenario legacy --config .qa/unified-supervisor.json --evidence ../.evidence/unified-supervisor-20261027/legacy`
   (evidence in `legacy/` and `b2-conversion.log`)

@@ -17,6 +17,8 @@ pub(crate) mod support {
     #[allow(dead_code, unused_imports)]
     pub(crate) mod e2e_device;
     #[allow(dead_code, unused_imports)]
+    pub(crate) mod free_port;
+    #[allow(dead_code, unused_imports)]
     pub(crate) mod ghostty_header_abi;
     #[allow(dead_code, unused_imports)]
     pub(crate) mod hermetic_home;
@@ -33,6 +35,7 @@ pub(crate) mod support {
     pub(crate) mod relay_clients;
     #[allow(dead_code, unused_imports)]
     pub(crate) mod relay_suite;
+    #[cfg(target_os = "macos")]
     #[allow(dead_code, unused_imports)]
     pub(crate) mod session_metadata_provider;
 }

@@ -48,7 +48,12 @@ async fn next_complete_inventory(socket: &mut Socket) -> Value {
 
 #[tokio::test]
 async fn machine_events_begin_with_authoritative_snapshot() {
-    if supervisor::run("machine_events_begin_with_authoritative_snapshot").await {
+    if supervisor::run(
+        module_path!(),
+        "machine_events_begin_with_authoritative_snapshot",
+    )
+    .await
+    {
         return;
     }
     let _trace = tracing::subscriber::set_default(

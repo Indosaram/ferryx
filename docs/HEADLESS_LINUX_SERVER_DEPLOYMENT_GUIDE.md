@@ -174,10 +174,10 @@ You can build either the main `ferryx` binary or the standalone `ferryx-cli` bin
 
 3. Install the binaries into your system path:
    ```bash
-   sudo install -m 0755 src-tauri/target/release/ferryx /usr/local/bin/ferryx
-   sudo install -m 0755 src-tauri/target/release/ferryx-cli /usr/local/bin/ferryx-cli
+   sudo install -m 0755 target/release/ferryx /usr/local/bin/ferryx
+   sudo install -m 0755 target/release/ferryx-cli /usr/local/bin/ferryx-cli
    ```
-   Because there is no root Cargo workspace file, Cargo emits build artifacts under `src-tauri/target/release/` unless redirected by `CARGO_TARGET_DIR` or `--target`.
+   The repository root is a Cargo workspace, so Cargo emits build artifacts under `target/release/` there unless redirected by `CARGO_TARGET_DIR` or `--target`.
 
 ---
 

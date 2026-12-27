@@ -70,5 +70,5 @@ Standalone background daemon managing persistent terminal PTY processes, session
 ## COMMANDS
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml daemon::
-cargo test --manifest-path src-tauri/Cargo.toml --test daemon_persistence_contract -- --test-threads=1
+cargo test --manifest-path src-tauri/Cargo.toml --test integration daemon_persistence_contract:: -- --test-threads=1
 ```

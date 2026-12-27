@@ -451,6 +451,8 @@ pub async fn serve(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: St
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
+    use crate::chat::work_tools::ChatWorkTools;
+    use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     pub const OWNER: &str = "desktop:owner";
@@ -489,6 +491,155 @@ pub mod tests {
         pool
     }
 
+    /// [`owner_pool`] with `ferryx` on a second host, `host-b`, and a second project, `other`.
+    pub async fn two_host_pool() -> SqlitePool {
+        let pool = owner_pool().await;
+        let identity = ensure_identity(&pool, OWNER).await.unwrap();
+        let ferryx: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
+            .await
+            .unwrap();
+        let other = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "other",
+            "github.com/example/other",
+        )
+        .await
+        .unwrap();
+        bind_project_host(
+            &pool,
+            &other.project_id,
+            "host-a",
+            "/home/owner/code/other/.git",
+        )
+        .await
+        .unwrap();
+        pool
+    }
+
+    /// The project name and host of every goal, oldest first.
+    pub async fn goal_targets(pool: &SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT p.name, b.host_id FROM supervisor_goals g
+               JOIN supervisor_projects p ON p.project_id = g.project_id
+               JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id
+              ORDER BY g.rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Stores `text` as the newest reply of the panel chat `thread`.
+    pub async fn store_chat_reply(pool: &SqlitePool, thread: &str, text: &str) {
+        sqlx::query(
+            "INSERT INTO supervisor_chat_turns(turn_id, thread_id, role, content, created_at)
+             VALUES(?, ?, 'assistant', ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(thread)
+        .bind(text)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// How many questions about `missing` are open.
+    pub async fn open_questions(pool: &SqlitePool, missing: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_questions WHERE missing = ? AND status = 'open'",
+        )
+        .bind(missing)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// An owner chat's engine: every turn submits work that names no project, as the model does
+    /// whatever the owner wrote, or calls no work tool at all while `quiet` is set. The next
+    /// turn fails after its tool calls when `cut` is set, and tells `hold` and never ends when that
+    /// is set.
+    pub struct Submitting {
+        tools: ChatWorkTools,
+        pub cut: std::sync::atomic::AtomicBool,
+        pub quiet: std::sync::atomic::AtomicBool,
+        pub hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        /// What the next stop waits for before the engine has ended its turn.
+        pub ending: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    }
+
+    impl Submitting {
+        pub fn new(pool: &SqlitePool) -> Arc<Self> {
+            let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+            Arc::new(Self {
+                tools: ChatWorkTools::new(pool.clone(), runtime),
+                cut: Default::default(),
+                quiet: Default::default(),
+                hold: Default::default(),
+                ending: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Conversation for Submitting {
+        async fn converse(
+            &self,
+            scope: &ConversationScope,
+            turn: u64,
+            _message: &str,
+        ) -> std::result::Result<String, String> {
+            if !self.quiet.load(std::sync::atomic::Ordering::SeqCst) {
+                let submit = WorkToolCall::Submit {
+                    title: "Write result.txt".into(),
+                    requirements: vec![
+                        "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                    ],
+                    worker: WorkerPreference::Any,
+                    project: None,
+                    cwd: None,
+                    checks: Vec::new(),
+                };
+                self.tools
+                    .handle(WorkToolRequest {
+                        engine_corrects: false,
+                        request_id: "submitting".into(),
+                        scope: scope.clone(),
+                        turn: Some(turn),
+                        call: submit,
+                    })
+                    .await
+                    .map_err(|rejection| rejection.message)?;
+            }
+            let hold = self.hold.lock().unwrap().take();
+            if let Some(held) = hold {
+                held.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if self.cut.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("MHC_ENGINE_EXITED: gone".into());
+            }
+            self.tools.finish_turn(scope, turn).await;
+            Ok("noted".into())
+        }
+
+        async fn stop(&self, _scope: &ConversationScope) {
+            let ending = self.ending.lock().unwrap().take();
+            if let Some(ending) = ending {
+                ending.notified().await;
+            }
+        }
+
+        fn runtime(&self) -> Arc<SupervisorRuntime> {
+            SupervisorRuntime::of_test_thread()
+        }
+    }
+
     /// Queues one lane event for `lead`, old enough to be past the batching window.
     pub async fn queue_event(pool: &SqlitePool, lead: &str, kind: &str, body: &str) {
         let old = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
@@ -512,7 +663,6 @@ pub mod tests {
         use super::*;
         use crate::supervisor::admission::OperationClass;
         use crate::supervisor::fake_core_host;
-        use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
 
         /// The home channel routine events are reported to.
         fn home() -> String {

@@ -4,8 +4,8 @@
 // and is reached either through a run-owned `tailscale serve` HTTPS endpoint (public port ->
 // loopback front port) or directly with an operator PEM it serves itself, and an isolated candidate daemon that holds the fixture panes (the agent
 // sessions both desktops and the phone act on). It also owns the sign-in links from the relay's
-// file mailer, the decision card the fleet holds, the push store, and the gates that order the
-// lanes (the iPhone waits until both desktops recorded the same card, prompt and Reply).
+// file mailer, the decision card the fleet holds, and the gates that order the
+// lanes (the iPhone waits until F3-D2 ended on both desktops).
 //
 // Everything here goes through the session host's host-helper.mjs and native-remote-agent.mjs
 // (`--rpc`, over SSH or as local children when `sshDestination` is "local"). Cleanup ends the
@@ -15,9 +15,32 @@
 import { randomUUID } from 'node:crypto';
 import { confirmLink } from '../fixtures/machine-pairing.mjs';
 import { rpcProcess } from '../fixtures/native-configured-adapters.mjs';
-import { SESSION_PROFILE_SUFFIX, acceptedReply, configureGateway, gatewayPortFor, hubEnv, relayListenPort, remotePath, rpcCommand, sameServeConfig, serveAddedProblems, startupDsrObserved } from './seams.mjs';
+import { SESSION_PROFILE_SUFFIX, acceptedReply, configureGateway, gatewayPortFor, hubEnv, relayListenPort, remotePath, rpcCommand, sameServeConfig, serveAddedProblems, startupDsrObserved, turnOnSupervisor, typingLane } from './seams.mjs';
 import { connectRemoteAgent } from './remote-agent.mjs';
 import { LaneBlocked, StepFailed, latch, mutex, stopExact, until } from './steps.mjs';
+
+/** The gates that order the lanes. Whoever waits at one does so `within` a deadline. */
+export function laneGates() {
+  const desktopsSaw = latch();
+  const finished = new Set();
+  // Whether the owner prompt (F3-D2) was typed; false once its step ended without typing it.
+  const prompted = latch();
+  // Opens once F3-P1 and F3-P2 ran.
+  const answered = latch();
+  return {
+    // The iPhone answers (which changes the decision card) only after F3-D1 and F3-D2 ended on
+    // each desktop, however they ended.
+    desktopsSawCard: desktopsSaw.promise,
+    desktopDone(name) {
+      finished.add(name);
+      if (finished.has('macos') && finished.has('windows')) desktopsSaw.open();
+    },
+    promptTyped: prompted.promise,
+    promptSettled: (typed) => prompted.open(typed),
+    phoneAnswersDone: answered.promise,
+    phoneAnswersSettled: () => answered.open(),
+  };
+}
 
 export function startSession({ config, run, lane }) {
   const host = config.sessionHost;
@@ -33,29 +56,17 @@ export function startSession({ config, run, lane }) {
   const origin = originUrl.origin;
   const tokens = new Map([...['macos', 'windows'].filter((name) => run.lanes.includes(name)).map((name) => [config.hosts[name].hostId, name]), [host.hostId, 'session']]
     .map(([hostId, name]) => [hostId, `f3-${run.runId}-${name}`]));
-  const desktopsSaw = latch();
   const shared = {
-    relayOrigin: origin, phoneOrigin: origin, phoneUrl: `${origin}/`,
-    decisionTitle: 'f3decision', pushTitle: 'f3push', upstreamTitle: 'f3upstream',
+    ...laneGates(),
+    relayOrigin: origin, phoneUrl: `${origin}/`,
+    decisionTitle: 'f3decision', upstreamTitle: 'f3upstream',
     ownerEmail: config.ownerEmail,
     machineToken: (hostId) => tokens.get(hostId),
     desktops: {}, cross: [], observed: {},
     promptToken: `f3tok${run.runId.replace(/[^a-z0-9]/g, '').slice(-8)}`,
     get prompt() { return `F3 check ${shared.promptToken}: what is waiting on me?`; },
-    // The iPhone answers (which changes the decision card) only after each desktop either
-    // recorded F3-D1 and F3-D2 or finished its scenarios without them (then D1/D2 fail or block).
-    desktopsSawCard: desktopsSaw.promise,
-    desktopDone(name) { finished.add(name); releaseIfSeen(); },
-    record(scenarioId, name, value) {
-      (shared.observed[scenarioId] ??= {})[name] = value;
-      releaseIfSeen();
-    },
+    record(scenarioId, name, value) { (shared.observed[scenarioId] ??= {})[name] = value; },
   };
-  const finished = new Set();
-  function releaseIfSeen() {
-    const settled = (name) => finished.has(name) || (shared.observed['F3-D1']?.[name] && shared.observed['F3-D2']?.[name]);
-    if (settled('macos') && settled('windows')) desktopsSaw.open();
-  }
   let relay = null;
   let serveBefore = null;
   let setup = null;
@@ -111,6 +122,14 @@ export function startSession({ config, run, lane }) {
     const wrappers = await helper.call('write-wrappers', { profile: setup.profile });
     const gatewayPort = gatewayPortFor(host.hostId, await helper.call('free-port', {}));
     const env = { ...setup.env, ...hubEnv(host, setup.profile), FERRYX_RELAY_URL: origin, FERRYX_MACHINE_TOKEN: shared.machineToken(host.hostId), FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_QA_GATEWAY_PORT: String(gatewayPort) };
+    // This daemon enrols first and so holds the supervisor of a run on several machines: the
+    // desktops' composer messages come here, and its core answers them.
+    const core = front.kind !== 'loopback' && typingLane(run.lanes) === 'macos' && Boolean(host.mhcBin);
+    if (core) {
+      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin, worktree: host.worktree });
+      lane.write('engine', 'engine-stub.json', engine);
+      Object.assign(env, engine.env);
+    }
     setup.env = env;
     daemon = await agent.call('spawn-daemon', { setup, runId: sessionRunId, operationId: `f3-${run.runId}`, hostId: host.hostId, timeoutMs: 120_000 });
     lane.write('daemon', 'daemon-launch.json', daemon);
@@ -124,6 +143,7 @@ export function startSession({ config, run, lane }) {
     acceptedReply('register', await exchange('register', [{ type: 'registerWorkspace', workspaceId: 'f3', repoRoot: setup.worktree }]), 'registerWorkspaceOk');
     acceptedReply('agent-control', await exchange('agent-control', [{ type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [] }]), 'agentControlSettingsOk');
     lane.write('relay', 'relay/gateway.json', await configureGateway({ call: exchange, port: gatewayPort, relayOrigin: origin }));
+    if (core) await turnOnSupervisor({ exchange, write: (...entry) => lane.write(...entry), repo: setup.worktree, core });
     handle = { call, helper, setup, wrappers };
   };
   const mailDir = remotePath(host, relayRoot, 'account', 'mail');
@@ -167,8 +187,8 @@ export function startSession({ config, run, lane }) {
   shared.spawnPanes = async () => {
     const s = session();
     const panes = {};
-    for (const mode of ['decision', 'held', 'upstream']) {
-      const reply = await s.call(`spawn-${mode}`, [{ type: 'spawn', clientRequestId: randomUUID(), workspaceId: 'f3', worktree: null, cwd: s.setup.repo ?? s.setup.worktree, cols: 120, rows: 32, shell: s.wrappers.wrappers[mode].shell }]);
+    for (const mode of ['decision', 'upstream']) {
+      const reply = await s.call(`spawn-${mode}`, [{ type: 'spawn', clientRequestId: randomUUID(), workspaceId: 'f3', worktree: null, cwd: s.wrappers.wrappers[mode].cwd, cols: 120, rows: 32, shell: s.wrappers.wrappers[mode].shell }]);
       if (reply?.type !== 'spawnOk') throw new StepFailed('FIXTURE_PANES', `spawn ${mode}: ${JSON.stringify(reply)}`);
       panes[mode] = reply.sessionId;
       if (s.wrappers.wrappers[mode].shell.toLowerCase().endsWith('.cmd')) {
@@ -203,28 +223,14 @@ export function startSession({ config, run, lane }) {
   };
   shared.agentLogCursor = async (mode) => (await shared.agentLog(mode)).length;
   // The phone's answers (F3-P1, F3-P2) in order: each names the nonce of the prompt it answered,
-  // so a desktop can prove that exact card left its panel (F3-D5). Settles once P1 and P2 ran.
-  const answered = latch();
+  // so a desktop can prove that exact card left its panel (F3-D5).
   shared.phoneAnswers = [];
   shared.recordPhoneAnswer = (entry) => { shared.phoneAnswers.push(entry); };
-  shared.phoneAnswersDone = answered.promise;
-  shared.phoneAnswersSettled = () => answered.open();
   const typeInto = (mode, text) => session().call(`write-${mode}`, [{ type: 'write', sessionId: shared.panes[mode], data: Buffer.from(`${text}\r`).toString('base64') }]);
-  shared.releaseHeldDecision = () => typeInto('held', 'F3-DRAW');
   // The report comes from the upstream pane (it ignores other input and never goes idle, so the
   // goal it is bound to for D4 is never typed into as an answer nor assessed complete).
   shared.reportPane = () => shared.panes.upstream;
   shared.sendLongReport = (token) => typeInto('upstream', `F3-REPORT:${token}`);
-  // The session daemon's own push store: the subscription the iPhone's web app registered, read
-  // before the push and again after it was delivered (a gone endpoint is dropped by push.rs).
-  shared.pushSubscriptions = async () => {
-    const s = session();
-    const dir = remotePath(host, s.setup.profile, 'data', 'remote');
-    const listed = await s.helper.call('list-files', { profile: s.setup.profile, dir });
-    if (!listed.some((f) => f.name === 'push-subscriptions.json')) return [];
-    const file = await s.helper.call('read-b64', { profile: s.setup.profile, path: remotePath(host, dir, 'push-subscriptions.json') });
-    return JSON.parse(Buffer.from(file.base64, 'base64').toString('utf8')).subscriptions ?? [];
-  };
   shared.servedCandidate = async () => {
     const who = await helper.call('identity', { checkout: host.worktree });
     return { ...who.candidate, stamp: setup?.candidate ?? null, servedBy: host.hostId, uiDist: host.uiDist };

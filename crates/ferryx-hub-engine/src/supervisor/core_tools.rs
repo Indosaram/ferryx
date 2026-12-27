@@ -181,6 +181,19 @@ pub static TOOLS: &[CoreTool] = &[
          "decision": json!({"type": "string", "enum": ["approve", "decline"]})},
         "Record the owner's decision on a proposed event, only after his own later message names \
          that proposalId; never approve for him."),
+    tool!("supervisor_backlog_add", "backlog_add", true, ["title", "requirements"],
+        {"title": text(), "requirements": texts(), "project": text(), "cwd": text(),
+         "checks": json!({"type": "array"}), "priority": integer()},
+        "Queue a task in the owner's backlog for automatic start when a slot is free. Priority \
+         is 0 (highest) to 3 (default 2)."),
+    tool!("supervisor_backlog_list", "backlog_list", false, [],
+        {"includeClosed": boolean()},
+        "List items in the owner's backlog."),
+    tool!("supervisor_backlog_update", "backlog_update", true, ["itemId"],
+        {"itemId": text(), "priority": integer(), "cancel": boolean(), "answer": boolean(),
+         "reason": text()},
+        "Update a backlog item: change priority (0..3), cancel it, or answer a question to \
+         re-queue it."),
 ];
 
 /// Which tools a turn may call.
@@ -278,6 +291,15 @@ pub fn begin_turn(scope: &ConversationScope, turn: u64, grants: Grants) {
 
 pub fn end_turn(turn: u64) {
     HUB.end_turn(turn);
+}
+
+/// Tells the work handler that the core ran the turn `turn` of `scope` to its end
+/// ([`WorkToolHandler::finish_turn`]).
+pub async fn finish_turn(scope: &ConversationScope, turn: u64) {
+    let handler = HUB.state().handler.clone();
+    if let Some(handler) = handler {
+        handler.finish_turn(scope, turn).await;
+    }
 }
 
 /// How `credential` is handed to a harness.

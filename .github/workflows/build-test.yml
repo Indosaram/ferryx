@@ -333,7 +333,7 @@ jobs:
         run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
 
       - name: Test hub MCP declaration and dispatch contracts
-        run: cargo test -p ferryx-hub-http -p ferryx-hub --lib 'mcp::'
+        run: cargo test -p ferryx-hub-agent --lib 'mcp::'
 
       - name: Test remote-desktop MCP dispatch contracts
         # Report both suites even when the hub contract fails; either failure keeps the job red.
@@ -537,24 +537,10 @@ jobs:
       # suite spawns real child processes, so it needs a per-test bound and a step bound: on
       # 2026-11-05 this step sat in_progress for over three hours with no output, and a step
       # that never returns reports nothing about which test is stuck.
-      #
-      # The six excluded files are Vitest suites (they import from "vitest"); Bun collects them
-      # because they sit under scripts/qa, runs the assertions that happen to be Bun-compatible,
-      # and then never exits once they are done. They belong to
-      # scripts/qa/recovery-continuation-vitest.config.mjs, which no gate invokes yet; running
-      # them here produced a silent hang, not a verdict. Excluding them keeps this step honest
-      # about what it covers instead of letting a stuck file hide the other 69.
       - name: Test Release and Packaging Scripts
         timeout-minutes: 20
         run: |
-          bun test scripts/ \
-            --path-ignore-patterns '**/fixture-pty-child.contract.test.mjs' \
-            --path-ignore-patterns '**/native-configured-adapters.contract.test.mjs' \
-            --path-ignore-patterns '**/native-forwarding-transport.contract.test.mjs' \
-            --path-ignore-patterns '**/session-recovery-consistency.test.mjs' \
-            --path-ignore-patterns '**/session-recovery-native.contract.test.mjs' \
-            --path-ignore-patterns '**/session-recovery-provisioned.test.mjs' \
-            --timeout 60000
+          bun test scripts/ --timeout 60000
 
   # =========================================================================
   # 2. RUST BACKEND VALIDATION ACROSS PLATFORMS
@@ -827,21 +813,9 @@ jobs:
             q4_windows_paths::
 
       # q4_windows_paths above is the only end-to-end check that Git's worktree inventory and
-      # WorktreeManager agree on Windows path identity. The step below executes the Windows-only
-      # lib code no other job runs - above all the job-object containment in worktree/git/windows.rs,
-      # which cargo check can only type-check. The worktree filter keeps the POSIX-only unit tests
-      # that share the same test binary from running on this runner. daemon::server::
-      # agent_state_transport_tests is named explicitly beside it: its tests carry no unix cfg, so
-      # this is the only job that compiles and runs them. They cover the non-unix agent-state ingress
-      # module's contracts - the rendezvous record shape, token matching, the publish/readiness
-      # ordering and the endpoint invariant - not the ingress path itself: nothing here drives the
-      # non-unix spawn_agent_state_listener accept loop that publishes agent-state.rendezvous.
-      # The `worktree` name filter sweeps in remote::workspace_api::worktrees::authority_tests,
-      # which drive the owner wire over a Unix-socket transport: on non-unix the daemon requires a
-      # transport token (`#[cfg(not(unix))] transport_authenticated`) that those fixtures never
-      # publish, because unix authenticates by socket ownership instead. They fail before their
-      # assertions run (TRANSPORT_UNAUTHORIZED), so they are skipped here and tracked as a gap in
-      # Windows coverage of the machine transport rather than reported as a product failure.
+      # WorktreeManager agree on Windows path identity. The step below runs the src-tauri library
+      # tests that name a worktree, then every split crate, whose Windows-only code (above all the
+      # job-object containment in ferryx-worktree) no other job executes.
       # The test executable loads the SDK's avcodec/avformat/avutil/swscale DLLs at startup, and a
       # hosted runner's PATH does not contain them: the binary died with 0xc0000135
       # (STATUS_DLL_NOT_FOUND) before a single test ran. The linked import libraries come from this
@@ -862,14 +836,6 @@ jobs:
             --target ${{ matrix.target }} \
             --lib \
             -- worktree \
-            --test-threads=1 \
-            --skip remote::workspace_api::worktrees::authority_tests::followthrough_delete_publication_blocks_spawn \
-            --skip remote::workspace_api::worktrees::authority_tests::local_worktree_errors_survive_owner_wire_and_native_adapter \
-            --skip remote::workspace_api::worktrees::authority_tests::owner_http_gate_and_eight_admissions
-          cargo test --manifest-path src-tauri/Cargo.toml \
-            --target ${{ matrix.target }} \
-            --lib \
-            -- daemon::server::agent_state_transport_tests \
             --test-threads=1
           source scripts/lib/split-crates.sh
           split_list=$(fx_split_crates_list .)
@@ -880,52 +846,10 @@ jobs:
             cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_runs"
 
-      # Suites that cannot run on a hosted runner, each skipped with the reason it was measured
-      # to fail. They stay verified on real hosts: the gateway suites on a tailnet, the PTY
-      # saturation suites on a real kernel buffer.
-      # `--lib` is what pulls them in, so the exclusion has to be spelled out here.
-      #   remote::tests::test_remote_server_health_and_lifecycle and
-      #   remote::tests::test_headless_handover_workspace_state_...  require an active Tailscale
-      #                                    IPv4 interface ("no active Tailscale IPv4 interface found").
-      #   daemon::client::tests::test_client_workspace_registration_and_remote_apis
-      #                                    requires a reachable relay ("Timed out waiting for
-      #                                    relay registration ACK").
-      #   terminal::tests::test_spawn_startup_command_omo
-      #                                    requires the omo agent CLI on PATH.
-      #   remote::server::machine_input_cancellation_tests::,
-      #   remote::tests::security::sockets::a10_pending_machine_input_is_dropped_on_disconnect_and_revoke,
-      #   terminal::tests::a_wedged_pty_does_not_block_the_async_runtime_thread
-      #                                    assert the kernel's socket/PTY queue capacity (11776
-      #                                    bytes on Linux) instead of the macOS buffer they were
-      #                                    written against.
-      #   ssh::direct::tests::failed_probe_distinguishes_non_utf8_and_empty_stderr
-      #                                    asserts dash's literal `\xff` handling; it is a host-shell
-      #                                    contract, not a product one.
-      #   ssh::transport_unix::own_executable_tests::supervisor_program_survives_replacement_of_the_running_executable
-      #                                    replaces the running executable, which the hosted image's
-      #                                    mount does not permit.
-      #   daemon::server::identity_admission_tests::
-      #   daemon::session_service::machine_tests::
-      #                                    assert behaviour of an installed mhc/omo pane owner, absent
-      #                                    on a clean hosted image.
-      - name: Cargo Test (host-dependent suites excluded)
+      - name: Cargo Test (Linux)
         if: matrix.os_name == 'linux'
         run: |
-          cargo test --manifest-path src-tauri/Cargo.toml \
-            --target ${{ matrix.target }} \
-            --lib \
-            -- --test-threads=1 \
-            --skip remote::tests::test_remote_server_health_and_lifecycle \
-            --skip remote::tests::test_headless_handover_workspace_state_selects_live_session_without_desktop_selection \
-            --skip daemon::client::tests::test_client_workspace_registration_and_remote_apis \
-            --skip terminal::tests::test_spawn_startup_command_omo \
-            --skip remote::server::machine_input_cancellation_tests:: \
-            --skip remote::tests::security::sockets::a10_pending_machine_input_is_dropped_on_disconnect_and_revoke \
-            --skip terminal::tests::a_wedged_pty_does_not_block_the_async_runtime_thread \
-            --skip ssh::direct::tests::failed_probe_distinguishes_non_utf8_and_empty_stderr \
-            --skip ssh::transport_unix::own_executable_tests::supervisor_program_survives_replacement_of_the_running_executable \
-            --skip daemon::server::identity_admission_tests:: \
-            --skip daemon::session_service::machine_tests::
+          # Runs first: it also builds the ferryx-cli that tests of the lib suite start.
           cargo test --manifest-path src-tauri/Cargo.toml \
             --target ${{ matrix.target }} \
             --test integration \
@@ -949,6 +873,10 @@ jobs:
             updater_config_contract:: \
             updater_endpoint_contract:: \
             worktree_safety::
+          cargo test --manifest-path src-tauri/Cargo.toml \
+            --target ${{ matrix.target }} \
+            --lib \
+            -- --test-threads=1
           source scripts/lib/split-crates.sh
           split_list=$(fx_split_crates_list .)
           split_runs=$(bun scripts/lib/crate-features.mjs --batch <<< "$split_list")

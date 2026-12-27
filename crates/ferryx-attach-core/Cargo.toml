@@ -8,7 +8,7 @@ license = "MIT"
 publish = false
 
 # Pure protocol only: no Tauri, no desktop auth store, no filesystem persistence. Every version
-# below is one `src-tauri/Cargo.lock` already resolves, so linking this crate adds no download.
+# below is one the root `Cargo.lock` already resolves, so linking this crate adds no download.
 [dependencies]
 snow = "0.9"
 base64 = "0.23"

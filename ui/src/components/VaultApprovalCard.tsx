@@ -110,12 +110,19 @@ export function VaultApprovalCard({
   const current = pending[0];
   const currentId = current?.id;
 
-  // A new request starts from the safe default, never from the previous request's answers.
-  useEffect(() => {
+  // A new request starts from the safe default, never from the previous request's answers. Reset
+  // while rendering: an effect runs after the card is on screen, so it could show the previous
+  // answers and undo the owner's first click.
+  const [answeredId, setAnsweredId] = useState(currentId);
+  if (answeredId !== currentId) {
+    setAnsweredId(currentId);
     setTtlSecs(DEFAULT_TTL);
     setInterpreterApproved(false);
     setMaxUses(1);
     setError(null);
+  }
+
+  useEffect(() => {
     if (!currentId) return;
     let cancelled = false;
     // Only names the item; the request is still decidable by id when the list cannot be read.

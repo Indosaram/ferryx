@@ -32,7 +32,7 @@ test('the qaHostBootOverride hook is present in this checkout and gates only Q14
 });
 
 test('harness env name and receipt match host_boot.rs', () => {
-  const src = readFileSync(new URL('../../../src-tauri/src/host_boot.rs', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../../../crates/ferryx-foundation/src/host_boot.rs', import.meta.url), 'utf8');
   assert.match(src, new RegExp(`QA_HOST_BOOT_TIME_ENV: &str = "${QA_HOST_BOOT_TIME_ENV}"`));
   assert.match(src, /QA_RUN_ID_ENV: &str = "FERRYX_QA_RUN_ID"/);
   assert.ok(src.includes(`"${BOOT_OVERRIDE_RECEIPT}"`));

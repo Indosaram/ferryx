@@ -6,7 +6,7 @@
 #   a) non-slot <worktree-root>/.target* dirs idle for 3 days with no process using them
 #      (environ, cmdline, cwd, root, exe, open fds, lsof; unknown/foreign /proc kept),
 #      re-checked immediately before removal
-#   b) persistent targets (.target, .target-slot-*, src-tauri/target): hold .cargo-lock
+#   b) persistent targets (.target, .target-slot-*, target, src-tauri/target): hold .cargo-lock
 #      of each profile while pruning stale incremental (24h), excess incremental variants
 #      (any age), deps (3d), and build units (>2 newest, 3d),
 #      still requiring the process check because cargo drops .cargo-lock during test runs
@@ -36,8 +36,18 @@ INCREMENTAL_MIN="${FERRYX_JANITOR_INCREMENTAL_MIN:-$((24 * 60))}"
 BUILD_MIN="${FERRYX_JANITOR_BUILD_MIN:-$((3 * 24 * 60))}"
 TMP_MIN="${FERRYX_JANITOR_TMP_MIN:-$((3 * 24 * 60))}"
 WORKTREE_MIN="${FERRYX_JANITOR_WORKTREE_MIN:-$((7 * 24 * 60))}"
+TARGET_MAX_KB="${FERRYX_JANITOR_TARGET_MAX_KB:-$(( ${FERRYX_JANITOR_TARGET_MAX_GB:-40} * 1024 * 1024 ))}"
+LOW_DISK_KB="${FERRYX_JANITOR_LOW_DISK_KB:-$(( ${FERRYX_JANITOR_LOW_DISK_GB:-30} * 1024 * 1024 ))}"
+TARGET_FREE_KB="${FERRYX_JANITOR_TARGET_FREE_KB:-$(( ${FERRYX_JANITOR_TARGET_FREE_GB:-45} * 1024 * 1024 ))}"
 
 TMP_DIR="${FERRYX_JANITOR_TMP_DIR:-/tmp}"
+if [ -n "${FERRYX_JANITOR_FX_TMP_DIR+x}" ]; then
+  FX_TMP_DIR="$FERRYX_JANITOR_FX_TMP_DIR"
+elif [ "$PROC_DIR" = "/proc" ] && [ -d "$HOME/.cache/fx-tmp" ]; then
+  FX_TMP_DIR="$HOME/.cache/fx-tmp"
+else
+  FX_TMP_DIR=""
+fi
 mkdir -p "$(dirname "$LOG")"
 log() { printf '%s %s\n' "$(date -Is 2>/dev/null || date +%Y-%m-%dT%H:%M:%S)" "$*" >>"$LOG"; if [ -t 1 ] || [ "$DRY_RUN" = "1" ]; then printf '%s\n' "$*"; fi; return 0; }
 
@@ -64,7 +74,11 @@ fx_stale_variants() {
 }
 # fx-variants end
 
-avail_kb() { df -Pk / | awk 'NR==2 {print $4}'; }
+avail_kb() {
+  local p="/"
+  [ -d "$WORKTREE_ROOT" ] && p="$WORKTREE_ROOT"
+  df -Pk "$p" 2>/dev/null | awk 'NR==2 {print $4}'
+}
 before=$(avail_kb)
 
 stat_uid() {
@@ -532,35 +546,150 @@ prune_profile() {
   fi
 
   local total_cnt=${#cands[@]}
+  local dry_reclaimed_kb=0
   if [ "$total_cnt" -eq 0 ]; then
     log "clean: $dbg (0 stale entries)"
-    return 0
+  else
+    refresh_lsof
+    st=$(target_usage_status "$t")
+    if [ "$?" -ne 0 ]; then
+      kept_busy=$((kept_busy + 1))
+      log "keep ($st): $dbg ($total_cnt candidates skipped)"
+      return 0
+    fi
+
+    local cand_bytes=0
+    cand_bytes=$(printf '%s\0' "${cands[@]}" ${fp_cands[@]+"${fp_cands[@]}"} | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{printf "%d", s*1024}' || echo 0)
+
+    if [ "$DRY_RUN" = 1 ]; then
+      log "would prune [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+      dry_reclaimed_kb=$((cand_bytes / 1024))
+    else
+      # Fingerprints first: a unit without one is rebuilt, a fingerprint without its unit is not.
+      local err=""
+      if [ "${#fp_cands[@]}" -gt 0 ] && ! err=$(printf '%s\0' "${fp_cands[@]}" | xargs -0 rm -rf -- 2>&1); then
+        log "rm failed, nothing else pruned [$dbg]: $err"
+        return 0
+      fi
+      err=$(printf '%s\0' "${cands[@]}" | xargs -0 rm -rf -- 2>&1) || log "rm failed [$dbg]: $err"
+      log "pruned [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+    fi
+    removed=$((removed + total_cnt))
   fi
 
+  local skip_set=""
+  if [ "$DRY_RUN" = 1 ] && [ "$total_cnt" -gt 0 ]; then
+    skip_set=$'\n'$(printf '%s\n' "${cands[@]}")$'\n'
+  fi
+  prune_profile_lru "$t" "$dbg" "$dry_reclaimed_kb" "$skip_set"
+}
+
+# Budget / low-disk LRU eviction for Cargo's build-dir layout (<pkg>/<16-hex>) and deps/.
+# Runs while the caller holds .cargo-lock and re-checks target_usage_status right before delete.
+# Never touches legacy build/<pkg>-<16-hex> (which relies on external .fingerprint entries) or
+# incremental/ (already bounded by fx_stale_variants).
+prune_profile_lru() {
+  local t="$1" dbg="$2" dry_adj_kb="${3:-0}" skip_set="${4:-}"
+  local free_kb target_kb need_target=0 need_disk=0 need_kb=0 goal_kb
+
+  free_kb=$(df -Pk "$dbg" 2>/dev/null | awk 'NR==2 {print $4}')
+  [ -n "$free_kb" ] || free_kb=0
+  free_kb=$((free_kb + dry_adj_kb))
+
+  target_kb=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
+  [ -n "$target_kb" ] || target_kb=0
+  if [ "$target_kb" -gt "$dry_adj_kb" ]; then
+    target_kb=$((target_kb - dry_adj_kb))
+  else
+    target_kb=0
+  fi
+
+  if [ "$TARGET_MAX_KB" -gt 0 ] && [ "$target_kb" -gt "$TARGET_MAX_KB" ]; then
+    need_target=$((target_kb - TARGET_MAX_KB))
+  fi
+  if [ "$LOW_DISK_KB" -gt 0 ] && [ "$free_kb" -lt "$LOW_DISK_KB" ]; then
+    goal_kb="$TARGET_FREE_KB"
+    [ "$goal_kb" -ge "$LOW_DISK_KB" ] || goal_kb="$LOW_DISK_KB"
+    need_disk=$((goal_kb - free_kb))
+  fi
+  need_kb=$need_target
+  [ "$need_disk" -gt "$need_kb" ] && need_kb=$need_disk
+  [ "$need_kb" -gt 0 ] || return 0
+
+  local -a ordered=()
+  local line path
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    path="${line#* }"
+    [ -e "$path" ] || continue
+    if [ -n "$skip_set" ] && [[ "$skip_set" == *$'\n'"$path"$'\n'* ]]; then
+      continue
+    fi
+    ordered+=("$path")
+  done < <(
+    {
+      if [ -d "$dbg/build" ]; then
+        if find "$dbg/build" -maxdepth 0 -printf '' >/dev/null 2>&1; then
+          find "$dbg/build" -mindepth 2 -maxdepth 2 -type d \
+            -name '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' \
+            -printf '%T@ %p\n' 2>/dev/null
+        else
+          while IFS= read -r h; do
+            [ -n "$h" ] && printf '%s %s\n' "$(stat_mtime "$h")" "$h"
+          done < <(find "$dbg/build" -mindepth 2 -maxdepth 2 -type d \
+            -name '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' \
+            -print 2>/dev/null)
+        fi
+      fi
+      if [ -d "$dbg/deps" ]; then
+        if find "$dbg/deps" -maxdepth 0 -printf '' >/dev/null 2>&1; then
+          find "$dbg/deps" -mindepth 1 -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null
+        else
+          while IFS= read -r f; do
+            [ -n "$f" ] && printf '%s %s\n' "$(stat_mtime "$f")" "$f"
+          done < <(find "$dbg/deps" -mindepth 1 -maxdepth 1 -type f -print 2>/dev/null)
+        fi
+      fi
+    } | sort -k1,1n
+  )
+
+  [ "${#ordered[@]}" -gt 0 ] || return 0
+
+  local -a lru_cands=()
+  local reclaimed_kb=0 idx=0 total_ord=${#ordered[@]} chunk_end kb du_path
+  while [ "$idx" -lt "$total_ord" ] && [ "$reclaimed_kb" -lt "$need_kb" ]; do
+    chunk_end=$((idx + 64))
+    local -a chunk=("${ordered[@]:$idx:64}")
+    idx=$chunk_end
+    while IFS=$'\t' read -r kb du_path; do
+      [ -n "$du_path" ] || continue
+      case "$kb" in ''|*[!0-9]*) continue ;; esac
+      lru_cands+=("$du_path")
+      reclaimed_kb=$((reclaimed_kb + kb))
+      [ "$reclaimed_kb" -ge "$need_kb" ] && break
+    done < <(du -sk -- "${chunk[@]}" 2>/dev/null)
+  done
+
+  [ "${#lru_cands[@]}" -gt 0 ] || return 0
+
   refresh_lsof
+  local st=""
   st=$(target_usage_status "$t")
   if [ "$?" -ne 0 ]; then
     kept_busy=$((kept_busy + 1))
-    log "keep ($st): $dbg ($total_cnt candidates skipped)"
+    log "keep ($st): $dbg (${#lru_cands[@]} lru candidates skipped)"
     return 0
   fi
 
-  local cand_bytes=0
-  cand_bytes=$(printf '%s\0' "${cands[@]}" ${fp_cands[@]+"${fp_cands[@]}"} | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{printf "%d", s*1024}' || echo 0)
-
+  local lru_bytes=$((reclaimed_kb * 1024))
   if [ "$DRY_RUN" = 1 ]; then
-    log "would prune [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+    log "would prune-lru [$dbg]: count=${#lru_cands[@]} bytes=$lru_bytes (need_kb=$need_kb target_kb=$target_kb free_kb=$free_kb)"
   else
-    # Fingerprints first: a unit without one is rebuilt, a fingerprint without its unit is not.
     local err=""
-    if [ "${#fp_cands[@]}" -gt 0 ] && ! err=$(printf '%s\0' "${fp_cands[@]}" | xargs -0 rm -rf -- 2>&1); then
-      log "rm failed, nothing else pruned [$dbg]: $err"
-      return 0
-    fi
-    err=$(printf '%s\0' "${cands[@]}" | xargs -0 rm -rf -- 2>&1) || log "rm failed [$dbg]: $err"
-    log "pruned [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+    err=$(printf '%s\0' "${lru_cands[@]}" | xargs -0 rm -rf -- 2>&1) || log "rm failed [lru:$dbg]: $err"
+    log "pruned-lru [$dbg]: count=${#lru_cands[@]} bytes=$lru_bytes (need_kb=$need_kb target_kb=$target_kb free_kb=$free_kb)"
   fi
-  removed=$((removed + total_cnt))
+  removed=$((removed + ${#lru_cands[@]}))
 }
 
 for t in ${PERSISTENT_TARGETS[@]+"${PERSISTENT_TARGETS[@]}"}; do
@@ -603,11 +732,12 @@ done
 #    and log one summary line instead of per-entry output.
 snapshot_tmp_used_paths() {
   local out_file="$1"
+  local scan_dir="${2:-$TMP_DIR}"
   local self_pid="$$"
   : > "$out_file"
 
   if [ -s "$LSOF_SNAP" ]; then
-    awk -v td="$TMP_DIR" 'index($0, td "/") == 1 {print $0}' "$LSOF_SNAP" >> "$out_file"
+    awk -v td="$scan_dir" 'index($0, td "/") == 1 {print $0}' "$LSOF_SNAP" >> "$out_file"
   fi
   [ -d "$PROC_DIR" ] || return 0
 
@@ -673,7 +803,7 @@ snapshot_tmp_used_paths() {
       continue
     fi
     case "$cmdline" in
-      *"$TMP_DIR/"*) printf '%s\n' "$cmdline" >> "$out_file" ;;
+      *"$scan_dir/"*) printf '%s\n' "$cmdline" >> "$out_file" ;;
     esac
 
     exe_target=""
@@ -696,7 +826,7 @@ snapshot_tmp_used_paths() {
           continue
         }
         case "$link_target" in
-          "$TMP_DIR"/*) printf '%s\n' "${link_target% (deleted)}" >> "$out_file" ;;
+          "$scan_dir"/*) printf '%s\n' "${link_target% (deleted)}" >> "$out_file" ;;
         esac
       elif [ -e "$p/$link_name" ] && [ ! -r "$p/$link_name" ]; then
         if could_foreign_use "$cmdline" "$comm" ""; then
@@ -721,7 +851,7 @@ snapshot_tmp_used_paths() {
           env_text=""
         }
         case "$env_text" in
-          *"$TMP_DIR/"*) printf '%s\n' "$env_text" | awk -v td="$TMP_DIR" 'index($0, td "/") > 0 {print $0}' >> "$out_file" ;;
+          *"$scan_dir/"*) printf '%s\n' "$env_text" | awk -v td="$scan_dir" 'index($0, td "/") > 0 {print $0}' >> "$out_file" ;;
         esac
       fi
     fi
@@ -745,7 +875,7 @@ snapshot_tmp_used_paths() {
               continue
             }
             case "$fd_t" in
-              "$TMP_DIR"/*) printf '%s\n' "${fd_t% (deleted)}" >> "$out_file" ;;
+              "$scan_dir"/*) printf '%s\n' "${fd_t% (deleted)}" >> "$out_file" ;;
             esac
           elif [ ! -r "$fd_e" ]; then
             if could_foreign_use "$cmdline" "$comm" ""; then
@@ -861,6 +991,54 @@ if [ -s "$tmp_cands_file" ]; then
     tmp_total=$(wc -l < "$tmp_cands_file" | tr -d ' ')
     kept_busy=$((kept_busy + tmp_total))
     log "keep ($tmp_st) [tmp]: count=$tmp_total"
+  fi
+fi
+
+# c2) stale per-run TMPDIR scratch under ~/.cache/fx-tmp (excluding sccache sockets/state).
+if [ -n "$FX_TMP_DIR" ] && [ -d "$FX_TMP_DIR" ]; then
+  : > "$tmp_cands_file"
+  while read -r p; do
+    [ -n "$p" ] || continue
+    [ -d "$p" ] && recent "$p" -mmin "-$TMP_MIN" && continue
+    printf '%s\n' "$p" >> "$tmp_cands_file"
+  done < <(find "$FX_TMP_DIR" -mindepth 1 -maxdepth 1 ! -name 'fx-sccache-*' -mmin "+$TMP_MIN" -print 2>/dev/null)
+
+  if [ -s "$tmp_cands_file" ]; then
+    if tmp_st=$(snapshot_tmp_used_paths "$tmp_snap_file" "$FX_TMP_DIR"); then
+      tmp_busy_1=$(filter_tmp_candidates_against_snapshot "$tmp_cands_file" "$tmp_snap_file" "$tmp_idle_file")
+      kept_busy=$((kept_busy + ${tmp_busy_1:-0}))
+      if [ -s "$tmp_idle_file" ]; then
+        refresh_lsof
+        if tmp_st2=$(snapshot_tmp_used_paths "$tmp_snap_file" "$FX_TMP_DIR"); then
+          tmp_busy_2=$(filter_tmp_candidates_against_snapshot "$tmp_idle_file" "$tmp_snap_file" "$tmp_final_file")
+          kept_busy=$((kept_busy + ${tmp_busy_2:-0}))
+          if [ -s "$tmp_final_file" ]; then
+            declare -a fx_tmp_arr=()
+            while IFS= read -r _tf_line; do
+              [ -n "$_tf_line" ] && fx_tmp_arr+=("$_tf_line")
+            done < "$tmp_final_file"
+            tmp_count=${#fx_tmp_arr[@]}
+            tmp_bytes=$(printf '%s\0' "${fx_tmp_arr[@]}" | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{printf "%d", s*1024}')
+            tmp_bytes=${tmp_bytes:-0}
+            if [ "$DRY_RUN" = 1 ]; then
+              log "would remove [fx-tmp]: count=$tmp_count bytes=$tmp_bytes kept_busy=$((${tmp_busy_1:-0} + ${tmp_busy_2:-0}))"
+            else
+              tmp_err=$(printf '%s\0' "${fx_tmp_arr[@]}" | xargs -0 rm -rf -- 2>&1) || log "rm failed [fx-tmp]: $tmp_err"
+              removed=$((removed + tmp_count))
+              log "removed [fx-tmp]: count=$tmp_count bytes=$tmp_bytes kept_busy=$((${tmp_busy_1:-0} + ${tmp_busy_2:-0}))"
+            fi
+          fi
+        else
+          tmp_total=$(wc -l < "$tmp_idle_file" | tr -d ' ')
+          kept_busy=$((kept_busy + tmp_total))
+          log "keep ($tmp_st2) [fx-tmp]: count=$tmp_total"
+        fi
+      fi
+    else
+      tmp_total=$(wc -l < "$tmp_cands_file" | tr -d ' ')
+      kept_busy=$((kept_busy + tmp_total))
+      log "keep ($tmp_st) [fx-tmp]: count=$tmp_total"
+    fi
   fi
 fi
 

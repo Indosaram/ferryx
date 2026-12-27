@@ -17,9 +17,6 @@ use super::panel_contract::{
 };
 use crate::supervisor::session_tools::FleetSource;
 
-#[cfg(test)]
-mod tests;
-
 /// Incident-key prefix of a legacy goal-loop pass that an earlier version deferred until the
 /// supervisor's own usage limit reset. The legacy goal loop is gone, so nothing retries such a
 /// lane: a row still live from before is closed when the scheduler restores its rows.
@@ -57,6 +54,10 @@ pub trait PauseGate: Send + Sync {
     async fn observe_held(&self, _session: &FleetSession) -> bool {
         false
     }
+    /// Whether `session` is the pane of an open lane, so that somebody waits for its work.
+    async fn overseen(&self, _session: &SessionRef) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -77,6 +78,14 @@ impl PauseGate for DecisionGate {
         super::hold::observe(self.pool(), session)
             .await
             .unwrap_or(false)
+    }
+    async fn overseen(&self, session: &SessionRef) -> bool {
+        super::hold::session_overseen(self.pool(), session)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, %session, "the lane of a failed session was not read");
+                false
+            })
     }
 }
 

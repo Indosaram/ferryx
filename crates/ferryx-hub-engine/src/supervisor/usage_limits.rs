@@ -124,12 +124,13 @@ async fn used_by_command(pool: &SqlitePool, root: &str) -> Result<i64> {
     .await?)
 }
 
+/// Why nothing may start while the owner's "stop everything" stands.
+pub const STOPPED: &str = "everything is stopped until the owner says resume";
+
 /// Why no new run may start for `goal_id` now, or `None` when one may.
 pub async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String>> {
     if super::owner_commands::is_stopped(pool).await? {
-        return Ok(Some(
-            "everything is stopped until the owner says resume".to_owned(),
-        ));
+        return Ok(Some(STOPPED.to_owned()));
     }
     if let Some(max) = limit(pool, Scope::Day).await? {
         let used = used_today(pool, Utc::now()).await?;

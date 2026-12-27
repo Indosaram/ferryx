@@ -1,7 +1,7 @@
 // One owner command split into parts, and what bounds it: the harnesses the hub reports, the
 // core choice, run limits, autonomy rules, usage limits and Stop everything / Resume. Shared by
 // the desktop workspace and the phone. Every harness name comes from the hub.
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/cn";
 import {
@@ -16,6 +16,9 @@ import {
   type UnifiedSupervisorClient,
 } from "../../lib/unifiedSupervisor";
 import type { HubMessenger } from "../../lib/supervisorModel";
+import { Backlog } from "./BacklogSection";
+import { Deliveries, DeliveryModes } from "./DeliveriesSection";
+import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
 
 export const ORCHESTRATION_COPY = {
   title: "Agents and parts",
@@ -25,6 +28,7 @@ export const ORCHESTRATION_COPY = {
   stop: "Stop everything",
   resume: "Resume",
   stopped: "Everything is stopped. Nothing starts until you resume.",
+  elsewhere: "A computer that cannot be reached now may still run these scheduled jobs until it connects again:",
   harnesses: "Harnesses",
   noHarnesses: "The hub reports no harnesses.",
   core: "Core",
@@ -54,14 +58,28 @@ const RULE_LABELS: Record<string, string> = {
   spend: "Spend money",
 };
 
-const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
-const HEADING = "text-xs font-medium uppercase tracking-wide text-muted-foreground";
-
 function words(value: string): string {
   return value.replace(/_/g, " ");
 }
 
-type Save = (operation: OrchestrationOp) => void;
+function refusalPlace(operation: OrchestrationOp): Omit<Refusal, "message"> | null {
+  switch (operation.op) {
+    case "setBacklogPriority":
+    case "cancelBacklogItem":
+    case "answerBacklogItem":
+      return { section: "backlog", id: operation.itemId };
+    case "setBacklogPaused":
+    case "setBacklogLimit":
+      return { section: "backlog", id: null };
+    case "answerDelivery":
+    case "retryDelivery":
+      return { section: "deliveries", id: operation.goalId };
+    case "setDelivery":
+      return { section: "modes", id: operation.projectId };
+    default:
+      return null;
+  }
+}
 
 export function OrchestrationPanel({
   client,
@@ -83,6 +101,7 @@ export function OrchestrationPanel({
   const [pending, setPending] = useState(false);
   // Kept until the next change, so the refetch that follows a stop does not hide it.
   const [unstopped, setUnstopped] = useState("");
+  const [refusal, setRefusal] = useState<Refusal | null>(null);
   // The phone rebuilds its client on each render; a ref keeps that from refetching forever.
   const clientRef = useRef(client);
   clientRef.current = client;
@@ -92,12 +111,22 @@ export function OrchestrationPanel({
     async (operation: OrchestrationOp) => {
       const sequence = ++latest.current;
       const writes = operation.op !== "view";
-      if (writes) setPending(true);
+      if (writes) {
+        setPending(true);
+        setRefusal(null);
+      }
       const result = await clientRef.current.request(orchestrationEnvelope(surface, operation));
       if (writes) setPending(false);
       // A write's answer is never dropped: its refusal has no later fetch to report it.
       if (!writes && sequence !== latest.current) return;
       if (result.kind === "error") {
+        const place = refusalPlace(operation);
+        if (place) {
+          setRefusal({ ...place, message: result.message });
+          // The refusal may be that the item moved on: show it as it is now.
+          void call({ op: "view" });
+          return;
+        }
         setError(!writes && result.message.startsWith("unknown action") ? ORCHESTRATION_COPY.unsupported : result.message);
         return;
       }
@@ -141,6 +170,9 @@ export function OrchestrationPanel({
           </button>
         </div>
       ) : null}
+      {view?.stoppedAt && view.jobsElsewhere.length > 0 ? (
+        <p className="break-words text-status-warning">{`${ORCHESTRATION_COPY.elsewhere} ${view.jobsElsewhere.join(", ")}`}</p>
+      ) : null}
       {unstopped ? <p role="alert" className="break-words text-status-warning">{`Some runs could not be stopped: ${unstopped}`}</p> : null}
       {error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-status-warning">
@@ -176,6 +208,31 @@ export function OrchestrationPanel({
               ))}
             </ul>
           )}
+          {view.deliveries ? (
+            <Deliveries
+              deliveries={view.deliveries}
+              projects={view.projects}
+              refusal={refusal?.section === "deliveries" ? refusal : null}
+              save={save}
+              pending={pending}
+              button={button}
+              touch={touch}
+            />
+          ) : null}
+          {view.backlog ? (
+            <Backlog backlog={view.backlog} refusal={refusal?.section === "backlog" ? refusal : null} save={save} pending={pending} control={control} button={button} />
+          ) : null}
+          {view.deliveryModes ? (
+            <DeliveryModes
+              modes={view.deliveryModes}
+              projects={view.projects}
+              refusal={refusal?.section === "modes" ? refusal : null}
+              save={save}
+              pending={pending}
+              control={control}
+              touch={touch}
+            />
+          ) : null}
           <Disclosure title={ORCHESTRATION_COPY.harnesses} touch={touch}>
             <Harnesses view={view} save={save} pending={pending} control={control} button={button} />
           </Disclosure>
@@ -261,15 +318,6 @@ function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: 
       {goal.waitingOn.length > 0 ? <p className="text-muted-foreground">{`Waiting for ${goal.waitingOn.join(", ")}`}</p> : null}
       {goal.reason ? <p className={cn("break-words", goal.run?.state === "failed" ? "text-status-warning" : "text-muted-foreground")}>{goal.reason}</p> : null}
     </div>
-  );
-}
-
-function Disclosure({ title, touch, children }: { title: string; touch: boolean; children: ReactNode }) {
-  return (
-    <details className="rounded-xl border border-border bg-card px-3">
-      <summary className={cn("cursor-pointer font-semibold text-foreground", FOCUS, touch ? "py-3" : "py-2")}>{title}</summary>
-      <div className="flex flex-col gap-2 pb-3">{children}</div>
-    </details>
   );
 }
 
@@ -432,52 +480,6 @@ function TextSetting({
         <input className={cn(control, "min-w-0 max-w-full")} placeholder={placeholder} value={draft} onChange={(event) => setDraft(event.target.value)} />
       </label>
       <button type="submit" aria-label={`Save ${label}`} disabled={disabled || next === value} className={button}>
-        Save
-      </button>
-    </form>
-  );
-}
-
-/** A positive whole number, or empty for no limit. Saved on submit. */
-function NumberSetting({
-  label,
-  value,
-  disabled,
-  control,
-  button,
-  onSave,
-}: {
-  label: string;
-  value: number | null;
-  disabled: boolean;
-  control: string;
-  button: string;
-  onSave: (value: number | null) => void;
-}) {
-  const [draft, setDraft] = useState(value === null ? "" : String(value));
-  useEffect(() => setDraft(value === null ? "" : String(value)), [value]);
-  const next = draft.trim() === "" ? null : Number(draft);
-  const valid = next === null || (Number.isSafeInteger(next) && next > 0);
-  return (
-    <form
-      className="flex flex-wrap items-center gap-2 text-foreground"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (valid) onSave(next);
-      }}
-    >
-      <label className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
-        <span className="break-words">{label}</span>
-        <input
-          className={cn(control, "w-28")}
-          inputMode="numeric"
-          placeholder="No limit"
-          aria-invalid={!valid}
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-        />
-      </label>
-      <button type="submit" aria-label={`Save ${label}`} disabled={disabled || !valid || next === value} className={button}>
         Save
       </button>
     </form>

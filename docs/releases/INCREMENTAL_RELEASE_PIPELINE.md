@@ -32,7 +32,7 @@
 ### Tier 2: Persistent Workspace & Target Directories
 - Rather than destroying release checkouts, each remote builder now has a dedicated, persistent `ferryx-release` directory.
 - `git fetch origin --tags && git checkout -f <tag>` updates the source code while preserving:
-  - `src-tauri/target/` (Cargo fingerprints, `.rlib` dependencies, Zig Ghostty build artifacts)
+  - `target/` (Cargo fingerprints, `.rlib` dependencies, Zig Ghostty build artifacts)
   - `ui/node_modules/` (Bun skips reinstall if `bun.lock` is unchanged)
 - When `target/` is preserved, Cargo skips checking/compiling unchanged crates in 0.01 seconds without even invoking rustc.
 

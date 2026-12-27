@@ -27,9 +27,13 @@ use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::time::{sleep_until, Instant};
 
+use super::transcript::HOLDING_PREFIX;
+
 mod lifecycle;
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle::run_again;
+pub use lifecycle::show_reopened;
+pub(super) use lifecycle::started_line;
 pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
 
 const HOLDING_AFTER_SECS: i64 = 60;
@@ -303,6 +307,11 @@ pub struct OwnerRequest<'a> {
     pub resume: Option<&'a Resume>,
 }
 
+/// What an owner request keeps of the message `text` (`request_text`).
+pub fn kept_text(text: &str) -> String {
+    text.trim().chars().take(REQUEST_TEXT_CHARS).collect()
+}
+
 /// [`open_obligation`] that also keeps the owner's words: the language the holding lines use
 /// and the first 500 characters the continuation notice quotes.
 pub async fn open_owner_request(
@@ -318,12 +327,7 @@ pub async fn open_owner_request(
         request.thread_id,
     )
     .await?;
-    let text: String = request
-        .text
-        .trim()
-        .chars()
-        .take(REQUEST_TEXT_CHARS)
-        .collect();
+    let text = kept_text(request.text);
     let resume = request
         .resume
         .map(serde_json::to_string)
@@ -458,6 +462,10 @@ pub async fn related_goal(
     let Some((title, run_state, detail, goal_id)) = row else {
         return Ok(None);
     };
+    let failed = <crate::supervisor::RunState as std::str::FromStr>::from_str(&run_state)
+        .is_ok_and(|state| {
+            crate::supervisor::run_queue::run_failed_for_good(state, detail.as_deref())
+        });
     let hold = match detail.filter(|_| run_state == "degraded") {
         Some(detail) => crate::supervisor::current_launch_hold(pool, &goal_id, &detail)
             .await
@@ -466,7 +474,12 @@ pub async fn related_goal(
     };
     Ok(Some(GoalProgress {
         title: title.unwrap_or_default(),
-        run_state,
+        // A run that failed for good asked nothing: it reads as a problem, not a confirmation.
+        run_state: if failed {
+            "degraded".to_owned()
+        } else {
+            run_state
+        },
         hold,
     }))
 }
@@ -690,7 +703,7 @@ impl ObligationNotifier for AppTranscriptNotifier {
         }
         sqlx::query("INSERT INTO supervisor_app_transcript(role, text, evidence_json, request_id, created_at) VALUES('supervisor', ?, '[]', ?, ?)")
             .bind(text)
-            .bind(format!("holding:{}:{}:{}:{}", ob.adapter, ob.source_message_id, ob.reminded_count + 1, Utc::now().timestamp_millis()))
+            .bind(format!("{HOLDING_PREFIX}{}:{}:{}:{}", ob.adapter, ob.source_message_id, ob.reminded_count + 1, Utc::now().timestamp_millis()))
             .bind(Utc::now().timestamp_millis())
             .execute(&self.0)
             .await?;
@@ -724,7 +737,9 @@ impl ObligationNotifier for OwnerChatNotifier {
                     return Ok(false);
                 };
                 let mut conn = self.0.acquire().await?;
-                let id = crate::chat::reply::enqueue(&mut conn, &session, text, true).await?;
+                let asks = crate::chat::posts::STATUS_LINE;
+                let id = crate::chat::reply::enqueue_showing(&mut conn, &session, text, true, asks)
+                    .await?;
                 drop(conn);
                 if crate::chat::reply::post_queued(&self.0, id, &session)
                     .await

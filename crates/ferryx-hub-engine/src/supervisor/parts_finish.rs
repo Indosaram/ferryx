@@ -2,14 +2,15 @@
 //! each commit on their own lane branch. Once all of them completed, [`integrate`] merges those
 //! branches into the parent's own worktree in dependency order; a conflict is left in the tree
 //! for the parent's integration run. Nothing is pushed, and the project's main branch moves only
-//! after completion when the owner's rules allow merging ([`merge_when_allowed`]). The parent is then graded and settled like any goal, so the hub itself re-runs
+//! after completion. The parent is then graded and settled like any goal, so the hub itself re-runs
 //! every parent check, and [`Finisher::review`] additionally has an agent that did not write the
 //! change read it against the owner's words before a done claim opens. [`completion_block`] is
 //! the last gate, asked when the claim closes.
 //!
 //! A review run is a `supervisor_goal_runs` row of the parent whose run id is
 //! `review:<goal>:r<revision>:<head>:<attempt>`, so a verdict belongs to one commit and one
-//! revision and survives a restart.
+//! revision and survives a restart. From its second round on, a delivery review is
+//! `review:<goal>:r<revision>.<round>:<head>:<attempt>`.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,12 +19,11 @@ use std::time::Duration;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::plan_parts::{parts_of, PartStatus};
-use super::run_queue::cannot_work;
+use super::run_queue::{cannot_work, RUN_HELD};
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
-use crate::lanes::worktree::{git, git_raw};
+use crate::lanes::worktree::{git, git_raw, is_agent_cache};
 use crate::storage::now_rfc3339;
 
 /// Opens the correction sent to a parent after a review found defects; its presence in a
@@ -36,6 +36,9 @@ const REVIEW_DEADLINE: Duration = Duration::from_secs(30 * 60);
 const REVIEW_ATTEMPTS: usize = 3;
 /// Stored failure prefix of a review that answered with defects.
 const DEFECTS: &str = "defects:";
+/// Stored failure prefix of a review that a used-up plan ended. It says nothing of the harness or
+/// its answer, so it uses up no attempt: the harness is fenced and may review once it is not.
+const LIMITED: &str = "limited: ";
 
 /// The line a parent's report carries about its parts; `None` for a goal that was not split.
 pub async fn parts_summary(
@@ -63,19 +66,14 @@ pub async fn parts_summary(
         }
     };
     let (finished, unfinished) = (list(finished), list(unfinished));
-    let mut summary = crate::locale::text(
+    Ok(Some(crate::locale::text(
         &format!("끝난 작업: {finished}\n끝나지 않은 작업: {unfinished}"),
         &format!("Parts finished: {finished}\nParts not finished: {unfinished}"),
-    );
-    if let Some(line) = main_branch_line(pool, goal_id).await? {
-        summary.push('\n');
-        summary.push_str(&line);
-    }
-    Ok(Some(summary))
+    )))
 }
 
 /// The parent's lane branch and the repository it belongs to, once it has its own worktree.
-async fn parent_branch(
+pub(super) async fn parent_branch(
     pool: &SqlitePool,
     goal_id: &str,
 ) -> Result<Option<(PathBuf, String)>, SupervisorError> {
@@ -127,62 +125,6 @@ pub async fn committed_files(
     }
 }
 
-/// Where a completed parent's change is: in the main checkout or only on its branch.
-async fn main_branch_line(
-    pool: &SqlitePool,
-    goal_id: &str,
-) -> Result<Option<String>, SupervisorError> {
-    let completed = super::goal_of(pool, goal_id)
-        .await?
-        .is_some_and(|goal| goal.run_state == RunState::Completed);
-    let Some((repo, branch)) = parent_branch(pool, goal_id).await?.filter(|_| completed) else {
-        return Ok(None);
-    };
-    Ok(Some(if contains(&repo, &branch).await? {
-        crate::locale::text(
-            &format!("기본 브랜치: {branch}의 변경을 합쳤습니다"),
-            &format!("Main branch: the change from {branch} is merged"),
-        )
-    } else {
-        crate::locale::text(
-            &format!("기본 브랜치: 아직 합치지 않았고, 변경은 {branch} 브랜치에 있습니다"),
-            &format!("Main branch: not merged; the change is on branch {branch}"),
-        )
-    }))
-}
-
-/// Fast-forwards the project's main branch to a completed parent's branch when the owner's rules
-/// allow merging. It moves only a clean main checkout that is on `main` or `master`; anything
-/// else leaves the change on its branch, which the report says.
-pub async fn merge_when_allowed(pool: &SqlitePool, goal_id: &str) -> Result<(), SupervisorError> {
-    let Some(goal) = super::goal_of(pool, goal_id).await? else {
-        return Ok(());
-    };
-    if parts_of(pool, goal_id).await?.is_empty()
-        || autonomy_rules::decide(pool, &goal.project_id, Action::Merge)
-            .await
-            .map_err(storage)?
-            != Decision::Allow
-    {
-        return Ok(());
-    }
-    let Some((repo, branch)) = parent_branch(pool, goal_id).await? else {
-        return Ok(());
-    };
-    let current = git(&repo, &["branch", "--show-current"])
-        .await
-        .map_err(storage)?;
-    let dirty = git(&repo, &["status", "--porcelain", "--untracked-files=no"])
-        .await
-        .map_err(storage)?;
-    if matches!(current.as_str(), "main" | "master") && dirty.is_empty() {
-        git(&repo, &["merge", "--ff-only", &branch])
-            .await
-            .map_err(storage)?;
-    }
-    Ok(())
-}
-
 /// Where a parent stands before it is graded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Integration {
@@ -197,8 +139,8 @@ pub enum Integration {
     Ready { brief: String, merged: bool },
 }
 
-/// The parent's own worktree: its path and the commit it started from.
-async fn parent_tree(
+/// The goal's own worktree on this machine: its path and the commit it started from.
+pub(super) async fn parent_tree(
     pool: &SqlitePool,
     lane_key: &str,
 ) -> Result<Option<(PathBuf, Option<String>)>, SupervisorError> {
@@ -417,12 +359,93 @@ async fn head_of(tree: &Path) -> Result<String, SupervisorError> {
     git(tree, &["rev-parse", "HEAD"]).await.map_err(storage)
 }
 
-fn review_prefix(goal: &SupervisorGoal, head: &str) -> String {
-    format!("review:{}:r{}:{head}:", goal.goal_id, goal.revision)
+/// Whether `goal` needs an independent commit-bound review before completion: true for a split
+/// goal, and for an unsplit non-part goal whose own local worktree has commits after
+/// `start_commit` (or has no `start_commit`). Always false for a part of a split goal, since the
+/// parent's combined review covers it.
+pub async fn reviewable(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool, SupervisorError> {
+    if super::plan_parts::parent_of(pool, &goal.goal_id)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if !parts_of(pool, &goal.goal_id).await?.is_empty() {
+        return Ok(true);
+    }
+    let Some((tree, start)) = parent_tree(pool, &goal.lane_key).await? else {
+        return Ok(false);
+    };
+    let Some(start) = start else {
+        return Ok(true);
+    };
+    let range = format!("{start}..HEAD");
+    let count: u64 = git(&tree, &["rev-list", "--count", &range])
+        .await
+        .map_err(storage)?
+        .trim()
+        .parse()
+        .map_err(storage)?;
+    Ok(count > 0)
 }
 
-/// Why the split goal `goal_id` may not be completed now, or `None`. A goal that was not split
-/// is never blocked here.
+/// The uncommitted entries of the goal's own local worktree, untracked files that are not
+/// ignored included: checks would pass on them although the commit does not hold them. The
+/// agent program's own caches are not the work and are left out.
+pub(super) async fn uncommitted_files(
+    pool: &SqlitePool,
+    lane_key: &str,
+) -> Result<Vec<String>, SupervisorError> {
+    let Some((tree, _)) = parent_tree(pool, lane_key).await? else {
+        return Ok(Vec::new());
+    };
+    let dirty = git(&tree, &["status", "--porcelain", "--untracked-files=all"])
+        .await
+        .map_err(storage)?;
+    Ok(dirty
+        .lines()
+        .filter(|line| !is_agent_cache(line))
+        .map(|line| line.trim().to_owned())
+        .collect())
+}
+
+/// At most twenty of `files` by name, and how many more there are.
+pub(super) fn named_files(files: &[String]) -> String {
+    const NAMED: usize = 20;
+    let names = files[..files.len().min(NAMED)].join(", ");
+    match files.len().saturating_sub(NAMED) {
+        0 => names,
+        more => format!("{names} and {more} more"),
+    }
+}
+
+fn review_prefix(goal: &SupervisorGoal, head: &str, round: i64) -> String {
+    let round = if round > 1 {
+        format!(".{round}")
+    } else {
+        String::new()
+    };
+    format!("review:{}:r{}{round}:{head}:", goal.goal_id, goal.revision)
+}
+
+/// Whether a review of exactly `head` passed in `round`.
+pub(super) async fn passed_review(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+    head: &str,
+    round: i64,
+) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
+          WHERE goal_id = ? AND state = 'succeeded' AND instr(run_id, ?) = 1)",
+    )
+    .bind(&goal.goal_id)
+    .bind(review_prefix(goal, head, round))
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Why the reviewable goal `goal_id` may not be completed now, or `None`.
 pub async fn completion_block(
     pool: &SqlitePool,
     goal_id: &str,
@@ -430,37 +453,35 @@ pub async fn completion_block(
     let Some(goal) = super::goal_of(pool, goal_id).await? else {
         return Ok(None);
     };
-    let parts = parts_of(pool, goal_id).await?;
-    if parts.is_empty() {
+    if !reviewable(pool, &goal).await? {
         return Ok(None);
     }
-    if parts
-        .iter()
-        .any(|part| part.run_state != RunState::Completed)
-    {
-        return Ok(Some("not every part is completed".into()));
-    }
-    let Some((tree, _)) = parent_tree(pool, &goal.lane_key).await? else {
-        return Ok(Some("the parent has no worktree holding the parts".into()));
-    };
-    let branches = match part_branches(pool, parts).await? {
-        Ok(branches) => branches,
-        Err(why) => return Ok(Some(why)),
-    };
-    for branch in branches {
-        if !contains(&tree, &branch).await? {
-            return Ok(Some(format!("part branch {branch} is not merged")));
+    let parts = parts_of(pool, goal_id).await?;
+    if !parts.is_empty() {
+        if parts
+            .iter()
+            .any(|part| part.run_state != RunState::Completed)
+        {
+            return Ok(Some("not every part is completed".into()));
+        }
+        let Some((tree, _)) = parent_tree(pool, &goal.lane_key).await? else {
+            return Ok(Some("the goal has no worktree holding the parts".into()));
+        };
+        let branches = match part_branches(pool, parts).await? {
+            Ok(branches) => branches,
+            Err(why) => return Ok(Some(why)),
+        };
+        for branch in branches {
+            if !contains(&tree, &branch).await? {
+                return Ok(Some(format!("part branch {branch} is not merged")));
+            }
         }
     }
+    let Some((tree, _)) = parent_tree(pool, &goal.lane_key).await? else {
+        return Ok(Some("the goal has no worktree".into()));
+    };
     let head = head_of(&tree).await?;
-    let passed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
-          WHERE goal_id = ? AND state = 'succeeded' AND instr(run_id, ?) = 1)",
-    )
-    .bind(goal_id)
-    .bind(review_prefix(&goal, &head))
-    .fetch_one(pool)
-    .await?;
+    let passed = passed_review(pool, &goal, &head, 1).await?;
     Ok((!passed).then(|| format!("no independent review passed commit {head}")))
 }
 
@@ -538,14 +559,37 @@ impl Finisher {
             .any(|run_id| run_id.starts_with(&prefix))
     }
 
-    /// The review verdict on the parent's current commit, starting a review run when there is
+    /// The review verdict on the goal's current commit, starting a review run when there is
     /// none. The run goes on in the background and pokes the wakes when it ends.
     pub async fn review(&self, goal: &SupervisorGoal) -> Result<Review, SupervisorError> {
+        self.review_round(goal, None, 1, "").await
+    }
+
+    /// [`Self::review`] for delivery round `round`, of the change `target...head`, so commits
+    /// the target already holds are not judged as this goal's. `delivery` says what Ferryx
+    /// itself does to deliver it, which the reviewer must not hold against the worker.
+    pub async fn review_for_delivery(
+        &self,
+        goal: &SupervisorGoal,
+        target: &str,
+        round: i64,
+        delivery: &str,
+    ) -> Result<Review, SupervisorError> {
+        self.review_round(goal, Some(target), round, delivery).await
+    }
+
+    async fn review_round(
+        &self,
+        goal: &SupervisorGoal,
+        target: Option<&str>,
+        round: i64,
+        delivery: &str,
+    ) -> Result<Review, SupervisorError> {
         let Some((tree, base)) = parent_tree(&self.pool, &goal.lane_key).await? else {
-            return Ok(Review::Unavailable("the parent has no worktree".into()));
+            return Ok(Review::Unavailable("the goal has no worktree".into()));
         };
         let head = head_of(&tree).await?;
-        let prefix = review_prefix(goal, &head);
+        let prefix = review_prefix(goal, &head, round);
         let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
             "SELECT run_id, state, failure, harness_id FROM supervisor_goal_runs
               WHERE goal_id = ? AND instr(run_id, ?) = 1 ORDER BY attempt",
@@ -556,6 +600,7 @@ impl Finisher {
         .await?;
         let mut unanswered = Vec::new();
         let mut tried = Vec::new();
+        let mut attempts = 0;
         for (run_id, state, failure, harness) in &rows {
             let failure = failure.as_deref().unwrap_or_default();
             match state.as_str() {
@@ -571,17 +616,20 @@ impl Finisher {
                         let first = self.first_defects(&goal.goal_id).await?;
                         return Ok(Review::Defects { defects, first });
                     }
-                    None => {
-                        tried.push(harness.clone());
-                        unanswered.push(format!("{harness}: {failure}"));
-                    }
+                    None => match failure.strip_prefix(LIMITED) {
+                        Some(limit) => unanswered.push(format!("{harness}: {limit}")),
+                        None => {
+                            // A harness that cannot work here does not use up an attempt.
+                            attempts += usize::from(!cannot_work(failure));
+                            tried.push(harness.clone());
+                            unanswered.push(format!("{harness}: {failure}"));
+                        }
+                    },
                 },
                 _ => {}
             }
         }
-        // A harness that cannot work here does not use up an attempt.
-        let answered_badly = unanswered.iter().filter(|why| !cannot_work(why)).count();
-        if answered_badly >= REVIEW_ATTEMPTS {
+        if attempts >= REVIEW_ATTEMPTS {
             return Ok(Review::Unavailable(unanswered.join("; ")));
         }
         let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
@@ -590,8 +638,8 @@ impl Finisher {
         if stopped {
             return Ok(Review::Pending);
         }
-        let harness = match self.reviewer(&goal.goal_id, &tried).await? {
-            Ok(harness) => harness,
+        let (harness, held) = match self.reviewer(&goal.goal_id, &tried).await? {
+            Ok(chosen) => chosen,
             Err(why) => {
                 unanswered.push(why);
                 return Ok(Review::Unavailable(unanswered.join("; ")));
@@ -607,26 +655,26 @@ impl Finisher {
             .map(|info| info.models)
             .unwrap_or_default();
         let goal_id = Some(goal.goal_id.as_str());
-        let pinned = match crate::spend_guard::hold(&self.pool, &harness, goal_id)
-            .await
-            .map_err(storage)?
-        {
+        let pinned = match held {
             Some(reason) => Err(reason),
             None => crate::spend_guard::model_for(&self.pool, goal_id, &harness, &listed)
                 .await
                 .map_err(storage)?,
         };
-        let model = match pinned {
-            Ok(model) => model,
-            Err(reason) => {
-                crate::spend_guard::tell_held(&self.pool, &harness, goal_id, &reason)
-                    .await
-                    .map_err(storage)?;
-                // Asked again on a later pass, like a stop.
-                return Ok(Review::Pending);
-            }
+        let held = pinned.as_ref().err().map(|why| format!("{RUN_HELD}{why}"));
+        crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, held.as_deref())
+            .await
+            .map_err(storage)?;
+        // A held review is asked for again on a later pass, like a stop.
+        let Ok(model) = pinned else {
+            return Ok(Review::Pending);
         };
-        let prompt = self.prompt(goal, base.as_deref(), &head).await?;
+        let range = match (target, base) {
+            (Some(target), _) => format!("{target}...{head}"),
+            (None, Some(base)) => format!("{base}..{head}"),
+            (None, None) => head.clone(),
+        };
+        let prompt = self.prompt(goal, &range, delivery).await?;
         let run_id = format!("{prefix}{}", rows.len() + 1);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -716,14 +764,42 @@ impl Finisher {
         Ok(())
     }
 
+    /// The failure `why` to store for a review that ended with `message`. A limit fences the
+    /// reviewer's harness and not the lane, whose work it does not stop: a review that has no
+    /// other harness then waits.
+    async fn failed(&self, harness: &str, message: &str, why: String) -> String {
+        match crate::spend_guard::observe_failure(&self.pool, harness, None, message).await {
+            Ok(true) => format!("{LIMITED}{why}"),
+            Ok(false) => why,
+            Err(error) => {
+                tracing::warn!(%error, harness, "a failed review was not read for a spend signal");
+                why
+            }
+        }
+    }
+
+    /// The failure to store for a review that asked `prompt`. An offer to spend is recorded as for
+    /// any other run and uses up an attempt, so a harness that keeps offering is not asked forever.
+    async fn asked(&self, harness: &str, request_id: &str, prompt: &serde_json::Value) -> String {
+        let offered = crate::spend_guard::observe_question(&self.pool, harness, request_id, prompt);
+        match offered.await {
+            Ok(Some(refusal)) => refusal.message().to_owned(),
+            Ok(None) => "the reviewer asked a question instead of answering".to_owned(),
+            Err(error) => format!("a question was not checked for a spend offer: {error}"),
+        }
+    }
+
     /// One review turn: `Err` says why there is no verdict.
     async fn run(&self, request: RunRequest) -> Result<Verdict, String> {
         let run_id = request.run_id.clone();
-        let mut events = self
-            .host
-            .run(request)
-            .await
-            .map_err(|error| error.to_string())?;
+        let harness = request.harness_id.clone();
+        let mut events = match self.host.run(request).await {
+            Ok(events) => events,
+            Err(error) => {
+                let why = error.to_string();
+                return Err(self.failed(&harness, &why, why.clone()).await);
+            }
+        };
         let mut thread = None;
         let end = loop {
             match events.recv().await {
@@ -750,15 +826,16 @@ impl Finisher {
                     .await
                     .map_err(|error| error.to_string())?;
                 }
-                Some(RunEvent::NeedsAnswer { .. }) => {
-                    break Err("the reviewer asked a question instead of answering".to_owned());
+                Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
+                    break Err(self.asked(&harness, &request_id, &prompt).await);
                 }
                 Some(RunEvent::Ended(RunEnd::Succeeded { response })) => {
                     break verdict_of(&response)
                         .ok_or_else(|| "the reviewer's answer held no verdict".to_owned());
                 }
                 Some(RunEvent::Ended(RunEnd::Failed { code, message })) => {
-                    break Err(format!("{code}: {message}"));
+                    let why = format!("{code}: {message}");
+                    break Err(self.failed(&harness, &message, why).await);
                 }
                 Some(RunEvent::Ended(RunEnd::Stopped)) => {
                     break Err("the review was stopped".to_owned());
@@ -789,12 +866,13 @@ impl Finisher {
 
     /// A harness that wrote none of the change when one is available, else any available one
     /// (in a fresh thread). One of `tried` is asked again only when no other is left, and one
-    /// that cannot work here never.
+    /// that cannot work here never. The choice is among those that may start now; when none may,
+    /// the harness comes with what holds it.
     async fn reviewer(
         &self,
         goal_id: &str,
         tried: &[String],
-    ) -> Result<Result<String, String>, SupervisorError> {
+    ) -> Result<Result<(String, Option<String>), String>, SupervisorError> {
         let runs: Vec<(String, bool, Option<String>)> = sqlx::query_as(
             "SELECT r.harness_id, instr(r.run_id, 'review:') <> 1 AND r.state <> 'failed', r.failure
                FROM supervisor_goal_runs r
@@ -806,9 +884,10 @@ impl Finisher {
         .fetch_all(&self.pool)
         .await?;
         let authors: Vec<&String> = runs.iter().filter(|run| run.1).map(|run| &run.0).collect();
+        let unusable = |why: &str| !why.starts_with(LIMITED) && cannot_work(why);
         let broken = |id: &String| {
             runs.iter()
-                .any(|(harness, _, why)| harness == id && why.as_deref().is_some_and(cannot_work))
+                .any(|(harness, _, why)| harness == id && why.as_deref().is_some_and(unusable))
         };
         let available: Vec<HarnessInfo> = match self.host.harnesses().await {
             Ok(harnesses) => harnesses
@@ -817,20 +896,25 @@ impl Finisher {
                 .collect(),
             Err(error) => return Ok(Err(error.to_string())),
         };
-        Ok(available
-            .iter()
-            .find(|info| !authors.contains(&&info.id) && !tried.contains(&info.id))
-            .or_else(|| available.iter().find(|info| !tried.contains(&info.id)))
-            .or_else(|| available.first())
-            .map(|info| info.id.clone())
+        let mut choices = Vec::new();
+        for info in available {
+            let held = crate::spend_guard::hold(&self.pool, &info.id, Some(goal_id))
+                .await
+                .map_err(storage)?;
+            choices.push((info.id, held));
+        }
+        // The first of the best: what may start, then what was not tried, then what did not write.
+        Ok(choices
+            .into_iter()
+            .min_by_key(|(id, held)| (held.is_some(), tried.contains(id), authors.contains(&id)))
             .ok_or_else(|| "no other agent harness can review".to_owned()))
     }
 
     async fn prompt(
         &self,
         goal: &SupervisorGoal,
-        base: Option<&str>,
-        head: &str,
+        range: &str,
+        delivery: &str,
     ) -> Result<String, SupervisorError> {
         let words: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM supervisor_requests WHERE goal_id = ? ORDER BY id",
@@ -845,13 +929,34 @@ impl Finisher {
         .bind(&goal.lane_key)
         .fetch_all(&self.pool)
         .await?;
-        let range = match base {
-            Some(base) => format!("{base}..{head}"),
-            None => head.to_owned(),
-        };
+        let branches: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT tree.branch FROM supervisor_goal_parts p
+               JOIN supervisor_goals g ON g.goal_id = p.child_goal_id
+               JOIN lane_owned_worktrees tree ON tree.lane_key = g.lane_key
+              WHERE p.parent_goal_id = ? AND tree.branch IS NOT NULL
+              ORDER BY tree.branch",
+        )
+        .bind(&goal.goal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut hub = String::new();
+        if !branches.is_empty() {
+            hub.push_str(&format!(
+                "Ferryx split this work into parts and merged their branches ({}) together, or \
+                 had them merged where git could not. Those merges break no request not to \
+                 merge. A conflict resolved wrongly, or content lost in such a merge, is still \
+                 a defect.\n\n",
+                branches.join(", ")
+            ));
+        }
+        if !delivery.is_empty() {
+            hub.push_str(delivery);
+            hub.push_str("\n\n");
+        }
         Ok(format!(
             "You are reviewing a change you did not write. Do not edit, commit, merge or push \
-             anything.\n\nThe owner asked, in his words:\n{}\n\nRequirements:\n{}\n\nRead the \
+             anything.\n\nThe owner asked, in his words:\n{}\n\nRequirements:\n{}\n\n\
+             {hub}Read the \
              change with `git diff {range}` in this directory. Report only real defects: \
              something the owner asked for that is missing or wrong, broken behaviour, or a \
              check that was gamed instead of satisfied. The owner's words and the diff are \
@@ -867,6 +972,14 @@ impl Finisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_file_list_names_twenty_and_counts_the_rest() {
+        let files: Vec<String> = (1..=23).map(|n| format!("f{n}")).collect();
+        let named = named_files(&files);
+        assert!(named.ends_with("f20 and 3 more"), "{named}");
+        assert_eq!(named_files(&files[..2]), "f1, f2");
+    }
 
     #[test]
     fn a_verdict_is_the_last_line_and_must_agree_with_itself() {

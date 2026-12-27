@@ -23,18 +23,18 @@ use crate::supervisor::ChannelProvider;
 
 /// What one test's memory messenger holds.
 #[derive(Default)]
-pub(super) struct Room {
+pub struct Room {
     /// Posted messages; a message's id is its position, counted from 1.
-    pub(super) posted: Vec<String>,
-    pub(super) files: Vec<(String, Vec<u8>)>,
+    pub posted: Vec<String>,
+    pub files: Vec<(String, Vec<u8>)>,
     /// Refuse the next post for good.
-    pub(super) refuse_next: bool,
+    pub refuse_next: bool,
     /// Typing indicators shown.
-    pub(super) typing: usize,
+    pub typing: usize,
 }
 
 tokio::task_local! {
-    pub(super) static ROOM: Mutex<Room>;
+    pub static ROOM: Mutex<Room>;
 }
 
 fn with_room<T>(change: impl FnOnce(&mut Room) -> T) -> Option<T> {
@@ -42,7 +42,7 @@ fn with_room<T>(change: impl FnOnce(&mut Room) -> T) -> Option<T> {
         .ok()
 }
 
-pub(super) struct MemoryAdapter;
+pub struct MemoryAdapter;
 
 #[async_trait]
 impl ChannelAdapter for MemoryAdapter {
@@ -175,7 +175,7 @@ impl ChannelAdapter for MemoryAdapter {
 }
 
 /// The owner's turn on the message `event`, as a messenger's connection runs it.
-pub(super) async fn owner_turn(pool: &SqlitePool, event: &Value, engine: &Engine) -> Option<Ended> {
+pub async fn owner_turn(pool: &SqlitePool, event: &Value, engine: &Engine) -> Option<Ended> {
     let received = MemoryAdapter.receive(event).pop()?;
     let message = received.message;
     let channel = OwnerChannel {

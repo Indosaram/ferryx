@@ -204,7 +204,7 @@ fn decrypt_credential(
 
 fn open_sqlcipher_db(db_path: &Path, sqlcipher_key: &str) -> Result<Connection, AppError> {
     let conn = Connection::open(db_path)?;
-    conn.pragma_update(None, "key", sqlcipher_key.trim())?;
+    crate::db::set_store_key(&conn, sqlcipher_key.trim())?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     Ok(conn)
 }

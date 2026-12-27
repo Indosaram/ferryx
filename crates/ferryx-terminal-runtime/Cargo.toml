@@ -59,6 +59,8 @@ uuid = { version = "1.26", features = ["v4", "serde"] }
 libc = "0.2"
 
 [dev-dependencies]
+# The test binaries' pre-main home isolation calls libc::atexit on every platform.
+libc = "0.2"
 axum = { version = "0.8", features = ["ws"] }
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }

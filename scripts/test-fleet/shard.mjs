@@ -44,8 +44,10 @@ export async function runPool(items, concurrency, fn) {
 
 // Each concurrent worker process gets its own TMPDIR, GIT_CEILING_DIRECTORIES, and
 // FERRYX_RUNTIME_DIR so parallel shards/targets never collide on sockets or temp repos.
-async function withIsolatedTemp(prefix, baseEnv, fn) {
-  const root = mkdtempSync(join(baseEnv.TMPDIR || tmpdir(), prefix));
+// The folder name stays short and carries no target name: tests bind Unix sockets several levels
+// below it, and a socket path holds at most 107 bytes on Linux and 103 on macOS.
+export async function withIsolatedTemp(baseEnv, fn) {
+  const root = mkdtempSync(join(baseEnv.TMPDIR || tmpdir(), "fx-"));
   const runtimeDir = join(root, "rt");
   mkdirSync(runtimeDir, { recursive: true });
   try {
@@ -423,7 +425,7 @@ async function runConsolidatedSuites(r, suiteNames, exe, concurrency) {
         log: done.log,
       };
     };
-    return workers > 1 ? withIsolatedTemp(`fx-itest-${suite}-`, env, execWith) : execWith(env);
+    return workers > 1 ? withIsolatedTemp(env, execWith) : execWith(env);
   };
 
   const outcomes = await runPool(suiteNames, workers, runOne);
@@ -501,7 +503,7 @@ async function runTargets(r, targets, exe, concurrency) {
         log: done.log,
       };
     };
-    return workers > 1 ? withIsolatedTemp(`fx-itest-${t.name}-`, env, execWith) : execWith(env);
+    return workers > 1 ? withIsolatedTemp(env, execWith) : execWith(env);
   };
 
   const outcomes = await runPool(targets, workers, runOne);
@@ -535,7 +537,7 @@ async function run({ from, shards, index, out, concurrency }) {
     const r = { index: i, shards, commit, listSha, total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests, passed: 0, ignored: 0, failed: [], complete: true };
     const started = Date.now();
     const { log, ...done } = workers > 1
-      ? await withIsolatedTemp(`fx-shard-${i}-`, env, shardEnv => runNames(bin, tests, shardEnv))
+      ? await withIsolatedTemp(env, shardEnv => runNames(bin, tests, shardEnv))
       : await runNames(bin, tests, env);
     Object.assign(r, done);
     r.seconds = (Date.now() - started) / 1000;

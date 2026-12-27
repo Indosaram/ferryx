@@ -23,17 +23,16 @@ use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 
+#[path = "../../../src-tauri/tests/support/free_port.rs"]
+mod ports;
+use ports::free_port;
+
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 const RELAY: &str = env!("CARGO_BIN_EXE_ferryx-relay");
 const LOGIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(20);
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 /// A relay command that sees nothing of the caller's environment but `env`.
 fn relay(home: &Path, env: &[(&str, &str)]) -> Command {
@@ -53,7 +52,12 @@ fn relay(home: &Path, env: &[(&str, &str)]) -> Command {
 
 /// Starts a server and returns once it says that it listens.
 async fn serve(mut command: Command) -> Child {
-    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = command
+        .env("FERRYX_RELAY_EXIT_ON_STDIN_EOF", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     timeout(WAIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -517,4 +521,32 @@ async fn a_node_without_its_settings_does_not_start() {
         assert_eq!(out.status.code(), Some(2));
         assert!(error.contains(missing), "{error}");
     }
+}
+
+#[tokio::test]
+async fn relay_exits_when_parent_stdin_pipe_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, data) = (dir.path().join("control"), dir.path().join("account"));
+    std::fs::create_dir_all(&home).unwrap();
+    let port = free_port().to_string();
+    let origin = format!("http://127.0.0.1:{port}");
+    let env = [
+        ("FERRYX_RELAY_ROLE", "control"),
+        ("FERRYX_RELAY_PORT", port.as_str()),
+        ("FERRYX_DEPLOYMENT_MODE", "commercial"),
+        ("FERRYX_ACCOUNT_DATA_DIR", data.to_str().unwrap()),
+        ("FERRYX_ACCOUNT_ORIGIN", origin.as_str()),
+        ("FERRYX_RELAY_AUDIENCE", "127.0.0.1"),
+    ];
+    let mut child = serve(relay(&home, &env)).await;
+    // Closing the write end of stdin mimics kernel FD teardown if the test process is SIGKILL'd.
+    drop(child.stdin.take());
+    let status = timeout(WAIT, child.wait())
+        .await
+        .expect("relay must exit promptly on stdin EOF")
+        .unwrap();
+    assert!(
+        status.success(),
+        "expected clean exit on stdin EOF, got {status}"
+    );
 }

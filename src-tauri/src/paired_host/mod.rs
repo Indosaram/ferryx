@@ -10,22 +10,7 @@ pub use ferryx_paired_host_runtime::{
 };
 
 #[cfg(test)]
-pub(crate) mod test_e2e_relay;
-
-#[cfg(test)]
-mod client_tests;
-
-#[cfg(test)]
 mod probe_tests;
 
 #[cfg(test)]
-mod proxy_tests;
-
-#[cfg(test)]
 mod platform_view_tests;
-
-#[cfg(test)]
-mod ssh_forward_tests;
-
-#[cfg(test)]
-mod route_view_wire_tests;

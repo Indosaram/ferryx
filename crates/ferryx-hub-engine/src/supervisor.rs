@@ -189,6 +189,10 @@ pub enum SupervisorError {
         session_id: String,
         goal_id: String,
     },
+    /// An admission that finishes the owner's answer to a question that his message no longer
+    /// answers: its turn was stopped, which opened the question again. Nothing was written.
+    #[error("question {question_id} is no longer answered by this message; its turn ended")]
+    AnswerReopened { question_id: String },
     /// This machine does not hold the supervisor lease now: the goal write is held, nothing
     /// was written.
     #[error("SUPERVISOR_STANDBY: goal {goal_id} is held; this machine does not hold the supervisor lease")]
@@ -228,6 +232,7 @@ impl SupervisorError {
             SupervisorError::LegacyTermsChanged { .. } => admission::LEGACY_TERMS_CHANGED,
             SupervisorError::SetupConflict(_) => SETUP_CONFLICT,
             SupervisorError::SessionAlreadyBound { .. } => SESSION_ALREADY_BOUND,
+            SupervisorError::AnswerReopened { .. } => "SUPERVISOR_WORK_STALE",
             SupervisorError::Standby { .. } => crate::holder::SUPERVISOR_STANDBY,
             SupervisorError::Invalid(_)
             | SupervisorError::Unknown { .. }
@@ -769,6 +774,10 @@ pub struct AdmitTerms {
     /// goal's verifier records `verifier:<goal_id>`). `None` draws a fresh one. A replay keeps
     /// the goal it already admitted.
     pub goal_id: Option<Uuid>,
+    /// The question whose recorded answer this admission turns into work. Unless the request's
+    /// source message still answers it inside the transaction, the admission is refused
+    /// ([`SupervisorError::AnswerReopened`]): a stop that opened the question again starts no goal.
+    pub answers: Option<String>,
     /// The digest of one work item of the source message. With it, the message may admit
     /// several distinct items, each once; without it the message admits one goal.
     pub work_item: Option<String>,
@@ -893,6 +902,17 @@ fn sha256_hex(text: &str) -> String {
         .collect()
 }
 
+/// Whether an automatic retry of a configuration launch failure is still to come for a goal held
+/// `degraded` with `detail`.
+pub(crate) async fn launch_retry_pending(
+    pool: &SqlitePool,
+    goal_id: &str,
+    detail: Option<&str>,
+) -> Result<bool, SupervisorError> {
+    Ok(detail.is_some_and(is_config_launch_failure)
+        && auto_retry_count(pool, goal_id).await? < AUTO_RETRY_LIMIT)
+}
+
 fn require_text(label: &str, value: &str, max_chars: usize) -> Result<(), SupervisorError> {
     if value.trim().is_empty() {
         return Err(SupervisorError::Invalid(format!("{label} is required")));
@@ -1009,6 +1029,8 @@ pub mod app_work;
 pub mod assistant;
 pub mod autonomy;
 pub mod autonomy_rules;
+pub mod backlog;
+pub mod backlog_start;
 pub mod changes;
 pub mod command_guard;
 pub mod completion;
@@ -1018,6 +1040,10 @@ pub mod core_tools;
 pub mod core_watch;
 pub mod cutover;
 pub mod delivery;
+pub mod delivery_driver;
+pub mod delivery_git;
+pub mod delivery_pr;
+pub mod delivery_report;
 pub mod discovery;
 pub mod dispatcher;
 #[cfg(any(test, feature = "test-support"))]
@@ -1026,6 +1052,7 @@ pub mod fap_assets;
 pub mod fap_host;
 pub mod fault;
 pub mod fence_gate;
+pub mod goal_delivery;
 pub mod goal_report;
 pub mod handover;
 pub mod health;
@@ -1042,6 +1069,7 @@ pub mod obligations;
 pub mod orchestration;
 pub mod orchestration_view;
 pub mod owner_commands;
+pub mod owner_decision;
 pub mod owner_memory;
 pub mod ownership;
 pub mod panel_contract;

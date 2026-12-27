@@ -2,7 +2,7 @@
 // snapshot's `supervisor` part (identity, projects, goals), the wait/next-action
 // wording, request envelopes and typed results. No Tauri or transport imports.
 //
-// Wire shapes mirror the hub's request service (crates/ferryx-hub/src/supervisor/request.rs).
+// Wire shapes mirror the hub's request service (crates/ferryx-hub-engine/src/supervisor/request.rs).
 
 export type SupervisorRunState =
   | "ready"
@@ -329,7 +329,52 @@ export type RuleDecision = "allow" | "ask" | "deny";
 
 export type CoreState = "none" | "running" | "fallback" | "stopped";
 
+export type BacklogItemState = "queued" | "started" | "question";
+
+export type OrchestrationBacklogItem = {
+  itemId: string;
+  title: string;
+  projectName: string | null;
+  /** 0 (starts first) to 3. */
+  priority: number;
+  state: BacklogItemState;
+  reason: string | null;
+};
+
+/** The open backlog in start order, its settings and why nothing starts now. */
+export type OrchestrationBacklog = {
+  items: OrchestrationBacklogItem[];
+  maxOpen: number | null;
+  paused: boolean;
+  blockedReason: string | null;
+};
+
+/** One delivery of finished work. `state` stays open: a newer hub may add states. */
+export type OrchestrationDelivery = {
+  goalId: string;
+  projectId: string;
+  title: string;
+  state: string;
+  reason: string | null;
+  target: string | null;
+  mergedCommit: string | null;
+  prUrl: string | null;
+  canAnswer: boolean;
+  canRetry: boolean;
+};
+
+export type DeliveryMode = "local" | "local_push" | "pr";
+
+/** `deliveryMode` is in effect; `deliveryModeSet` is the project's own choice, if any. */
+export type OrchestrationProject = UnifiedProject & { deliveryMode: string | null; deliveryModeSet: string | null };
+
 export type OrchestrationView = {
+  /** Stored delivery choices, `projectId` "" for every project; null from an older hub. */
+  deliveryModes: { projectId: string; mode: string }[] | null;
+  /** Null from an older hub. */
+  deliveries: OrchestrationDelivery[] | null;
+  /** Null from an older hub, which has no backlog. */
+  backlog: OrchestrationBacklog | null;
   parents: OrchestrationParent[];
   harnesses: OrchestrationHarness[];
   harnessError: string | null;
@@ -344,11 +389,13 @@ export type OrchestrationView = {
   limits: { harnessId: string; accountId: string; maxRunning: number }[];
   /** The owner's own program per harness; a harness without one is found by the hub. */
   bins: { harnessId: string; path: string }[];
-  projects: UnifiedProject[];
+  projects: OrchestrationProject[];
   ruleActions: string[];
   rules: { projectId: string; action: string; decision: RuleDecision }[];
   usage: { goalLimit: number | null; dayLimit: number | null; tokensToday: number };
   stoppedAt: string | null;
+  /** Enabled scheduled jobs on the owner's other computers; empty from an older hub. */
+  jobsElsewhere: string[];
 };
 
 /** The `orchestration` request operations (hub `OwnerChange` plus view, stop and resume). */
@@ -358,7 +405,15 @@ export type OrchestrationOp =
   | { op: "setLimit"; harnessId: string; accountId: string; maxRunning: number | null }
   | { op: "setBin"; harnessId: string; path: string | null }
   | { op: "setRule"; projectId: string; action: string; decision: RuleDecision | null }
-  | { op: "setUsageLimit"; scope: "goal" | "day"; maxTokens: number | null };
+  | { op: "setUsageLimit"; scope: "goal" | "day"; maxTokens: number | null }
+  | { op: "setBacklogPriority"; itemId: string; priority: number }
+  | { op: "cancelBacklogItem"; itemId: string }
+  | { op: "answerBacklogItem"; itemId: string; text: string }
+  | { op: "setBacklogPaused"; paused: boolean }
+  | { op: "setBacklogLimit"; maxOpen: number }
+  | { op: "setDelivery"; projectId: string; mode: DeliveryMode | null }
+  | { op: "answerDelivery"; goalId: string; approve: boolean }
+  | { op: "retryDelivery"; goalId: string };
 
 export function orchestrationEnvelope(surface: SupervisorSurface, operation: OrchestrationOp): SupervisorEnvelope {
   return { requestId: newRequestId(surface, "orchestration"), action: "orchestration", payload: { ...operation } };
@@ -392,6 +447,51 @@ function orchestrationGoal(raw: Record<string, unknown>): OrchestrationGoal {
   };
 }
 
+function orchestrationBacklog(value: unknown): OrchestrationBacklog | null {
+  const raw = record(value);
+  if (!raw || !Array.isArray(raw.items)) return null;
+  const settings = record(raw.settings);
+  return {
+    items: records(raw.items).flatMap((item) => {
+      const itemId = text(item.itemId);
+      const state = item.state;
+      if (!itemId || (state !== "queued" && state !== "started" && state !== "question")) return [];
+      const priority = integer(item.priority);
+      return [{
+        itemId,
+        title: text(item.title) ?? "",
+        projectName: text(item.projectName),
+        priority: priority !== null && priority >= 0 && priority <= 3 ? priority : 2,
+        state,
+        reason: text(item.reason),
+      }];
+    }),
+    maxOpen: integer(settings?.maxOpen),
+    paused: settings?.paused === true,
+    blockedReason: text(raw.blockedReason),
+  };
+}
+
+function orchestrationDeliveries(value: unknown): OrchestrationDelivery[] | null {
+  if (!Array.isArray(value)) return null;
+  return records(value).flatMap((item) => {
+    const goalId = text(item.goalId);
+    if (!goalId) return [];
+    return [{
+      goalId,
+      projectId: text(item.projectId) ?? "",
+      title: text(item.title) ?? "",
+      state: text(item.state) ?? "",
+      reason: text(item.reason),
+      target: text(item.target),
+      mergedCommit: text(item.mergedCommit),
+      prUrl: text(item.prUrl),
+      canAnswer: item.canAnswer === true,
+      canRetry: item.canRetry === true,
+    }];
+  });
+}
+
 /** The `view` of an `orchestration` answer; null when the answer carries none. */
 export function parseOrchestration(value: Record<string, unknown>): OrchestrationView | null {
   const raw = record(value.view);
@@ -399,6 +499,15 @@ export function parseOrchestration(value: Record<string, unknown>): Orchestratio
   const core = record(raw.core);
   const usage = record(raw.usage);
   return {
+    deliveryModes: Array.isArray(raw.deliveryModes)
+      ? records(raw.deliveryModes).flatMap((rule) => {
+          const projectId = text(rule.projectId);
+          const mode = text(rule.mode);
+          return projectId !== null && mode ? [{ projectId, mode }] : [];
+        })
+      : null,
+    deliveries: orchestrationDeliveries(raw.deliveries),
+    backlog: orchestrationBacklog(raw.backlog),
     parents: records(raw.parents).map((parent) => ({
       ...orchestrationGoal(parent),
       parts: records(parent.parts).map((part) => ({
@@ -437,6 +546,8 @@ export function parseOrchestration(value: Record<string, unknown>): Orchestratio
     projects: records(raw.projects).map((project) => ({
       projectId: text(project.projectId) ?? "",
       name: text(project.name) ?? "",
+      deliveryMode: text(project.deliveryMode),
+      deliveryModeSet: text(project.deliveryModeSet),
     })),
     ruleActions: strings(raw.ruleActions),
     rules: records(raw.rules).flatMap((rule) => {
@@ -451,6 +562,7 @@ export function parseOrchestration(value: Record<string, unknown>): Orchestratio
       tokensToday: integer(usage?.tokensToday) ?? 0,
     },
     stoppedAt: text(raw.stoppedAt),
+    jobsElsewhere: strings(raw.jobsElsewhere),
   };
 }
 

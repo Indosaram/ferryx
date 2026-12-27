@@ -395,7 +395,3 @@ async fn object(
     object_claim(pool, rt, key, &reasons).await?;
     Ok(Settlement::Objected { reasons })
 }
-
-#[cfg(test)]
-#[path = "settle_tests.rs"]
-mod tests;

@@ -100,6 +100,24 @@ pub enum WorkToolCall {
     },
     /// Reading or writing the owner memory the hub keeps for every core.
     Memory(MemoryCall),
+    BacklogAdd {
+        title: String,
+        requirements: Vec<String>,
+        project: Option<String>,
+        cwd: Option<String>,
+        checks: Vec<Value>,
+        priority: i64,
+    },
+    BacklogList {
+        include_closed: bool,
+    },
+    BacklogUpdate {
+        item_id: String,
+        priority: Option<i64>,
+        cancel: bool,
+        answer: bool,
+        reason: Option<String>,
+    },
 }
 
 /// A work-tool call with the scope the hub resolved for the calling conversation. Actor,
@@ -137,6 +155,11 @@ impl WorkToolRejection {
 #[async_trait]
 pub trait WorkToolHandler: Send + Sync {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection>;
+
+    /// The engine ran the turn `turn` of `scope` to its end while the turn is still registered:
+    /// finishes what the owner's message settled and no tool call finished. A turn that runs again
+    /// after a failure is finished also when it failed, a streamed one only when it completed.
+    async fn finish_turn(&self, _scope: &ConversationScope, _turn: u64) {}
 }
 
 /// Rejects every call until the supervisor service installs its handler.
@@ -311,6 +334,41 @@ pub fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolRejection> 
         Some(action) if crate::secretary::is_action(action) => {
             crate::secretary::parse(action, payload).map(WorkToolCall::Secretary)
         }
+        Some("backlog_add") => {
+            let payload: BacklogAddPayload = serde_json::from_value(payload).map_err(invalid)?;
+            Ok(WorkToolCall::BacklogAdd {
+                title: payload.title,
+                requirements: payload.requirements,
+                project: payload.project,
+                cwd: payload.cwd,
+                checks: payload.checks,
+                priority: payload
+                    .priority
+                    .unwrap_or(crate::supervisor::backlog::DEFAULT_PRIORITY),
+            })
+        }
+        Some("backlog_list") => {
+            let payload: BacklogListPayload = serde_json::from_value(payload).map_err(invalid)?;
+            Ok(WorkToolCall::BacklogList {
+                include_closed: payload.include_closed,
+            })
+        }
+        Some("backlog_update") => {
+            let payload: BacklogUpdatePayload = serde_json::from_value(payload).map_err(invalid)?;
+            if payload.item_id.trim().is_empty() {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "backlog_update needs an itemId",
+                ));
+            }
+            Ok(WorkToolCall::BacklogUpdate {
+                item_id: payload.item_id.trim().to_owned(),
+                priority: payload.priority,
+                cancel: payload.cancel,
+                answer: payload.answer,
+                reason: payload.reason,
+            })
+        }
         _ => Err(WorkToolRejection::new(
             "SUPERVISOR_WORK_UNKNOWN_ACTION",
             "the work request names no known action",
@@ -342,6 +400,42 @@ struct ForgetMemoryPayload {
 struct RecallPayload {
     #[serde(default)]
     query: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BacklogAddPayload {
+    title: String,
+    requirements: Vec<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    checks: Vec<Value>,
+    #[serde(default)]
+    priority: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct BacklogListPayload {
+    #[serde(default)]
+    include_closed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct BacklogUpdatePayload {
+    item_id: String,
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    cancel: bool,
+    #[serde(default)]
+    answer: bool,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -3,15 +3,20 @@
 // another computer takes over the bot or another bot is chosen, and is found by bot and thread.
 import { useEffect } from "react";
 
-import { loadDraft, loadUnconfirmed, onDraftsRevoked, otherHostTargets, type SupervisorDraftTarget, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
+import { loadDraft, loadUnconfirmed, moveBotDrafts, onDraftsRevoked, otherHostTargets, type SupervisorDraftTarget, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import type { TurnAttachment } from "../../lib/supervisorChatTypes";
 import type { StagedImage } from "./SupervisorModelPicker";
 
 const NO_IMAGES: readonly StagedImage[] = [];
 const staged = new Map<string, { readonly hostId: string; readonly images: readonly StagedImage[] }>();
 const listeners = new Set<() => void>();
-/** `serving` is null for a thread shown while nothing told what serves the bot, or once that changed without a chat. */
-const openConversations = new Map<string, SupervisorDraftTarget & { readonly serving: string | null }>();
+/**
+ * `serving` is null for a thread shown while nothing told what serves the bot, or once that changed
+ * without a chat. `reopen`: the next chat view of the bot opens it, whatever serves the bot.
+ * `left`: the panel it was opened in under a stand-in id went away before the bot list answered.
+ */
+type OpenConversation = SupervisorDraftTarget & { readonly serving: string | null; readonly reopen?: boolean; readonly left?: boolean };
+const openConversations = new Map<string, OpenConversation>();
 
 /** The sends whose outcome is not known, by request id. */
 export const ownSends = new Map<
@@ -97,6 +102,53 @@ export function useServing(supervisorId: string, view: string, serving: string |
   }, [supervisorId, view, serving]);
 }
 
+/**
+ * Stands in for the bot's id in `view` while the bot list cannot be read: the panel then shows the
+ * bot this computer hosts without knowing which one that is.
+ */
+export const unlistedBot = (view: string): string => `${UNLISTED}${view}`;
+export const isUnlistedBot = (supervisorId: string): boolean => supervisorId.startsWith(UNLISTED);
+const UNLISTED = "unlisted:";
+
+/** The bots that stand-in ids turned out to be. */
+const listedAs = new Map<string, string>();
+
+/** The bot a stand-in id turned out to be; any other id as it is. */
+export const listedBot = (supervisorId: string): string => listedAs.get(supervisorId) ?? supervisorId;
+
+/** The panel `view` showed under a stand-in id is off the screen. */
+export function leaveUnlisted(view: string): void {
+  const key = openKey(unlistedBot(view), view);
+  const open = openConversations.get(key);
+  if (open) openConversations.set(key, { ...open, left: true });
+}
+
+/**
+ * The list told that the panel `view` showed under a stand-in id was `botId`'s: what was written,
+ * staged, sent and picked there becomes that bot's. The conversation on screen stays open. One left
+ * earlier comes back only for what is unsent in it: that panel never told what served the bot.
+ */
+export function adoptUnlisted(view: string, botId: string): void {
+  const from = unlistedBot(view);
+  listedAs.set(from, botId);
+  moveBotDrafts(window.localStorage, from, botId);
+  for (const [key, { hostId, images }] of [...staged]) {
+    const [supervisorId, threadId] = JSON.parse(key) as [string, string];
+    if (supervisorId !== from) continue;
+    staged.delete(key);
+    staged.set(stagedKey(botId, threadId), { hostId, images: [...stagedImages(botId, threadId), ...images] });
+  }
+  for (const [requestId, own] of ownSends) {
+    if (own.target.supervisorId === from) ownSends.set(requestId, { ...own, target: { ...own.target, supervisorId: botId } });
+  }
+  const open = openConversations.get(openKey(from, view));
+  if (!open) return;
+  openConversations.delete(openKey(from, view));
+  const adopted = { hostId: open.hostId, supervisorId: botId, threadId: open.threadId };
+  if (open.left && !holdsUnsent(adopted)) return;
+  openConversations.set(openKey(botId, view), { ...adopted, serving: null, reopen: true });
+}
+
 /** Whether a conversation has text, images or a send that nothing confirmed. */
 export function holdsUnsent(target: SupervisorDraftTarget): boolean {
   if (stagedImages(target.supervisorId, target.threadId).length > 0) return true;
@@ -116,7 +168,7 @@ export function holdsUnsent(target: SupervisorDraftTarget): boolean {
  */
 export function openConversation(supervisorId: string, view: string, serving: string | null): string | null {
   const own = openConversations.get(openKey(supervisorId, view));
-  if (own && ((serving !== null && own.serving !== serving) || holdsUnsent(own))) return own.threadId;
+  if (own && (own.reopen || (serving !== null && own.serving !== serving) || holdsUnsent(own))) return own.threadId;
   for (const open of openConversations.values()) {
     if (open.supervisorId === supervisorId && holdsUnsent(open)) return open.threadId;
   }

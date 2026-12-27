@@ -416,6 +416,116 @@ async fn registered(repo: &Path, path: &str) -> Result<bool> {
         .any(|line| line.strip_prefix("worktree ") == Some(path)))
 }
 
+/// The agent program's own caches in its working folder (mhc clones repositories and installs
+/// packages there). Each has a `.gitignore` that excludes everything but itself, so it is always
+/// untracked and never the work. Anything else under `.omo/` is the owner's.
+const AGENT_CACHES: [&str; 2] = [".omo/git/", ".omo/npm/"];
+
+/// The path of a `git status --porcelain` entry that is untracked or ignored and in such a cache.
+/// Git writes forward slashes on every system and may quote the path.
+fn agent_cache_path(entry: &str) -> Option<&str> {
+    entry
+        .strip_prefix("?? ")
+        .or_else(|| entry.strip_prefix("!! "))
+        .filter(|path| {
+            let path = path.trim_start_matches('"');
+            AGENT_CACHES.iter().any(|cache| path.starts_with(cache))
+        })
+}
+
+/// Whether a `git status --porcelain` line only names such a cache, so it leaves the tree clean.
+pub(crate) fn is_agent_cache(line: &str) -> bool {
+    agent_cache_path(line).is_some()
+}
+
+/// `git worktree remove` without `--force`: a dirty tree refuses, and the owner's work stays
+/// put. The agent caches go first, because their untracked files would refuse too. All of them go,
+/// not only those files: without their `.gitignore` the rest would count as untracked. A link is
+/// removed, never followed.
+async fn remove_worktree(repo: &Path, path: &str) -> Result<()> {
+    let tree = Path::new(path);
+    if tokio::fs::try_exists(tree).await.unwrap_or(false) {
+        // `-z` gives the names unquoted.
+        let status = git(
+            tree,
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ],
+        )
+        .await?;
+        for name in status.split('\0').filter_map(agent_cache_path) {
+            let entry = tree.join(name);
+            let failed =
+                |error: std::io::Error| HubError::message(format!("{}: {error}", entry.display()));
+            if tokio::fs::symlink_metadata(&entry)
+                .await
+                .map_err(failed)?
+                .is_dir()
+            {
+                tokio::fs::remove_dir_all(&entry).await.map_err(failed)?;
+            } else {
+                tokio::fs::remove_file(&entry).await.map_err(failed)?;
+            }
+        }
+    }
+    git(repo, &["worktree", "remove", path]).await.map(drop)
+}
+
+/// Removes a delivered goal's worktree without `--force`, never touching the main checkout.
+/// Returns the uncommitted, untracked and ignored files of a tree it kept for them; empty when
+/// the tree is gone, including one already removed. Wholly ignored folders are build output and
+/// go with the tree.
+pub(crate) async fn remove_delivered_tree(tree: &Path) -> Result<Vec<String>> {
+    if !tokio::fs::try_exists(tree)
+        .await
+        .map_err(|error| HubError::message(format!("{}: {error}", tree.display())))?
+    {
+        return Ok(Vec::new());
+    }
+    let common = git(tree, &["rev-parse", "--git-common-dir"]).await?;
+    let common_path = if Path::new(&common).is_absolute() {
+        PathBuf::from(&common)
+    } else {
+        tree.join(&common)
+    };
+    let main_root = common_path.parent().unwrap_or(&common_path);
+    let canon_tree = tokio::fs::canonicalize(tree)
+        .await
+        .unwrap_or_else(|_| tree.to_path_buf());
+    let canon_main = tokio::fs::canonicalize(main_root)
+        .await
+        .unwrap_or_else(|_| main_root.to_path_buf());
+    if canon_tree == canon_main {
+        return Ok(Vec::new());
+    }
+    // `matching` lists an ignored folder as one `dir/` entry and ignored files by name.
+    let status = git(
+        tree,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )
+    .await?;
+    let kept: Vec<String> = status
+        .lines()
+        .filter(|line| !(line.starts_with("!!") && line.trim_end_matches('"').ends_with('/')))
+        .filter(|line| !is_agent_cache(line))
+        .map(|line| line.trim().to_owned())
+        .collect();
+    if !kept.is_empty() {
+        return Ok(kept);
+    }
+    remove_worktree(main_root, &tree.to_string_lossy()).await?;
+    Ok(Vec::new())
+}
+
 /// Re-adds a removed lane worktree from its branch (omo's restore_cwd on reopen).
 pub async fn restore(pool: &SqlitePool, key: &str) -> Result<()> {
     for (path, state, repo, branch, _) in owned(pool, key).await? {
@@ -500,8 +610,7 @@ pub async fn remove_settled(pool: &SqlitePool, key: &str) -> Result<Vec<String>>
         }
         let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
         let removed = if exists || registered(&repo, &path).await? {
-            // No --force: a dirty tree refuses, and the owner's work stays put.
-            git(&repo, &["worktree", "remove", &path]).await.map(drop)
+            remove_worktree(&repo, &path).await
         } else {
             Ok(())
         };
@@ -568,8 +677,7 @@ pub async fn close(pool: &SqlitePool, key: &str, reason: Option<&str>) -> Result
                 let removed: Result<()> = async {
                     let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
                     if exists || registered(&repo, &path).await? {
-                        // No --force: a dirty tree refuses, and the owner's work stays put.
-                        git(&repo, &["worktree", "remove", &path]).await?;
+                        remove_worktree(&repo, &path).await?;
                     }
                     Ok(())
                 }
@@ -622,46 +730,3 @@ pub async fn merge_branches(tree: &Path, branches: &[String]) -> Result<Vec<Stri
     }
     Ok(refused)
 }
-
-#[cfg(test)]
-mod merge_tests {
-    use super::{git, merge_branches};
-
-    #[tokio::test]
-    async fn branches_are_merged_and_a_conflict_is_returned_without_a_trace() {
-        let dir = std::env::temp_dir().join(format!("ferryx-merge-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let repo = dir.as_path();
-        git(repo, &["init", "-q", "-b", "main"]).await.unwrap();
-        for (name, value) in [("user.name", "t"), ("user.email", "t@t")] {
-            git(repo, &["config", name, value]).await.unwrap();
-        }
-        git(repo, &["commit", "-q", "--allow-empty", "-m", "init"])
-            .await
-            .unwrap();
-        for (branch, file, text) in [
-            ("a", "a.txt", "a"),
-            ("b", "b.txt", "b"),
-            ("c", "a.txt", "c"),
-        ] {
-            git(repo, &["checkout", "-q", "-b", branch, "main"])
-                .await
-                .unwrap();
-            std::fs::write(repo.join(file), text).unwrap();
-            git(repo, &["add", file]).await.unwrap();
-            git(repo, &["commit", "-q", "-m", branch]).await.unwrap();
-        }
-        git(repo, &["checkout", "-q", "main"]).await.unwrap();
-        let refused = merge_branches(repo, &["a".into(), "b".into(), "c".into()])
-            .await
-            .unwrap();
-        assert_eq!(refused, ["c"]);
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a");
-        assert!(repo.join("b.txt").exists());
-        assert_eq!(git(repo, &["status", "--porcelain"]).await.unwrap(), "");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod tests;

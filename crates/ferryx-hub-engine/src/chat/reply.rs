@@ -22,6 +22,20 @@ pub async fn with_transport<F: std::future::Future>(
     TRANSPORT.scope(transport, future).await
 }
 
+/// `future` with the transport of [`with_transport`] (if any) carried over, for a task spawned to
+/// finish work this task started.
+pub fn carry_transport<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let transport = TRANSPORT.try_with(Arc::clone).ok();
+    async move {
+        match transport {
+            Some(transport) => with_transport(transport, future).await,
+            None => future.await,
+        }
+    }
+}
+
 pub async fn chat_reply(
     pool: &SqlitePool,
     session: &SessionKey,
@@ -66,18 +80,45 @@ pub async fn enqueue(
     text: &str,
     direct: bool,
 ) -> Result<i64> {
+    let asks = crate::supervisor::questions::asked_in(conn, text).await?;
+    enqueue_showing(conn, session, text, direct, &asks).await
+}
+
+/// [`enqueue`] of a row that shows the questions `asks` (a JSON list), whatever its text says: a
+/// reply to any message it is posted as answers one of them.
+pub async fn enqueue_showing(
+    conn: &mut sqlx::SqliteConnection,
+    session: &SessionKey,
+    text: &str,
+    direct: bool,
+    asks: &str,
+) -> Result<i64> {
     Ok(sqlx::query(
-        "INSERT INTO chat_outbox(session_key, platform, text, created_at, direct)
-         VALUES(?, ?, ?, ?, ?)",
+        "INSERT INTO chat_outbox(session_key, platform, text, created_at, direct, asks_json)
+         VALUES(?, ?, ?, ?, ?, ?)",
     )
     .bind(session.storage_key())
     .bind(&session.platform)
     .bind(crate::outbound_redact::redact(text))
     .bind(now_rfc3339())
     .bind(direct)
+    .bind(asks)
     .execute(conn)
     .await?
     .last_insert_rowid())
+}
+
+/// Stores `text` as a message that reached `session`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn store_posted(pool: &SqlitePool, session: &SessionKey, text: &str) {
+    let mut conn = pool.acquire().await.unwrap();
+    let id = enqueue(&mut conn, session, text, true).await.unwrap();
+    sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE id = ?")
+        .bind(now_rfc3339())
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
 }
 
 /// Posts a row just queued for `session`. `None` when it waits for the outbox retry.
@@ -125,7 +166,7 @@ pub async fn note_owner_address(pool: &SqlitePool, key: &str) -> Result<()> {
 }
 
 /// The session `key` names, when it is a chat a message can be posted to.
-fn chat_address(key: &str) -> Option<SessionKey> {
+pub fn chat_address(key: &str) -> Option<SessionKey> {
     SessionKey::from_storage_key(key)
         .ok()
         .filter(|session| session.channel_id != UNADDRESSED && !session.channel_id.is_empty())
@@ -386,17 +427,25 @@ pub async fn deliver_stored_posted(
 /// claimant was cancelled or crashed before recording the outcome.
 pub const OUTBOX_SEND_LEASE: chrono::Duration = chrono::Duration::minutes(5);
 
+/// The SQLite time modifier from the end of a send claim back to the attempt that took it.
+pub fn before_lease() -> String {
+    format!("-{} seconds", OUTBOX_SEND_LEASE.num_seconds())
+}
+
 /// Atomically claims an undelivered, uncancelled row that has not failed for good and whose previous claim is absent or
 /// expired. `None` when another sender holds it or it is finished.
 async fn claim_send(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
     let now = chrono::Utc::now();
     // The durable (claim UUID, inflight chunk index) identifies an unresolved attempt.
     // An expired lease is not proof that the previous sender failed to post.
-    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at, ?),
+    // It is dated by when that attempt began.
+    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at,
+            strftime('%Y-%m-%dT%H:%M:%fZ', send_claim_until, ?), ?),
         send_uncertain_error = COALESCE(send_uncertain_error, 'chunk attempt has no durable outcome')
         WHERE id = ? AND delivered_at IS NULL AND send_inflight IS NOT NULL
           AND (send_claim IS NULL OR julianday(send_claim_until) <= julianday(?))")
-        .bind(now.to_rfc3339()).bind(id).bind(now.to_rfc3339()).execute(pool).await?;
+        .bind(before_lease()).bind(now.to_rfc3339()).bind(id).bind(now.to_rfc3339())
+        .execute(pool).await?;
     let claim = uuid::Uuid::new_v4().to_string();
     let claimed = sqlx::query(
         "UPDATE chat_outbox SET send_claim = ?, send_claim_until = ?
@@ -427,20 +476,28 @@ async fn release_send(pool: &SqlitePool, id: i64, claim: &str) -> Result<()> {
     Ok(())
 }
 
-/// The owner-rule recheck and the post of a row this sender holds the claim on.
+/// The owner-rule recheck and the post of a row this sender holds the claim on. Every message of
+/// the row shows the row's questions ([`super::posts`]).
 async fn post_claimed(
     pool: &SqlitePool,
     id: i64,
     session: &SessionKey,
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
-    if let Some(adapter) = outbox_adapter(&session.platform) {
-        return post_parts(pool, id, session, claim, adapter).await;
-    }
-    let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
-        return Ok(None);
-    };
-    publish_posted(session, &text).await
+    let asks: Option<String> = sqlx::query_scalar("SELECT asks_json FROM chat_outbox WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    super::posts::carrying(pool, asks, async {
+        if let Some(adapter) = outbox_adapter(&session.platform) {
+            return post_parts(pool, id, session, claim, adapter).await;
+        }
+        let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
+            return Ok(None);
+        };
+        publish_posted(session, &text).await
+    })
+    .await
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -611,10 +668,12 @@ async fn post_parts(
 }
 
 async fn uncertain_chunk(pool: &SqlitePool, id: i64, error: &str) -> Result<()> {
-    // Only add uncertainty, never overwrite a newer attempt's receipt or progress.
-    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at, ?),
+    // Only add uncertainty, never overwrite a newer attempt's receipt or progress. The attempt is
+    // dated by when it began: something else may have been posted since.
+    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = COALESCE(send_uncertain_at,
+            strftime('%Y-%m-%dT%H:%M:%fZ', send_claim_until, ?), ?),
         send_uncertain_error = COALESCE(send_uncertain_error, ?) WHERE id = ? AND delivered_at IS NULL")
-        .bind(now_rfc3339()).bind(error).bind(id).execute(pool).await?;
+        .bind(before_lease()).bind(now_rfc3339()).bind(error).bind(id).execute(pool).await?;
     Ok(())
 }
 
@@ -707,6 +766,7 @@ pub async fn drain(
 ) -> Result<u64> {
     let now = chrono::Utc::now();
     expire(pool, max_age, now).await?;
+    crate::spend_guard::drop_ended_waits(pool).await?;
     Ok(post_rows(pool, due(pool, platform, settle, now).await?).await)
 }
 
@@ -1634,7 +1694,7 @@ mod tests {
             .bind(&key).bind(now_rfc3339()).execute(&pool).await.unwrap().last_insert_rowid();
         let expired = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
         sqlx::query("UPDATE chat_outbox SET send_claim = 'gone', send_claim_until = ?, send_inflight = 0 WHERE id = ?")
-            .bind(expired).bind(id).execute(&pool).await.unwrap();
+            .bind(&expired).bind(id).execute(&pool).await.unwrap();
         // The lease expired, but the chunk it was posting has no recorded outcome.
         assert!(deliver_stored_posted(&pool, id, &key, "notice")
             .await
@@ -1644,5 +1704,14 @@ mod tests {
             crate::control::report_status_reply(&pool, id).await["delivery"],
             "uncertain"
         );
+        let dated_by_the_attempt: bool = sqlx::query_scalar(
+            "SELECT julianday(send_uncertain_at) < julianday(?) FROM chat_outbox WHERE id = ?",
+        )
+        .bind(&expired)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(dated_by_the_attempt);
     }
 }

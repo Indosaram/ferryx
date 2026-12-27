@@ -8,8 +8,8 @@
 //! - `host_record_change_tears_down_live_tunnel`
 //! - `paired_peer_cannot_write_definitions`
 //!
-//! Run with `cargo test --manifest-path src-tauri/Cargo.toml --test ssh_tunnel_daemon --
-//! --test-threads=1`. Not under `--lib`.
+//! Run with `cargo test --manifest-path src-tauri/Cargo.toml --test integration ssh_tunnel_daemon::
+//! -- --test-threads=1`. Not under `--lib`.
 //!
 //! This file owns its fixtures on purpose: `bridge_tests.rs`'s `sshd_binary()` and
 //! `LOOPBACK_SSH_FIXTURE` live behind `#[cfg(test)]` in the lib crate and are not visible
@@ -23,6 +23,7 @@
 //! `FERRYX_DAEMON_READY` on stdout and serves until Shutdown), so `Command::child.id()` is
 //! the daemon itself and a SIGKILL of that pid proves what these cases claim.
 
+use crate::support::free_port::free_port;
 #[allow(unused_imports)]
 use crate::support::hermetic_home;
 use ferryx_lib::daemon::protocol::{
@@ -836,14 +837,6 @@ fn spec(id: &str, label: &str, local_port: u16, destination_port: u16) -> Tunnel
         remote_port: destination_port,
         enabled: true,
     }
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .expect("reserve a loopback port");
-    let port = listener.local_addr().expect("reserved address").port();
-    drop(listener);
-    port
 }
 
 fn runtime_id_of(view: &TunnelView) -> String {

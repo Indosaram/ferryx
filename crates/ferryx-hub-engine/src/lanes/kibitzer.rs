@@ -11,6 +11,9 @@ use crate::error::{HubError, Result};
 
 const SPACING: TimeDelta = TimeDelta::minutes(30);
 
+/// The cause its model turn is recorded under.
+pub const CAUSE: &str = "kibitzer";
+
 /// Quiet hours are owner-local hours `[quiet_start, quiet_end)`.
 #[derive(Debug, Clone, Copy)]
 pub struct NudgeClock {
@@ -179,6 +182,11 @@ pub async fn ensure_lead(pool: &SqlitePool, lead: &str) -> Result<()> {
 pub trait ModelTurn: Send + Sync {
     async fn complete(&self, prompt: &str) -> Result<String>;
 
+    /// Why no turn can run now (a stop, a limit, no core yet), asked before a job's script runs.
+    async fn held(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Cron agent jobs pass the Hermes model id and `enabled_toolsets`.
     /// The default ignores both and runs [`Self::complete`].
     async fn complete_with(
@@ -328,10 +336,9 @@ async fn evaluate_with(
             return Err(error);
         }
     };
-    let reply = match model
-        .complete(&format!("{}\n\n{document}", kibitzer_prompt()))
-        .await
-    {
+    let prompt = format!("{}\n\n{document}", kibitzer_prompt());
+    let cause = crate::usage::CallCause::new(CAUSE);
+    let reply = match crate::usage::with_cause(cause, model.complete(&prompt)).await {
         Ok(reply) => reply,
         Err(_) => {
             restore_admitted(pool, lead, admitted).await?;

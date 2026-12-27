@@ -4,14 +4,18 @@
 # (clang + mold) and Rust toolchain (1.100.1) so R2 sccache keys stay 100% shared.
 FROM ubuntu:24.04
 
+LABEL org.opencontainers.image.source="https://github.com/Indosaram/ferryx" \
+      org.opencontainers.image.description="Pre-baked Ubuntu 24.04 CI toolchain image for Ferryx" \
+      org.opencontainers.image.licenses="MIT"
+
 ARG RUST_TOOLCHAIN=1.100.1
 ARG ZIG_VERSION=0.17.0
 ARG SCCACHE_VERSION=0.21.0
 ARG NEXTEST_VERSION=0.9.154
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    FERRYX_CI_IMAGE=1 \
     RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
@@ -41,8 +45,10 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Pinned Rust toolchain (rust-toolchain.toml) accessible to any container user.
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+# CARGO_HOME is scoped to the install step only so runtime Cargo uses $HOME/.cargo
+# (writable in GHA containers and matching actions/cache@v4 cargo-reg-v1 paths).
+RUN CARGO_HOME=/usr/local/cargo curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | CARGO_HOME=/usr/local/cargo sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
         --component clippy --component rustfmt --component llvm-tools --no-modify-path \
     && chmod -R a+rX /usr/local/rustup /usr/local/cargo
 
@@ -51,8 +57,9 @@ RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${Z
       | tar -xJ -C /usr/local \
     && ln -sfn "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
 
-# Bun runtime (system-wide).
-RUN BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash
+# Bun runtime (system-wide). Pass BUN_INSTALL to the piped bash, not curl.
+RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash \
+    && chmod a+rx /usr/local/bin/bun /usr/local/bin/bunx
 
 # Pinned sccache 0.21.0 and cargo-nextest.
 RUN curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \

@@ -26,6 +26,8 @@ impl DaemonServer {
     /// 2026-10-07 incident had to be reconstructed from, and it could not be.
     pub async fn shutdown_gracefully(&self, reason: &str) {
         tracing::warn!(reason, "Daemon shutting down");
+        // Runs beside the other steps; the exit waits for it below.
+        let cron = crate::hub_runtime::settle_cron_before_exit();
         // A pane can close and the daemon shut down before its spawned revoker runs. Wait for
         // those close-time revocations before the broker drains, so a live capability cannot
         // survive into the successor generation.
@@ -56,6 +58,7 @@ impl DaemonServer {
             .await;
             tracing::info!(?removed, "Removed this owner's public endpoint artifacts");
         }
+        cron.await;
     }
 
     /// Records a public endpoint file this owner serves (data/control socket, or on loopback
@@ -97,6 +100,10 @@ impl DaemonServer {
         // this process exits 0 holding no lock; no request means an ordinary start.
         #[cfg(unix)]
         let mut handover_expires_at: Option<u64> = None;
+        // The conversations the predecessor showed for its sessions, for one whose commit record
+        // does not carry them.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut described = Vec::new();
         // A committed handover's session accounting, finished and written once the keeper pass
         // below has run, so keeper ownership is checked against what this successor reattached.
         #[cfg(unix)]
@@ -238,6 +245,7 @@ impl DaemonServer {
                         expected_owners.insert(session_id.clone(), session);
                     }
                 }
+                described = described_conversations(&legacy_peer, &listed).await;
                 let mut adopted_sessions = Vec::new();
                 #[cfg(feature = "local-split-qa")]
                 let mut adopted_records: Vec<
@@ -1345,16 +1353,21 @@ impl DaemonServer {
                 .await?;
         } else if let Some(legacy) = handover_from.clone() {
             // The committed predecessor wrote its supervisor lease into the decision record;
-            // the lease client started with the hub renews it (plan todo 9).
+            // the lease client started with the hub renews it (plan todo 9). The conversations it
+            // learned from its agents are taken before anything here observes those agents.
             let manager = Arc::clone(&self.handover_manager);
-            if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
+            match ferryx_foundation::blocking::run_blocking(move || {
                 manager.adopt_recorded_supervisor_lease(&legacy);
-                Ok(())
+                Ok(HandoverManager::recorded_agent_conversations(&legacy))
             })
             .await
             {
-                tracing::warn!(%error, "Could not read the supervisor lease handed over at commit");
+                Ok(conversations) => self.adopt_learned_conversations(conversations),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read the state handed over at commit");
+                }
             }
+            self.adopt_described_conversations(described).await;
         }
         if handover_from.is_some() {
             self.import_input_ack_snapshots().await;

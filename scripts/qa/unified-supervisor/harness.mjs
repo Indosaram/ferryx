@@ -57,7 +57,7 @@ const OUTPUT_CAP_BYTES = 4 * 1024 * 1024;
 const LINEAGE_SLACK_MS = 5_000;
 export const MAX_SOCKET_PATH_BYTES = 100;
 // Windows: the daemon has no AF_UNIX socket and no named pipe; it publishes its
-// loopback TCP port in <runtime>\daemon.port (src-tauri/src/daemon/server.rs,
+// loopback TCP port in <runtime>\daemon.port (crates/ferryx-foundation/src/runtime_paths.rs,
 // get_socket_path under cfg(not(unix))). The binding limit there is MAX_PATH
 // (260 UTF-16 units including the NUL) for tools without long-path support;
 // 200 leaves headroom for the daemon's other runtime and data files.

@@ -1288,6 +1288,8 @@ pub mod test_support {
         entered_flag: AtomicBool,
         released_flag: AtomicBool,
         cancelled_flag: AtomicBool,
+        /// What a cancelled turn waits for before it ends, when that is held.
+        closing: Mutex<Option<Arc<Notify>>>,
     }
 
     fn latches() -> &'static Mutex<HashMap<String, Arc<HoldLatch>>> {
@@ -1306,6 +1308,7 @@ pub mod test_support {
                 entered_flag: AtomicBool::new(false),
                 released_flag: AtomicBool::new(false),
                 cancelled_flag: AtomicBool::new(false),
+                closing: Mutex::new(None),
             });
             latches()
                 .lock()
@@ -1320,6 +1323,13 @@ pub mod test_support {
                 .unwrap_or_else(|e| e.into_inner())
                 .push((call_id.to_owned(), name.to_owned()));
             self
+        }
+
+        /// Keeps a cancelled turn from ending until the returned signal, as a slow harness does.
+        pub fn hold_close(&self) -> Arc<Notify> {
+            let closing = Arc::new(Notify::new());
+            *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&closing));
+            closing
         }
 
         pub async fn wait_entered(&self) {
@@ -1413,6 +1423,14 @@ pub mod test_support {
             biased;
             () = cancel.cancelled() => {
                 latch.cancelled_flag.store(true, Ordering::SeqCst);
+                let closing = latch
+                    .closing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(closing) = closing {
+                    closing.notified().await;
+                }
                 Some(Ok(TurnExecutionOutcome::Cancelled {
                     partial_reply: partial,
                     tool_calls: recorded_tools,

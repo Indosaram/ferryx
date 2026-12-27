@@ -508,3 +508,137 @@ test("an idle clean worktree with a checked-out submodule is removed, one with l
   expect(r.code).toBe(0);
   expect([clean, untracked, inModule].map(wt => existsSync(wt))).toEqual([false, true, true]);
 });
+
+test("LRU budget pass evicts oldest recent build/<pkg>/<hash> units while keeping newest units and legacy build-script dirs", async () => {
+  const env = setupJanitorEnv("lru-budget");
+  const profile = join(env.wtRoot, ".target-slot-1", "debug");
+  const payload = "x".repeat(256 * 1024); // ~256 KB per unit
+  const hashes = ["0000000000000001", "0000000000000002", "0000000000000003", "0000000000000004"];
+  const dirs = hashes.map((h, i) => {
+    const dir = join(profile, "build", "ferryx", h);
+    mkdirSync(join(dir, "out"), { recursive: true });
+    writeFileSync(join(dir, "out", "blob"), payload);
+    // All recent (< 1 hour old), so age-based 72h pruning skips them.
+    const at = new Date(Date.now() - (hashes.length - i) * 60_000);
+    utimesSync(join(dir, "out", "blob"), at, at);
+    utimesSync(dir, at, at);
+    return dir;
+  });
+  const legacyDir = join(profile, "build", "ring-aaaaaaaaaaaaaaaa");
+  mkdirSync(join(legacyDir, "out"), { recursive: true });
+  writeFileSync(join(legacyDir, "out", "legacy"), payload);
+  writeFileSync(join(profile, ".cargo-lock"), "");
+
+  // 4 build-dir units + 1 legacy unit = ~1320 KB total. Capping at 850 KB needs ~470 KB
+  // reclaimed (~2 units), so the oldest two recent build-dir units are evicted and newest two stay.
+  const r = await runJanitor(env, {
+    FERRYX_JANITOR_TARGET_MAX_KB: "850",
+    FERRYX_JANITOR_LOW_DISK_KB: "0",
+    DRY_RUN: "0",
+  });
+  expect(r.code).toBe(0);
+  expect(dirs.map(existsSync)).toEqual([false, false, true, true]);
+  expect(existsSync(legacyDir)).toBe(true);
+  expect(readFileSync(join(env.stateDir, "ferryx-janitor.log"), "utf8")).toContain("pruned-lru [");
+});
+
+test("stale fx-tmp scratch is pruned while fx-sccache-* state is preserved", async () => {
+  const env = setupJanitorEnv("fx-tmp");
+  const fxTmp = join(env.root, "fx-tmp");
+  const oldScratch = join(fxTmp, "old-run-dir");
+  const freshScratch = join(fxTmp, "fresh-run-dir");
+  const sccState = join(fxTmp, "fx-sccache-s3-probe-1000");
+  mkdirSync(oldScratch, { recursive: true });
+  mkdirSync(freshScratch, { recursive: true });
+  writeFileSync(join(oldScratch, "f"), "old");
+  writeFileSync(join(freshScratch, "f"), "fresh");
+  writeFileSync(sccState, "ok");
+  makeOld(join(oldScratch, "f"), 5);
+  makeOld(oldScratch, 5);
+  makeOld(sccState, 10);
+
+  const r = await runJanitor(env, {
+    FERRYX_JANITOR_TMP_DIR: join(env.root, "tmp"),
+    FERRYX_JANITOR_FX_TMP_DIR: fxTmp,
+    DRY_RUN: "0",
+  });
+  expect(r.code).toBe(0);
+  expect(existsSync(oldScratch)).toBe(false);
+  expect(existsSync(freshScratch)).toBe(true);
+  expect(existsSync(sccState)).toBe(true);
+  expect(readFileSync(join(env.stateDir, "ferryx-janitor.log"), "utf8")).toContain("removed [fx-tmp]: count=1 ");
+});
+
+test("install-disk-janitor falls back to a single detached background loop when systemd user bus is unavailable", async () => {
+  const root = mkTmp("fx-inst-fallback-");
+  const home = join(root, "home");
+  const binDir = join(root, "bin");
+  const stateDir = join(root, "state");
+  const runtimeDir = join(root, "runtime");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runtimeDir, { recursive: true });
+
+  const fakeJanitor = join(root, "ferryx-disk-janitor.sh");
+  writeFileSync(fakeJanitor, "#!/usr/bin/env sh\nexit 0\n");
+  // Stub systemctl that fails show-environment (Docker container without systemd user bus).
+  writeFileSync(join(binDir, "systemctl"), '#!/usr/bin/env sh\necho "Failed to connect to bus" >&2\nexit 1\n', { mode: 0o755 });
+
+  const installer = join(import.meta.dir, "lib", "install-disk-janitor.sh");
+  const pidFile = join(stateDir, "ferryx-disk-janitor-loop.pid");
+  const runInstaller = async () => {
+    const proc = Bun.spawn(
+      ["sh", installer, fakeJanitor, join(home, "code/ferryx"), join(home, "code/ferryx-wt"), join(home, "code/ferryx-wt/.target")],
+      {
+        env: {
+          ...process.env,
+          HOME: home,
+          XDG_STATE_HOME: stateDir,
+          XDG_RUNTIME_DIR: runtimeDir,
+          CARGO_TARGET_DIR: join(home, "code/ferryx-wt/.target-slot-1"),
+          FERRYX_JANITOR_INTERVAL_SECS: "60",
+          PATH: `${binDir}:${process.env.PATH}`,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, stdout, stderr };
+  };
+
+  let loopPid = 0;
+  try {
+    const r1 = await runInstaller();
+    expect(r1.code).toBe(0);
+    expect(r1.stderr).toContain("started background janitor loop");
+    expect(existsSync(pidFile)).toBe(true);
+    loopPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(loopPid).toBeGreaterThan(0);
+
+    // Second run with unchanged scripts keeps the exact same loop running (idempotent).
+    const r2 = await runInstaller();
+    expect(r2.code).toBe(0);
+    expect(r2.stderr).toContain(`background janitor loop already running (pid ${loopPid})`);
+    expect(Number(readFileSync(pidFile, "utf8").trim())).toBe(loopPid);
+
+    // On Linux, verify the loop's /proc/<pid>/environ does NOT carry CARGO_TARGET_DIR.
+    const envPath = `/proc/${loopPid}/environ`;
+    if (existsSync(envPath)) {
+      const envText = readFileSync(envPath, "utf8");
+      expect(envText).not.toContain("CARGO_TARGET_DIR=");
+      expect(envText).not.toContain(".target-slot-1");
+    }
+  } finally {
+    if (loopPid > 0) {
+      try {
+        process.kill(loopPid, "SIGTERM");
+      } catch {}
+    }
+  }
+});

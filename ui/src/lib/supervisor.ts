@@ -49,6 +49,8 @@ export type SupervisorStore = {
   readonly release: () => void;
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => SupervisorSnapshot;
+  /** The daemon has not answered the first read yet; a failed read is an answer too. */
+  readonly awaitingFirst: () => boolean;
   readonly getLastUnified: () => UnifiedSupervisorView | null;
   readonly rememberPanelSnapshot: (holderMachineId: string, snapshot: PanelSnapshot) => void;
   /** The last panel read from `holderMachineId`; null when none was, or it came from another holder. */
@@ -71,6 +73,7 @@ export function createSupervisorStore(supervisorId?: string): SupervisorStore {
   // The last panel read from a holder, kept so a standby shows it while that holder is unreachable.
   let lastPanel: { readonly holderMachineId: string; readonly snapshot: PanelSnapshot } | null = null;
   let supported = true;
+  let answered = false;
   const listeners = new Set<() => void>();
   let started: Promise<void> | null = null;
   let unlisten: (() => void) | null = null;
@@ -78,14 +81,16 @@ export function createSupervisorStore(supervisorId?: string): SupervisorStore {
 
   const publish = (next: SupervisorSnapshot) => {
     snapshot = next;
+    answered = true;
     if (next.supervisor) lastUnified = next.supervisor;
     for (const listener of listeners) listener();
   };
 
   const refresh = async () => {
     try {
-      publish(normalizeSnapshot(await command("cmd_supervisor_snapshot")));
+      const next = normalizeSnapshot(await command("cmd_supervisor_snapshot"));
       supported = true;
+      publish(next);
     } catch (error) {
       // Show the off state rather than stale data, and say why: an older daemon reports that it
       // needs an upgrade, which is not the same as no hub.
@@ -130,6 +135,7 @@ export function createSupervisorStore(supervisorId?: string): SupervisorStore {
     },
     subscribe,
     getSnapshot: () => snapshot,
+    awaitingFirst: () => !answered && isTauri(),
     getLastUnified: () => lastUnified,
     rememberPanelSnapshot: (holderMachineId, panel) => {
       lastPanel = { holderMachineId, snapshot: panel };

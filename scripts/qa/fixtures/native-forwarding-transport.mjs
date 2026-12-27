@@ -474,13 +474,13 @@ export class NativeForwardingTransport extends EventEmitter {
   // 7. changeOwnerEpoch: throws typed missing product seam error until implemented in Rust daemon
   async changeOwnerEpoch({ target, holdRecovery = false, signal } = {}) {
     if (signal?.aborted) throw signal.reason;
-    throw new Error('UNAVAILABLE_SEAM_AUTHORITY_EPOCH: Isolated owner-routing replacement seam is unavailable in Rust product daemon (requires QaAdvanceAuthorityEpoch in src-tauri/src/daemon/server.rs)');
+    throw new Error('UNAVAILABLE_SEAM_AUTHORITY_EPOCH: Isolated owner-routing replacement seam is unavailable in Rust product daemon (requires QaAdvanceAuthorityEpoch in crates/ferryx-daemon/src/daemon/server.rs)');
   }
 
   // 8. emitOutput: throws typed missing product seam error until implemented in Rust daemon
   async emitOutput({ target, marker, signal } = {}) {
     if (signal?.aborted) throw signal.reason;
-    throw new Error('UNAVAILABLE_SEAM_FIXTURE_OUTPUT: Fixture process output command seam is unavailable in Rust product daemon (requires QaCommandFixtureOutput in src-tauri/src/daemon/server.rs)');
+    throw new Error('UNAVAILABLE_SEAM_FIXTURE_OUTPUT: Fixture process output command seam is unavailable in Rust product daemon (requires QaCommandFixtureOutput in crates/ferryx-daemon/src/daemon/server.rs)');
   }
 
   // 9. prearmFinalDrain

@@ -2,6 +2,25 @@
 use super::super::*;
 use super::Obs;
 
+fn asked_after_outage(n: usize) -> String {
+    format!(
+        "Upstream errors outlasted the retry budget for {}; asked the owner",
+        sessions(n)
+    )
+}
+
+/// The session to try after `tried`: the next failing one, in turn, so that one whose retries
+/// always fail never keeps the others waiting.
+fn next_probe(faulted: &[SessionRef], tried: &SessionRef) -> Option<SessionRef> {
+    let first = |a: &&SessionRef, b: &&SessionRef| a.as_str().cmp(b.as_str());
+    faulted
+        .iter()
+        .filter(|r| r.as_str() > tried.as_str())
+        .min_by(first)
+        .or_else(|| faulted.iter().min_by(first))
+        .cloned()
+}
+
 impl RecoveryScheduler {
     pub(in super::super) async fn upstream(
         &self,
@@ -28,6 +47,8 @@ impl RecoveryScheduler {
         // A confirmed member that faults again is no longer confirmed: it leaves `done` and
         // is retried on the backoff, in this same incident.
         for r in &faulted {
+            inc.left.remove(r);
+            inc.told.remove(r);
             if !st.sent.contains_key(r) && inc.done.remove(r) {
                 inc.attempts += 1;
                 inc.hold
@@ -54,12 +75,25 @@ impl RecoveryScheduler {
             }
         }
         faulted.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        // Whether a member still waits is read from that member alone: one that works again
+        // without a pending resume leaves at once, whatever the others do, and so does one that
+        // ended.
+        let left: Vec<SessionRef> = inc
+            .open_members()
+            .into_iter()
+            .filter(|r| {
+                st.gone(r, now, confirm)
+                    || obs.contains_key(*r) && !faulted.contains(*r) && !st.sent.contains_key(*r)
+            })
+            .cloned()
+            .collect();
+        inc.left.extend(left);
         // A member that is in the fleet but not observed this pass (unreadable, or showing a
         // prompt) is neither gone nor recovered: nothing closes while one is held (L2).
         let held = inc
-            .ever
-            .iter()
-            .any(|r| !inc.done.contains(r) && !obs.contains_key(r) && !st.gone(r, now, confirm));
+            .open_members()
+            .into_iter()
+            .any(|r| !obs.contains_key(r) && !st.gone(r, now, confirm));
         let mut pending: Vec<SessionRef> = st
             .sent
             .keys()
@@ -82,7 +116,7 @@ impl RecoveryScheduler {
                 inc.failed_try_ms = Some(sent_at);
                 inc.succeeded = false;
                 inc.done.remove(&r);
-                inc.primary = r.clone();
+                inc.primary = next_probe(&faulted, &r).unwrap_or(r);
                 inc.attempts += 1;
                 inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
             } else if o.progress {
@@ -98,31 +132,39 @@ impl RecoveryScheduler {
                 inc.attempts += 1;
                 inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
                 if !inc.succeeded {
-                    inc.primary = r;
+                    inc.primary = next_probe(&faulted, &r).unwrap_or(r);
                 }
             }
         }
-        if inc.escalated.is_none() {
-            let summary = format!(
-                "Retrying {} after upstream errors",
-                sessions(inc.ever.len())
-            );
-            self.row(inc, ActionKind::Retried, summary, true, now).await;
+        // With nobody left to retry the incident closes below.
+        let open = inc.open_members().len();
+        if open > 0 {
+            let (kind, summary) = if inc.escalated.is_none() {
+                let summary = format!("Retrying {} after upstream errors", sessions(open));
+                (ActionKind::Retried, summary)
+            } else {
+                (ActionKind::Escalated, asked_after_outage(open))
+            };
+            self.row(inc, kind, summary, true, now).await;
         }
         if !inc.succeeded && !st.sent.contains_key(&inc.primary) {
             if !faulted.contains(&inc.primary) {
-                match faulted.first() {
-                    Some(next) => inc.primary = next.clone(),
+                match next_probe(&faulted, &inc.primary) {
+                    Some(next) => inc.primary = next,
                     None if !held => inc.succeeded = true,
                     None => {}
                 }
             }
-            if !inc.succeeded && inc.next_at_ms <= now {
+            // The primary itself may work while another member is held: it is not resumed then.
+            if !inc.succeeded && inc.next_at_ms <= now && faulted.contains(&inc.primary) {
                 if let Some(o) = obs.get(&inc.primary) {
                     if !self.resume(st, o, rules, false, &mut none, now).await {
                         inc.failed_try_ms = Some(now);
                         inc.attempts += 1;
                         inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
+                        if let Some(next) = next_probe(&faulted, &inc.primary) {
+                            inc.primary = next;
+                        }
                     }
                 }
             }
@@ -131,18 +173,24 @@ impl RecoveryScheduler {
         // terminal), so it cannot be tried, nor can a resume already sent to it be judged.
         // After a whole confirmation window (a one-pass blip is not an outage) that is a
         // failed try on the backoff, so an outage that also hides the sessions still reaches
-        // the budget (N1). Nothing is sent blind: a pending resume stays pending.
+        // the budget (N1). Nothing is sent blind: a pending resume stays pending. A carried
+        // session is tried without being observed, and one out of the fleet is about to end.
         let due = inc
             .next_at_ms
             .max(st.sent.get(&inc.primary).copied().unwrap_or(i64::MIN));
         if !inc.succeeded
             && inc.next_at_ms <= now
             && !obs.contains_key(&inc.primary)
+            && !st.carried.contains_key(&inc.primary)
+            && st.present.contains(&inc.primary)
             && now.saturating_sub(due) >= confirm
         {
             inc.failed_try_ms = Some(now);
             inc.attempts += 1;
             inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
+            if let Some(next) = next_probe(&faulted, &inc.primary) {
+                inc.primary = next;
+            }
         }
         if inc.succeeded {
             for r in &faulted {
@@ -156,9 +204,8 @@ impl RecoveryScheduler {
                     continue;
                 }
                 if let Some(o) = obs.get(r) {
-                    if self.resume(st, o, rules, false, &mut none, now).await {
-                        inc.done.insert(r.clone());
-                    } else {
+                    // It is done once its resume is confirmed.
+                    if !self.resume(st, o, rules, false, &mut none, now).await {
                         inc.failed_try_ms = Some(now);
                     }
                 }
@@ -170,28 +217,38 @@ impl RecoveryScheduler {
                 && faulted.iter().all(|r| inc.done.contains(r))
             {
                 // Only sessions still in the fleet were resumed: a vanished one is not. A
-                // member that is still here and healthy recovered on its own.
+                // member that is still here and healthy recovered on its own, unless the owner
+                // was asked about it.
+                let told = inc.told.len();
                 let resumed = inc.done.iter().filter(|r| st.present.contains(*r)).count();
-                let here = inc.ever.iter().filter(|r| st.present.contains(*r)).count();
-                if resumed == 0 && here > 0 {
+                let here = inc
+                    .ever
+                    .iter()
+                    .filter(|r| st.present.contains(*r) && !inc.told.contains(*r))
+                    .count();
+                let (kind, mut summary) = if resumed > 0 {
+                    let summary = format!("Resumed {} after upstream errors", sessions(resumed));
+                    (ActionKind::Resumed, summary)
+                } else if here > 0 {
                     let summary = format!(
                         "{} recovered from upstream errors on their own",
                         sessions(here)
                     );
-                    self.row(inc, ActionKind::Finished, summary, false, now)
-                        .await;
-                } else if resumed == 0 {
+                    (ActionKind::Finished, summary)
+                } else if told > 0 {
+                    let summary = "Could not resume after upstream errors".to_owned();
+                    (ActionKind::Escalated, summary)
+                } else {
                     let summary = format!(
                         "{} ended before they could be resumed",
                         sessions(inc.ever.len())
                     );
-                    self.row(inc, ActionKind::Finished, summary, false, now)
-                        .await;
-                } else {
-                    let summary = format!("Resumed {} after upstream errors", sessions(resumed));
-                    self.row(inc, ActionKind::Resumed, summary, false, now)
-                        .await;
+                    (ActionKind::Finished, summary)
+                };
+                if told > 0 {
+                    summary += &format!("; asked the owner about {}", sessions(told));
                 }
+                self.row(inc, kind, summary, false, now).await;
                 self.finish(inc);
             }
         }
@@ -215,7 +272,7 @@ impl RecoveryScheduler {
             && inc.escalated.is_none()
             && inc.failed_try_ms.is_some_and(|at| at >= deadline)
         {
-            let n = inc.ever.len();
+            let n = inc.open_members().len();
             let mins = minutes(budget);
             let every = minutes(every_secs(rules) * 1000);
             self.escalate(
@@ -229,10 +286,7 @@ impl RecoveryScheduler {
                 ),
                 now,
             );
-            let summary = format!(
-                "Upstream errors outlasted the retry budget for {}; asked the owner",
-                sessions(n)
-            );
+            let summary = asked_after_outage(n);
             self.row(inc, ActionKind::Escalated, summary, true, now)
                 .await;
         }
@@ -248,13 +302,25 @@ impl RecoveryScheduler {
     ) {
         let confirm = confirm_ms(rules);
         let Some(o) = obs.get(&inc.primary) else {
-            // In the fleet but not observed: wait. Gone: it ended, which is not a resume.
-            if !st.gone(&inc.primary, now, confirm) {
+            let title = &inc.title;
+            let (kind, summary) = if inc.done.contains(&inc.primary) {
+                let summary = format!("Resumed {title} after the usage limit reset");
+                (ActionKind::Resumed, summary)
+            } else if inc.told.contains(&inc.primary) {
+                let summary = format!("Could not resume {title} by itself; asked the owner");
+                (ActionKind::Escalated, summary)
+            } else if inc.left.contains(&inc.primary) {
+                let summary = format!("{title} no longer waits for its usage limit");
+                (ActionKind::Finished, summary)
+            } else if st.gone(&inc.primary, now, confirm) {
+                // It ended, which is not a resume.
+                let summary = format!("{title} hit its usage limit and has ended");
+                (ActionKind::Finished, summary)
+            } else {
+                // In the fleet but not observed: wait.
                 return;
-            }
-            let summary = format!("{} hit its usage limit and has ended", inc.title);
-            self.row(inc, ActionKind::Finished, summary, false, now)
-                .await;
+            };
+            self.row(inc, kind, summary, false, now).await;
             self.finish(inc);
             return;
         };
@@ -315,6 +381,21 @@ impl RecoveryScheduler {
             && !self.resume(st, o, rules, false, &mut none, now).await
         {
             inc.next_at_ms = now + quota_ms(rules);
+            // A pause refuses the resume too; that is no failed try.
+            if !self.deps.pause.session_paused(&inc.primary).await {
+                inc.attempts += 1;
+                if inc.attempts >= max {
+                    self.escalate(
+                        inc,
+                        format!("{title} cannot be resumed after its usage limit."),
+                        ["Keep trying", "Stop the session"],
+                        [Choice::KeepGoing, Choice::Stop],
+                        "The resume text could not be sent repeatedly; trying again costs nothing"
+                            .to_owned(),
+                        now,
+                    );
+                }
+            }
         }
     }
 
@@ -327,15 +408,27 @@ impl RecoveryScheduler {
         now: i64,
     ) {
         let Some(o) = obs.get(&inc.primary) else {
-            // Gone: the session ended, which is not a recovery.
-            if st.gone(&inc.primary, now, confirm_ms(rules)) {
-                if !inc.last_row.is_empty() {
-                    let summary = format!("{} ended while being recovered", inc.title);
-                    self.row(inc, ActionKind::Finished, summary, false, now)
-                        .await;
-                }
-                self.finish(inc);
+            let title = &inc.title;
+            let (kind, summary) = if inc.done.contains(&inc.primary) {
+                let summary = format!("Restarted stalled {title}; it is working again");
+                (ActionKind::Resumed, summary)
+            } else if inc.told.contains(&inc.primary) {
+                let summary = format!("Could not tell whether {title} is done; asked the owner");
+                (ActionKind::Escalated, summary)
+            } else if inc.left.contains(&inc.primary) {
+                let summary = format!("{title} recovered from its stall on its own");
+                (ActionKind::Finished, summary)
+            } else if st.gone(&inc.primary, now, confirm_ms(rules)) {
+                // The session ended, which is not a recovery.
+                let summary = format!("{title} ended while being recovered");
+                (ActionKind::Finished, summary)
+            } else {
+                return;
+            };
+            if !inc.last_row.is_empty() {
+                self.row(inc, kind, summary, false, now).await;
             }
+            self.finish(inc);
             return;
         };
         let title = o.session.title.clone();

@@ -11,7 +11,7 @@ use crate::chat::owner_reply::{claims_acceptance, render_reply, stalled_goal, NO
 use crate::chat::work_tools::ChatWorkTools;
 use crate::supervisor::admission::{ActorContext, OwnerChoices, SubmitOutcome};
 use crate::supervisor::app_work::{
-    AppTurnGuard, OwnerChannel, QuestionAnswer, RetryStatus, TurnOrigin, TurnRecord,
+    AppTurnGuard, OwnerChannel, RetryStatus, TurnOrigin, TurnRecord,
 };
 use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest};
 use crate::supervisor::{goal_of, RunState};
@@ -31,7 +31,7 @@ use crate::supervisor::{
 fn slack_turn(
     scope: &ConversationScope,
     actor: ActorContext,
-    question: Option<QuestionAnswer>,
+    reference: Option<String>,
 ) -> AppTurnGuard {
     let part = |index| scope.channel_key.split(':').nth(index).unwrap_or_default();
     AppTurnGuard::begin_from(
@@ -44,7 +44,7 @@ fn slack_turn(
         &actor.source_message_id,
         &actor.source_body,
         actor.channel_binding_id,
-        question,
+        reference.map(crate::supervisor::questions::Reference::Message),
         TurnOrigin {
             principal: Some(actor.principal),
             source_message_id: Some(actor.source_message_id.clone()),
@@ -65,6 +65,8 @@ const CLAIM: &str = "Done, I registered the task and started work.";
 struct FakeConversation {
     tools: ChatWorkTools,
     submit: bool,
+    /// Whether a turn asks for its own status, before any submit.
+    status: bool,
     /// Whether the turn can send a follow-up to running work as a correction, as the core
     /// does; off unless the test builds a [`Self::correcting`] one.
     corrects: bool,
@@ -75,6 +77,10 @@ struct FakeConversation {
     block: Option<Arc<tokio::sync::Notify>>,
     /// When set, after a submit that asked a question the turn recommends this option.
     recommend: Option<usize>,
+    /// When set, a turn signals it once its tool calls are done and then runs until it is stopped.
+    hold: Option<Arc<tokio::sync::Notify>>,
+    /// Whether a turn fails once its tool calls are done.
+    fail_after: bool,
     turns: AtomicUsize,
     messages: Mutex<Vec<String>>,
 }
@@ -87,12 +93,15 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit,
+            status: false,
             corrects: false,
             reply: reply.into(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
             block: None,
             recommend: None,
+            hold: None,
+            fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
         })
@@ -113,12 +122,15 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
+            status: false,
             corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(Some(error.to_owned())),
             block: None,
             recommend: None,
+            hold: None,
+            fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
         })
@@ -132,12 +144,15 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
+            status: false,
             corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
             block: Some(started),
             recommend: None,
+            hold: None,
+            fail_after: false,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
         })
@@ -171,6 +186,18 @@ impl Conversation for FakeConversation {
         if let Some(started) = &self.block {
             started.notify_one();
             std::future::pending::<()>().await;
+        }
+        if self.status {
+            self.tools
+                .handle(WorkToolRequest {
+                    engine_corrects: self.corrects,
+                    request_id: "req-0".into(),
+                    scope: scope.clone(),
+                    turn: Some(turn),
+                    call: WorkToolCall::Status { goal_id: None },
+                })
+                .await
+                .map_err(|rejection| rejection.message)?;
         }
         if self.submit {
             self.tools
@@ -216,6 +243,15 @@ impl Conversation for FakeConversation {
                     .map_err(|rejection| rejection.message)?;
             }
         }
+        if let Some(done) = &self.hold {
+            done.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if self.fail_after {
+            return Err("provider: unavailable".into());
+        }
+        // As the engine does at the end of a turn.
+        self.tools.finish_turn(scope, turn).await;
         Ok(self.reply.clone())
     }
 

@@ -53,10 +53,13 @@ pub mod panel_frame_probe {
 pub const PANEL_SESSION_EVENT: &str = "panel.session";
 
 /// What a paired supervisor needs beside an observation to tell a hung turn from one that is
-/// slow or was stopped by the owner: the fleet entry's fields of the same names.
+/// slow or was stopped by the owner, and an idle agent from one that left its pane: the fleet
+/// entry's fields of the same names.
 #[derive(Default)]
 struct TurnSigns {
     agent_reported_at_ms: Option<i64>,
+    agent_released: Option<bool>,
+    agent_present: Option<bool>,
     output_at_ms: Option<i64>,
     screen_working: Option<bool>,
 }
@@ -66,6 +69,8 @@ impl TurnSigns {
         state: &super::state::RemoteGatewayState,
         observation: &crate::agent_control::events::AgentObservation,
     ) -> Self {
+        use super::server::agent_control_service::agent_present;
+
         let session_id = &observation.session_id;
         // Only a working session is judged; another's screen is not worth reading.
         let screen = match observation.state {
@@ -77,6 +82,11 @@ impl TurnSigns {
         };
         Self {
             agent_reported_at_ms: state.agent_observers.last_report(session_id),
+            agent_released: state.agent_released(session_id),
+            agent_present: agent_present(state, session_id, || {
+                let hub = state.terminal_service.output_hub();
+                Some(hub.visible_screen_text(session_id)?.text)
+            }),
             output_at_ms: state.agent_observers.last_output(session_id),
             screen_working: screen.map(|screen| {
                 crate::daemon::agent_observer::screen_shows_turn(&screen.text, &screen.title)
@@ -98,6 +108,8 @@ fn panel_session_frame(
 ) -> String {
     let mut frame = observation.slim();
     frame["agentReportedAtMs"] = json!(signs.agent_reported_at_ms);
+    frame["agentReleased"] = json!(signs.agent_released);
+    frame["agentPresent"] = json!(signs.agent_present);
     frame["outputAtMs"] = json!(signs.output_at_ms);
     frame["screenWorking"] = json!(signs.screen_working);
     frame["type"] = json!(PANEL_SESSION_EVENT);
@@ -489,6 +501,8 @@ pub async fn serve(
     // Subscribed before the inventory boundary, so a frame published after that boundary is queued.
     let mut history_rx = state.agent_events.subscribe_history();
     let mut history_open = true;
+    let mut pane_agents_rx = state.pane_agents.subscribe();
+    let mut pane_agents = pane_agents_rx.borrow_and_update().clone();
     let mut prompts = crate::agent_control::events::PromptChangeFilter::default();
     let mut panel = PanelTransitions::default();
     let mut tombstones = PanelTombstones::default();
@@ -784,6 +798,23 @@ pub async fn serve(
                     },
                     Err(broadcast::error::RecvError::Closed) => agent_open = false,
                 },
+                // An agent that left an idle pane, or came back to it, moves no reading: the pane's
+                // latest one goes out again with the new `agentReleased` and `agentPresent`.
+                Ok(()) = pane_agents_rx.changed() => {
+                    let listed = pane_agents_rx.borrow_and_update().clone();
+                    let ids: std::collections::HashSet<&String> =
+                        listed.keys().chain(pane_agents.keys()).collect();
+                    for id in ids {
+                        if listed.get(id) == pane_agents.get(id) { continue; }
+                        let Some(observation) = state.agent_events.latest(id) else { continue };
+                        if tombstones.admits(&observation) && work_tx.try_send(observation).is_err() {
+                            panel.clear();
+                            if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await { return; }
+                            break;
+                        }
+                    }
+                    pane_agents = listed;
+                },
                 removed = removed_rx.recv(), if removed_open => match removed {
                     Ok((session_id, head)) => {
                         if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
@@ -974,7 +1005,10 @@ mod panel_frame_tests {
             event_sequence: None,
             fault_id: None,
             fault_at_ms: None,
+            conversation_id: None,
             agent_reported_at_ms: None,
+            agent_released: None,
+            agent_present: None,
             output_at_ms: None,
             screen_working: None,
             state_since_ms: None,
@@ -1025,6 +1059,8 @@ mod panel_frame_tests {
     fn a_non_owner_panel_frame_names_the_transition_and_carries_no_prompt_body() {
         let signs = TurnSigns {
             agent_reported_at_ms: Some(1),
+            agent_released: Some(false),
+            agent_present: Some(true),
             output_at_ms: Some(2),
             screen_working: Some(true),
         };
@@ -1032,6 +1068,8 @@ mod panel_frame_tests {
             serde_json::from_str(&panel_session_frame("mac", &observation(), &signs, None))
                 .unwrap();
         assert_eq!(frame["agentReportedAtMs"], 1);
+        assert_eq!(frame["agentReleased"], false);
+        assert_eq!(frame["agentPresent"], true);
         assert_eq!(frame["outputAtMs"], 2);
         assert_eq!(frame["screenWorking"], true);
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);

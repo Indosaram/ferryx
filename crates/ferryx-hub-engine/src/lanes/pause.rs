@@ -110,89 +110,40 @@ pub async fn pause_in(
 /// Clears an active pause; false when the lane was not paused.
 pub async fn resume(pool: &SqlitePool, key: &str) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
+    let cleared = resume_in(&mut tx, key).await?;
+    tx.commit().await?;
+    Ok(cleared)
+}
+
+/// [`resume`] inside the caller's transaction.
+pub async fn resume_in(conn: &mut sqlx::SqliteConnection, key: &str) -> Result<bool> {
     let now = now_rfc3339();
     let cleared = sqlx::query(
         "UPDATE lane_pauses SET resumed_at = ? WHERE lane_key = ? AND resumed_at IS NULL",
     )
     .bind(&now)
     .bind(key)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if cleared.rows_affected() != 1 {
         return Ok(false);
     }
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(key)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
     sqlx::query("INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES (?, ?, ?, ?, 'resumed')")
         .bind(key)
         .bind(&now)
         .bind(&status)
         .bind(&status)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("UPDATE lanes SET last_activity_at = ?, updated_at = ? WHERE key = ?")
         .bind(&now)
         .bind(&now)
         .bind(key)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
     Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lanes::state::{insert_lane, transition, LaneStatus};
-
-    #[tokio::test]
-    async fn a_paused_lane_keeps_its_status_and_reopen_keeps_the_hold() {
-        let pool = crate::storage::memory().await.unwrap();
-        let rt = crate::supervisor::SupervisorRuntime::of_test_thread();
-        insert_lane(&pool, "ledger", "Ledger", "lead", "/tmp", "file marker")
-            .await
-            .unwrap();
-        transition(&pool, "ledger", LaneStatus::Working, Some("launched"))
-            .await
-            .unwrap();
-        assert!(pause(&pool, &rt, "ledger", "session:lead").await.unwrap());
-        assert!(!pause(&pool, &rt, "ledger", "session:lead").await.unwrap());
-        assert!(is_paused(&pool, "ledger").await.unwrap());
-        assert!(paused_keys(&pool).await.unwrap().contains("ledger"));
-        let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'ledger'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(status, "working");
-        assert!(resume(&pool, "ledger").await.unwrap());
-        assert!(!resume(&pool, "ledger").await.unwrap());
-        assert!(pause(&pool, &rt, "nope", "x").await.is_err());
-
-        // Paused, then force-closed: the pause survives the close, and a reopen clears it.
-        assert!(pause(&pool, &rt, "ledger", "session:lead").await.unwrap());
-        transition(
-            &pool,
-            "ledger",
-            LaneStatus::Closed,
-            Some("forced: done by hand"),
-        )
-        .await
-        .unwrap();
-        assert!(is_paused(&pool, "ledger").await.unwrap());
-        assert!(pause(&pool, &rt, "ledger", "x").await.is_err());
-        transition(&pool, "ledger", LaneStatus::Working, Some("note: reopened"))
-            .await
-            .unwrap();
-        assert!(is_paused(&pool, "ledger").await.unwrap());
-        let reasons: Vec<Option<String>> = sqlx::query_scalar(
-            "SELECT reason FROM lane_history WHERE lane_key = 'ledger' ORDER BY id",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert!(reasons.contains(&Some("paused".into())));
-        assert!(reasons.contains(&Some("resumed".into())));
-    }
 }

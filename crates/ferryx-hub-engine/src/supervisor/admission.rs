@@ -294,7 +294,20 @@ pub async fn handle_message(
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects, None, None).await,
+        Some(work) => {
+            submit_scoped(
+                pool,
+                rt,
+                actor,
+                work,
+                None,
+                engine_corrects,
+                None,
+                None,
+                None,
+            )
+            .await
+        }
     }
 }
 
@@ -310,7 +323,7 @@ pub async fn submit_work(
     actor: &ActorContext,
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
-    submit_scoped(pool, rt, actor, work, None, false, None, None).await
+    submit_scoped(pool, rt, actor, work, None, false, None, None, None).await
 }
 
 /// What the conversation turn submitting work knows. A message may hold several pieces of
@@ -325,6 +338,9 @@ pub struct TurnSubmit<'a> {
     pub owner_hold: Option<String>,
     /// The engine can send `correct` ([`handle_message`]).
     pub engine_corrects: bool,
+    /// The question whose answer, recorded for the actor's message, becomes this work
+    /// ([`AdmitTerms::answers`]).
+    pub answers: Option<&'a str>,
 }
 
 /// The goals a turn's outcomes registered.
@@ -358,6 +374,7 @@ pub async fn submit_turn_work(
         work,
         turn.owner_hold,
         turn.engine_corrects,
+        turn.answers,
         Some(&item),
         None,
     )
@@ -383,6 +400,7 @@ pub async fn submit_turn_plan(
         work,
         turn.owner_hold,
         turn.engine_corrects,
+        turn.answers,
         Some(&item),
         Some(parts),
     )
@@ -413,7 +431,7 @@ impl<'a> WorkItem<'a> {
 }
 
 /// `refuse_live_thread`: a submit in a thread whose goal of an earlier message still runs is
-/// refused [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]).
+/// refused [`SUPERVISOR_GOAL_LIVE`] ([`handle_message`]). `answers`: [`TurnSubmit::answers`].
 #[allow(clippy::too_many_arguments)]
 async fn submit_scoped(
     pool: &SqlitePool,
@@ -422,6 +440,7 @@ async fn submit_scoped(
     work: &SubmitWork,
     owner_hold: Option<String>,
     refuse_live_thread: bool,
+    answers: Option<&str>,
     item: Option<&WorkItem<'_>>,
     parts: Option<&[PlanPart]>,
 ) -> Result<SubmitOutcome, AdmissionError> {
@@ -452,7 +471,7 @@ async fn submit_scoped(
         });
     }
     admit_scoped(
-        pool, rt, &identity, actor, &source, work, owner_hold, None, None, item, parts,
+        pool, rt, &identity, actor, &source, work, owner_hold, None, None, answers, item, parts,
     )
     .await
 }
@@ -518,6 +537,7 @@ pub async fn submit_hub_work(
         owner_hold,
         None,
         Some(goal_id),
+        None,
         None,
         None,
     )
@@ -687,6 +707,7 @@ pub async fn adopt_work(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -845,14 +866,14 @@ pub async fn adopt_session(
         turn_limit: None,
     };
     admit_scoped(
-        pool, rt, &identity, actor, &source, &work, None, None, None, None, None,
+        pool, rt, &identity, actor, &source, &work, None, None, None, None, None, None,
     )
     .await
 }
 
 /// The outcome of the goal `actor`'s message already admitted, `None` when it admitted none:
 /// what a turn run again answers with when its first run got that far.
-pub(super) async fn admitted_before(
+pub async fn admitted_before(
     pool: &SqlitePool,
     actor: &ActorContext,
 ) -> Result<Option<SubmitOutcome>, AdmissionError> {
@@ -926,7 +947,8 @@ async fn receipt_of(
 /// `owner_hold` is a `state_detail` reason that holds the goal for the owner whatever its
 /// scope (an adopted supervised lane). `adopts_lane` names the legacy lane an adoption takes
 /// over and its goal as read; its liveness and that goal are re-checked inside the admission
-/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]).
+/// transaction. `goal_id` is a goal id the caller chose ([`AdmitTerms::goal_id`]) and `answers`
+/// the question this work answers ([`AdmitTerms::answers`]).
 #[allow(clippy::too_many_arguments)]
 async fn admit_scoped(
     pool: &SqlitePool,
@@ -938,6 +960,7 @@ async fn admit_scoped(
     owner_hold: Option<String>,
     adopts_lane: Option<(&str, LegacyGoalRead)>,
     goal_id: Option<uuid::Uuid>,
+    answers: Option<&str>,
     item: Option<&WorkItem<'_>>,
     parts: Option<&[PlanPart]>,
 ) -> Result<SubmitOutcome, AdmissionError> {
@@ -1043,6 +1066,7 @@ async fn admit_scoped(
         // Only a handover admits an observed goal; a work admission dispatches.
         observed: false,
         goal_id,
+        answers: answers.map(str::to_owned),
         work_item: item.map(|item| item.digest.clone()),
     };
     let admission = match parts {
@@ -1389,6 +1413,47 @@ pub(super) fn within(root: &str, path: &str) -> bool {
         || path
             .strip_prefix(root)
             .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+}
+
+/// What both scope sentences (here and in a corrective instruction) end with.
+const SCOPE_END: &str = "work only inside your starting directory. Allowed operations:";
+
+/// `instruction` as it is sent to a run of the goal on `lane_key`. A goal with its own worktree
+/// is told that folder instead of the checkout it was made from, which a worker otherwise takes
+/// for the place to work. The stored instruction is unchanged: the worktree may not exist when
+/// it is written.
+pub(in crate::supervisor) async fn for_send(
+    pool: &SqlitePool,
+    lane_key: &str,
+    instruction: &str,
+) -> Result<String, sqlx::Error> {
+    let Some((tree, checkout, _)) = super::delivery_driver::run_tree(pool, lane_key).await? else {
+        return Ok(instruction.to_owned());
+    };
+    let folder = format!(
+        "Work folder: {tree}. It is your own git worktree and your starting directory: edit and \
+         commit only there. {checkout} is the owner's checkout; do not edit or commit in it. \
+         Allowed operations:"
+    );
+    let mut sent = String::new();
+    let mut rest = instruction;
+    while let Some(end) = rest.find(SCOPE_END) {
+        let after = end + SCOPE_END.len();
+        // Only the hub's one-line sentence: a "Scope:" the owner wrote paragraphs earlier stays.
+        let scope = rest[..end]
+            .rfind("Scope: ")
+            .filter(|start| !rest[*start..end].contains('\n'));
+        match scope {
+            Some(start) => {
+                sent.push_str(&rest[..start]);
+                sent.push_str(&folder);
+            }
+            None => sent.push_str(&rest[..after]),
+        }
+        rest = &rest[after..];
+    }
+    sent.push_str(rest);
+    Ok(sent)
 }
 
 /// The first worker instruction: the proposal, the owner's verbatim request, the grant and the

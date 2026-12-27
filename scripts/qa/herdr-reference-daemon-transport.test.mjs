@@ -2069,7 +2069,7 @@ test('a fully-declared non-local session binds to its receipt, and an undeclared
  * ------------------------------------------------------------------------ */
 
 /** The host source that owns the query struct, relative to the repository root. */
-const HOST_SOURCE_RELATIVE_PATH = 'src-tauri/src/remote/server/reference_chat_context.rs';
+const HOST_SOURCE_RELATIVE_PATH = 'crates/ferryx-remote-gateway/src/remote/server/reference_chat_context.rs';
 
 /** The four reference-chat read routes the harness mirror backs. */
 const REFERENCE_READ_MIRROR_KEYS = ['history', 'screen', 'prompt', 'file'];
@@ -2081,7 +2081,7 @@ const REFERENCE_READ_MIRROR_KEYS = ['history', 'screen', 'prompt', 'file'];
 function hostReadFields(source) {
   const body = /struct ReferenceChatReadQuery \{([^}]*)\}/.exec(source)?.[1];
   if (!body) return { found: false, reason: 'no struct ReferenceChatReadQuery in the file' };
-  const fields = [...body.matchAll(/(?:#\[serde\(([^\]]*)\)\]\s*)?pub\(super\) (\w+):/g)]
+  const fields = [...body.matchAll(/(?:#\[serde\(([^\]]*)\)\]\s*)?pub (\w+):/g)]
     .map(([, serde, name]) => /rename = "([^"]*)"/.exec(serde ?? '')?.[1]
       ?? name.replace(/_(\w)/g, (_, letter) => letter.toUpperCase()))
     .filter((field) => field !== 'ref');

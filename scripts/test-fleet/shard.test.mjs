@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf } from "./shard.mjs";
+import { chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf, withIsolatedTemp } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -21,6 +21,22 @@ test("shards cover every test once and chunks keep the order", () => {
 
 test("the list drops benchmarks and the GPU suite", () => {
   expect(parseList("b::two: test\r\na::one: test\nx: bench\nnative_terminal::renderer::g: test\n")).toEqual(["a::one", "b::two"]);
+});
+
+test("an isolated temp root leaves room for unix sockets below it on a hosted runner", async () => {
+  const base = mkdtempSync(join(tmpdir(), "shard-temp-"));
+  try {
+    const root = await withIsolatedTemp({ TMPDIR: base }, async env => {
+      expect(existsSync(env.FERRYX_RUNTIME_DIR)).toBe(true);
+      return env.TMPDIR;
+    });
+    expect(existsSync(root)).toBe(false);
+    // daemon_duplicate_prevention's control socket, which the suite's name in the root made too long.
+    const socket = join("/Users/runner/work/_temp/fleet-tmp", root.slice(base.length), "fx-dup-XXXXXX/run/control.sock");
+    expect(Buffer.byteLength(socket)).toBeLessThan(104);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test("relay integration targets request the split ferryx-relay binary", () => {

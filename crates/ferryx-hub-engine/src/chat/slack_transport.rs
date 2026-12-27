@@ -170,6 +170,10 @@ impl ChannelAdapter for SlackChannel {
             .then_some(ScopeOwner::LiveTurn)
     }
 
+    fn is_direct(&self, chat: &str) -> bool {
+        chat.starts_with('D')
+    }
+
     fn attaches_tables(&self) -> bool {
         true
     }

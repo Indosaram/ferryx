@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::support::hermetic_home;
+use crate::support::private_supervisor::full_test_name;
 use ferryx_lib::terminal::{PtyManager, PtySessionState};
 use futures_util::FutureExt;
 use std::{
@@ -73,7 +74,8 @@ async fn run_receiver_drop(inject_failure: bool) {
     let listener = tokio::net::UnixListener::bind(root.path().join("control")).unwrap();
     let manager = PtyManager::new();
     let mut cmd = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", "writing_child", "--nocapture"]);
+    let child = full_test_name(module_path!(), "writing_child");
+    cmd.args(["--exact", child.as_str(), "--nocapture"]);
     cmd.env("A10_RECEIVER_CONTROL", root.path().join("control"));
     cmd.cwd(root.path());
     let (id, mut output) = manager.spawn(cmd, 80, 24).unwrap();
@@ -90,18 +92,24 @@ async fn run_receiver_drop(inject_failure: bool) {
             while bytes < 65536 {
                 bytes += output.recv().await.unwrap().len();
             }
-            drop(output);
+            // Saturate before the drop: the drop alone makes the manager hang up the writer, which
+            // could then no longer report.
             control.write_all(&[2]).await.unwrap();
             assert_eq!(
                 control.read_u8().await.unwrap(),
                 2,
                 "kernel output saturated"
             );
-            // When the scenario fails after the real receiver-drop/saturation
-            // barrier, unwind through the same teardown used by normal success.
+            drop(output);
+            // When the scenario fails after the real saturation barrier and receiver drop,
+            // unwind through the same teardown used by normal success.
             if inject_failure {
                 std::panic::panic_any(InjectedScenarioFailure);
             }
+            // Nobody has called close: only the manager can end the writer, whose exit closes
+            // its side of the control socket.
+            let ended = control.read(&mut [0]).await.unwrap();
+            assert_eq!(ended, 0, "the receiver drop must end the writer");
         })
         .await
         .expect("receiver-drop close watchdog");

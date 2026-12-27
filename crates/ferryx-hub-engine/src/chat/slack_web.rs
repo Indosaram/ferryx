@@ -59,7 +59,9 @@ pub async fn post_json(method: &str, body: &Value) -> Result<Value> {
         .json()
         .await
         .map_err(|error| HubError::message(error.to_string()))?;
-    checked(method, value)
+    let value = checked(method, value)?;
+    super::slack::note_post(method, &body, &value).await;
+    Ok(value)
 }
 
 /// A read method, which Slack only takes form-encoded (`conversations.replies`, `chat.getPermalink`).

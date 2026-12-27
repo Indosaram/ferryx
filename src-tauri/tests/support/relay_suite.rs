@@ -14,6 +14,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::time::{timeout, MissedTickBehavior};
 
+pub use super::free_port::free_port;
+
 pub fn relay_bin() -> PathBuf {
     let value = std::env::var_os("FERRYX_RELAY_BIN").unwrap_or_else(|| {
         panic!(
@@ -29,6 +31,7 @@ pub fn relay_bin() -> PathBuf {
     );
     path
 }
+
 /// Bounds one step that should take a moment.
 pub const WAIT: Duration = Duration::from_secs(20);
 /// Bounds the start of a process. A daemon asks the login shell for its PATH first.
@@ -37,11 +40,6 @@ const START: Duration = Duration::from_secs(60);
 pub const DIAL: Duration = Duration::from_secs(10);
 /// Control announces a change within 10 s, and a drain gives each machine 30 s to leave.
 const MOVE: Duration = Duration::from_secs(90);
-
-pub fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 /// A command that sees nothing of the caller's environment but `env`.
 pub fn command(program: impl AsRef<OsStr>, home: &Path, env: &[(&str, &str)]) -> Command {
@@ -85,9 +83,20 @@ pub struct Process {
 
 impl Process {
     /// Starts `command` and returns once it wrote a line that contains `ready`.
-    pub async fn start(name: &str, mut command: Command, ready: &str) -> Self {
+    pub async fn start(name: &str, command: Command, ready: &str) -> Self {
+        Self::start_with_stdin(name, command, ready, Stdio::null()).await
+    }
+
+    /// Starts a child relay with a live stdin pipe so kernel FD teardown stops it even if the test
+    /// runner is SIGKILL'd.
+    pub async fn start_stdin_guarded(name: &str, mut command: Command, ready: &str) -> Self {
+        command.env("FERRYX_RELAY_EXIT_ON_STDIN_EOF", "1");
+        Self::start_with_stdin(name, command, ready, Stdio::piped()).await
+    }
+
+    async fn start_with_stdin(name: &str, mut command: Command, ready: &str, stdin: Stdio) -> Self {
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -201,7 +210,7 @@ impl Control {
         command
             .env("FERRYX_RELAY_ROLE", "control")
             .env("FERRYX_RELAY_AUDIENCE", "127.0.0.1");
-        let process = Process::start("control", command, "listening on");
+        let process = Process::start_stdin_guarded("control", command, "listening on");
         self.process = Some(process.await);
     }
 
@@ -240,7 +249,7 @@ impl Control {
             ("FERRYX_RELAY_AUDIENCE", "127.0.0.1"),
             ("FERRYX_RELAY_ACCOUNT_PUBLIC_KEY", key.as_str()),
         ];
-        Process::start(id, command(&self.relay, &home, &env), "listening on").await
+        Process::start_stdin_guarded(id, command(&self.relay, &home, &env), "listening on").await
     }
 
     /// The account's machine list.

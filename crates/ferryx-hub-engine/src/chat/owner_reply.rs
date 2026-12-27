@@ -46,6 +46,8 @@ pub fn claims_acceptance(text: &str) -> bool {
 }
 
 /// The reply the owner sees. Acknowledgments come only from persisted admission outcomes.
+/// - A stored backlog item is persisted work too: with one, the notice is neither appended nor
+///   substituted.
 /// - A submit was tried (answered or refused) and nothing was persisted: a body claiming
 ///   acceptance is replaced by [`NO_GOAL_NOTICE`]; any other body keeps it appended.
 /// - No submit was tried and the body reads as an acceptance: the notice is appended, never
@@ -88,10 +90,11 @@ pub fn render_reply(model: &str, record: &TurnRecord) -> String {
     let status_answer =
         record.status_used || record.cites_owned_goal || !record.corrected.is_empty();
     let claims = claims_acceptance(model);
+    let stored = persisted || record.queued;
     // A degraded goal exists, so the "nothing was registered" notice would be wrong; its own
     // note takes the claim's place.
-    let stalled_claim = !persisted && record.stalled.is_some() && claims;
-    let claim = !persisted && !status_answer && record.stalled.is_none() && claims;
+    let stalled_claim = !stored && record.stalled.is_some() && claims;
+    let claim = !stored && !status_answer && record.stalled.is_none() && claims;
     let body = if stalled_claim {
         String::new()
     } else if claim && record.submit_attempted() {
@@ -102,7 +105,7 @@ pub fn render_reply(model: &str, record: &TurnRecord) -> String {
     if let Some(stalled) = &record.stalled {
         notes.push(stalled.note());
     }
-    if !persisted && (record.submit_attempted() || claim) && body != NO_GOAL_NOTICE {
+    if !stored && (record.submit_attempted() || claim) && body != NO_GOAL_NOTICE {
         notes.push(NO_GOAL_NOTICE.to_owned());
     }
     notes.dedup();

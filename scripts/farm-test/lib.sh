@@ -265,6 +265,23 @@ ensure_nextest() {
   fi
 }
 
+# Checks out the submodules when ghostty is missing. A checkout that skips submodules still gets
+# vendor/ghostty/zig-pkg back from actions/cache, and git refuses to clone into a non-empty folder.
+ensure_ghostty_submodule() {
+  local ghostty=src-tauri/vendor/ghostty aside='' status=0
+  [ -f "$ghostty/build.zig" ] && return 0
+  if [ -d "$ghostty/zig-pkg" ]; then
+    # Beside the submodule, so both moves are renames on one filesystem.
+    aside=$(mktemp -d "$ghostty-zig-pkg.XXXXXX") || return
+    mv "$ghostty/zig-pkg" "$aside/zig-pkg" || return
+  fi
+  git submodule update --init --recursive --depth 1 || status=$?
+  if [ -n "$aside" ]; then
+    mkdir -p "$ghostty" && mv "$aside/zig-pkg" "$ghostty/zig-pkg" && rmdir "$aside" || return
+  fi
+  return "$status"
+}
+
 # Fast Linux linking (clang + mold), matching scripts/provision-linux-build-host.sh so GHA
 # runners and Linux build hosts both link 5-10x faster and share identical R2 sccache keys.
 ensure_fast_linux_linker() {
@@ -290,6 +307,11 @@ ensure_fast_linux_linker() {
 
 ensure_all_linux_deps() {
   [ "$(os)" = linux ] || return 0
+  if [ "${FERRYX_CI_IMAGE:-0}" = "1" ]; then
+    as_root mkdir -p /run/sshd 2>/dev/null || mkdir -p /run/sshd 2>/dev/null || true
+    echo "linux-deps: pre-baked CI container image (0s apt)"
+    return 0
+  fi
   apt_install libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev \
     libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config cmake \
     libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang mold fonts-noto-cjk openssh-server \

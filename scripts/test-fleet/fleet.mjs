@@ -3,7 +3,7 @@
 // disposable sandboxes at once, and gives one verdict.
 //   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...]
 //       [--gha 8] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
-//       [--deadline SEC] [--hedge SEC] [--shards 24] [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+//       [--deadline SEC] [--hedge SEC] [--shards 4] [--integration-jobs 8] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
 //   bun scripts/test-fleet/fleet.mjs verdict RUN_DIR      the verdict of a finished run, again
 // Every job lives in one table (jobs.json in the run directory). A machine claims jobs when it is
 // free: GitHub takes the gate commands and compiles the test bundle once, sandboxes and further
@@ -135,7 +135,7 @@ export function jobMode(job) {
   return "full";
 }
 
-export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4, hubShards = 4, daemonShards = 2 }) {
+export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4, hubShards = 4, daemonShards = 4 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
   const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
   const uiTests = Array.from({ length: uiShards }, (_, i) => command(`ui-test-${i}`, `bun run --cwd ui test -- --shard=${i + 1}/${uiShards}`, "ui"));
@@ -200,22 +200,24 @@ export const SECONDS = {
   "ferryx-hub-proto": 25, "ferryx-mail-proto": 20, "ferryx-dag": 25, "ferryx-power": 30,
   "ferryx-session": 35, "ferryx-mcp-server": 35, "ferryx-theme": 20, "ferryx-worktree": 90,
   "ferryx-agent-accounts": 45, "ferryx-scope": 65, "ferryx-ssh": 110, "ferryx-agent-control": 90,
-  "ferryx-paired-host-runtime": 120, "ferryx-terminal-runtime": 180, "ferryx-browser-host": 110,
+  "ferryx-paired-host-runtime": 120, "ferryx-terminal-runtime": 180, "ferryx-browser-host": 135,
   "ferryx-browser-desktop": 160, "ferryx-notify": 85, "ferryx-native-terminal-host": 150,
   "ferryx-desktop-notify": 95, "ferryx-reference-chat": 95, "ferryx-remote-push": 75,
+  "ferryx-push": 45, "ferryx-mail-seal": 11, "ferryx-mail-watch": 63,
   "ferryx-remote-rd-gateway": 110, "ferryx-remote-relay-client": 95, "ferryx-remote-direct": 110,
-  "ferryx-remote-ssh-server": 120, "ferryx-remote-gateway": 220, "ferryx-hub-runtime": 240,
-  "ferryx-daemon": 300, "ferryx-daemon-0": 170, "ferryx-daemon-1": 170, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 240,
+  "ferryx-remote-ssh-server": 120, "ferryx-remote-gateway": 245, "ferryx-hub-runtime": 355,
+  "ferryx-push": 35, "ferryx-mail-seal": 8, "ferryx-mail-watch": 30, "ferryx-daemon": 900, "ferryx-daemon-0": 350, "ferryx-daemon-1": 350, "ferryx-daemon-2": 530, "ferryx-daemon-3": 640, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 430,
 };
 const PACK_SECONDS = 900;
 
-// The command jobs one runner takes at once. Retries, integration slices, sharded crates, and
-// lightweight non-Rust jobs run alone so shards fan out in parallel and non-Rust jobs stay on the
-// fast-boot path in farm-test.yml. Packed crate jobs share the exact same runner setup mode
-// (`pure-rust`, `vt-rust`, or `full`) so a pure-Rust batch never pulls WebKit/FFmpeg/Zig/swap.
+// The command jobs one runner takes at once. Retries, integration slices, the shards of a sharded crate
+// (not other crates whose names start alike), and lightweight non-Rust jobs (fmt, policy, ui-build,
+// ui-test-*) run alone so shards fan out in parallel and non-Rust jobs stay on the fast-boot path in
+// farm-test.yml. Packed jobs share the exact same runner setup mode (`pure-rust`, `vt-rust`, or
+// `full`) so a pure-Rust batch never pulls WebKit/FFmpeg/Zig/swap.
 function pack(queue, seconds) {
   const [head] = queue;
-  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-engine-") || j.id.startsWith("ferryx-daemon-");
+  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || (j.group === "crates" && /-\d+$/.test(j.id));
   if (!head || !seconds || alone(head)) return queue.slice(0, 1);
   const headMode = jobMode(head);
   const cost = j => seconds[j.id] ?? 300;
@@ -743,19 +745,27 @@ git clone -q https://github.com/${REPO}.git "$HOME/code/ferryx"; cd "$HOME/code/
 . scripts/farm-test/lib.sh; ensure_rustup; ensure_bun; ensure_zig 0.17.0
 `;
 
-const stopped = new WeakSet();
+const stopped = new WeakSet(), xenoRuns = new WeakSet();
 
 // Ends a host run: the whole process group, because bash runs build-remote.sh's trap, which releases
-// the host claim, only once the ssh in its foreground is gone. Once, so that the trap is left alone.
+// the host claim, only once the ssh in its foreground is gone. An ssh that bash was just starting
+// misses the signal, so it is repeated until the run ends; build-remote.sh shields its trap from that.
+// The box CLI has no such shield and gets the signal itself, so once is enough.
 function stopHost(p) {
   if (stopped.has(p)) return;
   stopped.add(p);
-  try {
-    process.kill(-p.pid, "SIGTERM");
-  } catch (e) {
-    // Already gone; macOS answers EPERM for a group that has only zombies left.
-    if (e.code !== "ESRCH" && e.code !== "EPERM") throw e;
-  }
+  const stop = () => {
+    try {
+      process.kill(-p.pid, "SIGTERM");
+    } catch (e) {
+      // Already gone; macOS answers EPERM for a group that has only zombies left.
+      if (e.code !== "ESRCH" && e.code !== "EPERM") throw e;
+    }
+  };
+  stop();
+  if (xenoRuns.has(p)) return;
+  const again = setInterval(stop, 1000);
+  p.exited.then(() => clearInterval(again));
 }
 
 export async function onHost(batch, ctx, slug, xeno = false, signal) {
@@ -773,6 +783,7 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
     argv = ["box", "exec", "--path", project, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "fleet.sh"];
   }
   const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv), detached: true });
+  if (xeno) xenoRuns.add(p);
   ctx.procs?.add(p);
   signal?.addEventListener("abort", () => stopHost(p), { once: true });
   const code = await p.exited, text = readFileSync(log, "utf8");
@@ -849,8 +860,8 @@ function report(table, dir) {
 }
 
 const USAGE = `usage: fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...] [--gha 8] [--hosts 1]
-  [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 24]
-  [--integration-jobs 8] [--ui-shards 4] [--hub-shards 4] [--daemon-shards 2] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+  [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 4]
+  [--integration-jobs 8] [--ui-shards 4] [--hub-shards 4] [--daemon-shards 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
   fleet.mjs verdict RUN_DIR`;
 
 // The smallest value of each numeric option.
@@ -876,7 +887,7 @@ async function main() {
     return Bun.write(args[1], res);
   }
   if (mode === "--help" || mode === "-h") return console.log(USAGE);
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 8, "ui-shards": 4, "hub-shards": 4, "daemon-shards": 2, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 4, "integration-jobs": 8, "ui-shards": 4, "hub-shards": 4, "daemon-shards": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");

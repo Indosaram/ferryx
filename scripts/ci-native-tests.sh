@@ -12,15 +12,12 @@ esac
 TEST_SUITE=${TEST_SUITE:-full}
 case "$TEST_SUITE" in full|integration) ;; *) echo "invalid TEST_SUITE" >&2; exit 2 ;; esac
 
-# Preserve the existing renderer (real GPU) and omo CLI exclusions.
 if [ "$TEST_SUITE" = "full" ]; then
   cargo test "${mode_flags[@]}" --manifest-path src-tauri/Cargo.toml \
     --target aarch64-apple-darwin \
     --no-fail-fast \
     --lib \
-    -- --test-threads=1 \
-    --skip native_terminal::renderer:: \
-    --skip terminal::tests::test_spawn_startup_command_omo
+    -- --test-threads=1
 else
   echo "TEST_SUITE=integration: library target skipped"
 fi

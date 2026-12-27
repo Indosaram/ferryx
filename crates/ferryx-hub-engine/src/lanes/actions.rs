@@ -5,10 +5,6 @@ use sqlx::SqlitePool;
 use crate::error::Result;
 use crate::storage::now_rfc3339;
 
-#[cfg(test)]
-#[path = "actions/contract_tests.rs"]
-mod contract_tests;
-
 /// The brief file text an external tracker shows for a lane: the first 20 KiB, lossy UTF-8;
 /// empty when there is no file or it cannot be read.
 pub async fn read_brief_content(brief_path: &str) -> String {

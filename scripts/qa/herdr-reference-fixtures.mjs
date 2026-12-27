@@ -248,18 +248,16 @@ export const REFERENCE_ROUTES = [
 ];
 
 /**
- * The query fields the relay admits, mirrored from src-tauri/src/remote/relay_server.rs
- * validate_http_query. A runner that sends a field outside this table is refused 400 by the
- * relay before the machine sees it, so the harness builds queries from here.
+ * The query fields the reference-chat read routes accept, mirrored from ReferenceChatReadQuery in
+ * crates/ferryx-remote-gateway/src/remote/server/reference_chat_context.rs.
+ * The harness builds queries from here, so it never sends a field outside this table.
  *
  * All four reference-chat read routes — `history`, `screen`, `prompt` and the staged-file
  * `files/{fileId}` route — deserialize the host's own `ReferenceChatReadQuery`, so each of
- * them admits exactly that struct's fields and the same ten apply to all four. The list is
+ * them admits exactly that struct's fields and the same list applies to all four. The list is
  * written once below and backs all four entries, so the mirror cannot drift again.
  *
- * `after` is part of the relay's `reference_chat_read_fields` allowlist and is read by the
- * history paging code, so it belongs here: omitting it made the mirror drift test fail while
- * the relay actually accepted the field.
+ * `after` is read by the history paging code, so it belongs here.
  *
  * CORRECTED IDENTITY CONTRACT (task 12 handoff): a READ OMITS hostId and the gateway resolves
  * its own reference-chat host id. ownerId, epoch and backendSessionId stay required; epoch
@@ -287,7 +285,7 @@ export const REFERENCE_READ_QUERY_FIELDS = {
   file: REFERENCE_CHAT_READ_FIELDS,
 };
 
-/** The history paging bounds, from src-tauri/src/remote/reference_chat/history.rs. */
+/** The history paging bounds, from crates/ferryx-reference-chat/src/reference_chat/history.rs. */
 export const REFERENCE_HISTORY_DEFAULT_LIMIT = 200;
 export const REFERENCE_HISTORY_MAX_LIMIT = 1000;
 
@@ -1279,14 +1277,14 @@ export async function registerWorkspaceOnDaemon(client, registration, meta) {
  * read. There is no fixed sleep and no retry poll anywhere on this path.
  * ========================================================================== */
 
-/** The daemon's own headless readiness line (src-tauri/src/cli.rs). */
+/** The daemon's own headless readiness line (crates/ferryx-cli/src/cli.rs). */
 export const DAEMON_READY_LINE = "FERRYX_DAEMON_READY";
 
 /** The daemon control protocol this harness speaks (crates/ferryx-daemon-client/src/daemon/protocol.rs). */
 export const DAEMON_CONTROL_PROTOCOL_VERSION = 5;
 
 /**
- * The gateway port the product FORCES (src-tauri/src/remote/state.rs REMOTE_GATEWAY_PORT,
+ * The gateway port the product FORCES (crates/ferryx-remote-core/src/state.rs REMOTE_GATEWAY_PORT,
  * applied when the persisted config is loaded and again by daemon/server.rs
  * handle_remote_configure). A persisted port is therefore ignored and there is no
  * port-isolation seam to configure around, which makes a free

@@ -448,12 +448,24 @@ impl Dispatcher {
         retry_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick completes at once; `reconcile_at_start` already swept.
         retry_sweep.tick().await;
+        // Its own task: checks and network calls take minutes and must not hold up dispatch.
+        // Owned by this run, so the end of the generation aborts it.
+        let mut delivery = tokio::task::JoinSet::new();
+        let driver = super::delivery_driver::Driver::new(
+            self.pool.clone(),
+            Arc::clone(&self.runtime),
+            self.queue.as_ref().map(RunQueue::agent_host),
+        );
+        delivery.spawn(crate::running_bot::carry(driver.run()));
         loop {
             let notified = wake.notified();
             tokio::pin!(notified);
             // Subscribe before draining: a wake fired while the drain runs is kept, not lost.
             notified.as_mut().enable();
             let handled = self.drain().await.len();
+            if let Err(error) = super::backlog_start::tick(&self.pool, &self.runtime).await {
+                tracing::warn!(%error, "backlog starter tick failed");
+            }
             if let Some(probe) = &self.drained {
                 let _ = probe.send(handled);
             }
@@ -1242,12 +1254,15 @@ impl Dispatcher {
         }
         // [`Self::grant_hold`] holds every binding that is not a terminal agent.
         let transport = Arc::clone(&self.pty);
+        // After the launch, which records the lane's worktree.
+        let text =
+            super::admission::for_send(&self.pool, &goal.lane_key, &claimed.instruction).await?;
         // The last check; the transmit follows with no other await in between.
         let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
         let send = WorkerSend {
             host_id: host.map(str::to_owned),
             session_id: session,
-            text: claimed.instruction.clone(),
+            text,
             request_id: request_id.to_owned(),
         };
         let (settle_tx, settle_rx) = oneshot::channel();

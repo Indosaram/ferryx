@@ -120,7 +120,10 @@ fn fleet_session() -> FleetSession {
         event_sequence: None,
         fault_id: None,
         fault_at_ms: None,
+        conversation_id: None,
         agent_reported_at_ms: None,
+        agent_released: None,
+        agent_present: None,
         output_at_ms: None,
         screen_working: None,
         state_since_ms: None,
@@ -338,11 +341,6 @@ fn tools_with_fleet(pool: &SqlitePool, fleet: Vec<FleetSession>) -> AppWorkTools
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     )
     .with_sessions(Arc::new(sessions))
-}
-
-/// The project question the owner currently owes, if any.
-async fn asked_project(pool: &SqlitePool) -> Option<String> {
-    super::project_question(pool, OWNER).await.unwrap()
 }
 
 #[derive(Default)]
