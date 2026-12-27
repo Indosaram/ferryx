@@ -1587,11 +1587,11 @@ impl Driver {
         };
         let mut body = row.repair_body.clone().unwrap_or_default();
         if row.mode == Mode::Pr {
-            // The worker and the completion grader both read this text.
-            body.push_str(
-                "\n\nFerryx itself pushes this branch to origin for its pull request and may \
-                 already have done so. That push is not the worker's action and breaks no \
-                 request not to push.",
+            // First, because the completion grader reads only the start of this text.
+            body.insert_str(
+                0,
+                "Ferryx itself, not the worker, pushes this branch for its pull request; that \
+                 breaks no request not to push.\n\n",
             );
         }
         let requirements: Vec<RequirementSpec> = sqlx::query_as::<_, (String, String, String)>(
