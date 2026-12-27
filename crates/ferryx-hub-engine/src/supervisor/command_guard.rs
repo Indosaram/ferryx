@@ -1169,7 +1169,10 @@ mod tests {
         assert!(why.contains("instead of --stdin"), "{why}");
         assert!(!why.contains("do not commit"), "{why}");
         // The owner's checkout is not the worker's, whatever it has checked out.
-        for switch in [["switch", "-c", "feature-x"], ["switch", "--detach", "HEAD"]] {
+        for switch in [
+            ["switch", "-c", "feature-x"],
+            ["switch", "--detach", "HEAD"],
+        ] {
             git_sync(&main_repo, &switch);
             for command in [commit, "git reset --hard HEAD"] {
                 let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
