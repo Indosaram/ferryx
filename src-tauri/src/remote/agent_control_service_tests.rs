@@ -351,8 +351,10 @@ fn omarchy_blocked() -> ferryx_hub::supervisor::panel_contract::FleetSession {
         event_sequence: None,
         fault_id: None,
         fault_at_ms: None,
+        conversation_id: None,
         agent_reported_at_ms: None,
         agent_released: None,
+        agent_present: None,
         output_at_ms: None,
         screen_working: None,
         state_since_ms: None,
@@ -901,25 +903,41 @@ async fn a_mid_turn_failure_has_an_error_outcome_and_return_timestamp() {
 }
 
 #[tokio::test]
-async fn an_agent_is_released_only_with_its_shell_in_front_and_its_pane_takes_every_send() {
+async fn an_agent_that_left_is_listed_as_released_and_its_pane_takes_every_send() {
     use crate::daemon::protocol::AgentStateOrigin;
+    use crate::remote::state::PaneAgent;
 
     let id = "agent-control-released";
     let (root, backend, state) = durable_prompt_pane(id, "$ ").await;
     let services = state.machine_services.as_ref().unwrap();
     let hub = services.sessions.agent_state_hub();
-    // The last case is an agent that left and has another program (ssh, tmux) in front.
-    for (origin, shell_in_front, released) in [
-        (AgentStateOrigin::ProcessObserved, true, false),
-        (AgentStateOrigin::ProcessReleased, true, true),
-        (AgentStateOrigin::ProcessReleased, false, false),
+    // The first case is an agent the daemon before this one knew and no listing has shown.
+    for (origin, agent, released, present) in [
+        (AgentStateOrigin::ProcessObserved, None, false, false),
+        (
+            AgentStateOrigin::ProcessObserved,
+            Some(PaneAgent::Listed),
+            false,
+            true,
+        ),
+        (
+            AgentStateOrigin::ProcessReleased,
+            Some(PaneAgent::Left),
+            true,
+            false,
+        ),
     ] {
-        state.note_released_pane(id, shell_in_front);
+        state.note_pane_agent(id, agent);
         hub.publish_canonical(crate::daemon::agent_state::AgentState {
             session_id: id.into(),
             state: "idle".into(),
             agent: Some("claude".into()),
-            provider_session: None,
+            provider_session: Some(crate::daemon::protocol::AgentProviderSession {
+                launcher: None,
+                key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+                id: "released-conversation".into(),
+                transcript_path: None,
+            }),
             detail: None,
             origin,
             outcome: None,
@@ -939,15 +957,54 @@ async fn an_agent_is_released_only_with_its_shell_in_front_and_its_pane_takes_ev
             1,
         );
         assert_eq!(fleet[0].agent_released, Some(released));
+        assert_eq!(fleet[0].agent_present, Some(present));
+        assert_eq!(
+            fleet[0].conversation_id.as_deref(),
+            Some("released-conversation")
+        );
     }
 
-    state.note_released_pane(id, true);
-    assert_eq!(state.agent_released(id), Some(true));
     handle(&state, send_op(id, "sup-tool-released"))
         .await
         .expect("a send to a pane its agent left is typed");
     let typed = backend.writes.lock().expect("writes").concat();
     assert!(String::from_utf8_lossy(&typed).contains("echo hi"));
+    ferryx_foundation::blocking::run_blocking(move || {
+        drop(root);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// An agent inside tmux is in no process listing of its pane: its own screen shows that it is
+/// there, and another agent's does not.
+#[tokio::test]
+async fn an_agent_only_its_screen_shows_is_present() {
+    let id = "agent-control-in-tmux";
+    let rule = "\u{2500}".repeat(40);
+    let screen = format!(
+        "{rule}\n\u{276f} Try \"fix lint errors\"\n{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n[work] 0:claude*"
+    );
+    let (root, _backend, state) = durable_prompt_pane(id, &screen).await;
+    let services = state.machine_services.as_ref().unwrap();
+    let hub = services.sessions.agent_state_hub();
+    for (agent, present) in [("claude", true), ("codex", false)] {
+        hub.publish_canonical(crate::daemon::agent_state::AgentState {
+            session_id: id.into(),
+            state: "idle".into(),
+            agent: Some(agent.into()),
+            provider_session: None,
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+            outcome: None,
+            kind: None,
+        });
+        let listed = handle(&state, AgentControlOp::List).await.unwrap();
+        let entry = &listed["sessions"][0];
+        assert_eq!(entry["agentReleased"], false, "{agent}");
+        assert_eq!(entry["agentPresent"], present, "{agent}");
+    }
     ferryx_foundation::blocking::run_blocking(move || {
         drop(root);
         Ok(())

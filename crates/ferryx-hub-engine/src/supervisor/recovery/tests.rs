@@ -336,8 +336,10 @@ fn session(
         event_sequence: None,
         fault_id: None,
         fault_at_ms: None,
+        conversation_id: None,
         agent_reported_at_ms: None,
         agent_released: Some(false),
+        agent_present: Some(true),
         output_at_ms: Some(changed),
         screen_working: Some(state == "working"),
         state_since_ms: Some(changed),
@@ -1600,6 +1602,7 @@ async fn an_open_outage_does_not_name_a_pane_whose_agent_left() {
 fn set_released(rig: &Rig, released: bool) {
     for s in rig.fleet.0.lock().unwrap().iter_mut() {
         s.agent_released = Some(released);
+        s.agent_present = Some(!released);
     }
 }
 
@@ -1667,6 +1670,87 @@ async fn another_conversation_opened_in_a_waiting_pane_is_not_resumed() {
     }
     assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
     assert!(rig.rows().iter().all(|r| !r.live), "{:?}", rig.rows());
+}
+
+/// So is one the hub finds in the pane after a restart, whether it was opened before the hub ran
+/// again or while it watched, and whether it reports by itself or only shows on the screen.
+#[tokio::test]
+async fn another_conversation_opened_across_a_hub_restart_is_not_resumed() {
+    for line in [LIMIT_WITHOUT_RESET, BAD_GATEWAY] {
+        for watched in [false, true] {
+            for reports in [false, true] {
+                let case = format!("{line}: watched {watched}, reports {reports}");
+                let first = waiting_run(line).await;
+                let rig = after_update(&first, two_idle_panes(), line);
+                if watched {
+                    set_released(&rig, true);
+                    for _ in 0..3 {
+                        rig.step(MIN).await;
+                    }
+                    set_released(&rig, false);
+                }
+                for s in rig.fleet.0.lock().unwrap().iter_mut() {
+                    s.conversation_id = Some("another".into());
+                    if reports {
+                        s.state_source = "provider".into();
+                    }
+                }
+                if reports {
+                    rig.world.unreadable.lock().unwrap().clear();
+                }
+                for r in &rig.refs {
+                    rig.world.name_fault(r, Some("older-turn"), None);
+                }
+                for _ in 0..20 {
+                    rig.step(MIN).await;
+                }
+                assert!(rig.world.ops().is_empty(), "{case}: {:?}", rig.world.ops());
+                assert!(rig.opened().is_empty(), "{case}");
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+            }
+        }
+    }
+}
+
+/// An agent may leave its pane while its computer is updated, and nobody sees it. When a resume is
+/// due and nothing shows the agent there, nothing is typed and the owner is asked once.
+#[tokio::test]
+async fn a_pane_whose_agent_is_not_seen_after_an_update_gets_one_card() {
+    for line in [LIMIT_WITHOUT_RESET, BAD_GATEWAY] {
+        for restarted in [false, true] {
+            // An older computer does not say whether it sees the agent.
+            for present in [Some(false), None] {
+                let case = format!("{line}: restarted {restarted}, present {present:?}");
+                let unseen = |rig: &Rig| {
+                    for s in rig.fleet.0.lock().unwrap().iter_mut() {
+                        s.agent_present = present;
+                    }
+                };
+                let first = waiting_run(line).await;
+                let rig = if restarted {
+                    after_update(&first, two_idle_panes(), line)
+                } else {
+                    first
+                };
+                update_their_computer(&rig, "idle");
+                unseen(&rig);
+                for _ in 0..30 {
+                    rig.step(MIN).await;
+                }
+                assert!(rig.world.ops().is_empty(), "{case}: {:?}", rig.world.ops());
+                assert_eq!(rig.opened().len(), 2, "{case}: one card for each pane");
+                assert!(rig.rows().iter().all(|r| !r.live), "{case}");
+
+                let last = after_update(&rig, two_idle_panes(), line);
+                unseen(&last);
+                for _ in 0..30 {
+                    last.step(MIN).await;
+                }
+                assert!(last.world.ops().is_empty(), "{case}");
+                assert!(last.opened().is_empty(), "{case}: told already");
+            }
+        }
+    }
 }
 
 /// The owner's "stop" also holds for a member whose agent had left and is opened again.
@@ -1968,7 +2052,10 @@ async fn an_open_outage_does_not_name_a_session_that_works_again() {
 fn two_idle_panes() -> Vec<FleetSession> {
     ["s1", "s2"]
         .into_iter()
-        .map(|id| session("mac-2", id, "claude", "idle", "provider", T0))
+        .map(|id| FleetSession {
+            conversation_id: Some(format!("conversation-{id}")),
+            ..session("mac-2", id, "claude", "idle", "provider", T0)
+        })
         .collect()
 }
 

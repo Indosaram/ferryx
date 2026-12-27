@@ -661,6 +661,7 @@ fn apply_slim(row: &mut FleetSession, frame: &Value) {
     // What a stall is judged on. A host too old to send them leaves nothing to judge.
     row.agent_reported_at_ms = millis("agentReportedAtMs").flatten();
     row.agent_released = frame.get("agentReleased").and_then(Value::as_bool);
+    row.agent_present = frame.get("agentPresent").and_then(Value::as_bool);
     row.output_at_ms = millis("outputAtMs").flatten();
     row.screen_working = frame.get("screenWorking").and_then(Value::as_bool);
     if let Some(value) = millis("completedAtMs") {

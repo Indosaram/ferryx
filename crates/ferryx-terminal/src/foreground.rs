@@ -86,6 +86,11 @@ impl ProcessTransition {
         }
     }
 
+    /// Whether a listing showed an agent in the pane and none since then showed that it left.
+    pub fn holds_agent(&self) -> bool {
+        self.agent.is_some()
+    }
+
     pub fn observe(&mut self, current: Option<Foreground>) -> Option<AgentProcessEdge> {
         // Unknown ownership is not evidence in either direction.
         let current = current?;
@@ -2268,16 +2273,19 @@ mod tests {
         for _ in 0..=OTHER_RELEASE_LISTINGS {
             assert_eq!(in_tmux.observe(Some(Foreground::Other)), None);
         }
+        assert!(!in_tmux.holds_agent(), "no listing showed it");
         assert_eq!(in_tmux.observe(shell), Some(AgentProcessEdge::Released));
 
         // Once a listing here showed the agent, it is followed like any other.
         let mut running = ProcessTransition::handed_over("claude");
         assert_eq!(running.observe(claude), Some(AgentProcessEdge::Observed));
+        assert!(running.holds_agent());
         assert_eq!(running.observe(Some(Foreground::Other)), None);
         assert_eq!(
             running.observe(Some(Foreground::Other)),
             Some(AgentProcessEdge::Released)
         );
+        assert!(!running.holds_agent());
         assert_eq!(running.observe(shell), None);
     }
 

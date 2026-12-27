@@ -54,6 +54,7 @@ pub(super) fn new_incident(
         left: HashSet::new(),
         told: HashSet::new(),
         last_row: String::new(),
+        conversations: HashMap::new(),
         live_row: None,
         awaiting: Vec::new(),
         silent: HashSet::new(),
@@ -173,6 +174,8 @@ impl RecoveryScheduler {
             .collect();
         let mut obs: HashMap<SessionRef, Obs> = HashMap::new();
         let mut carried = Vec::new();
+        // Panes an earlier run waited with that show another conversation now.
+        let mut moved = Vec::new();
         for session in fleet {
             if self.deps.pause.observe_held(&session).await {
                 continue;
@@ -186,6 +189,16 @@ impl RecoveryScheduler {
             let typed = typed_sequence(&session);
             let asks = session.pending_prompt.is_some();
             let by_screen = typed.is_none() && session.state_source == "screen" && !asks;
+            if let Some(conversation) = &session.conversation_id {
+                st.conversations.insert(r.clone(), conversation.clone());
+            }
+            let elsewhere = st.moved_on(&session);
+            if elsewhere {
+                moved.push(r.clone());
+                if let Some(pane) = st.carried.remove(&r) {
+                    self.leave(&mut st, pane.inc, now).await;
+                }
+            }
             if works(&session) {
                 st.away.remove(&r);
                 st.worked
@@ -199,7 +212,7 @@ impl RecoveryScheduler {
             } else if typed.is_some() {
                 st.worked.remove(&r);
             }
-            if (typed.is_none() || asks) && st.left_waiting(&r)
+            if (typed.is_none() || asks) && st.left_waiting(&r) && !elsewhere
                 || by_screen
                     && (st.followed(&r)
                         || st.carried.contains_key(&r)
@@ -325,9 +338,10 @@ impl RecoveryScheduler {
                 None => {}
             }
         }
-        let settled = self
+        let mut settled = self
             .resume_carried(&mut st, carried, &obs, &rules, now)
             .await;
+        settled.extend(moved);
         self.refusals(&mut st, &obs, &rules, now).await;
         self.open_incidents(&mut st, &obs, &rules, now);
         let mut incidents = std::mem::take(&mut st.incidents);
@@ -374,6 +388,7 @@ impl RecoveryScheduler {
         tracked.extend(st.dismissed.iter().cloned());
         tracked.extend(st.carried.keys().cloned());
         tracked.extend(st.worked.keys().cloned());
+        tracked.extend(st.conversations.keys().cloned());
         for inc in &st.incidents {
             tracked.extend(inc.ever.iter().cloned());
             tracked.insert(inc.primary.clone());
@@ -400,6 +415,7 @@ impl RecoveryScheduler {
             st.handled_fault.remove(&r);
             st.activity.remove(&r);
             st.worked.remove(&r);
+            st.conversations.remove(&r);
         }
     }
 
@@ -468,13 +484,18 @@ impl RecoveryScheduler {
             .unwrap_or(&inc.primary)
             .clone();
         let awaiting: &[SessionRef] = if live { &inc.awaiting } else { &[] };
-        let marker = format!("{kind:?}|{summary}|{live}|{refs:?}|{awaiting:?}");
+        let conversations: Vec<String> = refs
+            .iter()
+            .filter(|_| live)
+            .filter_map(|r| Some(format!("{r} {}", inc.conversations.get(*r)?)))
+            .collect();
+        let marker = format!("{kind:?}|{summary}|{live}|{refs:?}|{awaiting:?}|{conversations:?}");
         if inc.last_row == marker {
             return;
         }
-        let evidence = |kind: &str, r: &SessionRef| EvidenceRef {
+        let evidence = |kind: &str, id: String| EvidenceRef {
             kind: kind.to_owned(),
-            id: r.to_string(),
+            id,
         };
         let live_row = live.then(|| (kind, summary.clone()));
         let entry = ActionEntry {
@@ -487,8 +508,9 @@ impl RecoveryScheduler {
                 .to_owned(),
             evidence: refs
                 .into_iter()
-                .map(|r| evidence("session", r))
-                .chain(awaiting.iter().map(|r| evidence(RESUME_SENT, r)))
+                .map(|r| evidence("session", r.to_string()))
+                .chain(awaiting.iter().map(|r| evidence(RESUME_SENT, r.to_string())))
+                .chain(conversations.into_iter().map(|id| evidence(CONVERSATION, id)))
                 .collect(),
             undo: None,
             live,
@@ -504,8 +526,8 @@ impl RecoveryScheduler {
         }
     }
 
-    /// Names in the live row of `inc` the members whose resume is not judged yet, so that a run
-    /// after this one knows that they were resumed.
+    /// Names in the live row of `inc` the members whose resume is not judged yet and the
+    /// conversation each one waits in, so that a run after this one knows both.
     async fn note_awaiting(&self, st: &State, inc: &mut Incident, now: i64) {
         let awaiting: Vec<SessionRef> = inc
             .open_members()
@@ -516,10 +538,16 @@ impl RecoveryScheduler {
             })
             .cloned()
             .collect();
-        if inc.closed || awaiting == inc.awaiting {
+        let conversations: HashMap<SessionRef, String> = inc
+            .open_members()
+            .into_iter()
+            .filter_map(|r| Some((r.clone(), st.conversations.get(r)?.clone())))
+            .collect();
+        if inc.closed || awaiting == inc.awaiting && conversations == inc.conversations {
             return;
         }
         inc.awaiting = awaiting;
+        inc.conversations = conversations;
         if let Some((kind, summary)) = inc.live_row.clone() {
             self.row(inc, kind, summary, true, now).await;
         }

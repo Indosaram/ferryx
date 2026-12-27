@@ -1484,6 +1484,7 @@ fn a_slim_frame_carries_the_signs_of_a_running_turn() {
     working["outputAtMs"] = json!(1);
     working["screenWorking"] = json!(true);
     working["agentReleased"] = json!(false);
+    working["agentPresent"] = json!(true);
     let mut row = rows_of(&watched, vec![working]).remove(0);
     let signs = |row: &FleetSession| {
         (
@@ -1491,19 +1492,27 @@ fn a_slim_frame_carries_the_signs_of_a_running_turn() {
             row.output_at_ms,
             row.screen_working,
             row.agent_released,
+            row.agent_present,
         )
     };
-    assert_eq!(signs(&row), (Some(1), Some(1), Some(true), Some(false)));
+    assert_eq!(
+        signs(&row),
+        (Some(1), Some(1), Some(true), Some(false), Some(true))
+    );
     let mut frame = slim(HOST, "s1", "working", None);
     frame["agentReportedAtMs"] = json!(2);
     frame["outputAtMs"] = json!(3);
     frame["screenWorking"] = json!(false);
     frame["agentReleased"] = json!(true);
+    frame["agentPresent"] = json!(false);
     apply_slim(&mut row, &frame);
-    assert_eq!(signs(&row), (Some(2), Some(3), Some(false), Some(true)));
+    assert_eq!(
+        signs(&row),
+        (Some(2), Some(3), Some(false), Some(true), Some(false))
+    );
     // An older host's frame says nothing of them: what an earlier read said is not current.
     apply_slim(&mut row, &slim(HOST, "s1", "working", None));
-    assert_eq!(signs(&row), (None, None, None, None));
+    assert_eq!(signs(&row), (None, None, None, None, None));
 }
 
 #[test]

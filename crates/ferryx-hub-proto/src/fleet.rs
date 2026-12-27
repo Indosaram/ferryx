@@ -91,6 +91,7 @@ fn fleet_session(
         event_sequence: value.get("eventSequence").and_then(Value::as_u64),
         agent_reported_at_ms: millis("agentReportedAtMs"),
         agent_released: value.get("agentReleased").and_then(Value::as_bool),
+        agent_present: value.get("agentPresent").and_then(Value::as_bool),
         output_at_ms: millis("outputAtMs"),
         screen_working: value.get("screenWorking").and_then(Value::as_bool),
         state_since_ms: millis("stateSince"),
@@ -108,6 +109,7 @@ fn fleet_session(
             .and_then(|health| serde_json::from_value::<HealthKind>(health.clone()).ok()),
         fault_id: text("faultId").map(str::to_owned),
         fault_at_ms: millis("faultAtMs"),
+        conversation_id: text("conversationId").map(str::to_owned),
         attention: value
             .get("attention")
             .and_then(|attention| serde_json::from_value::<Attention>(attention.clone()).ok()),

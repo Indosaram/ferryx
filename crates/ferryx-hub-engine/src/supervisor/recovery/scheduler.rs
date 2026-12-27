@@ -113,6 +113,8 @@ struct Incident {
     last_row: String,
     /// The kind and summary of the incident's row while that is live.
     live_row: Option<(ActionKind, String)>,
+    /// The conversation open in each member the live row names, for the next run.
+    conversations: HashMap<SessionRef, String>,
     /// Members the live row names as sent a resume that is not judged yet, for the next run.
     awaiting: Vec<SessionRef>,
     /// Sessions sent the resume text that then showed no output at all: neither confirmed nor
@@ -153,6 +155,18 @@ impl Incident {
 /// Evidence kind of a session whose resume was sent and is not judged yet.
 const RESUME_SENT: &str = "resumeSent";
 
+/// Evidence kind of the conversation a session waited in: the session and the agent's own id of the
+/// conversation, with a space between them.
+const CONVERSATION: &str = "conversation";
+
+/// The conversation `evidence` names for `r`.
+fn conversation_of<'a>(evidence: &'a EvidenceRef, r: &SessionRef) -> Option<&'a str> {
+    if evidence.kind != CONVERSATION {
+        return None;
+    }
+    evidence.id.strip_prefix(r.as_str())?.strip_prefix(' ')
+}
+
 /// A row an earlier run left live, with its sessions this run has not seen yet.
 struct Interrupted {
     row: ActionEntry,
@@ -169,13 +183,26 @@ impl Interrupted {
                 .iter()
                 .any(|e| e.kind == RESUME_SENT && e.id == r.as_str())
     }
+
+    /// The conversation `r` waited in; a row of an older version does not name it.
+    fn conversation(&self, r: &SessionRef) -> Option<&str> {
+        self.row.evidence.iter().find_map(|e| conversation_of(e, r))
+    }
+}
+
+/// What is known of a pane that ended, or whose agent left, while recovery waited with it.
+struct Away {
+    /// The fault this run read there.
+    fault: Option<String>,
+    conversation: Option<String>,
 }
 
 /// A pane that needs following although its daemon has no report of its agent: a daemon that
 /// replaced another one only has the screen, whether this hub restarted with it or runs on
 /// another computer. It is a pane a live row of an earlier run or an open incident names, or one
 /// whose turn was seen running and then failed. The failure in the agent's own transcript is
-/// enough to resume it; when that does not help the owner is told, once.
+/// enough to resume it if the agent is seen in the pane, as it may have left unseen meanwhile; when
+/// that does not help the owner is told, once.
 struct Carried {
     /// The pane's own row and card. `attempts` counts resumes that failed.
     inc: Incident,
@@ -183,7 +210,7 @@ struct Carried {
     due_ms: Option<i64>,
     /// When its resume was sent, until that is judged.
     sent_ms: Option<i64>,
-    /// Since when nothing says what the pane waits for.
+    /// Since when nothing says what the pane waits for, or that its agent is there to be resumed.
     unclear_since: Option<i64>,
     /// The id of the failure last listed for it.
     fault: Option<String>,
@@ -250,9 +277,11 @@ struct State {
     /// from before it was dealt with.
     settled: HashMap<SessionRef, i64>,
     /// Panes that ended, or whose agent left, while recovery waited with them for a limit or an
-    /// outage, with the id of that fault if it is known. Their incident ends, but an agent opened
-    /// there again that still stands at that fault is waited with anew.
-    away: HashMap<SessionRef, Option<String>>,
+    /// outage. Their incident ends, but an agent opened there again that still stands at that fault
+    /// is waited with anew.
+    away: HashMap<SessionRef, Away>,
+    /// The conversation last listed for each session.
+    conversations: HashMap<SessionRef, String>,
     /// Fault generation per scope; bumped when an incident closes.
     gens: HashMap<String, u32>,
     /// When the first pass ran: a session first seen later whose typed state began after this

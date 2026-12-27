@@ -273,6 +273,35 @@ fn provider_report(state: &RemoteGatewayState, session_id: &str) -> Option<Provi
         .agent_control_report(session_id)
 }
 
+/// Whether the agent of `session_id` is in its pane now, as an entry reports it (`agentPresent`):
+/// its process is listed there, or the `screen` text is that agent's. The title does not count, as
+/// it outlives the program that set it. `None` without the machine's daemon.
+pub(crate) fn agent_present(
+    state: &RemoteGatewayState,
+    session_id: &str,
+    screen: impl FnOnce() -> Option<String>,
+) -> Option<bool> {
+    if state.agent_released(session_id)? {
+        return Some(false);
+    }
+    if state.agent_listed(session_id) {
+        return Some(true);
+    }
+    let reported = provider_report(state, session_id).and_then(|report| report.agent);
+    let shown = screen().and_then(|text| {
+        let input = crate::agent_detect::ScreenInput {
+            rows: text.lines().map(str::to_string).collect(),
+            title: String::new(),
+        };
+        crate::agent_detect::default_engine().detect(&input, None)
+    });
+    Some(shown.is_some_and(|found| {
+        let shown = found.manifest_id.as_str();
+        crate::agent_detect::resolve_agent_identity(reported.as_deref(), Some(shown))
+            .is_some_and(|agent| ferryx_terminal::foreground::same_agent_family(&agent, shown))
+    }))
+}
+
 /// The wire error a refusal travels as on the daemon socket.
 pub fn error_response(error: ScopeError) -> crate::daemon::protocol::DaemonResponse {
     let code = control_wire_code(&error).to_string();
@@ -467,6 +496,9 @@ async fn observe_entry(
         .as_ref()
         .is_some_and(|services| services.sessions.agent_control_failed(session_id));
     let released = state.agent_released(session_id);
+    let present = agent_present(state, session_id, || {
+        screen.as_ref().map(|snapshot| snapshot.text.clone())
+    });
     // Episode, completion, read state and the frame's stamp come from one reading of the bus,
     // so a frame never claims a later observedAt than a frame whose contents are newer.
     let record = state.agent_events.attention_record(session_id);
@@ -515,6 +547,7 @@ async fn observe_entry(
     // other observer of this session waits for them.
     drop(observing);
     let mut turn_fault = None;
+    let mut conversation_id = None;
     if let Some(agent) = agent.as_ref().filter(|_| with_last_line) {
         let ticket = state.agent_events.begin_line_read();
         let identity = reference_chat_identity(state, &target, Some(agent)).await;
@@ -536,6 +569,7 @@ async fn observe_entry(
                 turn_fault = read_turn_fault(stream).await;
             }
         }
+        conversation_id = identity.agent_session_id;
     }
     // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
     let local_pty = state
@@ -638,6 +672,12 @@ async fn observe_entry(
     }
     if let Some(released) = released {
         entry["agentReleased"] = serde_json::json!(released);
+    }
+    if let Some(present) = present {
+        entry["agentPresent"] = serde_json::json!(present);
+    }
+    if let Some(conversation_id) = conversation_id {
+        entry["conversationId"] = serde_json::json!(conversation_id);
     }
     if let Some(output_at) = state.agent_observers.last_output(session_id) {
         entry["outputAtMs"] = serde_json::json!(output_at);

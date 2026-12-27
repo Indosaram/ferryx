@@ -1,6 +1,7 @@
 //! Foreground process observation and program status relay.
 
 use super::*;
+use crate::remote::state::PaneAgent;
 
 /// Takes the full process listing the foreground observer classifies sessions against.
 pub(super) type ProcessSnapshotCapture =
@@ -277,7 +278,7 @@ impl DaemonServer {
                     server.protocol_reporters.retain(|id| live_ids.contains(id));
                     server
                         .remote_state
-                        .retain_released_panes(|id| live_ids.contains(id));
+                        .retain_pane_agents(|id| live_ids.contains(id));
                 }
                 while let Ok((id, agent_pid, finished)) = probe_done.try_recv() {
                     if let Some(probe) = probes.get_mut(&id).filter(|p| p.agent_pid == agent_pid) {
@@ -520,15 +521,18 @@ impl DaemonServer {
                                         }
                                         None => {}
                                     }
-                                        // Unknown ownership keeps what the last listing said.
-                                        if let Some(foreground) = observation {
-                                            let left = foreground
-                                                == crate::terminal::foreground::Foreground::Shell
-                                                && server
-                                                    .session_service
-                                                    .session_agent_released(&id);
-                                            server.remote_state.note_released_pane(&id, left);
-                                        }
+                                        let agent = if server
+                                            .session_service
+                                            .session_agent_released(&id)
+                                        {
+                                            Some(PaneAgent::Left)
+                                        } else {
+                                            transitions
+                                                .get(&id)
+                                                .filter(|transition| transition.holds_agent())
+                                                .map(|_| PaneAgent::Listed)
+                                        };
+                                        server.remote_state.note_pane_agent(&id, agent);
                                     }
                                 }
                                 Err(error) => {

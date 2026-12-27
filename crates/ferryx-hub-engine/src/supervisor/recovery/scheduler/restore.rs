@@ -11,6 +11,21 @@ impl State {
         self.interrupted.iter().any(|i| i.waiting.contains(r))
     }
 
+    /// The conversation `r` waited in when an earlier run ended, if that is known.
+    fn waited_in(&self, r: &SessionRef) -> Option<&str> {
+        self.interrupted
+            .iter()
+            .filter(|i| i.waiting.contains(r))
+            .find_map(|i| i.conversation(r))
+    }
+
+    /// Whether `session` shows another conversation than the one an earlier run waited with there.
+    pub(super) fn moved_on(&self, session: &FleetSession) -> bool {
+        self.waited_in(&session.session_ref)
+            .zip(session.conversation_id.as_deref())
+            .is_some_and(|(waited, now)| waited != now)
+    }
+
     /// Whether an open incident of this run still has `r`.
     pub(super) fn followed(&self, r: &SessionRef) -> bool {
         self.incidents.iter().any(|i| i.waits_for(r))
@@ -52,12 +67,18 @@ impl State {
     }
 
     /// Whether `session` still stands at the fault recovery waited for when its agent went away.
+    /// When this run never read that fault, the conversation must be the one waited in.
     pub(super) fn reopened(&self, session: &FleetSession) -> bool {
         tick::typed_fault(session)
             && self
                 .away
                 .get(&session.session_ref)
-                .is_some_and(|known| known.is_none() || *known == session.fault_id)
+                .is_some_and(|away| match &away.fault {
+                    Some(_) => away.fault == session.fault_id,
+                    None => {
+                        away.conversation.is_some() && away.conversation == session.conversation_id
+                    }
+                })
     }
 
     /// Notes that `r` is gone, if recovery waited with it for a limit or an outage.
@@ -73,7 +94,15 @@ impl State {
             let fault = carried
                 .and_then(|pane| pane.fault.clone())
                 .or_else(|| self.seen_fault.get(r).cloned());
-            self.away.entry(r.clone()).or_insert(fault);
+            let conversation = self
+                .waited_in(r)
+                .or_else(|| self.conversations.get(r).map(String::as_str))
+                .map(str::to_owned);
+            let away = Away {
+                fault,
+                conversation,
+            };
+            self.away.entry(r.clone()).or_insert(away);
         }
     }
 
@@ -172,7 +201,7 @@ impl RecoveryScheduler {
     /// run was still on it, or it happened to the pane of an open lane while no hub looked.
     pub(super) async fn left_standing(&self, st: &State, session: &FleetSession) -> bool {
         let r = &session.session_ref;
-        if st.left_waiting(r) {
+        if st.left_waiting(r) && !st.moved_on(session) {
             return true;
         }
         let Some(at) = session.fault_at_ms else {
@@ -184,10 +213,11 @@ impl RecoveryScheduler {
     /// Follows `panes`, the [`Carried`] ones of this pass, and returns those that are done with:
     /// - one that works, or whose turn ended well since its resume, needs nothing;
     /// - an idle one whose transcript ends in a limit or an outage is resumed at the reset or
-    ///   after the usual wait, and not before a whole confirmation window. A resume that failed is
-    ///   tried again, as often as one of a usage limit;
+    ///   after the usual wait, and not before a whole confirmation window, if its agent is seen in
+    ///   it then. A resume that failed is tried again, as often as one of a usage limit;
     /// - one that asks something is left to its owner, who sees the question;
-    /// - of any other the owner is told once, when it stayed unclear for a confirmation window.
+    /// - of any other, one whose agent is not seen when the resume is due included, the owner is
+    ///   told once, when it stayed unclear for a confirmation window.
     ///
     /// A pane whose agent reports again goes back to the open incident that names it.
     pub(super) async fn resume_carried(
@@ -253,6 +283,9 @@ impl RecoveryScheduler {
                     }
                 }
             };
+            if let Some(id) = &o.session.conversation_id {
+                pane.inc.conversations.insert(r.clone(), id.clone());
+            }
             let title = pane.inc.title.clone();
             let asks = o.session.pending_prompt.is_some() || o.session.state == "blocked";
             let works = tick::works(&o.session);
@@ -299,7 +332,6 @@ impl RecoveryScheduler {
             }
             let failed = fault.is_some();
             if let Some(id) = fault.filter(|_| resume_for(&o.session.agent).is_ok()) {
-                pane.unclear_since = None;
                 let due = match pane.due_ms {
                     Some(due) => due,
                     None => {
@@ -319,7 +351,13 @@ impl RecoveryScheduler {
                     self.row(&mut pane.inc, ActionKind::Retried, summary, true, now)
                         .await;
                 }
-                if more && now >= due {
+                // The agent may have left while no daemon looked: the text would go to the shell or
+                // whatever program is there now.
+                let unseen = more && now >= due && o.session.agent_present != Some(true);
+                if !unseen {
+                    pane.unclear_since = None;
+                }
+                if more && now >= due && !unseen {
                     // The failure this resume answers is no news once the agent reports again.
                     st.seen_fault.insert(r.clone(), id);
                     let mut none = false;
@@ -339,7 +377,8 @@ impl RecoveryScheduler {
                         pane.due_ms = Some(now + wait);
                     }
                 }
-                if pane.inc.attempts < max {
+                let given_up = unseen && now - *pane.unclear_since.get_or_insert(now) >= confirm;
+                if pane.inc.attempts < max && !given_up {
                     st.carried.insert(r, pane);
                     continue;
                 }
@@ -383,7 +422,7 @@ impl RecoveryScheduler {
 
     /// Ends the following of a carried pane without a card. A row that still says it is live is
     /// closed.
-    async fn leave(&self, st: &mut State, mut inc: Incident, now: i64) {
+    pub(super) async fn leave(&self, st: &mut State, mut inc: Incident, now: i64) {
         if inc.live_row.is_some() {
             let summary = format!("{} no longer waits for its provider", inc.title);
             self.row(&mut inc, ActionKind::Finished, summary, false, now)
@@ -440,11 +479,15 @@ impl RecoveryScheduler {
             if waiting.is_empty() {
                 row.live = false;
                 row.kind = ActionKind::Finished;
-                row.evidence.retain(|e| e.kind != RESUME_SENT);
+                row.evidence
+                    .retain(|e| e.kind != RESUME_SENT && e.kind != CONVERSATION);
                 row.summary = format!("{} (interrupted by a restart)", row.summary);
             } else {
-                row.evidence
-                    .retain(|e| waiting.iter().any(|r| r.as_str() == e.id));
+                row.evidence.retain(|e| {
+                    waiting
+                        .iter()
+                        .any(|r| r.as_str() == e.id || conversation_of(e, r).is_some())
+                });
                 // The panel shows the row at this pane: never at one that is done with.
                 if !row.session_ref.as_ref().is_some_and(|r| waiting.contains(r)) {
                     row.session_ref = waiting
