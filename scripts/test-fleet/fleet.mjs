@@ -203,6 +203,7 @@ export const SECONDS = {
   "ferryx-paired-host-runtime": 120, "ferryx-terminal-runtime": 180, "ferryx-browser-host": 110,
   "ferryx-browser-desktop": 160, "ferryx-notify": 85, "ferryx-native-terminal-host": 150,
   "ferryx-desktop-notify": 95, "ferryx-reference-chat": 95, "ferryx-remote-push": 75,
+  "ferryx-push": 45, "ferryx-mail-seal": 11, "ferryx-mail-watch": 63,
   "ferryx-remote-rd-gateway": 110, "ferryx-remote-relay-client": 95, "ferryx-remote-direct": 110,
   "ferryx-remote-ssh-server": 120, "ferryx-remote-gateway": 220, "ferryx-hub-runtime": 240,
   "ferryx-daemon": 300, "ferryx-daemon-0": 170, "ferryx-daemon-1": 170, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 240,
