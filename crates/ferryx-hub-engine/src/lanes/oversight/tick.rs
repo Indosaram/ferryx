@@ -44,7 +44,8 @@ pub struct LaneRef {
 pub struct LaneReading {
     pub backend: Backend,
     pub state: AgentState,
-    /// Where the state came from: only [`StateSource::TypedEvent`] is acted on.
+    /// Where the state came from: only [`StateSource::TypedEvent`] is acted on. A question from
+    /// any source stops the clocks.
     pub source: StateSource,
     /// The newest typed event sequence.
     pub sequence: Option<u64>,
@@ -184,11 +185,13 @@ impl Oversight {
 
     async fn pass(&self, lane: &LaneRef, reading: &LaneReading, now: i64) -> Result<Option<i64>> {
         let backend = reading.backend;
-        // Only a typed reading of an agent that reports its own events is acted on.
-        let state = if reading.source == StateSource::TypedEvent && reading.backend.typed_events() {
-            reading.state
-        } else {
-            AgentState::Unknown
+        let typed = reading.source == StateSource::TypedEvent && backend.typed_events();
+        let state = match reading.state {
+            // Whoever saw the question, the run waits for the owner: that only stops its clocks.
+            AgentState::AwaitingOwner => AgentState::AwaitingOwner,
+            // Only a typed reading of an agent that reports its own events is acted on.
+            state if typed => state,
+            _ => AgentState::Unknown,
         };
         let mut row = match load(&self.pool, &lane.key).await? {
             Some(row) if row.backend == backend => row,

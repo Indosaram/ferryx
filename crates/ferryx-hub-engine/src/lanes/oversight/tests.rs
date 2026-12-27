@@ -28,15 +28,15 @@ impl FakeClock {
     }
 }
 
-struct FixedStates(Mutex<(Backend, AgentState)>);
+struct FixedStates(Mutex<LaneReading>);
 
 #[async_trait]
 impl LaneStates for FixedStates {
     async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading> {
-        let state = *self.0.lock().unwrap();
+        let reading = self.0.lock().unwrap().clone();
         lanes
             .iter()
-            .map(|lane| (lane.key.clone(), state.into()))
+            .map(|lane| (lane.key.clone(), reading.clone()))
             .collect()
     }
 }
@@ -123,7 +123,7 @@ async fn rig(backend: Backend, state: AgentState) -> Rig {
     let pool = crate::storage::memory().await.unwrap();
     lane(&pool, "ledger", "pane-1", "/tmp").await;
     let clock = Arc::new(FakeClock(AtomicI64::new(T0)));
-    let states = Arc::new(FixedStates(Mutex::new((backend, state))));
+    let states = Arc::new(FixedStates(Mutex::new((backend, state).into())));
     let effects = Arc::new(Recorded::default());
     let oversight = Oversight::new(
         pool.clone(),
@@ -356,7 +356,7 @@ async fn no_reminder_while_working_or_waiting_on_owner() {
         "a working agent is never nudged"
     );
 
-    *rig.states.0.lock().unwrap() = (Backend::Codex, AgentState::AwaitingOwner);
+    *rig.states.0.lock().unwrap() = (Backend::Codex, AgentState::AwaitingOwner).into();
     rig.minutes(31, 60).await;
     assert!(
         rig.reminders().is_empty(),
@@ -384,7 +384,7 @@ async fn no_reminder_while_working_or_waiting_on_owner() {
     )
     .await
     .unwrap();
-    *rig.states.0.lock().unwrap() = (Backend::Codex, AgentState::Idle);
+    *rig.states.0.lock().unwrap() = (Backend::Codex, AgentState::Idle).into();
     rig.minutes(61, 120).await;
     assert!(rig.reminders().is_empty());
     assert!(rig.events(STALL_EVENT).await.is_empty());
@@ -564,8 +564,8 @@ enum Held {
     Parts,
     /// Its goal is in this state, which neither runs nor is graded.
     Goal(&'static str),
-    /// Its agent shows the owner a question.
-    Question,
+    /// Its agent shows the owner a question, as this source tells.
+    Question(StateSource),
     /// Its pane cannot be read.
     Unreadable,
     /// No hub runs: the daemon is off, or the hub moves to another computer.
@@ -644,11 +644,14 @@ impl Held {
                 .unwrap();
             }
             Self::Goal(state) => set_goal(rig, state).await,
-            Self::Question => {
-                *rig.states.0.lock().unwrap() = (Backend::Claude, AgentState::AwaitingOwner);
+            Self::Question(source) => {
+                *rig.states.0.lock().unwrap() = LaneReading {
+                    source,
+                    ..(Backend::Claude, AgentState::AwaitingOwner).into()
+                };
             }
             Self::Unreadable => {
-                *rig.states.0.lock().unwrap() = (Backend::Unknown, AgentState::Unknown);
+                *rig.states.0.lock().unwrap() = (Backend::Unknown, AgentState::Unknown).into();
             }
             Self::HubOff => {}
         }
@@ -687,8 +690,8 @@ impl Held {
                 run("DELETE FROM supervisor_goal_parts").await.unwrap();
             }
             Self::Goal(_) => set_goal(rig, "running").await,
-            Self::Question | Self::Unreadable => {
-                *rig.states.0.lock().unwrap() = (Backend::Claude, AgentState::Idle);
+            Self::Question(_) | Self::Unreadable => {
+                *rig.states.0.lock().unwrap() = (Backend::Claude, AgentState::Idle).into();
             }
             Self::HubOff => {}
         }
@@ -730,7 +733,9 @@ async fn the_clocks_stand_still_under_every_hold() {
         Held::Goal("paused"),
         Held::Goal("degraded"),
         Held::Goal("delivery_uncertain"),
-        Held::Question,
+        Held::Question(StateSource::TypedEvent),
+        Held::Question(StateSource::Screen),
+        Held::Question(StateSource::ObserveOnly),
         Held::Unreadable,
         Held::HubOff,
     ] {
@@ -742,7 +747,12 @@ async fn the_clocks_stand_still_under_every_hold() {
             rig.minutes(6, 305).await;
         }
         assert!(rig.reminders().is_empty(), "{held:?}");
+        assert!(rig.events(STALL_EVENT).await.is_empty(), "{held:?}");
         assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "{held:?}");
+        assert!(
+            rig.effects.interrupts.lock().unwrap().is_empty(),
+            "{held:?}"
+        );
         held.end(&rig).await;
         rig.restart();
         // Five or six quiet minutes passed before the hold.
@@ -874,7 +884,7 @@ async fn the_wall_ceiling_holds_the_lane() {
         vec!["ledger".to_owned()]
     );
     // Held: nothing more is sent, and later passes never release it.
-    *rig.states.0.lock().unwrap() = (Backend::MhcPane, AgentState::Idle);
+    *rig.states.0.lock().unwrap() = (Backend::MhcPane, AgentState::Idle).into();
     rig.minutes(31, 120).await;
     assert!(rig.reminders().is_empty());
     assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);

@@ -209,7 +209,7 @@ impl AgentState {
 pub enum StateSource {
     /// mhc RPC agent event, or a Ferryx agent hook / agent-state Observation event.
     TypedEvent,
-    /// A screen reading. Never used for supervisor state.
+    /// A screen reading. Never acted on; a question it shows only stops a run's clocks.
     Screen,
     /// No trustworthy source (older peer, missing source, or a sequence gap before resync).
     ObserveOnly,
