@@ -11,6 +11,7 @@ use crate::lanes::evidence::{
     self, Receipt, RemoteVerifier, ReportError, ReportInput, ReportKind, Reporter,
 };
 use crate::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
+use crate::supervisor::panel_contract::HealthKind;
 
 const T0: i64 = 1_800_000_000_000;
 
@@ -566,6 +567,9 @@ enum Held {
     Goal(&'static str),
     /// Its agent shows the owner a question, as this source tells.
     Question(StateSource),
+    /// Its agent ended its turn at its own usage limit, as this source tells, which resets at this
+    /// minute when the agent named one.
+    AgentLimit(StateSource, Option<i64>),
     /// Its pane cannot be read.
     Unreadable,
     /// No hub runs: the daemon is off, or the hub moves to another computer.
@@ -650,6 +654,15 @@ impl Held {
                     ..(Backend::Claude, AgentState::AwaitingOwner).into()
                 };
             }
+            Self::AgentLimit(source, reset_minute) => {
+                *rig.states.0.lock().unwrap() = LaneReading {
+                    source,
+                    health: Some(HealthKind::Quota {
+                        reset_at_ms: reset_minute.map(|minute| T0 + minute * MINUTE_MS),
+                    }),
+                    ..(Backend::Claude, AgentState::Idle).into()
+                };
+            }
             Self::Unreadable => {
                 *rig.states.0.lock().unwrap() = (Backend::Unknown, AgentState::Unknown).into();
             }
@@ -690,7 +703,9 @@ impl Held {
                 run("DELETE FROM supervisor_goal_parts").await.unwrap();
             }
             Self::Goal(_) => set_goal(rig, "running").await,
-            Self::Question(_) | Self::Unreadable => {
+            // The reset alone lets the clocks go on.
+            Self::AgentLimit(_, Some(_)) => {}
+            Self::Question(_) | Self::AgentLimit(_, None) | Self::Unreadable => {
                 *rig.states.0.lock().unwrap() = (Backend::Claude, AgentState::Idle).into();
             }
             Self::HubOff => {}
@@ -736,6 +751,9 @@ async fn the_clocks_stand_still_under_every_hold() {
         Held::Question(StateSource::TypedEvent),
         Held::Question(StateSource::Screen),
         Held::Question(StateSource::ObserveOnly),
+        Held::AgentLimit(StateSource::TypedEvent, Some(306)),
+        Held::AgentLimit(StateSource::TypedEvent, None),
+        Held::AgentLimit(StateSource::Screen, None),
         Held::Unreadable,
         Held::HubOff,
     ] {
@@ -1112,6 +1130,27 @@ fn a_paired_host_pane_is_typed_only_from_provider_events() {
         super::tick::reading_of(&shell, "far", "pane-9").backend,
         Backend::Unknown
     );
+}
+
+/// A pane's own usage limit is read from its fleet entry; it holds an idle agent until the reset,
+/// and never one that works again.
+#[test]
+fn a_pane_reading_carries_its_usage_limit() {
+    let read = |state: &str, health: serde_json::Value| {
+        let pane = serde_json::json!({
+            "agent": "claude", "state": state, "stateSource": "provider", "eventSequence": 4,
+            "health": health,
+        });
+        super::tick::reading_of(&pane, "local", "pane-9")
+    };
+    let limit = serde_json::json!({"type": "quota", "resetAtMs": T0});
+    assert!(read("idle", limit.clone()).at_usage_limit(T0 - 1));
+    assert!(!read("idle", limit.clone()).at_usage_limit(T0));
+    assert!(!read("working", limit).at_usage_limit(T0 - 1));
+    let unnamed = serde_json::json!({"type": "quota", "resetAtMs": null});
+    assert!(read("idle", unnamed).at_usage_limit(T0));
+    let healthy = serde_json::json!({"type": "healthy"});
+    assert!(!read("idle", healthy).at_usage_limit(T0));
 }
 
 /// The stuck rule's fingerprint of a paired-host worktree is read with git on that host; an

@@ -19,6 +19,8 @@ use crate::supervisor::run_queue::RUN_HELD;
 ///   pin or a missing agent ([`crate::spend_guard::hold`]); a held review ([`RUN_HELD`]); parts
 ///   that are not finished; the quota block of the lane.
 ///
+/// The usage limit of the agent itself is in its reading ([`super::LaneReading::at_usage_limit`]).
+///
 /// `seen` is the run and its agent's state; `None`, before any pane was read, answers only what
 /// holds the lane whatever its agent does.
 pub(super) async fn held_by_us(

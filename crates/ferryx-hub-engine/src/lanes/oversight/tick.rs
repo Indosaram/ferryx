@@ -17,6 +17,7 @@ use super::{
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
 use crate::storage::WriteTx;
+use crate::supervisor::panel_contract::HealthKind;
 use crate::supervisor::recovery::Clock;
 
 /// Longest wait between passes when no deadline is armed: agent state changes are polled.
@@ -51,6 +52,8 @@ pub struct LaneReading {
     pub sequence: Option<u64>,
     /// Since when the agent has been in `state` (typed provider time).
     pub since_ms: Option<i64>,
+    /// The fault its last turn ended with, as the daemon lists it.
+    pub health: Option<HealthKind>,
     /// The worker's cumulative token usage from its own typed usage records, when known.
     pub usage_tokens: Option<i64>,
     /// The source the usage figure came from (`pane:<host>:<session>`).
@@ -66,9 +69,20 @@ impl From<(Backend, AgentState)> for LaneReading {
             source: StateSource::TypedEvent,
             sequence: Some(1),
             since_ms: None,
+            health: None,
             usage_tokens: None,
             usage_source: None,
         }
+    }
+}
+
+impl LaneReading {
+    /// Whether the agent sits at its own usage limit at `now`: its last turn ended there, and the
+    /// limit has not reset yet. Without a reset time it does until a next turn clears the fault.
+    pub(super) fn at_usage_limit(&self, now: i64) -> bool {
+        self.state == AgentState::Idle
+            && matches!(&self.health, Some(HealthKind::Quota { reset_at_ms })
+                if reset_at_ms.is_none_or(|at| now < at))
     }
 }
 
@@ -216,7 +230,9 @@ impl Oversight {
         if row.ended {
             return Ok(None);
         }
-        if held_by_us(&self.pool, &lane.key, Some((&row, state))).await? {
+        if reading.at_usage_limit(now)
+            || held_by_us(&self.pool, &lane.key, Some((&row, state))).await?
+        {
             // Nothing is due meanwhile: no reminder, alert or ceiling hold.
             if row.stopped_at_ms.is_none() {
                 let mut tx = self.pool.begin_write().await?;
@@ -466,6 +482,9 @@ pub(super) fn reading_of(pane: &serde_json::Value, host: &str, pane_id: &str) ->
         source,
         sequence,
         since_ms: pane.get("stateSince").and_then(serde_json::Value::as_i64),
+        health: pane
+            .get("health")
+            .and_then(|health| serde_json::from_value(health.clone()).ok()),
         usage_tokens,
         usage_source: Some(format!("pane:{host}:{pane_id}")),
     }
