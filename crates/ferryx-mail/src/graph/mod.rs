@@ -81,9 +81,7 @@ pub(crate) struct GraphBackend<T> {
     folder_ids: HashMap<String, String>,
 }
 
-pub(crate) fn from_config(
-    config: &MailboxConfig,
-) -> Result<Box<dyn MailboxBackend>, AppError> {
+pub(crate) fn from_config(config: &MailboxConfig) -> Result<Box<dyn MailboxBackend>, AppError> {
     let MailboxAuth::OAuth2 { access_token } = &config.auth else {
         return Err(AppError::Auth(
             "Microsoft Graph accounts sign in with Microsoft".into(),
@@ -652,11 +650,7 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         Ok(())
     }
 
-    fn delete_messages(
-        &mut self,
-        _folder: &str,
-        messages: &[MessageRef],
-    ) -> Result<(), AppError> {
+    fn delete_messages(&mut self, _folder: &str, messages: &[MessageRef]) -> Result<(), AppError> {
         for message in messages {
             let address = url(
                 &["me", "messages", remote_id(message)?, "permanentDelete"],
@@ -690,10 +684,7 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         message_id: &str,
     ) -> Result<Option<MessageRef>, AppError> {
         let folder_id = self.folder_id(folder)?;
-        let filter = format!(
-            "internetMessageId eq '{}'",
-            message_id.replace('\'', "''")
-        );
+        let filter = format!("internetMessageId eq '{}'", message_id.replace('\'', "''"));
         let address = url(
             &["me", "mailFolders", &folder_id, "messages"],
             &[("$filter", &filter), ("$select", "id"), ("$top", "1")],
@@ -792,7 +783,11 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         let id = self.folder_id(from)?;
         let (_, name) = split_path(to);
         let address = url(&["me", "mailFolders", &id], &[])?;
-        self.call(Method::Patch, address, Some(&json!({ "displayName": name })))?;
+        self.call(
+            Method::Patch,
+            address,
+            Some(&json!({ "displayName": name })),
+        )?;
         self.folder_ids.clear();
         Ok(())
     }
@@ -808,7 +803,11 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         let mime = ferryx_mail_core::smtp_client::format_for_submission(message)?;
         if mime.len() < outgoing::MIME_LIMIT {
             let address = url(&["me", "sendMail"], &[])?;
-            self.submit(address, "text/plain", BASE64_STANDARD.encode(&mime).into_bytes())?;
+            self.submit(
+                address,
+                "text/plain",
+                BASE64_STANDARD.encode(&mime).into_bytes(),
+            )?;
         } else if message.calendar_alternative.is_some() {
             return Err(AppError::Validation(
                 "a calendar reply this large cannot be sent through Microsoft Graph".into(),

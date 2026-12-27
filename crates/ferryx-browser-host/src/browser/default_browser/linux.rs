@@ -38,8 +38,11 @@ pub fn make_default_mail() -> Result<MakeDefaultOutcome, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let path = dir.join(super::LINUX_MAIL_DESKTOP_FILE);
-    std::fs::write(&path, super::linux_mail_desktop_entry(&exe.to_string_lossy()))
-        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    std::fs::write(
+        &path,
+        super::linux_mail_desktop_entry(&exe.to_string_lossy()),
+    )
+    .map_err(|error| format!("could not write {}: {error}", path.display()))?;
     let _ = Command::new("update-desktop-database").arg(&dir).status();
 
     for (program, args) in super::linux_mail_registration_commands() {

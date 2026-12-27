@@ -113,7 +113,12 @@ pub fn end_watch(
                 "INSERT INTO mail_alert_pending_watcher_deletions (
                      deletion_id, mailbox_handle, watcher_capability_hash, created_at
                  ) VALUES (?1, ?2, ?3, ?4)",
-                params![Uuid::new_v4().simple().to_string(), mailbox_handle, capability, now as i64],
+                params![
+                    Uuid::new_v4().simple().to_string(),
+                    mailbox_handle,
+                    capability,
+                    now as i64
+                ],
             )
             .map_err(sql_err("failed to record pending watcher deletion"))?;
             // The number stays, so the phone ignores actions about the removed watch.

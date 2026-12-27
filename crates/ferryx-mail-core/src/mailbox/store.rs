@@ -19,7 +19,9 @@ pub struct SyncCursor {
 
 pub fn load_cursor(conn: &Connection, folder_id: &str) -> Result<SyncCursor, AppError> {
     let known_remote_ids = conn
-        .prepare("SELECT remote_id FROM remote_uids WHERE folder_id = ?1 AND gone = 0 ORDER BY uid")?
+        .prepare(
+            "SELECT remote_id FROM remote_uids WHERE folder_id = ?1 AND gone = 0 ORDER BY uid",
+        )?
         .query_map([folder_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(SyncCursor {

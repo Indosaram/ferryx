@@ -120,11 +120,11 @@ use crate::ffi::onboarding_api::MahoMailReconnectAccount;
 use crate::ffi::onboarding_api::MahoMailRefreshOAuthToken;
 use crate::ffi::onboarding_api::MahoMailTestConnection;
 use crate::ffi::onboarding_api::MahoMailUpdateAccount;
-use crate::ffi::organize_api::MahoMailAddLabelToEmail;
 use crate::ffi::organize_api::handoff::{
     MahoMailAcceptScheduleHandoff, MahoMailBeginScheduleHandoff, MahoMailCancelScheduleHandoff,
     MahoMailQueryScheduleHandoff, MahoMailSettleScheduleHandoff,
 };
+use crate::ffi::organize_api::MahoMailAddLabelToEmail;
 use crate::ffi::organize_api::MahoMailCancelScheduledSend;
 use crate::ffi::organize_api::MahoMailClassifyEmailsSmart;
 use crate::ffi::organize_api::MahoMailClearReminder;
@@ -294,13 +294,21 @@ pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
         (method, Value::Null)
     };
     match name {
-        "SendEmail" | "QueueEmail" | "FlushOutbox" | "RetryOutboxItem" | "ScheduleSend"
-        | "RetryScheduledSend" | "RescheduleScheduledSend" | "SendScheduledNow" | "SendMdnReceipt"
-        | "AcceptScheduleHandoff" | "BeginScheduleHandoff" | "CancelScheduleHandoff"
+        "SendEmail"
+        | "QueueEmail"
+        | "FlushOutbox"
+        | "RetryOutboxItem"
+        | "ScheduleSend"
+        | "RetryScheduledSend"
+        | "RescheduleScheduledSend"
+        | "SendScheduledNow"
+        | "SendMdnReceipt"
+        | "AcceptScheduleHandoff"
+        | "BeginScheduleHandoff"
+        | "CancelScheduleHandoff"
         | "SettleScheduleHandoff"
-        | "DelegateEmail" | "UpdateRsvp" => {
-            Some("sends mail as the owner")
-        }
+        | "DelegateEmail"
+        | "UpdateRsvp" => Some("sends mail as the owner"),
         // A public key export is harmless; the private half, or an unreadable flag, is not.
         "ExportPgpKey" => {
             let include_private = if method == "CallBackend" {
@@ -1940,12 +1948,13 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 // The parse error could quote the password.
                 reason: format!("invalid request at column {}", e.column()),
             })?;
-            let discovery = tokio::task::spawn_blocking(move || {
-                crate::ews::autodiscover::discover(&request)
-            })
-            .await
-            .map_err(|e| DispatchError::Failed(format!("DiscoverExchange join error: {e}")))?
-            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let discovery =
+                tokio::task::spawn_blocking(move || crate::ews::autodiscover::discover(&request))
+                    .await
+                    .map_err(|e| {
+                        DispatchError::Failed(format!("DiscoverExchange join error: {e}"))
+                    })?
+                    .map_err(|e| DispatchError::Failed(e.to_string()))?;
             return serde_json::to_value(discovery)
                 .map_err(|e| DispatchError::Failed(e.to_string()));
         }

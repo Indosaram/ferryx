@@ -65,7 +65,8 @@ impl Read for DeadlineStream {
 
 impl Write for DeadlineStream {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.tcp.set_write_timeout(Some(time_left(self.deadline)?))?;
+        self.tcp
+            .set_write_timeout(Some(time_left(self.deadline)?))?;
         self.tcp.write(buffer)
     }
 
@@ -81,7 +82,9 @@ fn open_socket(host: &str, port: u16, pinned: bool) -> Result<DeadlineStream, Ap
     } else {
         (host, port)
             .to_socket_addrs()
-            .map_err(|e| AppError::Network(format!("DNS resolution failed for {host}:{port}: {e}")))?
+            .map_err(|e| {
+                AppError::Network(format!("DNS resolution failed for {host}:{port}: {e}"))
+            })?
             .collect()
     };
     let mut last = "no addresses found".to_string();
@@ -163,17 +166,23 @@ fn refused(command: &str, reason: &str) -> AppError {
 /// another session or the server asks to come back later (RFC 2449, RFC 3206).
 fn is_temporary(reason: &str) -> bool {
     let reason = reason.to_ascii_lowercase();
-    ["[in-use]", "[login-delay]", "[sys/temp]", "lock", "in use", "busy"]
-        .iter()
-        .any(|sign| reason.contains(sign))
+    [
+        "[in-use]",
+        "[login-delay]",
+        "[sys/temp]",
+        "lock",
+        "in use",
+        "busy",
+    ]
+    .iter()
+    .any(|sign| reason.contains(sign))
 }
 
 /// The plaintext `STLS` exchange, leaving the socket ready for the TLS handshake.
 /// Refuses anything the server (or an attacker) sent after its reply.
 fn request_stls(stream: &mut dyn Transport) -> Result<(), AppError> {
     let mut buffer = ReadBuffer::new(4096);
-    status(&read_line(stream, &mut buffer)?)?
-        .map_err(|reason| refused("greeting", &reason))?;
+    status(&read_line(stream, &mut buffer)?)?.map_err(|reason| refused("greeting", &reason))?;
     stream.write_all(b"STLS\r\n").map_err(io_error)?;
     stream.flush().map_err(io_error)?;
     status(&read_line(stream, &mut buffer)?)?.map_err(|reason| refused("STLS", &reason))?;
@@ -439,7 +448,8 @@ mod tests {
 
     #[test]
     fn uidl_capa_and_quit_are_parsed() {
-        let (mut pop, sent) = client("+OK\r\nUIDL\r\nTOP\r\n.\r\n+OK\r\n1 aaa\r\n2 bbb\r\n.\r\n+OK\r\n");
+        let (mut pop, sent) =
+            client("+OK\r\nUIDL\r\nTOP\r\n.\r\n+OK\r\n1 aaa\r\n2 bbb\r\n.\r\n+OK\r\n");
         assert_eq!(pop.capa().unwrap(), ["UIDL", "TOP"]);
         assert_eq!(
             pop.uidl().unwrap(),
@@ -466,9 +476,16 @@ mod tests {
 
     #[test]
     fn a_busy_maildrop_is_not_a_wrong_password() {
-        for reply in ["[IN-USE] try later", "unable to lock maildrop", "[LOGIN-DELAY] wait"] {
+        for reply in [
+            "[IN-USE] try later",
+            "unable to lock maildrop",
+            "[LOGIN-DELAY] wait",
+        ] {
             let (mut pop, _) = client(&format!("+OK\r\n-ERR {reply}\r\n"));
-            assert!(matches!(pop.login("u", "p"), Err(AppError::Network(_))), "{reply}");
+            assert!(
+                matches!(pop.login("u", "p"), Err(AppError::Network(_))),
+                "{reply}"
+            );
         }
     }
 

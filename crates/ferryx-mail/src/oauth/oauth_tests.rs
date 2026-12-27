@@ -133,9 +133,11 @@ fn a_graph_sign_in_that_cannot_open_the_mailbox_leaves_the_account_alone() {
 
     assert!(result.is_err());
     let protocol: String = conn
-        .query_row("SELECT protocol FROM accounts WHERE id = 'm365'", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT protocol FROM accounts WHERE id = 'm365'",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(protocol, "imap");
 }

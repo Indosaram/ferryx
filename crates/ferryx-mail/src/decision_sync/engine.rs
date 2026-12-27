@@ -140,10 +140,16 @@ pub(super) fn save_session(ctx: &AppCtx, session: Option<(&str, &str)>) -> Resul
     match session {
         Some((origin, token)) => conn.execute(
             "UPDATE mail_sync_config SET origin = ?1, session = ?2, last_error = NULL WHERE id = 1",
-            params![origin, local_key(ctx).seal("local-session", 0, token.as_bytes())],
+            params![
+                origin,
+                local_key(ctx).seal("local-session", 0, token.as_bytes())
+            ],
         )?,
         // The origin stays, so a later sign-in elsewhere is noticed.
-        None => conn.execute("UPDATE mail_sync_config SET session = NULL WHERE id = 1", [])?,
+        None => conn.execute(
+            "UPDATE mail_sync_config SET session = NULL WHERE id = 1",
+            [],
+        )?,
     };
     Ok(())
 }
@@ -233,10 +239,11 @@ fn drain(ctx: &AppCtx, key: &MailSyncKey, known_accounts: &str) -> Result<()> {
         .into_iter()
         .map(|(_, address)| key.account_hash(&address))
         .collect();
-    for hash in present
-        .iter()
-        .filter(|hash| !known_accounts.split(',').any(|known| known == hash.as_str()))
-    {
+    for hash in present.iter().filter(|hash| {
+        !known_accounts
+            .split(',')
+            .any(|known| known == hash.as_str())
+    }) {
         tx.execute(
             "UPDATE mail_sync_records SET applied = 0 WHERE account = ?1",
             [hash],
@@ -312,7 +319,9 @@ fn merge(conn: &Connection, id: &str, version: i64, remote: &Payload) -> Result<
         // This device's own write coming back: nothing to apply again.
         Some((updated_at, ref local_value))
             if updated_at == remote.updated_at
-                && local_value.as_ref().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                && local_value
+                    .as_ref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     == remote.value =>
         {
             conn.execute(
@@ -431,21 +440,24 @@ async fn push(ctx: &Arc<AppCtx>, client: &Client, key: &MailSyncKey) -> Result<b
                  ORDER BY updated_at LIMIT ?1"
             ))?;
             let rows = statement
-                .query_map(params![MAIL_SYNC_MAX_BATCH_RECORDS, MAX_CONTENT_BYTES], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        Payload {
-                            kind: row.get(1)?,
-                            account: row.get(2)?,
-                            item: row.get(3)?,
-                            value: row
-                                .get::<_, Option<String>>(4)?
-                                .and_then(|raw| serde_json::from_str(&raw).ok()),
-                            updated_at: row.get(5)?,
-                        },
-                        row.get::<_, i64>(6)?,
-                    ))
-                })?
+                .query_map(
+                    params![MAIL_SYNC_MAX_BATCH_RECORDS, MAX_CONTENT_BYTES],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            Payload {
+                                kind: row.get(1)?,
+                                account: row.get(2)?,
+                                item: row.get(3)?,
+                                value: row
+                                    .get::<_, Option<String>>(4)?
+                                    .and_then(|raw| serde_json::from_str(&raw).ok()),
+                                updated_at: row.get(5)?,
+                            },
+                            row.get::<_, i64>(6)?,
+                        ))
+                    },
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let records = rows
                 .into_iter()
@@ -562,7 +574,10 @@ pub(super) async fn sync(ctx: &Arc<AppCtx>) -> Result<()> {
     }
     apply_blocking(ctx, key).await?;
     if !pushed {
-        return Err(SyncError::new(SERVER, "the store kept changing while writing"));
+        return Err(SyncError::new(
+            SERVER,
+            "the store kept changing while writing",
+        ));
     }
     if unreadable > 0 {
         return Err(SyncError::new(

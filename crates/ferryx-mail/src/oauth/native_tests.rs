@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
-use super::super::host_token::{set_host_token_provider, HostTokenError, HostTokenProvider, HostTokenRequest};
+use super::super::host_token::{
+    set_host_token_provider, HostTokenError, HostTokenProvider, HostTokenRequest,
+};
 use super::*;
 
 const KEY: [u8; 32] = [21; 32];
@@ -63,7 +65,11 @@ fn start(dir: &Path, purpose: Purpose) -> StartOAuthResponse {
 fn accounts(pool: &SqlitePool, email: &str) -> i64 {
     pool.get()
         .unwrap()
-        .query_row("SELECT COUNT(*) FROM accounts WHERE email = ?1", [email], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM accounts WHERE email = ?1",
+            [email],
+            |row| row.get(0),
+        )
         .unwrap()
 }
 
@@ -96,7 +102,10 @@ fn the_pending_attempt_is_encrypted_and_completes_once_after_a_restart() {
     // Nothing but the file carries the attempt, as after process death.
     let callback = format!("{REDIRECT}?code=abc&state={}", started.state);
     let fake = Fake::new("restart@outlook.com", Some("refresh"));
-    assert_eq!(code_of(finish_at(dir.path(), &pool, &callback, &fake, NOW + 1)), "OK");
+    assert_eq!(
+        code_of(finish_at(dir.path(), &pool, &callback, &fake, NOW + 1)),
+        "OK"
+    );
     assert_eq!(accounts(&pool, "restart@outlook.com"), 1);
     assert_eq!(
         code_of(finish_at(dir.path(), &pool, &callback, &fake, NOW + 2)),
@@ -123,15 +132,27 @@ fn another_redirect_or_state_is_refused_and_leaves_the_attempt_waiting() {
             "OAUTH_REDIRECT_MISMATCH"
         );
     }
-    for query in ["code=abc&state=wrong".to_string(), format!("code=abc&state={state}&state=x")] {
+    for query in [
+        "code=abc&state=wrong".to_string(),
+        format!("code=abc&state={state}&state=x"),
+    ] {
         assert_eq!(
-            code_of(finish_at(dir.path(), &pool, &format!("{REDIRECT}?{query}"), &fake, NOW)),
+            code_of(finish_at(
+                dir.path(),
+                &pool,
+                &format!("{REDIRECT}?{query}"),
+                &fake,
+                NOW
+            )),
             "OAUTH_STATE_MISMATCH"
         );
     }
     assert_eq!(fake.exchanges.get(), 0);
     let callback = format!("{REDIRECT}?code=abc&state={state}");
-    assert_eq!(code_of(finish_at(dir.path(), &pool, &callback, &fake, NOW)), "OK");
+    assert_eq!(
+        code_of(finish_at(dir.path(), &pool, &callback, &fake, NOW)),
+        "OK"
+    );
 }
 
 #[test]
@@ -142,7 +163,10 @@ fn denial_expiry_cancel_and_a_missing_refresh_token_create_no_account() {
 
     let state = start(dir.path(), Purpose::Account).state;
     let denied = format!("{REDIRECT}?error=access_denied&state={state}");
-    assert_eq!(code_of(finish_at(dir.path(), &pool, &denied, &fake, NOW)), "OAUTH_DENIED");
+    assert_eq!(
+        code_of(finish_at(dir.path(), &pool, &denied, &fake, NOW)),
+        "OAUTH_DENIED"
+    );
 
     let state = start(dir.path(), Purpose::Account).state;
     let callback = format!("{REDIRECT}?code=abc&state={state}");
@@ -154,7 +178,10 @@ fn denial_expiry_cancel_and_a_missing_refresh_token_create_no_account() {
     let state = start(dir.path(), Purpose::Account).state;
     assert!(cancel(dir.path(), &KEY, &state).unwrap());
     let callback = format!("{REDIRECT}?code=abc&state={state}");
-    assert_eq!(code_of(finish_at(dir.path(), &pool, &callback, &fake, NOW)), "OAUTH_NO_PENDING");
+    assert_eq!(
+        code_of(finish_at(dir.path(), &pool, &callback, &fake, NOW)),
+        "OAUTH_NO_PENDING"
+    );
 
     let state = start(dir.path(), Purpose::Account).state;
     let callback = format!("{REDIRECT}?code=abc&state={state}");
@@ -191,7 +218,10 @@ impl HostTokenProvider for Tokens {
         request: &HostTokenRequest,
     ) -> std::result::Result<HostToken, HostTokenError> {
         assert_eq!(request.email, "host@gmail.com");
-        self.rejected.lock().unwrap().push(request.rejected_token.clone());
+        self.rejected
+            .lock()
+            .unwrap()
+            .push(request.rejected_token.clone());
         if *self.consent.lock().unwrap() {
             return Err(HostTokenError::ConsentRequired);
         }
@@ -223,7 +253,10 @@ fn a_host_token_account_renews_from_the_host_and_reports_consent() {
         resolved.auth,
         account::ImapAuth::OAuth2 { ref access_token } if access_token == "renewed"
     ));
-    assert_eq!(*provider.rejected.lock().unwrap(), [Some("first".to_string())]);
+    assert_eq!(
+        *provider.rejected.lock().unwrap(),
+        [Some("first".to_string())]
+    );
 
     *provider.consent.lock().unwrap() = true;
     account::invalidate_oauth2_token(&pool.get().unwrap(), &account.id).unwrap();

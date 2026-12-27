@@ -36,11 +36,8 @@ pub(crate) enum TransportError {
 
 /// Posts to one address. NTLM signs in a connection, so implementations keep reusing it.
 pub(crate) trait EwsTransport: Send {
-    fn post(
-        &self,
-        authorization: Option<&str>,
-        body: &[u8],
-    ) -> Result<EwsResponse, TransportError>;
+    fn post(&self, authorization: Option<&str>, body: &[u8])
+        -> Result<EwsResponse, TransportError>;
 }
 
 /// A TLS configuration that asks the operating system's verifier on every platform, so a
@@ -48,14 +45,16 @@ pub(crate) trait EwsTransport: Send {
 fn tls_config() -> Result<rustls::ClientConfig, AppError> {
     use rustls_platform_verifier::BuilderVerifierExt as _;
     let failed = |error: rustls::Error| AppError::Network(format!("TLS setup: {error}"));
-    Ok(rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(failed)?
-    .with_platform_verifier()
-    .map_err(failed)?
-    .with_no_client_auth())
+    Ok(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(failed)?
+        .with_platform_verifier()
+        .map_err(failed)?
+        .with_no_client_auth(),
+    )
 }
 
 pub(crate) struct ReqwestEws {
@@ -344,11 +343,10 @@ impl<T: EwsTransport> Session<T> {
                         self.scheme = Some(scheme);
                         scheme
                     }
-                    200..=299 => {
-                        return Err(PostError::Refused(AppError::Validation(
-                            "this address did not ask for a sign-in, so it is not an Exchange service".into(),
-                        )))
-                    }
+                    200..=299 => return Err(PostError::Refused(AppError::Validation(
+                        "this address did not ask for a sign-in, so it is not an Exchange service"
+                            .into(),
+                    ))),
                     // A redirect or an error page: the caller decides, no credential sent.
                     _ => return Ok(probe),
                 }

@@ -201,7 +201,10 @@ fn a_stored_link_outside_graph_is_never_sent_the_token() {
 
 #[test]
 fn throttling_waits_as_retry_after_says() {
-    let mut backend = backend("short-throttle", vec![throttled(7), ok(json!({"id": "inbox"}))]);
+    let mut backend = backend(
+        "short-throttle",
+        vec![throttled(7), ok(json!({"id": "inbox"}))],
+    );
 
     backend.connect().unwrap();
 
@@ -215,7 +218,9 @@ fn throttling_waits_as_retry_after_says() {
 fn a_long_retry_after_is_reported_and_keeps_later_calls_away() {
     let mut backend = backend("long-throttle", vec![throttled(600)]);
 
-    assert!(matches!(backend.connect(), Err(AppError::Network(message)) if message.contains("600")));
+    assert!(
+        matches!(backend.connect(), Err(AppError::Network(message)) if message.contains("600"))
+    );
     assert!(matches!(backend.connect(), Err(AppError::Network(_))));
 
     assert_eq!(requests(&backend).len(), 1);
@@ -274,7 +279,10 @@ fn a_large_attachment_goes_through_a_draft_and_an_upload_session() {
         "large-send",
         vec![
             status(201, json!({"id": "draft"})),
-            status(201, json!({"uploadUrl": "https://outlook.office.com/upload?t=1"})),
+            status(
+                201,
+                json!({"uploadUrl": "https://outlook.office.com/upload?t=1"}),
+            ),
             status(200, json!({})),
             status(201, json!({})),
             status(202, json!({})),
@@ -306,7 +314,11 @@ fn a_large_attachment_goes_through_a_draft_and_an_upload_session() {
 fn flags_moves_and_permanent_deletes_address_the_immutable_id() {
     let mut backend = backend(
         "mutations",
-        vec![ok(json!({})), status(201, json!({})), status(204, json!({}))],
+        vec![
+            ok(json!({})),
+            status(201, json!({})),
+            status(204, json!({})),
+        ],
     );
 
     backend
@@ -315,9 +327,7 @@ fn flags_moves_and_permanent_deletes_address_the_immutable_id() {
     backend
         .move_messages("INBOX", &[message("m")], "Archive")
         .unwrap();
-    backend
-        .delete_messages("Archive", &[message("m")])
-        .unwrap();
+    backend.delete_messages("Archive", &[message("m")]).unwrap();
 
     let sent = requests(&backend);
     assert_eq!(sent[0].method, Method::Patch);

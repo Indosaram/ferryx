@@ -182,7 +182,10 @@ impl FcmSender {
             .client
             .post(&self.credentials.token_uri)
             .timeout(TIMEOUT)
-            .form(&[("grant_type", GRANT_TYPE), ("assertion", assertion.as_str())])
+            .form(&[
+                ("grant_type", GRANT_TYPE),
+                ("assertion", assertion.as_str()),
+            ])
             .send()
             .await
             .map_err(|error| Attempt::Retry {
@@ -205,7 +208,10 @@ impl FcmSender {
             .json()
             .await
             .map_err(|_| Attempt::Failed("FCM token response was not understood".into()))?;
-        *slot = Some((body.access_token.clone(), now.saturating_add(body.expires_in)));
+        *slot = Some((
+            body.access_token.clone(),
+            now.saturating_add(body.expires_in),
+        ));
         Ok(body.access_token)
     }
 

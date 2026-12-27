@@ -111,7 +111,12 @@ pub fn parse_pinned_key(
     key_id: Option<&str>,
     public_key: Option<&str>,
 ) -> Result<PinnedKey, PinnedKeyError> {
-    let set = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let set = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
     match (set(key_id), set(public_key)) {
         (None, None) => Err(PinnedKeyError::Unconfigured),
         (Some(key_id), Some(encoded)) => Ok(PinnedKey {
@@ -163,7 +168,15 @@ pub fn seal(
     OsRng.fill_bytes(ephemeral.as_mut());
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
-    seal_with(key, *ephemeral, nonce, device_id, mailbox_handle, version, credentials)
+    seal_with(
+        key,
+        *ephemeral,
+        nonce,
+        device_id,
+        mailbox_handle,
+        version,
+        credentials,
+    )
 }
 
 fn seal_with(
@@ -233,7 +246,12 @@ pub fn open(
         &ephemeral,
         &PublicKey::from(&secret).to_bytes(),
     );
-    let aad = associated_data(&envelope.key_id, device_id, mailbox_handle, envelope.version);
+    let aad = associated_data(
+        &envelope.key_id,
+        device_id,
+        mailbox_handle,
+        envelope.version,
+    );
     let plaintext = Zeroizing::new(
         Aes256Gcm::new_from_slice(aead.as_slice())
             .map_err(|_| SealError::Key)?
@@ -313,9 +331,12 @@ mod tests {
             password: "p".into(),
         };
         let envelope = seal(&key, "d", "m", 1, &credentials).unwrap();
-        for (device, mailbox, version, key_id) in
-            [("x", "m", 1, "k2"), ("d", "x", 1, "k2"), ("d", "m", 2, "k2"), ("d", "m", 1, "k1")]
-        {
+        for (device, mailbox, version, key_id) in [
+            ("x", "m", 1, "k2"),
+            ("d", "x", 1, "k2"),
+            ("d", "m", 2, "k2"),
+            ("d", "m", 1, "k1"),
+        ] {
             let mut moved = envelope.clone();
             moved.version = version;
             moved.key_id = key_id.into();
@@ -332,9 +353,21 @@ mod tests {
 
     #[test]
     fn an_unconfigured_build_is_typed() {
-        assert_eq!(parse_pinned_key(None, None), Err(PinnedKeyError::Unconfigured));
-        assert_eq!(parse_pinned_key(Some(""), Some("")), Err(PinnedKeyError::Unconfigured));
-        assert_eq!(parse_pinned_key(Some("k1"), None), Err(PinnedKeyError::Invalid));
-        assert_eq!(parse_pinned_key(Some("k1"), Some("AAAA")), Err(PinnedKeyError::Invalid));
+        assert_eq!(
+            parse_pinned_key(None, None),
+            Err(PinnedKeyError::Unconfigured)
+        );
+        assert_eq!(
+            parse_pinned_key(Some(""), Some("")),
+            Err(PinnedKeyError::Unconfigured)
+        );
+        assert_eq!(
+            parse_pinned_key(Some("k1"), None),
+            Err(PinnedKeyError::Invalid)
+        );
+        assert_eq!(
+            parse_pinned_key(Some("k1"), Some("AAAA")),
+            Err(PinnedKeyError::Invalid)
+        );
     }
 }

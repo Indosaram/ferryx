@@ -175,7 +175,11 @@ pub fn set_new_mail_text(conn: &Connection, text: &str) -> Result<()> {
 
 /// The `Message-ID`s (the row ID where there is none) of the account's unread Inbox mail first
 /// stored at or after `since_ms`.
-pub fn unread_inbox_since(conn: &Connection, account_id: &str, since_ms: i64) -> Result<Vec<String>> {
+pub fn unread_inbox_since(
+    conn: &Connection,
+    account_id: &str,
+    since_ms: i64,
+) -> Result<Vec<String>> {
     let mut statement = conn.prepare(
         "SELECT COALESCE(NULLIF(e.message_id, ''), e.id) FROM emails e
          JOIN folders f ON f.id = e.folder_id
@@ -197,7 +201,11 @@ pub(crate) fn record_checked(conn: &Connection, account_id: &str) -> Result<()> 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    write(conn, &format!("{CHECKED_KEY}{account_id}"), &now.to_string())
+    write(
+        conn,
+        &format!("{CHECKED_KEY}{account_id}"),
+        &now.to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -234,7 +242,11 @@ mod tests {
             ("a@x.example", "50% off today", "promotion"),
             ("kim@example.com", "Lunch?", "personal"),
         ] {
-            assert_eq!(heuristic_classify(from, subject), category, "{from} {subject}");
+            assert_eq!(
+                heuristic_classify(from, subject),
+                category,
+                "{from} {subject}"
+            );
         }
     }
 
@@ -259,9 +271,18 @@ mod tests {
             .alert("새 메일", "personal", "Kim", " Lunch ")
             .expect("alert")
         };
-        assert_eq!(shown(AlertPreview::SenderSubject), ("Kim".into(), "Lunch".into()));
-        assert_eq!(shown(AlertPreview::SenderOnly), ("Kim".into(), "새 메일".into()));
-        assert_eq!(shown(AlertPreview::Generic), ("Ferryx".into(), "새 메일".into()));
+        assert_eq!(
+            shown(AlertPreview::SenderSubject),
+            ("Kim".into(), "Lunch".into())
+        );
+        assert_eq!(
+            shown(AlertPreview::SenderOnly),
+            ("Kim".into(), "새 메일".into())
+        );
+        assert_eq!(
+            shown(AlertPreview::Generic),
+            ("Ferryx".into(), "새 메일".into())
+        );
     }
 
     #[test]

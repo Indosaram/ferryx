@@ -22,8 +22,8 @@ fn login_failure(reply: &str) -> CheckError {
     let coded = ["[IN-USE]", "[LOGIN-DELAY]", "[SYS/TEMP]"]
         .iter()
         .any(|code| upper.contains(code));
-    let locked_maildrop = upper.contains("LOCK")
-        && (upper.contains("MAILDROP") || upper.contains("MAILBOX"));
+    let locked_maildrop =
+        upper.contains("LOCK") && (upper.contains("MAILDROP") || upper.contains("MAILBOX"));
     let busy = ["IN USE", "IN-USE", "TRY AGAIN", "TOO MANY"]
         .iter()
         .any(|mark| upper.contains(mark))
@@ -68,7 +68,10 @@ pub async fn check(
         let plain = lines.into_stream()?;
         lines = Lines::new(net.tls(plain, &credentials.host).await?);
     }
-    for (verb, value) in [("USER", &credentials.username), ("PASS", &credentials.password)] {
+    for (verb, value) in [
+        ("USER", &credentials.username),
+        ("PASS", &credentials.password),
+    ] {
         let command = Zeroizing::new(format!("{verb} {value}\r\n"));
         if verb == "PASS" {
             // From here a broken connection or silence may be the server's verdict.

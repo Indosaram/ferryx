@@ -273,7 +273,10 @@ fn mailto_urls_are_classified_and_bounded_to_64_kib() {
     let url = "mailto:alice@example.com?subject=Hello&body=World&attach=/etc/passwd";
     assert_eq!(classify_inbound_url(url).as_deref(), Some(url));
     // A cold start and a second instance both receive the link as the only argument.
-    assert_eq!(inbound_url_from_args(&["ferryx", url]).as_deref(), Some(url));
+    assert_eq!(
+        inbound_url_from_args(&["ferryx", url]).as_deref(),
+        Some(url)
+    );
 
     let prefix = "mailto:a@example.com?body=";
     let largest = format!("{prefix}{}", "a".repeat(MAILTO_MAX_BYTES - prefix.len()));
@@ -293,7 +296,8 @@ fn mailto_registration_artifacts_cover_all_three_desktops() {
     assert!(appx.contains(r#"<uap3:Protocol Name="mailto" Parameters='"%1"'>"#));
 
     let config: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../../src-tauri/tauri.conf.json")).expect("tauri.conf.json");
+        serde_json::from_str(include_str!("../../../../../src-tauri/tauri.conf.json"))
+            .expect("tauri.conf.json");
     let bundle = &config["bundle"];
     assert_eq!(
         bundle["windows"]["nsis"]["installerHooks"],
@@ -335,7 +339,10 @@ fn mailto_registration_artifacts_cover_all_three_desktops() {
 #[test]
 fn mail_default_status_recognizes_every_ferryx_registration() {
     for own in ["ferryx-mail.desktop\n", "Ferryx.desktop\n"] {
-        assert_eq!(linux_mail_status_from_xdg(own), DefaultBrowserStatus::Default);
+        assert_eq!(
+            linux_mail_status_from_xdg(own),
+            DefaultBrowserStatus::Default
+        );
     }
     assert_eq!(
         linux_mail_status_from_xdg(""),

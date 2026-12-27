@@ -321,7 +321,9 @@ pub fn peer_certificate_sha256(
         }
     };
     let server_name = rustls::pki_types::ServerName::try_from(
-        host.trim_start_matches('[').trim_end_matches(']').to_string(),
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
     )
     .map_err(|e| AppError::Validation(e.to_string()))?;
     let mut connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
@@ -736,7 +738,10 @@ impl ImapClient {
         let range = format!("{}:{}", start, end);
         let messages = self
             .session()
-            .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+            .fetch(
+                &range,
+                "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)",
+            )
             .map_err(|e| AppError::Network(e.to_string()))?;
 
         let mut envelopes = Vec::new();
@@ -827,7 +832,10 @@ impl ImapClient {
                 .join(",");
             let fetches = self
                 .session()
-                .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+                .uid_fetch(
+                    &uid_set,
+                    "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)",
+                )
                 .map_err(|e| AppError::Network(format!("UID FETCH by uids failed: {e}")))?;
             for msg in fetches.iter() {
                 if let Some(env) = parse_fetch_envelope(msg) {
@@ -866,7 +874,10 @@ impl ImapClient {
         let uid_range = format!("{}:*", since_uid + 1);
         let fetches = self
             .session()
-            .uid_fetch(uid_range, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+            .uid_fetch(
+                uid_range,
+                "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)",
+            )
             .map_err(|e| AppError::Network(format!("UID FETCH failed: {}", e)))?;
 
         let mut envelopes = Vec::new();
@@ -990,7 +1001,10 @@ impl ImapClient {
         let range = format!("{}:{}", start, end);
         let messages = self
             .session()
-            .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)")
+            .fetch(
+                &range,
+                "(UID FLAGS INTERNALDATE ENVELOPE RFC822.SIZE BODYSTRUCTURE)",
+            )
             .map_err(|e| AppError::Network(e.to_string()))?;
 
         let mut envelopes = Vec::new();

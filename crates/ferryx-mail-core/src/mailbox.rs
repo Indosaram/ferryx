@@ -331,11 +331,7 @@ pub trait MailboxBackend: Send {
     }
 
     /// Permanently deletes exactly `messages`.
-    fn delete_messages(
-        &mut self,
-        _folder: &str,
-        _messages: &[MessageRef],
-    ) -> Result<(), AppError> {
+    fn delete_messages(&mut self, _folder: &str, _messages: &[MessageRef]) -> Result<(), AppError> {
         unsupported(MailboxOperation::Delete)
     }
 

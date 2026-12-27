@@ -8,8 +8,8 @@ use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use crate::account::{connect_mailbox, safe_logout};
-use ferryx_mail_core::mailbox::{MailboxBackend, MessageFlag, MessageRef};
 use crate::error::{MailFfiError, Result};
+use ferryx_mail_core::mailbox::{MailboxBackend, MessageFlag, MessageRef};
 
 use super::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
 use super::{c_string, non_empty};
@@ -451,10 +451,7 @@ fn batch_mark_read_impl(
         match connect_mailbox(resolved) {
             Ok(mut client) => {
                 'folders: for (folder_path, group) in folders {
-                    if client
-                        .validate_epoch(folder_path, group.epoch)
-                        .is_err()
-                    {
+                    if client.validate_epoch(folder_path, group.epoch).is_err() {
                         group_ok = false;
                         break;
                     }

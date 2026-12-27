@@ -89,14 +89,13 @@ impl MailSchedule {
     /// at the next tick.
     async fn expiry_notices(&self, now: u64) {
         let dir = self.account.data_dir.clone();
-        let expiring =
-            match blocking(move || expiring_subscriptions(&dir, now)).await {
-                Ok(expiring) => expiring,
-                Err(error) => {
-                    tracing::warn!(code = error.code, "mail expiry check failed");
-                    return;
-                }
-            };
+        let expiring = match blocking(move || expiring_subscriptions(&dir, now)).await {
+            Ok(expiring) => expiring,
+            Err(error) => {
+                tracing::warn!(code = error.code, "mail expiry check failed");
+                return;
+            }
+        };
         let mut by_device: BTreeMap<String, Vec<ExpiringSubscription>> = BTreeMap::new();
         for subscription in expiring {
             by_device
@@ -105,14 +104,16 @@ impl MailSchedule {
                 .push(subscription);
         }
         for (device, subscriptions) in by_device {
-            if self.phones.device(device, MailSignal::AttentionNotice).await != Delivery::Delivered
+            if self
+                .phones
+                .device(device, MailSignal::AttentionNotice)
+                .await
+                != Delivery::Delivered
             {
                 continue;
             }
             let dir = self.account.data_dir.clone();
-            if let Err(error) =
-                blocking(move || mark_expiry_notified(&dir, &subscriptions)).await
-            {
+            if let Err(error) = blocking(move || mark_expiry_notified(&dir, &subscriptions)).await {
                 tracing::warn!(code = error.code, "mail expiry notice was not recorded");
             }
         }

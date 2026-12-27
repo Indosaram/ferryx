@@ -909,7 +909,11 @@ impl SharedServer {
             untagged = "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n".into();
         } else if upper.starts_with("UID FETCH ") {
             let held = &self.mailboxes[&self.selected];
-            for (index, uid) in words[2].split(',').filter_map(|u| u.parse().ok()).enumerate() {
+            for (index, uid) in words[2]
+                .split(',')
+                .filter_map(|u| u.parse().ok())
+                .enumerate()
+            {
                 if held.contains(&uid) {
                     untagged.push_str(&format!("* {} FETCH (UID {uid} FLAGS ())\r\n", index + 1));
                 }
@@ -955,7 +959,8 @@ impl SharedServerFixture {
 
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rustls::pki_types::CertificateDer::from(
-            include_bytes!("../../ferryx-mail-core/src/imap_review_fixtures/localhost.der").to_vec(),
+            include_bytes!("../../ferryx-mail-core/src/imap_review_fixtures/localhost.der")
+                .to_vec(),
         );
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
             include_bytes!("../../ferryx-mail-core/src/imap_review_fixtures/localhost-key.der")
@@ -983,7 +988,11 @@ impl SharedServerFixture {
                 }
                 let session = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
                 let mut wire = BufReader::new(rustls::StreamOwned::new(session, socket));
-                if wire.get_mut().write_all(b"* OK IMAP4rev1 ready\r\n").is_err() {
+                if wire
+                    .get_mut()
+                    .write_all(b"* OK IMAP4rev1 ready\r\n")
+                    .is_err()
+                {
                     continue;
                 }
                 let _ = wire.get_mut().flush();

@@ -80,7 +80,11 @@ async fn fixture() -> Fixture {
     let (url, relay) = relay().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FILE);
-    select(&path, HostWatch::new("device-1", "host-account", request(&url)).unwrap()).unwrap();
+    select(
+        &path,
+        HostWatch::new("device-1", "host-account", request(&url)).unwrap(),
+    )
+    .unwrap();
     let phones = Arc::new(Phones::default());
     let watcher = Watcher::new(path.clone(), phones.clone()).unwrap();
     Fixture {
@@ -118,12 +122,19 @@ fn new_mail(account_id: &str) -> MailEvent {
 
 #[test]
 fn only_an_encrypted_relay_and_a_known_account_are_accepted() {
-    for url in ["http://relay.example.com", "ftp://relay.example.com", "not a url"] {
+    for url in [
+        "http://relay.example.com",
+        "ftp://relay.example.com",
+        "not a url",
+    ] {
         assert!(HostWatch::new("d", "a", request(url)).is_none(), "{url}");
     }
     assert!(HostWatch::new("d", "a", request("https://relay.example.com/")).is_some());
     let accounts = [("1", "Me@Example.com")];
-    assert_eq!(account_for_email(accounts, " me@example.com"), Some("1".into()));
+    assert_eq!(
+        account_for_email(accounts, " me@example.com"),
+        Some("1".into())
+    );
     assert_eq!(account_for_email(accounts, "other@example.com"), None);
 }
 
@@ -141,11 +152,17 @@ async fn check_ins_keep_their_interval_and_stop_without_the_account() {
     assert!(paths(&f.relay).is_empty(), "no sync has succeeded yet");
     f.watcher.on_event(synced(true), 1_000).await;
     f.watcher.tick(1_000, &f.accounts).await;
-    f.watcher.tick(1_000 + CHECKIN_INTERVAL_SECS - 1, &f.accounts).await;
+    f.watcher
+        .tick(1_000 + CHECKIN_INTERVAL_SECS - 1, &f.accounts)
+        .await;
     assert_eq!(paths(&f.relay), ["/api/mail/v1/host-watch/handle1/checkin"]);
-    f.watcher.tick(1_000 + CHECKIN_INTERVAL_SECS, &f.accounts).await;
+    f.watcher
+        .tick(1_000 + CHECKIN_INTERVAL_SECS, &f.accounts)
+        .await;
     assert_eq!(paths(&f.relay).len(), 2);
-    f.watcher.tick(1_000 + 3 * CHECKIN_INTERVAL_SECS, &HashSet::new()).await;
+    f.watcher
+        .tick(1_000 + 3 * CHECKIN_INTERVAL_SECS, &HashSet::new())
+        .await;
     f.watcher
         .on_event(
             MailEvent::AuthRequired {
@@ -156,8 +173,14 @@ async fn check_ins_keep_their_interval_and_stop_without_the_account() {
             1_000,
         )
         .await;
-    f.watcher.tick(1_000 + 4 * CHECKIN_INTERVAL_SECS, &f.accounts).await;
-    assert_eq!(paths(&f.relay).len(), 2, "a computer that cannot watch is silent");
+    f.watcher
+        .tick(1_000 + 4 * CHECKIN_INTERVAL_SECS, &f.accounts)
+        .await;
+    assert_eq!(
+        paths(&f.relay).len(),
+        2,
+        "a computer that cannot watch is silent"
+    );
 }
 
 #[tokio::test]
@@ -180,8 +203,13 @@ async fn a_computer_whose_sync_failed_or_stopped_does_not_check_in() {
 
     let mut f = fixture().await;
     f.watcher.on_event(synced(true), 1_000).await;
-    f.watcher.tick(1_000 + MAX_SYNC_SILENCE_SECS + 1, &f.accounts).await;
-    assert!(paths(&f.relay).is_empty(), "a silent sync worker is not healthy");
+    f.watcher
+        .tick(1_000 + MAX_SYNC_SILENCE_SECS + 1, &f.accounts)
+        .await;
+    assert!(
+        paths(&f.relay).is_empty(),
+        "a silent sync worker is not healthy"
+    );
     f.watcher.on_event(synced(true), 10_000).await;
     f.watcher.tick(10_000, &f.accounts).await;
     assert_eq!(paths(&f.relay).len(), 1);
@@ -197,13 +225,19 @@ async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
     let requests = f.relay.requests.lock().unwrap();
     let (path, headers, body) = &requests[0];
     assert_eq!(path, "/api/mail/v1/host-watch/handle1/signal");
-    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {CAPABILITY}"));
+    assert_eq!(
+        headers[header::AUTHORIZATION],
+        format!("Bearer {CAPABILITY}")
+    );
     let text = String::from_utf8(body.to_vec()).unwrap();
     for secret in ["Kim", "Quarterly", "me@example.com", "1@x"] {
         assert!(!text.contains(secret), "{secret}");
     }
     let envelope: crate::remote::push_seal::SealedEnvelope = serde_json::from_str(&text).unwrap();
-    assert_eq!((envelope.grant.as_str(), envelope.kind.as_str()), ("device-1", "new-mail"));
+    assert_eq!(
+        (envelope.grant.as_str(), envelope.kind.as_str()),
+        ("device-1", "new-mail")
+    );
     let plain = crate::remote::push_seal::unseal_push_envelope(&KEY, &envelope).unwrap();
     let plain: serde_json::Value = serde_json::from_slice(&plain).unwrap();
     assert_eq!(plain["title"], "Kim");

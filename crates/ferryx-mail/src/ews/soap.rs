@@ -83,7 +83,9 @@ pub(super) fn text_of(body: &[u8]) -> Result<String, AppError> {
     }
     let text = std::str::from_utf8(body)
         .map_err(|_| AppError::Validation("the Exchange response is not UTF-8".into()))?;
-    Ok(drop_forbidden_references(text.trim_start_matches('\u{feff}')))
+    Ok(drop_forbidden_references(
+        text.trim_start_matches('\u{feff}'),
+    ))
 }
 
 pub(super) fn parse(text: &str) -> Result<Document<'_>, AppError> {
@@ -135,8 +137,7 @@ pub(super) fn response_messages<'a, 'input>(
 
 /// The response code of a failed result; `None` for success and warnings.
 pub(super) fn failure(message: Node<'_, '_>) -> Option<String> {
-    (message.attribute("ResponseClass") == Some("Error"))
-        .then(|| value(message, "ResponseCode"))
+    (message.attribute("ResponseClass") == Some("Error")).then(|| value(message, "ResponseCode"))
 }
 
 /// The response code of a SOAP fault, which rejects the request as a whole.

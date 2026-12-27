@@ -39,14 +39,27 @@ pub fn device_id_from_public_key(public_key: &[u8; 32]) -> String {
 }
 
 pub fn parse_public_key_b64(raw: &str) -> Result<[u8; 32], ApiError> {
-    let bytes = URL_SAFE_NO_PAD
-        .decode(raw.trim())
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_PUBLIC_KEY", "invalid base64url public key"))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_PUBLIC_KEY", "public key must be 32 bytes"))?;
-    VerifyingKey::from_bytes(&arr)
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_PUBLIC_KEY", "invalid Ed25519 public key"))?;
+    let bytes = URL_SAFE_NO_PAD.decode(raw.trim()).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PUBLIC_KEY",
+            "invalid base64url public key",
+        )
+    })?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PUBLIC_KEY",
+            "public key must be 32 bytes",
+        )
+    })?;
+    VerifyingKey::from_bytes(&arr).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PUBLIC_KEY",
+            "invalid Ed25519 public key",
+        )
+    })?;
     Ok(arr)
 }
 
@@ -67,20 +80,44 @@ pub fn verify_signed_request(
     let key_hdr = headers
         .get(HEADER_DEVICE_KEY)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "MISSING_AUTH", "missing device key header"))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "MISSING_AUTH",
+                "missing device key header",
+            )
+        })?;
     let ts_hdr = headers
         .get(HEADER_TIMESTAMP)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "MISSING_AUTH", "missing timestamp header"))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "MISSING_AUTH",
+                "missing timestamp header",
+            )
+        })?;
     let nonce = headers
         .get(HEADER_NONCE)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "MISSING_AUTH", "missing nonce header"))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "MISSING_AUTH",
+                "missing nonce header",
+            )
+        })?;
     let sig_hdr = headers
         .get(HEADER_SIGNATURE)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "MISSING_AUTH", "missing signature header"))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "MISSING_AUTH",
+                "missing signature header",
+            )
+        })?;
 
     if nonce.len() < 16
         || nonce.len() > 128
@@ -96,7 +133,11 @@ pub fn verify_signed_request(
     }
 
     let timestamp: u64 = ts_hdr.trim().parse().map_err(|_| {
-        ApiError::new(StatusCode::UNAUTHORIZED, "INVALID_TIMESTAMP", "invalid timestamp")
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_TIMESTAMP",
+            "invalid timestamp",
+        )
     })?;
 
     if timestamp.abs_diff(now) > MAX_TIMESTAMP_SKEW_SECS {
@@ -108,24 +149,46 @@ pub fn verify_signed_request(
     }
 
     let public_key = parse_public_key_b64(key_hdr).map_err(|_| {
-        ApiError::new(StatusCode::UNAUTHORIZED, "INVALID_PUBLIC_KEY", "invalid device public key")
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_PUBLIC_KEY",
+            "invalid device public key",
+        )
     })?;
     let verifying_key = VerifyingKey::from_bytes(&public_key).map_err(|_| {
-        ApiError::new(StatusCode::UNAUTHORIZED, "INVALID_PUBLIC_KEY", "invalid Ed25519 public key")
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_PUBLIC_KEY",
+            "invalid Ed25519 public key",
+        )
     })?;
 
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(sig_hdr.trim())
-        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "INVALID_SIGNATURE", "invalid signature encoding"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "INVALID_SIGNATURE", "signature must be 64 bytes"))?;
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_hdr.trim()).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_SIGNATURE",
+            "invalid signature encoding",
+        )
+    })?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_SIGNATURE",
+            "signature must be 64 bytes",
+        )
+    })?;
     let signature = Signature::from_bytes(&sig_arr);
 
     let message = canonical_signing_string(method, path, body, timestamp, nonce);
     verifying_key
         .verify(message.as_bytes(), &signature)
-        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "INVALID_SIGNATURE", "signature verification failed"))?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_SIGNATURE",
+                "signature verification failed",
+            )
+        })?;
 
     Ok(VerifiedSignature {
         device_id: device_id_from_public_key(&public_key),

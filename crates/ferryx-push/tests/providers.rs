@@ -207,7 +207,9 @@ const APNS: Destination<'static> = Destination::Apns {
     environment: ApnsEnvironment::Sandbox,
     token: DEVICE,
 };
-const FCM: Destination<'static> = Destination::Fcm { token: "fcm-device" };
+const FCM: Destination<'static> = Destination::Fcm {
+    token: "fcm-device",
+};
 
 fn watched() -> MailSignal {
     MailSignal::WatchedArrived {
@@ -325,7 +327,9 @@ async fn fcm_caches_its_access_token_and_renews_it_once_after_a_401() {
     }
     assert_eq!(fake.seen("/token").len(), 1);
     assert!(fake.seen("/token")[0].body.contains("assertion="));
-    let sent = fake.seen("/v1/projects/ferryx-test/messages:send").remove(0);
+    let sent = fake
+        .seen("/v1/projects/ferryx-test/messages:send")
+        .remove(0);
     assert_eq!(sent.headers["authorization"], "Bearer access-1");
     let body: Value = serde_json::from_str(&sent.body).unwrap();
     assert_eq!(body["message"]["token"], "fcm-device");

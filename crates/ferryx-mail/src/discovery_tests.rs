@@ -4,8 +4,7 @@ use std::sync::Mutex;
 use super::*;
 
 const AUTOCONFIG: &str = "https://autoconfig.company.example/mail/config-v1.1.xml";
-const WELL_KNOWN: &str =
-    "https://company.example/.well-known/autoconfig/mail/config-v1.1.xml";
+const WELL_KNOWN: &str = "https://company.example/.well-known/autoconfig/mail/config-v1.1.xml";
 const ISPDB: &str = "https://autoconfig.thunderbird.net/v1.1/company.example";
 
 #[derive(Default)]
@@ -179,7 +178,11 @@ async fn hostile_redirects_are_refused() {
     ));
     assert_eq!(insecure.requested(), [AUTOCONFIG]);
 
-    for target in ["https://10.0.0.5/c", "https://[::1]/c", "https://router.lan/c"] {
+    for target in [
+        "https://10.0.0.5/c",
+        "https://[::1]/c",
+        "https://router.lan/c",
+    ] {
         let mut private = Fake::default().redirect(AUTOCONFIG, target);
         private.private_hosts = vec!["router.lan"];
         assert!(

@@ -479,8 +479,8 @@ pub fn windows_mail_status_from_choice(
 ) -> DefaultBrowserStatus {
     let prog_id = prog_id.map(str::trim).filter(|id| !id.is_empty());
     let own_prog_id = prog_id.is_some_and(|id| id.eq_ignore_ascii_case(WINDOWS_MAIL_PROG_ID));
-    let own_package = app_user_model_id_query
-        .is_some_and(|output| output.contains(WINDOWS_MSIX_FAMILY_PREFIX));
+    let own_package =
+        app_user_model_id_query.is_some_and(|output| output.contains(WINDOWS_MSIX_FAMILY_PREFIX));
     if own_prog_id || own_package {
         DefaultBrowserStatus::Default
     } else {

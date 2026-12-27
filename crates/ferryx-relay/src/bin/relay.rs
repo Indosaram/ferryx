@@ -866,8 +866,7 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             std::process::exit(1);
         }
     };
-    let admin_state =
-        relay_admin_state(&account_state, admin_auth, &state, mail_signals.as_ref());
+    let admin_state = relay_admin_state(&account_state, admin_auth, &state, mail_signals.as_ref());
 
     let account_public_key = config.account_public_key.clone().or_else(|| {
         account_state
@@ -875,10 +874,8 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             .ok()
             .map(|k| base64::engine::general_purpose::STANDARD.encode(k.verifying_key().as_bytes()))
     });
-    let mail_watch = ferryx_relay::mail_watch::MailWatch::from_env(
-        account_state.clone(),
-        mail_signals.clone(),
-    );
+    let mail_watch =
+        ferryx_relay::mail_watch::MailWatch::from_env(account_state.clone(), mail_signals.clone());
     let router = relay_router_with_account(
         state.clone(),
         account_public_key,
@@ -1452,8 +1449,10 @@ mod tests {
         let config = parse(&[], &[]).unwrap();
         let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
         let relay = RelayState::new(vec![]);
-        let (origin, server) =
-            serve_app(admin_router(relay_admin_state(&account, auth, &relay, None))).await;
+        let (origin, server) = serve_app(admin_router(relay_admin_state(
+            &account, auth, &relay, None,
+        )))
+        .await;
         let run = async |args: &[&str]| run_admin_cli(&origin, dir.path(), args).await;
 
         for unsafe_origin in ["https://relay.example.com.", "http://127.0.0.1:9001"] {

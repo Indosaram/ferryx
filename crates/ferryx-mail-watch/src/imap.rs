@@ -30,9 +30,15 @@ fn is_temporary(reply: &str) -> bool {
     if upper.contains("[AUTHENTICATIONFAILED]") {
         return false;
     }
-    if ["[UNAVAILABLE]", "[LIMIT]", "[INUSE]", "[CONTACTADMIN]", "[SERVERBUG]"]
-        .iter()
-        .any(|code| upper.contains(code))
+    if [
+        "[UNAVAILABLE]",
+        "[LIMIT]",
+        "[INUSE]",
+        "[CONTACTADMIN]",
+        "[SERVERBUG]",
+    ]
+    .iter()
+    .any(|code| upper.contains(code))
     {
         return true;
     }
@@ -207,9 +213,8 @@ impl Imap {
         self.lines
             .send(format!("{tag} IDLE\r\n").as_bytes())
             .await?;
-        let exists = |line: &str| {
-            line.starts_with("* ") && line.to_ascii_uppercase().ends_with(" EXISTS")
-        };
+        let exists =
+            |line: &str| line.starts_with("* ") && line.to_ascii_uppercase().ends_with(" EXISTS");
         let mut grew = false;
         for read in 0.. {
             if read >= MAX_REPLY_LINES {

@@ -23,17 +23,67 @@ pub struct Provider {
 /// One row per preset provider, matched by registrable domain. Change a row's access only when
 /// the owner records a terms check or answer.
 pub const PROVIDERS: &[Provider] = &[
-    Provider { name: "naver", domains: &["naver.com"], access: Access::Allowed },
-    Provider { name: "daum", domains: &["daum.net", "hanmail.net", "kakao.com"], access: Access::Unconfirmed },
-    Provider { name: "nate", domains: &["nate.com"], access: Access::Unconfirmed },
-    Provider { name: "google", domains: &["gmail.com", "googlemail.com", "google.com"], access: Access::Unconfirmed },
-    Provider { name: "microsoft", domains: &["outlook.com", "office365.com", "office.com", "hotmail.com", "live.com"], access: Access::Unconfirmed },
-    Provider { name: "apple", domains: &["me.com", "icloud.com", "mac.com", "apple.com"], access: Access::Unconfirmed },
-    Provider { name: "yahoo", domains: &["yahoo.com", "yahoo.co.jp", "yahoodns.net", "aol.com"], access: Access::Unconfirmed },
-    Provider { name: "zoho", domains: &["zoho.com", "zoho.eu"], access: Access::Unconfirmed },
-    Provider { name: "yandex", domains: &["yandex.com", "yandex.net", "yandex.ru"], access: Access::Unconfirmed },
-    Provider { name: "gmx", domains: &["gmx.com", "gmx.net"], access: Access::Unconfirmed },
-    Provider { name: "fastmail", domains: &["fastmail.com", "messagingengine.com"], access: Access::Unconfirmed },
+    Provider {
+        name: "naver",
+        domains: &["naver.com"],
+        access: Access::Allowed,
+    },
+    Provider {
+        name: "daum",
+        domains: &["daum.net", "hanmail.net", "kakao.com"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "nate",
+        domains: &["nate.com"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "google",
+        domains: &["gmail.com", "googlemail.com", "google.com"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "microsoft",
+        domains: &[
+            "outlook.com",
+            "office365.com",
+            "office.com",
+            "hotmail.com",
+            "live.com",
+        ],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "apple",
+        domains: &["me.com", "icloud.com", "mac.com", "apple.com"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "yahoo",
+        domains: &["yahoo.com", "yahoo.co.jp", "yahoodns.net", "aol.com"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "zoho",
+        domains: &["zoho.com", "zoho.eu"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "yandex",
+        domains: &["yandex.com", "yandex.net", "yandex.ru"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "gmx",
+        domains: &["gmx.com", "gmx.net"],
+        access: Access::Unconfirmed,
+    },
+    Provider {
+        name: "fastmail",
+        domains: &["fastmail.com", "messagingengine.com"],
+        access: Access::Unconfirmed,
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

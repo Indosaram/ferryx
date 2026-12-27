@@ -291,9 +291,8 @@ mod tests {
 
     #[test]
     fn a_working_or_unreachable_account_is_not_moved() {
-        let unreachable = |_: &AccountAuth| {
-            Err(MailFfiError::Core(AppError::Network("timed out".into())))
-        };
+        let unreachable =
+            |_: &AccountAuth| Err(MailFfiError::Core(AppError::Network("timed out".into())));
         let access = probe_with(&pool(), &KEY, "acc1", unreachable, |_| Ok(())).unwrap();
 
         assert_eq!(access.imap, Access::Unreachable);

@@ -242,7 +242,10 @@ fn authenticate(
     };
     session
         .0
-        .auth(mechanisms, &Credentials::new(username.into(), secret.into()))
+        .auth(
+            mechanisms,
+            &Credentials::new(username.into(), secret.into()),
+        )
         .map(|_| ())
         .map_err(|error| {
             if error.is_transient() {

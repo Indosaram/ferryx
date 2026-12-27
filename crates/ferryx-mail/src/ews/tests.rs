@@ -178,7 +178,9 @@ fn results(messages: &str) -> Reply {
 }
 
 fn success(content: &str) -> String {
-    format!("<m:M ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode>{content}</m:M>")
+    format!(
+        "<m:M ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode>{content}</m:M>"
+    )
 }
 
 fn error(code: &str) -> String {
@@ -243,7 +245,10 @@ fn message(remote_id: &str) -> MessageRef {
 
 #[test]
 fn ntlm_signs_in_once_and_sends_each_request_with_one_copy() {
-    let fake = server(NTLM, vec![results(&inbox_folder()), results(&inbox_folder())]);
+    let fake = server(
+        NTLM,
+        vec![results(&inbox_folder()), results(&inbox_folder())],
+    );
     let mut backend = fake.backend(PASSWORD);
 
     backend.connect().unwrap();
@@ -262,7 +267,11 @@ fn ntlm_signs_in_once_and_sends_each_request_with_one_copy() {
 fn basic_is_used_without_ntlm_and_a_wrong_password_is_tried_once() {
     let fake = server("Basic realm=\"x\"", vec![results(&inbox_folder())]);
     fake.backend(PASSWORD).connect().unwrap();
-    assert!(fake.requests()[1].0.as_deref().unwrap().starts_with("Basic "));
+    assert!(fake.requests()[1]
+        .0
+        .as_deref()
+        .unwrap()
+        .starts_with("Basic "));
 
     let fake = server("Basic realm=\"x\"", Vec::new());
     assert!(matches!(
@@ -305,11 +314,13 @@ fn synchronization_lists_everything_once_and_then_only_changes() {
     }
     fake.push(changes("one", false, &created("b")));
     fake.push(changes("two", true, &created("a")));
-    fake.push(results(&[
-        item("b", "2026-02-01T00:00:00Z", false),
-        item("a", "2026-01-01T00:00:00Z", true),
-    ]
-    .concat()));
+    fake.push(results(
+        &[
+            item("b", "2026-02-01T00:00:00Z", false),
+            item("a", "2026-01-01T00:00:00Z", true),
+        ]
+        .concat(),
+    ));
     let mut backend = fake.backend(PASSWORD);
 
     let paths: Vec<String> = backend
@@ -322,7 +333,11 @@ fn synchronization_lists_everything_once_and_then_only_changes() {
 
     let first = backend.list_messages("INBOX", listing(None, &[])).unwrap();
     assert_eq!(first.sync_state.as_deref(), Some("two"));
-    let ids: Vec<_> = first.messages.iter().map(|m| m.remote_id.clone().unwrap()).collect();
+    let ids: Vec<_> = first
+        .messages
+        .iter()
+        .map(|m| m.remote_id.clone().unwrap())
+        .collect();
     assert_eq!(ids, ["a", "b"], "oldest first");
     assert_eq!(first.messages[0].subject, "S a");
     assert_eq!(first.messages[0].flags, ["Seen", "Flagged"]);
@@ -395,7 +410,9 @@ fn a_flag_change_names_the_current_change_key() {
     let fake = server(
         NTLM,
         vec![
-            results(&success("<m:Items><t:Message><t:ItemId Id=\"a\" ChangeKey=\"v7\"/></t:Message></m:Items>")),
+            results(&success(
+                "<m:Items><t:Message><t:ItemId Id=\"a\" ChangeKey=\"v7\"/></t:Message></m:Items>",
+            )),
             results(&success("")),
         ],
     );
@@ -403,7 +420,9 @@ fn a_flag_change_names_the_current_change_key() {
         .set_flag("INBOX", &[message("a")], MessageFlag::Seen, true)
         .unwrap();
     let update = fake.bodies_with("<m:UpdateItem");
-    assert!(update[0].contains("ChangeKey=\"v7\"") && update[0].contains("<t:IsRead>true</t:IsRead>"));
+    assert!(
+        update[0].contains("ChangeKey=\"v7\"") && update[0].contains("<t:IsRead>true</t:IsRead>")
+    );
 }
 
 #[test]
@@ -425,7 +444,8 @@ fn an_attachment_is_downloaded() {
 
 #[test]
 fn xml_is_bounded_and_entities_are_never_expanded() {
-    let doctype = "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>";
+    let doctype =
+        "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>";
     assert!(soap::parse(doctype).is_err());
     let crowded = format!("<r>{}</r>", "<a/>".repeat(600_000));
     assert!(soap::parse(&crowded).is_err());
@@ -434,7 +454,10 @@ fn xml_is_bounded_and_entities_are_never_expanded() {
         soap::text_of(b"<r>a&#x1;b&#9;c&#31;</r>").unwrap(),
         "<r>ab&#9;c</r>"
     );
-    assert_eq!(soap::escape("<a b=\"'&\">\u{1}"), "&lt;a b=&quot;&apos;&amp;&quot;&gt;");
+    assert_eq!(
+        soap::escape("<a b=\"'&\">\u{1}"),
+        "&lt;a b=&quot;&apos;&amp;&quot;&gt;"
+    );
 }
 
 #[test]
@@ -457,7 +480,10 @@ fn exchange_online_and_old_servers_are_refused() {
 
     // A custom host name in front of Exchange Online is recognized by its version.
     for (version, expected) in [((15, 20), "Microsoft Graph"), ((15, 0), "2016")] {
-        let body = format!("<m:R><m:ResponseMessages>{}</m:ResponseMessages></m:R>", inbox_folder());
+        let body = format!(
+            "<m:R><m:ResponseMessages>{}</m:ResponseMessages></m:R>",
+            inbox_folder()
+        );
         let fake = server(NTLM, vec![Reply::Xml(200, soap_of(version, &body))]);
         let Err(AppError::Validation(reason)) = fake.backend(PASSWORD).connect() else {
             panic!("{version:?} must be refused");
@@ -488,10 +514,7 @@ fn send(fake: &Fake) -> Result<Vec<u8>, AppError> {
 
 #[test]
 fn a_send_is_made_once_and_names_blind_recipients() {
-    let fake = server(
-        NTLM,
-        vec![results(&inbox_folder()), results(&success(""))],
-    );
+    let fake = server(NTLM, vec![results(&inbox_folder()), results(&success(""))]);
     send(&fake).unwrap();
     let sent = fake.bodies_with("<m:CreateItem");
     assert_eq!(sent.len(), 1);
@@ -519,7 +542,10 @@ fn an_uncertain_send_is_reported_and_never_repeated() {
 
     let fake = server(
         NTLM,
-        vec![results(&inbox_folder()), results(&error("ErrorQuotaExceeded"))],
+        vec![
+            results(&inbox_folder()),
+            results(&error("ErrorQuotaExceeded")),
+        ],
     );
     assert!(matches!(send(&fake), Err(AppError::Validation(_))));
 
@@ -563,7 +589,9 @@ fn autodiscover_finds_the_address_and_asks_before_following_a_redirect() {
 
     let fake = server(
         NTLM,
-        vec![Reply::Redirect("https://auto.other.example/autodiscover/autodiscover.xml".into())],
+        vec![Reply::Redirect(
+            "https://auto.other.example/autodiscover/autodiscover.xml".into(),
+        )],
     );
     let mut asked = Vec::new();
     let result = discover_for_test(
@@ -576,14 +604,19 @@ fn autodiscover_finds_the_address_and_asks_before_following_a_redirect() {
     )
     .unwrap();
     assert!(matches!(result, Discovery::Redirect { url: Some(_), .. }));
-    assert_eq!(asked, ["https://autodiscover.corp.example/autodiscover/autodiscover.xml"]);
+    assert_eq!(
+        asked,
+        ["https://autodiscover.corp.example/autodiscover/autodiscover.xml"]
+    );
 
     let fake = server(
         NTLM,
         vec![answer("<Action>redirectAddr</Action><RedirectAddr>ann@corp.mail.onmicrosoft.com</RedirectAddr>")],
     );
     let refused = discover_for_test(public, |_| Ok(fake.clone()), &discovery(None));
-    assert!(matches!(refused, Err(AppError::Validation(reason)) if reason.contains("Microsoft Graph")));
+    assert!(
+        matches!(refused, Err(AppError::Validation(reason)) if reason.contains("Microsoft Graph"))
+    );
 }
 
 fn public(_: &str, port: u16) -> Vec<SocketAddr> {

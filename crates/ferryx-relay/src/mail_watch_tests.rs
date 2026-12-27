@@ -191,7 +191,9 @@ impl Fixture {
 
     async fn internal(&self, origin: &str, path: &str, body: Value) -> (u16, Value) {
         let answer = reqwest::Client::new()
-            .post(format!("{origin}/api/account/v1/mail-alerts/watcher/{path}"))
+            .post(format!(
+                "{origin}/api/account/v1/mail-alerts/watcher/{path}"
+            ))
             .bearer_auth(TOKEN)
             .json(&body)
             .send()
@@ -313,10 +315,7 @@ async fn turning_fast_alerts_off_deletes_only_the_watch_and_stays_pending_until_
     let (_, answer) = fx.internal(&origin, "sync", json!({})).await;
     assert_eq!(answer["deletions"], json!(first));
 
-    assert!(fx
-        .pending(json!([first[0]["deletionId"]]))
-        .await
-        .is_empty());
+    assert!(fx.pending(json!([first[0]["deletionId"]])).await.is_empty());
     assert_eq!(fx.phone(delete, &handle, "").await.0, 204);
     // The mailbox itself survived.
     assert_eq!(fx.upload(&handle).await.0, 200);
@@ -381,10 +380,7 @@ async fn state_changes_are_signalled_with_an_increasing_number() {
         ("missing", 6, false),
     ] {
         fx.phones.0.lock().clear();
-        assert_eq!(
-            fx.internal(&fx.origin, "state", report(state)).await.0,
-            200
-        );
+        assert_eq!(fx.internal(&fx.origin, "state", report(state)).await.0, 200);
         let sent = fx.phones.0.lock().clone();
         assert_eq!(
             action(&sent[0].1),
@@ -412,10 +408,16 @@ async fn a_silent_watcher_is_unreachable_after_fifteen_minutes() {
     let handle = fx.mailbox("imap");
     fx.upload(&handle).await;
     let now = now_secs();
-    fx.watch.check_heartbeat(now + HEARTBEAT_LOSS_SECS - 60).await;
+    fx.watch
+        .check_heartbeat(now + HEARTBEAT_LOSS_SECS - 60)
+        .await;
     assert!(fx.phones.0.lock().is_empty());
-    fx.watch.check_heartbeat(now + HEARTBEAT_LOSS_SECS + 60).await;
-    fx.watch.check_heartbeat(now + HEARTBEAT_LOSS_SECS + 120).await;
+    fx.watch
+        .check_heartbeat(now + HEARTBEAT_LOSS_SECS + 60)
+        .await;
+    fx.watch
+        .check_heartbeat(now + HEARTBEAT_LOSS_SECS + 120)
+        .await;
     assert_eq!(fx.phones.0.lock().len(), 1);
 
     let (_, answer) = fx.internal(&fx.origin, "sync", json!({})).await;

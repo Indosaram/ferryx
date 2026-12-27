@@ -216,16 +216,18 @@ pub fn write_batch(
     let mut decoded = Vec::with_capacity(batch.records.len());
     let mut conflicts = Vec::new();
     for record in &batch.records {
-        if !valid_token(&record.id) || !seen.insert(record.id.as_str()) || record.expected_version < 0
+        if !valid_token(&record.id)
+            || !seen.insert(record.id.as_str())
+            || record.expected_version < 0
         {
             return Err(bad_request(
                 "INVALID_MAIL_SYNC_RECORD",
                 "record ids are short tokens named once per batch",
             ));
         }
-        let bytes = BASE64.decode(record.ciphertext.as_bytes()).map_err(|_| {
-            bad_request("INVALID_MAIL_SYNC_RECORD", "ciphertext must be base64")
-        })?;
+        let bytes = BASE64
+            .decode(record.ciphertext.as_bytes())
+            .map_err(|_| bad_request("INVALID_MAIL_SYNC_RECORD", "ciphertext must be base64"))?;
         if bytes.is_empty() || bytes.len() > MAIL_SYNC_MAX_RECORD_BYTES {
             return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,

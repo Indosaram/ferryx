@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::error::{MailFfiError, Result};
 use crate::state::{self, AppCtx};
 
-pub use ferryx_mail_proto::MailEvent;
 pub use crate::sync::{AccountRunOutcome, AccountRunStatus, NewMailArrival, RunOnceReport};
+pub use ferryx_mail_proto::MailEvent;
 
 pub type EventSender = tokio::sync::broadcast::Sender<MailEvent>;
 
@@ -848,7 +848,9 @@ mod worker_lifecycle_tests {
         if upper.starts_with("LIST ") {
             out.push_str("* LIST () \"/\" \"INBOX\"\r\n* LIST () \"/\" \"Sent\"\r\n");
         } else if upper.starts_with("SELECT ") {
-            out.push_str("* 2 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n* OK [UIDNEXT 3] next\r\n");
+            out.push_str(
+                "* 2 EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n* OK [UIDNEXT 3] next\r\n",
+            );
         } else if upper.starts_with("SEARCH ") {
             out.push_str("* SEARCH 1 2\r\n");
         } else if upper.starts_with("UID FETCH ") || upper.starts_with("FETCH ") {
@@ -997,7 +999,11 @@ mod worker_lifecycle_tests {
         assert!(!state::registry().is_sync_running("idle1"));
         assert!(!state::registry().is_backfill_running("idle1"));
         assert!(!crate::ffi::organize_api::scheduler_is_running());
-        assert_eq!(count(&pool, interrupted), 1, "open_idle must not recover agent sends");
+        assert_eq!(
+            count(&pool, interrupted),
+            1,
+            "open_idle must not recover agent sends"
+        );
 
         open(&dir, key).expect("open");
         assert!(state::registry().is_sync_running("idle1"));
@@ -1109,7 +1115,10 @@ mod worker_lifecycle_tests {
         for command in commands.iter() {
             let upper = command.to_uppercase();
             for write in ["STORE", "APPEND", "MOVE", "COPY", "EXPUNGE"] {
-                assert!(!upper.split_whitespace().any(|word| word == write), "{upper}");
+                assert!(
+                    !upper.split_whitespace().any(|word| word == write),
+                    "{upper}"
+                );
             }
         }
     }

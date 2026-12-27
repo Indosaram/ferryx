@@ -182,7 +182,10 @@ impl Fixture {
     /// What the computer sends: its capability and nothing else that authenticates it.
     async fn host(&self, handle: &str, route: &str, capability: &str, body: &str) -> (u16, Value) {
         let answer = reqwest::Client::new()
-            .post(format!("{}/api/mail/v1/host-watch/{handle}/{route}", self.origin))
+            .post(format!(
+                "{}/api/mail/v1/host-watch/{handle}/{route}",
+                self.origin
+            ))
             .bearer_auth(capability)
             .body(body.to_string())
             .send()
@@ -219,15 +222,27 @@ async fn a_computer_is_selected_only_while_no_server_record_remains() {
     let fixture = Fixture::new().await;
     let handle = fixture.mailbox(None);
     server_watch(&fixture, &handle);
-    let (status, body) = fixture.phone(reqwest::Method::PUT, &handle, &select_body()).await;
-    assert_eq!((status, body["code"].as_str()), (409, Some("SERVER_WATCH_ACTIVE")));
+    let (status, body) = fixture
+        .phone(reqwest::Method::PUT, &handle, &select_body())
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("SERVER_WATCH_ACTIVE"))
+    );
 
     assert!(end_watch(fixture.dir.path(), &fixture.signed(), &handle, T0).unwrap());
-    let (status, body) = fixture.phone(reqwest::Method::PUT, &handle, &select_body()).await;
-    assert_eq!((status, body["code"].as_str()), (409, Some("WATCH_DELETION_PENDING")));
+    let (status, body) = fixture
+        .phone(reqwest::Method::PUT, &handle, &select_body())
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("WATCH_DELETION_PENDING"))
+    );
 
     let other = fixture.mailbox(None);
-    let (status, body) = fixture.phone(reqwest::Method::PUT, &other, &select_body()).await;
+    let (status, body) = fixture
+        .phone(reqwest::Method::PUT, &other, &select_body())
+        .await;
     assert_eq!((status, body["watchState"].as_str()), (200, Some("active")));
     // The server watcher and a capability patch are refused while the computer watches.
     let refused = begin_watch(fixture.dir.path(), &fixture.signed(), &other, T0).unwrap_err();
@@ -276,7 +291,11 @@ async fn only_sealed_envelopes_reach_the_phone_and_need_no_push_credential() {
         let (status, body) = fixture
             .host(&handle, "signal", CAPABILITY, &plain.to_string())
             .await;
-        assert_eq!((status, body["code"].as_str()), (400, Some("UNSEALED_REJECTED")), "{plain}");
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (400, Some("UNSEALED_REJECTED")),
+            "{plain}"
+        );
     }
     assert!(fixture.phones.take().is_empty());
 }
@@ -285,10 +304,14 @@ async fn only_sealed_envelopes_reach_the_phone_and_need_no_push_credential() {
 async fn a_revoked_or_wrong_capability_delivers_nothing() {
     let fixture = Fixture::new().await;
     let handle = fixture.mailbox(None);
-    fixture.phone(reqwest::Method::PUT, &handle, &select_body()).await;
+    fixture
+        .phone(reqwest::Method::PUT, &handle, &select_body())
+        .await;
     let (status, _) = fixture.host(&handle, "checkin", CAPABILITY, "").await;
     assert_eq!(status, 204);
-    let (status, _) = fixture.host(&handle, "checkin", "another-capability", "").await;
+    let (status, _) = fixture
+        .host(&handle, "checkin", "another-capability", "")
+        .await;
     assert_eq!(status, 401);
 
     let (status, _) = fixture.phone(reqwest::Method::DELETE, &handle, "").await;
@@ -297,7 +320,10 @@ async fn a_revoked_or_wrong_capability_delivers_nothing() {
         let (status, body) = fixture
             .host(&handle, route, CAPABILITY, &envelope().to_string())
             .await;
-        assert_eq!((status, body["code"].as_str()), (401, Some("HOST_WATCH_REVOKED")));
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (401, Some("HOST_WATCH_REVOKED"))
+        );
     }
     assert!(fixture.phones.take().is_empty());
 }
@@ -309,7 +335,9 @@ async fn a_stranger_cannot_spend_a_mailbox_rate_limit() {
     fixture.select_at(&handle, now_secs()).unwrap();
     // More than the mailbox's 60 per minute.
     for _ in 0..70 {
-        let (status, _) = fixture.host(&handle, "checkin", "another-capability", "").await;
+        let (status, _) = fixture
+            .host(&handle, "checkin", "another-capability", "")
+            .await;
         assert_eq!(status, 401);
     }
     let (status, _) = fixture.host(&handle, "checkin", CAPABILITY, "").await;
@@ -343,9 +371,11 @@ async fn a_computer_silent_for_45_minutes_is_lost_once_and_resumes() {
     );
     schedule.tick(T0 + HOST_LOSS_SECS + 60).await;
     assert!(losses(fixture.phones.take()).is_empty());
-    assert!(expire_host_watchers(fixture.dir.path(), T0 + 10 * HOST_LOSS_SECS)
-        .unwrap()
-        .is_empty());
+    assert!(
+        expire_host_watchers(fixture.dir.path(), T0 + 10 * HOST_LOSS_SECS)
+            .unwrap()
+            .is_empty()
+    );
 
     let (status, _) = fixture.host(&handle, "checkin", CAPABILITY, "").await;
     assert_eq!(status, 204);
@@ -371,7 +401,10 @@ async fn every_recent_device_is_pulsed_once_per_period_at_its_own_offset() {
     let schedule = MailSchedule::new(fixture.account.clone(), fixture.phones.clone(), due - 1);
 
     schedule.tick(due).await;
-    assert_eq!(fixture.phones.take(), [(device.clone(), MailSignal::RefreshPulse)]);
+    assert_eq!(
+        fixture.phones.take(),
+        [(device.clone(), MailSignal::RefreshPulse)]
+    );
     schedule.tick(due + PULSE_PERIOD_SECS - 1).await;
     assert!(fixture.phones.take().is_empty());
     schedule.tick(due + PULSE_PERIOD_SECS).await;
@@ -382,7 +415,10 @@ async fn every_recent_device_is_pulsed_once_per_period_at_its_own_offset() {
     schedule.tick(last_day).await;
     assert_eq!(fixture.phones.take().len(), 1);
     schedule.tick(last_day + 1 + PULSE_PERIOD_SECS).await;
-    assert!(fixture.phones.take().is_empty(), "14 days without a check-in");
+    assert!(
+        fixture.phones.take().is_empty(),
+        "14 days without a check-in"
+    );
 }
 
 #[tokio::test]

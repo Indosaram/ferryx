@@ -82,9 +82,11 @@ fn a_handing_off_row_cannot_be_sent_or_cancelled_locally() {
     assert_eq!(status(&phone), "handing_off");
     assert!(begin(&phone, PHONE_ROW, "paired:other", "Other", "").is_err());
     assert!(!cancel_scheduled_send(&phone, PHONE_ROW).unwrap().changed);
-    assert!(!retry_scheduled_send(&phone, PHONE_ROW, chrono::Utc::now())
-        .unwrap()
-        .changed);
+    assert!(
+        !retry_scheduled_send(&phone, PHONE_ROW, chrono::Utc::now())
+            .unwrap()
+            .changed
+    );
 }
 
 #[test]
@@ -93,10 +95,16 @@ fn a_lost_request_leaves_the_phone_blocked_until_the_computer_tombstones_it() {
     let (phone, host) = (phone.get().unwrap(), host.get().unwrap());
     let request = begin(&phone, PHONE_ROW, HOST, "Desk", "").unwrap();
 
-    assert_eq!(query(&host, &request.schedule_id).unwrap().state, "not_found");
+    assert_eq!(
+        query(&host, &request.schedule_id).unwrap().state,
+        "not_found"
+    );
     assert_eq!(status(&phone), "handing_off");
 
-    assert_eq!(cancel(&host, &request.schedule_id).unwrap().state, "cancelled");
+    assert_eq!(
+        cancel(&host, &request.schedule_id).unwrap().state,
+        "cancelled"
+    );
     let late = accept(&host, copy(&request)).unwrap();
     assert_eq!(late.state, "cancelled", "a late request is not taken");
     assert_eq!(host_rows(&host), 0);
@@ -125,7 +133,10 @@ fn a_request_arriving_after_the_status_query_or_twice_is_taken_once() {
     let (phone, host) = devices();
     let (phone, host) = (phone.get().unwrap(), host.get().unwrap());
     let request = begin(&phone, PHONE_ROW, HOST, "Desk", "").unwrap();
-    assert_eq!(query(&host, &request.schedule_id).unwrap().state, "not_found");
+    assert_eq!(
+        query(&host, &request.schedule_id).unwrap().state,
+        "not_found"
+    );
 
     // The response of the first is lost, so the phone sends the same id again.
     assert_eq!(accept(&host, copy(&request)).unwrap().state, "pending");
@@ -136,9 +147,11 @@ fn a_request_arriving_after_the_status_query_or_twice_is_taken_once() {
     changed.subject = "other".into();
     let conflict = accept(&host, changed).unwrap_err().to_string();
     assert!(conflict.contains("conflict"), "{conflict}");
-    assert!(settle(&phone, PHONE_ROW, &request.schedule_id, "pending", None)
-        .unwrap()
-        .changed);
+    assert!(
+        settle(&phone, PHONE_ROW, &request.schedule_id, "pending", None)
+            .unwrap()
+            .changed
+    );
     assert_eq!(status(&phone), "handed_off");
 }
 
@@ -150,13 +163,19 @@ fn cancel_during_sending_or_after_an_unknown_result_releases_nothing() {
     let id = request.schedule_id.clone();
     accept(&host, request).unwrap();
 
-    host.execute("UPDATE send_later SET status = 'sending' WHERE id = ?1", [&id])
-        .unwrap();
+    host.execute(
+        "UPDATE send_later SET status = 'sending' WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
     scheduler_delivery::mark_live(Some(id.clone()));
     assert_eq!(cancel(&host, &id).unwrap().state, "sending");
 
-    host.execute("UPDATE send_later SET status = 'uncertain' WHERE id = ?1", [&id])
-        .unwrap();
+    host.execute(
+        "UPDATE send_later SET status = 'uncertain' WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
     assert_eq!(cancel(&host, &id).unwrap().state, "uncertain");
     // Even after the computer's own user cancels it.
     cancel_scheduled_send(&host, &id).unwrap();
@@ -170,9 +189,15 @@ fn an_acknowledged_cancel_of_a_waiting_schedule_releases_it() {
     let request = begin(&phone, PHONE_ROW, HOST, "Desk", "").unwrap();
     accept(&host, copy(&request)).unwrap();
 
-    assert_eq!(cancel(&host, &request.schedule_id).unwrap().state, "cancelled");
+    assert_eq!(
+        cancel(&host, &request.schedule_id).unwrap().state,
+        "cancelled"
+    );
     // The answer was lost: asking again says the same, and the request is not revived.
-    assert_eq!(cancel(&host, &request.schedule_id).unwrap().state, "cancelled");
+    assert_eq!(
+        cancel(&host, &request.schedule_id).unwrap().state,
+        "cancelled"
+    );
     assert_eq!(accept(&host, request).unwrap().state, "cancelled");
 }
 

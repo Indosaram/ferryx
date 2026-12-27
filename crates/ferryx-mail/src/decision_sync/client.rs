@@ -29,7 +29,8 @@ pub(super) fn check_origin(origin: &str) -> Result<String, SyncError> {
     let refused = || SyncError::new(BAD_SESSION, "the account origin is not a secure URL");
     let url = reqwest::Url::parse(origin.trim()).map_err(|_| refused())?;
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if url.host_str().is_none() || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+    if url.host_str().is_none()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
     {
         return Err(refused());
     }
@@ -140,7 +141,11 @@ impl Client {
             .await
             .map_err(unreachable)?;
         if response.status().is_success() {
-            return response.json().await.map(Written::Done).map_err(unreachable);
+            return response
+                .json()
+                .await
+                .map(Written::Done)
+                .map_err(unreachable);
         }
         let (error, server_code, details) = refusal(response).await;
         if server_code != "MAIL_SYNC_CONFLICT" {

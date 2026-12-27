@@ -106,8 +106,7 @@ impl Phones for MailSignals {
         let signals = self.clone();
         let dir = self.data_dir();
         Box::pin(async move {
-            let target =
-                blocking(move || mailbox_delivery_target(&dir, &mailbox_handle)).await;
+            let target = blocking(move || mailbox_delivery_target(&dir, &mailbox_handle)).await;
             let deadline = now_secs().saturating_add(SIGNAL_DEADLINE_SECS);
             delivery(match target {
                 Ok((device_id, _)) => {
@@ -157,7 +156,9 @@ impl Watcher {
             http = http.no_proxy();
         }
         Ok(Self {
-            http: http.build().map_err(|e| format!("mail watcher client: {e}"))?,
+            http: http
+                .build()
+                .map_err(|e| format!("mail watcher client: {e}"))?,
             url: url.trim_end_matches('/').to_string(),
             token,
         })
@@ -254,11 +255,7 @@ impl MailWatch {
         sent
     }
 
-    async fn record_state(
-        &self,
-        mailbox_handle: &str,
-        state: &str,
-    ) -> Result<i64, ApiError> {
+    async fn record_state(&self, mailbox_handle: &str, state: &str) -> Result<i64, ApiError> {
         let (dir, handle, state) = (self.dir(), mailbox_handle.to_string(), state.to_string());
         blocking(move || set_watch_state(&dir, &handle, &state, now_secs())).await
     }
@@ -310,10 +307,9 @@ impl MailWatch {
     }
 
     fn internal(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        let watcher = self
-            .watcher
-            .as_ref()
-            .ok_or_else(|| unavailable("MAIL_WATCH_UNCONFIGURED", "no mail watcher is configured"))?;
+        let watcher = self.watcher.as_ref().ok_or_else(|| {
+            unavailable("MAIL_WATCH_UNCONFIGURED", "no mail watcher is configured")
+        })?;
         let presented = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -338,7 +334,10 @@ pub fn router(watch: Arc<MailWatch>) -> Router {
         )
         .route("/api/account/v1/mail-alerts/watcher/sync", post(sync))
         .route("/api/account/v1/mail-alerts/watcher/signal", post(signal))
-        .route("/api/account/v1/mail-alerts/watcher/state", post(state_report))
+        .route(
+            "/api/account/v1/mail-alerts/watcher/state",
+            post(state_report),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(watch)
 }
@@ -379,7 +378,15 @@ async fn put_watch(
     require_registry(&watch.account)?;
     let now = now_secs();
     let path = format!("{PHONE_PATH}/{handle}/watch");
-    let signed = authorize(&watch.account, &headers, peer.clone(), "PUT", &path, &body, now)?;
+    let signed = authorize(
+        &watch.account,
+        &headers,
+        peer.clone(),
+        "PUT",
+        &path,
+        &body,
+        now,
+    )?;
     let watcher = watch
         .watcher
         .as_ref()
@@ -419,7 +426,11 @@ async fn put_watch(
             .copied()
             .ok_or_else(not_reached)?;
         let status = StatusCode::from_u16(status).map_err(|_| not_reached())?;
-        return Err(ApiError::new(status, code, "the mail watcher refused the mailbox"));
+        return Err(ApiError::new(
+            status,
+            code,
+            "the mail watcher refused the mailbox",
+        ));
     }
     let number = match watch.record_state(&handle, "active").await {
         Ok(number) => number,
@@ -433,7 +444,9 @@ async fn put_watch(
         Err(error) => return Err(error),
     };
     watch.announce(&handle, "active", number).await;
-    Ok(Json(json!({ "watchState": "active", "watchStateNum": number })))
+    Ok(Json(
+        json!({ "watchState": "active", "watchStateNum": number }),
+    ))
 }
 
 async fn delete_watch(
@@ -486,7 +499,9 @@ async fn sync(
         .iter()
         .map(|d| json!({ "deletionId": d.deletion_id, "mailboxHandle": d.mailbox_handle }))
         .collect();
-    Ok(Json(json!({ "deletions": deletions, "checkins": checkins })))
+    Ok(Json(
+        json!({ "deletions": deletions, "checkins": checkins }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -516,7 +531,10 @@ async fn signal(
         .ok_or_else(|| unavailable("MAIL_ALERT_UNAVAILABLE", "no push sender is configured"))?;
     let handle = request.mailbox_handle;
     let sent = phones
-        .mailbox(handle.clone(), MailSignal::WatchedArrived { mailbox: handle })
+        .mailbox(
+            handle.clone(),
+            MailSignal::WatchedArrived { mailbox: handle },
+        )
         .await;
     Ok(status_of(sent))
 }

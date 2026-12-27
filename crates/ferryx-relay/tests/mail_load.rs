@@ -40,11 +40,7 @@ const TOKEN: &str = "internal-token-of-at-least-32-characters";
 /// Accepted pushes by device token: (pulses, mailbox signals).
 type Receipts = Arc<Mutex<HashMap<String, (u32, u32)>>>;
 
-async fn accept(
-    State(receipts): State<Receipts>,
-    AxumPath(token): AxumPath<String>,
-    body: String,
-) {
+async fn accept(State(receipts): State<Receipts>, AxumPath(token): AxumPath<String>, body: String) {
     let mut receipts = receipts.lock().unwrap();
     let entry = receipts.entry(token).or_default();
     if body.contains("refresh-pulse") {
@@ -223,7 +219,10 @@ async fn ten_thousand_devices_take_a_pulse_cycle_and_a_signal_burst() {
     };
     let (ticks, calls) = tokio::join!(pulse_cycle, burst);
 
-    let accepted = calls.iter().filter(|(status, _)| *status == Some(200)).count();
+    let accepted = calls
+        .iter()
+        .filter(|(status, _)| *status == Some(200))
+        .count();
     let latency = p95(calls.iter().map(|(_, took)| *took).collect());
     let receipts = receipts.lock().unwrap();
     let pulsed_once = (0..DEVICES)

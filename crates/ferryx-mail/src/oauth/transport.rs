@@ -40,7 +40,9 @@ pub(crate) trait OAuthTransport {
     }
     /// Succeeds when the token opens the mailbox through Microsoft Graph.
     fn verify_graph_mailbox(&self, _access_token: &str) -> Result<()> {
-        Err(MailFfiError::OAuth("Microsoft Graph is not available".into()))
+        Err(MailFfiError::OAuth(
+            "Microsoft Graph is not available".into(),
+        ))
     }
 }
 

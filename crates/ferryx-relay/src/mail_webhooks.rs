@@ -251,8 +251,8 @@ async fn gmail_push(
     if caller.email != pubsub.service_account {
         return Err(unauthorized());
     }
-    let push: PubsubPush = serde_json::from_slice(&body)
-        .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+    let push: PubsubPush =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
     if push.subscription != pubsub.subscription {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
@@ -332,8 +332,8 @@ async fn outlook_notification(
         )
             .into_response());
     }
-    let notifications: GraphNotifications = serde_json::from_slice(&body)
-        .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+    let notifications: GraphNotifications =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
     let sink = webhooks.sink()?;
     let dir = webhooks.account.data_dir.clone();
     let lookup = handle.clone();

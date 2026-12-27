@@ -217,7 +217,11 @@ pub async fn send(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let request = ApnsRequest {
-        push_type: if is_silent_clear { "background" } else { "alert" },
+        push_type: if is_silent_clear {
+            "background"
+        } else {
+            "alert"
+        },
         priority: if is_silent_clear { 5 } else { 10 },
         expiration: now + APNS_EXPIRY_SECS,
         collapse_id: None,
@@ -301,14 +305,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({"deviceId": "d", "token": "ab".repeat(32)}))
                 .unwrap();
         assert!(stored.needs_input && stored.error_enabled);
-        assert_eq!(
-            stored.finished_mode,
-            crate::push::FinishedMode::LongTurns
-        );
-        assert_eq!(
-            stored.loudness,
-            crate::push::LoudnessOverrides::default()
-        );
+        assert_eq!(stored.finished_mode, crate::push::FinishedMode::LongTurns);
+        assert_eq!(stored.loudness, crate::push::LoudnessOverrides::default());
     }
 
     #[test]

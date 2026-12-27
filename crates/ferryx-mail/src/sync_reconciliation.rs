@@ -115,7 +115,11 @@ pub(super) fn apply(
             )?;
         }
     }
-    let cursor = snapshot.selection.messages.last().map_or(0, |last| last.uid);
+    let cursor = snapshot
+        .selection
+        .messages
+        .last()
+        .map_or(0, |last| last.uid);
     conn.execute(
         "UPDATE folders SET reconciliation_uid=?1, reconciliation_version=reconciliation_version+1,
         total_count=(SELECT count(*) FROM emails WHERE folder_id=?2),

@@ -219,7 +219,9 @@ fn envelope(item: Node<'_, '_>) -> (String, ImapEnvelope) {
         remote_id: Some(id),
         in_reply_to: Some(value(item, "InReplyTo")).filter(|text| !text.is_empty()),
         subject: value(item, "Subject"),
-        from_address: from.map(|from| value(from, "EmailAddress")).unwrap_or_default(),
+        from_address: from
+            .map(|from| value(from, "EmailAddress"))
+            .unwrap_or_default(),
         from_name: from
             .map(|from| value(from, "Name"))
             .filter(|name| !name.is_empty()),
@@ -620,18 +622,15 @@ impl<T: EwsTransport> EwsBackend<T> {
         self.connect()?;
         // The message goes on a connection signed in just now, not an idle one.
         self.session.reauthenticate();
-        let response = self
-            .session
-            .post(&soap::envelope(operation))
-            .map_err(|error| match error {
-                PostError::Refused(error) => error,
-                PostError::Uncertain(message) => AppError::DeliveryUncertain(message),
-            })?;
+        let response =
+            self.session
+                .post(&soap::envelope(operation))
+                .map_err(|error| match error {
+                    PostError::Refused(error) => error,
+                    PostError::Uncertain(message) => AppError::DeliveryUncertain(message),
+                })?;
         let uncertain = || {
-            AppError::DeliveryUncertain(format!(
-                "Exchange answered {} to a send",
-                response.status
-            ))
+            AppError::DeliveryUncertain(format!("Exchange answered {} to a send", response.status))
         };
         // Only an Exchange response code says why it did not send; a bare SOAP fault
         // such as `s:Server` leaves that open.
@@ -707,9 +706,8 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
             full = true;
             listing = self.sync_items(&folder_id, None)?;
         }
-        let listing = listing.ok_or_else(|| {
-            AppError::Network("Exchange could not start a new listing".into())
-        })?;
+        let listing = listing
+            .ok_or_else(|| AppError::Network("Exchange could not start a new listing".into()))?;
         let (mut found, gone) = self.envelopes(&listing.present)?;
         let mut removed = listing.removed;
         removed.extend(gone);
@@ -728,8 +726,7 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
         }
         // Oldest first, so the store numbers newer messages higher.
         found.sort_by(|left, right| left.0.cmp(&right.0));
-        let messages: Vec<ImapEnvelope> =
-            found.into_iter().map(|(_, envelope)| envelope).collect();
+        let messages: Vec<ImapEnvelope> = found.into_iter().map(|(_, envelope)| envelope).collect();
         Ok(MessageList {
             exists: u32::try_from(messages.len()).unwrap_or(u32::MAX),
             messages,
@@ -793,11 +790,8 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
     ) -> Result<UidFlagsSnapshot, AppError> {
         let mut snapshot = Vec::new();
         for batch in messages.chunks(BATCH) {
-            let text = self.get_items(
-                &remote_ids(batch)?,
-                &["message:IsRead", "item:Flag"],
-                false,
-            )?;
+            let text =
+                self.get_items(&remote_ids(batch)?, &["message:IsRead", "item:Flag"], false)?;
             let document = soap::parse(&text)?;
             for (message, result) in batch.iter().zip(soap::response_messages(&document)?) {
                 if let Some(item) = result_item(result)? {
@@ -838,9 +832,8 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
                     continue;
                 };
                 let id = child(item, "ItemId");
-                let attribute = |name: &str| {
-                    escape(id.and_then(|id| id.attribute(name)).unwrap_or_default())
-                };
+                let attribute =
+                    |name: &str| escape(id.and_then(|id| id.attribute(name)).unwrap_or_default());
                 changes.push_str(&format!(
                     "<t:ItemChange><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/><t:Updates><t:SetItemField><t:FieldURI FieldURI=\"{field}\"/><t:Message>{update}</t:Message></t:SetItemField></t:Updates></t:ItemChange>",
                     attribute("Id"),
@@ -876,11 +869,7 @@ impl<T: EwsTransport> MailboxBackend for EwsBackend<T> {
         Ok(())
     }
 
-    fn delete_messages(
-        &mut self,
-        _folder: &str,
-        messages: &[MessageRef],
-    ) -> Result<(), AppError> {
+    fn delete_messages(&mut self, _folder: &str, messages: &[MessageRef]) -> Result<(), AppError> {
         for batch in messages.chunks(BATCH) {
             let ids = item_ids(&remote_ids(batch)?);
             self.change(

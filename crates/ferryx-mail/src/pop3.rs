@@ -112,10 +112,7 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
                 self.server
                     .connect()
                     .map_err(|error| AppError::Network(error.to_string()))?;
-                Ok(self
-                    .server
-                    .retrieve_headers(uidl)?
-                    .map(|raw| (raw, false)))
+                Ok(self.server.retrieve_headers(uidl)?.map(|raw| (raw, false)))
             }
             other => Ok(other?.map(|raw| (raw, true))),
         }
@@ -135,7 +132,10 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
             if !known.insert(uidl.clone()) {
                 continue;
             }
-            if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 return Ok(Some(AppError::Network("POP3 deadline reached".into())));
             }
             match self.retrieve(&uidl) {
@@ -356,11 +356,7 @@ impl<S: Pop3Server> MailboxBackend for Pop3Mailbox<S> {
         Ok(())
     }
 
-    fn delete_messages(
-        &mut self,
-        _folder: &str,
-        _messages: &[MessageRef],
-    ) -> Result<(), AppError> {
+    fn delete_messages(&mut self, _folder: &str, _messages: &[MessageRef]) -> Result<(), AppError> {
         Ok(())
     }
 

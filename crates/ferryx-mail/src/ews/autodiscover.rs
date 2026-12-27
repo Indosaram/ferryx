@@ -260,7 +260,10 @@ fn discover_with<T: EwsTransport>(
             username.clone(),
             request.password.clone(),
         );
-        match session.post(body.as_bytes()).map_err(|error| error.into_app_error()) {
+        match session
+            .post(body.as_bytes())
+            .map_err(|error| error.into_app_error())
+        {
             Ok(response) if response.status == 200 && response.body.len() <= MAX_ANSWER => {
                 if let Some(answer) = parse_answer(&response.body)? {
                     return follow(answer);

@@ -116,7 +116,8 @@ impl MailSignals {
         let stats = &self.stats;
         let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let mut lines = vec![
-            "# HELP ferryx_relay_mail_signals_total Mail signals by how the send ended.".to_string(),
+            "# HELP ferryx_relay_mail_signals_total Mail signals by how the send ended."
+                .to_string(),
             "# TYPE ferryx_relay_mail_signals_total counter".to_string(),
         ];
         for (outcome, counter) in [
@@ -229,8 +230,7 @@ impl MailSignals {
         let dir = self.account.data_dir.clone();
         let id = device_id.to_string();
         let (platform, apns_env, token) =
-            registry(move || decrypt_device_push_token_for_delivery(&dir, &token_key, &id))
-                .await?;
+            registry(move || decrypt_device_push_token_for_delivery(&dir, &token_key, &id)).await?;
         let outcome = self
             .push
             .deliver(
@@ -370,7 +370,9 @@ mod tests {
     const KEY: [u8; 32] = [0x11; 32];
 
     fn account(dir: &std::path::Path) -> Arc<AccountState> {
-        let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(dir.join("mail")));
+        let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(
+            dir.join("mail"),
+        ));
         let account = Arc::new(AccountState::new(
             dir,
             "https://account.example.test",
@@ -459,7 +461,10 @@ mod tests {
         assert!(matches!(challenge, Err(MailAlertSendError::Unavailable(_))));
         assert!(sender.switched_off().await, "a check-in reports the switch");
         let metrics = signals.metrics_text();
-        assert!(metrics.contains("ferryx_relay_mail_alerts_disabled 1"), "{metrics}");
+        assert!(
+            metrics.contains("ferryx_relay_mail_alerts_disabled 1"),
+            "{metrics}"
+        );
 
         std::fs::remove_file(&switch).unwrap();
         let resumed = signals
@@ -540,6 +545,9 @@ mod tests {
         let again = signals
             .send_to_device("dev-1", &MailSignal::RefreshPulse, None)
             .await;
-        assert!(matches!(again, Err(MailSignalError::Registry(_))), "{again:?}");
+        assert!(
+            matches!(again, Err(MailSignalError::Registry(_))),
+            "{again:?}"
+        );
     }
 }

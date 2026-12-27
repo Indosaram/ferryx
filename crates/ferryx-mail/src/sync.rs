@@ -418,8 +418,7 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
     })
     .await?;
 
-    let (folder_metadata, resolved) =
-        list_remote_folders(Arc::clone(&ctx), resolved, None).await?;
+    let (folder_metadata, resolved) = list_remote_folders(Arc::clone(&ctx), resolved, None).await?;
     let folders = store_folder_list(Arc::clone(&ctx), account_id.clone(), folder_metadata).await?;
 
     let mut pending = FuturesUnordered::new();
@@ -448,11 +447,8 @@ async fn list_remote_folders(
 )> {
     spawn_blocking_result("folder fetch", move || {
         ferryx_mail_core::imap_client::with_socket_deadline(deadline, || {
-            let mut client = connect_mailbox_with_retry_pooled(
-                &ctx.pool,
-                &ctx.credential_key,
-                &mut resolved,
-            )?;
+            let mut client =
+                connect_mailbox_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
             let folders = client.list_folders();
             safe_logout(client);
             Ok((folders?, resolved))
@@ -865,11 +861,7 @@ async fn sync_account_receive_only_pass(
     let resolved = before(
         deadline,
         spawn_blocking_result("auth", move || {
-            resolve_account_auth_pooled(
-                &auth_ctx.pool,
-                &auth_ctx.credential_key,
-                &auth_account_id,
-            )
+            resolve_account_auth_pooled(&auth_ctx.pool, &auth_ctx.credential_key, &auth_account_id)
         }),
     )
     .await?;
@@ -1031,10 +1023,8 @@ where
                 .messages;
         }
         // Revisit a bounded recent window even when there are no new UIDs.
-        let recent = client.list_messages(
-            &fetched_folder.path,
-            ListRequest::range(ListRange::Recent),
-        )?;
+        let recent =
+            client.list_messages(&fetched_folder.path, ListRequest::range(ListRange::Recent))?;
         let (reconciliation, reconciliation_epoch, reconciliation_exists) =
             (recent.messages, recent.epoch, recent.exists);
         if reconciliation_epoch != server_uid_validity {
@@ -1058,19 +1048,17 @@ where
                 envelopes.extend(history);
             }
         }
-        let flag_snapshot = if !reset_required
-            && fetched_folder.uid_validity != 0
-            && client.capabilities().flags
-        {
-            Some(reconciliation::fetch(
-                client.as_mut(),
-                &fetched_folder,
-                server_uid_validity,
-                flag_selection,
-            ))
-        } else {
-            None
-        };
+        let flag_snapshot =
+            if !reset_required && fetched_folder.uid_validity != 0 && client.capabilities().flags {
+                Some(reconciliation::fetch(
+                    client.as_mut(),
+                    &fetched_folder,
+                    server_uid_validity,
+                    flag_selection,
+                ))
+            } else {
+                None
+            };
         safe_logout(client);
         Ok(FolderFetchResult {
             folder: fetched_folder,

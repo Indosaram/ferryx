@@ -2817,9 +2817,11 @@ mod mailbox_seam_migration_tests {
             .unwrap();
         assert_eq!(protocol, "imap");
         let message: (String, u32, String, Option<String>) = conn
-            .query_row("SELECT id, uid, subject, remote_id FROM emails", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
+            .query_row(
+                "SELECT id, uid, subject, remote_id FROM emails",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
             .unwrap();
         assert_eq!(message, ("m1".into(), 7, "Kept".into(), None));
     }

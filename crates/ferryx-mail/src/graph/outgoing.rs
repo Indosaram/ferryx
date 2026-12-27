@@ -99,17 +99,23 @@ impl<T: GraphTransport> GraphBackend<T> {
             "isReadReceiptRequested": parsed.header_raw("Disposition-Notification-To").is_some(),
         });
         // Threading headers can only be set through their MAPI properties.
-        let properties: Vec<Value> = [("String 0x1042", "In-Reply-To"), ("String 0x1039", "References")]
-            .into_iter()
-            .filter_map(|(id, header)| {
-                let value = parsed.header_raw(header)?.trim().to_string();
-                Some(json!({ "id": id, "value": value }))
-            })
-            .collect();
+        let properties: Vec<Value> = [
+            ("String 0x1042", "In-Reply-To"),
+            ("String 0x1039", "References"),
+        ]
+        .into_iter()
+        .filter_map(|(id, header)| {
+            let value = parsed.header_raw(header)?.trim().to_string();
+            Some(json!({ "id": id, "value": value }))
+        })
+        .collect();
         if !properties.is_empty() {
             draft["singleValueExtendedProperties"] = Value::Array(properties);
         }
-        if parsed.attachments().any(|part| part.contents().len() > MAX_ATTACHMENT) {
+        if parsed
+            .attachments()
+            .any(|part| part.contents().len() > MAX_ATTACHMENT)
+        {
             return Err(AppError::Validation(
                 "Microsoft 365 attachments are limited to 150 MB".into(),
             ));

@@ -16,8 +16,8 @@ use super::google::verify_google_id_token;
 use super::storage::{
     checkin_device, confirm_device_challenge, create_mailbox, delete_device,
     delete_gone_push_token, delete_mailbox, list_mailboxes, register_device_challenge,
-    update_mailbox, ApnsEnvironment, CreateMailboxInput, MailboxRecord, MailboxWatch,
-    PushPlatform, UpdateMailboxInput,
+    update_mailbox, ApnsEnvironment, CreateMailboxInput, MailboxRecord, MailboxWatch, PushPlatform,
+    UpdateMailboxInput,
 };
 use super::{MailAlertConfig, MailAlertSendError};
 use crate::machine_requests::{requester_ip, Peer};
@@ -97,13 +97,20 @@ fn check_collapse_id(id: &str) -> Result<(), ApiError> {
 
 fn hash_client_state(raw: Option<&str>) -> Result<Option<[u8; 32]>, ApiError> {
     if raw.is_some_and(|s| s.len() > MAX_CLIENT_STATE_BYTES) {
-        return Err(bad_request("INVALID_CLIENT_STATE", "clientState is too long"));
+        return Err(bad_request(
+            "INVALID_CLIENT_STATE",
+            "clientState is too long",
+        ));
     }
     Ok(raw.map(|s| sha256_bytes(s.as_bytes())))
 }
 
 fn unavailable(msg: &'static str) -> ApiError {
-    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "MAIL_ALERT_UNAVAILABLE", msg)
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "MAIL_ALERT_UNAVAILABLE",
+        msg,
+    )
 }
 
 fn require_config(state: &AccountState) -> Result<MailAlertConfig, ApiError> {
@@ -400,8 +407,8 @@ pub async fn update_mailbox_handler(
     };
 
     let dir = state.data_dir.clone();
-    let rec = run_account_blocking(move || update_mailbox(&dir, &verified, &handle, input, now))
-        .await?;
+    let rec =
+        run_account_blocking(move || update_mailbox(&dir, &verified, &handle, input, now)).await?;
     Ok(Json(rec))
 }
 

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: Revision the app size is compared with (default: where this one left main)
+        description: "Revision the app size is compared with (default: where this one left main)"
         required: false
 
 permissions:

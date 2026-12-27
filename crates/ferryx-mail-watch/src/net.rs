@@ -200,11 +200,7 @@ impl Net for SystemNet {
             let mut name = host.to_string();
             // A longer chain than this is not a mail server configuration.
             for _ in 0..8 {
-                let found = records(
-                    self.resolver
-                        .lookup(name.as_str(), RecordType::CNAME)
-                        .await,
-                )?;
+                let found = records(self.resolver.lookup(name.as_str(), RecordType::CNAME).await)?;
                 let target = found.and_then(|answer| {
                     answer
                         .iter()
@@ -265,13 +261,34 @@ mod tests {
     #[test]
     fn only_public_addresses_and_mail_ports_are_allowed() {
         for private in [
-            "127.0.0.1", "168.63.129.16", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1",
-            "0.0.0.0", "224.0.0.1", "255.255.255.255", "198.18.0.1", "::1", "::", "fe80::1",
-            "fc00::1", "::ffff:127.0.0.1", "64:ff9b::a00:1", "2002:a00:1::", "2001:db8::1",
+            "127.0.0.1",
+            "168.63.129.16",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::",
+            "2001:db8::1",
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
         }
-        for public in ["8.8.8.8", "223.130.200.107", "2606:4700::1111", "2001:4860::8888"] {
+        for public in [
+            "8.8.8.8",
+            "223.130.200.107",
+            "2606:4700::1111",
+            "2001:4860::8888",
+        ] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
         assert_eq!(security_for(Protocol::Imap, 993), Some(Security::Tls));

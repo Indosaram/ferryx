@@ -1043,7 +1043,10 @@ pub fn alert_filter_rules(
     let outside_inbox = |sql: &str, name: &str| -> rusqlite::Result<Option<bool>> {
         let mut statement = conn.prepare(sql)?;
         let mut rows = statement.query(params![account_id, name])?;
-        let folder_type = rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?;
+        let folder_type = rows
+            .next()?
+            .map(|row| row.get::<_, String>(0))
+            .transpose()?;
         Ok(folder_type.map(|kind| !kind.eq_ignore_ascii_case("inbox")))
     };
     let mut published = Vec::new();
@@ -1124,7 +1127,10 @@ mod alert_filter_tests {
         .unwrap();
         let rules = alert_filter_rules(&conn, "a").unwrap();
         assert_eq!(rules.len(), 1);
-        assert_eq!((rules[0].moves, rules[0].read, rules[0].stops), (Some(true), None, true));
+        assert_eq!(
+            (rules[0].moves, rules[0].read, rules[0].stops),
+            (Some(true), None, true)
+        );
     }
 }
 
@@ -1289,7 +1295,12 @@ pub(crate) fn complete_rule_execution(
                        AND json_extract(payload_json, '$.rule_id') = ?3
                        AND json_extract(payload_json, '$.rule_revision') = ?4
                    ELSE 0 END)",
-        params![account_id, origin.message_key, origin.rule_id, origin.rule_revision],
+        params![
+            account_id,
+            origin.message_key,
+            origin.rule_id,
+            origin.rule_revision
+        ],
     )?;
     Ok(())
 }
@@ -1508,7 +1519,16 @@ fn execute_action(
                 "UPDATE emails SET is_read = 1 WHERE id = ?1",
                 params![email_id],
             )?;
-            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "mark_read", None, origin)?;
+            queue_rule_intent(
+                db,
+                email_id,
+                &account_id,
+                uid,
+                &folder_path,
+                "mark_read",
+                None,
+                origin,
+            )?;
         }
         "mark_unread" => {
             let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
@@ -1516,7 +1536,16 @@ fn execute_action(
                 "UPDATE emails SET is_read = 0 WHERE id = ?1",
                 params![email_id],
             )?;
-            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "mark_unread", None, origin)?;
+            queue_rule_intent(
+                db,
+                email_id,
+                &account_id,
+                uid,
+                &folder_path,
+                "mark_unread",
+                None,
+                origin,
+            )?;
         }
         "add_star" => {
             let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
@@ -1524,7 +1553,16 @@ fn execute_action(
                 "UPDATE emails SET is_starred = 1 WHERE id = ?1",
                 params![email_id],
             )?;
-            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "star", None, origin)?;
+            queue_rule_intent(
+                db,
+                email_id,
+                &account_id,
+                uid,
+                &folder_path,
+                "star",
+                None,
+                origin,
+            )?;
         }
         "remove_star" => {
             let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
@@ -1532,7 +1570,16 @@ fn execute_action(
                 "UPDATE emails SET is_starred = 0 WHERE id = ?1",
                 params![email_id],
             )?;
-            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "unstar", None, origin)?;
+            queue_rule_intent(
+                db,
+                email_id,
+                &account_id,
+                uid,
+                &folder_path,
+                "unstar",
+                None,
+                origin,
+            )?;
         }
         "delete" => {
             let (account_id, _, _) = get_email_scope(db, email_id)?;
@@ -2087,7 +2134,11 @@ fn insert_scheduled(
     }
     let to_json = serde_json::to_string(&request.to)?;
     let cc_json = request.cc.as_ref().map(serde_json::to_string).transpose()?;
-    let bcc_json = request.bcc.as_ref().map(serde_json::to_string).transpose()?;
+    let bcc_json = request
+        .bcc
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let attachments_json = serde_json::to_string(&request.attachments)?;
     let read_receipt: Option<i64> = request.read_receipt.map(i64::from);
     tx.execute(

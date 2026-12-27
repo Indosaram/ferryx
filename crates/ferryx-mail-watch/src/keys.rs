@@ -107,7 +107,9 @@ impl KeyWrapper for CommandKeyWrapper {
 }
 
 fn to_key(bytes: &[u8]) -> io::Result<Key> {
-    let key: [u8; 32] = bytes.try_into().map_err(|_| failed("key is not 32 bytes"))?;
+    let key: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| failed("key is not 32 bytes"))?;
     Ok(Zeroizing::new(key))
 }
 

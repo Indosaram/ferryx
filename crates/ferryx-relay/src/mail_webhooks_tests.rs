@@ -71,8 +71,14 @@ async fn serve(router: Router) -> String {
 async fn relay(pubsub: Option<PubsubConfig>) -> Relay {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_path_buf();
-    let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(data.join("mail")));
-    let account = Arc::new(AccountState::new(&data, "https://account.example.test", mailer));
+    let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(
+        data.join("mail"),
+    ));
+    let account = Arc::new(AccountState::new(
+        &data,
+        "https://account.example.test",
+        mailer,
+    ));
     account.mail_alerts.set_config(Some(MailAlertConfig {
         token_encryption_key: KEY,
         gmail_hmac_key: HMAC_KEY,
@@ -84,15 +90,13 @@ async fn relay(pubsub: Option<PubsubConfig>) -> Relay {
         axum::routing::get(move || async move { axum::Json(jwks) }),
     ))
     .await;
-    account.mail_alerts.google_keys.set_url(format!("{keys}/certs"));
+    account
+        .mail_alerts
+        .google_keys
+        .set_url(format!("{keys}/certs"));
     let clock = Arc::new(ManualClock::default());
     let (sender, sent) = mpsc::unbounded_channel();
-    let webhooks = Webhooks::new(
-        account,
-        Some(Arc::new(Sink(sender))),
-        clock.clone(),
-        pubsub,
-    );
+    let webhooks = Webhooks::new(account, Some(Arc::new(Sink(sender))), clock.clone(), pubsub);
     let url = serve(routes(webhooks)).await;
     Relay {
         _dir: dir,
@@ -186,7 +190,11 @@ async fn forged_expired_and_foreign_pubsub_tokens_send_nothing() {
     let vectors = vectors();
     for name in ["forged", "expired", "wrongAudience", "wrongAccount"] {
         let token = vectors[name].as_str().unwrap();
-        assert_eq!(gmail(&relay, token, "someone@gmail.com").await, 401, "{name}");
+        assert_eq!(
+            gmail(&relay, token, "someone@gmail.com").await,
+            401,
+            "{name}"
+        );
     }
     assert_eq!(gmail(&relay, "not-a-token", "someone@gmail.com").await, 401);
     assert_eq!(relay.clock.release(), 0);
@@ -198,7 +206,11 @@ async fn gmail_changes_coalesce_per_mailbox_and_reach_both_devices_once() {
     let mut expected = vec![mailbox(&relay, 1, "gmail"), mailbox(&relay, 2, "gmail")];
     let token = vectors()["valid"].as_str().unwrap().to_string();
     assert_eq!(gmail(&relay, &token, "nobody@gmail.com").await, 204);
-    assert_eq!(relay.clock.release(), 0, "an unknown mailbox opens no window");
+    assert_eq!(
+        relay.clock.release(),
+        0,
+        "an unknown mailbox opens no window"
+    );
     for address in ["someone@gmail.com", "Some.One@gmail.com"] {
         assert_eq!(gmail(&relay, &token, address).await, 204);
     }
@@ -206,7 +218,12 @@ async fn gmail_changes_coalesce_per_mailbox_and_reach_both_devices_once() {
     let mut signalled = Vec::new();
     for _ in 0..2 {
         let (mailbox, signal) = relay.sent.recv().await.unwrap();
-        assert_eq!(signal, MailSignal::GmailChanged { mailbox: mailbox.clone() });
+        assert_eq!(
+            signal,
+            MailSignal::GmailChanged {
+                mailbox: mailbox.clone()
+            }
+        );
         signalled.push(mailbox);
     }
     expected.sort();
@@ -251,7 +268,10 @@ async fn graph_notifications_need_the_client_state_and_duplicates_signal_once() 
     let handle = mailbox(&relay, 1, "outlook");
     let wrong = json!([{ "subscriptionId": "current", "clientState": "other" }]);
     assert_eq!(graph(&relay, &handle, wrong).await, 202);
-    assert_eq!(graph(&relay, "unknown", json!([{ "clientState": "state" }])).await, 202);
+    assert_eq!(
+        graph(&relay, "unknown", json!([{ "clientState": "state" }])).await,
+        202
+    );
     assert_eq!(relay.clock.release(), 0);
     let arrived = json!({ "subscriptionId": "current", "clientState": "state" });
     assert_eq!(graph(&relay, &handle, json!([arrived, arrived])).await, 202);
@@ -282,7 +302,10 @@ async fn each_lifecycle_event_asks_the_phone_for_its_action() {
             { "subscriptionId": "current", "clientState": "state", "lifecycleEvent": event },
             { "subscriptionId": "replaced", "clientState": "state", "lifecycleEvent": event },
         ]);
-        assert_eq!(graph(&relay, &format!("{handle}/lifecycle"), body).await, 202);
+        assert_eq!(
+            graph(&relay, &format!("{handle}/lifecycle"), body).await,
+            202
+        );
         assert_eq!(relay.clock.release(), 1, "{event}");
         assert_eq!(
             relay.sent.recv().await.unwrap().1,

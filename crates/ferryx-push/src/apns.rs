@@ -274,8 +274,7 @@ impl ApnsSender {
         let Some(credentials) = ApnsCredentials::from_env()? else {
             return Ok(None);
         };
-        let topic =
-            non_empty_env("FERRYX_APNS_TOPIC").unwrap_or_else(|| DEFAULT_TOPIC.to_string());
+        let topic = non_empty_env("FERRYX_APNS_TOPIC").unwrap_or_else(|| DEFAULT_TOPIC.to_string());
         Ok(Some(Self::new(credentials, topic, client)))
     }
 
@@ -365,9 +364,7 @@ impl ApnsSender {
             // The provider token itself was rejected, so drop it: otherwise this cache keeps
             // serving the rejected token and every send fails until it ages out.
             self.tokens.invalidate().await;
-            return Attempt::Reauthenticate(format!(
-                "APNs rejected the provider token: {reason}"
-            ));
+            return Attempt::Reauthenticate(format!("APNs rejected the provider token: {reason}"));
         }
         let message = if reason.is_empty() {
             format!("APNs answered {status}")

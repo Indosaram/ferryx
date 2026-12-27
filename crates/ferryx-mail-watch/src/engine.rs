@@ -271,7 +271,10 @@ impl Engine {
         let device = format!("device:{}", upload.device_id);
         let ip = format!("ip:{}", upload.client_ip);
         let allowed = [
-            (format!("register-{device}"), limits::REGISTRATIONS_PER_DEVICE),
+            (
+                format!("register-{device}"),
+                limits::REGISTRATIONS_PER_DEVICE,
+            ),
             (format!("register-{ip}"), limits::REGISTRATIONS_PER_IP),
             (device.clone(), limits::FAILURES_PER_DEVICE),
             (ip.clone(), limits::FAILURES_PER_IP),
@@ -380,9 +383,7 @@ impl Engine {
         })
         .await
         .map_err(internal)?;
-        self.clients
-            .lock()
-            .insert(handle.clone(), upload.client_ip);
+        self.clients.lock().insert(handle.clone(), upload.client_ip);
         self.missing.lock().remove(&handle);
         if let Some(record) = self
             .db(move |store| store.load(&handle))
@@ -712,7 +713,8 @@ impl Engine {
                         return Ok(());
                     }
                     record.unanswered_at = Some(self.now());
-                    self.set_unanswered_at(&record, record.unanswered_at).await?;
+                    self.set_unanswered_at(&record, record.unanswered_at)
+                        .await?;
                     continue;
                 }
                 Err(_) => {

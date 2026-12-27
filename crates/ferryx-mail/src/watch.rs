@@ -125,7 +125,8 @@ impl Providers {
         url: String,
         token: &str,
     ) -> Result<RequestBuilder, WatchError> {
-        let unreachable = |error: &dyn std::fmt::Display| WatchError::Unreachable(error.to_string());
+        let unreachable =
+            |error: &dyn std::fmt::Display| WatchError::Unreachable(error.to_string());
         let timeout = match self.deadline {
             Some(deadline) => deadline
                 .checked_duration_since(Instant::now())
@@ -196,8 +197,7 @@ impl Providers {
         match self.graph_post(token, callback, now) {
             Err(WatchError::Duplicate) => {
                 let url = format!("{}/subscriptions", self.endpoints.graph);
-                let listed =
-                    Self::body(Self::send(self.request(Method::GET, url, token)?)?)?;
+                let listed = Self::body(Self::send(self.request(Method::GET, url, token)?)?)?;
                 let ours = listed["value"]
                     .as_array()
                     .into_iter()
@@ -236,12 +236,7 @@ impl Providers {
     }
 
     /// Extends the subscription, which also reauthorizes it.
-    pub fn graph_renew(
-        &self,
-        token: &str,
-        id: &str,
-        now: u64,
-    ) -> Result<Subscription, WatchError> {
+    pub fn graph_renew(&self, token: &str, id: &str, now: u64) -> Result<Subscription, WatchError> {
         let url = format!("{}/subscriptions/{id}", self.endpoints.graph);
         let expires_at = now + GRAPH_LIFETIME_SECS;
         let request = self

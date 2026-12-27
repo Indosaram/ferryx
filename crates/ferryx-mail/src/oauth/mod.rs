@@ -549,7 +549,12 @@ impl<C: ConnSource> OAuthCompletion<'_, C> {
             let conn = &mut self.conn;
             return completion.commit(|| {
                 conn.with_conn(|conn| {
-                    crate::graph::access::switch_to_graph(conn, credential_key, &account_id, request)
+                    crate::graph::access::switch_to_graph(
+                        conn,
+                        credential_key,
+                        &account_id,
+                        request,
+                    )
                 })
             });
         }

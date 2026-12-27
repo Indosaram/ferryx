@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use rusqlite::OptionalExtension;
 
 use crate::account::{connect_mailbox, safe_logout};
-use ferryx_mail_core::mailbox::{MailboxBackend, MessageRef};
 use crate::error::{MailFfiError, Result};
 use crate::state::AppCtx;
+use ferryx_mail_core::mailbox::{MailboxBackend, MessageRef};
 
 /// Boundary input for [`search_emails`]. `query` carries the raw Gmail-style
 /// string parsed by `ferryx_mail_core::services::search::parse_search_query`; the
@@ -999,13 +999,16 @@ mod tests {
             available
         });
 
-        let result =
-            get_email_with_connector(&ctx, "em1", |auth| -> Result<Box<dyn MailboxBackend>> {
+        let result = get_email_with_connector(
+            &ctx,
+            "em1",
+            |auth| -> Result<Box<dyn MailboxBackend>> {
                 assert!(
                     matches!(&auth.auth, crate::account::ImapAuth::OAuth2 { access_token } if access_token == "fresh-token")
                 );
                 Err(MailFfiError::InvalidArg("test stops before IMAP"))
-            });
+            },
+        );
 
         assert!(matches!(
             result,

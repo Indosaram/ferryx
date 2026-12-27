@@ -49,7 +49,9 @@ pub struct Settings {
 pub enum Discovery {
     Found(Settings),
     /// Nothing usable was found. `refused` says an unsafe redirect stopped the search.
-    Manual { refused: bool },
+    Manual {
+        refused: bool,
+    },
 }
 
 struct Reply {
@@ -174,7 +176,10 @@ async fn fetch<N: Network>(network: &N, start: &str, domain: &str) -> Fetched {
         let Some(host) = url.host_str().map(str::to_string) else {
             return Fetched::Refused;
         };
-        let literal = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>();
+        let literal = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>();
         let addresses = match literal {
             Ok(ip) => vec![ip],
             Err(_) => network.resolve(&host).await,

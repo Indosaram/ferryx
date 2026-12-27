@@ -15,14 +15,14 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ferryx_mail_core::imap_client::ImapClient;
-use ferryx_mail_core::pop3_client::Pop3Client;
 use ferryx_mail_core::mailbox::{
     create_backend, MailProtocol, MailboxBackend, MailboxConfig, Pop3Backend, ServerEndpoint,
 };
-use ferryx_mail_core::tls::{is_loopback_host, normalize_fingerprint};
 use ferryx_mail_core::models::account::{
     Account, AccountResponse, CreateAccountRequest, Encryption,
 };
+use ferryx_mail_core::pop3_client::Pop3Client;
+use ferryx_mail_core::tls::{is_loopback_host, normalize_fingerprint};
 use rusqlite::Connection;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -652,12 +652,7 @@ pub fn store_graph_token(
              scopes = excluded.scopes,
              expires_at = excluded.expires_at,
              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
-        rusqlite::params![
-            account_id,
-            profile.resource,
-            profile.scopes,
-            expires_at
-        ],
+        rusqlite::params![account_id, profile.resource, profile.scopes, expires_at],
     )?;
     tx.commit()?;
     Ok(AccountResponse::from_account(&account))
@@ -713,8 +708,7 @@ pub fn resolve_graph_token_pooled(
         }
 
         let mut plan = prepare_oauth2_refresh(&conn, credential_key, &account)?;
-        plan.form
-            .push(("scope", profile.scopes.to_string()));
+        plan.form.push(("scope", profile.scopes.to_string()));
         (account, cached_token, cached_expires, plan)
     };
 
@@ -1399,7 +1393,10 @@ pub fn probe_imap_connection(params: &ProbeParams) -> Result<()> {
             &params.imap_encryption,
             &params.username,
             password,
-            params.tls_pin_sha256.as_deref().filter(|pin| !pin.is_empty()),
+            params
+                .tls_pin_sha256
+                .as_deref()
+                .filter(|pin| !pin.is_empty()),
         )?;
         let _ = client.quit();
     } else {
@@ -1411,7 +1408,10 @@ pub fn probe_imap_connection(params: &ProbeParams) -> Result<()> {
 
 fn probe_smtp_login(params: &ProbeParams, auth: &ImapAuth) -> Result<()> {
     let (Some(host), Some(port), Some(encryption)) = (
-        params.smtp_host.as_deref().filter(|host| !host.trim().is_empty()),
+        params
+            .smtp_host
+            .as_deref()
+            .filter(|host| !host.trim().is_empty()),
         params.smtp_port,
         params.smtp_encryption.as_ref(),
     ) else {
@@ -1428,7 +1428,10 @@ fn probe_smtp_login(params: &ProbeParams, auth: &ImapAuth) -> Result<()> {
         &params.username,
         secret,
         xoauth2,
-        params.tls_pin_sha256.as_deref().filter(|pin| !pin.is_empty()),
+        params
+            .tls_pin_sha256
+            .as_deref()
+            .filter(|pin| !pin.is_empty()),
     )?;
     Ok(())
 }
@@ -1472,7 +1475,10 @@ fn connect_probe(params: &ProbeParams, auth: &ImapAuth) -> Result<ImapClient> {
             &params.imap_encryption,
             &params.username,
             password,
-            params.tls_pin_sha256.as_deref().filter(|pin| !pin.is_empty()),
+            params
+                .tls_pin_sha256
+                .as_deref()
+                .filter(|pin| !pin.is_empty()),
         )?,
         ImapAuth::OAuth2 { access_token } => ImapClient::connect_oauth2(
             &params.imap_host,
@@ -2168,7 +2174,8 @@ mod tests {
             oauth2_expires_at: None,
             tls_pin_sha256: None,
         };
-        let created = create_account(&mut conn, &key, request).expect("create_account should succeed");
+        let created =
+            create_account(&mut conn, &key, request).expect("create_account should succeed");
         assert_eq!(created.email, "user@example.com");
         assert_eq!(created.username, "custom-login-id");
         let loaded = load_account(&conn, &created.id).expect("load_account should succeed");

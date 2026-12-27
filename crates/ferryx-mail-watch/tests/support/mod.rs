@@ -270,12 +270,20 @@ async fn serve_imap(server: &Server, stream: tokio::io::DuplexStream) -> io::Res
                 }
                 let accepted = server.state.lock().password == password;
                 if !accepted {
-                    write(&mut reader, &format!("{tag} NO [AUTHENTICATIONFAILED] no\r\n")).await?;
+                    write(
+                        &mut reader,
+                        &format!("{tag} NO [AUTHENTICATIONFAILED] no\r\n"),
+                    )
+                    .await?;
                     continue;
                 }
             }
             "CAPABILITY" => {
-                let idle = if server.state.lock().idle { " IDLE" } else { "" };
+                let idle = if server.state.lock().idle {
+                    " IDLE"
+                } else {
+                    ""
+                };
                 write(&mut reader, &format!("* CAPABILITY IMAP4rev1{idle}\r\n")).await?;
             }
             "EXAMINE" => {
@@ -408,7 +416,11 @@ impl Net for FakeNet {
         async move { Ok(Box::new(client) as BoxStream) }.boxed()
     }
 
-    fn tls<'a>(&'a self, stream: BoxStream, _host: &'a str) -> BoxFuture<'a, io::Result<BoxStream>> {
+    fn tls<'a>(
+        &'a self,
+        stream: BoxStream,
+        _host: &'a str,
+    ) -> BoxFuture<'a, io::Result<BoxStream>> {
         async move { Ok(stream) }.boxed()
     }
 }
@@ -621,7 +633,14 @@ impl Harness {
         version: u64,
         key_id: &str,
     ) -> Upload {
-        self.upload_from("device-1", "198.51.100.7", handle, credentials, version, key_id)
+        self.upload_from(
+            "device-1",
+            "198.51.100.7",
+            handle,
+            credentials,
+            version,
+            key_id,
+        )
     }
 
     /// An upload of a given phone and client address.

@@ -118,7 +118,9 @@ fn now_ms() -> u64 {
 }
 
 fn lock() -> MutexGuard<'static, ()> {
-    PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn pending_path(data_dir: &Path) -> PathBuf {
@@ -180,7 +182,11 @@ fn discard(data_dir: &Path) -> Result<()> {
 }
 
 /// Writes the pending attempt (replacing an earlier one) and returns the page to open.
-pub fn begin(data_dir: &Path, key: &[u8; 32], request: NativeSignIn<'_>) -> Result<StartOAuthResponse> {
+pub fn begin(
+    data_dir: &Path,
+    key: &[u8; 32],
+    request: NativeSignIn<'_>,
+) -> Result<StartOAuthResponse> {
     begin_at(data_dir, key, request, now_ms())
 }
 

@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    c_string, insert_scheduled, non_empty, refused, scheduler_delivery, send_later_status,
-    wake_at, SendLaterChange, SendLaterRequest, SendMode,
+    c_string, insert_scheduled, non_empty, refused, scheduler_delivery, send_later_status, wake_at,
+    SendLaterChange, SendLaterRequest, SendMode,
 };
 use crate::error::{MailFfiError, Result};
 use crate::ffi::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
@@ -282,7 +282,8 @@ fn mark_handing_off(
         })?;
     request.schedule_id = match (status.as_str(), handoff_id) {
         ("handing_off" | "handed_off", Some(current))
-            if handoff_host.as_deref() == Some(host) && (resume.is_empty() || resume == current) =>
+            if handoff_host.as_deref() == Some(host)
+                && (resume.is_empty() || resume == current) =>
         {
             current
         }

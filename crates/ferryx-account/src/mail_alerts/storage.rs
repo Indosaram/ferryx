@@ -573,7 +573,11 @@ pub fn set_watch_state(
 }
 
 pub(super) fn mailbox_not_found() -> ApiError {
-    ApiError::new(StatusCode::NOT_FOUND, "MAILBOX_NOT_FOUND", "mailbox not found")
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "MAILBOX_NOT_FOUND",
+        "mailbox not found",
+    )
 }
 
 fn mailbox_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailboxRecord> {
@@ -646,7 +650,12 @@ pub fn delete_mailbox(
                     deletion_id, mailbox_handle, watcher_capability_hash, created_at
                 ) VALUES (?1, ?2, ?3, ?4)
                 "#,
-                params![Uuid::new_v4().simple().to_string(), mailbox_handle, cap, now as i64],
+                params![
+                    Uuid::new_v4().simple().to_string(),
+                    mailbox_handle,
+                    cap,
+                    now as i64
+                ],
             )
             .map_err(sql_err("failed to record pending watcher deletion"))?;
         }
@@ -754,9 +763,7 @@ pub fn prune_expired_devices(dir: &Path, now: u64) -> Result<usize, ApiError> {
     })
 }
 
-pub fn list_pending_watcher_deletions(
-    dir: &Path,
-) -> Result<Vec<PendingWatcherDeletion>, ApiError> {
+pub fn list_pending_watcher_deletions(dir: &Path) -> Result<Vec<PendingWatcherDeletion>, ApiError> {
     lease_read(dir, |conn| {
         if !tables_ready(conn)? {
             return Err(unavailable());
@@ -835,17 +842,19 @@ pub fn decrypt_device_push_token_for_delivery(
             .map_err(sql_err("failed to query device push token"))?;
 
         let (plat_raw, enc, env_raw) = row.ok_or_else(|| {
-            ApiError::new(StatusCode::NOT_FOUND, "DEVICE_NOT_FOUND", "device not found")
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "DEVICE_NOT_FOUND",
+                "device not found",
+            )
         })?;
 
         let platform = PushPlatform::parse(&plat_raw)?;
         let apns_env = env_raw.as_deref().map(ApnsEnvironment::parse).transpose()?;
-        let pt_bytes = decrypt_push_token(token_key, &enc).map_err(|_| {
-            ApiError::internal("failed to decrypt stored push token")
-        })?;
-        let token = String::from_utf8(pt_bytes).map_err(|_| {
-            ApiError::internal("stored push token is not valid UTF-8")
-        })?;
+        let pt_bytes = decrypt_push_token(token_key, &enc)
+            .map_err(|_| ApiError::internal("failed to decrypt stored push token"))?;
+        let token = String::from_utf8(pt_bytes)
+            .map_err(|_| ApiError::internal("stored push token is not valid UTF-8"))?;
         Ok((platform, apns_env, token))
     })
 }

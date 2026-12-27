@@ -335,7 +335,10 @@ pub(super) async fn run(ctx: &crate::state::AppCtx, now: &str) -> Result<()> {
 pub(super) async fn send_confirmed(ctx: &crate::state::AppCtx, id: &str) -> Result<bool> {
     let _delivering = crate::sync::delivery_in_flight();
     let wanted = id.to_owned();
-    let claimed = db(ctx, move |conn| Ok(mark_live(claim_confirmed(conn, &wanted)?))).await?;
+    let claimed = db(ctx, move |conn| {
+        Ok(mark_live(claim_confirmed(conn, &wanted)?))
+    })
+    .await?;
     let Some(id) = claimed else { return Ok(false) };
     attempt(ctx, id, chrono::Utc::now()).await?;
     Ok(true)

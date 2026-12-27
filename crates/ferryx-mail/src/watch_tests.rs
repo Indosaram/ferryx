@@ -63,10 +63,16 @@ fn callback() -> Callback {
 
 #[test]
 fn a_gmail_watch_covers_the_inbox_and_reports_its_expiry() {
-    let (api, log) = provider(vec![(200, json!({ "historyId": "1", "expiration": "900000" }))]);
+    let (api, log) = provider(vec![(
+        200,
+        json!({ "historyId": "1", "expiration": "900000" }),
+    )]);
     assert_eq!(api.gmail_watch("t", "projects/p/topics/t"), Ok(900));
     let (method, path, body) = log.lock().unwrap().remove(0);
-    assert_eq!((method.as_str(), path.as_str()), ("POST", "/users/me/watch"));
+    assert_eq!(
+        (method.as_str(), path.as_str()),
+        ("POST", "/users/me/watch")
+    );
     assert_eq!(body["labelIds"], json!(["INBOX"]));
     assert_eq!(body["topicName"], "projects/p/topics/t");
 }
@@ -93,10 +99,22 @@ fn an_outlook_subscription_is_created_renewed_reauthorized_and_recreated() {
     };
     let early = current.expires_at - RENEW_WINDOW_SECS;
     assert_eq!(outlook_plan(None, Trigger::Routine, 0), Plan::Create);
-    assert_eq!(outlook_plan(Some(&current), Trigger::Routine, early), Plan::Keep);
-    assert_eq!(outlook_plan(Some(&current), Trigger::Routine, early + 1), Plan::Renew);
-    assert_eq!(outlook_plan(Some(&current), Trigger::Reauthorize, 0), Plan::Renew);
-    assert_eq!(outlook_plan(Some(&current), Trigger::Recreate, 0), Plan::Create);
+    assert_eq!(
+        outlook_plan(Some(&current), Trigger::Routine, early),
+        Plan::Keep
+    );
+    assert_eq!(
+        outlook_plan(Some(&current), Trigger::Routine, early + 1),
+        Plan::Renew
+    );
+    assert_eq!(
+        outlook_plan(Some(&current), Trigger::Reauthorize, 0),
+        Plan::Renew
+    );
+    assert_eq!(
+        outlook_plan(Some(&current), Trigger::Recreate, 0),
+        Plan::Create
+    );
 
     let (api, log) = provider(vec![
         (201, json!({ "id": "new" })),
@@ -106,7 +124,10 @@ fn an_outlook_subscription_is_created_renewed_reauthorized_and_recreated() {
     ]);
     let created = api.graph_create("t", &callback(), 0).expect("created");
     assert_eq!(created.id, "new");
-    assert_eq!(api.graph_renew("t", "new", 5).expect("renewed").expires_at, 5 + GRAPH_LIFETIME_SECS);
+    assert_eq!(
+        api.graph_renew("t", "new", 5).expect("renewed").expires_at,
+        5 + GRAPH_LIFETIME_SECS
+    );
     assert_eq!(api.graph_renew("t", "new", 5), Err(WatchError::NotFound));
     assert_eq!(api.graph_delete("t", "new"), Ok(()));
     let log = log.lock().unwrap();
@@ -114,22 +135,37 @@ fn an_outlook_subscription_is_created_renewed_reauthorized_and_recreated() {
     assert_eq!(log[0].2["resource"], INBOX);
     assert_eq!(log[0].2["clientState"], "secret");
     assert!(log[0].2.get("includeResourceData").is_none());
-    assert_eq!((log[1].0.as_str(), log[1].1.as_str()), ("PATCH", "/subscriptions/new"));
+    assert_eq!(
+        (log[1].0.as_str(), log[1].1.as_str()),
+        ("PATCH", "/subscriptions/new")
+    );
 }
 
 #[test]
 fn a_duplicate_is_replaced_only_when_it_is_this_callback() {
     let (api, _) = provider(vec![
         (409, json!({})),
-        (200, json!({ "value": [{ "id": "other", "notificationUrl": "https://relay.test/x" }] })),
+        (
+            200,
+            json!({ "value": [{ "id": "other", "notificationUrl": "https://relay.test/x" }] }),
+        ),
     ]);
-    assert_eq!(api.graph_create("t", &callback(), 0), Err(WatchError::Duplicate));
+    assert_eq!(
+        api.graph_create("t", &callback(), 0),
+        Err(WatchError::Duplicate)
+    );
     let (api, log) = provider(vec![
         (409, json!({})),
-        (200, json!({ "value": [{ "id": "left", "notificationUrl": callback().notification_url }] })),
+        (
+            200,
+            json!({ "value": [{ "id": "left", "notificationUrl": callback().notification_url }] }),
+        ),
         (204, json!({})),
         (201, json!({ "id": "new" })),
     ]);
-    assert_eq!(api.graph_create("t", &callback(), 0).expect("created").id, "new");
+    assert_eq!(
+        api.graph_create("t", &callback(), 0).expect("created").id,
+        "new"
+    );
     assert_eq!(log.lock().unwrap()[2].1, "/subscriptions/left");
 }

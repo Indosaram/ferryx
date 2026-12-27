@@ -189,13 +189,14 @@ pub async fn verify_google_id_token(
     validation.validate_aud = false;
     validation.set_issuer(&["https://accounts.google.com", "accounts.google.com"]);
 
-    let token_data = decode::<GoogleIdClaims>(id_token, &decoding_key, &validation).map_err(|_| {
-        ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "INVALID_GOOGLE_TOKEN",
-            "Google ID token signature or issuer check failed",
-        )
-    })?;
+    let token_data =
+        decode::<GoogleIdClaims>(id_token, &decoding_key, &validation).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_GOOGLE_TOKEN",
+                "Google ID token signature or issuer check failed",
+            )
+        })?;
 
     let claims = token_data.claims;
     if claims.exp <= now {

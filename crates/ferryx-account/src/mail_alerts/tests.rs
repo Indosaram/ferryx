@@ -138,7 +138,10 @@ impl Fixture {
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     async fn call(
@@ -163,12 +166,7 @@ impl Fixture {
         .await
     }
 
-    async fn register(
-        &self,
-        sk: &SigningKey,
-        token: &str,
-        apns_env: &str,
-    ) -> (StatusCode, Value) {
+    async fn register(&self, sk: &SigningKey, token: &str, apns_env: &str) -> (StatusCode, Value) {
         let body = json!({
             "publicKey": URL_SAFE_NO_PAD.encode(sk.verifying_key().to_bytes()),
             "pushPlatform": "apns",
@@ -206,7 +204,9 @@ impl Fixture {
     }
 
     fn pending_deletions(&self) -> usize {
-        list_pending_watcher_deletions(self.dir.path()).unwrap().len()
+        list_pending_watcher_deletions(self.dir.path())
+            .unwrap()
+            .len()
     }
 
     fn token_of(&self, device_id: &str) -> Option<String> {
@@ -268,7 +268,10 @@ async fn challenge_routes_by_apns_environment_and_binds_key_and_nonce() {
     let fx = fixture();
     let (first, second) = (key(1), key(2));
 
-    assert_eq!(fx.register(&first, TOKEN, "sandbox").await.0, StatusCode::OK);
+    assert_eq!(
+        fx.register(&first, TOKEN, "sandbox").await.0,
+        StatusCode::OK
+    );
     let sandbox = fx.last_challenge();
     assert_eq!(sandbox.1, Some(ApnsEnvironment::Sandbox));
     let (status, body) = fx.mailbox(&first, watched_imap()).await;
@@ -344,7 +347,10 @@ async fn a_known_token_replaces_the_old_identity_only_after_confirmation() {
     let fx = fixture();
     let (old, new) = (key(4), key(5));
     let old_id = fx.device(&old, TOKEN).await;
-    assert_eq!(fx.mailbox(&old, watched_imap()).await.0, StatusCode::CREATED);
+    assert_eq!(
+        fx.mailbox(&old, watched_imap()).await.0,
+        StatusCode::CREATED
+    );
 
     assert_eq!(
         fx.register(&new, TOKEN, "production").await.0,
@@ -442,8 +448,14 @@ async fn mailbox_and_device_deletion_leave_pending_watcher_deletions() {
     assert_eq!(answer["mailboxes"][1]["watchStateNum"], 0);
 
     let path = format!("/mailboxes/{handle}");
-    assert_eq!(fx.call(&sk, "DELETE", &path, "").await.0, StatusCode::ACCEPTED);
-    assert_eq!(fx.call(&sk, "DELETE", &path, "").await.0, StatusCode::ACCEPTED);
+    assert_eq!(
+        fx.call(&sk, "DELETE", &path, "").await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        fx.call(&sk, "DELETE", &path, "").await.0,
+        StatusCode::ACCEPTED
+    );
     assert_eq!(fx.pending_deletions(), 1);
     assert_eq!(
         fx.call(&sk, "DELETE", "/device", "").await.0,
@@ -459,7 +471,11 @@ async fn the_phone_chooses_an_opaque_collapse_id() {
     let id = fx.device(&sk, TOKEN).await;
     let (status, _) = fx.mailbox(&sk, json!({ "provider": "imap" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    for bad in ["short", "fixture.person@gmail.com-000000000000", &"a".repeat(65)] {
+    for bad in [
+        "short",
+        "fixture.person@gmail.com-000000000000",
+        &"a".repeat(65),
+    ] {
         let (status, body) = fx
             .mailbox(&sk, json!({ "provider": "imap", "collapseId": bad }))
             .await;
@@ -694,8 +710,7 @@ fn push_token_encryption_roundtrip_and_gmail_normalization() {
 
 #[test]
 fn shared_signed_request_vector_matches() {
-    let parsed: Value =
-        serde_json::from_str(include_str!("signed_request_vectors.json")).unwrap();
+    let parsed: Value = serde_json::from_str(include_str!("signed_request_vectors.json")).unwrap();
     let vector = &parsed["vectors"][0];
     let computed = canonical_signing_string(
         vector["method"].as_str().unwrap(),
@@ -710,8 +725,7 @@ fn shared_signed_request_vector_matches() {
 /// The signatures are the phone's (`mobile/src-tauri/src/mail/alerts`); Ed25519 is deterministic.
 #[test]
 fn signatures_of_the_phone_vectors_verify() {
-    let parsed: Value =
-        serde_json::from_str(include_str!("signed_request_vectors.json")).unwrap();
+    let parsed: Value = serde_json::from_str(include_str!("signed_request_vectors.json")).unwrap();
     let public_key = parsed["signingKey"]["publicKey"].as_str().unwrap();
     for vector in parsed["vectors"].as_array().unwrap() {
         let text = |name: &str| vector[name].as_str().unwrap();

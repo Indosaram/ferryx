@@ -8,14 +8,16 @@ const UNTRUSTED_CERTIFICATE: &str =
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn client_config() -> Result<rustls::ClientConfig, AppError> {
     use rustls_platform_verifier::BuilderVerifierExt;
-    Ok(rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| AppError::Network(format!("Failed to configure TLS versions: {e}")))?
-    .with_platform_verifier()
-    .map_err(|e| AppError::Network(format!("Failed to initialize platform TLS verifier: {e}")))?
-    .with_no_client_auth())
+    Ok(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AppError::Network(format!("Failed to configure TLS versions: {e}")))?
+        .with_platform_verifier()
+        .map_err(|e| AppError::Network(format!("Failed to initialize platform TLS verifier: {e}")))?
+        .with_no_client_auth(),
+    )
 }
 
 /// Build an IMAP `RustlsConnector` using the platform verifier on iOS/Android
@@ -28,9 +30,8 @@ pub fn imap_connector() -> Result<rustls_connector::RustlsConnector, AppError> {
 
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
-        rustls_connector::RustlsConnector::new_with_native_certs().map_err(|e| {
-            AppError::Network(format!("Failed to load system TLS certificates: {e}"))
-        })
+        rustls_connector::RustlsConnector::new_with_native_certs()
+            .map_err(|e| AppError::Network(format!("Failed to load system TLS certificates: {e}")))
     }
 }
 
@@ -402,7 +403,12 @@ mod tests {
 
     #[test]
     fn a_server_elsewhere_can_never_use_a_pin() {
-        for host in ["mail.example.com", "192.168.0.10", "8.8.8.8", "localhost.example.com"] {
+        for host in [
+            "mail.example.com",
+            "192.168.0.10",
+            "8.8.8.8",
+            "localhost.example.com",
+        ] {
             assert!(!super::is_loopback_host(host), "{host}");
             let result = ImapClient::connect_pinned(
                 host,

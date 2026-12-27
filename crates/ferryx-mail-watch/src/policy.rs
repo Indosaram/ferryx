@@ -173,7 +173,10 @@ mod tests {
         let pop = |ids: &[&str]| Position::Pop3 {
             seen: ids.iter().map(|s| s.to_string()).collect(),
         };
-        assert_eq!(compare(Some(&pop(&["a", "b"])), &pop(&["a"])), Change::Moved);
+        assert_eq!(
+            compare(Some(&pop(&["a", "b"])), &pop(&["a"])),
+            Change::Moved
+        );
         assert_eq!(compare(Some(&pop(&["a"])), &pop(&["b"])), Change::Arrived);
     }
 }

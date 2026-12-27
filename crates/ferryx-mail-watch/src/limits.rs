@@ -16,12 +16,30 @@ pub struct Limit {
     pub window_secs: u64,
 }
 
-pub const REGISTRATIONS_PER_DEVICE: Limit = Limit { max: 30, window_secs: HOUR };
-pub const REGISTRATIONS_PER_IP: Limit = Limit { max: 100, window_secs: HOUR };
-pub const REGISTRATIONS_PER_ACCOUNT: Limit = Limit { max: 10, window_secs: HOUR };
-pub const FAILURES_PER_DEVICE: Limit = Limit { max: 5, window_secs: HOUR };
-pub const FAILURES_PER_IP: Limit = Limit { max: 20, window_secs: HOUR };
-pub const FAILURES_PER_ACCOUNT: Limit = Limit { max: 3, window_secs: HOUR };
+pub const REGISTRATIONS_PER_DEVICE: Limit = Limit {
+    max: 30,
+    window_secs: HOUR,
+};
+pub const REGISTRATIONS_PER_IP: Limit = Limit {
+    max: 100,
+    window_secs: HOUR,
+};
+pub const REGISTRATIONS_PER_ACCOUNT: Limit = Limit {
+    max: 10,
+    window_secs: HOUR,
+};
+pub const FAILURES_PER_DEVICE: Limit = Limit {
+    max: 5,
+    window_secs: HOUR,
+};
+pub const FAILURES_PER_IP: Limit = Limit {
+    max: 20,
+    window_secs: HOUR,
+};
+pub const FAILURES_PER_ACCOUNT: Limit = Limit {
+    max: 3,
+    window_secs: HOUR,
+};
 
 #[derive(Default)]
 pub struct Limits(Mutex<HashMap<String, Vec<u64>>>);

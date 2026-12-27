@@ -10,11 +10,10 @@ use std::path::PathBuf;
 use super::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
 use super::{c_string, non_empty};
 use crate::account::{resolve_account_auth, ImapAuth};
-use ferryx_mail_core::mailbox::{
-    MailProtocol, MailboxConfig, MessageFlag, MessageRef, OutgoingMessage,
-    ServerEndpoint,
-};
 use crate::error::{MailFfiError, Result};
+use ferryx_mail_core::mailbox::{
+    MailProtocol, MailboxConfig, MessageFlag, MessageRef, OutgoingMessage, ServerEndpoint,
+};
 
 fn attachment_cache_dir(ctx: &crate::state::AppCtx) -> Result<PathBuf> {
     let mail_root = ctx.db_path.parent().ok_or_else(|| {
@@ -211,39 +210,41 @@ pub(crate) async fn send_smtp_message(
     let account_id = creds.account_id.clone();
     // iTIP replies are protocol traffic, not correspondence: they are not filed.
     let file_in_sent = calendar_alternative.is_none();
-    let message = tokio::task::spawn_blocking(move || -> std::result::Result<_, ferryx_mail_core::error::AppError> {
-        crate::account::open_backend(MailboxConfig {
-            protocol: creds.protocol,
-            username: creds.username,
-            auth: creds.auth,
-            tls_pin_sha256: creds.tls_pin_sha256,
-            incoming: None,
-            outgoing: Some(ServerEndpoint {
-                host: creds.smtp_host,
-                port: creds.smtp_port,
-                encryption: creds.smtp_encryption,
-            }),
-        })
-        .map_err(|error| match error {
-            MailFfiError::Core(error) => error,
-            other => ferryx_mail_core::error::AppError::Internal(other.to_string()),
-        })?
-        .send(&OutgoingMessage {
-            use_xoauth2,
-            from: &from,
-            to: &to,
-            cc: &cc,
-            bcc: &bcc,
-            subject: &subject,
-            body_text: body_text.as_deref(),
-            body_html: body_html.as_deref(),
-            in_reply_to: in_reply_to.as_deref(),
-            references: references.as_deref(),
-            read_receipt_to: read_receipt_to.as_deref(),
-            attachments: &attachments,
-            calendar_alternative: calendar_alternative.as_ref(),
-        })
-    })
+    let message = tokio::task::spawn_blocking(
+        move || -> std::result::Result<_, ferryx_mail_core::error::AppError> {
+            crate::account::open_backend(MailboxConfig {
+                protocol: creds.protocol,
+                username: creds.username,
+                auth: creds.auth,
+                tls_pin_sha256: creds.tls_pin_sha256,
+                incoming: None,
+                outgoing: Some(ServerEndpoint {
+                    host: creds.smtp_host,
+                    port: creds.smtp_port,
+                    encryption: creds.smtp_encryption,
+                }),
+            })
+            .map_err(|error| match error {
+                MailFfiError::Core(error) => error,
+                other => ferryx_mail_core::error::AppError::Internal(other.to_string()),
+            })?
+            .send(&OutgoingMessage {
+                use_xoauth2,
+                from: &from,
+                to: &to,
+                cc: &cc,
+                bcc: &bcc,
+                subject: &subject,
+                body_text: body_text.as_deref(),
+                body_html: body_html.as_deref(),
+                in_reply_to: in_reply_to.as_deref(),
+                references: references.as_deref(),
+                read_receipt_to: read_receipt_to.as_deref(),
+                attachments: &attachments,
+                calendar_alternative: calendar_alternative.as_ref(),
+            })
+        },
+    )
     .await
     .map_err(|e| MailFfiError::Internal(e.to_string()))?
     .map_err(MailFfiError::Core)?;
@@ -1303,9 +1304,7 @@ pub(crate) async fn flush_outbox_for_account(
                 Ok(()) => {
                     let _ = with_db_blocking(ctx, {
                         let id = id.clone();
-                        move |conn| {
-                            mark_outbox_sent(conn, &id)
-                        }
+                        move |conn| mark_outbox_sent(conn, &id)
                     })
                     .await;
                     account_sent += 1;

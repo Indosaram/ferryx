@@ -57,7 +57,10 @@ async fn naver_backs_off_recovers_and_stops_after_a_day() {
     for _ in 0..4 {
         attempts.push(h.server.connected().await);
     }
-    let gaps: Vec<u64> = attempts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+    let gaps: Vec<u64> = attempts
+        .windows(2)
+        .map(|w| (w[1] - w[0]).as_secs())
+        .collect();
     // The kept connection failed first, ten minutes before the first new one.
     assert_eq!(gaps, [1200, 1800, 1800, 1800]);
     h.server.refuse(false);
@@ -201,7 +204,8 @@ async fn only_public_addresses_and_mail_ports_are_reached() {
     {
         h.net.answer("mail.example.com", &addresses);
         assert_eq!(
-            h.register("m1", imap("mail.example.com"), version as u64 + 1).await,
+            h.register("m1", imap("mail.example.com"), version as u64 + 1)
+                .await,
             Err(Reject::Address)
         );
     }
@@ -261,12 +265,20 @@ async fn wrong_binding_rotation_and_replay() {
     stolen.device_id = "other".into();
     assert_eq!(h.engine.register(stolen).await, Err(Reject::BadEnvelope));
     assert_eq!(
-        h.engine.register(h.upload("m1", creds(), 1, "retired")).await,
+        h.engine
+            .register(h.upload("m1", creds(), 1, "retired"))
+            .await,
         Err(Reject::UnknownKey)
     );
     // Old and new transport keys both work during a rotation.
-    assert_eq!(h.engine.register(h.upload("m1", creds(), 1, "k1")).await, Ok(()));
-    assert_eq!(h.engine.register(h.upload("m1", creds(), 2, "k2")).await, Ok(()));
+    assert_eq!(
+        h.engine.register(h.upload("m1", creds(), 1, "k1")).await,
+        Ok(())
+    );
+    assert_eq!(
+        h.engine.register(h.upload("m1", creds(), 2, "k2")).await,
+        Ok(())
+    );
     h.relay.delete(Deletion {
         deletion_id: "d1".into(),
         mailbox_handle: "m1".into(),

@@ -77,9 +77,7 @@ impl HttpRelay {
         if loopback {
             client = client.no_proxy();
         }
-        let client = client
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = client.build().map_err(|e| e.to_string())?;
         Ok(Self {
             client,
             origin: origin.trim_end_matches('/').to_string(),
@@ -119,7 +117,11 @@ impl Relay for HttpRelay {
     fn signal<'a>(&'a self, mailbox_handle: &'a str) -> BoxFuture<'a, SignalOutcome> {
         async move {
             let body = serde_json::json!({ "mailboxHandle": mailbox_handle });
-            match self.post("/signal", body).await.map(|r| r.status().as_u16()) {
+            match self
+                .post("/signal", body)
+                .await
+                .map(|r| r.status().as_u16())
+            {
                 Ok(200) => SignalOutcome::Accepted,
                 Ok(410) => SignalOutcome::Gone,
                 _ => SignalOutcome::Retry,

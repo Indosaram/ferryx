@@ -69,7 +69,14 @@ fn the_key_is_created_once() {
 fn a_stale_version_conflicts_and_writes_nothing() {
     let mut conn = store();
     create(&mut conn, "k").unwrap();
-    write(&mut conn, "k", &[("a", 0, b"one", false)], 10, Quota::default()).unwrap();
+    write(
+        &mut conn,
+        "k",
+        &[("a", 0, b"one", false)],
+        10,
+        Quota::default(),
+    )
+    .unwrap();
     let refused = write(
         &mut conn,
         "k",
@@ -82,7 +89,13 @@ fn a_stale_version_conflicts_and_writes_nothing() {
     let feed = changes(&conn, "u", 0, 10).unwrap();
     assert_eq!(feed.changes.len(), 1);
     assert_eq!(feed.changes[0].version, 1);
-    let other_key = write(&mut conn, "x", &[("c", 0, b"c", false)], 12, Quota::default());
+    let other_key = write(
+        &mut conn,
+        "x",
+        &[("c", 0, b"c", false)],
+        12,
+        Quota::default(),
+    );
     assert_eq!(other_key.unwrap_err().code, "MAIL_SYNC_KEY_MISMATCH");
 }
 
@@ -107,11 +120,32 @@ fn the_quota_refuses_growth_but_not_replacement() {
 fn tombstones_are_kept_ninety_days() {
     let mut conn = store();
     create(&mut conn, "k").unwrap();
-    write(&mut conn, "k", &[("gone", 0, b"t", true)], 1_000, Quota::default()).unwrap();
+    write(
+        &mut conn,
+        "k",
+        &[("gone", 0, b"t", true)],
+        1_000,
+        Quota::default(),
+    )
+    .unwrap();
     let just_before = 1_000 + MAIL_SYNC_TOMBSTONE_SECS - 1;
-    write(&mut conn, "k", &[("a", 0, b"a", false)], just_before, Quota::default()).unwrap();
+    write(
+        &mut conn,
+        "k",
+        &[("a", 0, b"a", false)],
+        just_before,
+        Quota::default(),
+    )
+    .unwrap();
     assert_eq!(changes(&conn, "u", 0, 10).unwrap().changes.len(), 2);
-    write(&mut conn, "k", &[("b", 0, b"b", false)], just_before + 1, Quota::default()).unwrap();
+    write(
+        &mut conn,
+        "k",
+        &[("b", 0, b"b", false)],
+        just_before + 1,
+        Quota::default(),
+    )
+    .unwrap();
     let ids: Vec<String> = changes(&conn, "u", 0, 10)
         .unwrap()
         .changes
@@ -125,7 +159,14 @@ fn tombstones_are_kept_ninety_days() {
 fn browser_sync_reset_leaves_mail_sync_alone() {
     let mut conn = store();
     create(&mut conn, "k").unwrap();
-    write(&mut conn, "k", &[("a", 0, b"a", false)], 1, Quota::default()).unwrap();
+    write(
+        &mut conn,
+        "k",
+        &[("a", 0, b"a", false)],
+        1,
+        Quota::default(),
+    )
+    .unwrap();
     with_tx(&mut conn, |tx| crate::browser_sync::delete_all(tx, "u")).unwrap();
     let meta = read_meta(&conn, "u", Quota::default()).unwrap();
     assert_eq!((meta.key_id.as_deref(), meta.record_count), (Some("k"), 1));
@@ -135,12 +176,21 @@ fn browser_sync_reset_leaves_mail_sync_alone() {
 fn deleting_the_account_removes_its_mail_records() {
     let mut conn = store();
     create(&mut conn, "k").unwrap();
-    write(&mut conn, "k", &[("a", 0, b"a", false)], 1, Quota::default()).unwrap();
+    write(
+        &mut conn,
+        "k",
+        &[("a", 0, b"a", false)],
+        1,
+        Quota::default(),
+    )
+    .unwrap();
     conn.execute("DELETE FROM users WHERE user_id = 'u'", [])
         .unwrap();
     for table in ["mail_sync_accounts", "mail_sync_records"] {
         let left: u64 = conn
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(left, 0, "{table}");
     }

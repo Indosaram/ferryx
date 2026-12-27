@@ -378,7 +378,11 @@ Content-Disposition: attachment; filename=a.txt\r\n\r\ndata\r\n--b--\r\n";
         assert_eq!(envelope.message_id, "<1@example.com>");
         assert_eq!(envelope.attachments[0].filename.as_deref(), Some("a.txt"));
         assert_eq!(
-            body(MAIL.as_bytes()).unwrap().body_text.as_deref().map(str::trim),
+            body(MAIL.as_bytes())
+                .unwrap()
+                .body_text
+                .as_deref()
+                .map(str::trim),
             Some("hello")
         );
         assert_eq!(attachment(MAIL.as_bytes(), "1").unwrap(), b"data");

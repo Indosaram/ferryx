@@ -116,9 +116,10 @@ async fn select(
         })?;
     let dir = hosts.account.data_dir.clone();
     let number =
-        blocking(move || register_host_watcher(&dir, &signed, &handle, &hash, now))
-            .await?;
-    Ok(Json(json!({ "watchState": "active", "watchStateNum": number })))
+        blocking(move || register_host_watcher(&dir, &signed, &handle, &hash, now)).await?;
+    Ok(Json(
+        json!({ "watchState": "active", "watchStateNum": number }),
+    ))
 }
 
 async fn revoke(
@@ -161,8 +162,7 @@ async fn seen(
     // handle cannot block it.
     limiter.check_device(&format!("host:{handle}"))?;
     let (dir, watched) = (hosts.account.data_dir.clone(), handle.to_string());
-    let restored =
-        blocking(move || host_seen(&dir, &watched, &hash, now_secs())).await?;
+    let restored = blocking(move || host_seen(&dir, &watched, &hash, now_secs())).await?;
     if let (Some(number), Some(phones)) = (restored, &hosts.phones) {
         announce_host(phones, handle.to_string(), false, number).await;
     }

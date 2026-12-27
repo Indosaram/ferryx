@@ -36,10 +36,7 @@ pub struct ExpiringSubscription {
 }
 
 /// Subscriptions under 24 hours from their end whose current expiry was not announced yet.
-pub fn expiring_subscriptions(
-    dir: &Path,
-    now: u64,
-) -> Result<Vec<ExpiringSubscription>, ApiError> {
+pub fn expiring_subscriptions(dir: &Path, now: u64) -> Result<Vec<ExpiringSubscription>, ApiError> {
     let horizon = now.saturating_add(EXPIRY_NOTICE_SECS) as i64;
     lease_read(dir, |conn| {
         if !tables_ready(conn)? {
@@ -66,10 +63,7 @@ pub fn expiring_subscriptions(
 }
 
 /// Records that the notice for these expiries reached the push provider.
-pub fn mark_expiry_notified(
-    dir: &Path,
-    notified: &[ExpiringSubscription],
-) -> Result<(), ApiError> {
+pub fn mark_expiry_notified(dir: &Path, notified: &[ExpiringSubscription]) -> Result<(), ApiError> {
     lease_transaction(dir, |tx| {
         for subscription in notified {
             tx.execute(

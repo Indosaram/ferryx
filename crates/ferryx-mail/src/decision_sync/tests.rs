@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ferryx_account::service::{router, AccountState};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use ferryx_account::service::{router, AccountState};
 use ferryx_account::store::{random_token, token_hash, SessionRecord, UserRecord};
 use ferryx_mail_proto::sync::{MailSyncBatch, MailSyncWrite, MAIL_SYNC_KEY_HEADER};
 use rusqlite::params;
@@ -72,7 +72,9 @@ async fn service_with(rival: Rival) -> Service {
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let writes = request.method() == axum::http::Method::POST
                 && request.uri().path().ends_with("/mail-sync/records");
-            let queued = writes.then(|| rival.lock().expect("rival").take()).flatten();
+            let queued = writes
+                .then(|| rival.lock().expect("rival").take())
+                .flatten();
             let (records, bearer) = (records.clone(), bearer.clone());
             async move {
                 if let Some((key_id, batch)) = queued {
@@ -166,8 +168,7 @@ fn a_recovery_code_gives_back_the_key_and_refuses_a_typo() {
     let mut typo = code.clone();
     let last = typo.pop().expect("symbol");
     typo.push(if last == '0' { '8' } else { '0' });
-    assert!(MailSyncKey::from_recovery_code(&typo)
-        .is_none_or(|other| other.bytes() != key.bytes()));
+    assert!(MailSyncKey::from_recovery_code(&typo).is_none_or(|other| other.bytes() != key.bytes()));
     assert!(MailSyncKey::from_recovery_code("not a code").is_none());
 }
 
@@ -194,11 +195,19 @@ async fn a_snooze_and_a_signature_change_appear_on_the_other_device() {
     sync(&second).await.expect("received");
     with(&second, |conn| {
         let snoozed: Option<String> = conn
-            .query_row("SELECT snoozed_until FROM emails WHERE id = 'em1'", [], |row| row.get(0))
+            .query_row(
+                "SELECT snoozed_until FROM emails WHERE id = 'em1'",
+                [],
+                |row| row.get(0),
+            )
             .expect("email");
         assert_eq!(snoozed.as_deref(), Some(until.as_str()));
         let text: String = conn
-            .query_row("SELECT body_text FROM signatures WHERE id = 's1'", [], |row| row.get(0))
+            .query_row(
+                "SELECT body_text FROM signatures WHERE id = 's1'",
+                [],
+                |row| row.get(0),
+            )
             .expect("signature");
         assert_eq!(text, "Kind regards");
     });
@@ -238,18 +247,30 @@ async fn only_one_of_two_devices_creates_the_key_and_a_wrong_code_changes_neithe
     create(&first).await.expect("first");
     let lost = create(&second).await.expect_err("second");
     assert_eq!(lost.code, KEY_EXISTS);
-    assert_eq!(status(&second).await.expect("status").state, State::NeedsKey);
+    assert_eq!(
+        status(&second).await.expect("status").state,
+        State::NeedsKey
+    );
 
     let wrong = MailSyncKey::generate().recovery_code();
-    assert_eq!(join(&second, &wrong).await.expect_err("wrong").code, WRONG_KEY);
+    assert_eq!(
+        join(&second, &wrong).await.expect_err("wrong").code,
+        WRONG_KEY
+    );
     assert_eq!(
         join(&second, "nonsense").await.expect_err("typo").code,
         BAD_RECOVERY_CODE
     );
-    assert_eq!(status(&second).await.expect("status").state, State::NeedsKey);
+    assert_eq!(
+        status(&second).await.expect("status").state,
+        State::NeedsKey
+    );
     assert_eq!(status(&first).await.expect("status").state, State::On);
     assert_eq!(template_body(&first, "mine"), None);
-    assert_eq!(template_body(&second, "mine").as_deref(), Some("second only"));
+    assert_eq!(
+        template_body(&second, "mine").as_deref(),
+        Some("second only")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -260,7 +281,10 @@ async fn a_lost_key_is_replaced_by_a_reset_that_keeps_local_decisions() {
     sync(&second).await.expect("sent");
     assert_eq!(reset(&first).await.expect("reset").state, State::NotSetUp);
     assert_eq!(sync(&second).await.expect_err("old key").code, KEY_CHANGED);
-    assert_eq!(template_body(&second, "kept").as_deref(), Some("still here"));
+    assert_eq!(
+        template_body(&second, "kept").as_deref(),
+        Some("still here")
+    );
     assert_eq!(create(&second).await.expect("new key").state, State::On);
 }
 
@@ -307,7 +331,10 @@ async fn a_write_refused_as_stale_is_pulled_merged_and_sent_again() {
     save_template(&first, "t1", "mine");
     changed_at(&first, 2_000_000_000_001);
     sync(&first).await.expect("retried");
-    assert!(rival.lock().expect("rival").is_none(), "the write was never contested");
+    assert!(
+        rival.lock().expect("rival").is_none(),
+        "the write was never contested"
+    );
     sync(&second).await.expect("received");
     assert_eq!(template_body(&first, "t1").as_deref(), Some("mine"));
     assert_eq!(template_body(&second, "t1").as_deref(), Some("mine"));
@@ -319,7 +346,10 @@ async fn a_record_too_large_to_sync_does_not_hold_back_the_others() {
     let (first, second) = pair(&service).await;
     save_template(&first, "huge", &"x".repeat(70 * 1024));
     save_template(&first, "small", "fits");
-    assert_eq!(sync(&first).await.expect_err("too large").code, RECORD_TOO_LARGE);
+    assert_eq!(
+        sync(&first).await.expect_err("too large").code,
+        RECORD_TOO_LARGE
+    );
     sync(&second).await.expect("received");
     assert_eq!(template_body(&second, "small").as_deref(), Some("fits"));
     assert_eq!(template_body(&second, "huge"), None);
@@ -371,9 +401,9 @@ async fn the_server_database_holds_no_template_sender_or_subject() {
         code.as_str(),
     ] {
         assert!(
-            stored
-                .iter()
-                .all(|bytes| !bytes.windows(secret.len()).any(|at| at == secret.as_bytes())),
+            stored.iter().all(|bytes| !bytes
+                .windows(secret.len())
+                .any(|at| at == secret.as_bytes())),
             "the server stored {secret}"
         );
     }

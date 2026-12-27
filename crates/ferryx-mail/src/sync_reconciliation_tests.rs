@@ -18,7 +18,11 @@ fn fixture() -> (crate::state::AppCtx, FolderSyncTarget) {
 }
 
 fn uids(selection: &Selection) -> Vec<u32> {
-    selection.messages.iter().map(|message| message.uid).collect()
+    selection
+        .messages
+        .iter()
+        .map(|message| message.uid)
+        .collect()
 }
 
 #[test]

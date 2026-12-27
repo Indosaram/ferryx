@@ -44,8 +44,7 @@ chrono = "0.4"
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
-# The mail alert registry client (src/mail/alerts): the installation's signing key and requests.
-ed25519-dalek = "2.1"
+# The mail alert registry client (src/mail/alerts).
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

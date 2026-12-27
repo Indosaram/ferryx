@@ -101,16 +101,16 @@ fn is_remote_forbidden_method(method: &str) -> bool {
     // Decision sync holds this machine's account session and hands out its key.
     method.starts_with("MailSync")
         || matches!(
-        method,
-        "MailImportLegacy"
-            | "ImportLegacy"
-            | "ImportLegacyMail"
-            | "OpenAttachment"
-            | "SaveAttachment"
-            | "GetDownloadDir"
-            | "PickAttachmentFile"
-            | "MailOpenAttachment"
-            | "MailSaveAttachment"
+            method,
+            "MailImportLegacy"
+                | "ImportLegacy"
+                | "ImportLegacyMail"
+                | "OpenAttachment"
+                | "SaveAttachment"
+                | "GetDownloadDir"
+                | "PickAttachmentFile"
+                | "MailOpenAttachment"
+                | "MailSaveAttachment"
         )
 }
 

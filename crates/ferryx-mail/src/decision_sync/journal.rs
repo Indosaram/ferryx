@@ -64,7 +64,13 @@ fn time(stamp: Stamp, column: &str) -> String {
 
 const MESSAGE_KEY: &str = "COALESCE(NULLIF(e.message_id, ''), e.remote_id)";
 
-fn message_column(conn: &Connection, kind: &str, column: &str, email_id: &str, stamp: Stamp) -> Result<()> {
+fn message_column(
+    conn: &Connection,
+    kind: &str,
+    column: &str,
+    email_id: &str,
+    stamp: Stamp,
+) -> Result<()> {
     // A snooze has no time of its own; an existing one yields to any change made elsewhere.
     let at = time(stamp, "NULL");
     record(
@@ -192,8 +198,9 @@ pub fn other_defaults(
     account_id: Option<&str>,
     keep: &str,
 ) -> Result<Vec<String>> {
-    let mut statement = conn
-        .prepare("SELECT id FROM signatures WHERE account_id IS ?1 AND is_default != 0 AND id != ?2")?;
+    let mut statement = conn.prepare(
+        "SELECT id FROM signatures WHERE account_id IS ?1 AND is_default != 0 AND id != ?2",
+    )?;
     let ids = statement
         .query_map(params![account_id, keep], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;

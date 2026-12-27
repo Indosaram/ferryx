@@ -770,9 +770,11 @@ fn due_time(f: &Fixture, id: &str) -> String {
         .pool
         .get()
         .unwrap()
-        .query_row("SELECT scheduled_at FROM send_later WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT scheduled_at FROM send_later WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
         .unwrap()
 }
 
@@ -821,7 +823,10 @@ fn a_failed_explicit_send_keeps_the_due_time_so_the_user_is_asked_again() {
     assert!(claim_confirmed(&conn, "ask").unwrap().is_some());
     record(&conn, "ask", &Outcome::Retry("offline".into()), clock()).unwrap();
     drop(conn);
-    assert_eq!(f.state("ask"), ("pending".into(), 1, Some("offline".into())));
+    assert_eq!(
+        f.state("ask"),
+        ("pending".into(), 1, Some("offline".into()))
+    );
     assert_eq!(due_time(&f, "ask"), "2026-09-05T11:00:00Z");
 }
 
@@ -833,10 +838,18 @@ fn reschedule_and_cancel_only_touch_a_row_that_has_not_been_claimed() {
     set_confirm(&f, "ask");
     let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let conn = f.ctx().pool.get().unwrap();
-    assert!(reschedule_scheduled_send(&conn, "ask", &later).unwrap().changed);
+    assert!(
+        reschedule_scheduled_send(&conn, "ask", &later)
+            .unwrap()
+            .changed
+    );
     assert!(reschedule_scheduled_send(&conn, "ask", "2001-01-01T00:00:00Z").is_err());
     assert!(cancel_scheduled_send(&conn, "ask").unwrap().changed);
-    assert!(!reschedule_scheduled_send(&conn, "ask", &later).unwrap().changed);
+    assert!(
+        !reschedule_scheduled_send(&conn, "ask", &later)
+            .unwrap()
+            .changed
+    );
     assert_eq!(claim_confirmed(&conn, "ask").unwrap(), None);
     drop(conn);
     assert_eq!(due_time(&f, "ask"), later);

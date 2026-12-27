@@ -8,9 +8,9 @@ use futures::FutureExt as _;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::{connect_mailbox, resolve_account_auth_pooled, safe_logout};
-use ferryx_mail_core::mailbox::{MailboxBackend, MessageRef};
 use crate::error::{MailFfiError, Result};
 use crate::state::{AppCtx, SyncRegistry, WorkerHandle};
+use ferryx_mail_core::mailbox::{MailboxBackend, MessageRef};
 
 const BACKFILL_BATCH_SIZE: i64 = 10;
 const BACKFILL_DELAY: Duration = Duration::from_millis(100);
@@ -214,7 +214,13 @@ fn backfill_batch_with_connector<B: Into<Box<dyn MailboxBackend>>>(
                 let epoch = epoch
                     .filter(|epoch| *epoch > 0)
                     .ok_or(MailFfiError::InvalidArg("mailbox epoch is unavailable"))?;
-                Ok((email_id, folder_id, folder_path, MessageRef { uid, remote_id }, epoch))
+                Ok((
+                    email_id,
+                    folder_id,
+                    folder_path,
+                    MessageRef { uid, remote_id },
+                    epoch,
+                ))
             })
             .collect::<Result<Vec<_>>>()
     })?;
