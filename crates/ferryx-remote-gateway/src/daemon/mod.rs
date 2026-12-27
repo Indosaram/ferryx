@@ -1,6 +1,7 @@
 //! Headless daemon helper modules moved out of `src-tauri/src/daemon/` with zero cycles.
 
 pub mod agent_observer;
+pub mod browser_registry;
 pub mod dag_service;
 pub mod mail_watcher_host;
 pub mod resource_usage;

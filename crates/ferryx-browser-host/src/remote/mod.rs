@@ -1,4 +1,5 @@
 pub mod browser_admission;
+pub mod browser_agent_ws_proto;
 pub mod browser_backend;
 pub mod browser_command_service;
 pub mod browser_ws;

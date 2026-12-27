@@ -743,6 +743,25 @@ mod tunnel_wire_tests {
     }
 }
 
+/// Local browser controller credential sent over the local daemon socket so the calling
+/// daemon can verify the controller before forwarding its secret-free identity and granted
+/// scopes to a paired host. Never logged and never sent across the network.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBrowserControllerAuth {
+    pub id: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for DaemonBrowserControllerAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonBrowserControllerAuth")
+            .field("id", &self.id)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum DaemonRequest {
@@ -1575,7 +1594,15 @@ pub enum DaemonRequest {
     /// Turns this connection into a one-way stream of desktop-directed remote
     /// events. Without it the gateway (which lives in the daemon) has no way to
     /// reach the GUI, so remote-issued selections are silently dropped.
-    SubscribeRemoteEvents,
+    ///
+    /// `client_capabilities` carries capabilities the attaching desktop app
+    /// supports (such as [`BROWSER_SYNC_CAPABILITY`]). Omitted when empty so
+    /// older daemons still receive `{"type":"subscribeRemoteEvents"}`.
+    #[serde(rename_all = "camelCase")]
+    SubscribeRemoteEvents {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        client_capabilities: Vec<String>,
+    },
     #[serde(rename_all = "camelCase")]
     UpgradeBinary {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1717,6 +1744,74 @@ pub enum DaemonRequest {
         device_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection_id: Option<String>,
+    },
+    /// Executes one full browser-agent request (`BrowserCliRequest` or `AgentRequest`) against a
+    /// paired host via `/api/v1/browser/agent` (`browserAgentV1`), falling back to the legacy
+    /// `browserRemoteV1` subset when the target host lacks `browserAgentV1`.
+    ///
+    /// Never retried after sending: a lost answer stays `OPERATION_OUTCOME_UNKNOWN`.
+    #[serde(rename_all = "camelCase")]
+    BrowserAgentForward {
+        host_id: String,
+        request: serde_json::Value,
+        #[serde(default)]
+        is_agent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_auth: Option<DaemonBrowserControllerAuth>,
+    },
+    /// Lists non-private browser tabs across this machine and every online paired host
+    /// (`browser_list` with `host: "all"`), returning unified entries carrying `machineId`,
+    /// `tabId`, `browserId`, `owner` (`"desktop"` | `"headless"` | `"none"`), and `state`
+    /// (`"live"` | `"asleep"`).
+    #[serde(rename_all = "camelCase")]
+    BrowserListAll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_auth: Option<DaemonBrowserControllerAuth>,
+    },
+    /// Exports one tab's cookies and localStorage for its registrable domain only (in memory,
+    /// after local OS presence on this machine), seals to `target_host`'s vault X25519 key, signs
+    /// with this machine's vault Ed25519 key, and sends directly over the paired-host channel.
+    #[serde(rename_all = "camelCase")]
+    BrowserLoginSend {
+        browser_id: String,
+        target_host: String,
+    },
+    /// Reads the daemon-owned browser registry snapshot (`<data>/browser/registry.sqlite`).
+    /// Gated by [`BROWSER_REGISTRY_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryGet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+    },
+    /// Applies intent operations atomically to the daemon-owned browser registry, rebasing stale
+    /// `baseRevision` edits and stamping with the daemon's persisted HLC. Gated by
+    /// [`BROWSER_REGISTRY_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryApply {
+        ops: Vec<BrowserRegistryOp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_revision: Option<u64>,
+    },
+    /// Requests handover of a Chromium browser profile from the daemon to the desktop app.
+    /// Idle daemon profiles (no driver lease, agent lease, active viewer, or unsaved form input)
+    /// are closed and `<profile dir>/ferryx-owner.lock` is released; busy profiles stay with the
+    /// daemon (`ProfileHandoverResult::InUse`) until the last blocker clears and
+    /// `browserProfileHandoverReady` is emitted. Gated by [`BROWSER_PROFILE_HANDOVER_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserProfileHandover {
+        profile_id: String,
+    },
+    /// Executes a daemon-owned browser sync operation. Local owner socket only. Gated by
+    /// [`BROWSER_SYNC_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserSyncCall {
+        op: BrowserSyncOp,
+    },
+    /// Executes a daemon-owned `BrowserLibrary` operation (bookmarks, history, suggestions).
+    /// Local owner socket only. Gated by [`BROWSER_SYNC_CAPABILITY`].
+    #[serde(rename_all = "camelCase")]
+    BrowserLibraryCall {
+        op: BrowserLibraryOp,
     },
     /// Reads a paired host's advertised capabilities (`GET /api/v1/capabilities`).
     ///
@@ -2383,6 +2478,51 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     BrowserOk {
         result: serde_json::Value,
+    },
+    /// Answer to `BrowserAgentForward`: the target's `BrowserCliResponse` or `AgentResponse`
+    /// JSON, plus optional unified `machineTabs` entries on listing responses.
+    #[serde(rename_all = "camelCase")]
+    BrowserAgentForwardOk {
+        response: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_tabs: Option<serde_json::Value>,
+    },
+    /// Answer to `BrowserListAll`: unified tab list across local + all online paired hosts.
+    #[serde(rename_all = "camelCase")]
+    BrowserListAllOk {
+        tabs: serde_json::Value,
+        #[serde(default)]
+        hosts: serde_json::Value,
+    },
+    /// Answer to `BrowserLoginSend`: serialized `LoginHandoffResult` (`works` | `refused` | `unknown`).
+    #[serde(rename_all = "camelCase")]
+    BrowserLoginSendOk {
+        result: serde_json::Value,
+    },
+    /// Snapshot returned by `BrowserRegistryGet`.
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryGetOk {
+        snapshot: BrowserRegistrySnapshot,
+    },
+    /// Result returned by `BrowserRegistryApply`.
+    #[serde(rename_all = "camelCase")]
+    BrowserRegistryApplyOk {
+        result: BrowserRegistryApplyResult,
+    },
+    /// Result returned by `BrowserProfileHandover`.
+    #[serde(rename_all = "camelCase")]
+    BrowserProfileHandoverOk {
+        result: ProfileHandoverResult,
+    },
+    /// Answer returned by `BrowserSyncCall`.
+    #[serde(rename_all = "camelCase")]
+    BrowserSyncCallOk {
+        value: serde_json::Value,
+    },
+    /// Answer returned by `BrowserLibraryCall`.
+    #[serde(rename_all = "camelCase")]
+    BrowserLibraryCallOk {
+        value: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]
     HostCapabilitiesOk {
@@ -6243,5 +6383,223 @@ mod tests {
             DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
             "desktopReferenceChatV2"
         );
+    }
+
+    #[test]
+    fn browser_registry_v1_requests_and_responses_round_trip() {
+        assert_eq!(BROWSER_REGISTRY_CAPABILITY, "browserRegistryV1");
+        assert_eq!(
+            DAEMON_EVENT_BROWSER_REGISTRY_CHANGED,
+            "browserRegistryChanged"
+        );
+        assert_eq!(BROWSER_REGISTRY_TAB_CLOSED_CODE, "TAB_CLOSED");
+
+        let get_all =
+            serde_json::to_string(&DaemonRequest::BrowserRegistryGet { since: None }).unwrap();
+        assert_eq!(get_all, r#"{"type":"browserRegistryGet"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&get_all).unwrap(),
+            DaemonRequest::BrowserRegistryGet { since: None }
+        ));
+
+        let get_since =
+            serde_json::to_string(&DaemonRequest::BrowserRegistryGet { since: Some(7) }).unwrap();
+        assert_eq!(get_since, r#"{"type":"browserRegistryGet","since":7}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&get_since).unwrap(),
+            DaemonRequest::BrowserRegistryGet { since: Some(7) }
+        ));
+
+        let apply_req = DaemonRequest::BrowserRegistryApply {
+            ops: vec![BrowserRegistryOp::OpenTab {
+                tab_id: Some("tab-1".into()),
+                space_id: Some("space-default".into()),
+                profile_id: Some("default".into()),
+                section: BrowserRegistryTabSection::Today,
+                folder_id: None,
+                rank: None,
+                url: "https://example.com".into(),
+                title: "Example".into(),
+                favicon_url: None,
+                engine_hint: None,
+                origin_machine_id: None,
+                origin_workspace_key: None,
+                page_state: None,
+                is_private: false,
+            }],
+            base_revision: Some(4),
+        };
+        let encoded = serde_json::to_string(&apply_req).unwrap();
+        assert!(encoded.contains(r#""type":"browserRegistryApply""#));
+        assert!(encoded.contains(r#""baseRevision":4"#));
+        assert!(encoded.contains(r#""op":"openTab""#));
+        let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value(&apply_req).unwrap()
+        );
+
+        let snapshot = BrowserRegistrySnapshot {
+            revision: 5,
+            unchanged: false,
+            projected: Some(serde_json::json!({ "tabs": [] })),
+            raw_state: Some(serde_json::json!({ "tabs": {} })),
+            instances: vec![TabInstance {
+                tab_id: "tab-1".into(),
+                browser_id: "b-1".into(),
+                owner: InstanceOwner::Desktop,
+                state: InstanceState::Live,
+                is_agent_tab: false,
+                profile_id: Some("default".into()),
+                url: None,
+                title: None,
+                updated_at: 100,
+            }],
+            agent_tabs: Vec::new(),
+            profile_dirs: std::collections::BTreeMap::from([(
+                "default".into(),
+                "dir-default".into(),
+            )]),
+            app_seen: AppSeenState::Aware,
+        };
+        let get_ok = DaemonResponse::BrowserRegistryGetOk {
+            snapshot: snapshot.clone(),
+        };
+        let get_ok_json = serde_json::to_string(&get_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&get_ok_json).unwrap(),
+            DaemonResponse::BrowserRegistryGetOk { snapshot: s } if s == snapshot
+        ));
+
+        let apply_ok = DaemonResponse::BrowserRegistryApplyOk {
+            result: BrowserRegistryApplyResult {
+                revision: 5,
+                rebased: true,
+                applied_count: 1,
+                created_ids: vec!["tab-1".into()],
+                snapshot: snapshot.clone(),
+            },
+        };
+        let apply_ok_json = serde_json::to_string(&apply_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&apply_ok_json).unwrap(),
+            DaemonResponse::BrowserRegistryApplyOk { result }
+                if result.revision == 5 && result.rebased && result.applied_count == 1
+        ));
+
+        let handover_req = DaemonRequest::BrowserProfileHandover {
+            profile_id: "work".into(),
+        };
+        let handover_req_json = serde_json::to_string(&handover_req).unwrap();
+        assert!(handover_req_json.contains("\"type\":\"browserProfileHandover\""));
+        assert!(handover_req_json.contains("\"profileId\":\"work\""));
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&handover_req_json).unwrap(),
+            DaemonRequest::BrowserProfileHandover { profile_id } if profile_id == "work"
+        ));
+
+        let handover_ok = DaemonResponse::BrowserProfileHandoverOk {
+            result: ProfileHandoverResult::HandedOver {
+                profile_id: "work".into(),
+                closed_browser_ids: vec!["headless-1".into()],
+                closed_tab_ids: vec!["tab-1".into()],
+            },
+        };
+        let handover_ok_json = serde_json::to_string(&handover_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&handover_ok_json).unwrap(),
+            DaemonResponse::BrowserProfileHandoverOk {
+                result: ProfileHandoverResult::HandedOver { profile_id, .. }
+            } if profile_id == "work"
+        ));
+    }
+
+    #[test]
+    fn browser_sync_v1_requests_responses_and_subscribe_compat_round_trip() {
+        assert_eq!(BROWSER_SYNC_CAPABILITY, "browserSyncV1");
+        assert_ne!(BROWSER_SYNC_CAPABILITY, BROWSER_REGISTRY_CAPABILITY);
+
+        // SubscribeRemoteEvents with empty capabilities matches legacy unit-variant wire bytes.
+        let legacy_sub = DaemonRequest::SubscribeRemoteEvents {
+            client_capabilities: Vec::new(),
+        };
+        let legacy_wire = serde_json::to_string(&legacy_sub).unwrap();
+        assert_eq!(legacy_wire, r#"{"type":"subscribeRemoteEvents"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&legacy_wire).unwrap(),
+            DaemonRequest::SubscribeRemoteEvents {
+                ref client_capabilities
+            } if client_capabilities.is_empty()
+        ));
+
+        // SubscribeRemoteEvents with browserSyncV1 carries clientCapabilities.
+        let aware_sub = DaemonRequest::SubscribeRemoteEvents {
+            client_capabilities: vec![BROWSER_SYNC_CAPABILITY.to_string()],
+        };
+        let aware_wire = serde_json::to_string(&aware_sub).unwrap();
+        assert_eq!(
+            aware_wire,
+            r#"{"type":"subscribeRemoteEvents","clientCapabilities":["browserSyncV1"]}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&aware_wire).unwrap(),
+            DaemonRequest::SubscribeRemoteEvents {
+                ref client_capabilities
+            } if client_capabilities == &[BROWSER_SYNC_CAPABILITY.to_string()]
+        ));
+
+        let sync_req = DaemonRequest::BrowserSyncCall {
+            op: BrowserSyncOp::Enable {
+                device_name: "Laptop".into(),
+                show_secret: false,
+                adopt_different_account: false,
+            },
+        };
+        let sync_wire = serde_json::to_string(&sync_req).unwrap();
+        assert!(sync_wire.contains(r#""type":"browserSyncCall""#));
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&sync_wire).unwrap(),
+            DaemonRequest::BrowserSyncCall {
+                op: BrowserSyncOp::Enable {
+                    ref device_name,
+                    show_secret: false,
+                    adopt_different_account: false,
+                }
+            } if device_name == "Laptop"
+        ));
+
+        let lib_req = DaemonRequest::BrowserLibraryCall {
+            op: BrowserLibraryOp::BookmarkAdd {
+                title: "Docs".into(),
+                url: "https://docs.example/".into(),
+                parent_id: Some("bar".into()),
+            },
+        };
+        let lib_wire = serde_json::to_string(&lib_req).unwrap();
+        assert!(lib_wire.contains(r#""type":"browserLibraryCall""#));
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&lib_wire).unwrap(),
+            DaemonRequest::BrowserLibraryCall {
+                op: BrowserLibraryOp::BookmarkAdd { ref title, .. }
+            } if title == "Docs"
+        ));
+
+        let sync_ok = DaemonResponse::BrowserSyncCallOk {
+            value: serde_json::json!({ "enabled": true }),
+        };
+        let sync_ok_wire = serde_json::to_string(&sync_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&sync_ok_wire).unwrap(),
+            DaemonResponse::BrowserSyncCallOk { value } if value["enabled"] == true
+        ));
+
+        let lib_ok = DaemonResponse::BrowserLibraryCallOk {
+            value: serde_json::json!({ "imported": 3 }),
+        };
+        let lib_ok_wire = serde_json::to_string(&lib_ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&lib_ok_wire).unwrap(),
+            DaemonResponse::BrowserLibraryCallOk { value } if value["imported"] == 3
+        ));
     }
 }

@@ -655,6 +655,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "pairedFileWriteV1",
             "vaultSyncV1",
             "vaultCausalV1",
+            "remoteApprovalV1",
             "pairedFileListV1",
             "pairedFileMkdirV1",
             "layoutSyncV1",
@@ -690,6 +691,8 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",
+            "browserAgentV1",
+            "browserLoginHandoffV1",
         ];
         // Socket forwarding is advertised only where it is implemented (unix sockets).
         #[cfg(unix)]

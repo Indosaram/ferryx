@@ -591,6 +591,28 @@ pub async fn act(browser_id: &str, action: &BrowserAutomationAction) -> Result<b
     }
 }
 
+/// Dispatches a trusted CDP mouse click at viewport coordinates `(x, y)` (CSS pixels).
+pub async fn click_point(
+    browser_id: &str,
+    x: f64,
+    y: f64,
+    click_count: u32,
+) -> Result<(), BrowserError> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        return Err(BrowserError::AutomationFailed(
+            "click coordinates must be finite and non-negative".into(),
+        ));
+    }
+    let count = click_count.clamp(1, 3);
+    recheck_act(browser_id)?;
+    let hidden = trusted_input_gate(browser_id).await?;
+    for event in cdp::click_events(x, y, count, hidden) {
+        recheck_act(browser_id)?;
+        call(browser_id, "Input.dispatchMouseEvent", event).await?;
+    }
+    Ok(())
+}
+
 /// A PNG of the tab's visible page. A hidden tab is the typed `tab_hidden` refusal at once, on
 /// every OS: Chromium paints nothing for it (windowed or off screen), so `Page.captureScreenshot`
 /// would wait out the full timeout and fail untyped (task-30, Windows GUI QA r3), and showing

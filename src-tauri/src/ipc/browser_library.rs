@@ -156,15 +156,19 @@ pub async fn cmd_browser_history_migrate_legacy<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-pub fn cmd_browser_history_set_enabled(enabled: bool) {
-    ferryx_browser_desktop::ipc_browser_library::cmd_browser_history_set_enabled(enabled);
+pub async fn cmd_browser_history_set_enabled<R: tauri::Runtime>(app: AppHandle<R>, enabled: bool) {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser_library::cmd_browser_history_set_enabled(app, enabled)
+        .await;
 }
 
 #[tauri::command]
-pub async fn cmd_browser_search_suggest(
+pub async fn cmd_browser_search_suggest<R: tauri::Runtime>(
+    app: AppHandle<R>,
     engine: String,
     query: String,
 ) -> Result<Vec<String>, IpcError> {
-    ferryx_browser_host::ipc_browser_pure::search_suggest(engine, query, env!("CARGO_PKG_VERSION"))
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser_library::cmd_browser_search_suggest(app, engine, query)
         .await
 }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::BufReader;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,18 @@ pub enum BrowserCliRequest {
     #[serde(rename_all = "camelCase")]
     VaultTabOrigin {
         browser_id: String,
+    },
+    /// Daemon-internal: export one non-private tab's cookies and `localStorage` strictly in memory
+    /// after local OS presence on the sending machine (plan todo 15).
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffExport {
+        browser_id: String,
+    },
+    /// Daemon-internal: import one verified, decrypted single-site login handoff payload into the
+    /// matching `profileId` strictly in memory and reload the tab (plan todo 15).
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffImport {
+        payload: crate::browser::login_handoff::LoginHandoffPayload,
     },
     List,
     Snapshot {
@@ -1053,6 +1066,17 @@ pub enum BrowserCliResponse {
     TabOrigin {
         origin: String,
     },
+    /// Daemon-internal in-memory exported site state for login handoff (redacted `Debug`,
+    /// zeroized on drop).
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffExported {
+        state: crate::browser::login_handoff::ExportedSiteState,
+    },
+    /// Daemon-internal post-reload inspection after importing a single-site login handoff.
+    #[serde(rename_all = "camelCase")]
+    LoginHandoffImported {
+        summary: crate::browser::login_handoff::ImportedReloadSummary,
+    },
     Opened {
         browser: BrowserSessionSummary,
         adoption: crate::browser::adoption::BrowserAdoption,
@@ -1216,6 +1240,150 @@ pub fn browser_cli_socket_path() -> PathBuf {
     ferryx_foundation::runtime_paths::get_runtime_dir().join("browser.port")
 }
 
+struct EndpointLock {
+    _file: std::fs::File,
+}
+
+fn claim_host_browser_cli_endpoint(
+    endpoint_path: &Path,
+) -> Result<Option<EndpointLock>, BrowserError> {
+    let lock_path = endpoint_lock_path(endpoint_path);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| BrowserError::Internal(e.to_string()))?;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| BrowserError::Internal(e.to_string()))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| BrowserError::Internal(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                return Ok(None);
+            }
+            return Err(BrowserError::Internal(err.to_string()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        };
+        let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED =
+            unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as HANDLE,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+                return Ok(None);
+            }
+            return Err(BrowserError::Internal(err.to_string()));
+        }
+    }
+    Ok(Some(EndpointLock { _file: file }))
+}
+
+/// Returns the token file path beside a browser CLI endpoint (`<endpoint>.token`).
+pub fn browser_cli_endpoint_token_path(endpoint_path: &Path) -> PathBuf {
+    token_path_for(endpoint_path)
+}
+
+/// Returns the advisory lock file path beside a browser CLI endpoint (`<endpoint>.lock`).
+pub fn browser_cli_endpoint_lock_path(endpoint_path: &Path) -> PathBuf {
+    endpoint_lock_path(endpoint_path)
+}
+
+pub fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
+    matches!(
+        request,
+        BrowserCliRequest::VaultBrokerFill { .. }
+            | BrowserCliRequest::VaultTabOrigin { .. }
+            | BrowserCliRequest::LoginHandoffExport { .. }
+            | BrowserCliRequest::LoginHandoffImport { .. }
+    )
+}
+
+/// Local endpoint served by the Ferryx daemon when no desktop app is attached (or alongside the
+/// desktop endpoint without competing for its socket lock). Clients resolve desktop first, daemon
+/// second.
+#[cfg(unix)]
+pub fn daemon_browser_cli_socket_path() -> PathBuf {
+    ferryx_foundation::runtime_paths::get_runtime_dir().join("browser-daemon.sock")
+}
+
+#[cfg(not(unix))]
+pub fn daemon_browser_cli_socket_path() -> PathBuf {
+    ferryx_foundation::runtime_paths::get_runtime_dir().join("browser-daemon.port")
+}
+
+/// Which local browser agent endpoint answered a client connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedBrowserEndpoint {
+    Desktop,
+    Daemon,
+}
+
+/// Handle to a managed browser agent endpoint server started via
+/// [`start_browser_agent_server_at_path_managed`]. Calling [`Self::stop`] or dropping the handle
+/// ends the accept loop, cleans up the endpoint files, and releases the endpoint lock.
+pub struct BrowserCliServerHandle {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    endpoint_path: PathBuf,
+}
+
+impl BrowserCliServerHandle {
+    pub fn endpoint_path(&self) -> &Path {
+        &self.endpoint_path
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+impl Drop for BrowserCliServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_server_task(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    tokio::spawn(ferryx_foundation::task::boxed(future));
+}
+
 /// Outcome of starting the browser CLI endpoint. Several GUIs share one runtime directory, so
 /// at most one of them serves `browser.sock` (`browser.port` on Windows) and its token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1225,6 +1393,547 @@ pub enum BrowserCliServerStart {
     /// A live instance already holds the endpoint lock. This process left the endpoint and its
     /// token untouched and serves no browser CLI endpoint of its own.
     ServedByPeer,
+}
+
+/// Serves the local browser agent protocol on `endpoint_path` backed by `host`, returning a
+/// [`BrowserCliServerHandle`] that stops the listener cleanly when requested or dropped.
+/// Works in both desktop and headless/no-desktop daemon builds.
+#[cfg(unix)]
+pub fn start_browser_agent_server_at_path_managed(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    socket_path: &Path,
+) -> Result<(BrowserCliServerStart, Option<BrowserCliServerHandle>), BrowserError> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let started = start_browser_agent_server_unix(host, socket_path, Some(stop_rx))?;
+    let handle = match started {
+        BrowserCliServerStart::Serving => Some(BrowserCliServerHandle {
+            stop_tx,
+            endpoint_path: socket_path.to_path_buf(),
+        }),
+        BrowserCliServerStart::ServedByPeer => None,
+    };
+    Ok((started, handle))
+}
+
+#[cfg(unix)]
+pub fn start_browser_agent_server_at_path(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    socket_path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_agent_server_unix(host, socket_path, None)
+}
+
+#[cfg(unix)]
+fn start_browser_agent_server_unix(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    socket_path: &Path,
+    stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir = socket_path
+        .parent()
+        .ok_or_else(|| BrowserError::Internal("browser CLI socket path has no parent".into()))?;
+    fs::create_dir_all(runtime_dir).map_err(|error| BrowserError::Internal(error.to_string()))?;
+    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    let Some(endpoint_lock) = claim_host_browser_cli_endpoint(socket_path)? else {
+        tracing::info!(
+            path = %socket_path.display(),
+            "Another Ferryx instance serves the browser CLI socket; leaving it untouched"
+        );
+        return Ok(BrowserCliServerStart::ServedByPeer);
+    };
+    match fs::symlink_metadata(socket_path) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(socket_path)
+            .map_err(|error| BrowserError::Internal(error.to_string()))?,
+        Ok(_) => {
+            return Err(BrowserError::Internal(
+                "browser CLI socket path is not a socket".into(),
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(BrowserError::Internal(error.to_string())),
+    }
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    let token = Arc::new(generate_browser_cli_token());
+    let token_path = token_path_for(socket_path);
+    write_token_file(&token_path, token.as_str())?;
+    // Publish desktop GUI identity so the daemon can verify the peer before sending a
+    // broker-authorized fill. Headless daemon endpoints never publish GUI identity.
+    if !host.is_headless() {
+        if let Err(error) =
+            ferryx_vault::browser_fill_proxy::peer::publish_endpoint_record(socket_path)
+        {
+            tracing::warn!(%error, "browser CLI could not publish its identity beside the endpoint");
+        }
+    }
+
+    let managed = stop_rx.is_some();
+    let cleanup_socket = socket_path.to_path_buf();
+    spawn_server_task(async move {
+        // Held for as long as this listener serves: releasing it is what allows a later
+        // start to replace the endpoint.
+        let _endpoint_lock = endpoint_lock;
+        let listener = match tokio::net::UnixListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::error!("Failed to register browser CLI socket with Tokio: {error}");
+                return;
+            }
+        };
+        let listener = &listener;
+        serve_accept_loop_until(
+            move || async move { listener.accept().await.map(|(stream, _)| stream) },
+            move |stream| {
+                let host = Arc::clone(&host);
+                let token = Arc::clone(&token);
+                spawn_server_task(async move {
+                    let daemon_peer = false;
+                    log_connection_result(
+                        handle_host_connection(stream, host, token, daemon_peer).await,
+                    );
+                });
+            },
+            stop_rx,
+        )
+        .await;
+        if managed {
+            let _ = ferryx_foundation::blocking::run_blocking(move || {
+                let _ = fs::remove_file(&cleanup_socket);
+                let _ = fs::remove_file(&token_path);
+                Ok::<_, IpcError>(())
+            })
+            .await;
+        }
+        drop(_endpoint_lock);
+    });
+    Ok(BrowserCliServerStart::Serving)
+}
+
+#[cfg(not(unix))]
+pub fn start_browser_agent_server_at_path_managed(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    port_path: &Path,
+) -> Result<(BrowserCliServerStart, Option<BrowserCliServerHandle>), BrowserError> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let started = start_browser_agent_server_tcp(host, port_path, Some(stop_rx))?;
+    let handle = match started {
+        BrowserCliServerStart::Serving => Some(BrowserCliServerHandle {
+            stop_tx,
+            endpoint_path: port_path.to_path_buf(),
+        }),
+        BrowserCliServerStart::ServedByPeer => None,
+    };
+    Ok((started, handle))
+}
+
+#[cfg(not(unix))]
+pub fn start_browser_agent_server_at_path(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    port_path: &Path,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    start_browser_agent_server_tcp(host, port_path, None)
+}
+
+#[cfg(not(unix))]
+fn start_browser_agent_server_tcp(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    port_path: &Path,
+    stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<BrowserCliServerStart, BrowserError> {
+    use std::net::TcpListener;
+
+    let runtime_dir = port_path
+        .parent()
+        .ok_or_else(|| BrowserError::Internal("browser CLI socket path has no parent".into()))?;
+    fs::create_dir_all(runtime_dir).map_err(|error| BrowserError::Internal(error.to_string()))?;
+    let Some(endpoint_lock) = claim_host_browser_cli_endpoint(port_path)? else {
+        tracing::info!(
+            path = %port_path.display(),
+            "Another Ferryx instance serves the browser CLI port; leaving it untouched"
+        );
+        return Ok(BrowserCliServerStart::ServedByPeer);
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|error| BrowserError::Internal(format!("Failed to bind TCP listener: {error}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| BrowserError::Internal(format!("Failed to get local port: {error}")))?
+        .port();
+
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+
+    write_port_file(port_path, port)?;
+    let token = Arc::new(generate_browser_cli_token());
+    let token_path = token_path_for(port_path);
+    write_token_file(&token_path, token.as_str())?;
+
+    let managed = stop_rx.is_some();
+    let cleanup_port = port_path.to_path_buf();
+    #[cfg(windows)]
+    let record_path = port_path.to_path_buf();
+    spawn_server_task(async move {
+        #[cfg(windows)]
+        if !host.is_headless() {
+            if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
+                ferryx_vault::browser_fill_proxy::peer::publish_endpoint_record(&record_path)
+                    .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
+            })
+            .await
+            {
+                tracing::warn!(%error, "Failed to publish browser CLI GUI identity");
+            }
+        }
+        // Held for as long as this listener serves: releasing it is what allows a later
+        // start to replace the endpoint.
+        let _endpoint_lock = endpoint_lock;
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::error!("Failed to register browser CLI TCP listener with Tokio: {error}");
+                return;
+            }
+        };
+        let listener = &listener;
+        serve_accept_loop_until(
+            move || async move { listener.accept().await.map(|(stream, _)| stream) },
+            move |stream| {
+                let host = Arc::clone(&host);
+                let token = Arc::clone(&token);
+                spawn_server_task(async move {
+                    let daemon_peer = false;
+                    log_connection_result(
+                        handle_host_connection(stream, host, token, daemon_peer).await,
+                    );
+                });
+            },
+            stop_rx,
+        )
+        .await;
+        if managed {
+            let _ = ferryx_foundation::blocking::run_blocking(move || {
+                let _ = fs::remove_file(&cleanup_port);
+                let _ = fs::remove_file(&token_path);
+                Ok::<_, IpcError>(())
+            })
+            .await;
+        }
+        drop(_endpoint_lock);
+    });
+    Ok(BrowserCliServerStart::Serving)
+}
+
+async fn serve_accept_loop_until<S, F, Fut>(
+    mut accept: F,
+    mut on_connection: impl FnMut(S),
+    mut stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<S>>,
+{
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_server_stopped(&mut stop_rx) => break,
+            result = accept() => match result {
+                Ok(stream) => on_connection(stream),
+                Err(error) => accept_error_backoff(&error).await,
+            }
+        }
+    }
+}
+
+async fn wait_server_stopped(stop_rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match stop_rx {
+        Some(rx) => {
+            if rx.wait_for(|&stopped| stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+pub async fn accept_error_backoff(error: &std::io::Error) {
+    tracing::warn!(%error, "browser CLI accept failed; retrying");
+    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+}
+
+pub fn log_connection_result(result: Result<(), BrowserError>) {
+    if let Err(error) = result {
+        tracing::debug!(%error, "browser CLI connection ended with an error");
+    }
+}
+
+/// Upper bound for a single CLI request line (1 MiB). A connection whose line
+/// exceeds this is rejected with `BROWSER_CLI_REQUEST_TOO_LARGE` instead of
+
+/// tells the authority it departed.
+///
+/// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
+async fn serve_agent_presence<R, W>(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    auth: Option<&ControllerAuth>,
+    reader: &mut R,
+    mut writer: W,
+) -> Result<(), BrowserError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use crate::browser::agent::wire::AgentResponse;
+    use tokio::io::AsyncWriteExt;
+
+    let attended = match auth {
+        Some(auth) => crate::browser::agent::runtime::attend(host.as_ref(), auth).await,
+        None => Err(IpcError::from(
+            crate::browser::agent::AuthorityError::PairingRequired,
+        )),
+    };
+    let response = match &attended {
+        Ok(_) => AgentResponse::Present,
+        Err(error) => crate::browser::agent::wire::error(error.clone()),
+    };
+    let mut text = serde_json::to_string(&response)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    text.push('\n');
+    let written = async {
+        writer.write_all(text.as_bytes()).await?;
+        writer.flush().await
+    }
+    .await;
+    if let Ok(controller) = attended {
+        if written.is_ok() {
+            peer_gone(reader).await;
+        }
+        crate::browser::agent::runtime::depart(host, controller);
+    }
+    written.map_err(|error| BrowserError::Internal(error.to_string()))
+}
+
+/// Serves one accepted browser CLI connection backed by `host` (desktop GUI or headless daemon).
+/// `daemon_peer` is the accept path's verdict from [`daemon_peer_verified`]; only a desktop-host
+/// connection verified as the daemon may reach daemon-internal broker requests.
+async fn handle_host_connection<S>(
+    stream: S,
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
+    expected_token: Arc<String>,
+    daemon_peer: bool,
+) -> Result<(), BrowserError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let unauthorized = || BrowserCliResponse::Error {
+        code: BROWSER_CLI_UNAUTHORIZED.into(),
+        details: None,
+        message: "browser CLI requires the capability token of the running Ferryx app".into(),
+    };
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut is_remote_attach = false;
+    let request_line = match tokio::time::timeout(
+        REQUEST_READ_TIMEOUT,
+        read_limited_line(&mut reader, MAX_REQUEST_BYTES),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            return Err(BrowserError::Internal(
+                "browser CLI request line not received in time".into(),
+            ))
+        }
+    };
+    let response = match request_line {
+        Ok(RequestLine::Eof) => return Ok(()),
+        Ok(RequestLine::TooLarge) => BrowserCliResponse::Error {
+            code: "BROWSER_CLI_REQUEST_TOO_LARGE".into(),
+            details: None,
+            message: format!(
+                "request exceeds the maximum of {MAX_REQUEST_BYTES} bytes per connection"
+            ),
+        },
+        Ok(RequestLine::Line(line)) => {
+            // Authorization is decided before the command is interpreted, so an
+            // unauthorized peer learns nothing about which commands exist or
+            // whether its arguments named a real browser session.
+            let extras = serde_json::from_str::<serde_json::Value>(line.trim())
+                .ok()
+                .filter(|value| {
+                    value
+                        .get("token")
+                        .and_then(|token| token.as_str())
+                        .is_some_and(|token| tokens_match(expected_token.as_str(), token))
+                })
+                .map(|value| {
+                    serde_json::from_value::<BrowserCliEnvelopeExtras>(value).unwrap_or_default()
+                });
+            if let Some(agent) = extras.as_ref().and_then(|extras| extras.agent.clone()) {
+                let auth = extras
+                    .as_ref()
+                    .and_then(|extras| extras.controller_auth.clone());
+                use crate::browser::agent::wire::AgentRequest;
+                let response = match agent {
+                    AgentRequest::Presence => {
+                        return serve_agent_presence(host, auth.as_ref(), &mut reader, writer)
+                            .await;
+                    }
+                    // A requester that disconnects while waiting will never read the answer:
+                    // its request ends so the approval card closes (F3 r2, todo 68).
+                    AgentRequest::Await { approval_id } => {
+                        let request = AgentRequest::Await {
+                            approval_id: approval_id.clone(),
+                        };
+                        tokio::select! {
+                            response = crate::browser::agent::wire::execute(Arc::clone(&host), auth.as_ref(), request) => response,
+                            () = peer_gone(&mut reader) => {
+                                crate::browser::agent::runtime::withdraw_approval(host.as_ref(), &approval_id);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    other => {
+                        crate::browser::agent::wire::execute(
+                            Arc::clone(&host),
+                            auth.as_ref(),
+                            other,
+                        )
+                        .await
+                    }
+                };
+                let mut text = serde_json::to_string(&response)
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
+                text.push('\n');
+                writer
+                    .write_all(text.as_bytes())
+                    .await
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
+                writer
+                    .flush()
+                    .await
+                    .map_err(|error| BrowserError::Internal(error.to_string()))?;
+                return Ok(());
+            }
+            match serde_json::from_str::<BrowserCliEnvelope>(line.trim()) {
+                Ok(envelope) if tokens_match(expected_token.as_str(), &envelope.token) => {
+                    let auth = extras.and_then(|extras| extras.controller_auth);
+                    // Every request goes through admission, including the daemon-internal broker
+                    // fill. `classify_cli` refuses `VaultBrokerFill`/`VaultTabOrigin` for every
+                    // caller, so they pass only when this connection is the kernel-attested
+                    // daemon (`daemon_peer`) talking to the desktop host, never on the daemon
+                    // endpoint and never because a token holder asked for one.
+                    let admission = if daemon_peer
+                        && !host.is_headless()
+                        && is_daemon_internal(&envelope.request)
+                    {
+                        crate::browser::agent::runtime::Admission::Allowed(Default::default())
+                    } else {
+                        crate::browser::agent::runtime::admit_cli(
+                            host.as_ref(),
+                            auth.as_ref(),
+                            &envelope.request,
+                        )
+                        .await
+                    };
+                    match admission {
+                        crate::browser::agent::runtime::Admission::Refused(error) => {
+                            error_response(error)
+                        }
+                        crate::browser::agent::runtime::Admission::Allowed(admitted) => {
+                            use crate::browser::agent::runtime as agent;
+                            if matches!(envelope.request, BrowserCliRequest::RemoteAttach { .. }) {
+                                is_remote_attach = true;
+                            }
+                            let request =
+                                agent::with_resolved_tab(envelope.request, admitted.resolved_tab);
+                            // Admission takes or renews the controller's tab lease and a release
+                            // ends one: the app chrome shows which tabs are being acted on.
+                            let acting = admitted.controller.is_some();
+                            if acting {
+                                agent::announce_lease_changes(Arc::clone(&host));
+                            }
+                            let spent = admitted.spent;
+                            let execute = async {
+                                match admitted.fence {
+                                    Some(fence) => {
+                                        agent::ACT_FENCE.scope(fence, host.run_tool(request)).await
+                                    }
+                                    None => host.run_tool(request).await,
+                                }
+                            };
+                            // A request that reaches into an embedded frame checks that frame's
+                            // own origin grant for this controller.
+                            let response = match admitted.controller {
+                                Some(controller) => {
+                                    agent::ADMITTED_CONTROLLER.scope(controller, execute).await
+                                }
+                                None => execute.await,
+                            };
+                            agent::settle_spent_capability(spent, &response);
+                            if acting {
+                                agent::announce_lease_changes(Arc::clone(&host));
+                            }
+                            agent::filter_response(admitted.listing, host.as_ref(), response)
+                        }
+                    }
+                }
+                Ok(_) => unauthorized(),
+                Err(error) => {
+                    // Only a caller holding the token learns why its request is malformed.
+                    let authorized = serde_json::from_str::<serde_json::Value>(line.trim())
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("token")
+                                .and_then(|token| token.as_str())
+                                .map(|token| tokens_match(expected_token.as_str(), token))
+                        })
+                        .unwrap_or(false);
+                    if !authorized {
+                        unauthorized()
+                    } else {
+                        BrowserCliResponse::Error {
+                            code: "BROWSER_CLI_REQUEST_INVALID".into(),
+                            details: None,
+                            message: error.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+        Err(error) => return Err(BrowserError::Internal(error.to_string())),
+    };
+    let mut response_str = serde_json::to_string(&response)
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    response_str.push('\n');
+    writer
+        .write_all(response_str.as_bytes())
+        .await
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|error| BrowserError::Internal(error.to_string()))?;
+
+    if is_remote_attach && matches!(response, BrowserCliResponse::RemoteAttached { .. }) {
+        return host.run_framed_ipc(&mut reader, &mut writer).await;
+    }
+
+    Ok(())
 }
 
 /// Lock file guarding one browser CLI endpoint (`browser.sock.lock` / `browser.port.lock`).
@@ -1423,7 +2132,8 @@ pub fn remote_browser_error_to_ipc(
         )
         .with_details(serde_json::json!({ "type": kind, "message": message })),
         error @ (RemoteBrowserError::EngineNotInstalled { .. }
-        | RemoteBrowserError::EngineOffscreenUnsupported { .. }) => {
+        | RemoteBrowserError::EngineOffscreenUnsupported { .. }
+        | RemoteBrowserError::ProfileInUse { .. }) => {
             let (code, _, _) = super::remote::browser_ws::map_remote_browser_error(&error);
             let details = super::remote::browser_ws::remote_browser_error_details(&error);
             let ipc = IpcError::new(IpcErrorCode::Custom(code.into()), error.to_string());
@@ -1718,13 +2428,35 @@ where
 }
 
 async fn connect_browser_endpoint() -> Result<(BrowserEndpointStream, String), BrowserError> {
-    connect_browser_endpoint_at(&browser_cli_socket_path()).await
+    let (stream, token, _) = connect_browser_endpoint_with_fallback(
+        &browser_cli_socket_path(),
+        &daemon_browser_cli_socket_path(),
+    )
+    .await?;
+    Ok((stream, token))
+}
+
+/// Resolves the local browser agent endpoint: tries `desktop_path` first and falls back to
+/// `daemon_path` when the desktop app is not running.
+pub async fn connect_browser_endpoint_with_fallback(
+    desktop_path: &Path,
+    daemon_path: &Path,
+) -> Result<(BrowserEndpointStream, String, ResolvedBrowserEndpoint), BrowserError> {
+    match connect_browser_endpoint_at(desktop_path).await {
+        Ok((stream, token)) => Ok((stream, token, ResolvedBrowserEndpoint::Desktop)),
+        Err(desktop_error) => match connect_browser_endpoint_at(daemon_path).await {
+            Ok((stream, token)) => Ok((stream, token, ResolvedBrowserEndpoint::Daemon)),
+            Err(daemon_error) => Err(BrowserError::CliUnavailable(format!(
+                "neither the Ferryx desktop app nor the Ferryx daemon browser endpoint is reachable (desktop: {desktop_error}; daemon: {daemon_error})"
+            ))),
+        },
+    }
 }
 
 #[cfg(unix)]
-type BrowserEndpointStream = tokio::net::UnixStream;
+pub type BrowserEndpointStream = tokio::net::UnixStream;
 #[cfg(not(unix))]
-type BrowserEndpointStream = tokio::net::TcpStream;
+pub type BrowserEndpointStream = tokio::net::TcpStream;
 
 /// Connects to the endpoint served at `socket_path` (a socket on Unix, a port file elsewhere)
 /// and reads its transport token.
@@ -1770,22 +2502,44 @@ pub async fn connect_browser_endpoint_at(
     Ok((stream, token))
 }
 
-#[cfg(unix)]
+/// Sends one browser CLI request resolving desktop endpoint first, daemon endpoint second.
 pub async fn send_browser_cli_request(
     request: BrowserCliRequest,
 ) -> Result<BrowserCliResponse, BrowserError> {
     let auth = cli_controller_auth().await?;
-    send_browser_cli_request_at_path_as(request, &browser_cli_socket_path(), auth).await
+    send_browser_cli_request_as(request, auth).await
 }
 
 /// Sends one request as the given controller (the pipe and MCP adapters pick their
-/// credential once per request).
+/// credential once per request), resolving desktop endpoint first and daemon endpoint second.
 pub async fn send_browser_cli_request_as(
     request: BrowserCliRequest,
     auth: Option<ControllerAuth>,
 ) -> Result<BrowserCliResponse, BrowserError> {
-    send_browser_cli_request_at_path_as(request, &browser_cli_socket_path(), auth).await
+    let (response, _) = send_browser_cli_request_with_fallback(
+        request,
+        &browser_cli_socket_path(),
+        &daemon_browser_cli_socket_path(),
+        auth,
+    )
+    .await?;
+    Ok(response)
 }
+
+/// Sends one request resolving `desktop_path` first and falling back to `daemon_path`.
+pub async fn send_browser_cli_request_with_fallback(
+    request: BrowserCliRequest,
+    desktop_path: &Path,
+    daemon_path: &Path,
+    auth: Option<ControllerAuth>,
+) -> Result<(BrowserCliResponse, ResolvedBrowserEndpoint), BrowserError> {
+    let (stream, token, resolved) =
+        connect_browser_endpoint_with_fallback(desktop_path, daemon_path).await?;
+    let response = send_over_stream_as(stream, request, token, auth).await?;
+    Ok((response, resolved))
+}
+
+/// Test seam: sends one request as `auth` to the endpoint at `path`.
 
 /// Test seam: sends one request as `auth` to the endpoint at `path`.
 #[cfg(any(test, feature = "test-support"))]
@@ -1824,14 +2578,6 @@ pub async fn send_browser_cli_request_at_path_as(
         BrowserError::CliUnavailable(format!("Ferryx desktop app is not running: {error}"))
     })?;
     send_over_stream_as(stream, request, token, auth).await
-}
-
-#[cfg(not(unix))]
-pub async fn send_browser_cli_request(
-    request: BrowserCliRequest,
-) -> Result<BrowserCliResponse, BrowserError> {
-    let auth = cli_controller_auth().await?;
-    send_browser_cli_request_at_path_as(request, &browser_cli_socket_path(), auth).await
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2219,29 +2965,9 @@ where
     }
 }
 
-pub async fn accept_error_backoff(error: &std::io::Error) {
-    tracing::warn!(%error, "browser CLI accept failed; retrying");
-    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
-}
-
-pub fn log_connection_result(result: Result<(), BrowserError>) {
-    if let Err(error) = result {
-        tracing::debug!(%error, "browser CLI connection ended with an error");
-    }
-}
-
 /// How long the server waits for a connection's request line before closing it, so idle
 /// peers cannot pin connection tasks and buffers.
 pub const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Requests only the daemon may send: they are refused by `classify_cli` for every other caller
-/// and reach execution only when the connection was verified as the daemon itself.
-pub fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
-    matches!(
-        request,
-        BrowserCliRequest::VaultBrokerFill { .. } | BrowserCliRequest::VaultTabOrigin { .. }
-    )
-}
 
 /// Publishes this process's identity beside the browser CLI endpoint it just bound so the daemon
 /// can verify the GUI peer before sending a broker-authorized vault fill.
@@ -2743,7 +3469,7 @@ mod tests {
             .is_ok());
 
         // 2. Desktop owner revokes / reclaims control
-        let new_epoch = broker.desktop_reclaim();
+        let new_epoch = broker.desktop_reclaim("b1");
         assert_ne!(new_epoch, lease.lease_epoch);
 
         // 3. Prior remote lease is now rejected with DesktopReclaimed

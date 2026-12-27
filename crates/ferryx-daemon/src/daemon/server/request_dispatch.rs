@@ -117,6 +117,10 @@ impl DaemonServer {
         let mut line = String::new();
         let mut response_buf = Vec::new();
         let mut abort_rx = self.handover_manager.subscribe_client_abort();
+        // Tracks whether this desktop connection announced `<profile dir>/ferryx-owner.lock`
+        // awareness (`SetAppSeen(Aware)`) before opening `SubscribeRemoteEvents`. An attached
+        // desktop that never announced lock support counts as `Old` regardless of bundled version.
+        let mut announced_profile_lock = false;
         // Set once the connection has presented this boot's transport token. Unix inherits the
         // socket's ownership boundary and never needs the check.
         #[cfg(not(unix))]
@@ -187,7 +191,7 @@ impl DaemonServer {
                             // A layout long-poll parks for up to 25 s; it must not pin a
                             // retiring daemon that long.
                             | Ok(DaemonRequest::LayoutGet { .. })
-                            | Ok(DaemonRequest::SubscribeRemoteEvents)
+                            | Ok(DaemonRequest::SubscribeRemoteEvents { .. })
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
                             | Ok(DaemonRequest::PairedBrowserAttach { .. })
@@ -2274,6 +2278,7 @@ impl DaemonServer {
                             ),
                         )
                         .await;
+                    self.browser_sync.notify_account_changed();
                     DaemonResponse::PairedHostReconcileOk { report }
                 }
                 Ok(DaemonRequest::PairedHostClientAttachKey) => match ferryx_foundation::blocking::run_blocking(|| {
@@ -2813,19 +2818,45 @@ impl DaemonServer {
                         Err(error) => daemon_error(error.message),
                     }
                 }
-                Ok(DaemonRequest::SubscribeRemoteEvents) => {
+                Ok(DaemonRequest::SubscribeRemoteEvents {
+                    client_capabilities,
+                }) => {
                     let _inventory_watch = PairedInventoryWatch::begin(&self.paired_inventory_watchers);
+                    let browser_sync_aware = client_capabilities
+                        .iter()
+                        .any(|cap| cap == crate::daemon::protocol::BROWSER_SYNC_CAPABILITY);
+                    let mut browser_sync_attach = Some(
+                        Box::pin(self.browser_sync.on_desktop_attached(browser_sync_aware)).await,
+                    );
                     let mut events = self.remote_event_tx.subscribe();
                     // Watch retains epoch changes even when socket writes are delayed. Subscribe
                     // before open so every remaining desktop reconciles every presence boundary.
                     let mut sidebar_epoch = self.session_service.workspace_service.sidebar.desktop_epoch();
                     let mut desktop_stream = Some(self.session_service.workspace_service.desktop_stream_opened());
+                    let mut desktop_profile_lock_guard = self
+                        .remote_state
+                        .headless_browser()
+                        .map(|hb| hb.track_attached_desktop(announced_profile_lock));
+                    if !announced_profile_lock && self.browser_registry.is_open() {
+                        if matches!(
+                            self.browser_registry.app_seen().await,
+                            Ok(crate::daemon::protocol::AppSeenState::None)
+                        ) {
+                            let _ = self
+                                .browser_registry
+                                .set_app_seen(crate::daemon::protocol::AppSeenState::Old)
+                                .await;
+                        }
+                    }
                     let mut resp_json =
                         serde_json::to_string(&DaemonResponse::SubscribeRemoteEventsOk).unwrap();
                     resp_json.push('\n');
                     if write_half.write_all(resp_json.as_bytes()).await.is_err()
                         || write_half.flush().await.is_err()
                     {
+                        if let Some(guard) = browser_sync_attach.take() {
+                            Box::pin(guard.detach()).await;
+                        }
                         return;
                     }
                     loop {
@@ -2835,7 +2866,12 @@ impl DaemonServer {
                         let received = tokio::select! {
                             read = reader.read_line(&mut line), if desktop_stream.is_some() => Err(read),
                             changed = sidebar_epoch.changed(), if desktop_stream.is_some() => {
-                                if changed.is_err() { return; }
+                                if changed.is_err() {
+                                    if let Some(guard) = browser_sync_attach.take() {
+                                        Box::pin(guard.detach()).await;
+                                    }
+                                    return;
+                                }
                                 Ok(Ok(DaemonRemoteEvent {
                                     event: "desktop_local_projects_resync".into(),
                                     payload: serde_json::Value::Null,
@@ -2850,6 +2886,10 @@ impl DaemonServer {
                                     if let Some(stream) = desktop_stream.take() {
                                         stream.close().await;
                                     }
+                                    drop(desktop_profile_lock_guard.take());
+                                    if let Some(guard) = browser_sync_attach.take() {
+                                        Box::pin(guard.detach()).await;
+                                    }
                                 }
                                 line.clear();
                                 continue;
@@ -2862,7 +2902,12 @@ impl DaemonServer {
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 panel_resync_event("desktopEventsLagged")
                             }
-                            Err(broadcast::error::RecvError::Closed) => return,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                if let Some(guard) = browser_sync_attach.take() {
+                                    Box::pin(guard.detach()).await;
+                                }
+                                return;
+                            }
                         };
                         let Ok(mut line) = serde_json::to_string(&event) else {
                             continue;
@@ -2871,6 +2916,9 @@ impl DaemonServer {
                         if write_half.write_all(line.as_bytes()).await.is_err()
                             || write_half.flush().await.is_err()
                         {
+                            if let Some(guard) = browser_sync_attach.take() {
+                                Box::pin(guard.detach()).await;
+                            }
                             return;
                         }
                     }
@@ -3101,6 +3149,12 @@ impl DaemonServer {
                             // before it stops answering.
                             self.vault.drain_for_handover().await;
                             cron.await;
+                            // Pause daemon browser sync, close `BrowserLibrary`, and release
+                            // `sync.lock` before closing `registry.sqlite`.
+                            Box::pin(self.browser_sync.pause_for_handover()).await;
+                            // Flush WAL and release `registry.lock` so the successor can open
+                            // `<data>/browser/registry.sqlite` without contention.
+                            Box::pin(self.browser_registry.close_for_handover()).await;
                             break;
                         }
                         Ok(()) => {
@@ -3112,6 +3166,12 @@ impl DaemonServer {
                             // two generations may ever write `vault.db` or the audit chain.
                             self.vault.drain_for_handover().await;
                             cron.await;
+                            // Pause daemon browser sync, close `BrowserLibrary`, and release
+                            // `sync.lock` before closing `registry.sqlite`.
+                            Box::pin(self.browser_sync.pause_for_handover()).await;
+                            // Flush WAL and release `registry.lock` before answering
+                            // `CommitHandoverOk` so the successor opens `registry.sqlite` cleanly.
+                            Box::pin(self.browser_registry.close_for_handover()).await;
                             #[cfg(all(unix, feature = "local-split-qa"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-committed", &self.handover_manager).await;
                             DaemonResponse::CommitHandoverOk
@@ -3142,6 +3202,15 @@ impl DaemonServer {
                             {
                                 self.vault.restart_after_abort().await;
                             }
+                            if let Err(error) =
+                                Box::pin(self.browser_registry.reopen_after_abort()).await
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "Could not reopen browser registry after AbortHandover"
+                                );
+                            }
+                            Box::pin(self.browser_sync.resume_after_abort()).await;
                             #[cfg(all(unix, feature = "local-split-qa"))]
                             crate::daemon::qa_producers::note_authority_stage("predecessor-aborted", &self.handover_manager).await;
                             let resumed = self
@@ -3332,12 +3401,28 @@ impl DaemonServer {
                     // Boxed at the call site, like the machine-session arms below: the vault
                     // future only has to be opaque to `handle_client`'s layout, which otherwise
                     // overflows rustc's query depth limit in the integration-test crates.
-                    let owner = Box::pin(self.vault.owner_with_paired_hosts(
-                        uuid::Uuid::new_v4().to_string(),
-                        op,
-                        Some(self.paired_hosts.clone()),
-                    ));
-                    match owner.await {
+                    let owner = async {
+                        let remote_approvals = self.remote_state.remote_approvals();
+                        if let Some(remote_res) = Box::pin(
+                            ferryx_remote_gateway::remote::remote_approval::try_dispatch_owner_op(
+                                remote_approvals.as_ref(),
+                                &self.vault,
+                                &op,
+                                Some(&self.paired_hosts),
+                            ),
+                        )
+                        .await
+                        {
+                            return remote_res;
+                        }
+                        Box::pin(self.vault.owner_with_paired_hosts(
+                            uuid::Uuid::new_v4().to_string(),
+                            op,
+                            Some(self.paired_hosts.clone()),
+                        ))
+                        .await
+                    };
+                    match Box::pin(owner).await {
                         Ok(result) => DaemonResponse::VaultOwnerV1Ok { result },
                         Err(error) => {
                             let (message, code, details) = error.to_daemon_error();
@@ -3534,6 +3619,162 @@ impl DaemonServer {
                                 },
                             )
                             .await
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserAgentForward {
+                    host_id,
+                    request,
+                    is_agent,
+                    controller_auth,
+                }) => {
+                    Box::pin(crate::remote::browser_command_service::forward_browser_agent(
+                        &self.remote_state,
+                        &self.paired_hosts,
+                        host_id,
+                        request,
+                        is_agent,
+                        controller_auth,
+                    ))
+                    .await
+                }
+                Ok(DaemonRequest::BrowserListAll { controller_auth }) => {
+                    Box::pin(crate::remote::browser_command_service::list_all_browsers(
+                        &self.remote_state,
+                        &self.paired_hosts,
+                        controller_auth,
+                    ))
+                    .await
+                }
+                Ok(DaemonRequest::BrowserLoginSend {
+                    browser_id,
+                    target_host,
+                }) => {
+                    match Box::pin(
+                        self.remote_state
+                            .login_handoff()
+                            .send_login(&browser_id, &target_host),
+                    )
+                    .await
+                    {
+                        Ok(result) => match serde_json::to_value(&result) {
+                            Ok(result) => DaemonResponse::BrowserLoginSendOk { result },
+                            Err(error) => daemon_error(format!(
+                                "failed to serialize login handoff result: {error}"
+                            )),
+                        },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.to_string(),
+                            code: Some(error.code().to_owned()),
+                            details: None,
+                        },
+                    }
+                }
+                Ok(DaemonRequest::BrowserRegistryGet { since }) => {
+                    match Box::pin(self.browser_registry.get(since)).await {
+                        Ok(snapshot) => DaemonResponse::BrowserRegistryGetOk { snapshot },
+                        Err(error) => {
+                            let (message, code, details) = error.to_daemon_error();
+                            DaemonResponse::Error {
+                                message,
+                                code,
+                                details,
+                            }
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserRegistryApply { ops, base_revision }) => {
+                    let announces_lock_aware = ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            crate::daemon::protocol::BrowserRegistryOp::SetAppSeen {
+                                state: crate::daemon::protocol::AppSeenState::Aware
+                            }
+                        )
+                    });
+                    let touches_app_seen = ops.iter().any(|op| {
+                        matches!(op, crate::daemon::protocol::BrowserRegistryOp::SetAppSeen { .. })
+                    });
+                    match Box::pin(self.browser_registry.apply(ops, base_revision)).await {
+                        Ok(result) => {
+                            if announces_lock_aware {
+                                announced_profile_lock = true;
+                            }
+                            if touches_app_seen {
+                                Box::pin(self.browser_sync.refresh_old_app_pause()).await;
+                            }
+                            DaemonResponse::BrowserRegistryApplyOk { result }
+                        }
+                        Err(error) => {
+                            let (message, code, details) = error.to_daemon_error();
+                            DaemonResponse::Error {
+                                message,
+                                code,
+                                details,
+                            }
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserProfileHandover { profile_id }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Browser profile handover over daemon socket is local-only"
+                                .into(),
+                            details: None,
+                        }
+                    } else if let Some(headless) = self.remote_state.headless_browser() {
+                        match headless.request_profile_handover(&profile_id).await {
+                            Ok(result) => DaemonResponse::BrowserProfileHandoverOk { result },
+                            Err(error) => {
+                                crate::remote::browser_command_service::browser_error_response(
+                                    error,
+                                )
+                            }
+                        }
+                    } else {
+                        DaemonResponse::BrowserProfileHandoverOk {
+                            result: crate::daemon::protocol::ProfileHandoverResult::HandedOver {
+                                profile_id,
+                                closed_browser_ids: Vec::new(),
+                                closed_tab_ids: Vec::new(),
+                            },
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserSyncCall { op }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Browser sync over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match Box::pin(self.browser_sync.handle_sync_op(op)).await {
+                            Ok(value) => DaemonResponse::BrowserSyncCallOk { value },
+                            Err(error) => DaemonResponse::Error {
+                                message: error.message,
+                                code: Some(error.code.to_string()),
+                                details: error.details,
+                            },
+                        }
+                    }
+                }
+                Ok(DaemonRequest::BrowserLibraryCall { op }) => {
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Browser library over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        match Box::pin(self.browser_sync.handle_library_op(op)).await {
+                            Ok(value) => DaemonResponse::BrowserLibraryCallOk { value },
+                            Err(error) => DaemonResponse::Error {
+                                message: error.message,
+                                code: Some(error.code.to_string()),
+                                details: error.details,
+                            },
                         }
                     }
                 }

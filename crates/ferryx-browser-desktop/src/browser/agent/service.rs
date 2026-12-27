@@ -33,15 +33,23 @@ use super::protocol::{
     ControllerStanding, Principal, PAIRING_APPROVAL_TTL,
 };
 pub use super::runtime::{
-    act_fence, approval_reshow_left, check_fence, ensure_loaded, frame_origin_granted,
-    note_approval_answered, origin_has_eval_grant, persist, recheck_act, with_state, ActFence,
-    AgentSettings, ACT_FENCE, ADMITTED_CONTROLLER, APPROVAL_RESHOW_GRACE, RESOLVED, SERVICE,
+    acquire_authority, act_fence, approval_reshow_left, authority_lock_path, authority_store_path,
+    check_fence, ensure_loaded, frame_origin_granted, has_active_tab_lease,
+    inspect_local_controller_for_forward, next_tab_lease_expiry_for, note_approval_answered,
+    origin_has_eval_grant, persist, production_data_dir, reacquire_authority, recheck_act,
+    recheck_read_grant, release_authority_for_handover, release_authority_sync,
+    request_and_await_remote_approval, request_requires_remote_approval, set_lease_change_observer,
+    set_upload_cleanup_hook, tool_requires_remote_approval, with_state, ActFence, AgentSettings,
+    AuthorityFileLock, LocalForwardedController, ACT_FENCE, ADMITTED_CONTROLLER,
+    APPROVAL_RESHOW_GRACE, AUTHORITY_HANDOVER_TIMEOUT, ENGINE_TAB_LEASE_ALIAS, RESOLVED, SERVICE,
 };
 #[cfg(all(
     any(test, feature = "test-support"),
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
-pub use super::runtime::{admitted_act_fence_for_test, with_state_for_test};
+pub use super::runtime::{
+    admitted_act_fence_for_test, with_settings_for_test, with_state_for_test,
+};
 #[cfg(test)]
 use super::runtime::{load_registry_file, write_registry_file, PersistedFile};
 use crate::browser::download::DownloadRecord;
@@ -52,9 +60,11 @@ use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 /// Emitted to the app chrome whenever the pending approval list changes.
 pub const BROWSER_AGENT_APPROVALS_EVENT: &str = "browser_agent_approvals_changed";
 
-pub fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
+pub fn notify_desktop_approvals<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    pending: &[PendingApproval],
+) {
     use super::protocol::ApprovalKind;
-    let pending = SERVICE.lock().state.pending_approvals(Instant::now());
     let alerts: Vec<crate::hooks::BrowserApprovalAlert> = pending
         .iter()
         .map(|approval| {
@@ -86,6 +96,11 @@ pub fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
     crate::hooks::sync_browser_approvals(app, &alerts);
     let _ = app.emit(BROWSER_AGENT_APPROVALS_EVENT, pending);
     RESOLVED.notify_waiters();
+}
+
+pub fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let pending = SERVICE.lock().state.pending_approvals(Instant::now());
+    notify_desktop_approvals(app, &pending);
 }
 
 /// What the app chrome was last told about the tabs controllers act on, and the lease expiry a
@@ -428,8 +443,7 @@ fn settle_spent(state: &mut AuthorityState, spent: SpentCapability, response: &B
 
 static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> =
     LazyLock::new(Default::default);
-static CREDENTIAL_GRANTS: LazyLock<crate::browser::vault::grants::CredentialGrants> =
-    LazyLock::new(Default::default);
+use ferryx_browser_host::browser::agent::runtime::CREDENTIAL_GRANTS;
 
 fn credential_binding(browser_id: &str, handle: &str, generation: u64) -> Result<String, IpcError> {
     ACT_FENCE

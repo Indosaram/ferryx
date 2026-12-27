@@ -12,6 +12,9 @@ pub use ferryx_remote_gateway::remote::attach_router;
 pub mod backend;
 pub use ferryx_browser::remote::browser_protocol;
 pub use ferryx_browser_host::remote::{browser_admission, browser_backend, browser_ws};
+pub use ferryx_remote_gateway::remote::browser_agent_ws;
+#[cfg(all(test, feature = "desktop"))]
+mod browser_agent_ws_tests;
 pub use ferryx_remote_core::browser_security;
 pub use ferryx_remote_core::companion_state;
 pub use ferryx_remote_core::device_key;
@@ -42,6 +45,7 @@ pub use ferryx_remote_gateway::remote::push_actor;
 pub mod reference_chat;
 pub mod relay_client;
 pub use ferryx_remote_core::relay_mux;
+pub use ferryx_remote_gateway::remote::remote_approval;
 #[cfg(feature = "remote-desktop")]
 pub use ferryx_remote_gateway::remote::remote_desktop;
 pub mod repo_discovery;

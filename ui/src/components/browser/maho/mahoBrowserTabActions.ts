@@ -10,6 +10,7 @@ import { browserErrorText } from "../../../lib/browserErrorText";
 import { closeBrowser } from "../../../lib/browserTauri";
 import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { sharedClosedTabStack, type ClosedBrowserTab } from "../../../lib/closedTabStack";
+import { isForeignLocalhostTab } from "../../../lib/syncedTabBehavior";
 import { closeBrowserSessionFromSplit } from "../../../lib/worktreeBrowserBridge";
 import {
   browserSessionPendingOnShow,
@@ -136,12 +137,16 @@ export function tabErrorText(tab: BrowserStoreTab): string | null {
 export async function activateMahoTab(store: BrowserStore, browserId: string, onActivate?: (id: string) => void): Promise<void> {
   // Waits for a pending Unload, then brings the session back on the same browserId when the row has
   // none: unloaded, restored at launch, or failed (an errored session is adopted if it still lives).
-  // A live tab activates in the same tick, as a click on it expects.
-  const before = store.getState().tabs[browserId];
+  // Foreign localhost tabs NEVER open a local session — they select the row so the canvas opens
+  // Live View (if origin is online) or renders "Only on <machine>" (if offline).
+  const beforeState = store.getState();
+  const before = beforeState.tabs[browserId];
   let restored = false;
-  if (browserSessionPendingOnShow(browserId, store) || (before && tabNeedsSession(before))) {
-    await ensureBrowserSessionOnShow(browserId, store);
-    restored = true;
+  if (!isForeignLocalhostTab(before, beforeState.localMachineId)) {
+    if (browserSessionPendingOnShow(browserId, store) || (before && tabNeedsSession(before))) {
+      await ensureBrowserSessionOnShow(browserId, store);
+      restored = true;
+    }
   }
   const tab = store.getState().tabs[browserId];
   if (!tab) return;

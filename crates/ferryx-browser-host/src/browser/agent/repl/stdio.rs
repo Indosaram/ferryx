@@ -8,13 +8,21 @@ use crate::browser::agent::pipe::SocketTransport;
 /// `ferryx browser repl`: reads commands from stdin as the selected paired controller
 /// (`--controller`/`FERRYX_BROWSER_CONTROLLER`, else the default selection).
 pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
+    run_stdio_with_host(controller, None).await
+}
+
+/// `ferryx browser repl --host <id>`: runs the REPL against a paired host when `host` is set.
+pub async fn run_stdio_with_host(
+    controller: Option<String>,
+    host: Option<String>,
+) -> Result<(), String> {
     use std::io::IsTerminal;
     let input = if std::io::stdin().is_terminal() {
         Input::Terminal
     } else {
         Input::Script
     };
-    let transport = SocketTransport::new(controller);
+    let transport = SocketTransport::with_host(controller, host);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     Session::new(&transport, input)
         .run(stdin, tokio::io::stdout(), || async {

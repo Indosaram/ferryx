@@ -9,11 +9,26 @@
 
 export type HostRequest = (path: string, init?: RequestInit) => Promise<Response>;
 
+export type MachineTabOwner = "desktop" | "headless" | "none";
+export type MachineTabState = "live" | "asleep";
+
 export interface BrowserSessionSummary {
   browserId: string;
   title?: string;
   url?: string;
   visible?: boolean;
+  /** Shared registry tab identifier when listed by a Machine + Control peer. */
+  tabId?: string;
+  /** Machine identifier owning this entry. */
+  machineId?: string;
+  hostId?: string;
+  hostLabel?: string;
+  /** Local runtime owner on that machine (`"desktop"`, `"headless"`, or `"none"` when asleep). */
+  owner?: MachineTabOwner;
+  /** Lifecycle state on that machine (`"live"` or `"asleep"`). */
+  state?: MachineTabState;
+  profileId?: string;
+  isAgentTab?: boolean;
 }
 
 /** Every headless tab's browser id starts with this; desktop tab ids never do. */

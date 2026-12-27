@@ -449,6 +449,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             )),
         )
         .route(
+            "/api/v1/vault/policy",
+            get(super::vault_sync_api::policy_get)
+                .post(super::vault_sync_api::policy_apply)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::vault::policy_sync::MAX_SEALED_POLICY_JSON_BYTES,
+                )),
+        )
+        .route(
             "/api/v1/vault/use",
             post(vault_use).layer(axum::extract::DefaultBodyLimit::max(
                 crate::vault::holder::VAULT_USE_MAX_REQUEST_BYTES,
@@ -463,6 +471,16 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/vault/approver",
             post(vault_approver_request)
                 .layer(axum::extract::DefaultBodyLimit::max(VAULT_ANSWER_MAX_BYTES)),
+        )
+        .route(
+            "/api/v1/vault/approvals/pending",
+            get(vault_remote_approvals_pending),
+        )
+        .route(
+            "/api/v1/vault/approvals/{approval_id}/decide",
+            post(vault_remote_approval_decide).layer(axum::extract::DefaultBodyLimit::max(
+                crate::remote::remote_approval::REMOTE_APPROVAL_BODY_MAX_BYTES,
+            )),
         )
         .route(
             "/api/v1/workspace/paste-upload",
@@ -535,6 +553,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             delete(close_headless_browser_session),
         )
         .route(
+            "/api/v1/browser/profiles",
+            get(list_headless_browser_profiles),
+        )
+        .route(
             "/api/v1/browser/engine",
             get(headless_browser_engine_status),
         )
@@ -544,6 +566,16 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/browser/command", post(browser_command))
         .route("/api/v1/browser/identify", get(identify_browser_session))
+        .route(
+            "/api/v1/browser/login-handoff",
+            post(browser_login_handoff).layer(axum::extract::DefaultBodyLimit::max(
+                crate::browser::login_handoff::LOGIN_HANDOFF_MAX_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/browser/agent",
+            get(super::browser_agent_ws::ws_browser_agent_handler),
+        )
         .route("/api/v1/browser/{browserId}", get(ws_browser_handler))
         .route("/api/v1/workspace/dag", get(super::dag_api::ws_dag_handler))
         .route(

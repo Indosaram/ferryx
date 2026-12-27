@@ -4,6 +4,10 @@ pub use ferryx_daemon_client::daemon::agent_state;
 pub use ferryx_remote_gateway::daemon::agent_observer;
 pub mod browser_cli_endpoint;
 pub mod browser_command;
+pub use ferryx_remote_gateway::daemon::browser_registry;
+#[cfg(all(test, unix))]
+mod browser_registry_daemon_tests;
+pub mod browser_sync;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
 pub use ferryx_daemon_protocol::control;

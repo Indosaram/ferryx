@@ -607,3 +607,744 @@ async fn headless_tabs_outlive_a_desktop_attaching_with_its_own_scope() {
     let listed = attached.list_sessions(&desktop_scope).await.unwrap();
     assert_eq!(listed.len(), 1, "only the desktop's own tab is left");
 }
+
+/// Headless remote commands (`snapshot` in elements and text mode, `click`, `fill`, `keypress`,
+/// `insertText`, `scroll`, `eval`) execute through the unified `observe.js` + `daemon_host`
+/// automation path rather than maintaining duplicate private scripts.
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+#[tokio::test]
+async fn headless_commands_delegate_through_unified_observe_and_cdp_path_without_private_scripts() {
+    let engine = FakeEngine::ready();
+    *engine.eval_responder.lock() = Some(Box::new(|script: &str| {
+        if script.contains(r#""mode":"text""#) {
+            return serde_json::json!({
+                "ok": true,
+                "url": "https://example.com/",
+                "title": "Example",
+                "elements": [{
+                    "reference": "d1.1",
+                    "role": "button",
+                    "name": "Continue",
+                    "tagName": "button",
+                }],
+                "text": "[d1.1] button \"Continue\"",
+                "truncated": false,
+                "frames": [],
+            })
+            .to_string();
+        }
+        if script.contains(r#""op":"observe""#) {
+            return serde_json::json!({
+                "ok": true,
+                "url": "https://example.com/",
+                "title": "Example",
+                "elements": [{
+                    "reference": "d1.1",
+                    "role": "button",
+                    "name": "Continue",
+                    "tagName": "button",
+                }],
+                "truncated": false,
+                "frames": [],
+            })
+            .to_string();
+        }
+        if script.contains(r#""op":"act""#) {
+            return serde_json::json!({ "ok": true }).to_string();
+        }
+        if script == "2 + 2" {
+            return "4".into();
+        }
+        "true".into()
+    }));
+
+    let backend = HeadlessBrowserBackend::new(engine.clone());
+    let tab = backend
+        .open_tab("https://example.com", DEFAULT_VIEWPORT, None)
+        .await
+        .unwrap();
+    let svc = backend.service();
+    svc.claim_driver(&tab.browser_id, "dev-1", "conn-1", "sub-1", 1)
+        .await
+        .unwrap();
+
+    let instance_id = backend
+        .manager()
+        .get_instance_id(&tab.browser_id)
+        .expect("instance_id");
+    let desktop_epoch = backend.remote_service().desktop_epoch().to_string();
+    let generation = backend
+        .manager()
+        .get_state(&tab.browser_id)
+        .expect("tab state")
+        .generation
+        .to_string();
+
+    let cmd = |name: &str, params: Option<serde_json::Value>| BrowserCommandContext {
+        browser_id: tab.browser_id.clone(),
+        command: name.into(),
+        params,
+        document_generation: Some(generation.clone()),
+        browser_instance_id: Some(instance_id.clone()),
+        desktop_epoch: Some(desktop_epoch.clone()),
+        lease_epoch: Some("1".into()),
+        device_id: Some("dev-1".into()),
+        connection_id: Some("conn-1".into()),
+    };
+
+    // Snapshot (elements mode) uses observe.js isolated-world script, not AUTOMATION_SNAPSHOT_SCRIPT.
+    let snap = svc
+        .execute_command(cmd("snapshot", None))
+        .await
+        .expect("snapshot succeeds")
+        .value
+        .unwrap();
+    let snap_id = snap["snapshotId"].as_str().unwrap().to_string();
+    let map_rev = snap["mapRevision"].as_u64().unwrap();
+    assert_eq!(snap["elements"][0]["ref"], "d1.1");
+
+    // Snapshot (text mode) now works on headless tabs via the unified observe path.
+    let text_snap = svc
+        .execute_command(cmd("snapshot", Some(serde_json::json!({ "mode": "text" }))))
+        .await
+        .expect("text snapshot succeeds")
+        .value
+        .unwrap();
+    assert!(
+        text_snap["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Continue"),
+        "{text_snap}"
+    );
+
+    // Click and fill by reference resolve through unified observe.js act script (isolated world).
+    svc.execute_command(cmd(
+        "click",
+        Some(serde_json::json!({
+            "reference": "d1.1",
+            "snapshotId": snap_id,
+            "mapRevision": map_rev,
+        })),
+    ))
+    .await
+    .expect("click succeeds");
+
+    svc.execute_command(cmd(
+        "fill",
+        Some(serde_json::json!({
+            "reference": "d1.1",
+            "value": "hello",
+            "snapshotId": snap_id,
+            "mapRevision": map_rev,
+        })),
+    ))
+    .await
+    .expect("fill succeeds");
+
+    // Eval also works through the unified path.
+    let eval_res = svc
+        .execute_command(cmd("eval", Some(serde_json::json!({ "script": "2 + 2" }))))
+        .await
+        .expect("eval succeeds")
+        .value
+        .unwrap();
+    assert_eq!(eval_res["result"], "4");
+
+    // Verify all snapshot/act calls used the isolated unified observe.js script and never the
+    // retired private AUTOMATION_SNAPSHOT_SCRIPT (`querySelectorAll('a[href], button`).
+    let scripts = engine.eval_scripts.lock().clone();
+    assert!(
+        scripts
+            .iter()
+            .any(|(isolated, s)| *isolated && s.contains(r#""op":"observe""#)),
+        "expected isolated observe.js call"
+    );
+    assert!(
+        scripts
+            .iter()
+            .any(|(isolated, s)| *isolated && s.contains(r#""op":"act""#)),
+        "expected isolated observe.js act call"
+    );
+    assert!(
+        !scripts
+            .iter()
+            .any(|(_, s)| s.contains("querySelectorAll('a[href], button")),
+        "private AUTOMATION_SNAPSHOT_SCRIPT must not run"
+    );
+}
+
+#[tokio::test]
+async fn distinct_profile_ids_open_their_cef_profile_dirs_and_create_owner_locks() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    engine.profile_pids.lock().insert("work".into(), 7001);
+    engine.profile_pids.lock().insert("personal".into(), 7002);
+
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+    backend.set_profile_dir_override("work", "dir-work");
+    backend.set_profile_dir_override("personal", "dir-personal");
+
+    let work_tab = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://work.example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: Some("tab-w1".into()),
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .expect("work tab opens");
+
+    let personal_tab = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://personal.example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("personal".into()),
+                tab_id: Some("tab-p1".into()),
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .expect("personal tab opens");
+
+    let work_dir = crate::browser::data_paths::cef_profile_dir(root.path(), "dir-work");
+    let personal_dir = crate::browser::data_paths::cef_profile_dir(root.path(), "dir-personal");
+    assert_eq!(work_tab.profile_dir.as_deref(), Some(work_dir.as_path()));
+    assert_eq!(
+        personal_tab.profile_dir.as_deref(),
+        Some(personal_dir.as_path())
+    );
+    assert_eq!(work_tab.login_state, LoginState::Shared);
+    assert_eq!(personal_tab.login_state, LoginState::Shared);
+    assert_eq!(backend.owned_profile_ids(), ["personal", "work"]);
+    assert_eq!(backend.profile_engine_pid("work"), Some(7001));
+    assert_eq!(backend.profile_engine_pid("personal"), Some(7002));
+
+    let work_lock = inspect_profile_lock(&work_dir)
+        .unwrap()
+        .expect("work ferryx-owner.lock created");
+    assert_eq!(work_lock.owner, ProfileOwnerKind::Daemon);
+    assert_eq!(work_lock.pid, std::process::id());
+    assert_eq!(work_lock.engine_pid, Some(7001));
+
+    let personal_lock = inspect_profile_lock(&personal_dir)
+        .unwrap()
+        .expect("personal ferryx-owner.lock created");
+    assert_eq!(personal_lock.owner, ProfileOwnerKind::Daemon);
+    assert_eq!(personal_lock.engine_pid, Some(7002));
+
+    // Verify FakeEngine received each profile's exact cef_profile_dir.
+    let opened = engine.opened_profiles.lock().clone();
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[0].0, "work");
+    assert_eq!(opened[0].1, work_dir);
+    assert_eq!(opened[1].0, "personal");
+    assert_eq!(opened[1].1, personal_dir);
+
+    // Closing the last tab in `work` stops its engine and releases its lock without touching `personal`.
+    backend
+        .close_tab(&work_tab.state.browser_id)
+        .await
+        .expect("work tab closes");
+    assert_eq!(inspect_profile_lock(&work_dir).unwrap(), None);
+    assert!(inspect_profile_lock(&personal_dir).unwrap().is_some());
+    assert_eq!(engine.stopped_profiles.lock().as_slice(), ["work"]);
+    assert!(work_dir.is_dir(), "profile dir must never be deleted");
+}
+
+#[tokio::test]
+async fn handover_to_desktop_closes_idle_daemon_profile_and_releases_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+    backend.set_app_seen_override(Some(AppSeenState::Aware));
+
+    let opened = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: Some("tab-1".into()),
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap();
+    let work_dir = crate::browser::data_paths::cef_profile_dir(root.path(), "work");
+    assert_eq!(
+        inspect_profile_lock(&work_dir).unwrap().unwrap().owner,
+        ProfileOwnerKind::Daemon
+    );
+
+    // Handover succeeds immediately because there is no driver lease, agent lease, viewer, or
+    // unsaved form input.
+    let result = backend.request_profile_handover("work").await.unwrap();
+    assert_eq!(
+        result,
+        ProfileHandoverResult::HandedOver {
+            profile_id: "work".into(),
+            closed_browser_ids: vec![opened.state.browser_id.clone()],
+            closed_tab_ids: vec!["tab-1".into()],
+        }
+    );
+    assert_eq!(engine.stopped_profiles.lock().as_slice(), ["work"]);
+    assert_eq!(inspect_profile_lock(&work_dir).unwrap(), None);
+    assert!(backend.owned_profile_ids().is_empty());
+
+    // Desktop can immediately take ownership of the profile directory.
+    let desktop_lock =
+        ProfileOwnerLock::try_acquire(&work_dir, ProfileOwnerKind::Desktop, Some(8888))
+            .expect("desktop acquires lock immediately after handover");
+    assert_eq!(desktop_lock.record().owner, ProfileOwnerKind::Desktop);
+    assert_eq!(desktop_lock.record().engine_pid, Some(8888));
+
+    // While desktop holds the lock, a daemon open in the same profile is refused with ProfileInUse.
+    let refused = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await;
+    assert_eq!(
+        refused,
+        Err(RemoteBrowserError::ProfileInUse {
+            profile_id: "work".into(),
+            owner: "desktop".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn handover_stays_with_daemon_while_blocked_and_emits_ready_once_cleared() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+    backend.set_app_seen_override(Some(AppSeenState::Aware));
+
+    let ready_events: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&ready_events);
+    backend.set_event_sink(Arc::new(move |event, payload| {
+        sink_events.lock().push((event.to_string(), payload));
+    }));
+
+    let agent_leased_tabs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let lease_probe = Arc::clone(&agent_leased_tabs);
+    backend.set_agent_lease_checker(Some(Arc::new(move |browser_id: &str| {
+        lease_probe.lock().contains(browser_id)
+    })));
+
+    let opened = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: Some("tab-busy".into()),
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap();
+    let browser_id = opened.state.browser_id.clone();
+    let tab_label = opened.state.webview_label.clone();
+    let work_dir = crate::browser::data_paths::cef_profile_dir(root.path(), "work");
+    let svc = backend.service();
+
+    // 1. Arm all 4 blockers simultaneously: driver lease, agent lease, active viewer, unsaved form.
+    let (viewer_sub, _, _, _) = svc
+        .subscribe_viewer(&browser_id, "phone-1", "viewer-1", None)
+        .await
+        .unwrap();
+    svc.claim_driver(&browser_id, "phone-1", "conn-1", "driver-sub-1", 1)
+        .await
+        .unwrap();
+    agent_leased_tabs.lock().insert(browser_id.clone());
+    engine.unsaved_form_tabs.lock().insert(tab_label.clone());
+
+    let res = backend.request_profile_handover("work").await.unwrap();
+    match res {
+        ProfileHandoverResult::InUse {
+            profile_id,
+            blocking_tabs,
+        } => {
+            assert_eq!(profile_id, "work");
+            assert_eq!(blocking_tabs.len(), 1);
+            assert_eq!(blocking_tabs[0].browser_id, browser_id);
+            assert_eq!(blocking_tabs[0].tab_id.as_deref(), Some("tab-busy"));
+            assert_eq!(
+                blocking_tabs[0].reasons,
+                vec![
+                    HandoverBlockReason::DriverLease,
+                    HandoverBlockReason::AgentLease,
+                    HandoverBlockReason::ActiveViewer,
+                    HandoverBlockReason::UnsavedFormInput,
+                ]
+            );
+        }
+        other => panic!("expected InUse with all 4 blockers, got {other:?}"),
+    }
+    assert!(
+        inspect_profile_lock(&work_dir).unwrap().is_some(),
+        "daemon must keep profile lock while InUse"
+    );
+    assert!(ready_events.lock().is_empty());
+
+    // 2. Clear driver lease -> still blocked by agent lease, viewer, unsaved form.
+    svc.release_driver("driver-sub-1", 1).await.unwrap();
+    assert!(ready_events.lock().is_empty());
+
+    // 3. Clear active viewer -> still blocked by agent lease and unsaved form.
+    svc.unsubscribe_viewer(&browser_id, &viewer_sub)
+        .await
+        .unwrap();
+    assert!(ready_events.lock().is_empty());
+
+    // 4. Clear agent lease -> still blocked by unsaved form.
+    agent_leased_tabs.lock().remove(&browser_id);
+    backend.reevaluate_pending_handovers().await;
+    assert!(ready_events.lock().is_empty());
+
+    // 5. Clear unsaved form input -> last blocker cleared, `browserProfileHandoverReady` fires!
+    engine.unsaved_form_tabs.lock().remove(&tab_label);
+    backend.reevaluate_pending_handovers().await;
+    assert_eq!(
+        ready_events.lock().as_slice(),
+        [(
+            BROWSER_PROFILE_HANDOVER_READY_EVENT.to_string(),
+            serde_json::json!({ "profileId": "work" }),
+        )]
+    );
+
+    // 6. Desktop now retries handover and takes over cleanly.
+    let handed_over = backend.request_profile_handover("work").await.unwrap();
+    assert_eq!(
+        handed_over,
+        ProfileHandoverResult::HandedOver {
+            profile_id: "work".into(),
+            closed_browser_ids: vec![browser_id],
+            closed_tab_ids: vec!["tab-busy".into()],
+        }
+    );
+    assert_eq!(inspect_profile_lock(&work_dir).unwrap(), None);
+}
+
+#[tokio::test]
+async fn desktop_quit_does_not_start_any_daemon_engine_until_first_headless_request() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+    backend.set_app_seen_override(Some(AppSeenState::Aware));
+
+    // Simulate desktop attaching and then quitting.
+    let desktop_guard = backend.track_attached_desktop(true);
+    assert!(engine.opened.lock().is_empty());
+    assert!(backend.owned_profile_ids().is_empty());
+
+    drop(desktop_guard);
+
+    // Daemon MUST NOT spawn any engine eagerly on desktop quit.
+    assert!(engine.opened.lock().is_empty());
+    assert!(engine.opened_profiles.lock().is_empty());
+    assert!(backend.owned_profile_ids().is_empty());
+
+    // First headless request starts the engine lazily.
+    let opened = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("default".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.effective_profile_id, "default");
+    assert_eq!(engine.opened_profiles.lock().len(), 1);
+    assert_eq!(backend.owned_profile_ids(), ["default"]);
+}
+
+#[tokio::test]
+async fn app_seen_and_unannounced_desktop_and_system_webview_rules_are_enforced() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+
+    // 1. Fresh headless-only machine (`appSeen == None`, no legacy desktop data) -> real profile, shared.
+    let fresh = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.effective_profile_id, "work");
+    assert_eq!(
+        fresh.profile_dir,
+        Some(crate::browser::data_paths::cef_profile_dir(
+            root.path(),
+            "work"
+        ))
+    );
+    assert_eq!(fresh.login_state, LoginState::Shared);
+    backend.close_tab(&fresh.state.browser_id).await.unwrap();
+
+    // 2. `appSeen == Old` -> falls back to `remote-headless` and reports `Separate`.
+    backend.set_app_seen_override(Some(AppSeenState::Old));
+    let old_tab = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_tab.effective_profile_id, HEADLESS_PROFILE_ID);
+    assert_eq!(old_tab.profile_dir, Some(headless_profile_dir(root.path())));
+    assert_eq!(old_tab.login_state, LoginState::Separate);
+    backend.close_tab(&old_tab.state.browser_id).await.unwrap();
+
+    // 3. `appSeen == Aware` + `bundled_app_lock_aware == true`, BUT an unannounced desktop app
+    // attaches -> MUST still count as `Old` and fall back to `remote-headless` (`Separate`)!
+    backend.set_app_seen_override(Some(AppSeenState::Aware));
+    backend.set_bundled_app_lock_aware(true);
+    let old_app_guard = backend.track_attached_desktop(false);
+    let unannounced_tab = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unannounced_tab.effective_profile_id, HEADLESS_PROFILE_ID);
+    assert_eq!(
+        unannounced_tab.profile_dir,
+        Some(headless_profile_dir(root.path()))
+    );
+    assert_eq!(unannounced_tab.login_state, LoginState::Separate);
+    backend
+        .close_tab(&unannounced_tab.state.browser_id)
+        .await
+        .unwrap();
+    drop(old_app_guard);
+
+    // 4. Once unannounced app detaches and `appSeen == Aware`, real profile opens again (`Shared`),
+    // while a system-webview origin tab opens in the Chromium profile with `loginState: Separate`.
+    let webview_origin = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: Some(BrowserEngine::System),
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap();
+    assert_eq!(webview_origin.effective_profile_id, "work");
+    assert_eq!(
+        webview_origin.profile_dir,
+        Some(crate::browser::data_paths::cef_profile_dir(
+            root.path(),
+            "work"
+        ))
+    );
+    assert_eq!(webview_origin.login_state, LoginState::Separate);
+}
+
+#[tokio::test]
+async fn legacy_remote_headless_profile_lists_as_headless_only_when_non_empty_and_never_deleted() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+
+    // Absent -> only Default listed.
+    let before = backend.list_profiles().await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].id, "default");
+
+    // Empty remote-headless dir -> still not listed.
+    let legacy_dir = headless_profile_dir(root.path());
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let empty_list = backend.list_profiles().await;
+    assert!(
+        !empty_list.iter().any(|p| p.id == HEADLESS_PROFILE_ID),
+        "empty remote-headless must not be listed: {empty_list:?}"
+    );
+
+    // Populated remote-headless dir -> listed as profile "Headless", and untouched on disk.
+    let sentinel = legacy_dir.join("Local State");
+    std::fs::write(&sentinel, b"{\"os_crypt\":{}}").unwrap();
+    let with_data = backend.list_profiles().await;
+    let headless_entry = with_data
+        .iter()
+        .find(|p| p.id == HEADLESS_PROFILE_ID)
+        .expect("legacy remote-headless listed as Headless");
+    assert_eq!(headless_entry.name, "Headless");
+    assert!(headless_entry.is_legacy_headless);
+    assert!(
+        sentinel.is_file(),
+        "legacy data must never be deleted or renamed"
+    );
+}
+
+#[tokio::test]
+async fn missing_engine_returns_typed_engine_not_installed_for_named_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::with_readiness(Err(RemoteBrowserError::EngineNotInstalled {
+        installable: true,
+    }));
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+    let err = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteBrowserError::EngineNotInstalled { installable: true }
+    );
+    assert!(backend.owned_profile_ids().is_empty());
+    let work_dir = crate::browser::data_paths::cef_profile_dir(root.path(), "work");
+    assert!(
+        !work_dir.exists(),
+        "refused open must not create lock or dir"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backend_reclaims_stale_lock_only_after_killed_owner_pid_is_dead() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::ready();
+    let backend = HeadlessBrowserBackend::with_data_root(engine.clone(), root.path().to_path_buf());
+    backend.set_app_seen_override(Some(AppSeenState::Aware));
+
+    let work_dir = crate::browser::data_paths::cef_profile_dir(root.path(), "work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Spawn a real child standing in for a crashed desktop owner.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id();
+    let stale_record = ProfileOwnerLockRecord {
+        owner: ProfileOwnerKind::Desktop,
+        pid,
+        engine_pid: Some(pid),
+        owner_start_time: ferryx_foundation::util::process_start_time(pid),
+        engine_start_time: ferryx_foundation::util::process_start_time(pid),
+        acquired_at_ms: 1_700_000_000_000,
+    };
+    std::fs::write(
+        crate::browser::profile_lock::profile_owner_lock_path(&work_dir),
+        serde_json::to_string(&stale_record).unwrap(),
+    )
+    .unwrap();
+
+    // While child PID is alive, daemon MUST refuse with ProfileInUse.
+    let refused = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await;
+    assert_eq!(
+        refused,
+        Err(RemoteBrowserError::ProfileInUse {
+            profile_id: "work".into(),
+            owner: "desktop".into(),
+        })
+    );
+
+    // `kill -9` and reap the owner; now daemon proves the PID dead and reclaims the profile.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    let _ = child.wait();
+
+    let opened = backend
+        .open_tab_in_profile(
+            OpenHeadlessTabRequest {
+                url: "https://example.com".into(),
+                viewport: Some(DEFAULT_VIEWPORT),
+                profile_id: Some("work".into()),
+                tab_id: None,
+                origin_engine: None,
+            },
+            None,
+            BrowserSecurityContext::Remote,
+        )
+        .await
+        .expect("dead owner lock reclaimed cleanly");
+    assert_eq!(opened.effective_profile_id, "work");
+    assert_eq!(
+        inspect_profile_lock(&work_dir).unwrap().unwrap().owner,
+        ProfileOwnerKind::Daemon
+    );
+}

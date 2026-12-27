@@ -199,6 +199,13 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     if server.vault.is_ready() {
         capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY);
     }
+    if server.browser_registry.is_available() {
+        capabilities.push(crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY);
+    }
+    capabilities.push(crate::daemon::protocol::BROWSER_PROFILE_HANDOVER_CAPABILITY);
+    if server.browser_sync.is_available() {
+        capabilities.push(crate::daemon::protocol::BROWSER_SYNC_CAPABILITY);
+    }
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY);
@@ -313,7 +320,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
         ensure!(value["accessScope"] == serde_json::to_value(expected)?, "capability scope mismatch");
         let machine_terminal_ready = server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok() && services.workspaces.journal.session_revision().is_ok());
         let expected_capabilities = if machine {
-            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "vaultCausalV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
+            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "vaultCausalV1", "remoteApprovalV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
@@ -344,6 +351,10 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
             capabilities.push(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
+            // Full ticketed browser-agent WebSocket (`/api/v1/browser/agent`).
+            capabilities.push(crate::remote::server::BROWSER_AGENT_CAPABILITY);
+            // One-shot single-site login handoff (`/api/v1/browser/login-handoff`).
+            capabilities.push(crate::remote::server::BROWSER_LOGIN_HANDOFF_CAPABILITY);
             #[cfg(feature = "hub")]
             if crate::hub_runtime::supervisor_available() {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);

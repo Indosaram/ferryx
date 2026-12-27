@@ -9,6 +9,8 @@ publish = false
 
 [features]
 default = []
+# Modules enabled on desktop/workstation hosts (headless CEF DaemonBrowserAgentHost).
+desktop-host = ["ferryx-browser-host/desktop"]
 # Forwarded from `ferryx` when the QA barrier/protocol features are enabled.
 local-split-qa = [
     "ferryx-foundation/local-split-qa",
@@ -36,6 +38,7 @@ test-support = [
     "ferryx-remote-relay-client/test-support",
     "ferryx-scope/test-support",
     "ferryx-ssh/test-support",
+    "ferryx-vault/test-support",
     "ferryx-worktree/test-support",
 ]
 
@@ -79,14 +82,17 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 bytes = "1.12"
 dirs = "6"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 futures-util = "0.3"
 if-addrs = "0.13"
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "9d4428601bd3780c7f2f488c4db9388e5058da6c" }
 notify = "8"
 parking_lot = "0.12"
+rand = "0.8"
 regex = "1"
 # The paired-phone mail watcher posts to the relay (daemon/mail_watcher_host.rs).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"

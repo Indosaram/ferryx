@@ -105,6 +105,7 @@ pub fn gateway_capability_names(
         // retryable until the successor generation takes the writer lock.
         capabilities.push(crate::vault::VAULT_SYNC_CAPABILITY);
         capabilities.push(crate::vault::VAULT_CAUSAL_CAPABILITY);
+        capabilities.push(crate::vault::REMOTE_APPROVAL_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_CAPABILITY);
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_CAPABILITY);
         capabilities.push(crate::remote::machine_protocol::LAYOUT_SYNC_CAPABILITY);
@@ -148,6 +149,10 @@ pub fn gateway_capability_names(
         capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
+        // Full ticketed browser-agent WebSocket (`/api/v1/browser/agent`), Machine + Control only.
+        capabilities.push(BROWSER_AGENT_CAPABILITY);
+        // One-shot sealed/signed single-site login handoff (`/api/v1/browser/login-handoff`), Machine + Control only.
+        capabilities.push(BROWSER_LOGIN_HANDOFF_CAPABILITY);
         if supervisor {
             capabilities.extend_from_slice(
                 crate::supervisor_bridge::supervisor_gateway_bridge().supervisor_capabilities(),

@@ -12,17 +12,25 @@
 
 import { DndContext, PointerSensor, KeyboardSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
+import { X } from "lucide-react";
 import { useCallback, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 
 import {
   browserStore,
+  selectAgentTabs,
   selectFocusedBrowserId,
   selectSpaceList,
   useBrowserStore,
   type BrowserStore,
 } from "../../../state/browserStore";
+import type { BrowserSyncStatus } from "../../../lib/browserSync";
 import { useBrowserTabNavigation } from "../../../lib/browserTabNavigation";
 import { isMacHost } from "../../../lib/platform";
+import type {
+  LiveViewOffer,
+  LocalWorkspaceKeysLookup,
+  RemoteLiveTabsLookup,
+} from "../../../lib/syncedTabBehavior";
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { MahoCreateSpace } from "./MahoCreateSpace";
 import { MahoActionRow } from "./MahoActionRow";
@@ -30,9 +38,11 @@ import { MahoFavoritesGrid } from "./MahoFavoritesGrid";
 import { MahoPinnedSection, MahoSpaceHeader } from "./MahoPinnedSection";
 import { MahoSidebarFooter } from "./MahoSidebarFooter";
 import { MahoSidebarTopBar } from "./MahoSidebarTopBar";
+import { MahoSyncStatusBadge } from "./MahoSyncStatusBadge";
 import { MahoTodayList } from "./MahoTodayList";
-import { applyMahoDrop, parseMahoDragId } from "./mahoBrowserTabActions";
+import { applyMahoDrop, displayHost, parseMahoDragId } from "./mahoBrowserTabActions";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import type { SyncedTabActions } from "./mahoTabContextMenu";
 import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./surfaces/sidebar.css";
@@ -71,6 +81,17 @@ export type MahoBrowserSidebarProps = {
   onToggleLibrary?: () => void;
   agentPanelOpen?: boolean;
   onToggleAgentPanel?: () => void;
+  /** Optional sync status override (defaults to live daemon sync status in Tauri). */
+  syncStatus?: BrowserSyncStatus | null;
+  onOpenSyncSettings?: (section: "account" | "browser") => void;
+  /** Local workspace keys on this machine (gates worktree tag visibility). */
+  localWorkspaceKeys?: LocalWorkspaceKeysLookup;
+  /** Live tabs currently open on other online paired machines, indexed by `tabId`. */
+  remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
+  /** Opens a synced tab through `RemoteBrowserPane` on the remote machine. */
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  /** Extension hook for synced-tab context-menu actions (Todo 14 & Todo 15). */
+  syncedTabActions?: SyncedTabActions;
 };
 
 export function MahoBrowserSidebar({
@@ -98,9 +119,16 @@ export function MahoBrowserSidebar({
   onToggleLibrary,
   agentPanelOpen = false,
   onToggleAgentPanel,
+  syncStatus,
+  onOpenSyncSettings,
+  localWorkspaceKeys,
+  remoteLiveTabsByTabId,
+  onViewLiveOnMachine,
+  syncedTabActions,
 }: MahoBrowserSidebarProps) {
   const [creatingSpace, setCreatingSpace] = useState(false);
   const state = useBrowserStore((snapshot) => snapshot, store);
+  const agentTabs = useMemo(() => selectAgentTabs(state), [state]);
   const spaces = useMemo(() => selectSpaceList(state), [state]);
   const space = useMemo(
     () => spaces.find((candidate) => candidate.id === (spaceId ?? state.activeSpaceId)) ?? spaces[0],
@@ -174,9 +202,38 @@ export function MahoBrowserSidebar({
               onActivateTab={onActivateTab}
               onOpenBesideTerminal={onOpenBesideTerminal}
               onSessionClosed={onSessionClosed}
+              remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+              onViewLiveOnMachine={onViewLiveOnMachine}
+              syncedTabActions={syncedTabActions}
             />
             <MahoSpaceHeader store={store} space={space} />
             {agentSection ? <div className="maho-sidebar__agents">{agentSection}</div> : null}
+            {agentTabs.length > 0 ? (
+              <section
+                className="maho-agent-tabs"
+                aria-label="Agents"
+                data-testid="maho-agent-tabs-group"
+              >
+                <div className="maho-agent-tabs__heading">Agents</div>
+                <ul className="maho-agent-tabs__list">
+                  {agentTabs.map((agentTab) => {
+                    const label = agentTab.title?.trim() || (agentTab.url ? displayHost(agentTab.url) : agentTab.tabId);
+                    return (
+                      <li key={agentTab.tabId}>
+                        <button
+                          type="button"
+                          className="maho-agent-tabs__item"
+                          title={agentTab.url ?? label}
+                          onClick={() => onActivateTab?.(agentTab.browserId)}
+                        >
+                          <span className="truncate">{label}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ) : null}
             <div className="maho-sidebar__body">
               <MahoPinnedSection
                 store={store}
@@ -186,6 +243,10 @@ export function MahoBrowserSidebar({
                 onActivateTab={onActivateTab}
                 onOpenBesideTerminal={onOpenBesideTerminal}
                 onSessionClosed={onSessionClosed}
+                localWorkspaceKeys={localWorkspaceKeys}
+                remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+                onViewLiveOnMachine={onViewLiveOnMachine}
+                syncedTabActions={syncedTabActions}
               />
               <div className="maho-sidebar__separator" aria-hidden="true" />
               <MahoActionRow store={store} spaceId={space.id} onNewTab={onNewTab} onTidy={onTidy} />
@@ -196,11 +257,29 @@ export function MahoBrowserSidebar({
                 onActivateTab={onActivateTab}
                 onOpenBesideTerminal={onOpenBesideTerminal}
                 onSessionClosed={onSessionClosed}
+                localWorkspaceKeys={localWorkspaceKeys}
+                remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+                onViewLiveOnMachine={onViewLiveOnMachine}
+                syncedTabActions={syncedTabActions}
               />
             </div>
           </>
         )}
         {nowPlayingSlot ? <div className="maho-sidebar__now-playing">{nowPlayingSlot}</div> : null}
+        {state.lastRegistryError ? (
+          <div className="maho-registry-error" role="alert" data-testid="maho-registry-error">
+            <span className="maho-registry-error__text">{state.lastRegistryError.message}</span>
+            <button
+              type="button"
+              className="maho-registry-error__dismiss"
+              aria-label="Dismiss sync error"
+              onClick={() => store.clearRegistryError()}
+            >
+              <X aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
+        <MahoSyncStatusBadge status={syncStatus} onOpenSettings={onOpenSyncSettings} />
         <MahoSidebarFooter store={store} libraryOpen={libraryOpen} onToggleLibrary={onToggleLibrary} creating={creatingSpace} onCreateSpace={() => setCreatingSpace((current) => !current)} />
         {creatingSpace ? <MahoCreateSpace store={store} onDone={() => setCreatingSpace(false)} /> : null}
       </aside>

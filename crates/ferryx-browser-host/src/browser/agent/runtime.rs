@@ -14,13 +14,26 @@ use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use super::authority::{AuthorityState, PersistedRegistry};
-use super::catalog::{GrantScope, ToolId};
-use super::policy::{Authorization, Obligation};
-use super::protocol::{
-    AuthorityError, ControllerDirectory, ControllerId, ControllerStanding, Principal, SessionEpoch,
+use std::collections::HashMap;
+
+use super::authority::{
+    AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, SpentCapability,
+    TabFacts, TabLeaseSummary,
 };
-use crate::browser::BrowserError;
+use super::catalog::{GrantScope, Platform, ToolId};
+use super::host::BrowserAgentHost;
+use super::limits::AutomationLimit;
+use super::policy::{
+    authorize, classify_cli, Authorization, Caller, Classification, Obligation, PolicyContext,
+    Target,
+};
+use super::protocol::{
+    ApprovalId, ApprovalKind, ApprovalResolution, AuthorityError, ControllerDirectory,
+    ControllerId, ControllerStanding, Principal, SessionEpoch, PAIRING_APPROVAL_TTL,
+};
+use crate::browser::download::DownloadRecord;
+use crate::browser::{BrowserError, BrowserSessionSummary};
+use crate::browser_cli::{BrowserCliRequest, BrowserCliResponse, ControllerAuth};
 
 /// One resolved end of a drag: an observed element (with the fingerprint its observe recorded,
 /// a frame-qualified ref included) or a viewport point in CSS pixels.
@@ -302,12 +315,26 @@ pub fn frame_origin_granted(url: &str, scope: GrantScope) -> bool {
 /// Rechecks, just before an act's side effect, that the controller it was admitted for is
 /// still paired in the same session and still holds the same tab lease. Desktop and
 /// token-only callers run without a fence and pass.
+tokio::task_local! {
+    /// Maps an engine-internal tab id back to the registry `browser_id` holding its tab lease.
+    pub static ENGINE_TAB_LEASE_ALIAS: (String, String);
+}
+
 pub fn recheck_act(browser_id: &str) -> Result<(), BrowserError> {
     let Ok(fence) = ACT_FENCE.try_with(|fence| *fence) else {
         return Ok(());
     };
+    let effective = ENGINE_TAB_LEASE_ALIAS
+        .try_with(|(engine_id, lease_id)| {
+            if engine_id == browser_id {
+                lease_id.clone()
+            } else {
+                browser_id.to_owned()
+            }
+        })
+        .unwrap_or_else(|_| browser_id.to_owned());
     let service = SERVICE.lock();
-    check_fence(&service.state, &fence, browser_id, Instant::now()).map_err(BrowserError::Authority)
+    check_fence(&service.state, &fence, &effective, Instant::now()).map_err(BrowserError::Authority)
 }
 
 pub fn check_fence(
@@ -392,6 +419,1442 @@ pub fn origin_has_eval_grant(origin: &str) -> bool {
     service.state.any_eval_grant_on_origin(origin)
 }
 
+/// Emitted to the app chrome whenever the pending approval list changes.
+pub const BROWSER_AGENT_APPROVALS_EVENT: &str = "browser_agent_approvals_changed";
+
+/// Process-wide vault credential fill grant registry shared by desktop and headless hosts.
+pub static CREDENTIAL_GRANTS: LazyLock<ferryx_browser::browser::vault::grants::CredentialGrants> =
+    LazyLock::new(Default::default);
+
+/// The browser data directory for production runs. Unit tests return `None` unless
+/// `FERRYX_DATA_DIR` is explicitly set, so tests never touch the developer's registry.
+pub fn production_data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        std::env::var_os("FERRYX_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(test))]
+    {
+        ferryx_foundation::worktree_naming::data_dir_with_env(|key| std::env::var_os(key))
+    }
+}
+
+/// Canonical path to `<data>/browser/agent-authority.json`.
+#[must_use]
+pub fn authority_store_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("browser").join("agent-authority.json")
+}
+
+pub fn authority_lock_path(store_path: &Path) -> PathBuf {
+    store_path.with_file_name(match store_path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!("{name}.lock"),
+        None => "agent-authority.json.lock".to_string(),
+    })
+}
+
+#[derive(Debug)]
+pub struct AuthorityFileLock {
+    store_path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl AuthorityFileLock {
+    pub fn store_path(&self) -> &Path {
+        &self.store_path
+    }
+
+    pub fn try_acquire(store_path: &Path) -> Result<Option<Self>, IpcError> {
+        let lock_path = authority_lock_path(store_path);
+        let io = |e: std::io::Error| IpcError::new(IpcErrorCode::IoError, e.to_string());
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(io)?
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(io)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Ok(None);
+                }
+                return Err(io(err));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            };
+            let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED =
+                unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle() as HANDLE,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+                    return Ok(None);
+                }
+                return Err(io(err));
+            }
+        }
+        Ok(Some(Self {
+            store_path: store_path.to_path_buf(),
+            _file: file,
+        }))
+    }
+}
+
+/// Single-writer OS advisory file lock guarding `<data>/browser/agent-authority.json`.
+static AUTHORITY_LOCK: LazyLock<parking_lot::Mutex<Option<AuthorityFileLock>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+/// Default bounded wait when reacquiring the authority file lock during desktop/daemon handover.
+pub const AUTHORITY_HANDOVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn spawn_host_task(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(ferryx_foundation::task::boxed(future));
+    }
+}
+
+static UPLOAD_CLEANUP_HOOK: parking_lot::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> =
+    parking_lot::Mutex::new(None);
+
+pub fn set_upload_cleanup_hook(hook: Arc<dyn Fn(&str) + Send + Sync>) {
+    *UPLOAD_CLEANUP_HOOK.lock() = Some(hook);
+}
+
+fn cleanup_tab_upload_staging(browser_id: &str) {
+    cleanup_headless_upload_staging(browser_id);
+    if let Some(hook) = UPLOAD_CLEANUP_HOOK.lock().clone() {
+        hook(browser_id);
+    }
+}
+
+const HEADLESS_MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+const HEADLESS_MAX_STAGED_PER_TAB: usize = 16;
+const HEADLESS_MAX_STAGED_BYTES_PER_TAB: u64 = 128 * 1024 * 1024;
+
+static HEADLESS_STAGED_UPLOADS: LazyLock<parking_lot::Mutex<HashMap<String, Vec<(PathBuf, u64)>>>> =
+    LazyLock::new(Default::default);
+
+pub fn cleanup_headless_upload_staging(browser_id: &str) {
+    let paths = HEADLESS_STAGED_UPLOADS
+        .lock()
+        .remove(browser_id)
+        .unwrap_or_default();
+    for (path, _) in paths {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[derive(Debug)]
+pub struct StagedUpload {
+    pub staged_path: PathBuf,
+    pub file_name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
+pub fn stage_upload_blocking(
+    browser_id: &str,
+    raw_path: &str,
+) -> Result<StagedUpload, BrowserError> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(BrowserError::AutomationFailed(
+            "upload path cannot be empty".into(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(trimmed).map_err(|error| {
+        BrowserError::AutomationFailed(format!("cannot open upload file `{trimmed}`: {error}"))
+    })?;
+    let meta = std::fs::metadata(&canonical).map_err(|error| {
+        BrowserError::AutomationFailed(format!("cannot stat upload file `{trimmed}`: {error}"))
+    })?;
+    if !meta.is_file() {
+        return Err(BrowserError::AutomationFailed(format!(
+            "upload target `{trimmed}` is not a regular file"
+        )));
+    }
+    let mut file = std::fs::File::open(&canonical).map_err(|error| {
+        BrowserError::AutomationFailed(format!("cannot open upload file `{trimmed}`: {error}"))
+    })?;
+    let meta = file.metadata().map_err(|error| {
+        BrowserError::AutomationFailed(format!("cannot stat upload file `{trimmed}`: {error}"))
+    })?;
+    if !meta.is_file() {
+        return Err(BrowserError::AutomationFailed(format!(
+            "upload target `{trimmed}` is not a regular file"
+        )));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(HEADLESS_MAX_UPLOAD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            BrowserError::AutomationFailed(format!("cannot read upload file `{trimmed}`: {error}"))
+        })?;
+    if bytes.len() as u64 > HEADLESS_MAX_UPLOAD_BYTES {
+        return Err(BrowserError::AutomationFailed(
+            "upload file exceeds 32 MiB limit".into(),
+        ));
+    }
+    let sha256: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let file_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("upload.bin")
+        .to_string();
+    let mime = match canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("txt") => "text/plain",
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("html" | "htm") => "text/html",
+        Some("csv") => "text/csv",
+        _ => "application/octet-stream",
+    }
+    .to_string();
+
+    let stage_dir =
+        std::env::temp_dir().join(format!("ferryx-upload-stage-{}", std::process::id()));
+    std::fs::create_dir_all(&stage_dir).map_err(|error| {
+        BrowserError::AutomationFailed(format!("cannot create upload staging dir: {error}"))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let safe_name: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let staged_path = stage_dir.join(format!("{}-{safe_name}", uuid::Uuid::new_v4()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut out = opts.open(&staged_path).map_err(|error| {
+            BrowserError::AutomationFailed(format!("cannot create upload staging file: {error}"))
+        })?;
+        out.write_all(&bytes).map_err(|error| {
+            let _ = std::fs::remove_file(&staged_path);
+            BrowserError::AutomationFailed(format!("cannot write upload staging file: {error}"))
+        })?;
+    }
+    {
+        let mut map = HEADLESS_STAGED_UPLOADS.lock();
+        let staged = map.entry(browser_id.to_string()).or_default();
+        staged.push((staged_path.clone(), bytes.len() as u64));
+        while staged.len() > HEADLESS_MAX_STAGED_PER_TAB
+            || (staged.len() > 1
+                && staged.iter().map(|(_, len)| len).sum::<u64>()
+                    > HEADLESS_MAX_STAGED_BYTES_PER_TAB)
+        {
+            let (evicted, _) = staged.remove(0);
+            let _ = std::fs::remove_file(evicted);
+        }
+    }
+    Ok(StagedUpload {
+        staged_path,
+        file_name,
+        mime,
+        bytes,
+        sha256,
+    })
+}
+
+pub fn resolve_screenshot_path(path_str: &str) -> Result<PathBuf, IpcError> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "screenshot output path cannot be empty",
+        ));
+    }
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()))
+            .map(PathBuf::from)
+    } else {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    };
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let rest_opt = if trimmed == "~" {
+        Some("")
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        Some(rest)
+    } else if cfg!(windows) {
+        trimmed.strip_prefix("~\\")
+    } else {
+        None
+    };
+    let path = match rest_opt {
+        Some(rest) => {
+            if rest.trim_matches(is_sep).is_empty() {
+                return Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "screenshot output path must name a file, not the home directory",
+                ));
+            }
+            let home = home.ok_or_else(|| {
+                IpcError::new(IpcErrorCode::InvalidPath, "failed to expand home directory")
+            })?;
+            home.join(rest)
+        }
+        None => PathBuf::from(trimmed),
+    };
+    if path.is_relative() {
+        Ok(std::env::current_dir()
+            .map_err(|e| IpcError::new(IpcErrorCode::IoError, e.to_string()))?
+            .join(path))
+    } else {
+        Ok(path)
+    }
+}
+
+/// Acquires the single-writer lock for `data_dir` and reloads `<data>/browser/agent-authority.json`
+/// fresh from disk into the process-wide authority registry. Returns `Ok(false)` if another
+/// process currently holds the lock.
+pub async fn acquire_authority(data_dir: Option<&Path>) -> Result<bool, IpcError> {
+    let Some(path) = data_dir.map(authority_store_path) else {
+        SERVICE.lock().loaded = true;
+        return Ok(true);
+    };
+    let loaded = ferryx_foundation::blocking::run_blocking(move || {
+        let mut guard = AUTHORITY_LOCK.lock();
+        let holds_target = guard.as_ref().is_some_and(|lock| lock.store_path() == path);
+        if !holds_target {
+            *guard = None;
+            let Some(lock) = AuthorityFileLock::try_acquire(&path)? else {
+                return Ok(None);
+            };
+            *guard = Some(lock);
+        }
+        let file = load_registry_file(&path)?;
+        Ok(Some(file))
+    })
+    .await?;
+    let Some(file) = loaded else {
+        return Ok(false);
+    };
+    let mut service = SERVICE.lock();
+    service.state = AuthorityState::from_persisted(file.registry);
+    service.settings = file.settings;
+    service.loaded = true;
+    Ok(true)
+}
+
+/// Acquires the single-writer lock with bounded retry (for desktop attach / detach handover),
+/// then reloads `<data>/browser/agent-authority.json` fresh from disk.
+pub async fn reacquire_authority(
+    data_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<bool, IpcError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if acquire_authority(data_dir).await? {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
+    }
+}
+
+/// Flushes the in-memory registry to disk (if this process holds the single-writer lock), drops
+/// the file lock so the attaching desktop app or departing peer can take over, and marks the
+/// in-memory cache unloaded so a later re-acquire reloads fresh from disk.
+pub async fn release_authority_for_handover() -> Result<(), IpcError> {
+    let (seq, file) = {
+        let mut service = SERVICE.lock();
+        service.next_persist_seq += 1;
+        let file = PersistedFile {
+            settings: service.settings.clone(),
+            registry: service.state.to_persisted(),
+        };
+        (service.next_persist_seq, file)
+    };
+    let result = ferryx_foundation::blocking::run_blocking(move || {
+        let mut guard = AUTHORITY_LOCK.lock();
+        if let Some(lock) = guard.as_ref() {
+            write_registry_file(lock.store_path(), seq, &PERSIST_WRITTEN, &file)?;
+        }
+        *guard = None;
+        Ok(())
+    })
+    .await;
+    SERVICE.lock().loaded = false;
+    result
+}
+
+/// Synchronous flush-and-release used on process exit paths (such as Tauri `RunEvent::Exit`)
+/// where no async executor may remain. No-op when this process does not hold the lock.
+pub fn release_authority_sync() {
+    let mut guard = AUTHORITY_LOCK.lock();
+    let Some(lock) = guard.as_ref() else {
+        return;
+    };
+    let (seq, file) = {
+        let mut service = SERVICE.lock();
+        service.next_persist_seq += 1;
+        let file = PersistedFile {
+            settings: service.settings.clone(),
+            registry: service.state.to_persisted(),
+        };
+        service.loaded = false;
+        (service.next_persist_seq, file)
+    };
+    if let Err(error) = write_registry_file(lock.store_path(), seq, &PERSIST_WRITTEN, &file) {
+        tracing::warn!(%error, "could not flush browser agent authority on exit");
+    }
+    *guard = None;
+}
+
+pub async fn ensure_loaded_for_host(host: &dyn BrowserAgentHost) -> Result<(), IpcError> {
+    ensure_loaded_at(host.data_dir().map(|dir| authority_store_path(&dir))).await
+}
+
+async fn ensure_loaded_at(path: Option<PathBuf>) -> Result<(), IpcError> {
+    if SERVICE.lock().loaded {
+        return Ok(());
+    }
+    let Some(path) = path else {
+        SERVICE.lock().loaded = true;
+        return Ok(());
+    };
+    let loaded = ferryx_foundation::blocking::run_blocking(move || {
+        let mut guard = AUTHORITY_LOCK.lock();
+        let holds_target = guard.as_ref().is_some_and(|lock| lock.store_path() == path);
+        if !holds_target {
+            // Try to claim single-writer ownership; if a peer currently owns the file, we still
+            // read the latest committed snapshot without taking ownership (mutations will refuse
+            // until the peer hands over the lock).
+            if let Ok(Some(lock)) = AuthorityFileLock::try_acquire(&path) {
+                *guard = Some(lock);
+            }
+        }
+        load_registry_file(&path)
+    })
+    .await?;
+    let mut service = SERVICE.lock();
+    if !service.loaded {
+        service.state = AuthorityState::from_persisted(loaded.registry);
+        service.settings = loaded.settings;
+        service.loaded = true;
+    }
+    Ok(())
+}
+
+pub async fn persist_for_host(host: &dyn BrowserAgentHost) -> Result<(), IpcError> {
+    persist_at(host.data_dir().map(|dir| authority_store_path(&dir))).await
+}
+
+async fn persist_at(path: Option<PathBuf>) -> Result<(), IpcError> {
+    let (seq, file) = {
+        let mut service = SERVICE.lock();
+        service.next_persist_seq += 1;
+        let file = PersistedFile {
+            settings: service.settings.clone(),
+            registry: service.state.to_persisted(),
+        };
+        (service.next_persist_seq, file)
+    };
+    let Some(path) = path else {
+        return Ok(());
+    };
+    ferryx_foundation::blocking::run_blocking(move || {
+        let mut guard = AUTHORITY_LOCK.lock();
+        let holds_target = guard.as_ref().is_some_and(|lock| lock.store_path() == path);
+        if !holds_target {
+            *guard = None;
+            let Some(lock) = AuthorityFileLock::try_acquire(&path)? else {
+                return Err(IpcError::new(
+                    IpcErrorCode::WriterAlreadyActive,
+                    "browser agent authority lock is held by another Ferryx process",
+                ));
+            };
+            *guard = Some(lock);
+        }
+        let lock = guard.as_ref().expect("authority lock held");
+        write_registry_file(lock.store_path(), seq, &PERSIST_WRITTEN, &file)
+    })
+    .await
+}
+
+/// Writes snapshot `seq` unless a newer one is already on disk. `written` is held across the
+
+pub fn notify_approvals(host: &dyn BrowserAgentHost) {
+    let pending = SERVICE.lock().state.pending_approvals(Instant::now());
+    host.on_approvals_changed(&pending);
+    RESOLVED.notify_waiters();
+}
+
+/// What the app chrome was last told about the tabs controllers act on, and the lease expiry a
+/// wake-up is already scheduled for.
+#[derive(Debug, Default)]
+struct LeaseWatch {
+    announced: Vec<(String, ControllerId)>,
+    wake: Option<Instant>,
+}
+
+impl LeaseWatch {
+    /// Takes the leased tabs as they are now. Answers whether they differ from the last
+    /// announcement, and the expiry to wake at when no wake-up at or before it is scheduled.
+    fn observe(
+        &mut self,
+        leased: Vec<(String, ControllerId)>,
+        next_expiry: Option<Instant>,
+    ) -> (bool, Option<Instant>) {
+        let changed = leased != self.announced;
+        self.announced = leased;
+        let wake = next_expiry.filter(|next| self.wake.is_none_or(|current| *next < current));
+        if wake.is_some() {
+            self.wake = wake;
+        }
+        (changed, wake)
+    }
+
+    fn woke(&mut self, at: Instant) {
+        if self.wake == Some(at) {
+            self.wake = None;
+        }
+    }
+}
+
+static LEASE_WATCH: LazyLock<parking_lot::Mutex<LeaseWatch>> =
+    LazyLock::new(|| parking_lot::Mutex::new(LeaseWatch::default()));
+
+/// Optional listener notified whenever agent tab leases change (acquire, release, departure,
+/// tab close, or TTL expiry). Used by `HeadlessBrowserBackend` to re-evaluate deferred desktop
+/// profile handovers without polling.
+static LEASE_CHANGE_OBSERVER: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> =
+    parking_lot::Mutex::new(None);
+
+/// Installs (or clears) the callback invoked whenever agent tab leases change.
+pub fn set_lease_change_observer(observer: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *LEASE_CHANGE_OBSERVER.lock() = observer;
+}
+
+fn notify_lease_change_observer() {
+    let observer = LEASE_CHANGE_OBSERVER.lock().clone();
+    if let Some(observer) = observer {
+        observer();
+    }
+}
+
+/// Returns whether `browser_id` currently holds an unexpired agent tab lease
+/// (`agent/authority.rs:28`).
+pub fn has_active_tab_lease(browser_id: &str) -> bool {
+    let now = Instant::now();
+    SERVICE
+        .lock()
+        .state
+        .active_leases(now)
+        .into_iter()
+        .any(|lease| lease.browser_id == browser_id)
+}
+
+/// Returns the earliest expiry instant among unexpired agent tab leases for `browser_ids`.
+pub fn next_tab_lease_expiry_for(browser_ids: &[String]) -> Option<Instant> {
+    let now = Instant::now();
+    SERVICE
+        .lock()
+        .state
+        .active_leases(now)
+        .into_iter()
+        .filter(|lease| browser_ids.iter().any(|id| id == &lease.browser_id))
+        .map(|lease| now + std::time::Duration::from_millis(lease.expires_in_ms))
+        .min()
+}
+
+/// Tells the host when the tabs controllers act on change: after a request that may take,
+/// renew or release a lease, and when a lease lapses on its own. A tab is shown as controlled
+/// only while a lease is live, so a controller that went away stops showing within
+/// [`super::authority::TAB_LEASE_TTL`] (F3 r2, todo 68).
+pub fn announce_lease_changes(host: Arc<dyn BrowserAgentHost>) {
+    let now = Instant::now();
+    let (leased, next) = {
+        let service = SERVICE.lock();
+        let leased = service
+            .state
+            .active_leases(now)
+            .into_iter()
+            .map(|lease| (lease.browser_id, lease.controller_id))
+            .collect();
+        (leased, service.state.next_lease_expiry(now))
+    };
+    let (changed, wake) = LEASE_WATCH.lock().observe(leased, next);
+    if changed {
+        notify_approvals(host.as_ref());
+        notify_lease_change_observer();
+    }
+    if let Some(at) = wake {
+        spawn_host_task(async move {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            LEASE_WATCH.lock().woke(at);
+            announce_lease_changes(host);
+        });
+    }
+}
+
+/// Open presence connections per controller: `ferryx browser mcp`, `pipe` and `repl` hold one for
+/// as long as they run, so the app learns when a controller's process is gone.
+static PRESENT: LazyLock<parking_lot::Mutex<HashMap<ControllerId, usize>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// Marks each controller that holds a presence connection now as live. Takes the presence lock
+/// on its own; nothing holds it while taking the service lock, so it may nest inside that one.
+fn with_presence(mut controllers: Vec<ControllerSummary>) -> Vec<ControllerSummary> {
+    let present = PRESENT.lock();
+    for controller in &mut controllers {
+        controller.live = present.contains_key(&controller.id);
+    }
+    controllers
+}
+
+/// Registers one live process of the authenticated controller.
+pub async fn attend(
+    host: &dyn BrowserAgentHost,
+    auth: &ControllerAuth,
+) -> Result<ControllerId, IpcError> {
+    ensure_loaded_for_host(host).await?;
+    let Principal::LocalController { id, .. } =
+        SERVICE.lock().state.authenticate(&auth.id, &auth.secret)?
+    else {
+        return Err(AuthorityError::PairingRequired.into());
+    };
+    *PRESENT.lock().entry(id).or_insert(0) += 1;
+    Ok(id)
+}
+
+/// One process of `controller` ended. When it was the last, its unanswered approval requests
+/// close and the tabs it was acting on are released; its pairing and grants stay.
+pub fn depart(host: Arc<dyn BrowserAgentHost>, controller: ControllerId) {
+    let last = {
+        let mut present = PRESENT.lock();
+        match present.get_mut(&controller) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => {
+                present.remove(&controller);
+                true
+            }
+        }
+    };
+    if !last {
+        return;
+    }
+    let changed = SERVICE
+        .lock()
+        .state
+        .controller_departed(controller, Instant::now());
+    if changed {
+        notify_approvals(host.as_ref());
+    }
+    announce_lease_changes(host);
+}
+
+/// The requester waiting on `approval` disconnected: nobody will read the answer, so the
+/// request ends and its card closes.
+pub fn withdraw_approval(host: &dyn BrowserAgentHost, approval: &str) {
+    let Some(approval) = ApprovalId::parse(approval) else {
+        return;
+    };
+    let withdrawn = SERVICE
+        .lock()
+        .state
+        .withdraw_approval(approval, Instant::now());
+    if withdrawn {
+        notify_approvals(host);
+    }
+}
+
+/// What a CLI request may do after admission.
+pub enum Admission {
+    Allowed(Admitted),
+    Refused(IpcError),
+}
+
+/// An admitted CLI request and what its dispatch must still honor.
+#[derive(Debug, Default)]
+pub struct Admitted {
+    /// The controller whose listings are filtered to what it may see.
+    pub listing: Option<ControllerId>,
+    /// Authority the act's side effects are rechecked against (see [`recheck_act`]).
+    pub fence: Option<ActFence>,
+    /// A `tab close --index` resolved once at admission; see [`with_resolved_tab`].
+    pub resolved_tab: Option<String>,
+    /// The paired local controller the request was admitted for. Its dispatch runs inside
+    /// [`ADMITTED_CONTROLLER`], so a request that reaches into an embedded frame checks that
+    /// frame's own origin grant ([`frame_origin_granted`]).
+    pub controller: Option<ControllerId>,
+    /// The one-shot capability admission used up; [`settle_spent_capability`] gives it back when
+    /// the tab refused the call before it did anything.
+    pub spent: Option<SpentCapability>,
+}
+
+/// The controller session and tab lease an act was admitted under.
+
+pub fn recheck_read_grant(url: &str) -> Result<(), IpcError> {
+    if let Ok(controller) = ADMITTED_CONTROLLER.try_with(|id| *id) {
+        let service = SERVICE.lock();
+        if !service.state.has_grant(&controller, url, GrantScope::Read) {
+            return Err(IpcError::from(AuthorityError::Forbidden {
+                tool: Some(ToolId::Read),
+                reason: "no grant for this tab's origin and scope; request one and have the desktop user approve it",
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn tab_url(host: &dyn BrowserAgentHost, target: &Target) -> Option<(String, String)> {
+    match target {
+        Target::Browser(browser_id) => host
+            .tab_url(browser_id)
+            .map(|url| (browser_id.clone(), url)),
+        Target::TabIndex(index) => host
+            .list_tabs()
+            .into_iter()
+            .nth(index.saturating_sub(1))
+            .map(|session| (session.browser_id, session.url)),
+        Target::Global | Target::Unspecified | Target::Download(_) => None,
+    }
+}
+
+/// The tab a `tab close --index <n>` names right now; `None` for any other request or an
+/// index out of range (the dispatcher reports that).
+fn resolve_tab_close(host: &dyn BrowserAgentHost, request: &BrowserCliRequest) -> Option<String> {
+    let BrowserCliRequest::TabClose {
+        browser_id: None,
+        index: Some(index),
+    } = request
+    else {
+        return None;
+    };
+    let position = index.checked_sub(1)?;
+    host.list_tabs()
+        .into_iter()
+        .nth(position)
+        .map(|session| session.browser_id)
+}
+
+/// Rewrites `tab close --index` to the tab admission resolved and authorized, so the
+/// dispatcher closes that tab and not whatever holds the index by then.
+pub fn with_resolved_tab(
+    request: BrowserCliRequest,
+    resolved: Option<String>,
+) -> BrowserCliRequest {
+    match (request, resolved) {
+        (
+            BrowserCliRequest::TabClose {
+                browser_id: None,
+                index: Some(_),
+            },
+            Some(id),
+        ) => BrowserCliRequest::TabClose {
+            browser_id: Some(id),
+            index: None,
+        },
+        (request, _) => request,
+    }
+}
+
+/// Admits one local CLI request (the transport token was already checked).
+pub async fn admit_cli(
+    host: &dyn BrowserAgentHost,
+    auth: Option<&ControllerAuth>,
+    request: &BrowserCliRequest,
+) -> Admission {
+    if let Err(error) = ensure_loaded_for_host(host).await {
+        return Admission::Refused(error);
+    }
+    let mut classification = match classify_cli(request) {
+        Ok(classification) => classification,
+        Err(error) => return Admission::Refused(error.into()),
+    };
+    let resolved_tab = resolve_tab_close(host, request);
+    if let Some(browser_id) = &resolved_tab {
+        classification.target = Target::Browser(browser_id.clone());
+    }
+    let mut service = SERVICE.lock();
+    let caller = match auth {
+        Some(auth) => match service.state.authenticate(&auth.id, &auth.secret) {
+            Ok(principal) => Caller::Principal(principal),
+            Err(error) => return Admission::Refused(error.into()),
+        },
+        None => match token_only_admission(&service.settings, request) {
+            Some(admission) => return admission,
+            None => Caller::TransportOnly,
+        },
+    };
+    match decide(&mut service.state, &caller, &classification, host) {
+        Ok(admitted) => Admission::Allowed(Admitted {
+            resolved_tab,
+            ..admitted
+        }),
+        Err(error) => Admission::Refused(error.into()),
+    }
+}
+
+/// High-risk browser operations that ALWAYS require explicit interactive user approval on every
+/// call path (cookie read/write, storage read/write, state export/import, uploads, vault).
+pub const fn tool_requires_remote_approval(tool: ToolId) -> bool {
+    matches!(
+        tool,
+        ToolId::CookiesRead
+            | ToolId::CookiesWrite
+            | ToolId::StorageRead
+            | ToolId::StorageWrite
+            | ToolId::StateExport
+            | ToolId::StateImport
+            | ToolId::Upload
+            | ToolId::VaultList
+            | ToolId::VaultRequestUse
+            | ToolId::VaultFill
+            | ToolId::VaultTotp
+    )
+}
+
+/// Whether `request` (classified as `tool`) requires explicit per-call user approval.
+pub fn request_requires_remote_approval(request: &BrowserCliRequest, tool: ToolId) -> bool {
+    tool_requires_remote_approval(tool) || matches!(request, BrowserCliRequest::DropFiles { .. })
+}
+
+/// Secret-free controller identity and granted scopes verified on the calling machine before
+/// forwarding a request over `/api/v1/browser/agent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalForwardedController {
+    pub controller_id: String,
+    pub label: String,
+    pub granted_scopes: Vec<String>,
+}
+
+fn grant_scope_name(scope: GrantScope) -> &'static str {
+    match scope {
+        GrantScope::Read => "read",
+        GrantScope::Interact => "interact",
+        GrantScope::Eval => "eval",
+    }
+}
+
+/// Verifies the calling controller on the calling machine and returns its secret-free identity
+/// and granted scopes for forwarding to a paired host.
+///
+/// When `auth` is provided, it is authenticated against this machine's authority registry
+/// (rejecting revoked/unpaired credentials before anything crosses the network). When `auth` is
+/// omitted and `require_pairing` is enabled, returns `BROWSER_CONTROLLER_PAIRING_REQUIRED`.
+pub async fn inspect_local_controller_for_forward(
+    auth: Option<&ControllerAuth>,
+    data_dir: Option<&Path>,
+) -> Result<LocalForwardedController, IpcError> {
+    let store = data_dir.map(authority_store_path).or_else(store_path);
+    ensure_loaded_at(store).await?;
+    let service = SERVICE.lock();
+    match auth {
+        Some(auth) => {
+            let Principal::LocalController { id, .. } =
+                service.state.authenticate(&auth.id, &auth.secret)?
+            else {
+                return Err(AuthorityError::PairingRequired.into());
+            };
+            let (label, scopes) = service
+                .state
+                .controller_label_and_scopes(&id)
+                .ok_or(AuthorityError::Revoked { controller: id })?;
+            Ok(LocalForwardedController {
+                controller_id: id.to_string(),
+                label,
+                granted_scopes: scopes
+                    .into_iter()
+                    .map(|scope| grant_scope_name(scope).to_string())
+                    .collect(),
+            })
+        }
+        None if !service.settings.require_pairing => Ok(LocalForwardedController {
+            controller_id: "local".to_string(),
+            label: "ferryx-cli".to_string(),
+            granted_scopes: vec!["read".into(), "interact".into(), "eval".into()],
+        }),
+        None => Err(AuthorityError::PairingRequired.into()),
+    }
+}
+
+/// Requests and awaits a one-shot interactive approval card on a target host that has an
+/// attached desktop app (`!host.is_headless()`).
+pub async fn request_and_await_remote_approval(
+    host: Arc<dyn BrowserAgentHost>,
+    forwarded_controller_id: Option<&str>,
+    tool: ToolId,
+    path: Option<&str>,
+) -> Result<ApprovalResolution, IpcError> {
+    ensure_loaded_for_host(host.as_ref()).await?;
+    let controller = forwarded_controller_id
+        .and_then(|raw| ControllerId::parse(raw).ok())
+        .unwrap_or_else(ControllerId::generate);
+    let approval = SERVICE.lock().state.request_remote_high_risk_approval(
+        controller,
+        tool,
+        path,
+        Instant::now(),
+    )?;
+    notify_approvals(host.as_ref());
+    notify_when_expired(Arc::clone(&host));
+    await_resolution_loaded(&approval.to_string()).await
+}
+
+/// Admission of a request that carries only the transport token: `Some` decides it outright,
+/// `None` sends it through the policy as [`Caller::TransportOnly`] (which refuses browser tools
+/// with `BROWSER_CONTROLLER_PAIRING_REQUIRED`).
+fn token_only_admission(
+    settings: &AgentSettings,
+    request: &BrowserCliRequest,
+) -> Option<Admission> {
+    // Turning off general pairing must never turn off credential authority.
+    if matches!(request, BrowserCliRequest::Vault { .. }) {
+        return None;
+    }
+    if !settings.require_pairing || matches!(request, BrowserCliRequest::RemoteAttach { .. }) {
+        return Some(Admission::Allowed(Admitted::default()));
+    }
+    None
+}
+
+fn decide(
+    state: &mut AuthorityState,
+    caller: &Caller,
+    classification: &Classification,
+    host: &dyn BrowserAgentHost,
+) -> Result<Admitted, AuthorityError> {
+    let authorization = {
+        let ctx = PolicyContext {
+            controllers: &*state,
+            platform: Platform::current(),
+        };
+        authorize(caller, classification, &ctx)?
+    };
+    let Caller::Principal(principal) = caller else {
+        return Ok(Admitted::default());
+    };
+    let tab = tab_url(host, &classification.target);
+    let facts = tab
+        .as_ref()
+        .map(|(browser_id, url)| TabFacts { browser_id, url });
+    let spent = state.enforce(principal, &authorization, facts, Instant::now())?;
+    let Principal::LocalController { id, .. } = principal else {
+        return Ok(Admitted::default());
+    };
+    if let (ToolId::DownloadCancel, Target::Download(download)) =
+        (authorization.tool, &classification.target)
+    {
+        let record = crate::browser::download::get_download(download);
+        may_cancel_download(state, id, record.as_ref(), |browser_id| {
+            host.tab_url(browser_id)
+        })?;
+    }
+    Ok(Admitted {
+        listing: authorization
+            .obligations
+            .contains(&Obligation::FilterToGranted)
+            .then_some(*id),
+        fence: act_fence(
+            state,
+            principal,
+            &authorization,
+            tab.as_ref().map(|(browser_id, _)| browser_id.as_str()),
+        ),
+        resolved_tab: None,
+        controller: Some(*id),
+        spent,
+    })
+}
+
+/// Settles the one-shot capability an admitted request used up, once its dispatch answered.
+/// The approval covers one call that does what was approved: a call refused with a typed
+/// automation limit that committed nothing (the tab was hidden because the approval card itself
+/// covered it, a frame went away) gets the capability back for the caller's retry.
+pub fn settle_spent_capability(spent: Option<SpentCapability>, response: &BrowserCliResponse) {
+    if let Some(spent) = spent {
+        settle_spent(&mut SERVICE.lock().state, spent, response);
+    }
+}
+
+fn settle_spent(state: &mut AuthorityState, spent: SpentCapability, response: &BrowserCliResponse) {
+    let BrowserCliResponse::Error { code, details, .. } = response else {
+        return;
+    };
+    let refused_before_effect = IpcErrorCode::from_code_str(code) == IpcErrorCode::Unsupported
+        && AutomationLimit::from_details(details.as_ref())
+            .is_some_and(AutomationLimit::committed_nothing);
+    if refused_before_effect {
+        state.refund_capability(spent);
+    }
+}
+
+/// may list at that tab's current URL. Downloads no tab owns are never shown.
+fn download_visible(
+    state: &AuthorityState,
+    controller: &ControllerId,
+    record: &DownloadRecord,
+    tab_url: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    record.browser_id.as_deref().is_some_and(|browser_id| {
+        tab_url(browser_id).is_some_and(|url| state.may_list(controller, browser_id, &url))
+    })
+}
+
+/// A controller cancels only a download it may see; an unknown id is refused the same way.
+fn may_cancel_download(
+    state: &AuthorityState,
+    controller: &ControllerId,
+    record: Option<&DownloadRecord>,
+    tab_url: impl Fn(&str) -> Option<String>,
+) -> Result<(), AuthorityError> {
+    if record.is_some_and(|record| download_visible(state, controller, record, &tab_url)) {
+        return Ok(());
+    }
+    Err(AuthorityError::Forbidden {
+        tool: Some(ToolId::DownloadCancel),
+        reason: "no download with this id belongs to a tab this controller may see",
+    })
+}
+
+fn visible_sessions(
+    state: &AuthorityState,
+    controller: &ControllerId,
+    sessions: Vec<BrowserSessionSummary>,
+) -> Vec<BrowserSessionSummary> {
+    sessions
+        .into_iter()
+        .filter(|session| state.may_list(controller, &session.browser_id, &session.url))
+        .collect()
+}
+
+fn visible_identified(
+    state: &AuthorityState,
+    controller: &ControllerId,
+    browser: Option<BrowserSessionSummary>,
+) -> Option<BrowserSessionSummary> {
+    browser.filter(|session| state.may_list(controller, &session.browser_id, &session.url))
+}
+
+fn visible_downloads(
+    state: &AuthorityState,
+    controller: &ControllerId,
+    downloads: Vec<DownloadRecord>,
+    tab_url: impl Fn(&str) -> Option<String>,
+) -> Vec<DownloadRecord> {
+    downloads
+        .into_iter()
+        .filter(|record| download_visible(state, controller, record, &tab_url))
+        .collect()
+}
+
+/// Limits listings (tabs, the identified tab, downloads) to what the controller may see.
+pub fn filter_response(
+    listing: Option<ControllerId>,
+    host: &dyn BrowserAgentHost,
+    response: BrowserCliResponse,
+) -> BrowserCliResponse {
+    let Some(controller) = listing else {
+        return response;
+    };
+    let service = SERVICE.lock();
+    let state = &service.state;
+    match response {
+        BrowserCliResponse::List { sessions } => BrowserCliResponse::List {
+            sessions: visible_sessions(state, &controller, sessions),
+        },
+        BrowserCliResponse::Identified { browser } => BrowserCliResponse::Identified {
+            browser: visible_identified(state, &controller, browser),
+        },
+        BrowserCliResponse::Downloads { downloads } => BrowserCliResponse::Downloads {
+            downloads: visible_downloads(state, &controller, downloads, |browser_id| {
+                host.tab_url(browser_id)
+            }),
+        },
+        other => other,
+    }
+}
+
+/// Starts a pairing request; the user approves or denies it in the app.
+pub async fn request_pairing(
+    host: Arc<dyn BrowserAgentHost>,
+    controller: &str,
+    label: &str,
+    secret: &str,
+) -> Result<ApprovalId, IpcError> {
+    ensure_loaded_for_host(host.as_ref()).await?;
+    let controller = ControllerId::parse(controller)?;
+    let approval =
+        SERVICE
+            .lock()
+            .state
+            .request_pairing(controller, label, secret, Instant::now())?;
+    notify_approvals(host.as_ref());
+    notify_when_expired(host);
+    Ok(approval)
+}
+
+/// Starts an origin grant or one-shot capability request for an authenticated controller.
+pub async fn request_grant(
+    host: Arc<dyn BrowserAgentHost>,
+    auth: &ControllerAuth,
+    origin: Option<&str>,
+    scopes: &[GrantScope],
+    tool: Option<&str>,
+    path: Option<&str>,
+) -> Result<ApprovalId, IpcError> {
+    ensure_loaded_for_host(host.as_ref()).await?;
+    let approval = {
+        let mut service = SERVICE.lock();
+        let Principal::LocalController { id, .. } =
+            service.state.authenticate(&auth.id, &auth.secret)?
+        else {
+            return Err(AuthorityError::PairingRequired.into());
+        };
+        match (origin, tool) {
+            (Some(origin), None) => {
+                service
+                    .state
+                    .request_origin_grant(id, origin, scopes, Instant::now())?
+            }
+            (None, Some(tool)) => service.state.request_capability(
+                id,
+                tool.parse::<ToolId>()?,
+                path,
+                Instant::now(),
+            )?,
+            _ => {
+                return Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "a grant request names either an origin or a tool",
+                ))
+            }
+        }
+    };
+    notify_approvals(host.as_ref());
+    notify_when_expired(host);
+    Ok(approval)
+}
+
+/// Expiry happens by time alone, so nothing announced it: a card of a request nobody answered
+/// (its requester exited, or never waited) stayed on screen with Approve and Deny failing until
+/// a restart. The approvals event is sent again once a new request's lifetime has passed.
+fn notify_when_expired(host: Arc<dyn BrowserAgentHost>) {
+    spawn_host_task(after_approval_lifetime(move || {
+        notify_approvals(host.as_ref())
+    }));
+}
+
+async fn after_approval_lifetime(notify: impl FnOnce()) {
+    // `expire` closes a request once its lifetime has fully passed, which waking here ensures.
+    tokio::time::sleep(PAIRING_APPROVAL_TTL).await;
+    notify();
+}
+
+/// Waits (event driven, bounded by the approval lifetime) until the desktop user resolves the
+/// request or it expires.
+pub async fn await_resolution(approval: &str) -> Result<ApprovalResolution, IpcError> {
+    ensure_loaded().await?;
+    await_resolution_loaded(approval).await
+}
+
+pub async fn await_resolution_for_host(
+    host: &dyn BrowserAgentHost,
+    approval: &str,
+) -> Result<ApprovalResolution, IpcError> {
+    ensure_loaded_for_host(host).await?;
+    await_resolution_loaded(approval).await
+}
+
+async fn await_resolution_loaded(approval: &str) -> Result<ApprovalResolution, IpcError> {
+    let approval = ApprovalId::parse(approval)
+        .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "unknown approval id"))?;
+    let deadline = tokio::time::Instant::now() + PAIRING_APPROVAL_TTL + Duration::from_secs(1);
+    loop {
+        // Subscribe before reading, so a resolution between the read and the wait is not lost.
+        let notified = RESOLVED.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(resolution) = take_resolution(approval) {
+            return Ok(resolution);
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            // The request's own expiry has passed by now: report it.
+            return Ok(take_resolution(approval).unwrap_or(ApprovalResolution::Expired));
+        }
+    }
+}
+
+/// Reads a resolved approval's outcome and forgets the request (one lock, never nested).
+fn take_resolution(approval: ApprovalId) -> Option<ApprovalResolution> {
+    let mut service = SERVICE.lock();
+    let resolution = service.state.resolution(approval, Instant::now())?;
+    service.state.forget_approval(approval);
+    Some(resolution)
+}
+
+/// The calling controller's own record (no secrets).
+pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerSummary>, IpcError> {
+    ensure_loaded().await?;
+    controller_summary_loaded(auth)
+}
+
+pub async fn controller_summary_for_host(
+    host: &dyn BrowserAgentHost,
+    auth: &ControllerAuth,
+) -> Result<Vec<ControllerSummary>, IpcError> {
+    ensure_loaded_for_host(host).await?;
+    controller_summary_loaded(auth)
+}
+
+fn controller_summary_loaded(auth: &ControllerAuth) -> Result<Vec<ControllerSummary>, IpcError> {
+    let service = SERVICE.lock();
+    let Principal::LocalController { id, .. } =
+        service.state.authenticate(&auth.id, &auth.secret)?
+    else {
+        return Err(AuthorityError::PairingRequired.into());
+    };
+    Ok(with_presence(service.state.controllers())
+        .into_iter()
+        .filter(|summary| summary.id == id)
+        .collect())
+}
+
+/// A controller revokes itself (`browser controllers revoke`).
+///
+/// Its staged uploads are swept like the desktop revoke path does: `revoke` drops the controller's
+/// leases, so the tabs it held have to be collected *before* that call or the files stay on disk,
+/// unreachable until the tab closes.
+pub async fn revoke_self(
+    host: &dyn BrowserAgentHost,
+    auth: &ControllerAuth,
+) -> Result<(), IpcError> {
+    ensure_loaded_for_host(host).await?;
+    let leased_tabs = {
+        let mut service = SERVICE.lock();
+        let Principal::LocalController { id, .. } =
+            service.state.authenticate(&auth.id, &auth.secret)?
+        else {
+            return Err(AuthorityError::PairingRequired.into());
+        };
+        let leased_tabs = service.state.leased_tabs(&id);
+        service.state.revoke(&id, Instant::now());
+        leased_tabs
+    };
+    // After the guard drops: `cleanup_upload_staging` takes the staging lock.
+    for browser_id in &leased_tabs {
+        cleanup_tab_upload_staging(browser_id);
+    }
+    persist_for_host(host).await?;
+    notify_approvals(host);
+    Ok(())
+}
+
+/// A desktop browser command takes the tab back from agents (implicit reclaim).
+pub fn desktop_touched(browser_id: &str) {
+    let mut service = SERVICE.lock();
+    if service.state.lease_epoch(browser_id).is_some() {
+        service.state.reclaim(browser_id);
+        // Reclaim ends the agent lease; a fill already holding a consumed grant must not
+        // still be able to write after the desktop user took the tab back.
+        CREDENTIAL_GRANTS.bump_generation();
+        cleanup_tab_upload_staging(browser_id);
+    }
+}
+
+/// An agent explicitly hands control of `browser_id` back to the user without closing the tab.
+/// Reclaims the tab (ending any active agent lease and blocking further agent mutations until
+/// desktop chrome resumes) and emits `"browser-agent:help-requested"` via `host`.
+pub fn request_help(
+    host: &dyn BrowserAgentHost,
+    browser_id: &str,
+    reason: Option<&str>,
+) -> Result<(), IpcError> {
+    // An admitted controller runs under a fence; desktop and token-only callers have none.
+    let caller = ACT_FENCE.try_with(|fence| fence.controller).ok();
+    {
+        let mut service = SERVICE.lock();
+        reclaim_for_help(&mut service.state, caller, browser_id, Instant::now())?;
+        CREDENTIAL_GRANTS.bump_generation();
+    }
+    cleanup_tab_upload_staging(browser_id);
+    notify_approvals(host);
+    host.emit_event(
+        "browser-agent:help-requested",
+        serde_json::json!({
+            "browserId": browser_id,
+            "reason": reason,
+        }),
+    );
+    Ok(())
+}
+
+/// Reclaims `browser_id` for the desktop user. A controller (`Some`) may only do so for a tab it
+/// currently leases; the desktop user (`None`) reclaims unconditionally.
+fn reclaim_for_help(
+    state: &mut AuthorityState,
+    caller: Option<ControllerId>,
+    browser_id: &str,
+    now: Instant,
+) -> Result<(), AuthorityError> {
+    if let Some(caller) = caller {
+        if state
+            .lease_holder(browser_id, now)
+            .map(|(holder, _)| holder)
+            != Some(caller)
+        {
+            return Err(AuthorityError::Forbidden {
+                tool: Some(ToolId::RequestHelp),
+                reason: "only the controller holding this tab's lease can hand it to the user",
+            });
+        }
+    }
+    state.reclaim(browser_id);
+    Ok(())
+}
+
+/// Runs an admitted explicit `browser lease` claim or release on the tab's agent lease.
+/// Admission only authenticates the caller (the tool carries no lease obligation), so the
+/// claim here is the one state transition and its typed busy/reclaimed refusals reach the
+/// caller. Release checks the admitted controller is the holder and never fabricates success
+/// for a lease it did not hold.
+pub fn execute_tab_lease(
+    browser_id: &str,
+    action: &str,
+    lease_epoch: Option<u64>,
+) -> Result<BrowserCliResponse, IpcError> {
+    let caller = ADMITTED_CONTROLLER.try_with(|id| *id).ok();
+    let now = Instant::now();
+    let mut service = SERVICE.lock();
+    match action {
+        "acquire" => {
+            let Some(controller) = caller else {
+                // The desktop user and token-only callers drive tabs without a lease.
+                return Err(IpcError::from(AuthorityError::Forbidden {
+                    tool: Some(ToolId::TabLease),
+                    reason: "only a paired controller claims a tab lease",
+                }));
+            };
+            match service.state.standing(&controller) {
+                ControllerStanding::Active { .. } => {}
+                ControllerStanding::Revoked => {
+                    return Err(IpcError::from(AuthorityError::Revoked { controller }));
+                }
+                ControllerStanding::Unpaired => {
+                    return Err(IpcError::from(AuthorityError::PairingRequired));
+                }
+            }
+            let (epoch, ttl) = service.state.claim_tab_lease(controller, browser_id, now)?;
+            Ok(BrowserCliResponse::TabLeaseAcquired {
+                browser_id: browser_id.to_string(),
+                lease_epoch: epoch,
+                expires_in_ms: ttl.as_millis() as u64,
+            })
+        }
+        "release" => {
+            service
+                .state
+                .release_tab_lease(caller, browser_id, lease_epoch, now)?;
+            drop(service);
+            notify_lease_change_observer();
+            Ok(BrowserCliResponse::TabLeaseReleased {
+                browser_id: browser_id.to_string(),
+            })
+        }
+        other => Err(IpcError::from(AuthorityError::UnknownCapability {
+            name: format!("lease:{other}"),
+        })),
+    }
+}
+
+/// Forgets a closed tab's lease and reclaim mark.
+pub fn tab_closed(browser_id: &str) {
+    SERVICE.lock().state.release_tab(browser_id);
+    CREDENTIAL_GRANTS.bump_generation();
+    cleanup_tab_upload_staging(browser_id);
+    notify_lease_change_observer();
+}
+
 /// Test seam: runs `f` on the process-wide registry (marked loaded, so a later admission
 /// does not replace it with the empty test store).
 #[cfg(all(
@@ -466,4 +1929,11 @@ pub fn admitted_act_fence_for_test(browser_id: &str) -> (ControllerId, ActFence)
             .expect("an act is fenced");
         (id, fence)
     })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_settings_for_test<T>(f: impl FnOnce(&mut AgentSettings) -> T) -> T {
+    let mut service = SERVICE.lock();
+    service.loaded = true;
+    f(&mut service.settings)
 }

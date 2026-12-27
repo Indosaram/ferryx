@@ -9,13 +9,14 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use ferryx_browser::browser::remote_bridge_protocol::BrowserSharingState;
 use ferryx_browser::browser::vault::VaultItemSummary;
 use ferryx_browser::browser::BrowserError;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use ferryx_browser::browser::BrowserManager;
+use ferryx_daemon_client::daemon::client::{DaemonClient, RegisteredLifecycle};
 use ferryx_foundation::ipc_error::IpcError;
 use parking_lot::Mutex;
 use tauri::Manager;
@@ -110,6 +111,10 @@ pub trait DesktopHooks: Send + Sync {
         &'a self,
         stream: &'a tokio::net::TcpStream,
     ) -> BoxFuture<'a, bool>;
+
+    /// Resolves the managed `DaemonClient` from the Tauri app state, converted to the
+    /// crate-agnostic [`RegisteredLifecycle`] handle.
+    fn daemon_client(&self, app_any: &dyn Any) -> Option<Arc<DaemonClient<RegisteredLifecycle>>>;
 }
 
 static HOOKS: OnceLock<&'static dyn DesktopHooks> = OnceLock::new();
@@ -291,6 +296,16 @@ pub(crate) async fn daemon_peer_verified_windows(stream: &tokio::net::TcpStream)
 #[cfg(not(any(unix, windows)))]
 pub(crate) async fn daemon_peer_verified_other(_stream: &tokio::net::TcpStream) -> bool {
     false
+}
+
+pub(crate) fn daemon_client<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<Arc<DaemonClient<RegisteredLifecycle>>> {
+    if let Some(hooks) = HOOKS.get() {
+        return hooks.daemon_client(app);
+    }
+    app.try_state::<Arc<DaemonClient<RegisteredLifecycle>>>()
+        .map(|state| Arc::clone(state.inner()))
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

@@ -1,18 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Eye, Pencil, Plus, Trash2 } from "lucide-react";
+import { Eye, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
 
+import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
-import { AlertText, MicroButton } from "../primitives";
+import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
 import {
   addVaultSecret,
   deleteVaultSecret,
   describeVaultError,
   getVaultItem,
+  listRestorableVaultItems,
+  listVaultDevices,
+  listVaultItemVersions,
   listVaultSecrets,
   patchVaultItem,
+  restoreVaultItem,
   revealVaultSecret,
+  type VaultItemVersionSummary,
+  type VaultRestorableItem,
   type VaultSecretSummary,
 } from "../../../lib/vault";
+import { VaultItemConflictPanel } from "./VaultItemConflictPanel";
 import {
   draftFromForm,
   EMPTY_VAULT_ITEM,
@@ -28,7 +36,7 @@ import {
 export const REVEAL_MS = 20_000;
 
 /**
- * Adds, shows, edits and removes agent-visible items.
+ * Adds, shows, edits, resolves conflicts on, restores, and removes agent-visible items.
  *
  * The typed value lives in one state field for as long as it is being typed and is cleared in
  * `finally` once the broker has answered, and on unmount — never kept for a retry.
@@ -37,9 +45,39 @@ export function VaultSecretsSection() {
   const [secrets, setSecrets] = useState<VaultSecretSummary[]>([]);
   const [form, setForm] = useState<VaultItemForm>(EMPTY_VAULT_ITEM);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [versionsById, setVersionsById] = useState<Record<string, VaultItemVersionSummary[]>>({});
+  const [restorable, setRestorable] = useState<VaultRestorableItem[]>([]);
+  const [deviceNames, setDeviceNames] = useState<Record<string, string>>({});
+  const [restoringKey, setRestoringKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [listed, setListed] = useState<boolean | null>(null);
+
+  const loadVersionsFor = useCallback((items: VaultSecretSummary[]) => {
+    if (items.length === 0) {
+      setVersionsById({});
+      return;
+    }
+    void Promise.all(
+      items.map((item) =>
+        listVaultItemVersions(item.id)
+          .then((versions) => [item.id, versions] as const)
+          .catch(() => null),
+      ),
+    ).then((entries) => {
+      const next: Record<string, VaultItemVersionSummary[]> = {};
+      for (const entry of entries) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      setVersionsById(next);
+    });
+  }, []);
+
+  const loadRestorable = useCallback(() => {
+    void listRestorableVaultItems()
+      .then((items) => setRestorable(items))
+      .catch(() => undefined);
+  }, []);
 
   const load = useCallback(
     () =>
@@ -47,18 +85,43 @@ export function VaultSecretsSection() {
         (next) => {
           setSecrets(next);
           setListed(true);
+          loadVersionsFor(next);
         },
         (failure: unknown) => {
           setListed(false);
           setError(describeVaultError(failure));
         },
       ),
-    [],
+    [loadVersionsFor],
   );
 
-  useEffect(() => {
+  const reloadAll = useCallback(() => {
     void load();
-    return () => setForm(EMPTY_VAULT_ITEM);
+    loadRestorable();
+  }, [load, loadRestorable]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void load();
+    void listRestorableVaultItems()
+      .then((items) => {
+        if (!cancelled) setRestorable(items);
+      })
+      .catch(() => undefined);
+    void listVaultDevices()
+      .then((devices) => {
+        if (cancelled) return;
+        const map: Record<string, string> = {};
+        for (const device of devices) {
+          if (device.name) map[device.deviceId] = device.name;
+        }
+        setDeviceNames(map);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      setForm(EMPTY_VAULT_ITEM);
+    };
   }, [load]);
 
   const submit = () => {
@@ -82,89 +145,178 @@ export function VaultSecretsSection() {
   const remove = (id: string) => {
     setError(null);
     void deleteVaultSecret(id).then(
-      () => setSecrets((prev) => prev.filter((item) => item.id !== id)),
+      () => {
+        setSecrets((prev) => prev.filter((item) => item.id !== id));
+        setVersionsById((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      },
       (failure: unknown) => setError(describeVaultError(failure)),
     );
   };
 
-  return (
-    <div className="space-y-3">
-      {editingId === null ? (
-        <>
-          <VaultItemFields form={form} onChange={setForm} />
-          <div className="flex justify-end">
-            <MicroButton
-              type="button"
-              onClick={submit}
-              disabled={busy || !isVaultItemComplete(form)}
-              data-testid="vault-secret-add"
-              className="px-3"
-            >
-              <Plus className="size-3" /> {busy ? "Saving..." : "Add secret"}
-            </MicroButton>
-          </div>
-        </>
-      ) : null}
+  const restore = (id: string, rev: string) => {
+    const key = `${id}:${rev}`;
+    if (restoringKey) return;
+    setRestoringKey(key);
+    setError(null);
+    void restoreVaultItem(id, rev)
+      .then(
+        () => reloadAll(),
+        (failure: unknown) => setError(describeVaultError(failure)),
+      )
+      .finally(() => setRestoringKey(null));
+  };
 
-      <div className="divide-y divide-border/40 border-t border-border">
-        {secrets.length === 0 ? (
-          <p data-testid="vault-secrets-empty" className="py-3 text-center text-[13px] text-muted-foreground">
-            {listed === false ? "The vault cannot list items yet." : "No agent secrets saved."}
-          </p>
-        ) : (
-          secrets.map((secret) => (
-            <div key={secret.id} data-testid="vault-secret-row" className="space-y-2 py-2 text-[13px]">
-              <div className="flex items-center gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{secret.title}</div>
-                  <div className="truncate text-muted-foreground">
-                    {VAULT_KIND_LABEL[secret.kind]}
-                    {secret.origin ? ` · ${secret.origin}` : ""}
-                  </div>
-                </div>
-                <RevealButton id={secret.id} title={secret.title} onError={setError} />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setForm(EMPTY_VAULT_ITEM);
-                    setEditingId(editingId === secret.id ? null : secret.id);
-                  }}
-                  data-testid="vault-secret-edit"
-                  aria-label={`Edit ${secret.title}`}
-                  aria-expanded={editingId === secret.id}
-                  className="size-7 p-0"
-                >
-                  <Pencil className="size-3" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => remove(secret.id)}
-                  data-testid="vault-secret-delete"
-                  aria-label={`Delete ${secret.title}`}
-                  className="size-7 p-0"
-                >
-                  <Trash2 className="size-3" />
-                </Button>
-              </div>
-              {editingId === secret.id ? (
-                <ItemEditor
-                  id={secret.id}
-                  onClose={() => setEditingId(null)}
-                  onSaved={() => {
-                    setEditingId(null);
-                    void load();
-                  }}
-                />
-              ) : null}
+  return (
+    <div className="space-y-4">
+      <div className="space-y-3">
+        {editingId === null ? (
+          <>
+            <VaultItemFields form={form} onChange={setForm} />
+            <div className="flex justify-end">
+              <MicroButton
+                type="button"
+                onClick={submit}
+                disabled={busy || !isVaultItemComplete(form)}
+                data-testid="vault-secret-add"
+                className="px-3"
+              >
+                <Plus className="size-3" /> {busy ? "Saving..." : "Add secret"}
+              </MicroButton>
             </div>
-          ))
-        )}
+          </>
+        ) : null}
+
+        <div className="divide-y divide-border/40 border-t border-border">
+          {secrets.length === 0 ? (
+            <p data-testid="vault-secrets-empty" className="py-3 text-center text-[13px] text-muted-foreground">
+              {listed === false ? "The vault cannot list items yet." : "No agent secrets saved."}
+            </p>
+          ) : (
+            secrets.map((secret) => {
+              const versions = versionsById[secret.id] ?? [];
+              const liveVersions = versions.filter((entry) => !entry.deleted);
+              const hasConflict = liveVersions.length > 1;
+              return (
+                <div key={secret.id} data-testid="vault-secret-row" className="space-y-2 py-2 text-[13px]">
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate font-medium">{secret.title}</span>
+                        {hasConflict ? (
+                          <Badge
+                            variant="outline"
+                            data-testid="vault-secret-conflict-badge"
+                            className="border-status-warning-on/40 bg-status-warning-container text-status-warning-on"
+                          >
+                            {liveVersions.length === 2 ? "Two versions" : `${liveVersions.length} versions`}
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <div className="truncate text-muted-foreground">
+                        {VAULT_KIND_LABEL[secret.kind]}
+                        {secret.origin ? ` · ${secret.origin}` : ""}
+                      </div>
+                    </div>
+                    <RevealButton id={secret.id} title={secret.title} onError={setError} />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setForm(EMPTY_VAULT_ITEM);
+                        setEditingId(editingId === secret.id ? null : secret.id);
+                      }}
+                      data-testid="vault-secret-edit"
+                      aria-label={`Edit ${secret.title}`}
+                      aria-expanded={editingId === secret.id}
+                      className="size-7 shrink-0 p-0"
+                    >
+                      <Pencil className="size-3" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => remove(secret.id)}
+                      data-testid="vault-secret-delete"
+                      aria-label={`Delete ${secret.title}`}
+                      className="size-7 shrink-0 p-0"
+                    >
+                      <Trash2 className="size-3" />
+                    </Button>
+                  </div>
+                  {editingId === secret.id ? (
+                    <ItemEditor
+                      id={secret.id}
+                      onClose={() => setEditingId(null)}
+                      onSaved={() => {
+                        setEditingId(null);
+                        void load();
+                      }}
+                    />
+                  ) : null}
+                  {hasConflict ? (
+                    <VaultItemConflictPanel
+                      item={secret}
+                      versions={liveVersions}
+                      deviceNames={deviceNames}
+                      onResolved={() => reloadAll()}
+                      onError={setError}
+                    />
+                  ) : null}
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
 
+      {restorable.length > 0 ? (
+        <div data-testid="vault-restorable-section" className="space-y-2 border-t border-border pt-3">
+          <SubsectionHeading>Recently deleted (restorable)</SubsectionHeading>
+          <div className="divide-y divide-border/40 border-t border-border/60">
+            {restorable.flatMap((entry) =>
+              entry.versions
+                .filter((version) => version.restorable)
+                .map((version) => {
+                  const key = `${entry.id}:${version.rev}`;
+                  const writerLabel = deviceNames[version.writer] ?? version.writer;
+                  return (
+                    <div
+                      key={key}
+                      data-testid="vault-restorable-row"
+                      className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{version.title ?? entry.id}</div>
+                        <div className="truncate text-[12px] text-muted-foreground">
+                          {version.kind ? VAULT_KIND_LABEL[version.kind] : "Item"}
+                          {version.origin ? ` · ${version.origin}` : ""}
+                          {writerLabel ? ` · ${writerLabel}` : ""}
+                        </div>
+                      </div>
+                      <MicroButton
+                        type="button"
+                        variant="outline"
+                        disabled={restoringKey !== null}
+                        onClick={() => restore(entry.id, version.rev)}
+                        data-testid="vault-item-restore"
+                        className="gap-1"
+                      >
+                        <RotateCcw className="size-3" aria-hidden />
+                        {restoringKey === key ? "Restoring..." : "Restore"}
+                      </MicroButton>
+                    </div>
+                  );
+                }),
+            )}
+          </div>
+        </div>
+      ) : null}
       {error ? <AlertText>{error}</AlertText> : null}
     </div>
   );

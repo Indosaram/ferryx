@@ -38,6 +38,7 @@ pub fn browser_error_response(error: super::browser_backend::RemoteBrowserError)
         E::DialogBlocking { .. } => "BROWSER_DIALOG_BLOCKING",
         E::EngineNotInstalled { .. } => "BROWSER_ENGINE_NOT_INSTALLED",
         E::EngineOffscreenUnsupported { .. } => "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED",
+        E::ProfileInUse { .. } => "BROWSER_PROFILE_IN_USE",
         _ => "BROWSER_FAILED",
     };
     DaemonResponse::Error {
@@ -215,7 +216,7 @@ fn browser_operation(ctx: BrowserCommandContext) -> ferryx_paired_host_runtime::
 /// `cli::host_ref::resolve_host` (host id, display label or machine id), so `ferryx <name>
 /// capabilities` and `ferryx-cli exec --host <name>` accept the same names; an ambiguous name
 /// carries its candidates in the details.
-fn host_miss(miss: ferryx_paired_host_runtime::host_ref::HostMiss) -> DaemonResponse {
+pub fn host_miss(miss: ferryx_paired_host_runtime::host_ref::HostMiss) -> DaemonResponse {
     let details = miss.details();
     DaemonResponse::Error {
         code: Some(miss.code.into()),
@@ -290,6 +291,503 @@ pub async fn forward_capabilities(
                 .unwrap_or_else(|| error.code.clone()),
             details: None,
         },
+    }
+}
+
+pub fn ipc_error_to_daemon(error: ferryx_foundation::ipc_error::IpcError) -> DaemonResponse {
+    let code = serde_json::to_value(&error.code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", error.code));
+    DaemonResponse::Error {
+        message: error.message,
+        code: Some(code),
+        details: error.details,
+    }
+}
+
+pub fn paired_client_error_to_daemon(
+    host_id: &str,
+    error: ferryx_paired_host_runtime::client::ClientError,
+) -> DaemonResponse {
+    if error.ambiguous || error.code == crate::browser::agent::OPERATION_OUTCOME_UNKNOWN {
+        return DaemonResponse::Error {
+            code: Some(crate::browser::agent::OPERATION_OUTCOME_UNKNOWN.into()),
+            message: format!(
+                "the paired host may have applied the browser command; it was not sent again ({host_id})"
+            ),
+            details: None,
+        };
+    }
+    let code = error
+        .machine_error
+        .as_ref()
+        .map(|machine| machine.code.as_str())
+        .unwrap_or(error.code.as_str());
+    DaemonResponse::Error {
+        code: Some(forward_code(code)),
+        message: error
+            .machine_error
+            .as_ref()
+            .map(|machine| machine.message.clone())
+            .unwrap_or_else(|| error.code.clone()),
+        details: error
+            .machine_error
+            .as_ref()
+            .filter(|_| code == "BROWSER_DIALOG_BLOCKING")
+            .and_then(|machine| machine.details.get("type").cloned())
+            .map(|kind| serde_json::json!({ "type": kind })),
+    }
+}
+
+/// Maps a [`BrowserCliRequest`] to the legacy `browserRemoteV1` command subset for paired hosts
+/// that do not advertise `browserAgentV1`.
+fn legacy_command_for_cli_request(
+    request: &crate::browser_cli::BrowserCliRequest,
+) -> Result<(String, String, Option<serde_json::Value>), (&'static str, String)> {
+    use crate::browser::model::{BrowserAutomationAction, BrowserWaitCondition};
+    use crate::browser_cli::BrowserCliRequest as R;
+
+    match request {
+        R::Navigate { browser_id, url } => Ok((
+            browser_id.clone(),
+            "navigate".into(),
+            Some(serde_json::json!({ "url": url })),
+        )),
+        R::Back { browser_id } => Ok((browser_id.clone(), "back".into(), None)),
+        R::Forward { browser_id } => Ok((browser_id.clone(), "forward".into(), None)),
+        R::Reload { browser_id } => Ok((browser_id.clone(), "reload".into(), None)),
+        R::Snapshot { browser_id } => Ok((browser_id.clone(), "snapshot".into(), None)),
+        R::SnapshotText {
+            browser_id,
+            max_chars,
+        } => Ok((
+            browser_id.clone(),
+            "snapshot".into(),
+            Some(serde_json::json!({ "mode": "text", "maxChars": max_chars })),
+        )),
+        R::Act { request } => match &request.action {
+            BrowserAutomationAction::Click { reference } => Ok((
+                request.browser_id.clone(),
+                "click".into(),
+                Some(serde_json::json!({
+                    "reference": reference,
+                    "documentGeneration": request.generation,
+                })),
+            )),
+            BrowserAutomationAction::Fill { reference, value } => Ok((
+                request.browser_id.clone(),
+                "fill".into(),
+                Some(serde_json::json!({
+                    "reference": reference,
+                    "value": value,
+                    "documentGeneration": request.generation,
+                })),
+            )),
+            BrowserAutomationAction::Keypress { key } => Ok((
+                request.browser_id.clone(),
+                "keypress".into(),
+                Some(serde_json::json!({
+                    "key": key,
+                    "documentGeneration": request.generation,
+                })),
+            )),
+            _ => Err((
+                "BROWSER_UNSUPPORTED_ON_HOST",
+                "target host lacks browserAgentV1; only click, fill and keypress actions are supported on legacy hosts"
+                    .into(),
+            )),
+        },
+        R::Wait {
+            browser_id,
+            condition,
+        } => {
+            let (inner, timeout_ms) = match condition {
+                BrowserWaitCondition::WithTimeout { inner, timeout_ms } => {
+                    (inner.as_ref(), Some(*timeout_ms))
+                }
+                other => (other, None),
+            };
+            if matches!(inner, BrowserWaitCondition::Function { .. }) {
+                return Err((
+                    "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL",
+                    "target host lacks browserAgentV1; wait --function is refused on legacy hosts"
+                        .into(),
+                ));
+            }
+            let cond_val = serde_json::to_value(inner)
+                .map_err(|e| ("BROWSER_CLI_REQUEST_INVALID", e.to_string()))?;
+            Ok((
+                browser_id.clone(),
+                "wait".into(),
+                Some(serde_json::json!({ "condition": cond_val, "timeoutMs": timeout_ms })),
+            ))
+        }
+        R::Eval { .. } => Err((
+            "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL",
+            "target host lacks browserAgentV1; eval is refused on legacy browserRemoteV1 hosts"
+                .into(),
+        )),
+        _ => Err((
+            "BROWSER_UNSUPPORTED_ON_HOST",
+            "target host lacks browserAgentV1; upgrade the target host or use the legacy subset (list, open, close, navigate, back, forward, reload, snapshot, click, fill, keypress, wait)"
+                .into(),
+        )),
+    }
+}
+
+pub fn legacy_session_entries_from_value(
+    host: &ferryx_paired_host_runtime::inventory::HostView,
+    value: &serde_json::Value,
+) -> (
+    Vec<crate::browser::model::BrowserSessionSummary>,
+    Vec<crate::browser::agent::MachineTabEntry>,
+) {
+    use crate::browser::agent::{MachineTabEntry, MachineTabOwner, MachineTabState};
+    use crate::browser::model::{BrowserEngine, BrowserProfileId, BrowserSessionSummary};
+
+    let items = value.as_array().cloned().unwrap_or_default();
+    let mut sessions = Vec::with_capacity(items.len());
+    let mut machine_tabs = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(browser_id) = item
+            .get("browserId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let url = item
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let visible = item
+            .get("visible")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let tab_id = item
+            .get("tabId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| browser_id.clone());
+        let owner = item
+            .get("owner")
+            .and_then(|v| serde_json::from_value::<MachineTabOwner>(v.clone()).ok())
+            .unwrap_or_else(|| {
+                if crate::remote::headless_browser_backend::is_headless_browser_id(&browser_id) {
+                    MachineTabOwner::Headless
+                } else {
+                    MachineTabOwner::Desktop
+                }
+            });
+        let tab_state = item
+            .get("state")
+            .and_then(|v| serde_json::from_value::<MachineTabState>(v.clone()).ok())
+            .unwrap_or(MachineTabState::Live);
+        let profile_id_str = item
+            .get("profileId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let is_agent_tab = item
+            .get("isAgentTab")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let machine_id = item
+            .get("machineId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| host.machine_id.clone());
+
+        let profile_id = profile_id_str
+            .as_deref()
+            .and_then(BrowserProfileId::from_id)
+            .filter(|p| !p.is_private())
+            .unwrap_or(BrowserProfileId::Default);
+        sessions.push(BrowserSessionSummary {
+            browser_id: browser_id.clone(),
+            webview_label: browser_id.clone(),
+            workspace_id: None,
+            profile_id,
+            url: url.clone().unwrap_or_default(),
+            title: title.clone(),
+            visible,
+            engine: BrowserEngine::Chromium,
+            zoom_factor: 1.0,
+            suspended: tab_state == MachineTabState::Asleep,
+        });
+        machine_tabs.push(MachineTabEntry {
+            machine_id,
+            host_id: Some(host.host_id.clone()),
+            host_label: Some(host.display_label.clone()),
+            tab_id,
+            browser_id,
+            owner,
+            state: tab_state,
+            title,
+            url,
+            profile_id: profile_id_str,
+            is_agent_tab,
+            visible,
+        });
+    }
+    (sessions, machine_tabs)
+}
+
+/// Legacy fallback path for paired hosts that do not advertise `browserAgentV1`.
+/// Routes `List`/`Open`/`Close` via `Operation::BrowserSessions`/`BrowserOpen`/`BrowserClose`
+/// and the closed command subset via `Operation::Browser` (`browserRemoteV1`).
+pub async fn fallback_legacy_browser_request(
+    hosts: &ferryx_paired_host_runtime::service::PairedHostService,
+    host: &ferryx_paired_host_runtime::inventory::HostView,
+    original_host_arg: &str,
+    request: crate::browser_cli::BrowserCliRequest,
+) -> DaemonResponse {
+    use crate::browser_cli::{BrowserCliRequest as R, BrowserCliResponse};
+
+    match request {
+        R::List | R::TabList => {
+            let op_req = ferryx_paired_host_runtime::client::OperationRequest {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                operation: ferryx_paired_host_runtime::client::Operation::BrowserSessions,
+            };
+            match ferryx_paired_host_runtime::client::MachineClient::new()
+                .execute(hosts, op_req)
+                .await
+            {
+                Ok(resp) => match resp.result {
+                    ferryx_paired_host_runtime::client::OperationResult::Browser(value) => {
+                        let (sessions, machine_tabs) =
+                            legacy_session_entries_from_value(host, &value);
+                        let cli_resp = BrowserCliResponse::List { sessions };
+                        DaemonResponse::BrowserAgentForwardOk {
+                            response: serde_json::to_value(cli_resp)
+                                .unwrap_or(serde_json::Value::Null),
+                            machine_tabs: serde_json::to_value(machine_tabs).ok(),
+                        }
+                    }
+                    other => DaemonResponse::Error {
+                        code: Some("INTERNAL".into()),
+                        message: format!("unexpected answer for browser sessions: {other:?}"),
+                        details: None,
+                    },
+                },
+                Err(error) => paired_client_error_to_daemon(&host.host_id, error),
+            }
+        }
+        R::Open { url, .. } | R::TabNew { url: Some(url), .. } => {
+            let op_req = ferryx_paired_host_runtime::client::OperationRequest {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                operation: ferryx_paired_host_runtime::client::Operation::BrowserOpen { url },
+            };
+            match ferryx_paired_host_runtime::client::MachineClient::new()
+                .execute(hosts, op_req)
+                .await
+            {
+                Ok(resp) => match resp.result {
+                    ferryx_paired_host_runtime::client::OperationResult::Browser(value) => {
+                        let browser_id = value
+                            .get("browserId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let title = value
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        let opened_url = value
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let visible = value
+                            .get("visible")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
+                        let profile_id = value
+                            .get("profileId")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(crate::browser::model::BrowserProfileId::from_id)
+                            .unwrap_or(crate::browser::model::BrowserProfileId::Default);
+                        let cli_resp = BrowserCliResponse::Opened {
+                            browser: crate::browser::model::BrowserSessionSummary {
+                                browser_id: browser_id.clone(),
+                                webview_label: browser_id,
+                                workspace_id: None,
+                                profile_id,
+                                url: opened_url,
+                                title,
+                                visible,
+                                engine: crate::browser::model::BrowserEngine::Chromium,
+                                zoom_factor: 1.0,
+                                suspended: false,
+                            },
+                            adoption: crate::browser::adoption::BrowserAdoption {
+                                adopted: Some(false),
+                                reason: Some("headless".into()),
+                            },
+                        };
+                        DaemonResponse::BrowserAgentForwardOk {
+                            response: serde_json::to_value(cli_resp)
+                                .unwrap_or(serde_json::Value::Null),
+                            machine_tabs: None,
+                        }
+                    }
+                    other => DaemonResponse::Error {
+                        code: Some("INTERNAL".into()),
+                        message: format!("unexpected answer for browser open: {other:?}"),
+                        details: None,
+                    },
+                },
+                Err(error) => paired_client_error_to_daemon(&host.host_id, error),
+            }
+        }
+        R::Close { browser_id }
+        | R::TabClose {
+            browser_id: Some(browser_id),
+            ..
+        } => {
+            let op_req = ferryx_paired_host_runtime::client::OperationRequest {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                operation: ferryx_paired_host_runtime::client::Operation::BrowserClose {
+                    browser_id,
+                },
+            };
+            match ferryx_paired_host_runtime::client::MachineClient::new()
+                .execute(hosts, op_req)
+                .await
+            {
+                Ok(_) => DaemonResponse::BrowserAgentForwardOk {
+                    response: serde_json::to_value(BrowserCliResponse::Closed)
+                        .unwrap_or(serde_json::Value::Null),
+                    machine_tabs: None,
+                },
+                Err(error) => paired_client_error_to_daemon(&host.host_id, error),
+            }
+        }
+        other => {
+            let (browser_id, command_name, params) = match legacy_command_for_cli_request(&other) {
+                Ok(mapped) => mapped,
+                Err((code, message)) => {
+                    return DaemonResponse::Error {
+                        code: Some(code.into()),
+                        message,
+                        details: None,
+                    }
+                }
+            };
+            let runtime_dir = ferryx_foundation::runtime_paths::get_runtime_dir();
+            let stored_lease = crate::daemon_browser_command::lease_path(
+                &runtime_dir,
+                original_host_arg,
+                &browser_id,
+            )
+            .ok()
+            .and_then(|path| {
+                crate::daemon_browser_command::load_lease(&path)
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                crate::daemon_browser_command::lease_path(&runtime_dir, &host.host_id, &browser_id)
+                    .ok()
+                    .and_then(|path| {
+                        crate::daemon_browser_command::load_lease(&path)
+                            .ok()
+                            .flatten()
+                    })
+            })
+            .unwrap_or_default();
+            let ctx = if matches!(command_name.as_str(), "snapshot" | "getState") {
+                BrowserCommandContext {
+                    browser_id: browser_id.clone(),
+                    command: command_name.clone(),
+                    params,
+                    ..BrowserCommandContext::default()
+                }
+            } else {
+                BrowserCommandContext {
+                    browser_id: browser_id.clone(),
+                    command: command_name.clone(),
+                    params,
+                    document_generation: stored_lease.document_generation.map(|v| v.to_string()),
+                    browser_instance_id: stored_lease.browser_instance_id,
+                    desktop_epoch: stored_lease.desktop_epoch.map(|v| v.to_string()),
+                    lease_epoch: stored_lease.lease_epoch.map(|v| v.to_string()),
+                    device_id: stored_lease.device_id,
+                    connection_id: stored_lease.connection_id,
+                }
+            };
+            match forward_browser_context(hosts, host.host_id.clone(), ctx).await {
+                DaemonResponse::BrowserOk { result } => {
+                    let value = result.get("value").cloned().unwrap_or(result);
+                    let cli_resp = match &other {
+                        R::Navigate { .. }
+                        | R::Back { .. }
+                        | R::Forward { .. }
+                        | R::Reload { .. } => BrowserCliResponse::Navigated,
+                        R::Wait { .. } => BrowserCliResponse::Waited,
+                        R::Act { .. } => BrowserCliResponse::Acted {
+                            outcome: crate::browser::model::BrowserActOutcome {
+                                dispatched: true,
+                                applied: None,
+                            },
+                        },
+                        R::Snapshot { .. } => {
+                            match serde_json::from_value::<
+                                crate::browser::model::BrowserAutomationSnapshot,
+                            >(value.clone())
+                            {
+                                Ok(snapshot) => BrowserCliResponse::Snapshot { snapshot },
+                                Err(_) => BrowserCliResponse::Evaluated {
+                                    result: Some(value.to_string()),
+                                    truncated: false,
+                                },
+                            }
+                        }
+                        R::SnapshotText { browser_id, .. } => BrowserCliResponse::SnapshotText {
+                            browser_id: browser_id.clone(),
+                            generation: value
+                                .get("generation")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0),
+                            url: value
+                                .get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            title: value
+                                .get("title")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            text: value
+                                .get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            truncated: value
+                                .get("truncated")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                        },
+                        _ => BrowserCliResponse::Navigated,
+                    };
+                    DaemonResponse::BrowserAgentForwardOk {
+                        response: serde_json::to_value(cli_resp).unwrap_or(serde_json::Value::Null),
+                        machine_tabs: None,
+                    }
+                }
+                other_resp => other_resp,
+            }
+        }
     }
 }
 

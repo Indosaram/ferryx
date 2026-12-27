@@ -25,6 +25,8 @@ pub const ADOPTION_REASON_REMOTE_HOST_ACTIVE: &str = "remote-host-active";
 pub const ADOPTION_REASON_ADOPT_FAILED: &str = "adopt-failed";
 /// No GUI answered within [`ADOPTION_ACK_TIMEOUT`]; the tab state is unknown.
 pub const ADOPTION_REASON_NO_GUI_ACK: &str = "no-gui-ack";
+/// The tab opened in the daemon's headless browser without a desktop window.
+pub const ADOPTION_REASON_HEADLESS_DAEMON: &str = "headless-daemon";
 
 /// Whether the GUI actually showed the tab for a browser session.
 ///

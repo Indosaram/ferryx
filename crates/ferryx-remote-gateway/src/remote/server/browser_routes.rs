@@ -1,7 +1,10 @@
 //! Browser session and headless browser routes.
 
 use super::*;
-pub use ferryx_daemon_client::remote::server::browser_routes::BROWSER_REMOTE_CAPABILITY;
+pub use ferryx_daemon_client::remote::server::browser_routes::{
+    BROWSER_AGENT_CAPABILITY, BROWSER_AGENT_SOCKET_TARGET, BROWSER_LOGIN_HANDOFF_CAPABILITY,
+    BROWSER_REMOTE_CAPABILITY, LOGIN_HANDOFF_ROUTE, OPERATION_OUTCOME_UNKNOWN,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,6 +217,13 @@ pub fn browser_error_parts(err: RemoteBrowserError) -> (StatusCode, Option<&'sta
             Some("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED"),
             unsupported.to_string(),
         ),
+        E::ProfileInUse { profile_id, owner } => (
+            StatusCode::CONFLICT,
+            Some("BROWSER_PROFILE_IN_USE"),
+            sanitize_public_string(&format!(
+                "Browser profile '{profile_id}' is currently owned by {owner}"
+            )),
+        ),
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
             None,
@@ -347,6 +357,24 @@ pub struct OpenHeadlessTabBody {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub engine_hint: Option<String>,
+}
+
+/// JSON response of `POST /api/v1/browser/sessions` (headless tab open).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenHeadlessTabResponse {
+    pub browser_id: String,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub visible: bool,
+    pub profile_id: String,
+    pub login_state: ferryx_daemon_protocol::LoginState,
 }
 
 /// A headless browser route's refusal as the gateway's structured machine error envelope
@@ -367,6 +395,10 @@ pub fn headless_browser_refusal(err: RemoteBrowserError) -> Refusal {
             details.insert("installable".into(), serde_json::json!(false));
             details.insert("installedVersion".into(), serde_json::json!(installed));
             details.insert("requiredVersion".into(), serde_json::json!(required));
+        }
+        RemoteBrowserError::ProfileInUse { profile_id, owner } => {
+            details.insert("profileId".into(), serde_json::json!(profile_id));
+            details.insert("owner".into(), serde_json::json!(owner));
         }
         _ => {}
     }
@@ -424,13 +456,67 @@ pub async fn open_headless_browser_session(
         body.width.unwrap_or(default_width),
         body.height.unwrap_or(default_height),
     );
+    let origin_engine = match body.engine_hint.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(hint) if hint.eq_ignore_ascii_case("system") => {
+            Some(crate::browser::model::BrowserEngine::System)
+        }
+        Some(hint) if hint.eq_ignore_ascii_case("chromium") => {
+            Some(crate::browser::model::BrowserEngine::Chromium)
+        }
+        Some(other) => {
+            return Err(headless_route_refusal(
+                StatusCode::BAD_REQUEST,
+                "BROWSER_INVALID_REQUEST",
+                &format!("unknown engineHint: '{other}'"),
+            ));
+        }
+    };
     // Only a paired device's tab keeps the host awake.
     let awake = request_is_remote_device(&headers).then_some(&state.activity_lease);
-    let session = headless
-        .open_tab(&body.url, viewport, awake)
+    let opened = headless
+        .open_tab_in_profile(
+            crate::remote::headless_browser_backend::OpenHeadlessTabRequest {
+                url: body.url,
+                viewport: Some(viewport),
+                profile_id: body.profile_id,
+                tab_id: body.tab_id,
+                origin_engine,
+            },
+            awake,
+            crate::browser::security::BrowserSecurityContext::Remote,
+        )
         .await
         .map_err(headless_browser_refusal)?;
-    Ok((StatusCode::CREATED, Json(sanitize_session_summary(session))).into_response())
+    let response = OpenHeadlessTabResponse {
+        browser_id: sanitize_public_string(&opened.state.browser_id),
+        title: opened.state.title.as_deref().map(sanitize_public_string),
+        url: Some(sanitize_public_string(&opened.state.url)),
+        visible: true,
+        profile_id: sanitize_public_string(&opened.profile_id),
+        login_state: opened.login_state,
+    };
+    Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+/// Lists available browser profiles on this host, including the legacy `"Headless"` profile
+/// (`remote-headless`) only when its directory exists with data.
+pub(super) async fn list_headless_browser_profiles(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let _device = authenticate_bearer(&state, &headers)
+        .await
+        .map_err(|(status, message)| headless_route_refusal(status, "UNAUTHORIZED", &message))?;
+    let headless = state.headless_browser().ok_or_else(|| {
+        headless_route_refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BROWSER_UNAVAILABLE",
+            "this host serves no headless browser",
+        )
+    })?;
+    let profiles = headless.list_profiles().await;
+    Ok(Json(serde_json::json!({ "profiles": profiles })).into_response())
 }
 
 /// Closes a headless tab. Only the id of a tab the headless browser opened is accepted: any other
@@ -553,7 +639,23 @@ pub async fn list_browser_sessions(
     headers: HeaderMap,
     Query(_query): Query<BrowserSessionsQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let _device = authenticate_bearer(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
+
+    // A paired Machine + Control caller sees ALL non-private tabs across the machine
+    // (desktop across workspaces + headless + asleep registry tabs + agent tabs, NEVER
+    // private tabs), carrying `machineId`, `tabId`, `owner`, and `state` (`live`/`asleep`).
+    // Phones and non-machine/view devices keep today's active-workspace desktop scope.
+    if device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+    {
+        let host = crate::remote::browser_agent_ws::resolve_agent_host(&state);
+        return match crate::remote::browser_agent_ws::collect_machine_tabs(&state, host.as_ref())
+            .await
+        {
+            Ok(tabs) => Ok(Json(tabs).into_response()),
+            Err(e) => Err(browser_http_error(e)),
+        };
+    }
 
     // The query scope is deliberately discarded: only the server-derived desktop
     // scope decides what this device may see (R4-3). The backend is consulted even
@@ -861,13 +963,23 @@ pub async fn run_browser_ws_session(
             capture_res = capture_rx.recv() => {
                 // Capture halting for this browser while this socket still believes it
                 // is subscribed means its viewer slot is gone: stop consuming frames.
-                if let Ok((changed_browser, capturing)) = capture_res {
-                    if changed_browser == browser_id {
-                        if !capturing {
-                            frame_rx_opt = None;
-                        } else if session.subscription_id.is_some() && frame_rx_opt.is_none() {
-                            frame_rx_opt = backend.subscribe_shared_frames(&browser_id).await.ok();
-                        }
+                // Multiple captured tabs share this broadcast channel; on lag, reconcile
+                // this tab's state directly against authoritative admission state.
+                let capturing_for_browser = match capture_res {
+                    Ok((changed_browser, capturing)) if changed_browser == browser_id => {
+                        Some(capturing)
+                    }
+                    Ok(_) => None,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        Some(admission.should_capture(&browser_id))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => None,
+                };
+                if let Some(capturing) = capturing_for_browser {
+                    if !capturing {
+                        frame_rx_opt = None;
+                    } else if session.subscription_id.is_some() && frame_rx_opt.is_none() {
+                        frame_rx_opt = backend.subscribe_shared_frames(&browser_id).await.ok();
                     }
                 }
             }
@@ -1070,5 +1182,50 @@ pub async fn run_browser_ws_session(
         .is_err()
     {
         writer_task.abort();
+    }
+}
+
+/// `POST /api/v1/browser/login-handoff`: receives one sealed, signed, single-use, 60-second
+/// single-site login handoff bundle directly from a paired Machine + Control peer.
+/// View-only devices and phone/mirror devices are refused with 403 `LOGIN_HANDOFF_FORBIDDEN_TRANSPORT`.
+/// Never caches (`Cache-Control: no-store`) and never writes bundle/cookies/storage to disk.
+pub(super) async fn browser_login_handoff(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, Refusal> {
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(Refusal)?;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
+        return Err(Refusal::from(machine_error(
+            StatusCode::FORBIDDEN,
+            crate::browser::login_handoff::LOGIN_HANDOFF_FORBIDDEN_TRANSPORT,
+        )));
+    }
+    let bundle: crate::browser::login_handoff::LoginHandoffBundle =
+        crate::remote::machine_protocol::decode_json(
+            &body,
+            crate::browser::login_handoff::LOGIN_HANDOFF_MAX_BODY_BYTES,
+        )
+        .map_err(|_| {
+            Refusal::from(machine_error(
+                StatusCode::BAD_REQUEST,
+                crate::browser::login_handoff::LOGIN_HANDOFF_INVALID_REQUEST,
+            ))
+        })?;
+    match state.login_handoff().receive_bundle(bundle).await {
+        Ok(result) => Ok((
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(result),
+        )
+            .into_response()),
+        Err(error) => Err(Refusal::from(machine_error(
+            StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            error.code(),
+        ))),
     }
 }

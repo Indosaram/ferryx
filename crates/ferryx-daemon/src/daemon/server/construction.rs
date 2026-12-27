@@ -359,6 +359,24 @@ impl DaemonServer {
                 payload,
             });
         }));
+        // Remote-attested approvals (plan todo 13): wire vault slot, machine events broadcast,
+        // desktop event bridge, and the headless browser approval hook.
+        {
+            let remote_approvals = remote_state.remote_approvals();
+            remote_approvals.set_machine_events(Arc::clone(
+                &session_service.workspace_service.machine_events,
+            ));
+            let remote_approval_tx = remote_event_tx.clone();
+            remote_approvals.set_desktop_event_sink(Arc::new(move |event, payload| {
+                let _ = remote_approval_tx.send(DaemonRemoteEvent {
+                    event: event.to_string(),
+                    payload,
+                });
+            }));
+            vault.set_remote_approvals(Arc::clone(&remote_approvals)
+                as Arc<dyn ferryx_vault::broker_host::RemoteApprovalBrokerHook>);
+            remote_state.set_remote_browser_approval_hook(remote_approvals);
+        }
         // Remote desktop consent prompts and session changes reach the GUI the same way; the
         // GUI re-emits `rd-host-consent`, `rd-host-state-changed` and `rd-host-mic` as Tauri events.
         #[cfg(feature = "remote-desktop")]
@@ -685,9 +703,13 @@ impl DaemonServer {
         let remote_handle_for_handover: Arc<
             Mutex<Option<crate::remote::server::RemoteServerHandle>>,
         > = Arc::new(Mutex::new(None));
+        let browser_agent_server: Arc<
+            Mutex<Option<ferryx_browser_host::browser_cli::BrowserCliServerHandle>>,
+        > = Arc::new(Mutex::new(None));
         {
             let remote_state_cb = Arc::clone(&remote_state);
             let remote_handle_cb = Arc::clone(&remote_handle_for_handover);
+            let browser_agent_cb = Arc::clone(&browser_agent_server);
             let machine_events_cb = Arc::clone(&session_service.workspace_service.machine_events);
             handover_manager.on_commit(move || {
                 tracing::info!("Handover committed: tearing down legacy Remote Gateway listener and clearing active selection");
@@ -695,6 +717,10 @@ impl DaemonServer {
                 if let Some(handle) = prev_handle {
                     handle.stop();
                 }
+                if let Some(handle) = browser_agent_cb.lock().take() {
+                    handle.stop();
+                }
+                ferryx_browser_host::browser::agent::runtime::release_authority_sync();
                 // stop() ends the listener, not sockets it already upgraded: close the events
                 // streams so paired holders reconnect to the successor.
                 machine_events_cb.retire();
@@ -703,6 +729,50 @@ impl DaemonServer {
                 *remote_state_cb.bound_address.write() = None;
             });
         }
+
+        let browser_registry_data_dir = isolated_dir
+            .or_else(crate::browser::data_paths::process_data_root)
+            .unwrap_or_else(|| {
+                crate::remote::auth::canonical_identity_dir()
+                    .expect("daemon requires a private data directory")
+            });
+        let browser_registry = Arc::new(
+            crate::daemon::browser_registry::BrowserRegistryService::with_broadcast(
+                browser_registry_data_dir.clone(),
+                None,
+                remote_event_tx.clone(),
+            ),
+        );
+        remote_state.set_browser_registry(Arc::clone(&browser_registry));
+        if let Some(headless) = remote_state.headless_browser() {
+            headless.set_registry(
+                Arc::clone(&browser_registry)
+                    as Arc<
+                        dyn ferryx_browser_host::remote::headless_browser_backend::HeadlessRegistryAdapter,
+                    >,
+            );
+            let handover_tx = remote_event_tx.clone();
+            headless.set_event_sink(Arc::new(move |event, payload| {
+                let _ = handover_tx.send(DaemonRemoteEvent {
+                    event: event.to_string(),
+                    payload,
+                });
+            }));
+            let weak_headless = Arc::downgrade(&headless);
+            ferryx_browser_host::browser::agent::runtime::set_lease_change_observer(Some(
+                Arc::new(move || {
+                    if let Some(headless) = weak_headless.upgrade() {
+                        headless.notify_activity_changed();
+                    }
+                }),
+            ));
+        }
+        let browser_sync = Arc::new(crate::daemon::browser_sync::DaemonBrowserSyncService::new(
+            browser_registry_data_dir,
+            Arc::clone(&browser_registry),
+            Arc::clone(&vault),
+            remote_event_tx.clone(),
+        ));
 
         remote_state.set_paired_hosts(paired_hosts.clone());
         *session_service.paired_hosts.lock() = Some(paired_hosts.clone());
@@ -739,6 +809,9 @@ impl DaemonServer {
             test_pane_pids: Mutex::new(std::collections::HashSet::new()),
             protocol_reporters,
             vault,
+            browser_agent_server,
+            browser_registry,
+            browser_sync,
         }
     }
 
@@ -791,6 +864,24 @@ impl DaemonServer {
 
     pub fn session_service(&self) -> &Arc<DaemonSessionService> {
         &self.session_service
+    }
+
+    pub fn browser_registry(
+        &self,
+    ) -> &Arc<crate::daemon::browser_registry::BrowserRegistryService> {
+        &self.browser_registry
+    }
+
+    pub fn browser_sync(&self) -> &Arc<crate::daemon::browser_sync::DaemonBrowserSyncService> {
+        &self.browser_sync
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_browser_sync_for_test(
+        &mut self,
+        service: Arc<crate::daemon::browser_sync::DaemonBrowserSyncService>,
+    ) {
+        self.browser_sync = service;
     }
 }
 

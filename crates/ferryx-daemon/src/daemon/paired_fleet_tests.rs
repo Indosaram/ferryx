@@ -231,7 +231,10 @@ async fn a_lagging_desktop_subscriber_is_told_to_resync() {
     let mut reader = BufReader::new(read_half);
     // On loopback transports (Windows) the first frame must carry the server's transport token;
     // Unix authenticates by socket ownership and sends the bare request.
-    let mut frame = serde_json::to_value(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    let mut frame = serde_json::to_value(&DaemonRequest::SubscribeRemoteEvents {
+        client_capabilities: Vec::new(),
+    })
+    .unwrap();
     if let (Some(token), Value::Object(map)) = (server.transport_token(), &mut frame) {
         map.insert("token".into(), token.into());
     }

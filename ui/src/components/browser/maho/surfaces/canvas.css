@@ -699,6 +699,168 @@
   box-shadow: inset 0 0 0 1.5px var(--maho-space-accent);
 }
 
+/* ---- Synced tab banners, live-view chip & offline localhost view -------- */
+
+.maho-synced-banner-stack {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent);
+  background-color: color-mix(in srgb, var(--maho-space-surface) 82%, var(--card, transparent));
+}
+
+.maho-synced-banner-stack__chip-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.maho-synced-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent);
+  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 86%, transparent);
+  color: var(--maho-space-foreground);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.maho-synced-banner--closed {
+  border-color: color-mix(in srgb, var(--destructive) 36%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 12%, var(--maho-space-surface));
+}
+
+.maho-synced-banner--live {
+  border-color: color-mix(in srgb, var(--maho-space-accent) 44%, transparent);
+  background-color: color-mix(in srgb, var(--maho-space-accent) 12%, var(--maho-space-surface));
+}
+
+.maho-synced-banner__copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.maho-synced-banner__icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--maho-space-accent);
+}
+
+.maho-synced-banner__label {
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.maho-synced-banner__detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--maho-space-muted-foreground);
+}
+
+.maho-synced-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.maho-synced-banner__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
+  background-color: transparent;
+  color: var(--maho-space-foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, opacity 130ms ease;
+}
+
+.maho-synced-banner__button svg {
+  width: 12px;
+  height: 12px;
+}
+
+.maho-synced-banner__button:hover {
+  background-color: var(--maho-space-row-active, var(--maho-space-surface-hover));
+}
+
+.maho-synced-banner__button--primary {
+  border-color: transparent;
+  background-color: var(--maho-space-accent);
+  color: var(--maho-space-surface);
+}
+
+.maho-synced-banner__button--primary:hover {
+  opacity: 0.92;
+  background-color: var(--maho-space-accent);
+}
+
+.maho-synced-banner__icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--maho-space-muted-foreground);
+  cursor: pointer;
+}
+
+.maho-synced-banner__icon-button:hover {
+  background-color: var(--maho-space-surface-hover);
+  color: var(--maho-space-foreground);
+}
+
+.maho-synced-banner__icon-button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.maho-live-view-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-accent) 40%, transparent);
+  background-color: color-mix(in srgb, var(--maho-space-accent) 14%, transparent);
+  color: var(--maho-space-foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease;
+}
+
+.maho-live-view-chip svg {
+  width: 12px;
+  height: 12px;
+  color: var(--maho-space-accent);
+}
+
+.maho-live-view-chip:hover {
+  background-color: color-mix(in srgb, var(--maho-space-accent) 22%, transparent);
+  border-color: color-mix(in srgb, var(--maho-space-accent) 60%, transparent);
+}
+
 /* ---- Reduced motion ----------------------------------------------------- */
 
 @media (prefers-reduced-motion: reduce) {

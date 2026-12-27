@@ -115,3 +115,40 @@ fn vault_causal_capability_is_advertised_beside_vault_sync_for_machine_control_o
             .contains(&crate::vault::VAULT_CAUSAL_CAPABILITY)
     );
 }
+
+#[test]
+fn browser_agent_capability_is_advertised_only_for_machine_control() {
+    let cap = crate::remote::server::BROWSER_AGENT_CAPABILITY;
+    assert_eq!(cap, "browserAgentV1");
+    let machine_control = gateway_capability_names(true, true, true, false, false, false);
+    assert!(machine_control.contains(&cap));
+    // View-only (machine or mirror) and non-machine/phone devices must never see browserAgentV1.
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
+}
+
+#[test]
+fn remote_approval_capability_is_advertised_only_for_machine_control() {
+    let cap = crate::vault::REMOTE_APPROVAL_CAPABILITY;
+    assert_eq!(cap, "remoteApprovalV1");
+    let machine_control = gateway_capability_names(true, true, true, false, false, false);
+    assert!(machine_control.contains(&cap));
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
+}
+
+#[test]
+fn browser_login_handoff_capability_is_advertised_only_for_machine_control() {
+    let cap = crate::remote::server::BROWSER_LOGIN_HANDOFF_CAPABILITY;
+    assert_eq!(cap, "browserLoginHandoffV1");
+    let machine_control = gateway_capability_names(true, true, true, false, false, false);
+    assert!(machine_control.contains(&cap));
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(true, false, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
+}

@@ -1147,6 +1147,11 @@ where
                 let auth = extras
                     .as_ref()
                     .and_then(|extras| extras.controller_auth.clone());
+                let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+                    Arc::new(crate::browser::agent::DesktopBrowserAgentHost::new(
+                        app.clone(),
+                        Arc::clone(&manager),
+                    ));
                 use crate::browser::agent::wire::AgentRequest;
                 let response = match agent {
                     AgentRequest::Presence => {
@@ -1160,14 +1165,14 @@ where
                             approval_id: approval_id.clone(),
                         };
                         tokio::select! {
-                            response = crate::browser::agent::wire::execute(&app, auth.as_ref(), request) => response,
+                            response = crate::browser::agent::wire::execute(Arc::clone(&host), auth.as_ref(), request) => response,
                             () = peer_gone(&mut reader) => {
                                 crate::browser::agent::service::withdraw_approval(&app, &approval_id);
                                 return Ok(());
                             }
                         }
                     }
-                    other => crate::browser::agent::wire::execute(&app, auth.as_ref(), other).await,
+                    other => crate::browser::agent::wire::execute(host, auth.as_ref(), other).await,
                 };
                 let mut text = serde_json::to_string(&response)
                     .map_err(|error| BrowserError::Internal(error.to_string()))?;
@@ -1288,15 +1293,15 @@ where
     Ok(())
 }
 
-async fn run_framed_ipc_loop<R, W, Rt: tauri::Runtime>(
+pub(crate) async fn run_framed_ipc_loop<R, W, Rt: tauri::Runtime>(
     reader: &mut R,
     writer: &mut W,
     app: &AppHandle<Rt>,
     manager: &Arc<BrowserManager>,
 ) -> Result<(), BrowserError>
 where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1568,6 +1573,14 @@ where
     acquired
 }
 
+pub async fn execute_desktop_request<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    request: BrowserCliRequest,
+) -> BrowserCliResponse {
+    execute_request(app, manager, request).await
+}
+
 async fn execute_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
@@ -1619,6 +1632,37 @@ async fn execute_request<R: tauri::Runtime>(
         BrowserCliRequest::VaultTabOrigin { browser_id } => {
             match resolve_vault_tab_origin(manager, &browser_id) {
                 Ok(origin) => BrowserCliResponse::TabOrigin { origin },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::LoginHandoffExport { browser_id } => {
+            match crate::ipc_browser::export_login_handoff_state_session(app, manager, &browser_id)
+                .await
+            {
+                Ok(state) => BrowserCliResponse::LoginHandoffExported { state },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::LoginHandoffImport { payload } => {
+            match crate::ipc_browser::prepare_and_import_login_handoff_session(
+                app, manager, &payload,
+            )
+            .await
+            {
+                Ok(browser_id) => match reload_browser_session(app, manager, &browser_id).await {
+                    Ok(()) => {
+                        let summary = crate::ipc_browser::inspect_login_handoff_after_reload(
+                            app,
+                            manager,
+                            &browser_id,
+                            &payload.tab_url,
+                            payload.tab_id.clone(),
+                        )
+                        .await;
+                        BrowserCliResponse::LoginHandoffImported { summary }
+                    }
+                    Err(error) => error_response(error),
+                },
                 Err(error) => error_response(error),
             }
         }

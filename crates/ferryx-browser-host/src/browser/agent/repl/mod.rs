@@ -24,7 +24,7 @@ use self::command::{Command, WaitKind, HELP};
 use self::input::Input;
 use super::pipe::{execute, Call, CallError, Transport};
 
-pub use self::stdio::run_stdio;
+pub use self::stdio::{run_stdio, run_stdio_with_host};
 use crate::browser::model::{
     BrowserAutomationAction, BrowserAutomationRequest, BrowserAutomationSnapshot,
     BrowserWaitCondition,

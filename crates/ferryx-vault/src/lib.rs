@@ -5,6 +5,7 @@
 //! Desktop-only Tauri adapters (`browser_fill_handler`, the `ipc::browser_cli`-backed
 //! `GuiBrowserFillProxy`, and the `#[tauri::command]` wrappers) stay in `ferryx`.
 
+pub mod account_mailbox_state;
 pub mod approvers;
 pub mod auto_sync;
 pub mod broker_host;
@@ -21,6 +22,7 @@ pub mod joiner;
 pub mod joiner_cli;
 pub mod mcp_register;
 pub mod owner_ipc;
+pub mod policy_sync;
 // Test builds, `test-support` dev builds, and QA builds only. A default/release binary without
 // `vault-scripted-presence` does not compile this module at all, so production builds have no
 // scripted-presence code path.
@@ -30,6 +32,9 @@ pub mod store_lock;
 mod vault_home;
 pub mod vault_mcp;
 
+pub use account_mailbox_state::{
+    RemoteApprovalError, VaultDeviceVerifier, REMOTE_APPROVAL_CAPABILITY,
+};
 pub use broker_host::{
     session_socket, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost, VaultBrokerSlot,
     VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, PENDING_REVOCATIONS_FILE, VAULT_AGENT_PORT_FILE,
@@ -37,6 +42,7 @@ pub use broker_host::{
 };
 pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};
+pub use policy_sync::VaultPolicySyncHook;
 pub use vault_home::vault_home;
 
 /// Whether this process should start the broker at daemon startup.
