@@ -64,7 +64,7 @@ ferryx/
 - **Agent Worktree Location (dev/verify checkouts)**: Every throwaway checkout an agent creates for development, verification, gates, or QA must be a `git worktree` of the host's canonical clone under ONE fixed root per host, never a loose copy or extracted tarball in `$HOME`, `/tmp`, `%TEMP%`, or ad-hoc names (`ferryx-*-2026xxxx`, `task*`, `wt-*`, `herdr-*`, `plv-*`, `fx-*`):
   | Host | Canonical clone | Worktree root | Cargo target |
   |------|-----------------|---------------|--------------|
-  | macOS (this Mac) | `/Volumes/T9-Mac/project/ferryx` | `/Volumes/T9-Mac/project/ferryx-wt/<slug>` | shared `src-tauri/target` or `/tmp/ferryx-<slug>-target` |
+  | macOS (this Mac) | `/Volumes/T9-Mac/project/ferryx` | `/Volumes/T9-Mac/project/ferryx-wt/<slug>` | shared `target` or `/tmp/ferryx-<slug>-target` |
   | omarchy (Linux) | `~/code/ferryx` | `~/code/ferryx-wt/<slug>` | `~/code/ferryx-wt/.target` (shared) |
   | maho-win (Windows) | `C:\Users\sook\ferryx` | `C:\Users\sook\ferryx-wt\<slug>` | `C:\Users\sook\ferryx-wt\.target` (shared) |
   - Create with `git -C <canonical> worktree add <root>/<slug> <rev>`; `<slug>` is `<topic>-<yyyymmdd>` (lowercase, `-` only). Create the canonical clone first if it is missing.

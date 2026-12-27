@@ -33,10 +33,8 @@ else
     SRC_TAURI_DIR="$ROOT_DIR"
 fi
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$SRC_TAURI_DIR/target}/debug"
-if [[ ! -d "$TARGET_DIR" && -d "$ROOT_DIR/target/debug" ]]; then
-    TARGET_DIR="$ROOT_DIR/target/debug"
-fi
+# The root workspace builds here; src-tauri/target is only left over from before it.
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug"
 
 APP_DIR="$TARGET_DIR/Ferryx.app"
 CONTENTS_DIR="$APP_DIR/Contents"
