@@ -263,8 +263,9 @@ impl Governed {
                     }
                 }
             }
-            "gh" => match rest {
-                ["pr", "create", ..] => {
+            "gh" => match gh_words(rest).as_slice() {
+                // `new` is gh's own alias of `create`.
+                ["pr", "create" | "new", ..] => {
                     self.add(Action::OpenPr);
                     self.plain |= first;
                 }
@@ -273,6 +274,8 @@ impl Governed {
                     self.plain |= first && !rest.contains(&"--admin");
                 }
                 ["repo" | "release", "delete", ..] => self.add(Action::Delete),
+                // Never plain: an API call can do more than the merge it names.
+                ["api", ..] if gh_api_merges(rest) => self.add(Action::Merge),
                 _ => {}
             },
             "rm" | "rmdir" => {
@@ -295,7 +298,7 @@ impl Governed {
 }
 
 /// Where git's subcommand is in its arguments, past the global options and their values.
-fn git_subcommand(args: &[&str]) -> Option<usize> {
+pub(super) fn git_subcommand(args: &[&str]) -> Option<usize> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         match *arg {
@@ -312,19 +315,104 @@ fn git_subcommand(args: &[&str]) -> Option<usize> {
 fn governed_argv(program: &str, argv: &[String]) -> Governed {
     let rest: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut found = Governed::default();
-    // `git stash push` or `git commit -m push` pushes nothing.
-    let other_git = program == "git"
-        && !git_subcommand(&rest).is_some_and(|at| matches!(rest[at], "push" | "clean" | "branch"));
-    if !other_git {
+    if program == "git" {
+        if let Some(at) = git_subcommand(&rest) {
+            match rest[at] {
+                "push" | "clean" | "branch" => found.invocation(program, &rest, true),
+                "merge" | "pull" | "rebase" => {
+                    found.add(Action::Merge);
+                    found.plain |= at == 0;
+                }
+                _ => {}
+            }
+        }
+    } else {
         found.invocation(program, &rest, true);
     }
-    found.plain &= found.actions.len() == 1;
     found
 }
 
 /// Whether running `program` with `argv` takes an action the rules govern.
 pub fn is_governed(program: &str, argv: &[String]) -> bool {
     !governed_argv(program, argv).actions.is_empty()
+}
+
+/// The words of a `gh` command that name what it does: options are skipped wherever they stand,
+/// with the value of `-R`/`--repo` when it is a separate argument.
+fn gh_words<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    let mut words = Vec::new();
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        if matches!(*arg, "-R" | "--repo") {
+            args.next();
+        } else if !arg.starts_with('-') {
+            words.push(*arg);
+        }
+    }
+    words
+}
+
+/// Whether a `gh api` call merges: the REST pull-request merge (`PUT`) and branch merge
+/// endpoints, or a GraphQL merge mutation written on the command line.
+fn gh_api_merges(rest: &[&str]) -> bool {
+    const MUTATIONS: [&str; 6] = [
+        "mergePullRequest",
+        "mergeBranch",
+        "enablePullRequestAutoMerge",
+        "enqueuePullRequest",
+        "updateRef",
+        "createCommitOnBranch",
+    ];
+    if rest
+        .iter()
+        .any(|arg| arg.trim_start_matches('/') == "graphql")
+    {
+        return rest
+            .iter()
+            .any(|arg| MUTATIONS.iter().any(|name| arg.contains(name)));
+    }
+    let mut method = None;
+    let mut fields = false;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        if matches!(*arg, "-X" | "--method") {
+            method = args.next().copied();
+        } else if let Some(value) = arg.strip_prefix("--method=") {
+            method = Some(value);
+        } else if let Some(value) = arg.strip_prefix("-X") {
+            method = Some(value.trim_start_matches('='));
+        } else if ["-f", "-F", "--field", "--raw-field", "--input"]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+        {
+            fields = true;
+        }
+    }
+    // gh sends a POST when fields are given and no method is named.
+    let method = method
+        .unwrap_or(if fields { "POST" } else { "GET" })
+        .to_ascii_uppercase();
+    rest.iter().any(|arg| {
+        let path = arg
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        let pull = path.contains("/pulls/") && path.ends_with("/merge");
+        let branch = path.contains("repos/") && path.ends_with("/merges");
+        // Moving, creating or deleting a branch ref changes a branch as a merge does.
+        let head = path.contains("/git/refs/heads/");
+        (pull && method == "PUT")
+            || (branch && method == "POST")
+            || (head && matches!(method.as_str(), "PATCH" | "POST" | "DELETE"))
+    })
+}
+
+/// Whether running `program` with `argv` takes [`Action::Merge`].
+pub(super) fn is_merge_action(program: &str, argv: &[String]) -> bool {
+    governed_argv(program, argv)
+        .actions
+        .contains(&Action::Merge)
 }
 
 /// The action of `git push <args>`, and whether it is simple enough for an `allow` rule: an
@@ -441,6 +529,46 @@ pub async fn decide_frame(pool: &SqlitePool, frame: &Value, cwd: Option<&str>) -
 mod tests {
     use super::*;
 
+    fn actions(command: &str) -> Vec<Action> {
+        governed(command, Effect::Unknown).actions
+    }
+
+    #[test]
+    fn gh_merges_are_governed_past_options_and_through_the_api() {
+        let merges = [
+            "gh pr -R o/r merge 5",
+            "gh -R o/r pr merge 5",
+            "gh --repo o/r pr merge 5",
+            "gh pr --repo=o/r merge 5",
+            "gh api -X PUT repos/o/r/pulls/5/merge",
+            "gh api repos/o/r/pulls/5/merge --method=put",
+            "gh api repos/o/r/merges -f base=main -f head=x",
+            "gh api graphql -f query='mutation{mergePullRequest(input:{})}'",
+        ];
+        for command in merges {
+            assert_eq!(actions(command), [Action::Merge], "{command}");
+        }
+        assert_eq!(actions("gh -R o/r pr create --fill"), [Action::OpenPr]);
+        assert!(actions("gh api repos/o/r/pulls/5/merge").is_empty());
+        assert!(actions("gh pr -R o/r view 5").is_empty());
+    }
+
+    #[test]
+    fn gh_api_writes_to_a_branch_ref_are_merges_and_reads_are_free() {
+        let writes = [
+            "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+            "gh api --method=POST repos/o/r/git/refs/heads/main",
+            "gh api -XDELETE repos/o/r/git/refs/heads/main",
+            "gh api graphql -f query='mutation{updateRef(input:{})}'",
+            "gh api graphql -f query='mutation{createCommitOnBranch(input:{})}'",
+        ];
+        for command in writes {
+            assert!(actions(command).contains(&Action::Merge), "{command}");
+        }
+        assert!(actions("gh api repos/o/r/git/refs/heads/main").is_empty());
+        assert!(actions("gh api -X GET repos/o/r/git/refs/heads/main -f a=b").is_empty());
+    }
+
     #[tokio::test]
     async fn a_project_rule_wins_over_the_general_one_and_no_row_asks() {
         let pool = crate::storage::memory().await.unwrap();
@@ -531,7 +659,6 @@ mod tests {
 
     #[test]
     fn commands_map_to_their_actions() {
-        let actions = |command| governed(command, Effect::Unknown).actions;
         assert_eq!(actions("gh pr create --fill"), [Action::OpenPr]);
         assert_eq!(actions("gh pr merge 3"), [Action::Merge]);
         assert_eq!(actions("wrangler pages deploy dist"), [Action::Deploy]);
@@ -553,6 +680,10 @@ mod tests {
         assert!(!governed("git", &["stash", "push"]));
         assert!(governed("git", &["-C", "repo", "push", "origin", "x"]));
         assert!(governed("git", &["-C", "repo", "clean", "-fd"]));
+        assert!(governed("git", &["merge", "feature"]));
+        assert!(governed("git", &["-C", "repo", "merge", "feature"]));
+        assert!(governed("git", &["pull"]));
+        assert!(governed("git", &["rebase", "main"]));
         assert!(governed("rm", &["a b"]));
     }
 

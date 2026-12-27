@@ -67,7 +67,12 @@ async fn connect_events(client: &reqwest::Client, base: &str, token: &str) -> So
 
 #[tokio::test]
 async fn publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd() {
-    if supervisor::run("publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd").await {
+    if supervisor::run(
+        module_path!(),
+        "publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd",
+    )
+    .await
+    {
         return;
     }
     // Given: runner isolates HOME/data/runtime/temp before any process initialization.

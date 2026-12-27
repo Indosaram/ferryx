@@ -21,7 +21,12 @@ async fn reply(request: reqwest::RequestBuilder, status: u16) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_target_remains_running_when_gateway_hands_over() {
-    if supervisor::run("original_target_remains_running_when_gateway_hands_over").await {
+    if supervisor::run(
+        module_path!(),
+        "original_target_remains_running_when_gateway_hands_over",
+    )
+    .await
+    {
         return;
     }
     // Given: all process-global library state resolves below a private supervisor root.

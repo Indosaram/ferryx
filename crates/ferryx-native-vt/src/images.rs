@@ -117,7 +117,7 @@ unsafe fn placement_get<T: Default>(
 }
 
 impl ImageCache {
-    pub fn capture(
+    pub(crate) fn capture(
         &mut self,
         terminal: GhosttyTerminal,
     ) -> Result<ImageCapture, NativeTerminalError> {

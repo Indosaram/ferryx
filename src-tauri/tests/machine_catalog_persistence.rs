@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::support::hermetic_home;
+use crate::support::private_supervisor::full_test_name;
 use ferryx_lib::daemon::server::DaemonServer;
 
 async fn ipc_register(
@@ -113,9 +114,10 @@ fn isolated_owner_restart_and_failure_cleanup() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let owner = full_test_name(module_path!(), "catalog_owner_process");
             for command in ["register", "restore", "inject"] {
                 let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "catalog_owner_process", "--nocapture"])
+                    .args(["--exact", owner.as_str(), "--nocapture"])
                     .env("A05_OWNER_ROOT", &root).env("HOME", &root).env("FERRYX_DATA_DIR", root.join("data"))
                     .env("FERRYX_RUNTIME_DIR", root.join("runtime"))
                     .env("XDG_RUNTIME_DIR", &root).env("TMPDIR", &root)

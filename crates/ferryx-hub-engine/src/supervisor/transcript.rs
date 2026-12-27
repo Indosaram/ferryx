@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::watch;
 
 use super::app_work::AppTurnGuard;
@@ -250,6 +250,25 @@ pub async fn append(
     request_id: &str,
     now_ms: i64,
 ) -> Result<(TranscriptMessage, bool), RequestFailure> {
+    let mut conn = pool.acquire().await?;
+    let inserted = insert(&mut conn, role, text, evidence, request_id, now_ms).await?;
+    drop(conn);
+    let stored = by_request(pool, request_id)
+        .await?
+        .ok_or_else(|| internal(format!("transcript row {request_id} vanished after insert")))?;
+    Ok((stored, inserted))
+}
+
+/// The write of [`append`], for a caller that stores more in the same transaction. Returns
+/// whether it inserted.
+pub(crate) async fn insert(
+    conn: &mut SqliteConnection,
+    role: Role,
+    text: &str,
+    evidence: &[EvidenceRef],
+    request_id: &str,
+    now_ms: i64,
+) -> Result<bool, RequestFailure> {
     let evidence_json = serde_json::to_string(evidence).map_err(internal)?;
     let done = sqlx::query(
         "INSERT INTO supervisor_app_transcript (role, text, evidence_json, request_id, created_at)
@@ -260,12 +279,9 @@ pub async fn append(
     .bind(evidence_json)
     .bind(request_id)
     .bind(now_ms)
-    .execute(pool)
+    .execute(conn)
     .await?;
-    let stored = by_request(pool, request_id)
-        .await?
-        .ok_or_else(|| internal(format!("transcript row {request_id} vanished after insert")))?;
-    Ok((stored, done.rows_affected() == 1))
+    Ok(done.rows_affected() == 1)
 }
 
 /// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning), oldest

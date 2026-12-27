@@ -42,6 +42,8 @@ pub struct TurnRecord {
     /// Choices this turn made for the owner from the model's recommendation, one line each, so
     /// the reply names them and the owner can redirect the work.
     pub picked: Vec<String>,
+    /// The turn stored a backlog item.
+    pub queued: bool,
 }
 
 /// A goal of this owner held `degraded`, as the reply has to report it.

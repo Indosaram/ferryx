@@ -17,6 +17,7 @@ import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../lib/unif
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../lib/voiceCall";
 import { PhoneHomeView } from "../remote/home/PhoneHomeView";
+import { QaOrchestrationApp } from "./orchestrationQa";
 import { seededSupervisorChat } from "./supervisorChatQaSeed";
 import type { PhoneDestination } from "../remote/home/usePhoneNavigation";
 import { WorktreesHome } from "../remote/home/WorktreesHome";
@@ -360,6 +361,11 @@ function QaStandbyApp({ layout, offline }: { readonly layout: "workspace" | "sid
   );
 }
 
+function QaOrchestration() {
+  const { snapshot, actions } = useQaActions();
+  return <QaOrchestrationApp snapshot={snapshot} actions={actions} now={QA_NOW} />;
+}
+
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 document.documentElement.classList.remove(theme === "light" ? "dark" : "light");
@@ -372,7 +378,9 @@ const rootEl = document.getElementById("root");
 if (rootEl) {
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
-      {mode === "v10-mobile" ? (
+      {params.get("panel") === "orchestration" ? (
+        <QaOrchestration />
+      ) : mode === "v10-mobile" ? (
         <QaMobileApp initialTab={params.get("tab") === "worktrees" ? "worktrees" : "supervisor"} state={params.get("state")} />
       ) : mode === "v10-desktop" ? (
         <QaDesktopApp state={params.get("state")} />

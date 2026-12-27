@@ -29,6 +29,8 @@ use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use super::delivery_report;
+use super::goal_delivery::{self, DeliveryRecord};
 use super::memory_import::looks_like_secret;
 use super::transcript::{self, Role};
 use super::{ChannelProvider, RunState, SupervisorError};
@@ -156,6 +158,56 @@ fn list_or_none(lines: &[String]) -> String {
     }
 }
 
+/// The proof behind [`super::completion::VERIFIED`] is for the task's record, not for the owner.
+fn verified_words() -> String {
+    crate::locale::text(
+        "Ferryx가 모든 요구사항을 직접 확인했습니다.",
+        "Ferryx checked every requirement itself.",
+    )
+}
+
+/// Whether `word` is a typed code such as `DISPATCH_FAILED`.
+fn is_code(word: &str) -> bool {
+    word.contains('_')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A recorded reason as the owner reads it outside a report: the message without the typed codes
+/// in front of it or of its `; ` joined parts. A reason that is only a code reads as that code's
+/// words.
+pub(crate) fn plain_reason(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.starts_with(super::completion::VERIFIED) {
+        return verified_words();
+    }
+    let parts: Vec<&str> = reason
+        .split("; ")
+        .map(|mut part| {
+            while let Some((code, rest)) = part.split_once(':') {
+                if !is_code(code.trim()) {
+                    break;
+                }
+                part = rest.trim_start();
+            }
+            part
+        })
+        .filter(|part| !part.is_empty() && !is_code(part))
+        .collect();
+    if !parts.is_empty() {
+        return parts.join("; ");
+    }
+    let words = reason
+        .trim_end_matches(':')
+        .to_ascii_lowercase()
+        .replace('_', " ");
+    crate::locale::text(
+        &format!("자세한 내용이 기록되지 않았습니다 ({words})"),
+        &format!("no further detail was recorded ({words})"),
+    )
+}
+
 /// Everything the five-part body is made of.
 struct Facts<'a> {
     state: RunState,
@@ -169,6 +221,8 @@ struct Facts<'a> {
     setup_wait: bool,
     /// What finished and what did not, for a split goal.
     parts: Option<String>,
+    /// The delivery of a completed goal that needs one.
+    delivery: Option<DeliveryRecord>,
 }
 
 /// The headline word and next step of a goal waiting on setup.
@@ -189,24 +243,33 @@ fn setup_wait_words() -> (String, String) {
 /// The report body: outcome headline, then the five parts, without any line that looks like a
 /// credential. Empty when the state is not a settle.
 fn body_of(facts: &Facts<'_>) -> String {
-    let Some(word) = outcome(facts.state) else {
+    // A run that failed for good asked nothing: it reads as failed, with what he can do.
+    let state = if super::run_queue::run_failed_for_good(facts.state, facts.detail) {
+        RunState::Degraded
+    } else {
+        facts.state
+    };
+    let Some(word) = outcome(state) else {
         return String::new();
     };
     let (word, next) = if facts.setup_wait && facts.state == RunState::Degraded {
         setup_wait_words()
     } else {
-        (word, next_step(facts.state))
+        (word, next_step(state))
+    };
+    let next = match &facts.delivery {
+        Some(delivery) if delivery.state.is_open() => crate::locale::text(
+            "아래 전달 상태를 확인해 주세요.",
+            "See the delivery line below.",
+        ),
+        _ => next,
     };
     let detail = facts
         .detail
         .map(str::trim)
         .filter(|detail| !detail.is_empty());
     let detail = match detail {
-        // The proof behind the code is for the task's record, not for the owner.
-        Some(detail) if detail.starts_with(super::completion::VERIFIED) => crate::locale::text(
-            "Ferryx가 모든 요구사항을 직접 확인했습니다.",
-            "Ferryx checked every requirement itself.",
-        ),
+        Some(detail) if detail.starts_with(super::completion::VERIFIED) => verified_words(),
         Some(detail) => detail.to_owned(),
         None => crate::locale::text("기록된 내용이 없습니다", "no detail was recorded"),
     };
@@ -224,6 +287,15 @@ fn body_of(facts: &Facts<'_>) -> String {
     );
     let text = match &facts.parts {
         Some(parts) => format!("{text}\n{parts}"),
+        None => text,
+    };
+    let text = match &facts.delivery {
+        Some(delivery) => {
+            let status = delivery_report::status_line(delivery);
+            let line =
+                crate::locale::text(&format!("전달: {status}"), &format!("Delivery: {status}"));
+            format!("{text}\n{line}")
+        }
         None => text,
     };
     text.lines()
@@ -409,6 +481,92 @@ pub async fn report_line(
     Ok(true)
 }
 
+/// Why a goal in `delivery_uncertain` waits and how the owner ends it.
+pub(crate) fn uncertain_words(goal_id: &str) -> String {
+    crate::locale::text(
+        &format!("작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요. 그다음 다시 보내려면 '작업 다시 보내기 {goal_id}', 그만두려면 '작업 취소 {goal_id}'라고만 보내 주세요."),
+        &format!("It was not confirmed that a worker started, so nothing was sent again. The first worker may still be running, so check that first. Then send just 'resend goal {goal_id}' to send it again, or 'cancel goal {goal_id}' to give it up."),
+    )
+}
+
+/// The most goals one pass tells the owner about one by one.
+const UNCERTAIN_SINGLES: usize = 3;
+/// The most goals the summary names by title.
+const UNCERTAIN_TITLED: usize = 10;
+
+/// Tells the owner, once per goal and revision, about each goal in `delivery_uncertain`; more
+/// than [`UNCERTAIN_SINGLES`] new ones at once get one summary. Read from the stored state, so a
+/// restart between that write and the message loses nothing. A told goal is marked in `hub_meta`
+/// under its message key.
+pub(crate) async fn announce_uncertain(pool: &SqlitePool) -> Result<(), SupervisorError> {
+    let goals: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT g.goal_id, l.title, 'delivery-uncertain:' || g.goal_id || ':r' || g.revision
+           FROM supervisor_goals g
+           JOIN lanes l ON l.key = g.lane_key
+          WHERE g.run_state = 'delivery_uncertain'
+            AND NOT EXISTS(SELECT 1 FROM hub_meta m
+                  WHERE m.key = 'delivery-uncertain:' || g.goal_id || ':r' || g.revision)
+          ORDER BY g.updated_at, g.goal_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    const MARK: &str = "INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, '')";
+    if goals.len() <= UNCERTAIN_SINGLES {
+        for (goal_id, title, key) in goals {
+            let name = if looks_like_secret(&title) {
+                &goal_id
+            } else {
+                &title
+            };
+            let body = format!("{name}: {}", uncertain_words(&goal_id));
+            match report_line(pool, &goal_id, &key, &body).await {
+                Ok(_) => {
+                    sqlx::query(MARK).bind(&key).execute(pool).await?;
+                }
+                Err(error) => {
+                    tracing::warn!(%goal_id, %error, "an uncertain delivery was not reported");
+                }
+            }
+        }
+        return Ok(());
+    }
+    // Every id is named, so each goal can be acted on; only the first ones carry a title.
+    let listed: String = goals
+        .iter()
+        .enumerate()
+        .map(|(index, (goal_id, title, _))| {
+            if index < UNCERTAIN_TITLED && !looks_like_secret(title) {
+                format!("\n- {title} ({goal_id})")
+            } else {
+                format!("\n- {goal_id}")
+            }
+        })
+        .collect();
+    let count = goals.len();
+    let body = crate::locale::text(
+        &format!("작업 {count}건은 작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요.{listed}\n다시 보내려면 '작업 다시 보내기 <id>', 그만두려면 '작업 취소 <id>'라고만 보내 주세요."),
+        &format!("{count} goals were not sent again: it was not confirmed that a worker started. A first worker may still be running, so check that first.{listed}\nSend just 'resend goal <id>' to send one again, or 'cancel goal <id>' to give it up."),
+    );
+    // The message and every mark are one write: none is repeated and none is lost.
+    let mut tx = pool.begin_write().await?;
+    let batch = format!("delivery-uncertain-batch:{}", goals[0].2);
+    transcript::insert(
+        &mut tx,
+        Role::Supervisor,
+        &body,
+        &[],
+        &batch,
+        transcript::now_ms(),
+    )
+    .await
+    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    for (_, _, key) in &goals {
+        sqlx::query(MARK).bind(key).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Report the settle of `goal_id` in the conversation it came from, once. Returns whether
 /// something new was written; `false` when the goal is not settled, when it is already reported,
 /// or when the report would be empty.
@@ -435,6 +593,12 @@ pub async fn report_settled(
     if !is_settled(goal.run_state) {
         return Ok(false);
     }
+    // The backlog or the delivery waiting on it speaks for this failure.
+    if super::run_queue::failed_for_good(pool, &goal).await?
+        && super::backlog::waits_on(pool, goal_id).await?
+    {
+        return Ok(false);
+    }
     // A finished part is reported by its parent; a part that needs the owner still asks him.
     if goal.run_state == RunState::Completed
         && super::plan_parts::parent_of(pool, goal_id).await?.is_some()
@@ -447,13 +611,9 @@ pub async fn report_settled(
             .bind(&goal.lane_key)
             .fetch_optional(pool)
             .await?;
-    let (run, not_run) = checks_of(pool, &goal.lane_key).await?;
+    let (run, mut not_run) = checks_of(pool, &goal.lane_key).await?;
     let setup_wait = goal.run_state == RunState::Degraded
-        && goal
-            .state_detail
-            .as_deref()
-            .is_some_and(super::is_config_launch_failure)
-        && super::auto_retry_count(pool, goal_id).await? < super::AUTO_RETRY_LIMIT;
+        && super::launch_retry_pending(pool, goal_id, goal.state_detail.as_deref()).await?;
     let files = super::parts_finish::committed_files(pool, goal_id).await?;
     let change: Vec<String> = pr
         .map(|(url, state)| format!("pull request {url} ({state})"))
@@ -461,6 +621,63 @@ pub async fn report_settled(
         .chain(files.map(|files| files.join(", ")))
         .collect();
     let change = (!change.is_empty()).then(|| change.join("; "));
+    if goal.run_state == RunState::Completed
+        && super::plan_parts::parent_of(pool, goal_id).await?.is_none()
+    {
+        let reviewed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
+              WHERE goal_id = ? AND state = 'succeeded' AND instr(run_id, 'review:') = 1)",
+        )
+        .bind(goal_id)
+        .fetch_one(pool)
+        .await?;
+        if !reviewed {
+            if super::parts_finish::parent_tree(pool, &goal.lane_key)
+                .await?
+                .is_some()
+            {
+                match super::parts_finish::uncommitted_files(pool, &goal.lane_key).await {
+                    Ok(dirty) if !dirty.is_empty() => {
+                        not_run.push(crate::locale::text(
+                            "리뷰하지 않음 (자체 워크트리에 커밋 없음; 커밋되지 않은 변경)",
+                            "not reviewed (its own worktree has no commit; \
+                             changes left uncommitted)",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            %goal_id,
+                            "the worktree status could not be read for the report"
+                        );
+                    }
+                }
+            } else if change.is_some()
+                || super::admission::goal_grant(pool, goal_id)
+                    .await?
+                    .iter()
+                    .any(|operation| {
+                        matches!(
+                            operation,
+                            super::admission::OperationClass::Edit
+                                | super::admission::OperationClass::Commit
+                        )
+                    })
+            {
+                // A goal without write access changed nothing; any other may have.
+                not_run.push(crate::locale::text(
+                    "리뷰하지 않음 (이 컴퓨터에 자체 로컬 워크트리가 없어 변경을 확인할 수 없음)",
+                    "not reviewed (it has no worktree of its own on this computer, so its \
+                     changes cannot be checked here)",
+                ));
+            }
+        }
+    }
+    let delivery = goal_delivery::get_delivery(pool, goal_id)
+        .await
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?
+        .filter(|_| goal.run_state == RunState::Completed);
     let body = body_of(&Facts {
         state: goal.run_state,
         title: &title,
@@ -470,6 +687,7 @@ pub async fn report_settled(
         not_run,
         setup_wait,
         parts: super::parts_finish::parts_summary(pool, goal_id).await?,
+        delivery,
     });
     if body.trim().is_empty() {
         return Ok(false);

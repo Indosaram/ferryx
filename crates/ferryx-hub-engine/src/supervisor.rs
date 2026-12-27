@@ -893,6 +893,17 @@ fn sha256_hex(text: &str) -> String {
         .collect()
 }
 
+/// Whether an automatic retry of a configuration launch failure is still to come for a goal held
+/// `degraded` with `detail`.
+pub(crate) async fn launch_retry_pending(
+    pool: &SqlitePool,
+    goal_id: &str,
+    detail: Option<&str>,
+) -> Result<bool, SupervisorError> {
+    Ok(detail.is_some_and(is_config_launch_failure)
+        && auto_retry_count(pool, goal_id).await? < AUTO_RETRY_LIMIT)
+}
+
 fn require_text(label: &str, value: &str, max_chars: usize) -> Result<(), SupervisorError> {
     if value.trim().is_empty() {
         return Err(SupervisorError::Invalid(format!("{label} is required")));
@@ -1009,6 +1020,8 @@ pub mod app_work;
 pub mod assistant;
 pub mod autonomy;
 pub mod autonomy_rules;
+pub mod backlog;
+pub mod backlog_start;
 pub mod changes;
 pub mod command_guard;
 pub mod completion;
@@ -1018,6 +1031,10 @@ pub mod core_tools;
 pub mod core_watch;
 pub mod cutover;
 pub mod delivery;
+pub mod delivery_driver;
+pub mod delivery_git;
+pub mod delivery_pr;
+pub mod delivery_report;
 pub mod discovery;
 pub mod dispatcher;
 #[cfg(any(test, feature = "test-support"))]
@@ -1026,6 +1043,7 @@ pub mod fap_assets;
 pub mod fap_host;
 pub mod fault;
 pub mod fence_gate;
+pub mod goal_delivery;
 pub mod goal_report;
 pub mod handover;
 pub mod health;
