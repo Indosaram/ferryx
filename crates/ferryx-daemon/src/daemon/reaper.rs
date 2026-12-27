@@ -141,7 +141,7 @@ pub fn enter_reaper_mode_with_cleanup(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) mod macos {
+pub mod macos {
     use super::ReaperExit;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -200,7 +200,7 @@ pub(crate) mod macos {
 
     /// Core loop parameterized by `stop_flag` so unit tests can verify clean
     /// interruption without modifying global process signal behavior.
-    pub(crate) fn run_reaper_loop(
+    pub fn run_reaper_loop(
         child_pids: &[u32],
         poll_interval: Duration,
         stop_flag: &AtomicBool,

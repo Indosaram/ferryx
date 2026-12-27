@@ -152,7 +152,7 @@ pub struct DaemonServer {
     /// filesystem ownership boundary on the transport, so the published port alone cannot
     /// authenticate a client.
     #[cfg(not(unix))]
-    transport_token: String,
+    pub transport_token: String,
     /// Public endpoint files this daemon published or serves, removed on a clean exit while it
     /// is still the owner (shutdown_gracefully).
     published_endpoints: Mutex<Vec<EndpointArtifact>>,

@@ -156,7 +156,7 @@ fn no_listener(error: &KeeperSessionError) -> bool {
 }
 
 /// Clears the routing flag so new sessions are owned by the daemon.
-fn clear_keeper_routing(
+pub fn clear_keeper_routing(
     store: &OwnershipStore,
 ) -> Result<crate::daemon::keeper_session::ActivationOutcome, KeeperStartupError> {
     store

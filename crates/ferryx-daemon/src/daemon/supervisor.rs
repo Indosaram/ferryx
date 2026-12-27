@@ -554,7 +554,7 @@ pub mod backend {
         job_for(env, &staged)
     }
 
-    pub(super) fn job_for(
+    pub fn job_for(
         env: Env<'_>,
         staged: &runtime_stage::StagedRuntime,
     ) -> Result<generation::GenerationJob> {
@@ -682,7 +682,7 @@ pub mod backend {
 
     /// The plist half of login registration: `job` gets `RunAtLoad` true, every other generation
     /// in the agents dir loses its load-time launch. No runtime garbage collection.
-    pub(super) fn login_registration_with(
+    pub fn login_registration_with(
         launchctl: &dyn generation::Launchctl,
         uid: u32,
         env: Env<'_>,
@@ -791,7 +791,7 @@ pub mod backend {
 
     /// The legacy single jobs: `<base>` (`com.ferryx.daemon`, or the QA base), and, outside QA,
     /// the pre-rebrand `com.rorca.daemon`.
-    pub(super) fn legacy_jobs(env: Env<'_>) -> Result<Vec<(String, PathBuf)>> {
+    pub fn legacy_jobs(env: Env<'_>) -> Result<Vec<(String, PathBuf)>> {
         let dir = agents_dir(env)?;
         let mut labels = vec![label_base(env)];
         if non_empty(env, SUPERVISOR_NAME_ENV).is_none() {

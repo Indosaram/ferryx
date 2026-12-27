@@ -435,9 +435,9 @@ const KEEPER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10)
 /// plist is deleted first so nothing loads it at the next login, then `launchctl bootout` stops the
 /// job so `KeepAlive` cannot relaunch it. A bootout that fails puts the plist back.
 pub struct LaunchdKeeperJob {
-    label: String,
-    plist: PathBuf,
-    root: PathBuf,
+    pub label: String,
+    pub plist: PathBuf,
+    pub root: PathBuf,
     uid: u32,
     launchctl: Box<dyn generation::Launchctl + Send + Sync>,
     saved_plist: std::sync::Mutex<Option<Vec<u8>>>,
@@ -468,7 +468,7 @@ impl LaunchdKeeperJob {
         Self::with_launchctl(label, plist, root, Box::new(generation::SystemLaunchctl))
     }
 
-    pub(crate) fn with_launchctl(
+    pub fn with_launchctl(
         label: String,
         plist: PathBuf,
         root: PathBuf,

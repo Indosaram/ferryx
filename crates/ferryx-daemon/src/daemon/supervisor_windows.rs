@@ -907,7 +907,7 @@ pub use platform::{
 };
 
 #[cfg(windows)]
-mod platform {
+pub mod platform {
     use super::*;
     use crate::daemon::owner_admission::{
         classify_owner, AdmissionPaths, OwnerState, RuntimeProbe, SUPERVISOR_PID_ENV,
@@ -935,7 +935,7 @@ mod platform {
     }
 
     /// The real Task Scheduler.
-    pub(crate) struct SystemScheduler;
+    pub struct SystemScheduler;
 
     impl TaskScheduler for SystemScheduler {
         fn run(&mut self, args: &[&str]) -> Result<bool> {
@@ -999,7 +999,7 @@ mod platform {
 
     /// `<domain>\<name>` of this process's token user (`TokenUser` -> `LookupAccountSidW`). For a
     /// local account the domain is the computer name, which is what Task Scheduler resolves.
-    pub(super) fn process_account() -> Result<String> {
+    pub fn process_account() -> Result<String> {
         use windows_sys::Win32::Security::{
             GetTokenInformation, LookupAccountSidW, TokenUser, SID_NAME_USE, TOKEN_QUERY,
             TOKEN_USER,
