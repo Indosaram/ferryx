@@ -123,13 +123,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
       - uses: oven-sh/setup-bun@v2
       - name: Install prerequisites
         run: |
           set -euo pipefail
           # The NDK version android-patches.mjs pins (NDK_VERSION).
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          # The runner image ships the Android SDK, without its command line tools on PATH.
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           bun install --frozen-lockfile
           bun install --cwd ui --frozen-lockfile
