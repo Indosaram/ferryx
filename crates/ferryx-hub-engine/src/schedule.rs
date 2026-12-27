@@ -2606,7 +2606,7 @@ async fn record_missed(
     Ok(())
 }
 
-fn job_expression(column: &str, payload: &Value) -> String {
+pub(crate) fn job_expression(column: &str, payload: &Value) -> String {
     let column = column.trim();
     if !column.is_empty() {
         return column.to_owned();
@@ -2624,7 +2624,7 @@ fn job_expression(column: &str, payload: &Value) -> String {
 const SKIPPED_ONCE_RETRY: TimeDelta = TimeDelta::minutes(10);
 
 /// Whether the job ends with its first run.
-fn runs_once(expression: &str, payload: &Value) -> bool {
+pub(crate) fn runs_once(expression: &str, payload: &Value) -> bool {
     expression.starts_with("once:")
         || payload.get("one_shot").and_then(Value::as_bool) == Some(true)
 }

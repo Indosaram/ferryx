@@ -631,6 +631,7 @@ mod tests {
                 .await
                 .unwrap();
         assert!(notice.contains("usage limit"), "{notice}");
+        assert!(!notice.contains("\"-\""), "no goal waits: {notice}");
     }
 
     #[tokio::test]

@@ -712,12 +712,12 @@ const NOTICE_PREFIX: &str = "spend_notice:";
 /// row's id, negative while it is out of the outbox's retry: a standby has withdrawn it
 /// ([`withdraw_notices`]), or it failed and [`send_notices`] puts it back.
 const NOTICE_POST_PREFIX: &str = "spend_notice_post:";
-/// `hub_meta` key prefix of how often the goal of a held line of this computer had run when the
-/// line was kept ([`runs_of`]).
-const NOTICE_RUNS_PREFIX: &str = "spend_notice_runs:";
-/// Notice key prefix of a run for a goal that did not start: `held:<harness>:<goal>:<day>`, with
-/// `-` for a chat turn, which has no goal.
+/// Notice key prefix of a run that did not start: `held:<harness>:<goal>:<day>:<runs>`, where the
+/// goal had run so many times by then. An older build names no `<runs>`. A chat turn has no goal:
+/// `held:<harness>:-:<day>`.
 const HELD_GOAL_NOTICE: &str = "held:";
+/// Notice key prefix of a scheduled job that did not run: `held-job:<job>:<day>`.
+const HELD_JOB_NOTICE: &str = "held-job:";
 /// How long a line whose post failed for good, refused or out of time, waits to be posted again:
 /// the owner may have unblocked the bot or connected a messenger since.
 const FAILED_POST_PAUSE: chrono::Duration = chrono::Duration::hours(1);
@@ -962,15 +962,6 @@ pub(crate) async fn tell_fences_kept(conn: &mut sqlx::SqliteConnection) -> Resul
 async fn tell_owner(pool: &SqlitePool, key: &str, text: &str) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let kept = keep_line(&mut tx, key, text).await?;
-    if kept {
-        if let Some(runs) = runs_of(&mut tx, key).await? {
-            sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES(?, ?)")
-                .bind(format!("{NOTICE_RUNS_PREFIX}{key}"))
-                .bind(runs.to_string())
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
     tx.commit().await?;
     if kept {
         crate::schedule::poke_scheduler();
@@ -1019,8 +1010,9 @@ pub(crate) async fn tell_resume_overruled(
     Ok(())
 }
 
-/// Tells the owner why a run for `goal_id` did not start, once a day per goal and harness. A
-/// stop the owner asked for is not reported back.
+/// Tells the owner why a run for `goal_id` did not start, or without one why a chat turn or a
+/// judgment was not done, once a day per goal and harness. A stop the owner asked for is not
+/// reported back.
 pub async fn tell_held(
     pool: &SqlitePool,
     harness: &str,
@@ -1031,11 +1023,45 @@ pub async fn tell_held(
         return Ok(());
     }
     let day = chrono::Utc::now().date_naive();
-    let goal = goal_id.unwrap_or("-");
-    let title = goal_title(pool, goal).await?;
+    let Some(goal) = goal_id else {
+        return tell_owner(
+            pool,
+            &format!("{HELD_GOAL_NOTICE}{harness}:-:{day}"),
+            &crate::locale::text(
+                &format!("채팅 메시지나 확인 작업을 {harness}로 끝내지 못했습니다: {why}\n나중에 자동으로 다시 실행하지 않습니다."),
+                &format!("A chat message or a check was not completed on {harness}: {why}\nIt is not queued to run later."),
+            ),
+        )
+        .await;
+    };
+    let mut key = format!("{HELD_GOAL_NOTICE}{harness}:{goal}:{day}");
+    let told: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hub_meta
+                        WHERE substr(key, 1, length(?1)) = ?1 AND value = '')",
+    )
+    .bind(format!("{NOTICE_PREFIX}{key}"))
+    .fetch_one(pool)
+    .await?;
+    if told {
+        return Ok(());
+    }
+    let mut conn = pool.acquire().await?;
+    let state = goal_state(&mut conn, goal).await?;
+    drop(conn);
+    if let Some((_, runs)) = state {
+        key.push_str(&format!(":{runs}"));
+    }
+    let title: Option<String> = sqlx::query_scalar(
+        "SELECT l.title FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
+          WHERE g.goal_id = ?",
+    )
+    .bind(goal)
+    .fetch_optional(pool)
+    .await?;
+    let title = title.as_deref().unwrap_or(goal);
     tell_owner(
         pool,
-        &format!("{HELD_GOAL_NOTICE}{harness}:{goal}:{day}"),
+        &key,
         &crate::locale::text(
             &format!("\"{title}\" 작업을 {harness}로 시작하지 못하고 기다리는 중입니다: {why}"),
             &format!("The task \"{title}\" is waiting, {harness} did not start it: {why}"),
@@ -1067,7 +1093,7 @@ pub async fn tell_job_held(pool: &SqlitePool, job_id: &str, why: &str) -> Result
             "It stays scheduled and runs again later.",
         ));
     }
-    tell_owner(pool, &format!("held-job:{job_id}:{day}"), &text).await
+    tell_owner(pool, &format!("{HELD_JOB_NOTICE}{job_id}:{day}"), &text).await
 }
 
 /// Tells the owner why run `run_id` of scheduled job `job_id` failed after it may have done part
@@ -1137,52 +1163,90 @@ pub(crate) async fn carry_notices(conn: &mut sqlx::SqliteConnection) -> Result<(
     Ok(())
 }
 
-/// How often the goal a held line tells of has run in this database. `None` for any other line,
-/// and when there is no such goal or it is over.
-async fn runs_of(conn: &mut sqlx::SqliteConnection, key: &str) -> Result<Option<i64>> {
-    let Some(of) = key.strip_prefix(HELD_GOAL_NOTICE) else {
-        return Ok(None);
-    };
-    let goal = of.rsplit(':').nth(1);
-    Ok(sqlx::query_scalar(
-        "SELECT (SELECT COUNT(*) FROM supervisor_goal_runs r
+/// Whether goal `goal` is over and how often it has run in this database, which may not know it.
+async fn goal_state(conn: &mut sqlx::SqliteConnection, goal: &str) -> Result<Option<(bool, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT g.run_state IN ('completed', 'cancelled'),
+                (SELECT COUNT(*) FROM supervisor_goal_runs r
                   WHERE r.goal_id = g.goal_id AND r.state <> 'queued')
-           FROM supervisor_goals g
-          WHERE g.goal_id = ? AND g.run_state NOT IN ('completed', 'cancelled')",
+           FROM supervisor_goals g WHERE g.goal_id = ?",
     )
     .bind(goal)
     .fetch_optional(conn)
     .await?)
 }
 
+/// What the key of a held line tells of, its day and how often its goal had run by then.
+fn held_of(key: &str) -> Option<(&str, &str, Option<i64>)> {
+    let (rest, last) = key.rsplit_once(':')?;
+    let Ok(runs) = last.parse() else {
+        return Some((rest, last, None));
+    };
+    let (of, day) = rest.rsplit_once(':')?;
+    Some((of, day, Some(runs)))
+}
+
+/// Whether the job ends with its first run, so that all its held lines tell of that one run.
+async fn is_once_job(conn: &mut sqlx::SqliteConnection, job_id: &str) -> Result<bool> {
+    use crate::schedule::{job_expression, runs_once};
+    let job: Option<(String, String)> =
+        sqlx::query_as("SELECT expression, payload_json FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(job.is_some_and(|(expression, payload)| {
+        let payload = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+        runs_once(&job_expression(&expression, &payload), &payload)
+    }))
+}
+
 /// Forgets the lines that a goal is waiting which have yet to be posted once it has run since or is
-/// gone. One that is held again is told again. A scheduled job or a chat turn that was held is not
-/// tried again, so its line stays true until it is delivered.
+/// over, whichever computer kept them. One that is held again is told again. A goal unknown here
+/// keeps its line, which may be the only word of it. Of the lines of one goal, or of a job that
+/// runs once, only the newest is posted. Each held run of another job and each held chat turn is an
+/// event of its own, so its line stays until it is delivered.
 async fn drop_outdated_lines(conn: &mut sqlx::SqliteConnection) -> Result<()> {
-    let held: Vec<(String, i64)> = sqlx::query_as(&format!(
-        "SELECT substr(l.key, ?1), CAST(r.value AS INTEGER) FROM hub_meta l
-           JOIN hub_meta r ON r.key = ?2 || substr(l.key, ?1)
-          WHERE l.key LIKE ?3 AND l.value <> ''
+    let lines: Vec<(String, bool)> = sqlx::query_as(&format!(
+        "SELECT substr(l.key, ?1), l.value <> ''
             AND NOT EXISTS (SELECT 1 FROM hub_meta p
                               JOIN chat_outbox o ON o.id = CAST(p.value AS INTEGER)
-                             WHERE p.key = ?4 || substr(l.key, ?1)
+                             WHERE p.key = ?2 || substr(l.key, ?1)
                                AND ({POST_OVER} OR (o.send_claim IS NOT NULL
-                                    AND julianday(o.send_claim_until) > julianday(?5))))"
+                                    AND julianday(o.send_claim_until) > julianday(?3))))
+           FROM hub_meta l WHERE l.key LIKE ?4 OR l.key LIKE ?5"
     ))
     .bind(after(NOTICE_PREFIX))
-    .bind(NOTICE_RUNS_PREFIX)
-    .bind(format!("{NOTICE_PREFIX}{HELD_GOAL_NOTICE}%"))
     .bind(NOTICE_POST_PREFIX)
     .bind(crate::storage::now_rfc3339())
+    .bind(format!("{NOTICE_PREFIX}{HELD_GOAL_NOTICE}%"))
+    .bind(format!("{NOTICE_PREFIX}{HELD_JOB_NOTICE}%"))
     .fetch_all(&mut *conn)
     .await?;
-    for (key, before) in held {
-        if runs_of(conn, &key).await?.is_none_or(|now| now > before) {
-            drop_line(conn, &key).await?;
-            sqlx::query("DELETE FROM hub_meta WHERE key = ?")
-                .bind(format!("{NOTICE_PREFIX}{key}"))
-                .execute(&mut *conn)
-                .await?;
+    for (key, _) in lines.iter().filter(|(_, unposted)| *unposted) {
+        let Some((of, day, runs)) = held_of(key) else {
+            continue;
+        };
+        let one_wait = if let Some(job) = of.strip_prefix(HELD_JOB_NOTICE) {
+            is_once_job(conn, job).await?
+        } else {
+            let goal = of.rsplit(':').next().unwrap_or(of);
+            let state = goal_state(conn, goal).await?;
+            if state.is_some_and(|(over, now)| over || runs.is_some_and(|before| now > before)) {
+                drop_line(conn, key).await?;
+                sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+                    .bind(format!("{NOTICE_PREFIX}{key}"))
+                    .execute(&mut *conn)
+                    .await?;
+                continue;
+            }
+            goal != "-"
+        };
+        let newer = lines
+            .iter()
+            .filter_map(|(other, _)| held_of(other))
+            .any(|other| other.0 == of && (other.1, other.2) > (day, runs));
+        if one_wait && newer {
+            drop_line(conn, key).await?;
         }
     }
     Ok(())
@@ -1325,9 +1389,8 @@ async fn empty_line(conn: &mut sqlx::SqliteConnection, key: &str) -> Result<()> 
         .bind(format!("{NOTICE_PREFIX}{key}"))
         .execute(&mut *conn)
         .await?;
-    sqlx::query("DELETE FROM hub_meta WHERE key IN (?, ?)")
+    sqlx::query("DELETE FROM hub_meta WHERE key = ?")
         .bind(format!("{NOTICE_POST_PREFIX}{key}"))
-        .bind(format!("{NOTICE_RUNS_PREFIX}{key}"))
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -1548,11 +1611,13 @@ async fn requeue(conn: &mut sqlx::SqliteConnection, id: i64, owner_session: &str
 
 /// Keeps a line a standby has for the owner under the standby's own `key`: one offered again is
 /// not said again. Returns whether it is delivered already ([`deliver_notice`] posts it); until
-/// then the standby keeps it too. A fence it tells of is one the owner's "resume" here lifts; one
-/// lifted already needs no telling.
+/// then the standby keeps it too. One of a goal that has run here since or is over needs no
+/// telling. A fence it tells of is one the owner's "resume" here lifts; one lifted already needs no
+/// telling either.
 pub async fn take_notice(pool: &SqlitePool, key: &str, text: &str) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
     store_line(&mut tx, key, text).await?;
+    drop_outdated_lines(&mut tx).await?;
     let mut news = false;
     if let Some((computer, number)) = fence_of(key) {
         let (decision, new) = owner_decision::know_fence(&mut tx, computer, number).await?;
@@ -2054,22 +2119,33 @@ mod tests {
         }
     }
 
-    /// A line that a goal was held is not sent once that has run or is gone, and a new hold on the
-    /// same day is told again. A held job is not tried again: its line stays whatever comes after.
+    const STARTED: &str = "INSERT INTO supervisor_goal_runs(
+                               run_id, goal_id, attempt, harness_id, state, created_at)
+                           SELECT 'r', goal_id, 1, 'omo', 'running', '2026-01-01T00:00:00Z'
+                             FROM supervisor_goals";
+    const COMPLETED: &str = "UPDATE lanes SET status = 'closed';
+                             UPDATE supervisor_goals SET run_state = 'completed'";
+
+    /// The messages in the outbox that are still to be posted.
+    async fn unposted(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT text FROM chat_outbox WHERE cancelled_at IS NULL ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A line that a goal was held is not sent once that has run or is over, and a new hold on the
+    /// same day is told again. A held job is an event: its line stays whatever comes after.
     #[tokio::test]
-    async fn only_a_goal_that_has_run_or_is_gone_takes_its_held_line_back() {
+    async fn only_a_goal_that_has_run_or_is_over_takes_its_held_line_back() {
         const RAN: &str = "INSERT INTO cron_runs(id, job_id, status, started_at)
                            VALUES('r', 'digest', 'succeeded', '2026-01-01T00:00:00Z')";
-        const STARTED: &str = "INSERT INTO supervisor_goal_runs(
-                                   run_id, goal_id, attempt, harness_id, state, created_at)
-                               SELECT 'r', goal_id, 1, 'omo', 'running', '2026-01-01T00:00:00Z'
-                                 FROM supervisor_goals";
         const PAUSED: &str = "UPDATE supervisor_goals SET run_state = 'paused'";
         for (goal, event, outdated) in [
             (false, RAN, false),
             (false, "DELETE FROM scheduled_jobs", false),
             (true, STARTED, true),
-            (true, "DELETE FROM supervisor_goals", true),
+            (true, COMPLETED, true),
             (true, PAUSED, false),
         ] {
             for queued in [false, true] {
@@ -2093,17 +2169,123 @@ mod tests {
                 if queued {
                     assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 1);
                 }
-                sqlx::query(event).execute(&pool).await.unwrap();
+                sqlx::raw_sql(event).execute(&pool).await.unwrap();
                 withdraw_notices(&pool).await.unwrap();
                 let waiting = waiting_notices(&pool).await.unwrap();
                 assert_eq!(waiting.is_empty(), outdated, "{event}");
-                let live = "SELECT COUNT(*) FROM chat_outbox WHERE cancelled_at IS NULL";
-                let live: i64 = sqlx::query_scalar(live).fetch_one(&pool).await.unwrap();
-                assert_eq!(live, 0, "{event}");
+                assert!(unposted(&pool).await.is_empty(), "{event}");
                 hold().await.unwrap();
                 assert!(!waiting_notices(&pool).await.unwrap().is_empty(), "{event}");
             }
         }
+    }
+
+    /// A computer that lost the bot offers its line that a goal waits. The holder, which knows the
+    /// goal from the checkpoint it took over, posts it only while the goal has not run there and is
+    /// not over, however often it is offered. An older build does not say how often the goal ran.
+    #[tokio::test]
+    async fn a_held_line_of_a_standby_is_not_posted_for_a_goal_that_ran_here() {
+        for (event, counted, outdated) in [
+            ("SELECT 1", true, false),
+            (STARTED, true, true),
+            (COMPLETED, true, true),
+            (STARTED, false, false),
+            (COMPLETED, false, true),
+        ] {
+            let standby = crate::storage::memory().await.unwrap();
+            let id = pinned_goal(&standby, "provider/large").await;
+            tell_held(&standby, "omo", Some(&id), "not installed")
+                .await
+                .unwrap();
+            let offered = waiting_notices(&standby).await.unwrap();
+            assert_eq!(offered.len(), 1);
+            let (key, text) = &offered[0];
+            let key = if counted {
+                key.as_str()
+            } else {
+                key.rsplit_once(':').unwrap().0
+            };
+
+            let holder = crate::storage::memory().await.unwrap();
+            assert_eq!(pinned_goal(&holder, "provider/large").await, id);
+            sqlx::raw_sql(event).execute(&holder).await.unwrap();
+            for _ in 0..2 {
+                let settled = take_notice(&holder, key, text).await.unwrap();
+                assert_eq!(settled, outdated, "{key} {event}");
+                send_notices(&holder, "slack:C:U").await.unwrap();
+            }
+            let posts = unposted(&holder).await.len();
+            assert_eq!(posts, usize::from(!outdated), "{key} {event}");
+        }
+    }
+
+    /// While no messenger takes them, a line is kept for each day. Of those of one waiting goal or
+    /// of a job that runs once only the newest is posted, also when an older one is offered after
+    /// it. The runs of a recurring job and the chat turns are events of their own.
+    #[tokio::test]
+    async fn only_the_newest_line_of_one_wait_is_posted() {
+        for (of, count, one_wait) in [
+            ("held:omo:{goal}", ":0", true),
+            ("held:omo:elsewhere", ":0", true),
+            ("held:omo:elsewhere", "", true),
+            ("held-job:once", "", true),
+            ("held-job:digest", "", false),
+            ("held:omo:-", "", false),
+        ] {
+            for queued in [false, true] {
+                let pool = crate::storage::memory().await.unwrap();
+                let goal = pinned_goal(&pool, "provider/large").await;
+                sqlx::query(
+                    "INSERT INTO scheduled_jobs(id, expression, payload_json)
+                     VALUES('digest', 'every 10m', '{}'),
+                           ('once', 'once:2026-01-01T00:00:00Z', '{}')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                let of = of.replace("{goal}", &goal);
+                for day in ["01", "03", "02"] {
+                    let key = format!("{of}:2026-01-{day}{count}");
+                    take_notice(&pool, &key, &format!("held on day {day}"))
+                        .await
+                        .unwrap();
+                    if queued {
+                        send_notices(&pool, "slack:C:U").await.unwrap();
+                    }
+                }
+                send_notices(&pool, "slack:C:U").await.unwrap();
+                let posts = unposted(&pool).await;
+                let expected = if one_wait { 1 } else { 3 };
+                assert_eq!(posts.len(), expected, "{of}: {posts:?}");
+                if one_wait {
+                    assert!(posts[0].contains("day 03"), "{of}: {posts:?}");
+                }
+            }
+        }
+    }
+
+    /// The owner is told once a day that a goal waits, also when it has run in between.
+    #[tokio::test]
+    async fn a_goal_held_again_after_its_line_was_delivered_is_not_told_twice_a_day() {
+        let pool = crate::storage::memory().await.unwrap();
+        let id = pinned_goal(&pool, "provider/large").await;
+        let day = chrono::Utc::now().date_naive();
+        tell_held(&pool, "omo", Some(&id), "over the limit")
+            .await
+            .unwrap();
+        for (key, _) in waiting_notices(&pool).await.unwrap() {
+            notice_sent(&pool, &key).await.unwrap();
+        }
+        sqlx::raw_sql(STARTED).execute(&pool).await.unwrap();
+        tell_held(&pool, "omo", Some(&id), "over the limit")
+            .await
+            .unwrap();
+        let waiting = waiting_notices(&pool).await.unwrap();
+        // Midnight may fall between the two.
+        assert!(
+            waiting.is_empty() || chrono::Utc::now().date_naive() != day,
+            "{waiting:?}"
+        );
     }
 
     /// A held line of an earlier day, also one of another computer, is still sent, once.
@@ -2300,7 +2482,7 @@ mod tests {
         assert_eq!(kind, vec![QUOTA_NOTICE_EVENT.to_owned()]);
     }
 
-    /// A goal in a lane pinned to `model`.
+    /// A goal in a lane pinned to `model`; its id is the same in every database.
     async fn pinned_goal(pool: &SqlitePool, model: &str) -> String {
         let identity = crate::supervisor::ensure_identity(pool, "owner")
             .await
@@ -2318,7 +2500,7 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        let goal = uuid::Uuid::new_v4().to_string();
+        let goal = "5b0e4c1e-7a2f-4d0c-9a53-0c1d2e3f4a5b".to_owned();
         sqlx::query(
             "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)
              SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
