@@ -76,6 +76,11 @@ on:
         required: false
         default: ''
         type: string
+      mode:
+        description: 'Optional runner setup mode (auto, pure-rust, vt-rust, full, js, fmt)'
+        required: false
+        default: 'auto'
+        type: string
       use_container:
         description: 'Use pre-baked GHCR Ubuntu 24.04 CI container (0s apt/rustup/zig/bun/mold/nextest setup)'
         required: false
@@ -97,13 +102,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          submodules: ${{ (inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) && 'false' || 'recursive' }}
+          submodules: ${{ (inputs.mode == 'pure-rust' || inputs.mode == 'vt-rust' || inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) && 'false' || 'recursive' }}
           persist-credentials: false
 
       # configure-sccache asks rustup for the pinned rustc, so it has to be installed first.
       # Pure JS/UI/policy jobs skip Rust toolchain and sccache completely.
       - name: Install the pinned Rust toolchain
-        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        if: ${{ !(inputs.mode == 'js' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
           pin=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
@@ -112,8 +117,49 @@ jobs:
           fi
           rustc --version
 
+      - name: Cache Cargo registry and git index
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/ferryx-rd/Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-v1-${{ runner.os }}-
+
+      - name: Cache Bun packages
+        if: ${{ inputs.mode == 'js' || inputs.mode == 'full' || inputs.mode == 'auto' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || startsWith(inputs.job, 'ui-test-') }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-cache-v1-${{ runner.os }}-${{ hashFiles('bun.lock', 'ui/bun.lock') }}
+          restore-keys: |
+            bun-cache-v1-${{ runner.os }}-
+
+      - name: Cache farm toolchain binaries (Zig, nextest, sccache) and Ghostty Zig packages
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.build-farm/zig-0.17.0
+            ~/.build-farm/nextest-0.9.154
+            ~/.build-farm/sccache-0.21.0
+            src-tauri/vendor/ghostty/zig-pkg
+          key: farm-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
+          restore-keys: |
+            farm-tools-v2-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache prebuilt libghostty-vt
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.mode == 'pure-rust' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
       - name: Configure sccache
-        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         uses: ./.github/actions/configure-sccache
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
@@ -122,28 +168,17 @@ jobs:
 
       # The action falls back to a local disk cache, which on a fresh runner is no cache at all.
       - name: Require the shared cache
-        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
         run: |
           [ -n "${SCCACHE_BUCKET:-}" ] || { echo "::error::farm-test is not on the shared sccache bucket"; exit 1; }
-
-      - name: Cache farm toolchain binaries (Zig, nextest) and Ghostty Zig packages
-        if: ${{ !(inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.build-farm/zig-0.17.0
-            ~/.build-farm/nextest-0.9.154
-            src-tauri/vendor/ghostty/zig-pkg
-          key: farm-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
-          restore-keys: |
-            farm-tools-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run farm-test
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile }}
           BF_CMD: ${{ inputs.cmd }}
+          BF_MODE: ${{ inputs.mode }}
           FERRYX_NO_PREFLIGHT: ${{ inputs.no_preflight && '1' || '0' }}
           FERRYX_PREFLIGHT_CHECK: ${{ inputs.preflight_check || 'auto' }}
         run: |
@@ -214,11 +249,19 @@ jobs:
           path: src-tauri/vendor/ghostty/zig-pkg
           key: farm-zig-pkg-v1-${{ hashFiles('src-tauri/vendor/ghostty/build.zig.zon') }}
 
+      - name: Cache prebuilt libghostty-vt
+        if: ${{ !(inputs.mode == 'js' || inputs.mode == 'fmt' || inputs.mode == 'pure-rust' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || inputs.job == 'fmt' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+')) || (startsWith(inputs.job, 'ferryx-hub') && !contains(inputs.job, 'runtime') && !contains(inputs.job, '+'))) }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
       - name: Run farm-test
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile }}
           BF_CMD: ${{ inputs.cmd }}
+          BF_MODE: ${{ inputs.mode }}
           FERRYX_NO_PREFLIGHT: ${{ inputs.no_preflight && '1' || '0' }}
           FERRYX_PREFLIGHT_CHECK: ${{ inputs.preflight_check || 'auto' }}
         run: |
@@ -245,7 +288,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
 
       # Its own step, so that the tests below never see the R2 keys.
@@ -308,7 +351,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
 
       - name: Fetch the bundle

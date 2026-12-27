@@ -69,13 +69,17 @@ runs:
         winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
         TMPD=$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")
         PREBAKED=$(command -v sccache 2>/dev/null || true)
+        CACHED="$HOME/.build-farm/sccache-${V}/sccache${E}"
         if [ -n "$PREBAKED" ] && "$PREBAKED" --version 2>/dev/null | grep -qF "sccache ${V}"; then
           BIN=$(winpath "$PREBAKED")
+        elif [ -x "$CACHED" ] && "$CACHED" --version 2>/dev/null | grep -qF "sccache ${V}"; then
+          BIN=$(winpath "$CACHED")
         else
+          mkdir -p "$HOME/.build-farm/sccache-${V}"
           curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${V}/sccache-v${V}-${T}.tar.gz" \
-            | tar -xz -C "$TMPD" "sccache-v${V}-${T}/sccache${E}"
-          BIN=$(winpath "$TMPD/sccache-v${V}-${T}/sccache${E}")
-          chmod +x "$BIN" 2>/dev/null || true
+            | tar -xz -C "$HOME/.build-farm/sccache-${V}" --strip-components=1 "sccache-v${V}-${T}/sccache${E}"
+          chmod +x "$CACHED" 2>/dev/null || true
+          BIN=$(winpath "$CACHED")
         fi
         RUSTC=$(rustup which rustc)
         CH="${CARGO_HOME:-$HOME/.cargo}"

@@ -127,6 +127,18 @@ pub async fn connect_readonly(path: &Path) -> Result<SqlitePool> {
 }
 
 pub async fn memory() -> Result<SqlitePool> {
+    memory_from_template("hub", migrator()).await
+}
+
+/// Opens a fresh isolated in-memory SQLite pool pre-populated with all embedded migrations of
+/// `migrator` via a content-addressed template file (`VACUUM INTO` + lock-free `immutable=1`
+/// `sqlite3_backup`). Every process (including parallel `cargo-nextest` child processes) reuses
+/// the same template file instead of replaying DDL migrations from scratch on every test.
+/// Falls back transparently to running `migrator` directly if template setup or backup fails.
+pub async fn memory_from_template(
+    tag: &str,
+    migrator: &'static sqlx::migrate::Migrator,
+) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str("sqlite::memory:")
         .map_err(|error| crate::error::HubError::config(error.to_string()))?
         .foreign_keys(true);
@@ -139,8 +151,246 @@ pub async fn memory() -> Result<SqlitePool> {
         .max_lifetime(None)
         .connect_with(options)
         .await?;
-    migrate(&pool).await?;
-    Ok(pool)
+
+    match ensure_template_file(tag, migrator).await {
+        Ok(template_path) => {
+            let mut conn = pool.acquire().await?;
+            let restore_result = {
+                let mut handle = conn.lock_handle().await?;
+                restore_from_template(handle.as_raw_handle().as_ptr(), &template_path)
+            };
+            match restore_result {
+                Ok(()) => {
+                    sqlx::query("PRAGMA foreign_keys = ON")
+                        .execute(&mut *conn)
+                        .await?;
+                    drop(conn);
+                    return Ok(pool);
+                }
+                Err(error) => {
+                    drop(conn);
+                    tracing::warn!(%error, tag, "sqlite template restore failed; falling back to direct migrate");
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, tag, "sqlite template build failed; falling back to direct migrate");
+        }
+    }
+
+    // Fail-open fallback: open a pristine `:memory:` pool and run migrations normally.
+    pool.close().await;
+    let fallback_options = SqliteConnectOptions::from_str("sqlite::memory:")
+        .map_err(|error| crate::error::HubError::config(error.to_string()))?
+        .foreign_keys(true);
+    let fallback_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(fallback_options)
+        .await?;
+    migrator.run(&fallback_pool).await?;
+    Ok(fallback_pool)
+}
+
+fn template_cache_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            let dir = shm.join("ferryx-sqlite-templates");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+    }
+    let dir = std::env::temp_dir().join("ferryx-sqlite-templates");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn migrator_fingerprint(tag: &str, migrator: &sqlx::migrate::Migrator) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferryx-sqlite-tpl-v1:");
+    hasher.update(tag.as_bytes());
+    hasher.update(b":");
+    for migration in migrator.iter() {
+        hasher.update(migration.version.to_le_bytes());
+        hasher.update([migration.migration_type.is_down_migration() as u8]);
+        hasher.update(migration.checksum.as_ref());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(24);
+    for byte in &digest[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+async fn ensure_template_file(
+    tag: &str,
+    migrator: &'static sqlx::migrate::Migrator,
+) -> std::result::Result<std::path::PathBuf, String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static PATHS: OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> = OnceLock::new();
+    let key = format!("{tag}-{}", migrator_fingerprint(tag, migrator));
+    if let Some(existing) = PATHS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        if existing.is_file() {
+            return Ok(existing);
+        }
+    }
+
+    let base_dir = template_cache_dir();
+    let template_path = base_dir.join(format!("tpl-{key}.sqlite"));
+    if template_path.is_file() {
+        PATHS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, template_path.clone());
+        return Ok(template_path);
+    }
+
+    let staging = base_dir.join(format!(
+        ".staging-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| format!("create staging dir {}: {error}", staging.display()))?;
+    let build_db = staging.join("build.sqlite");
+    let vacuumed_db = staging.join("vacuumed.sqlite");
+
+    let build_result: std::result::Result<(), String> = async {
+        let options = SqliteConnectOptions::new()
+            .filename(&build_db)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Off);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(|error| format!("open build db: {error}"))?;
+        migrator
+            .run(&pool)
+            .await
+            .map_err(|error| format!("migrate template db: {error}"))?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(vacuumed_db.to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .map_err(|error| format!("vacuum template db: {error}"))?;
+        close_fully(&pool).await;
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = build_result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    // Atomic rename into place; if a concurrent process won the race and already installed the
+    // identical content-addressed file, reuse its file cleanly.
+    if let Err(error) = std::fs::rename(&vacuumed_db, &template_path) {
+        if !template_path.is_file() {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!(
+                "install template {}: {error}",
+                template_path.display()
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+
+    PATHS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, template_path.clone());
+    Ok(template_path)
+}
+
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 24);
+    encoded.push_str("file:");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?immutable=1");
+    encoded
+}
+
+fn restore_from_template(
+    dst: *mut libsqlite3_sys::sqlite3,
+    template: &Path,
+) -> std::result::Result<(), String> {
+    let uri = std::ffi::CString::new(sqlite_immutable_uri(template))
+        .map_err(|error| format!("invalid template URI: {error}"))?;
+    let mut src: *mut libsqlite3_sys::sqlite3 = std::ptr::null_mut();
+    let flags = libsqlite3_sys::SQLITE_OPEN_READONLY
+        | libsqlite3_sys::SQLITE_OPEN_URI
+        | libsqlite3_sys::SQLITE_OPEN_NOMUTEX;
+    // SAFETY: `uri` is NUL-terminated; `src` receives a freshly opened read-only connection
+    // that is closed unconditionally before returning.
+    let open_rc =
+        unsafe { libsqlite3_sys::sqlite3_open_v2(uri.as_ptr(), &mut src, flags, std::ptr::null()) };
+    if open_rc != libsqlite3_sys::SQLITE_OK || src.is_null() {
+        if !src.is_null() {
+            // SAFETY: `src` was initialized by `sqlite3_open_v2`.
+            unsafe {
+                libsqlite3_sys::sqlite3_close(src);
+            }
+        }
+        return Err(format!("sqlite3_open_v2 failed with rc={open_rc}"));
+    }
+    // SAFETY: `dst` is uniquely locked via `LockedSqliteHandle`, `src` is a private read-only
+    // handle opened above, and both database names are static NUL-terminated C strings.
+    let result = unsafe {
+        let backup =
+            libsqlite3_sys::sqlite3_backup_init(dst, c"main".as_ptr(), src, c"main".as_ptr());
+        if backup.is_null() {
+            Err("sqlite3_backup_init returned null".to_owned())
+        } else {
+            let step_rc = libsqlite3_sys::sqlite3_backup_step(backup, -1);
+            let finish_rc = libsqlite3_sys::sqlite3_backup_finish(backup);
+            if step_rc == libsqlite3_sys::SQLITE_DONE && finish_rc == libsqlite3_sys::SQLITE_OK {
+                Ok(())
+            } else {
+                Err(format!(
+                    "sqlite3_backup failed: step={step_rc} finish={finish_rc}"
+                ))
+            }
+        }
+    };
+    // SAFETY: `src` is no longer referenced after `sqlite3_backup_finish`.
+    unsafe {
+        libsqlite3_sys::sqlite3_close(src);
+    }
+    result
 }
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -262,6 +512,35 @@ pub fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn memory_pools_are_isolated_have_foreign_keys_and_all_migrations() {
+        let a = memory().await.unwrap();
+        let b = memory().await.unwrap();
+        let fk_a: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&a)
+            .await
+            .unwrap();
+        assert_eq!(fk_a, 1, "foreign_keys enabled on template-backed pool");
+        let applied_a = applied_migrations(&a).await;
+        let expected = migrator()
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .count() as i64;
+        assert_eq!(applied_a, expected);
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES('tpl_iso', 'only_a')")
+            .execute(&a)
+            .await
+            .unwrap();
+        let in_b: Option<String> =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'tpl_iso'")
+                .fetch_optional(&b)
+                .await
+                .unwrap();
+        assert_eq!(in_b, None, "template-backed pools must be isolated");
+        a.close().await;
+        b.close().await;
+    }
 
     /// sqlx keys applied migrations by version: two files sharing a version (a merge of two
     /// branches that both took the next number) break every database that opens.
