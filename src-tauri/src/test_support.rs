@@ -14,8 +14,14 @@ pub(crate) fn ferryx_cli_binary() -> &'static Path {
         let binary = std::env::var_os("CARGO_BIN_EXE_ferryx-cli")
             .map(PathBuf::from)
             .or_else(|| cli_next_to_test(&exe))
-            .expect("unknown Cargo test layout: pass the Cargo-built CLI in CARGO_BIN_EXE_ferryx-cli");
-        assert!(binary.is_file(), "missing {}: run cargo build --bin ferryx-cli to build the CLI for this profile", binary.display());
+            .expect(
+                "unknown Cargo test layout: pass the Cargo-built CLI in CARGO_BIN_EXE_ferryx-cli",
+            );
+        assert!(
+            binary.is_file(),
+            "missing {}: run cargo build --bin ferryx-cli to build the CLI for this profile",
+            binary.display()
+        );
         binary
     })
 }
