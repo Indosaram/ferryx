@@ -37,98 +37,12 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Mount the checkout at the macOS path
-        run: |
-          sudo mkdir -p "$MAC_ROOT"
-          sudo mount --bind "$GITHUB_WORKSPACE" "$MAC_ROOT"
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-          use-cache: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: llvm-tools
-          targets: aarch64-apple-darwin
-
-      - name: Install Linux native build tools (meson, ninja, cmake, pkg-config)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq meson ninja-build cmake pkg-config perl
-          meson --version
-          ninja --version
-          cmake --version
-
-      - name: Configure sccache
-        uses: ./.github/actions/configure-sccache
+      - uses: ./.github/actions/setup-macos-cross
         with:
           access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
-
-      - name: Cache prebuilt libghostty-vt
-        uses: actions/cache@v4
-        with:
-          path: ~/.build-farm/ghostty-vt-cache
-          key: ghostty-vt-cross-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
-
-      - name: Configure prebuilt libghostty-vt cache path
-        run: echo "FERRYX_GHOSTTY_CACHE_DIR=$HOME/.build-farm/ghostty-vt-cache" >> "$GITHUB_ENV"
-
-      - name: Install Frontend dependencies & Build UI
-        run: |
-          bun install --cwd ui --frozen-lockfile || bun install --cwd ui
-          bun run --cwd ui build
-
-      - name: Fetch FFmpeg SDK (aarch64-apple-darwin)
-        run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
-
-      - name: Setup macOS cross-compilation toolchain
-        id: cross
-        # Pinned: a new release changes the compiler flags and empties the caches.
-        uses: ShintoKosei/macos-cross-action/actions/setup@844e9b93c504ba4a7ecd7503fd897f5031bb69e5
-        with:
-          accept-apple-sdk-license: "true"
-          sdk-major-version: "15"
-          # The default is a new random directory per run. Its path is in every compiler flag, so
-          # no sccache entry of an earlier run would ever match.
-          work-dir: /home/runner/macos-cross
-
-      - name: Install cargo-nextest
-        run: |
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-aarch64-unknown-linux-gnu.tar.gz" | tar xz -C "$HOME/.cargo/bin"
-
-      - name: Configure the cross build
-        run: |
-          set -euo pipefail
-          unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
-          RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
-          MESON_CROSS="${{ steps.cross.outputs.meson-cross-arm64 }}"
-          mkdir -p "$RUNNER_TEMP/meson-wrap" "$RUNNER_TEMP/bundle"
-          cat > "$RUNNER_TEMP/meson-wrap/meson" <<EOF
-          #!/usr/bin/env bash
-          if [ "\${1:-}" = "setup" ]; then
-            shift
-            exec /usr/bin/meson setup --cross-file "${MESON_CROSS}" "\$@"
-          fi
-          exec /usr/bin/meson "\$@"
-          EOF
-          chmod +x "$RUNNER_TEMP/meson-wrap/meson"
-          export PATH="$RUNNER_TEMP/meson-wrap:$PATH"
-
-          {
-            echo "RANLIB_aarch64_apple_darwin=$RANLIB_aarch64_apple_darwin"
-          } >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/meson-wrap" >> "$GITHUB_PATH"
+          nextest-version: ${{ env.NEXTEST_VERSION }}
 
       # A dependency that is already in target/ costs nothing; an sccache hit still costs a download
       # and a rustc start. After the toolchain setup, whose environment is part of the key.

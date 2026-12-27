@@ -1,0 +1,119 @@
+name: Setup macOS cross build
+description: Prepares an ARM Linux runner to compile ferryx for aarch64-apple-darwin at the macOS runner's checkout path
+inputs:
+  access-key-id:
+    description: R2 access key of the shared sccache bucket
+    required: true
+  secret-access-key:
+    description: R2 secret key of the shared sccache bucket
+    required: true
+  endpoint:
+    description: R2 endpoint
+    required: true
+  nextest-version:
+    description: cargo-nextest release to install
+    default: 0.9.154
+runs:
+  using: composite
+  steps:
+    # Tests embed CARGO_MANIFEST_DIR and the FFmpeg rpath as absolute paths.
+    - name: Mount the checkout at the macOS path
+      shell: bash
+      run: |
+        root=/Users/runner/work/ferryx/ferryx
+        sudo mkdir -p "$root"
+        sudo mount --bind "$GITHUB_WORKSPACE" "$root"
+
+    - name: Setup Zig
+      uses: mlugg/setup-zig@v2
+      with:
+        version: 0.17.0
+        use-cache: false
+
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: latest
+
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+        components: llvm-tools
+        targets: aarch64-apple-darwin
+
+    - name: Install Linux native build tools (meson, ninja, cmake, pkg-config)
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq meson ninja-build cmake pkg-config perl
+        meson --version
+        ninja --version
+        cmake --version
+
+    - name: Configure sccache
+      uses: ./.github/actions/configure-sccache
+      with:
+        access-key-id: ${{ inputs.access-key-id }}
+        secret-access-key: ${{ inputs.secret-access-key }}
+        endpoint: ${{ inputs.endpoint }}
+
+    - name: Cache prebuilt libghostty-vt
+      uses: actions/cache@v4
+      with:
+        path: ~/.build-farm/ghostty-vt-cache
+        key: ghostty-vt-cross-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
+    - name: Configure prebuilt libghostty-vt cache path
+      shell: bash
+      run: echo "FERRYX_GHOSTTY_CACHE_DIR=$HOME/.build-farm/ghostty-vt-cache" >> "$GITHUB_ENV"
+
+    - name: Install Frontend dependencies & Build UI
+      shell: bash
+      run: |
+        bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+        bun run --cwd ui build
+
+    - name: Fetch FFmpeg SDK (aarch64-apple-darwin)
+      shell: bash
+      run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
+
+    - name: Setup macOS cross-compilation toolchain
+      id: cross
+      # Pinned: a new release changes the compiler flags and empties the caches.
+      uses: ShintoKosei/macos-cross-action/actions/setup@844e9b93c504ba4a7ecd7503fd897f5031bb69e5
+      with:
+        accept-apple-sdk-license: "true"
+        sdk-major-version: "15"
+        # The default is a new random directory per run. Its path is in every compiler flag, so
+        # no sccache entry of an earlier run would ever match.
+        work-dir: /home/runner/macos-cross
+
+    - name: Install cargo-nextest
+      shell: bash
+      run: |
+        curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${{ inputs.nextest-version }}/cargo-nextest-${{ inputs.nextest-version }}-aarch64-unknown-linux-gnu.tar.gz" | tar xz -C "$HOME/.cargo/bin"
+
+    - name: Configure the cross build
+      shell: bash
+      run: |
+        set -euo pipefail
+        unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
+        RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
+        MESON_CROSS="${{ steps.cross.outputs.meson-cross-arm64 }}"
+        mkdir -p "$RUNNER_TEMP/meson-wrap" "$RUNNER_TEMP/bundle"
+        cat > "$RUNNER_TEMP/meson-wrap/meson" <<EOF
+        #!/usr/bin/env bash
+        if [ "\${1:-}" = "setup" ]; then
+          shift
+          exec /usr/bin/meson setup --cross-file "${MESON_CROSS}" "\$@"
+        fi
+        exec /usr/bin/meson "\$@"
+        EOF
+        chmod +x "$RUNNER_TEMP/meson-wrap/meson"
+        export PATH="$RUNNER_TEMP/meson-wrap:$PATH"
+
+        {
+          echo "RANLIB_aarch64_apple_darwin=$RANLIB_aarch64_apple_darwin"
+        } >> "$GITHUB_ENV"
+        echo "$RUNNER_TEMP/meson-wrap" >> "$GITHUB_PATH"

@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 // Splits the src-tauri library tests over machines without compiling per shard.
-//   build --out DIR [--bundle FILE]        compile once, write DIR/bins.json (binaries, revision, test list hash);
+//   build --out DIR [--bundle FILE] [--target aarch64-apple-darwin]
+//                                          compile once, write DIR/bins.json (binaries, revision, test list hash);
 //                                          FILE packs what a machine needs to run it
 //   run --from DIR --shards N --index A,B --out DIR
 //                                          run those shards of the build in DIR, one DIR/shard-<i>.json each
 //   merge --shards N DIR...                one verdict; fails on a missing, doubled or failed test
-//   integration --index I --of N           compile and run slice I of src-tauri's integration test
+//   integration --index I --of N [--from DIR]
+//                                          compile (or take from the build in DIR) and run slice I of src-tauri's integration test
 //                                          targets (from cargo metadata), each with the features it
 //                                          requires, and print one FLEET_RESULT line
 // Every machine derives the same split from the sorted `--list` output, so nothing but the
@@ -203,7 +205,11 @@ async function readUntilExit(stream, exited, onText = () => {}) {
 async function cargo(...args) {
   const { text, code } = await capture(["cargo", ...args, "--locked", "--message-format=json-render-diagnostics"]);
   if (code) process.exit(code);
-  const built = text.split("\n").filter(l => l.startsWith("{")).map(l => JSON.parse(l)).filter(m => m.reason === "compiler-artifact" && m.executable);
+  return programs(text.split("\n").filter(l => l.startsWith("{")).map(l => JSON.parse(l)).filter(m => m.reason === "compiler-artifact" && m.executable));
+}
+
+// Finds an executable among cargo's compiler-artifact messages.
+export function programs(built) {
   const exe = (name, kind) => {
     // A library's kind is its crate types, and ferryx_lib is built as rlib only.
     const m = built.find(m => m.target.name === name && m.target.kind.some(k => k === kind || (kind === "lib" && k === "rlib")));
@@ -222,18 +228,32 @@ export function inside(path) {
 // What `cargo test` would set for a test binary and running it directly does not.
 export const cargoStack = () => ({ RUST_MIN_STACK: Bun.TOML.parse(readFileSync(".cargo/config.toml", "utf8")).env.RUST_MIN_STACK });
 
-async function build(out, bundle) {
+// triple: a cross build for macOS. Its binaries cannot run here, so no test list is recorded, and it
+// also holds the integration targets, which a macOS machine would otherwise compile itself.
+async function build(out, bundle, triple) {
+  const cross = triple ? ["--target", triple] : [];
   // Library tests spawn both helper programs.
-  const src = ["--manifest-path", "src-tauri/Cargo.toml"];
+  const src = ["--manifest-path", "src-tauri/Cargo.toml", ...cross];
   const bins = {
     exe: (await cargo("test", ...src, "--lib", "--no-run"))("ferryx_lib", "lib"),
     cli: (await cargo("build", ...src, "--bin", "ferryx-cli"))("ferryx-cli", "bin"),
   };
   // The keeper is a Unix program.
-  if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml", ...cross))("ferryx-ptykeeper", "bin");
+  let integration;
+  if (triple) {
+    const targets = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
+      .filter(t => t.name === "integration" || osOnly(readFileSync(t.source, "utf8"), "darwin"));
+    const features = [...new Set(targets.flatMap(t => t.features))];
+    if (features.length) throw new Error(`a prebuilt integration target cannot need features: ${features.join(",")}`);
+    const { built } = await cargo("test", ...src, "--no-run", ...targets.flatMap(t => ["--test", t.name]));
+    const relay = await cargo("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay", ...cross);
+    const keeper = { target: { name: "ferryx-ptykeeper", kind: ["bin"] }, profile: { test: false }, executable: bins.keeper };
+    integration = { targets, built: [...built, ...relay.built, keeper].map(({ target: { name, kind }, profile: { test }, executable }) => ({ target: { name, kind }, profile: { test }, executable })) };
+  }
   mkdirSync(out, { recursive: true });
   const target = resolve(process.env.CARGO_TARGET_DIR ?? (existsSync("Cargo.toml") ? "target" : "src-tauri/target"));
-  let libs = [...new Bun.Glob("debug/**/*.{so,so.*,dylib,dll}").scanSync({ cwd: target, absolute: true })].filter(f => !/[\\/](deps|incremental)[\\/]/.test(f));
+  let libs = [...new Bun.Glob("debug/**/*.{so,so.*,dylib,dll}").scanSync({ cwd: join(target, triple ?? ""), absolute: true })].filter(f => !/[\\/](deps|incremental)[\\/]/.test(f));
   // The recipe moves the Windows target to a short path outside the checkout, and tar strips the
   // `..` of such a path, so what the shards need is copied into the checkout first.
   if (!inside(target)) {
@@ -247,15 +267,15 @@ async function build(out, bundle) {
     libs = libs.map(copy);
   }
   // What a run elsewhere is checked against. `checkout` allows box.sh to symlink container paths.
-  const origin = { commit: await head(), listSha: listHash(await listTests(bins.exe)), env: cargoStack(), checkout: process.cwd() };
-  writeFileSync(join(out, "bins.json"), JSON.stringify({ ...bins, ...origin }));
+  const origin = { commit: await head(), listSha: triple ? undefined : listHash(await listTests(bins.exe)), env: cargoStack(), checkout: process.cwd() };
+  writeFileSync(join(out, "bins.json"), JSON.stringify({ ...bins, ...origin, integration }));
   console.log(`fleet: test binary ${bins.exe}`);
   if (!bundle) return;
   // Paths stay relative to the checkout: the binary embeds absolute source paths, so it only
   // runs in a checkout at the same place, which hosted runners of one OS share.
   // Symlinks too: a binary loads libavcodec.63.dylib, which is a link to the versioned file.
   const sdk = [...new Bun.Glob("src-tauri/resources/ffmpeg/sdk/{bin,lib}/*.{dylib,dll}").scanSync({ onlyFiles: false })];
-  writeFileSync(join(out, "bundle.txt"), [...Object.values(bins), join(out, "bins.json")].map(f => relative(process.cwd(), resolve(f))).concat("ui/dist", libs.map(f => relative(process.cwd(), f)), sdk).map(f => f.replaceAll("\\", "/")).join("\n"));
+  writeFileSync(join(out, "bundle.txt"), [...new Set([...Object.values(bins), ...(integration?.built ?? []).map(m => m.executable)]), join(out, "bins.json")].map(f => relative(process.cwd(), resolve(f))).concat("ui/dist", libs.map(f => relative(process.cwd(), f)), sdk).map(f => f.replaceAll("\\", "/")).join("\n"));
   const packed = await capture(["tar", "-czf", bundle, "-T", join(out, "bundle.txt")]);
   if (packed.code) throw new Error(`tar exited ${packed.code}`);
 }
@@ -309,9 +329,13 @@ export async function runNames(bin, tests, env, limit = CHUNK_TIMEOUT_MS) {
 // consolidates its 95 integration suites into `tests/integration.rs`, this compiles ONE
 // `integration` binary (instead of 95) and shards the suites across `--index I --of N`,
 // preserving exact per-suite accounting in FLEET_RESULT.
-async function integration({ index, of, concurrency }) {
+async function integration({ index, of, from, concurrency }) {
   const manifest = Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8"));
-  const cargoTargets = integrationTargets(metadata(), manifest);
+  const prebuilt = from && JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
+  if (prebuilt && prebuilt.commit !== (await head())) throw new Error(`the binaries were built from ${prebuilt.commit}, not the checked out revision`);
+  if (prebuilt && !prebuilt.integration) throw new Error(`${from} holds no integration targets`);
+  const compile = prebuilt ? async () => programs(prebuilt.integration.built) : cargo;
+  const cargoTargets = prebuilt ? prebuilt.integration.targets : integrationTargets(metadata(), manifest);
   const consolidated = cargoTargets.find(t => t.name === "integration");
   const standalone = cargoTargets.filter(t => t.name !== "integration");
 
@@ -335,13 +359,13 @@ async function integration({ index, of, concurrency }) {
 
     // Compile consolidated `integration` binary ONCE for all suites in this slice.
     if (mineConsolidated.length) {
-      const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(consolidated.features.length ? ["--features", consolidated.features.join(",")] : []), "--test", "integration");
-      await runConsolidatedSuites(r, mineConsolidated, exe, concurrency);
+      const exe = await compile("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(consolidated.features.length ? ["--features", consolidated.features.join(",")] : []), "--test", "integration");
+      await runConsolidatedSuites(r, mineConsolidated, exe, concurrency, compile);
     }
     for (const features of new Set(mineStandalone.map(t => t.features.join(",")))) {
       const group = mineStandalone.filter(t => t.features.join(",") === features);
-      const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
-      await runTargets(r, group, exe, concurrency);
+      const exe = await compile("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
+      await runTargets(r, group, exe, concurrency, compile);
     }
     r.seconds = (Date.now() - started) / 1000;
     for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
@@ -358,8 +382,8 @@ async function integration({ index, of, concurrency }) {
   // A build overwrites the programs of the one before it, so each feature set runs before the next.
   for (const features of new Set(mine.map(t => t.features.join(",")))) {
     const group = mine.filter(t => t.features.join(",") === features);
-    const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
-    await runTargets(r, group, exe, concurrency);
+    const exe = await compile("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
+    await runTargets(r, group, exe, concurrency, compile);
   }
   r.seconds = (Date.now() - started) / 1000;
   for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
@@ -368,7 +392,7 @@ async function integration({ index, of, concurrency }) {
   return !r.complete || r.failed.length ? 1 : 0;
 }
 
-async function runConsolidatedSuites(r, suiteNames, exe, concurrency) {
+async function runConsolidatedSuites(r, suiteNames, exe, concurrency, compile) {
   const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   if (process.platform === "darwin" && !env.A12_PROVIDER_FIXTURE_SHELL) {
@@ -376,9 +400,9 @@ async function runConsolidatedSuites(r, suiteNames, exe, concurrency) {
     if (!existsSync(shell) && process.env.GITHUB_ACTIONS) await capture(["brew", "install", "bash"]);
     env.A12_PROVIDER_FIXTURE_SHELL = shell;
   }
-  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await compile("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
   if (suiteNames.some(name => RELAY_BIN_TARGETS.has(name))) {
-    env.FERRYX_RELAY_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
+    env.FERRYX_RELAY_BIN = (await compile("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
   }
   const bin = exe("integration", "test");
   const list = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri", env });
@@ -444,7 +468,7 @@ async function runConsolidatedSuites(r, suiteNames, exe, concurrency) {
   }
 }
 
-async function runTargets(r, targets, exe, concurrency) {
+async function runTargets(r, targets, exe, concurrency, compile) {
   const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   // ps hides the environment of protected system programs, so the macOS provider fixture needs a
@@ -455,9 +479,9 @@ async function runTargets(r, targets, exe, concurrency) {
     if (!existsSync(shell) && process.env.GITHUB_ACTIONS) await capture(["brew", "install", "bash"]);
     env.A12_PROVIDER_FIXTURE_SHELL = shell;
   }
-  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await compile("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
   if (targets.some(t => RELAY_BIN_TARGETS.has(t.name))) {
-    env.FERRYX_RELAY_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
+    env.FERRYX_RELAY_BIN = (await compile("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
   }
   const defaultWorkers = process.env.GITHUB_ACTIONS ? 2 : Math.min(hostCpus(), 4);
   const workers = Math.max(1, Math.min(targets.length || 1, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, defaultWorkers)));
@@ -529,7 +553,7 @@ async function run({ from, shards, index, out, concurrency }) {
   const env = { ...built.env, ...testEnv(), "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
   const all = await listTests(bin);
   const listSha = listHash(all);
-  if (built.listSha !== listSha) throw new Error(`the binary lists other tests than at build time: ${listSha}, not ${built.listSha}`);
+  if (built.listSha && built.listSha !== listSha) throw new Error(`the binary lists other tests than at build time: ${listSha}, not ${built.listSha}`);
   mkdirSync(out, { recursive: true });
   const workers = Math.max(1, Math.min(index.length, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, Math.min(hostCpus(), 4))));
   const runShard = async i => {
@@ -557,8 +581,8 @@ if (import.meta.main) {
   const opt = {}, dirs = [];
   for (let i = 0; i < rest.length; i++) rest[i].startsWith("--") ? (opt[rest[i].slice(2)] = rest[++i]) : dirs.push(rest[i]);
   const shards = Number(opt.shards);
-  if (mode === "build" && opt.out) await build(opt.out, opt.bundle);
-  else if (mode === "integration" && Number(opt.of) > 0 && Number(opt.index) < Number(opt.of)) process.exit(await integration({ index: Number(opt.index), of: Number(opt.of), concurrency: opt.concurrency }));
+  if (mode === "build" && opt.out) await build(opt.out, opt.bundle, opt.target);
+  else if (mode === "integration" && Number(opt.of) > 0 && Number(opt.index) < Number(opt.of)) process.exit(await integration({ index: Number(opt.index), of: Number(opt.of), from: opt.from, concurrency: opt.concurrency }));
   else if (mode === "run" && opt.from && opt.out && shards > 0 && opt.index) {
     const index = opt.index.split(",").map(Number);
     if (index.some(i => !Number.isInteger(i) || i < 0 || i >= shards)) throw new Error(`--index outside 0..${shards - 1}`);

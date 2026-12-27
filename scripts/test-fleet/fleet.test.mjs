@@ -34,6 +34,19 @@ function fleet(spec) {
 const all = [["gha", "g1"], ["gha", "g2"], ["sandbox", "box"], ["gha-shard", "s1"], ["host", "h"]];
 
 
+test("macOS integration jobs wait for the cross-built bundle and bring its build along", () => {
+  const jobs = select(jobList({ os: "darwin", shards: 1, crates: [], gha: true, integration: 1 }), "integration");
+  expect(ids(jobs)).toEqual(["itest-0", "lib-build"]);
+  const gha = { cls: "gha", name: "g" }, host = { cls: "host", name: "h" }, live = [gha, host];
+  expect(ids(claim(gha, jobs, live))).toEqual(["lib-build"]);
+  const build = jobs.find(j => j.kind === "build");
+  build.state = "running";
+  expect(claim(gha, jobs, live)).toEqual([]);
+  Object.assign(build, { state: "done", ok: true });
+  expect(claim(host, jobs, live)).toEqual([]);
+  expect(ids(claim(gha, jobs, live))).toEqual(["itest-0"]);
+});
+
 test("--only keeps the named jobs, and the whole library suite or none of it", () => {
   expect(ids(select(list(), "fmt,ui"))).toEqual(["fmt", "ui-build", "ui-test-0", "ui-test-1"]);
   expect(ids(select(list(), "ui-build"))).toEqual(["ui-build"]);

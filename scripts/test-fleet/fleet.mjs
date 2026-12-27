@@ -3,7 +3,7 @@
 // disposable sandboxes at once, and gives one verdict.
 //   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...]
 //       [--gha 8] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
-//       [--deadline SEC] [--hedge SEC] [--shards 4] [--integration-jobs 8] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+//       [--deadline SEC] [--hedge SEC] [--shards 4] [--integration-jobs 8, darwin 1] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
 //   bun scripts/test-fleet/fleet.mjs verdict RUN_DIR      the verdict of a finished run, again
 // Every job lives in one table (jobs.json in the run directory). A machine claims jobs when it is
 // free: GitHub takes the gate commands and compiles the test bundle once, sandboxes and further
@@ -29,17 +29,18 @@ import { NOT_ON_LINUX, testedCrates } from "../crate-policy.mjs";
 
 const REPO = process.env.FERRYX_FARM_REPO ?? "Indosaram/ferryx";
 // Sandboxes run the bundle on Ubuntu 24.04, so it is built there and not on the floating label.
-const RUNNER = { linux: "ubuntu-24.04", darwin: "macos-15", windows: "windows-latest" };
+const RUNNER = { linux: "ubuntu-24.04", darwin: "macos-26", windows: "windows-latest" };
+// Where the test bundle is compiled when not on the runner that runs it: macOS runners are few.
+const BUILDER = { darwin: { runner: "ubuntu-24.04-arm", target: "aarch64-apple-darwin" } };
 // What the picker must see free on a host before it compiles ferryx_lib there.
 const HOST_RAM_FLOOR_GB = "16";
 // What a runner needs before fixtures commit through git and create repositories outside the checkout.
 const FIXTURES = 'export FERRYX_NO_PREFLIGHT=1 TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"; mkdir -p "$TMPDIR"; git config --global user.name ferryx-ci; git config --global user.email ferryx-ci@users.noreply.github.com; git config --global init.defaultBranch main; ';
 
 // Seconds per job after a runner started on it, by what was recorded. Linux: slowest gate command
-// 1672 s, bundle build 1445 s typically and 2619 s at worst. Windows: bundle build 2330 s. macOS
-// (7 GB, 3 CPUs): a bundle build was still generating code after 3600 s; a farm-test job ends at
-// 7200 s anyway.
-const LIMITS = { linux: { deadline: 3600, hedge: 1800 }, windows: { deadline: 5400, hedge: 3000 }, darwin: { deadline: 7200, hedge: 6000 } };
+// 1672 s, bundle build 1445 s typically and 2619 s at worst. Windows: bundle build 2330 s. macOS:
+// cross-compiled on Linux, 1961 s with an empty cache.
+const LIMITS = { linux: { deadline: 3600, hedge: 1800 }, windows: { deadline: 5400, hedge: 3000 }, darwin: { deadline: 5400, hedge: 3600 } };
 
 // The gate, as codemagic.yaml and build-test.yml run it.
 const GATE = {
@@ -137,7 +138,9 @@ export function jobMode(job) {
 
 export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4, hubShards = 4, daemonShards = 4 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
-  const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
+  // A cross-built bundle holds the integration targets too, so these jobs wait for it.
+  const bundled = gha && !!BUILDER[os];
+  const itests = Array.from({ length: integration }, (_, i) => ({ ...command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}${bundled ? " --from fleet-out" : ""}`, "integration"), ...(bundled && { bundled }) }));
   const uiTests = Array.from({ length: uiShards }, (_, i) => command(`ui-test-${i}`, `bun run --cwd ui test -- --shard=${i + 1}/${uiShards}`, "ui"));
   const crateJobs = crates.filter(m => !NOT_ON_LINUX[m]).flatMap(m => {
     const name = m.split("/").at(-2);
@@ -177,7 +180,8 @@ export function select(jobs, only) {
   const picked = jobs.filter(j => names.includes(j.id) || names.includes(j.group));
   // A test suite is only a verdict as a whole.
   const suites = ["lib", "integration"].filter(s => picked.some(j => j.group === s));
-  return jobs.filter(j => picked.includes(j) || suites.includes(j.group));
+  const chosen = jobs.filter(j => picked.includes(j) || suites.includes(j.group));
+  return jobs.filter(j => chosen.includes(j) || (j.kind === "build" && chosen.some(c => c.bundled)));
 }
 
 // Slowest successful seconds per command job on a hosted Ubuntu runner (2026-12-25). Jobs are packed
@@ -238,7 +242,7 @@ export function claim(lane, jobs, live, { batch = 2, hostJobs = 3, seconds } = {
     : l.cls === "host" ? kind !== "build" : l.cls === "gha" && kind !== "shard";
   // A lane that lost or failed a job leaves it to one that has not tried it, even if that one is busy.
   const elsewhere = j => j.tried?.includes(lane.name) && live.some(l => !j.tried.includes(l.name) && serves(l, j.kind));
-  const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind && !elsewhere(j));
+  const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind && !elsewhere(j) && (!j.bundled || (bundle && lane.cls === "gha")));
   const overdue = jobs.filter(j => j.overdue);
   if (lane.cls === "gha") {
     const first = [...overdue, ...pending("build")].slice(0, 1);
@@ -503,7 +507,7 @@ export const shardResult = (s, os) => ({ id: `${s.kind === "integration" ? "ites
 
 async function farmRun(ctx, fields, alive, signal) {
   const tag = `${ctx.tag}-g${++ctx.seq}`;
-  const inputs = Object.fromEntries(Object.entries({ ...fields, ref: ctx.sha, runner: RUNNER[ctx.os] }).map(([k, v]) => [k, String(v)]));
+  const inputs = Object.fromEntries(Object.entries({ runner: RUNNER[ctx.os], ...fields, ref: ctx.sha }).map(([k, v]) => [k, String(v)]));
   await ctx.watcher.dispatch(inputs, tag);
   let id, misses = 0;
   const cancel = () => ctx.gh.request("POST", `/actions/runs/${id}/cancel`);
@@ -520,7 +524,7 @@ async function farmRun(ctx, fields, alive, signal) {
       console.log(`fleet: gha ${fields.index ? `shards ${fields.index}` : fields.job} https://github.com/${REPO}/actions/runs/${id}`);
     }
     // Time spent queued for a runner does not count towards the deadline.
-    alive(`gha-${RUNNER[ctx.os]}#${id}`, run.status === "in_progress");
+    alive(`gha-${inputs.runner}#${id}`, run.status === "in_progress");
     return run.status === "completed" && run;
   });
   // Cancelled or timed out: the machine stopped before its command had its say.
@@ -559,14 +563,14 @@ export async function onGha(batch, ctx, alive, signal) {
   // Each build has its own object: a second one must not overwrite what shards are downloading.
   const bundle = `${PREFIX}/${ctx.tag}/fleet-${++ctx.seq}.tgz`;
   const cmd = job.kind === "build"
-    ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${bundle} fleet.tgz`
+    ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz${BUILDER[ctx.os] ? ` --target ${BUILDER[ctx.os].target}` : ""} && bun scripts/test-fleet/fleet.mjs put ${bundle} fleet.tgz`
     : batch.length > 1 ? `rc=0\n${packScript(batch, ctx.deadline)}` : job.cmd;
   const name = batch.length > 1 ? `${job.id}+${batch.length - 1}` : job.id;
   const mode = job.kind === "build" ? "full" : jobMode(job);
-  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name, mode }, alive, signal);
+  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name, mode, ...(job.kind === "build" && BUILDER[ctx.os] && { runner: BUILDER[ctx.os].runner }), ...(job.bundled && { bundle: ctx.built.key }) }, alive, signal);
   const log = await runLog(ctx, id);
   writeFileSync(join(ctx.dir, `${job.id}-${id}.log`), log);
-  const machine = `gha-${RUNNER[ctx.os]}#${id}`;
+  const machine = `gha-${(job.kind === "build" && BUILDER[ctx.os]?.runner) || RUNNER[ctx.os]}#${id}`;
   // What a cut-off run had already finished still counts.
   if (batch.length > 1) return jobResults(log).map(r => ({ ...r, machine }));
   // The recipe prints this once the command itself ran; without it the runner was lost.
@@ -575,7 +579,7 @@ export async function onGha(batch, ctx, alive, signal) {
   const result = { id: job.id, ok: m[2] === "0", machine, seconds: Number(m[1]) };
   if (!result.ok) result.failed = failedTests(log);
   if (result.ok && job.kind === "build") {
-    const built = log.match(/fleet: bundle commit=([0-9a-f]{40}) listSha=([0-9a-f]{64})/);
+    const built = log.match(/fleet: bundle commit=([0-9a-f]{40}) listSha=([0-9a-f]{64}|unlisted)/);
     if (built) result.built = { key: bundle, commit: built[1], listSha: built[2] };
     result.ok = !!built;
   }
@@ -861,7 +865,7 @@ function report(table, dir) {
 
 const USAGE = `usage: fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...] [--gha 8] [--hosts 1]
   [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 4]
-  [--integration-jobs 8] [--ui-shards 4] [--hub-shards 4] [--daemon-shards 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+  [--integration-jobs 8, darwin 1] [--ui-shards 4] [--hub-shards 4] [--daemon-shards 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
   fleet.mjs verdict RUN_DIR`;
 
 // The smallest value of each numeric option.
@@ -879,7 +883,7 @@ async function main() {
   if (mode === "put" && args.length === 2) {
     await stage(r2(), ...args);
     const { commit, listSha } = await manifest(args[1]);
-    return console.log(`fleet: bundle commit=${commit} listSha=${listSha}`);
+    return console.log(`fleet: bundle commit=${commit} listSha=${listSha ?? "unlisted"}`);
   }
   if (mode === "get" && args.length === 2) {
     const res = await fetch(r2().presign(args[0], { method: "GET", expiresIn: 3600 }));
@@ -887,7 +891,7 @@ async function main() {
     return Bun.write(args[1], res);
   }
   if (mode === "--help" || mode === "-h") return console.log(USAGE);
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 4, "integration-jobs": 8, "ui-shards": 4, "hub-shards": 4, "daemon-shards": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 4, "integration-jobs": 0, "ui-shards": 4, "hub-shards": 4, "daemon-shards": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
@@ -898,6 +902,8 @@ async function main() {
     if (!(Number.isSafeInteger(o[k]) && o[k] >= MINIMUM[k])) badUsage(`${a[i]} needs an integer of at least ${MINIMUM[k]}, not "${value}"`);
   }
   if (o.hosts < 0) o.hosts = o.os === "linux" ? 1 : 0;
+  // Few targets gate on macOS and its bundle holds them compiled, so one runner is enough.
+  o["integration-jobs"] ||= o.gha && BUILDER[o.os] ? 1 : 8;
   o.deadline ||= LIMITS[o.os]?.deadline;
   o.hedge ||= LIMITS[o.os]?.hedge;
   const providers = o.os !== "linux" || !o.gha || o.sandboxes === "none" ? [] : o.sandboxes.split(",");

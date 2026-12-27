@@ -10,7 +10,7 @@ on:
         default: ''
         type: string
       cmd:
-        description: 'Cargo check/test command to run inside scripts/farm-test/ferryx-test.sh (unused with bundle)'
+        description: 'Cargo check/test command to run inside scripts/farm-test/ferryx-test.sh; with bundle, a command to run on it instead of shards'
         required: false
         type: string
       runner:
@@ -21,7 +21,9 @@ on:
         options:
           - ubuntu-latest
           - ubuntu-24.04
+          - ubuntu-24.04-arm
           - macos-15
+          - macos-26
           - windows-latest
       profile:
         description: 'Cargo build profile (dev or release)'
@@ -94,7 +96,7 @@ permissions:
 jobs:
   farm-test:
     name: Farm Test (${{ inputs.runner }})
-    if: ${{ inputs.bundle == '' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-')) }}
+    if: ${{ inputs.bundle == '' && inputs.runner != 'ubuntu-24.04-arm' && !(inputs.use_container && startsWith(inputs.runner, 'ubuntu-')) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:
@@ -197,6 +199,50 @@ jobs:
           path: ${{ inputs.artifact_path }}
           if-no-files-found: error
           retention-days: 7
+
+  # The ARM Linux runner only cross-compiles for macOS: scripts/test-fleet/fleet.mjs builds the macOS
+  # test bundle here, because an account gets five macOS runners.
+  macos-cross:
+    name: macOS cross build (${{ inputs.runner }})
+    if: ${{ inputs.bundle == '' && inputs.runner == 'ubuntu-24.04-arm' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-macos-cross
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+
+      # A dependency that is already in target/ costs nothing; an sccache hit still costs a download
+      # and a rustc start. After the toolchain setup, whose environment is part of the key.
+      - name: Cache compiled dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: darwin-cross-tests-v1
+
+      - name: Run the command
+        shell: bash
+        env:
+          BF_CMD: ${{ inputs.cmd }}
+        run: |
+          unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
+          cd /Users/runner/work/ferryx/ferryx
+          start=$(date +%s); rc=0
+          bash -euo pipefail -c "$BF_CMD" || rc=$?
+          echo "== farm-test cmd_seconds=$(( $(date +%s) - start )) exit=$rc"
+          exit "$rc"
 
   # Pre-baked Ubuntu 24.04 container lane: all native Linux deps, clang+mold, Rust 1.100.1,
   # Zig 0.17.0, Bun, sccache 0.21.0, and cargo-nextest are already installed in the image.
@@ -338,6 +384,7 @@ jobs:
         shell: bash
         env:
           SHARDS: ${{ inputs.shards }}
+          BF_CMD: ${{ inputs.cmd }}
           INDEX: ${{ inputs.index }}
           FLEET_MACHINE: gha-${{ inputs.runner }}
         run: |
@@ -354,6 +401,12 @@ jobs:
           git config --global init.defaultBranch main
           mkdir -p "$RUNNER_TEMP/fleet-tmp"
           export TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"
+          if [ -n "$BF_CMD" ]; then
+            start=$(date +%s); rc=0
+            bash -euo pipefail -c "$BF_CMD" || rc=$?
+            echo "== farm-test cmd_seconds=$(( $(date +%s) - start )) exit=$rc"
+            exit "$rc"
+          fi
           bun scripts/test-fleet/shard.mjs run --from fleet-out --shards "$SHARDS" --index "$INDEX" --out fleet-results
 
       - name: Upload shard results
