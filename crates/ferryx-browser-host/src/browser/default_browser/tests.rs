@@ -267,3 +267,99 @@ fn status_serializes_for_the_settings_row() {
         serde_json::json!({ "outcome": "openedSystemSettings" })
     );
 }
+
+#[test]
+fn mailto_urls_are_classified_and_bounded_to_64_kib() {
+    let url = "mailto:alice@example.com?subject=Hello&body=World&attach=/etc/passwd";
+    assert_eq!(classify_inbound_url(url).as_deref(), Some(url));
+    // A cold start and a second instance both receive the link as the only argument.
+    assert_eq!(inbound_url_from_args(&["ferryx", url]).as_deref(), Some(url));
+
+    let prefix = "mailto:a@example.com?body=";
+    let largest = format!("{prefix}{}", "a".repeat(MAILTO_MAX_BYTES - prefix.len()));
+    assert!(classify_inbound_url(&largest).is_some());
+    assert_eq!(classify_inbound_url(&format!("{largest}a")), None);
+    assert_eq!(classify_inbound_url("file:///etc/passwd"), None);
+}
+
+#[test]
+fn mailto_registration_artifacts_cover_all_three_desktops() {
+    let plist = include_str!("../../../../../src-tauri/Info.plist");
+    assert!(plist.contains("<string>mailto</string>"));
+    assert!(plist.contains("<string>http</string>"));
+    assert!(plist.contains("<string>https</string>"));
+
+    let appx = include_str!("../../../../../src-tauri/windows/msix/AppxManifest.xml");
+    assert!(appx.contains(r#"<uap3:Protocol Name="mailto" Parameters='"%1"'>"#));
+
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../src-tauri/tauri.conf.json")).expect("tauri.conf.json");
+    let bundle = &config["bundle"];
+    assert_eq!(
+        bundle["windows"]["nsis"]["installerHooks"],
+        "windows/installer/mail-hooks.nsh"
+    );
+    assert_eq!(
+        bundle["windows"]["wix"]["fragmentPaths"][0],
+        "windows/installer/mail.wxs"
+    );
+    assert_eq!(
+        bundle["windows"]["wix"]["componentRefs"][0],
+        "FerryxMailRegistration"
+    );
+    for format in ["deb", "rpm"] {
+        assert_eq!(
+            bundle["linux"][format]["desktopTemplate"],
+            "packaging/linux/ferryx.desktop"
+        );
+    }
+
+    let installers = [
+        include_str!("../../../../../src-tauri/windows/installer/mail-hooks.nsh"),
+        include_str!("../../../../../src-tauri/windows/installer/mail.wxs"),
+    ];
+    for value in windows_mail_registry_values("ferryx.exe") {
+        for installer in installers {
+            assert!(installer.contains(&value.key), "missing {}", value.key);
+        }
+    }
+
+    let package_entry = include_str!("../../../../../src-tauri/packaging/linux/ferryx.desktop");
+    assert!(package_entry.contains("Exec={{exec}} %u"));
+    assert!(package_entry.contains("MimeType=x-scheme-handler/mailto;"));
+    let user_entry = linux_mail_desktop_entry("/opt/My Apps/ferryx");
+    assert!(user_entry.contains("Exec=\"/opt/My Apps/ferryx\" %u"));
+    assert!(user_entry.contains("MimeType=x-scheme-handler/mailto;"));
+}
+
+#[test]
+fn mail_default_status_recognizes_every_ferryx_registration() {
+    for own in ["ferryx-mail.desktop\n", "Ferryx.desktop\n"] {
+        assert_eq!(linux_mail_status_from_xdg(own), DefaultBrowserStatus::Default);
+    }
+    assert_eq!(
+        linux_mail_status_from_xdg(""),
+        DefaultBrowserStatus::NotDefault { current: None }
+    );
+    assert_eq!(
+        windows_mail_status_from_choice(Some("Ferryx.mailto"), None),
+        DefaultBrowserStatus::Default
+    );
+    assert_eq!(
+        windows_mail_status_from_choice(
+            Some("AppXabc"),
+            Some("AppUserModelID REG_SZ ProjectMaho.Ferryx_x1!Ferryx")
+        ),
+        DefaultBrowserStatus::Default
+    );
+    assert_eq!(
+        windows_mail_status_from_choice(Some("AppXabc"), None),
+        DefaultBrowserStatus::NotDefault { current: None }
+    );
+    assert!(windows_is_packaged_exe(
+        r"C:\Program Files\WindowsApps\ProjectMaho.Ferryx_1\ferryx.exe"
+    ));
+    assert!(!windows_is_packaged_exe(
+        r"C:\Users\a\AppData\Local\Ferryx\ferryx.exe"
+    ));
+}

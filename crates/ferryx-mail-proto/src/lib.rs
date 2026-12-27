@@ -17,6 +17,10 @@ pub enum MailEvent {
     },
     #[serde(rename_all = "camelCase")]
     AuthRefreshSucceeded { account_id: String },
+    /// A browser sign-in ended without signing in: refused, failed, timed out or cancelled.
+    /// `state` is the one `beginOAuth` returned.
+    #[serde(rename_all = "camelCase")]
+    AuthSignInFailed { state: String },
     /// A message newly arrived in an inbox (not a backfilled one). `cursor` orders arrivals
     /// within the account; `epoch` is the folder's UIDVALIDITY generation.
     #[serde(rename_all = "camelCase")]

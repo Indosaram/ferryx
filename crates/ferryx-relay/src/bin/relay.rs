@@ -583,6 +583,15 @@ fn resolve_server_admin_auth(
     AdminAuth::from_plaintext_token(&read_token_file("admin", &path)?)
 }
 
+/// Where mail signals go; `None` without APNs or FCM credentials.
+fn mail_phones(
+    signals: &Option<ferryx_relay::mail_push::MailSignals>,
+) -> Option<Arc<dyn ferryx_relay::mail_watch::Phones>> {
+    signals
+        .clone()
+        .map(|signals| Arc::new(signals) as Arc<dyn ferryx_relay::mail_watch::Phones>)
+}
+
 /// The admin API of this process: `route assign` asks the relay's live control channels, and
 /// `node list` and the metrics show what it and its nodes serve.
 fn relay_admin_state(
@@ -843,6 +852,8 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             .with_deployment_mode(config.deployment_mode)
             .with_proxy_headers(proxy_headers),
     );
+    // Installs the registry's push sender; it stays unavailable without APNs or FCM credentials.
+    let mail_signals = ferryx_relay::mail_push::install_from_env(&account_state);
     let standby = account_state.is_read_only();
     let admin_auth = match resolve_server_admin_auth(config, &data_dir, standby) {
         Ok(auth) => auth,
@@ -859,12 +870,27 @@ fn control_router(config: &RelayConfig) -> axum::Router {
             .ok()
             .map(|k| base64::engine::general_purpose::STANDARD.encode(k.verifying_key().as_bytes()))
     });
+    let mail_watch = ferryx_relay::mail_watch::MailWatch::from_env(
+        account_state.clone(),
+        mail_signals.clone(),
+    );
     let router = relay_router_with_account(
         state.clone(),
         account_public_key,
         Some(account_state.clone()),
     )
-    .merge(admin_router(admin_state));
+    .merge(admin_router(admin_state))
+    .merge(ferryx_relay::mail_watch::router(mail_watch.clone()))
+    .merge(ferryx_relay::mail_webhooks::router(
+        account_state.clone(),
+        mail_signals.clone(),
+    ))
+    .merge(ferryx_relay::mail_hosts::router(
+        ferryx_relay::mail_hosts::MailHosts {
+            account: account_state.clone(),
+            phones: mail_phones(&mail_signals),
+        },
+    ));
 
     // A warm standby's account store is a read-only replica; the write-side sweepers start
     // after a promotion, which removes the marker and restarts the unit.
@@ -874,6 +900,18 @@ fn control_router(config: &RelayConfig) -> axum::Router {
         );
     }
     if !standby {
+        // Detached like the session reaper: it lives as long as the process.
+        let _mail_alert_sweeper =
+            ferryx_account::mail_alerts::spawn_expiry_sweeper(account_state.data_dir.clone());
+        let _mail_watch_monitor = mail_watch.spawn_heartbeat_monitor();
+        let _mail_schedule = mail_phones(&mail_signals).map(|phones| {
+            ferryx_relay::mail_schedule::MailSchedule::new(
+                account_state.clone(),
+                phones,
+                ferryx_account::store::now_secs(),
+            )
+            .spawn()
+        });
         let _node_recovery = spawn_node_recovery(state.clone(), data_dir);
         // Self-host needs it too, for revoked machines and signed-out logins. The task is detached
         // on purpose: it must outlive this scope for the whole process, like the session reaper

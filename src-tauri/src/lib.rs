@@ -3188,6 +3188,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::default_browser::cmd_default_browser_status,
         crate::ipc::default_browser::cmd_default_browser_make_default,
         crate::ipc::default_browser::cmd_default_browser_take_inbound_urls,
+        crate::ipc::default_browser::cmd_default_mail_status,
+        crate::ipc::default_browser::cmd_default_mail_make_default,
         crate::ipc::default_browser::cmd_browser_detect_sign_in_block,
         crate::ipc::default_browser::cmd_browser_sign_in_handoff_plan,
         crate::ipc::default_browser::cmd_browser_sign_in_auth_session,

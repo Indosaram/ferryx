@@ -3,6 +3,7 @@ import { copyFileSync, cpSync, existsSync, readdirSync, readFileSync, writeFileS
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
+  patchBackgroundTasksFramework,
   patchCarPlayEntitlements,
   patchCarPlayFrameworks,
   patchCarPlayInfoPlist,
@@ -12,6 +13,8 @@ import {
   patchInfoPlist,
   patchLaunchScreen,
   patchLocalNetworkingInfoPlist,
+  patchMailFilteringEntitlements,
+  patchMailFilteringInfoPlist,
   patchProjectYml,
 } from "./ios-patches.mjs";
 
@@ -39,6 +42,8 @@ const identity = process.env.APPLE_CODE_SIGN_IDENTITY || undefined;
 // fail, so every CarPlay transform is opt-in. A default init leaves a project Apple has not
 // approved untouched, and FERRYX_CARPLAY=1 is the one switch that turns the surface on.
 const carplay = process.env.FERRYX_CARPLAY === "1";
+// Notification filtering is another managed capability; it lets a Gmail non-arrival show nothing.
+const mailFiltering = process.env.FERRYX_MAIL_FILTERING === "1";
 
 if (!team) console.warn("WARNING: APPLE_DEVELOPMENT_TEAM is unset; set it (or pick a team in Xcode) before archiving.");
 // `ios init` only generates the Xcode project (XcodeGen); it does not compile the app.
@@ -56,6 +61,7 @@ const yml = readFileSync(path.join(apple, "project.yml"), "utf8");
 // forever (xcodebuild then refuses with "requires a development team").
 const needsYmlPatch =
   !yml.includes("PrivacyInfo.xcprivacy") ||
+  !yml.includes("path: MailStrings") ||
   !yml.includes('TARGETED_DEVICE_FAMILY: "1,2"') ||
   (team !== undefined && !yml.includes(`DEVELOPMENT_TEAM: ${team}`));
 if (needsYmlPatch) patch("project.yml", s => patchProjectYml(s, team, profileName, identity));
@@ -68,9 +74,12 @@ if (carplay) {
   cpSync(path.join(mobile, "ios-templates/CarPlay"), path.join(apple, "CarPlay"), { recursive: true });
   patch("project.yml", s => patchCarPlayFrameworks(patchCarPlayProjectYml(s)));
 }
+patch("project.yml", patchBackgroundTasksFramework);
 patch("LaunchScreen.storyboard", patchLaunchScreen);
 // The entitlements file is part of the generated target, so push APNs capability must be
 // re-applied here or a regenerated project would ship without it.
+// The app's localized names for alerts it posts itself (`mail/arrivals_ios.rs`).
+cpSync(path.join(mobile, "ios-templates/MailStrings"), path.join(apple, "MailStrings"), { recursive: true });
 const entitlements = path.join(apple, "ferryx-mobile_iOS/ferryx-mobile_iOS.entitlements");
 copyFileSync(path.join(mobile, "ios-templates/PrivacyInfo.xcprivacy"), path.join(apple, "PrivacyInfo.xcprivacy"));
 // Committed, alpha-free AppIcon set from `bun scripts/icons.mjs`.
@@ -89,4 +98,9 @@ patch(path.join(plistDir, "Info.plist"), patchInfoPlist);
 const localNetworking = readFileSync(path.join(mobile, "ios-templates/Info-local-networking.plist"), "utf8");
 patch(path.join(plistDir, "Info.plist"), s => patchLocalNetworkingInfoPlist(s, localNetworking));
 if (carplay) patch(path.join(plistDir, "Info.plist"), patchCarPlayInfoPlist);
+// After xcodegen, which emits both files.
+if (mailFiltering) {
+  patch("extensions/notify/FerryxNotify.entitlements", patchMailFilteringEntitlements);
+  patch("extensions/notify/Info.plist", patchMailFilteringInfoPlist);
+}
 console.log(`ios project patched: universal (iPhone+iPad), privacy manifest, export compliance, loopback-only local networking, dark launch screen, team ${team ?? "<unset>"}${carplay ? ", CarPlay voice surface" : ""}.`);

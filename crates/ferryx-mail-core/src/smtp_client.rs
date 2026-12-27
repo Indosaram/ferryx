@@ -174,7 +174,140 @@ pub fn test_connection(
 
     transport
         .test_connection()
-        .map_err(|e| AppError::Network(e.to_string()))
+        .map_err(|e| crate::tls::network_error(&e))
+}
+
+/// Connect, secure the session and, for a pinned loopback server, compare its certificate
+/// before any credential is sent.
+fn open_session(
+    smtp_host: &str,
+    smtp_port: u16,
+    encryption: &Encryption,
+    pin: Option<&str>,
+) -> Result<SmtpSession, AppError> {
+    if matches!(encryption, Encryption::None) {
+        return Err(AppError::Validation(
+            "Plaintext SMTP (no encryption) is not allowed. Use TLS or STARTTLS.".into(),
+        ));
+    }
+    // A pinned certificate is self-signed, so lettre's chain and name checks are replaced
+    // by the fingerprint comparison below. It still verifies the handshake signature.
+    let loopback = match pin {
+        Some(_) => Some(crate::tls::loopback_addresses(smtp_host, smtp_port)?),
+        None => None,
+    };
+    let server_name = smtp_host.trim_start_matches('[').trim_end_matches(']');
+    let tls = TlsParameters::builder(server_name.to_string())
+        .dangerous_accept_invalid_certs(pin.is_some())
+        .dangerous_accept_invalid_hostnames(pin.is_some())
+        .build()
+        .map_err(|error| AppError::Network(error.to_string()))?;
+    let hello = ClientId::default();
+    let timeout = Some(Duration::from_secs(10));
+    let wrapper = match encryption {
+        Encryption::Tls => Some(&tls),
+        Encryption::StartTls | Encryption::None => None,
+    };
+    let connection = match &loopback {
+        Some(addresses) => {
+            SmtpConnection::connect(addresses.as_slice(), timeout, &hello, wrapper, None)
+        }
+        None => SmtpConnection::connect((smtp_host, smtp_port), timeout, &hello, wrapper, None),
+    }
+    .map_err(smtp_presend_error)?;
+    let mut session = SmtpSession(connection);
+    if matches!(encryption, Encryption::StartTls) {
+        session
+            .0
+            .starttls(&tls, &hello)
+            .map_err(smtp_presend_error)?;
+    }
+    if let Some(pin) = pin {
+        let certificate = session.0.peer_certificate().map_err(smtp_presend_error)?;
+        crate::tls::check_pin(&certificate, pin)?;
+    }
+    Ok(session)
+}
+
+fn authenticate(
+    session: &mut SmtpSession,
+    username: &str,
+    secret: &str,
+    use_xoauth2: bool,
+) -> Result<(), AppError> {
+    let mechanisms = if use_xoauth2 {
+        &[Mechanism::Xoauth2][..]
+    } else {
+        &[Mechanism::Plain, Mechanism::Login][..]
+    };
+    session
+        .0
+        .auth(mechanisms, &Credentials::new(username.into(), secret.into()))
+        .map(|_| ())
+        .map_err(|error| {
+            if error.is_transient() {
+                AppError::Network(error.to_string())
+            } else {
+                AppError::Auth(error.to_string())
+            }
+        })
+}
+
+/// [`test_connection`] for an account with a pinned certificate.
+pub fn test_connection_pinned(
+    smtp_host: &str,
+    smtp_port: u16,
+    encryption: &Encryption,
+    username: &str,
+    password: &str,
+    pin: Option<&str>,
+) -> Result<bool, AppError> {
+    let mut session = open_session(smtp_host, smtp_port, encryption, pin)?;
+    authenticate(&mut session, username, password, false)?;
+    Ok(true)
+}
+
+/// The fingerprint of the certificate a loopback SMTP server presents, read without
+/// sending any credential.
+pub fn peer_certificate_sha256(
+    smtp_host: &str,
+    smtp_port: u16,
+    encryption: &Encryption,
+) -> Result<String, AppError> {
+    let addresses = crate::tls::loopback_addresses(smtp_host, smtp_port)?;
+    let server_name = smtp_host.trim_start_matches('[').trim_end_matches(']');
+    let tls = TlsParameters::builder(server_name.to_string())
+        .dangerous_accept_invalid_certs(true)
+        .dangerous_accept_invalid_hostnames(true)
+        .build()
+        .map_err(|error| AppError::Network(error.to_string()))?;
+    let hello = ClientId::default();
+    let wrapper = match encryption {
+        Encryption::Tls => Some(&tls),
+        Encryption::StartTls => None,
+        Encryption::None => {
+            return Err(AppError::Validation(
+                "Plaintext SMTP (no encryption) is not allowed. Use TLS or STARTTLS.".into(),
+            ))
+        }
+    };
+    let connection = SmtpConnection::connect(
+        addresses.as_slice(),
+        Some(Duration::from_secs(10)),
+        &hello,
+        wrapper,
+        None,
+    )
+    .map_err(smtp_presend_error)?;
+    let mut session = SmtpSession(connection);
+    if matches!(encryption, Encryption::StartTls) {
+        session
+            .0
+            .starttls(&tls, &hello)
+            .map_err(smtp_presend_error)?;
+    }
+    let certificate = session.0.peer_certificate().map_err(smtp_presend_error)?;
+    Ok(crate::tls::certificate_fingerprint(&certificate))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -217,21 +350,50 @@ pub fn send_email(
         read_receipt_to,
         attachments,
         calendar_alternative,
+        None,
     )
     .map(|_| ())
 }
 
-/// [`send_email`], returning the exact RFC 5322 bytes the server accepted (no
-/// `Bcc` header) so the caller can APPEND the same message to the Sent folder
-/// of providers that do not file sent mail themselves.
-#[allow(clippy::too_many_arguments)]
-pub fn send_email_returning_message(
+/// The RFC 5322 bytes of `message` for an API that takes the whole message as its
+/// envelope (Microsoft Graph), so `Bcc` is kept.
+pub fn format_for_submission(
+    message: &crate::mailbox::OutgoingMessage<'_>,
+) -> Result<Vec<u8>, AppError> {
+    let built = compose_message(
+        message.from,
+        message.to,
+        message.cc,
+        message.bcc,
+        message.subject,
+        message.body_text,
+        message.body_html,
+        message.in_reply_to,
+        message.references,
+        message.read_receipt_to,
+        message.attachments,
+        message.calendar_alternative,
+        true,
+    )?;
+    Ok(built.formatted())
+}
+
+/// Signs in to the SMTP server without sending anything.
+pub fn probe_auth(
     smtp_host: &str,
     smtp_port: u16,
     encryption: &Encryption,
     username: &str,
-    password: &str,
+    secret: &str,
     use_xoauth2: bool,
+    pin: Option<&str>,
+) -> Result<(), AppError> {
+    let mut session = open_session(smtp_host, smtp_port, encryption, pin)?;
+    authenticate(&mut session, username, secret, use_xoauth2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_message(
     from: &str,
     to: &[String],
     cc: &[String],
@@ -244,12 +406,16 @@ pub fn send_email_returning_message(
     read_receipt_to: Option<&str>,
     attachments: &[ComposeAttachment],
     calendar_alternative: Option<&CalendarAlternativePart>,
-) -> Result<Vec<u8>, AppError> {
+    keep_bcc: bool,
+) -> Result<Message, AppError> {
     let from_mailbox: Mailbox = from
         .parse()
         .map_err(|e: lettre::address::AddressError| AppError::Validation(e.to_string()))?;
 
     let mut builder = Message::builder().from(from_mailbox).subject(subject);
+    if keep_bcc {
+        builder = builder.keep_bcc();
+    }
 
     for addr in to {
         let mailbox: Mailbox = addr
@@ -284,59 +450,59 @@ pub fn send_email_returning_message(
         builder = builder.header(DispositionNotificationTo(receipt_addr.to_string()));
     }
 
-    let message = build_mime_message(
+    build_mime_message(
         builder,
         body_text,
         body_html,
         &[],
         attachments,
         calendar_alternative,
+    )
+}
+
+/// [`send_email`], returning the exact RFC 5322 bytes the server accepted (no
+/// `Bcc` header) so the caller can APPEND the same message to the Sent folder
+/// of providers that do not file sent mail themselves.
+#[allow(clippy::too_many_arguments)]
+pub fn send_email_returning_message(
+    smtp_host: &str,
+    smtp_port: u16,
+    encryption: &Encryption,
+    username: &str,
+    password: &str,
+    use_xoauth2: bool,
+    from: &str,
+    to: &[String],
+    cc: &[String],
+    bcc: &[String],
+    subject: &str,
+    body_text: Option<&str>,
+    body_html: Option<&str>,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    read_receipt_to: Option<&str>,
+    attachments: &[ComposeAttachment],
+    calendar_alternative: Option<&CalendarAlternativePart>,
+    pin: Option<&str>,
+) -> Result<Vec<u8>, AppError> {
+    let message = compose_message(
+        from,
+        to,
+        cc,
+        bcc,
+        subject,
+        body_text,
+        body_html,
+        in_reply_to,
+        references,
+        read_receipt_to,
+        attachments,
+        calendar_alternative,
+        false,
     )?;
 
-    if matches!(encryption, Encryption::None) {
-        return Err(AppError::Validation(
-            "Plaintext SMTP (no encryption) is not allowed. Use TLS or STARTTLS.".into(),
-        ));
-    }
-    let tls = TlsParameters::new(smtp_host.to_string())
-        .map_err(|error| AppError::Network(error.to_string()))?;
-    let hello = ClientId::default();
-    let connection = SmtpConnection::connect(
-        (smtp_host, smtp_port),
-        Some(Duration::from_secs(10)),
-        &hello,
-        match encryption {
-            Encryption::Tls => Some(&tls),
-            Encryption::StartTls | Encryption::None => None,
-        },
-        None,
-    )
-    .map_err(smtp_presend_error)?;
-    let mut connection = SmtpSession(connection);
-    if matches!(encryption, Encryption::StartTls) {
-        connection
-            .0
-            .starttls(&tls, &hello)
-            .map_err(smtp_presend_error)?;
-    }
-    let mechanisms = if use_xoauth2 {
-        &[Mechanism::Xoauth2][..]
-    } else {
-        &[Mechanism::Plain, Mechanism::Login][..]
-    };
-    connection
-        .0
-        .auth(
-            mechanisms,
-            &Credentials::new(username.into(), password.into()),
-        )
-        .map_err(|error| {
-            if error.is_transient() {
-                AppError::Network(error.to_string())
-            } else {
-                AppError::Auth(error.to_string())
-            }
-        })?;
+    let mut connection = open_session(smtp_host, smtp_port, encryption, pin)?;
+    authenticate(&mut connection, username, password, use_xoauth2)?;
     let formatted = message.formatted();
     connection
         .0
@@ -359,7 +525,7 @@ fn smtp_presend_error(error: lettre::transport::smtp::Error) -> AppError {
     if error.is_permanent() || error.is_client() {
         AppError::Validation(error.to_string())
     } else {
-        AppError::Network(error.to_string())
+        crate::tls::network_error(&error)
     }
 }
 

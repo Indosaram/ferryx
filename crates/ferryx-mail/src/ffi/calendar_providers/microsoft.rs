@@ -195,7 +195,8 @@ async fn get_graph_client_and_token(
     .await
     .map_err(|e| MailFfiError::Internal(format!("ms graph token join: {e}")))??;
 
-    let client = reqwest::Client::builder()
+    let client = ferryx_mail_core::tls::http_client_builder()
+        .map_err(MailFfiError::Core)?
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {

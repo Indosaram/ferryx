@@ -113,12 +113,16 @@ fn isolated(name: &str) -> bool {
     true
 }
 
-fn smtp_case(name: &str, response: Option<&'static [u8]>, expected: &str) {
+/// `confirm`: the row is a phone's, delivered by the explicit send instead of a tick.
+fn smtp_case(name: &str, response: Option<&'static [u8]>, expected: &str, confirm: bool) {
     if isolated(name) {
         return;
     }
     let f = Fixture::new();
     f.seed("due", "2026-09-05T13:00:00+02:00");
+    if confirm {
+        set_confirm(&f, "due");
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let conn = f.ctx().pool.get().unwrap();
     conn.execute("UPDATE accounts SET smtp_host='localhost',smtp_port=?1,smtp_encryption='Tls' WHERE id='acc1'", [listener.local_addr().unwrap().port()]).unwrap();
@@ -225,12 +229,14 @@ fn smtp_case(name: &str, response: Option<&'static [u8]>, expected: &str) {
         .unwrap()
     });
     let transcript = rt.block_on(async {
-        let delivery = crate::ffi::organize_api::run_scheduler_once(
-            f.ctx(),
-            chrono::DateTime::parse_from_rfc3339(NOW)
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        );
+        let delivery = async {
+            if confirm {
+                assert!(send_confirmed(f.ctx(), "due").await?);
+                Ok::<(), crate::error::MailFfiError>(())
+            } else {
+                crate::ffi::organize_api::run_scheduler_once(f.ctx(), clock()).await
+            }
+        };
         let check = async {
             tokio::time::timeout(Duration::from_secs(15), reached_data)
                 .await
@@ -240,6 +246,16 @@ fn smtp_case(name: &str, response: Option<&'static [u8]>, expected: &str) {
             assert!(
                 claim(&f.ctx().pool.get().unwrap(), NOW).unwrap().is_none(),
                 "live attempt cannot be claimed again"
+            );
+            assert!(
+                claim_confirmed(&f.ctx().pool.get().unwrap(), "due")
+                    .unwrap()
+                    .is_none(),
+                "a second tap cannot claim it either"
+            );
+            assert!(
+                futures::FutureExt::now_or_never(crate::sync::flushes_settled()).is_none(),
+                "a suspending host waits for a scheduled delivery"
             );
             release.send(()).unwrap();
         };
@@ -255,6 +271,7 @@ fn smtp_case(name: &str, response: Option<&'static [u8]>, expected: &str) {
     assert_eq!(state.1, 1);
     assert_eq!(state.2.is_some(), expected != "sent");
     f.tick();
+    assert!(!rt.block_on(send_confirmed(f.ctx(), "due")).unwrap());
     assert_eq!(f.state("due"), state);
     let mut recipients = transcript.0;
     recipients.sort();
@@ -288,11 +305,12 @@ fn scheduler_accepted_complete() {
         "scheduler_accepted_complete",
         Some(b"250 Accepted\r\n"),
         "sent",
+        false,
     );
 }
 #[test]
 fn scheduler_uncertain_no_retry() {
-    smtp_case("scheduler_uncertain_no_retry", None, "uncertain");
+    smtp_case("scheduler_uncertain_no_retry", None, "uncertain", false);
 }
 #[test]
 fn scheduler_failure_retained() {
@@ -300,6 +318,7 @@ fn scheduler_failure_retained() {
         "scheduler_failure_retained",
         Some(b"554 Rejected\r\n"),
         "failed",
+        false,
     );
 }
 
@@ -735,4 +754,104 @@ fn undo_send_schedule_is_short_and_cancellable() {
         "a moment-late undo send is due now: {late_but_close:?}"
     );
     assert!(too_old.is_err());
+}
+
+fn set_confirm(f: &Fixture, id: &str) {
+    f.ctx()
+        .pool
+        .get()
+        .unwrap()
+        .execute("UPDATE send_later SET mode='confirm' WHERE id=?1", [id])
+        .unwrap();
+}
+
+fn due_time(f: &Fixture, id: &str) -> String {
+    f.ctx()
+        .pool
+        .get()
+        .unwrap()
+        .query_row("SELECT scheduled_at FROM send_later WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn confirmed_row_is_sent_once_by_the_explicit_send() {
+    smtp_case(
+        "confirmed_row_is_sent_once_by_the_explicit_send",
+        Some(b"250 Accepted\r\n"),
+        "sent",
+        true,
+    );
+}
+
+#[test]
+fn confirmed_row_that_lost_the_connection_after_data_stays_uncertain() {
+    smtp_case(
+        "confirmed_row_that_lost_the_connection_after_data_stays_uncertain",
+        None,
+        "uncertain",
+        true,
+    );
+}
+
+/// The claim is the one query of the foreground start, the tick and every wake timer.
+#[test]
+fn an_overdue_confirm_row_is_never_claimed_by_the_scheduler() {
+    let f = Fixture::new();
+    f.seed("ask", "2026-09-05T11:00:00Z");
+    set_confirm(&f, "ask");
+    f.tick();
+    assert_eq!(f.state("ask"), ("pending".into(), 0, None));
+    // Another message's undo timer runs the same claim: it takes only its own kind.
+    f.seed("undo", NOW);
+    let conn = f.ctx().pool.get().unwrap();
+    assert_eq!(claim(&conn, NOW).unwrap().as_deref(), Some("undo"));
+    assert_eq!(claim(&conn, NOW).unwrap(), None);
+    assert_eq!(claim_confirmed(&conn, "undo").unwrap(), None);
+}
+
+#[test]
+fn a_failed_explicit_send_keeps_the_due_time_so_the_user_is_asked_again() {
+    let f = Fixture::new();
+    f.seed("ask", "2026-09-05T11:00:00Z");
+    set_confirm(&f, "ask");
+    let conn = f.ctx().pool.get().unwrap();
+    assert!(claim_confirmed(&conn, "ask").unwrap().is_some());
+    record(&conn, "ask", &Outcome::Retry("offline".into()), clock()).unwrap();
+    drop(conn);
+    assert_eq!(f.state("ask"), ("pending".into(), 1, Some("offline".into())));
+    assert_eq!(due_time(&f, "ask"), "2026-09-05T11:00:00Z");
+}
+
+#[test]
+fn reschedule_and_cancel_only_touch_a_row_that_has_not_been_claimed() {
+    use crate::ffi::organize_api::{cancel_scheduled_send, reschedule_scheduled_send};
+    let f = Fixture::new();
+    f.seed("ask", "2026-09-05T11:00:00Z");
+    set_confirm(&f, "ask");
+    let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let conn = f.ctx().pool.get().unwrap();
+    assert!(reschedule_scheduled_send(&conn, "ask", &later).unwrap().changed);
+    assert!(reschedule_scheduled_send(&conn, "ask", "2001-01-01T00:00:00Z").is_err());
+    assert!(cancel_scheduled_send(&conn, "ask").unwrap().changed);
+    assert!(!reschedule_scheduled_send(&conn, "ask", &later).unwrap().changed);
+    assert_eq!(claim_confirmed(&conn, "ask").unwrap(), None);
+    drop(conn);
+    assert_eq!(due_time(&f, "ask"), later);
+}
+
+#[test]
+fn a_request_without_a_mode_is_sent_by_the_scheduler() {
+    use crate::ffi::organize_api::{SendLaterRequest, SendMode};
+    let request = |extra: &str| {
+        serde_json::from_str::<SendLaterRequest>(&format!(
+            r#"{{"account_id":"a","to":[],"subject":"s","scheduled_at":"x"{extra}}}"#
+        ))
+        .unwrap()
+        .mode
+    };
+    assert_eq!(request(""), SendMode::Auto);
+    assert_eq!(request(r#","mode":"confirm""#), SendMode::Confirm);
 }

@@ -1166,7 +1166,15 @@ export async function makeDefaultBrowser(): Promise<MakeDefaultBrowserOutcome> {
   return invoke<MakeDefaultBrowserOutcome>("cmd_default_browser_make_default");
 }
 
-/** Emitted (empty payload) when the OS handed Ferryx http(s) URLs; drain them with takeInboundUrls. */
+export async function getDefaultMailStatus(): Promise<DefaultBrowserStatus> {
+  return invoke<DefaultBrowserStatus>("cmd_default_mail_status");
+}
+
+export async function makeDefaultMail(): Promise<MakeDefaultBrowserOutcome> {
+  return invoke<MakeDefaultBrowserOutcome>("cmd_default_mail_make_default");
+}
+
+/** Emitted (empty payload) when the OS handed Ferryx http(s) or mailto: URLs; drain them with takeInboundUrls. */
 export const INBOUND_URL_EVENT = "ferryx:inbound-url";
 
 export async function takeInboundUrls(): Promise<string[]> {

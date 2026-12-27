@@ -4,6 +4,10 @@
 //! credential refresh, the IMAP connect and the mutation itself run with no
 //! lease held (B6).
 //!
+//! An intent queued by a mail rule may already have been carried out by the
+//! same rule on another device, so its server item is re-read first; an item
+//! that moved or is gone completes the intent without touching the server.
+//!
 //! A queued intent ends one of four ways (B5):
 //! - delivered: acknowledged and removed;
 //! - unreachable (no connection, credentials refused): left untouched and not
@@ -19,13 +23,14 @@
 //! reported through the backend event callback as
 //! `emit_event("mutationFailed", account_id, <op>, {"emailIds":[..],"error":".."})`
 //! (contract C1).
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::account::{connect_imap_with_retry_pooled, resolve_account_auth_pooled, safe_logout};
+use crate::account::{connect_mailbox_with_retry_pooled, resolve_account_auth_pooled, safe_logout};
 use crate::error::{MailFfiError, Result};
+use crate::ffi::organize_api::{complete_rule_execution, RuleOrigin};
 use ferryx_mail_core::db::SqlitePool;
 use ferryx_mail_core::error::AppError;
-use ferryx_mail_core::imap_client::ImapClient;
+use ferryx_mail_core::mailbox::{MailboxBackend, MessageFlag, MessageRef};
 use ferryx_mail_core::services::offline_queue::{self, MutationFailure, PendingMutation};
 
 /// How many intents one flush delivers per account.
@@ -72,18 +77,18 @@ pub(super) fn deliver(
 
 #[derive(Clone, PartialEq, Eq)]
 enum BulkOp {
-    SetFlag(&'static str),
-    RemoveFlag(&'static str),
+    SetFlag(MessageFlag),
+    RemoveFlag(MessageFlag),
     Move(String),
     Delete,
 }
 
 fn bulk_op_for(mutation: &PendingMutation) -> Option<BulkOp> {
     match mutation.mutation_type.as_str() {
-        "mark_read" => Some(BulkOp::SetFlag("\\Seen")),
-        "mark_unread" => Some(BulkOp::RemoveFlag("\\Seen")),
-        "star" => Some(BulkOp::SetFlag("\\Flagged")),
-        "unstar" => Some(BulkOp::RemoveFlag("\\Flagged")),
+        "mark_read" => Some(BulkOp::SetFlag(MessageFlag::Seen)),
+        "mark_unread" => Some(BulkOp::RemoveFlag(MessageFlag::Seen)),
+        "star" => Some(BulkOp::SetFlag(MessageFlag::Flagged)),
+        "unstar" => Some(BulkOp::RemoveFlag(MessageFlag::Flagged)),
         "move" => mutation.target_folder.clone().map(BulkOp::Move),
         "delete" | "permanent_delete" => Some(BulkOp::Delete),
         _ => None,
@@ -105,21 +110,22 @@ fn effective_uid(
 }
 
 fn execute_single_item(
-    client: &mut ImapClient,
+    mailbox: &mut dyn MailboxBackend,
     folder: &str,
     item: &PreparedMutation<'_>,
-    uid: u32,
+    message: MessageRef,
     exec_results: &mut Vec<(usize, std::result::Result<Option<AdoptedUid>, Failure>)>,
     pending_move_adoptions: &mut BTreeMap<String, Vec<(usize, String)>>,
 ) -> std::result::Result<(), MailFfiError> {
-    let imap_result = match item.mutation.mutation_type.as_str() {
-        "mark_read" => client.set_flags(folder, uid, "\\Seen"),
-        "mark_unread" => client.remove_flags(folder, uid, "\\Seen"),
-        "star" => client.set_flags(folder, uid, "\\Flagged"),
-        "unstar" => client.remove_flags(folder, uid, "\\Flagged"),
-        "delete" | "permanent_delete" => client.delete_email(folder, uid),
+    let one = std::slice::from_ref(&message);
+    let result = match item.mutation.mutation_type.as_str() {
+        "mark_read" => mailbox.set_flag(folder, one, MessageFlag::Seen, true),
+        "mark_unread" => mailbox.set_flag(folder, one, MessageFlag::Seen, false),
+        "star" => mailbox.set_flag(folder, one, MessageFlag::Flagged, true),
+        "unstar" => mailbox.set_flag(folder, one, MessageFlag::Flagged, false),
+        "delete" | "permanent_delete" => mailbox.delete_messages(folder, one),
         "move" => match item.mutation.target_folder.as_deref() {
-            Some(target) => match client.move_email(folder, uid, target) {
+            Some(target) => match mailbox.move_messages(folder, one, target) {
                 Ok(()) => {
                     let slot = exec_results.len();
                     if let Some(message_id) = item.message_id.clone() {
@@ -150,13 +156,13 @@ fn execute_single_item(
         }
     };
 
-    match imap_result {
+    match result {
         Ok(()) => {
             exec_results.push((item.index, Ok(None)));
             Ok(())
         }
         Err(err) => {
-            if client.is_connection_broken() {
+            if mailbox.is_connection_broken() {
                 Err(err.into())
             } else {
                 exec_results.push((item.index, Err(classify(err))));
@@ -167,23 +173,26 @@ fn execute_single_item(
 }
 
 fn flush_target_adoptions(
-    client: &mut ImapClient,
+    mailbox: &mut dyn MailboxBackend,
     target: &str,
     lookups: Vec<(usize, String)>,
     exec_results: &mut [(usize, std::result::Result<Option<AdoptedUid>, Failure>)],
     adopted_uids: &mut HashMap<(String, String), u32>,
 ) -> std::result::Result<(), MailFfiError> {
     for (slot, message_id) in lookups {
-        match client.find_uid_by_message_id(target, &message_id) {
+        match mailbox.find_by_message_id(target, &message_id) {
             Ok(Some(moved)) => {
-                adopted_uids.insert((target.to_string(), message_id.clone()), moved);
+                // Without a number yet, follow-ups look the message up again.
+                if moved.uid != 0 {
+                    adopted_uids.insert((target.to_string(), message_id.clone()), moved.uid);
+                }
                 if let Ok(adopted) = &mut exec_results[slot].1 {
                     *adopted = Some((target.to_string(), message_id, moved));
                 }
             }
             Ok(None) => {}
             Err(err) => {
-                if client.is_connection_broken() {
+                if mailbox.is_connection_broken() {
                     return Err(err.into());
                 }
                 // The move already happened; failing to learn the new UID
@@ -244,10 +253,30 @@ struct PreparedMutation<'a> {
     folder: String,
     epoch: u32,
     stored_uid: Option<u32>,
+    remote_id: Option<String>,
     message_id: Option<String>,
+    from_rule: bool,
 }
 
-type AdoptedUid = (String, String, u32);
+impl PreparedMutation<'_> {
+    fn message(&self, uid: u32) -> MessageRef {
+        MessageRef {
+            uid,
+            remote_id: self.remote_id.clone(),
+        }
+    }
+}
+
+/// Whether the re-read showed that a rule's item left its mailbox.
+fn is_gone(item: &PreparedMutation<'_>, server_uids: &Option<HashSet<u32>>) -> bool {
+    item.from_rule
+        && item
+            .stored_uid
+            .zip(server_uids.as_ref())
+            .is_some_and(|(uid, present)| !present.contains(&uid))
+}
+
+type AdoptedUid = (String, String, MessageRef);
 
 /// Delivers a batch of intents grouped by account and contiguous FIFO folder
 /// runs: opens ONE IMAP session per account, validates UIDVALIDITY once per
@@ -284,6 +313,10 @@ pub(super) fn deliver_batch(
             let payload = payload(mutation);
             let message_id = payload
                 .get("message_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let remote_id = payload
+                .get("remote_id")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let Some(epoch) = payload
@@ -325,7 +358,9 @@ pub(super) fn deliver_batch(
                 folder,
                 epoch,
                 stored_uid,
+                remote_id,
                 message_id,
+                from_rule: RuleOrigin::from_payload(&payload).is_some(),
             });
         }
         if candidates.is_empty() {
@@ -425,7 +460,7 @@ pub(super) fn deliver_batch(
                 continue;
             }
         };
-        let mut client = match connect_imap_with_retry_pooled(pool, key, &mut resolved) {
+        let mut client = match connect_mailbox_with_retry_pooled(pool, key, &mut resolved) {
             Ok(client) => client,
             Err(error) => {
                 let message = error.to_string();
@@ -454,9 +489,11 @@ pub(super) fn deliver_batch(
         let mut exec_results: Vec<(usize, std::result::Result<Option<AdoptedUid>, Failure>)> =
             Vec::new();
         let mut transport_drop: Option<MailFfiError> = None;
+        let mut gone: HashSet<usize> = HashSet::new();
 
         'account_runs: for (folder, items) in folder_runs {
             let mut pos = 0;
+            let mut server_uids: Option<HashSet<u32>> = None;
 
             while pos < items.len() {
                 let item = &items[pos];
@@ -476,7 +513,7 @@ pub(super) fn deliver_batch(
                         pos += 1;
                         continue;
                     }
-                    None => match client.validate_uid_validity(&folder, item.epoch) {
+                    None => match client.validate_epoch(&folder, item.epoch) {
                         Ok(()) => {
                             epoch_checks.insert(epoch_key, EpochCheck::Ok);
                         }
@@ -504,7 +541,7 @@ pub(super) fn deliver_batch(
                 // follow-up mutations here so placeholder UIDs resolve immediately.
                 if let Some(lookups) = pending_move_adoptions.remove(&folder) {
                     if let Err(drop_err) = flush_target_adoptions(
-                        &mut client,
+                        client.as_mut(),
                         &folder,
                         lookups,
                         &mut exec_results,
@@ -513,6 +550,47 @@ pub(super) fn deliver_batch(
                         transport_drop = Some(drop_err);
                         break 'account_runs;
                     }
+                }
+
+                // Re-read the server items of rule intents once per mailbox run.
+                if server_uids.is_none() && items[pos..].iter().any(|it| it.from_rule) {
+                    let messages: Vec<MessageRef> = items[pos..]
+                        .iter()
+                        .filter(|it| it.from_rule)
+                        .filter_map(|it| it.stored_uid.map(|uid| it.message(uid)))
+                        .collect();
+                    match client.message_flags(&folder, &messages) {
+                        Ok((found, _)) => {
+                            server_uids = Some(found.into_iter().map(|(uid, ..)| uid).collect());
+                        }
+                        Err(err) => {
+                            if client.is_connection_broken() {
+                                transport_drop = Some(err.into());
+                                break 'account_runs;
+                            }
+                            exec_results.push((item.index, Err(classify(err))));
+                            pos += 1;
+                            continue;
+                        }
+                    }
+                }
+                if is_gone(item, &server_uids) {
+                    // Already moved or deleted: the intent is complete. A move
+                    // still adopts the UID the message has in its target.
+                    if item.mutation.mutation_type == "move" {
+                        if let (Some(target), Some(message_id)) =
+                            (item.mutation.target_folder.clone(), item.message_id.clone())
+                        {
+                            pending_move_adoptions
+                                .entry(target)
+                                .or_default()
+                                .push((exec_results.len(), message_id));
+                        }
+                    }
+                    gone.insert(item.index);
+                    exec_results.push((item.index, Ok(None)));
+                    pos += 1;
+                    continue;
                 }
 
                 // Coalesce contiguous runs of bulk-capable mutations with resolved UIDs.
@@ -524,32 +602,30 @@ pub(super) fn deliver_batch(
                         && items[end].epoch == item.epoch
                         && effective_uid(&items[end], &folder, &adopted_uids).is_some()
                         && bulk_op_for(items[end].mutation).as_ref() == Some(&op)
+                        && !is_gone(&items[end], &server_uids)
                     {
                         end += 1;
                     }
                     if end - pos > 1 {
-                        let mut uids = Vec::with_capacity(end - pos);
+                        let mut messages: Vec<MessageRef> = Vec::with_capacity(end - pos);
                         for it in &items[pos..end] {
                             if let Some(uid) = effective_uid(it, &folder, &adopted_uids) {
-                                if !uids.contains(&uid) {
-                                    uids.push(uid);
+                                if !messages.iter().any(|message| message.uid == uid) {
+                                    messages.push(it.message(uid));
                                 }
                             }
                         }
                         let bulk_res = match &op {
                             BulkOp::SetFlag(flag) => {
-                                let uid_set = uids
-                                    .iter()
-                                    .map(u32::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(",");
-                                client.set_flags_bulk(&folder, &uid_set, flag)
+                                client.set_flag(&folder, &messages, *flag, true)
                             }
                             BulkOp::RemoveFlag(flag) => {
-                                client.remove_flags_bulk(&folder, &uids, flag)
+                                client.set_flag(&folder, &messages, *flag, false)
                             }
-                            BulkOp::Move(target) => client.move_emails_bulk(&folder, &uids, target),
-                            BulkOp::Delete => client.delete_emails_bulk(&folder, &uids),
+                            BulkOp::Move(target) => {
+                                client.move_messages(&folder, &messages, target)
+                            }
+                            BulkOp::Delete => client.delete_messages(&folder, &messages),
                         };
                         match bulk_res {
                             Ok(()) => {
@@ -584,10 +660,10 @@ pub(super) fn deliver_batch(
                                     let uid = effective_uid(it, &folder, &adopted_uids)
                                         .expect("coalesced bulk item must have resolved UID");
                                     if let Err(drop_err) = execute_single_item(
-                                        &mut client,
+                                        client.as_mut(),
                                         &folder,
                                         it,
-                                        uid,
+                                        it.message(uid),
                                         &mut exec_results,
                                         &mut pending_move_adoptions,
                                     ) {
@@ -602,12 +678,12 @@ pub(super) fn deliver_batch(
                     }
                 }
 
-                let uid = match first_uid {
-                    Some(uid) => uid,
+                let message = match first_uid {
+                    Some(uid) => item.message(uid),
                     None => {
                         let message_id = item.message_id.as_deref().unwrap_or_default();
-                        match client.find_uid_by_message_id(&folder, message_id) {
-                            Ok(Some(uid)) => uid,
+                        match client.find_by_message_id(&folder, message_id) {
+                            Ok(Some(found)) => found,
                             Ok(None) => {
                                 exec_results.push((
                                     item.index,
@@ -632,10 +708,10 @@ pub(super) fn deliver_batch(
                 };
 
                 if let Err(drop_err) = execute_single_item(
-                    &mut client,
+                    client.as_mut(),
                     &folder,
                     item,
-                    uid,
+                    message,
                     &mut exec_results,
                     &mut pending_move_adoptions,
                 ) {
@@ -651,7 +727,7 @@ pub(super) fn deliver_batch(
         if transport_drop.is_none() && !client.is_connection_broken() {
             for (target, lookups) in pending_move_adoptions {
                 if flush_target_adoptions(
-                    &mut client,
+                    client.as_mut(),
                     &target,
                     lookups,
                     &mut exec_results,
@@ -679,10 +755,24 @@ pub(super) fn deliver_batch(
             let conn = lease(pool)?;
             let tx = conn.unchecked_transaction()?;
             for (idx, adopted) in &delivered_items {
-                if let Some((target, message_id, uid)) = adopted {
-                    adopt_resolved_uid(&tx, account_id, target, message_id, *uid)?;
+                let mutation = &mutations[*idx];
+                let payload = payload(mutation);
+                if let Some((target, message_id, moved)) = adopted {
+                    adopt_resolved_uid(&tx, account_id, target, message_id, moved)?;
+                } else if gone.contains(idx) && mutation.mutation_type == "move" {
+                    // Not found in the target either: let the next sync show it
+                    // wherever the server holds it.
+                    if let (Some(target), Some(message_id)) = (
+                        mutation.target_folder.as_deref(),
+                        payload.get("message_id").and_then(|v| v.as_str()),
+                    ) {
+                        remove_move_placeholder(&tx, account_id, target, message_id)?;
+                    }
                 }
-                offline_queue::remove_mutation(&tx, &mutations[*idx].id)?;
+                offline_queue::remove_mutation(&tx, &mutation.id)?;
+                if let Some(origin) = RuleOrigin::from_payload(&payload) {
+                    complete_rule_execution(&tx, account_id, &origin)?;
+                }
             }
             tx.commit()?;
             for (idx, _) in delivered_items {
@@ -747,11 +837,7 @@ fn discard(pool: &SqlitePool, mutation: &PendingMutation, error: &str, drop: boo
             if let (Some(target), Some(message_id)) =
                 (mutation.target_folder.as_deref(), message_id.as_deref())
             {
-                conn.execute(
-                    "DELETE FROM emails WHERE account_id = ?1 AND message_id = ?2 AND uid < 0
-                       AND folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND path = ?3)",
-                    rusqlite::params![mutation.account_id, message_id, target],
-                )?;
+                remove_move_placeholder(&conn, &mutation.account_id, target, message_id)?;
             }
         }
         ids
@@ -819,12 +905,45 @@ fn adopt_resolved_uid(
     account_id: &str,
     folder_path: &str,
     message_id: &str,
-    uid: u32,
+    moved: &MessageRef,
 ) -> Result<()> {
+    let uid = match (moved.uid, moved.remote_id.as_deref()) {
+        (0, Some(remote_id)) => {
+            let folder_id: String = conn.query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND path = ?2",
+                rusqlite::params![account_id, folder_path],
+                |row| row.get(0),
+            )?;
+            let uid = ferryx_mail_core::mailbox::store::assign_uid(conn, &folder_id, remote_id)?;
+            conn.execute(
+                "UPDATE emails SET remote_id = ?1 WHERE account_id = ?2 AND message_id = ?3
+                   AND uid < 0 AND folder_id = ?4",
+                rusqlite::params![remote_id, account_id, message_id, folder_id],
+            )?;
+            uid
+        }
+        (uid, _) => uid,
+    };
     conn.execute(
-        "UPDATE emails SET uid = ?1 WHERE account_id = ?2 AND message_id = ?3 AND uid < 0
+        "UPDATE OR IGNORE emails SET uid = ?1 WHERE account_id = ?2 AND message_id = ?3 AND uid < 0
            AND folder_id = (SELECT id FROM folders WHERE account_id = ?2 AND path = ?4)",
         rusqlite::params![i64::from(uid), account_id, message_id, folder_path],
+    )?;
+    // A placeholder left over means a sync already cached the real row.
+    remove_move_placeholder(conn, account_id, folder_path, message_id)
+}
+
+/// Drops the local row a folder move parked under a negative placeholder UID.
+fn remove_move_placeholder(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    folder_path: &str,
+    message_id: &str,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM emails WHERE account_id = ?1 AND message_id = ?2 AND uid < 0
+           AND folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND path = ?3)",
+        rusqlite::params![account_id, message_id, folder_path],
     )?;
     Ok(())
 }

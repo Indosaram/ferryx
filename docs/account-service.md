@@ -295,3 +295,193 @@ Commercial deployments serving paid managed relays connect to Lemon Squeezy for 
 checkout, quantity adjustments, and webhook synchronization. For complete deployment setup,
 systemd drop-in configuration, SQLite storage maintenance, and 7-day grace period enforcement,
 see the [Billing Operations Runbook](billing-operations.md).
+
+## Content-Free Mail Alert Registry (Schema v13, host watchers v14)
+
+The account service, standalone or embedded in `ferryx-relay` on the account role (data nodes
+serve none of it), hosts a mail alert registry under `/api/account/v1/mail-alerts/*`. Phones need
+no Ferryx account.
+
+| Method | Path | Signed | Body |
+| --- | --- | --- | --- |
+| `POST` | `/register` | no | `publicKey` (base64url Ed25519), `pushPlatform` (`apns`, `fcm`), `pushToken`, `apnsEnv` (`sandbox`, `production`; APNs only) |
+| `POST` | `/confirm` | yes | `nonce` delivered to the push token |
+| `GET`, `POST` | `/mailboxes` | yes | create: `provider` (`gmail`, `outlook`, `imap`, `pop3`), `collapseId` (required), `googleIdToken`, `clientState`, `watcherCapabilityHash` (base64), `providerSubscriptionId`, `expiresAt`, `pulseFlag` |
+| `PATCH`, `DELETE` | `/mailboxes/{handle}` | yes | patch: any create field except `provider`, `collapseId` and `googleIdToken` |
+| `POST` | `/checkin` | yes | empty; answers `200` with `mailboxes`: `mailboxHandle`, `watchState`, `watchStateNum` |
+| `DELETE` | `/device` | yes | empty |
+
+Signed requests carry `X-Ferryx-Device-Key`, `X-Ferryx-Timestamp`, `X-Ferryx-Nonce` and
+`X-Ferryx-Signature` over `METHOD\nPATH\nBODY_SHA256_HEX\nTIMESTAMP\nNONCE` (test vector in
+`crates/ferryx-account/src/mail_alerts/signed_request_vectors.json`). The timestamp may differ
+from server time by 300 seconds, and a nonce is stored for as long as its timestamp is accepted.
+
+A registration changes nothing until it is confirmed. A rotated push token is registered and
+confirmed again with the same key. Confirming a token that another device already holds (a
+reinstall) removes that older device.
+
+A check-in answer lists every mailbox of the device with its watch state (`active`,
+`login-rejected`, `provider-refused`, `disabled`, `unreachable`, `missing`, or `null` before the
+watcher reports) and a number that grows with every report; the phone ignores a lower number.
+Listed and created mailboxes carry the same values as `serverWatchState` and `serverWatchStateNum`.
+
+`DELETE /mailboxes/{handle}` answers `204` when nothing of the mailbox remains and `202` while the
+watcher has not acknowledged its deletion; repeating it answers `202` until then and `404` after.
+
+The phone creates each mailbox's `collapseId`: a random opaque value of 32 to 64 characters from
+`A-Za-z0-9_-`. It is sent to APNs as the collapse ID of that mailbox's arrival signals. FCM gets no
+collapse key for them: it keeps only four per device, so a key per mailbox would lose signals.
+
+Configuration, set in `/etc/ferryx/relay.env` on the primary and the standby with the same values:
+
+- `FERRYX_MAIL_ALERT_TOKEN_KEY`: 32 bytes, hex or base64; encrypts push tokens at rest.
+- `FERRYX_MAIL_ALERT_HMAC_KEY`: 32 bytes, hex or base64; keys the HMAC of normalized Gmail addresses.
+- `FERRYX_MAIL_ALERT_GOOGLE_AUDIENCES`: comma-separated OAuth client IDs accepted in Google ID
+  tokens. Google's signing keys are fetched from Google and cached.
+
+Without the two keys, or without a push sender for registration, routes answer
+`503 MAIL_ALERT_UNAVAILABLE`. A standby answers `503 ACCOUNT_STORE_READ_ONLY`, including for
+listing, which records a replay nonce. Devices are limited to 20 mailboxes and expire after 60 days
+without check-in. Removing a mailbox or device keeps its pending watcher deletion. Addresses, plain
+push tokens and request bodies are never stored or logged.
+
+### Gmail and Outlook changes
+
+The phone watches its own mailboxes with its own tokens: Gmail `users.watch` on `INBOX`, and a
+Graph Inbox `created` subscription without resource data, under a separate delegated
+`Mail.ReadBasic` consent. The relay holds no provider token. Its webhooks are served by
+`ferryx-relay`:
+
+| Path | Caller | Answer |
+| --- | --- | --- |
+| `POST /api/mail/v1/gmail/push` | Pub/Sub push with an OIDC token | `204`; `401` for a token that is not the configured account's, `403` for another subscription |
+| `POST /api/mail/v1/outlook/{handle}` | Graph change notifications | `202`; `200 text/plain` for `validationToken` |
+| `POST /api/mail/v1/outlook/{handle}/lifecycle` | Graph lifecycle notifications | as above |
+
+Changes of one mailbox are sent as one signal per 10 seconds. A Gmail address is HMACed to find
+its mailboxes and discarded with the `historyId`. A Graph notification counts only when its
+`clientState` matches the stored hash; `reauthorizationRequired`, `subscriptionRemoved` and
+`missed` become `subscription-action` signals (`reauthorize`, `recreate`, `resync`). A standby, or
+a relay without push credentials, answers `503` so the provider retries.
+
+A mailbox listing carries `sharedWithOtherDevices`; a phone calls `users.stop`, which ends the
+watch for every device, only when it is `false`.
+
+Documented limit: Graph refuses a second subscription with the same `changeType` and resource
+(`409 Conflict`), so only one phone at a time gets Outlook change signals for an account. The
+other reports `MAIL_WATCH_OTHER_DEVICE`, keeps finding mail on its periodic sync, and takes over on
+a later run once the first subscription is removed or expires.
+
+A signal waiting for its 10 second window is held in memory and is lost if the relay restarts.
+The phone's next periodic or foreground sync finds the mail.
+
+Gmail configuration. All three relay settings are needed, or the Gmail webhook answers `503`:
+
+- `FERRYX_MAIL_ALERT_PUBSUB_AUDIENCE`: the audience set on the push subscription.
+- `FERRYX_MAIL_ALERT_PUBSUB_SERVICE_ACCOUNT`: the service account that signs the push token.
+- `FERRYX_MAIL_ALERT_PUBSUB_SUBSCRIPTION`: `projects/<project>/subscriptions/<name>`.
+
+The topic lives in Google project `789444705286`, and only
+`gmail-api-push@system.gserviceaccount.com` is granted publish access on it. Its name is given to
+phone builds as `FERRYX_MAIL_GMAIL_TOPIC`; without it Gmail watching reports
+`MAIL_WATCH_UNCONFIGURED`.
+
+### Mail signal delivery
+
+`ferryx-relay` sends the signals through `crates/ferryx-push` (APNs over HTTP/2 and FCM HTTP v1).
+The standalone `ferryx-account` binary has no sender, so its registration answers 503.
+
+- `FERRYX_APNS_KEY_FILE`, `FERRYX_APNS_KEY_ID`, `FERRYX_APNS_TEAM_ID`: the APNs `.p8` key; set all
+  three or none. `FERRYX_APNS_TOPIC` defaults to `com.ferryx.mobile`.
+- `FERRYX_FCM_SERVICE_ACCOUNT_FILE`: the Firebase service-account key file (JSON).
+- `FERRYX_MAIL_ALERT_GMAIL_FILTERING`: `1` only after Apple grants the notification-filtering
+  entitlement; Gmail then sends a mutable alert instead of a background push.
+
+A platform without credentials is unavailable: registration on it answers
+`503 MAIL_ALERT_UNAVAILABLE` and nothing is sent.
+
+There are eight payloads, pinned in `crates/ferryx-push/fixtures/`: `registration-nonce`,
+`gmail-changed`, `outlook-arrived`, `watched-arrived`, `subscription-action`, `refresh-pulse`,
+`attention-notice` and `sealed-envelope`. Transient failures are retried with backoff until the
+signal expires; a token the provider reports as gone deletes its device.
+
+### Server mailbox watcher (fast alerts)
+
+`crates/ferryx-mail-watch` is a separate service on its own host and host account that watches the
+IMAP and POP3 mailboxes of users who turned fast alerts on. The relay never holds a usable mail
+password: the phone seals protocol, host, port, user name and password to the watcher's public key
+(`crates/ferryx-mail-seal`, shared test vector `src/test_vector.json`), bound to its device,
+mailbox handle and an increasing version. App builds pin the key with
+`FERRYX_MAIL_WATCH_KEY_ID` and `FERRYX_MAIL_WATCH_PUBLIC_KEY`; without them sealing is typed
+unconfigured. To rotate, add the new `<key id>.key` to the watcher, ship builds that pin it, and
+remove the old file once no supported build uses it.
+
+Phone routes, signed like the other registry routes:
+
+| Method | Path | Answer |
+| --- | --- | --- |
+| `PUT` | `/mailboxes/{handle}/watch` | body: the envelope. `200` with `watchState`, `watchStateNum`; `409 WATCH_DELETION_PENDING`, `409 STALE_VERSION`, `422` with `PROVIDER_UNCONFIRMED`, `PROVIDER_REFUSED`, `ADDRESS_NOT_ALLOWED`, `PORT_NOT_ALLOWED`, `UNKNOWN_KEY`, `BAD_ENVELOPE` or `WATCH_NOT_SUPPORTED`; `429 RATE_LIMITED`; `503` when the watcher is unconfigured, unreachable or switched off |
+| `DELETE` | `/mailboxes/{handle}/watch` | removes only the server watch, never the mailbox: `202` until the watcher acknowledged, then `204` |
+
+Internal channel, `Authorization: Bearer <shared token>`: the relay calls `POST /v1/watches` on the
+watcher; the watcher calls `/watcher/sync` every minute (heartbeat; pending deletions and check-ins,
+acknowledged by the next call), `/watcher/signal` (`200` only when APNs or FCM accepted) and
+`/watcher/state`. After 15 minutes without a heartbeat the relay marks active mailboxes
+`unreachable`.
+
+Relay settings: `FERRYX_MAIL_WATCH_URL` (HTTPS) and `FERRYX_MAIL_WATCH_TOKEN_FILE`.
+
+Watcher settings:
+
+- `FERRYX_MAIL_WATCH_DATA_DIR`: its database. Never back it up; after a loss mailboxes report
+  `missing` and phones upload again.
+- `FERRYX_MAIL_WATCH_TRANSPORT_KEY_DIR`: transport private keys (base64, mode 0600), outside the data
+  directory and never backed up with it.
+- `FERRYX_MAIL_WATCH_KEY_COMMAND`: the managed key service outside the host, as a program with
+  `wrap` and `unwrap` verbs over stdin and stdout. `FERRYX_MAIL_WATCH_LOCAL_KEY_FILE` with
+  `FERRYX_MAIL_WATCH_ALLOW_LOCAL_KEY=1` is for tests and staging only.
+- `FERRYX_MAIL_WATCH_RELAY_ORIGIN`, `FERRYX_MAIL_WATCH_TOKEN_FILE`, `FERRYX_MAIL_WATCH_LISTEN`
+  (loopback, behind the host's TLS proxy), `FERRYX_MAIL_WATCH_MAX_MAILBOXES`.
+- `FERRYX_MAIL_WATCH_DISABLE_FILE`: the global switch. While the file exists nothing is watched and
+  every mailbox reports `disabled`.
+
+Providers are recognised by the typed host, its CNAME chain and its MX records. Only Naver is
+allowed today (fixed five-minute checks, no IDLE); the other listed providers are unconfirmed until
+the owner records a terms check in `src/providers.rs`. Other public servers are accepted. Servers are
+reached only at public addresses on ports 993, 143 (STARTTLS), 995 and 110 (STLS) with a publicly
+trusted certificate. Registrations are limited per device and client address, failed logins also
+per account on a host.
+
+### Alerts without a fast alert: timed relay work
+
+The relay runs this once a minute (never on a standby):
+
+- **Refresh pulse.** Every device that checked in within 14 days gets a content-free
+  `refresh-pulse` every 30 minutes, at an offset derived from its device ID. Host or server
+  watching does not stop it, so Gmail and Outlook subscriptions keep renewing.
+- **Expiry notice.** A mailbox whose `expiresAt` is under 24 hours away and was not renewed sends
+  its device one `attention-notice` per expiry, however many mailboxes lapse together. It names no
+  account. The phone shows the same notice when a watch newly needs the user.
+- **Lost computer.** See below.
+
+### A paired computer as watcher
+
+A computer can watch one account of a phone instead of the server watcher, never both.
+
+| Method | Path | Authentication | Result |
+| --- | --- | --- | --- |
+| `PUT` | `/api/account/v1/mail-alerts/mailboxes/{handle}/host-watcher` | signed | body: `capabilityHash` (base64 SHA-256). `200` with `watchState`, `watchStateNum`; `409 SERVER_WATCH_ACTIVE` or `WATCH_DELETION_PENDING` while any server record remains |
+| `DELETE` | `/api/account/v1/mail-alerts/mailboxes/{handle}/host-watcher` | signed | revokes the capability, `204` |
+| `POST` | `/api/mail/v1/host-watch/{handle}/checkin` | `Bearer <capability>` | `204` |
+| `POST` | `/api/mail/v1/host-watch/{handle}/signal` | `Bearer <capability>` | body: a `push_seal` envelope of kind `new-mail`. `200` when APNs or FCM accepted, `410`, `502`; `400 UNSEALED_REJECTED` for anything else |
+
+A revoked or unknown capability answers `401 HOST_WATCH_REVOKED`. While a computer watches, a
+server watch and a `watcherCapabilityHash` are refused with `409 HOST_WATCHER_ACTIVE`. The computer
+checks in every 15 minutes; after 45 minutes of silence the relay sends the phone `watcher-lost`,
+and `resync` once it is back. Only the relay holds push credentials.
+
+The phone hands the computer the capability over the paired encrypted route:
+`PUT /api/v1/mail/watcher` with `accountEmail`, `phoneAccountId`, `mailboxHandle`, `relayUrl`,
+`capability` (`204`; `409 MAIL_ACCOUNT_NOT_READY` or `MAIL_SEAL_KEY_MISSING`), and
+`DELETE /api/v1/mail/watcher/{handle}`. Sender and subject travel only inside the envelope; its
+`mail_key` is the phone's announced-message key, so one message alerts once.

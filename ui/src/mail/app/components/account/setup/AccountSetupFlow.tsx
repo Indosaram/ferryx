@@ -5,15 +5,18 @@ import { OAuthStep } from './OAuthStep';
 import { CredentialsStep } from './CredentialsStep';
 import { SuccessStep } from './SuccessStep';
 import { ProviderStep } from './ProviderStep';
+import { ExchangeSetup } from './ExchangeSetup';
 import { TranslationSetupStep } from './TranslationSetupStep';
+import { MicrosoftGraphSwitch } from '../MicrosoftGraphSwitch';
 
-export type SetupStep = 'provider' | 'oauth' | 'credentials' | 'translation' | 'success';
-export type OAuthProviderId = 'gmail' | 'outlook';
-export type ProviderId = OAuthProviderId | 'yahoo' | 'icloud' | 'fastmail' | 'zoho' | 'aol' | 'gmx' | 'yandex' | 'naver' | 'other';
+import {
+  isOAuthProvider,
+  type OAuthProviderId,
+  type ProviderId,
+  type SetupStep,
+} from '../../../../common/mail/mail_onboarding_config';
 
-function isOAuthProvider(p: ProviderId): p is OAuthProviderId {
-  return p === 'gmail' || p === 'outlook';
-}
+export type { OAuthProviderId, ProviderId, SetupStep };
 
 interface AccountSetupFlowProps {
   onComplete: (accountId: string) => void;
@@ -24,7 +27,7 @@ interface AccountSetupFlowProps {
 
 export function AccountSetupFlow({ onComplete, onAccountCreated }: AccountSetupFlowProps) {
   const { t } = useTranslation();
-  const [step, setStep] = useState<SetupStep>('provider');
+  const [step, setStep] = useState<SetupStep | 'exchange'>('provider');
   const [selectedProvider, setSelectedProvider] = useState<ProviderId | null>(null);
   const [accountId, setAccountId] = useState<string | null>(null);
 
@@ -37,7 +40,7 @@ export function AccountSetupFlow({ onComplete, onAccountCreated }: AccountSetupF
     {
       key: 'connect',
       label: t('onboarding.stepConnect'),
-      active: step === 'oauth' || step === 'credentials',
+      active: step === 'oauth' || step === 'credentials' || step === 'exchange',
     },
     {
       key: 'translation',
@@ -116,7 +119,9 @@ export function AccountSetupFlow({ onComplete, onAccountCreated }: AccountSetupF
       </ol>
 
       <div>
-        {step === 'provider' && <ProviderStep onSelect={handleProviderSelect} />}
+        {selectedProvider === 'outlook' && accountId && <MicrosoftGraphSwitch accountId={accountId} />}
+        {step === 'provider' && <ProviderStep onSelect={handleProviderSelect} onExchange={() => setStep('exchange')} />}
+        {step === 'exchange' && <ExchangeSetup onBack={handleBack} onSuccess={handleSuccess} />}
         {step === 'oauth' && selectedProvider && isOAuthProvider(selectedProvider) && (
           <OAuthStep
             provider={selectedProvider}

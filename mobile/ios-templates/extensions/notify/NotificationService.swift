@@ -13,6 +13,9 @@ import UserNotifications
 final class NotificationService: UNNotificationServiceExtension {
     private var contentHandler: ((UNNotificationContent) -> Void)?
     private var bestAttemptContent: UNMutableNotificationContent?
+    /// The relay's own content of a mail signal, delivered when nothing better is known.
+    private var relayContent: UNNotificationContent?
+    private let delivery = NSLock()
 
     override func didReceive(
         _ request: UNNotificationRequest,
@@ -22,6 +25,14 @@ final class NotificationService: UNNotificationServiceExtension {
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent)
             ?? UNMutableNotificationContent()
         self.bestAttemptContent = mutable
+
+        // Relay mail signals carry `ferryx.kind`; only a sealed envelope is a push of ours below.
+        if let signal = request.content.userInfo["ferryx"] as? [String: Any],
+           let kind = signal["kind"] as? String, kind != "sealed-envelope" {
+            relayContent = request.content
+            deliverMail(kind: kind, handle: signal["mailbox"] as? String, content: mutable)
+            return
+        }
 
         guard
             let envelope = extractEnvelope(from: request.content.userInfo),
@@ -68,6 +79,10 @@ final class NotificationService: UNNotificationServiceExtension {
                 mutable.userInfo["url"] = url
             }
             applyLoudness(payload?.loudness, to: mutable)
+            if let mailKey = payload?.mail_key {
+                deliverSealedMail(mailKey, content: mutable)
+                return
+            }
             contentHandler(mutable)
         } catch {
             applyScrubbedFallback(to: mutable)
@@ -77,8 +92,61 @@ final class NotificationService: UNNotificationServiceExtension {
 
     override func serviceExtensionTimeWillExpire() {
         guard let handler = contentHandler, let content = bestAttemptContent else { return }
+        if let relayContent {
+            // Too slow: the relay's "새 메일이 있습니다" stands, with no invented sender.
+            finish(with: relayContent)
+            return
+        }
         applyScrubbedFallback(to: content)
         handler(content)
+    }
+
+    private func deliverMail(kind: String, handle: String?, content: UNMutableNotificationContent) {
+        guard kind == "gmail-changed" || kind == "outlook-arrived", let handle else {
+            finish(with: content)
+            return
+        }
+        let filtering = Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = MailAlert.check(handle: handle, environment: .device())
+            if case let .arrival(key, title, body) = result {
+                content.title = title
+                content.body = body
+                if self.finish(with: content) { MailAlertEnvironment.recordAnnounced(key) }
+            } else if MailAlert.suppresses(result, kind: kind, filtering: filtering) {
+                self.finish(with: UNNotificationContent())
+            } else {
+                self.finish(with: content)
+            }
+        }
+    }
+
+    /// A message the phone already announced is not alerted again.
+    private func deliverSealedMail(_ key: String, content: UNMutableNotificationContent) {
+        guard MailAlertEnvironment.device().isAnnounced(key) else {
+            if finish(with: content) { MailAlertEnvironment.recordAnnounced(key) }
+            return
+        }
+        if Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false {
+            finish(with: UNNotificationContent())
+            return
+        }
+        content.sound = nil
+        if #available(iOS 15.0, macOS 12.0, *) {
+            content.interruptionLevel = .passive
+        }
+        finish(with: content)
+    }
+
+    /// Delivers once; false when the other path already did.
+    @discardableResult
+    private func finish(with content: UNNotificationContent) -> Bool {
+        delivery.lock()
+        defer { delivery.unlock() }
+        guard let handler = contentHandler else { return false }
+        contentHandler = nil
+        handler(content)
+        return true
     }
 
     private func applyScrubbedFallback(to content: UNMutableNotificationContent) {

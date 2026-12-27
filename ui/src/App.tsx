@@ -69,6 +69,8 @@ import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from 
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
 import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, syncChromiumEngineAvailability, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
+import { openMailtoCompose } from "./mail/shellTransport";
+import { parseMailtoUrl } from "./mail/mailto";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
 import { startBrowserSyncBridge } from "./lib/browserSync";
 import { browserTabNavigation } from "./lib/browserTabNavigation";
@@ -6533,12 +6535,27 @@ function WorkspaceApp({
   inboundOpenRef.current = (url) => {
     void createBrowserTab(url).catch(reportRuntimeError);
   };
+  // A `mailto:` link shows Mail mode first and queues its draft once that has rendered, so a mail
+  // split pane that was visible until now cannot take the draft with it into the hidden layout.
+  const [pendingMailtos, setPendingMailtos] = useState<readonly string[]>([]);
+  const inboundMailtoRef = useRef<(url: string) => void>(() => {});
+  inboundMailtoRef.current = (url) => {
+    if (!parseMailtoUrl(url)) return;
+    setPendingMailtos((queued) => [...queued, url]);
+    selectActivityMode("mail");
+  };
+  useEffect(() => {
+    if (pendingMailtos.length === 0 || activityMode !== "mail") return;
+    for (const url of pendingMailtos) openMailtoCompose(url);
+    setPendingMailtos([]);
+  }, [pendingMailtos, activityMode]);
   const inboundDeliveryRef = useRef<ReturnType<typeof startInboundUrlDelivery> | null>(null);
   useEffect(() => {
     if (!isNativeRuntime) return;
     const delivery = startInboundUrlDelivery({
       canDrain: () => !activeRemoteHostRef.current,
       open: (url) => inboundOpenRef.current(url),
+      openMailto: (url) => inboundMailtoRef.current(url),
     });
     inboundDeliveryRef.current = delivery;
     return () => {

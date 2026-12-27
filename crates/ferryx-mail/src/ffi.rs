@@ -321,6 +321,10 @@ pub fn emit_refresh_succeeded_event(account_id: &str) {
     emit_event("auth-refresh-succeeded", account_id, "", "");
 }
 
+pub fn emit_sign_in_failed_event(state: &str) {
+    emit_event("auth-sign-in-failed", "", state, "");
+}
+
 pub fn emit_accounts_changed_event(account_id: &str) {
     emit_event("accounts-changed", account_id, "", "");
 }

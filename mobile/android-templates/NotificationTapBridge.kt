@@ -23,6 +23,8 @@ import javax.crypto.spec.GCMParameterSpec
  */
 object NotificationTapBridge {
   const val DEEP_LINK_EXTRA = "ferryx_deep_link"
+  /** Marks a tap of the mail attention notice; Rust checks in instead of opening a link. */
+  const val ATTENTION_LINK = "ferryx-mail-attention"
   private const val KEYSTORE = "AndroidKeyStore"
   private const val ATTACH_KEY_ALIAS = "ferryx_attach_identity_v1"
   private const val ATTACH_BLOB = "ferryx-attach/identity.bin"

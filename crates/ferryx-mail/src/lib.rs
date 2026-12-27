@@ -5,19 +5,25 @@
 
 pub mod account;
 pub mod backfill;
+pub mod capabilities;
 pub mod credentials;
+pub mod discovery;
 pub mod dispatch;
 pub mod error;
+pub mod ews;
 pub mod ffi;
+pub mod graph;
 pub mod host;
 pub mod legacy_import;
 pub mod oauth;
 pub mod otp;
+mod pop3;
 pub mod read;
 pub mod runtime;
 pub mod state;
 pub mod sync;
 pub mod transfer;
+pub mod watch;
 
 #[cfg(test)]
 #[allow(dead_code)]

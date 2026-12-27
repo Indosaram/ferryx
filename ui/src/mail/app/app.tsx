@@ -17,8 +17,15 @@ import {
   isShellOwningMailAlerts,
   MAIL_SELECT_EMAIL_EVENT,
   takePendingOpenMailEmail,
+  pinMailApi,
+  MAILTO_COMPOSE_EVENT,
+  takePendingMailtoDraft,
   type MailOpenTarget,
 } from '../shellTransport';
+import { useInboundCompose } from "./hooks/useInboundCompose";
+import { useSignInFailure } from "./hooks/useSignInFailure";
+import { localizedOAuthError } from "./utils/oauthErrors";
+import { storedDraftAttachments } from "./utils/attachmentPolicy";
 import { isMailAuthError, isMailNoTrash, isMailRsvpReplyQueued } from './mail_errors';
 import { deleteOrConfirmPermanent, discardDraft } from './delete_flow';
 import { queueUndoableSend, undoQueuedSend, type UndoOutcome } from './undo_send';
@@ -26,7 +33,8 @@ import type { UseSettingsReturn } from "./hooks/useSettings";
 
 type Density = "comfortable" | "compact";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { clearStashedDraft, hasStashedDraft, returnDraft, subscribeReturnedDrafts, takeStashedDraft } from "./source_drafts";
 import { useTranslation } from "react-i18next";
 import "./theme/app.css";
 import { useMailClient } from "./hooks/useMailClient";
@@ -39,6 +47,8 @@ import { EmailList, type EmailStatePatch } from "./components/layout/EmailList";
 import { EmailContent } from "./components/layout/EmailContent";
 import { AuthExpiredBanner } from "./components/common/AuthExpiredBanner";
 import { OutgoingQueuePanel } from "./components/common/OutgoingQueuePanel";
+import { ScheduledSendPrompt } from "./components/common/ScheduledSendPrompt";
+import { ScheduleHandoffPanel } from "./components/common/ScheduleHandoffPanel";
 import { ComposeModal } from "./components/compose/ComposeModal";
 
 import { AddAccountModal } from "./components/account/AddAccountModal";
@@ -99,7 +109,7 @@ import {
 import {parseMailRoute} from "./mail_route";
 import { loadAccountDisplay } from "./account_display";
 import { paneWidthStep, useMailPaneWidth } from "./pane_width";
-import { MailToasterIdContext, useMailHost, useMailPaneVisible } from "./pane_scope";
+import { MailSourceContext, MailToasterIdContext, useMailHost, useMailPaneVisible } from "./pane_scope";
 
 const COLLAPSED_SIDEBAR_WIDTH = 72;
 
@@ -140,6 +150,14 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   // Keys act only while this pane is shown and focus is inside it.
   const paneVisible = useMailPaneVisible();
   const mailHost = useMailHost();
+  const mailSource = useContext(MailSourceContext);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const shellRef = useRef<HTMLDivElement>(null);
   const [viewportBelowMd, setViewportBelowMd] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 767.98px)").matches);
   // Only the step is kept, so a window resize re-renders the mail app only when it crosses a step.
@@ -326,6 +344,43 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     setComposeInitialBcc(undefined);
     setShowCompose(true);
   }, []);
+
+  // One queued `mailto:` link becomes one draft in the desktop Mail mode surface. It waits for an
+  // account and for an open draft to close, so nothing the user is writing is replaced.
+  useEffect(() => {
+    if (mailHost !== "desktop-mode" || !paneVisible || showCompose || mail.accounts.length === 0) return;
+    const openNext = () => {
+      const draft = takePendingMailtoDraft();
+      if (!draft) return;
+      // One draft per effect run: later links wait for this one to close.
+      window.removeEventListener(MAILTO_COMPOSE_EVENT, openNext);
+      setComposeInitialTo(draft.to.join(", "));
+      setComposeInitialCc(draft.cc.join(", "));
+      setComposeInitialBcc(draft.bcc.join(", "));
+      setComposeInitialSubject(draft.subject);
+      setComposeDraftBody(draft.body || undefined);
+      setShowCompose(true);
+    };
+    window.addEventListener(MAILTO_COMPOSE_EVENT, openNext);
+    openNext();
+    return () => window.removeEventListener(MAILTO_COMPOSE_EVENT, openNext);
+  }, [mailHost, paneVisible, showCompose, mail.accounts.length]);
+
+  // Shares and mail links other apps hand to the phone.
+  // A composition waiting to reopen goes first, so a share never replaces it.
+  const draftWaiting = mailSource !== null && hasStashedDraft(mailSource);
+  useInboundCompose(paneVisible && !showCompose && !draftWaiting && mail.accounts.length > 0, (draft) => {
+    openCompose();
+    setComposeInitialTo(draft.to);
+    setComposeInitialCc(draft.cc);
+    setComposeInitialBcc(draft.bcc);
+    setComposeInitialSubject(draft.subject);
+    setComposeDraftBody(draft.body);
+    setComposeAttachments(draft.attachments);
+    if (draft.refused.length > 0) {
+      toast("error", t("compose.sharedFilesRefused", { names: draft.refused.join(", ") }));
+    }
+  });
 
   // Cross-window sync: refresh data when popout windows make changes
   useMailUpdatedListener(() => {
@@ -546,6 +601,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   };
 
   const closeCompose = () => {
+    // A view that is gone must not forget what its source's newer view is composing.
+    if (mailSource !== null && mountedRef.current) clearStashedDraft(mailSource);
     setShowCompose(false);
     setComposeReplyTo(undefined);
     setComposeForward(undefined);
@@ -599,7 +656,10 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       const detail = await api.getEmail(emailId);
       const { email, attachments } = detail;
       let draftFiles: ComposeAttachment[] = [];
-      if (attachments && attachments.length > 0) {
+      if (email.draft_attachments_json) {
+        // A local draft keeps its files inside the encrypted store, not as server attachments.
+        draftFiles = storedDraftAttachments(email.draft_attachments_json);
+      } else if (attachments && attachments.length > 0) {
         draftFiles = await api.getForwardedAttachments(email.account_id, email.uid, email.folder_id);
       }
       setComposeReplyTo(undefined);
@@ -735,8 +795,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   };
 
   const archiveWithUndo = (email: EmailSummary, target: { id: string }, onRestore?: () => void) => {
+    const source = pinMailApi(api);
     removeWithUndo([email], "archive", async () => {
-      await api.moveEmail(email.id, target.id);
+      await source.moveEmail(email.id, target.id);
       void emitMailUpdated(email.id, "move");
     }, "app.failedToArchive", onRestore);
   };
@@ -796,8 +857,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       setSyntheticEmails((prev) => prev.filter((candidate) => candidate.id !== emailId));
       return;
     }
+    const source = pinMailApi(api);
     removeWithUndo([email], "delete", async () => {
-      await deleteOrConfirmPermanent(api, [emailId], confirmNoTrashDelete);
+      await deleteOrConfirmPermanent(source, [emailId], confirmNoTrashDelete);
       void emitMailUpdated(emailId, "delete");
     }, "app.failedToDelete", onListRestore);
   };
@@ -809,8 +871,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
    */
   const handleListBatchDelete = async (emails: EmailSummary[], restoreInList: () => void) => {
     const ids = emails.map((email) => email.id);
+    const source = pinMailApi(api);
     const commit = async () => {
-      await deleteOrConfirmPermanent(api, ids, confirmNoTrashDelete);
+      await deleteOrConfirmPermanent(source, ids, confirmNoTrashDelete);
       for (const id of ids) void emitMailUpdated(id, "delete");
     };
     const fromTrash = emails.some((email) =>
@@ -1124,10 +1187,32 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     setRecoveredSends(remaining);
   }, [showCompose, recoveredSends]);
 
+  // A composition left open when this source was last on screen reopens with it, and so does
+  // one whose send failed after its view was gone.
+  const [returnedDrafts, setReturnedDrafts] = useState(0);
+  useEffect(() => subscribeReturnedDrafts(() => setReturnedDrafts((count) => count + 1)), []);
+  useEffect(() => {
+    if (mailSource === null || showCompose || mail.accounts.length === 0) return;
+    const composition = takeStashedDraft(mailSource);
+    // Its account may have been removed while the view was away.
+    if (!composition || (composition.accountId && !accountIds.has(composition.accountId))) return;
+    restoreCompositionFromPending({
+      request: { account_id: composition.accountId, to: [], subject: composition.subject ?? "" },
+      composition,
+    });
+  }, [mailSource, mail.accounts.length, showCompose, returnedDrafts]);
+
+  /** An unsent message goes back to the composer; after a source switch, to its source's stash. */
+  const recoverSend = (item: (typeof pendingSends)[number]) => {
+    if (mountedRef.current) setRecoveredSends((prev) => [...prev, item]);
+    else if (mailSource !== null && item.composition) returnDraft(mailSource, item.composition);
+  };
+
   const handleSendRequested = async (request: ComposeEmailRequest, options?: SendRequestedOptions) => {
     const composition = options?.composition;
     const draftId = options?.draftId ?? null;
     const delaySeconds = settings.undoSendDelay;
+    const source = pinMailApi(api);
     if (!delaySeconds || delaySeconds <= 0) {
       await deliverNow({ id: "", request, draftId, composition });
       return;
@@ -1135,11 +1220,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     // The backend scheduler owns the delayed send (contract C5): it goes out even if this pane
     // unmounts. No plaintext draft copy is written for it (F4): the scheduled row is the source
     // of truth, and the in-memory composition is what Undo restores.
-    const scheduledId = await queueUndoableSend(api, request, delaySeconds);
+    const scheduledId = await queueUndoableSend(source, request, delaySeconds);
     undoSendIdsRef.current.add(scheduledId);
     if (draftId) {
       // Leaving the autosaved draft behind would let it be sent a second time from Drafts.
-      void discardDraft(api, draftId).catch(() => {});
+      void discardDraft(source, draftId).catch(() => {});
     }
     const entry = {
       id: scheduledId,
@@ -1155,8 +1240,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     const item = pendingSendsRef.current.get(entryId) ?? pendingSends.find((p) => p.id === entryId);
     setPendingSends((prev) => prev.filter((p) => p.id !== entryId));
     let outcome: UndoOutcome;
+    const source = pinMailApi(api);
     try {
-      outcome = await undoQueuedSend(api, entryId, item?.request.account_id);
+      outcome = await undoQueuedSend(source, entryId, item?.request.account_id);
     } catch (err) {
       pendingSendsRef.current.delete(entryId);
       toast("error", errorToastMessage(err, t("compose.failedToSend")));
@@ -1169,9 +1255,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     }
     undoSendIdsRef.current.delete(entryId);
     toast("success", t("app.sendCancelled"));
-    if (item) {
-      setRecoveredSends((prev) => [...prev, item]);
-    }
+    if (item) recoverSend(item);
   };
 
   /** The undo window closed: the daemon delivers the row; its scheduler event reports the result. */
@@ -1181,8 +1265,9 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   };
 
   const deliverNow = async (item: (typeof pendingSends)[number]) => {
+    const source = pinMailApi(api);
     try {
-      const receipt = await api.sendEmail(item.request);
+      const receipt = await source.sendEmail(item.request);
       switch (receipt.status) {
         case "sent":
           toast("success", t("app.emailSent"));
@@ -1195,10 +1280,10 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           break;
       }
       if (item.draftId) {
-        void discardDraft(api, item.draftId).catch(() => {});
+        void discardDraft(source, item.draftId).catch(() => {});
       }
     } catch (err) {
-      setRecoveredSends((prev) => [...prev, item]);
+      recoverSend(item);
       toast("error", errorToastMessage(err, t("compose.failedToSend")));
     }
   };
@@ -1219,10 +1304,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       ? new Map([[target, emails.map((email) => email.id)]])
       : target;
     const committed = new Set<string>();
+    const source = pinMailApi(api);
     removeWithUndo(emails, "move", async () => {
       for (const [targetFolderId, ids] of idsByTarget) {
         if (committed.has(targetFolderId)) continue;
-        await api.batchMove({ email_ids: [...ids], target_folder_id: targetFolderId });
+        await source.batchMove({ email_ids: [...ids], target_folder_id: targetFolderId });
         committed.add(targetFolderId);
         for (const id of ids) void emitMailUpdated(id, "move");
       }
@@ -1962,6 +2048,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           refreshKey={outgoingRefresh}
           accountLabel={(accountId) => mail.accounts.find((account) => account.id === accountId)?.email}
         />
+        <ScheduleHandoffPanel refreshKey={outgoingRefresh} />
         {backfillStatus && backfillStatus.total > 0 && (
           <div
             role="status"
@@ -2185,6 +2272,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           onComplete={() => void handleUndoSendComplete(item.id)}
         />
       ))}
+      <ScheduledSendPrompt refreshKey={outgoingRefresh} />
       <OnboardingTour />
       <CreateEventDialog
         isOpen={showCreateEvent}
@@ -2325,6 +2413,7 @@ export function App({renderMailClient}: AppProps = {}) {
     useState(false);
   const settings = useSettings();
   const { t } = useTranslation();
+  useSignInFailure();
 
   const refreshAccounts = useCallback(async () => {
     const expectedGeneration = lifecycleRef.current.generation;
@@ -2390,8 +2479,14 @@ export function App({renderMailClient}: AppProps = {}) {
     listAccounts: () => handler.listAccounts(),
     addAccount: (requestJson) => handler.addAccount(requestJson),
     testConnection: (paramsJson) => handler.testConnection(paramsJson),
+    discoverMailSettings: (email) => handler.discoverMailSettings(email),
+    probeServerCertificate: (paramsJson) => handler.probeServerCertificate(paramsJson),
     deleteAccount: (accountId) => handler.deleteAccount(accountId),
-    beginOAuth: (provider) => handler.beginOAuth(provider, ''),
+    beginOAuth: async (provider) => {
+      const result = await handler.beginOAuth(provider, '');
+      const localized = localizedOAuthError(result.error?.code);
+      return localized ? {...result, errorJson: localized} : result;
+    },
     subscribeAccountsChanged: (cb: () => void) => {
       const listenerId = callbackRouter.onAccountsChanged.addListener(cb);
       return () => {

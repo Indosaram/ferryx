@@ -2,7 +2,7 @@
 name = "ferryx-mobile"
 version = "1.4.0"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.93"
 license-file = "../../LICENSE"
 
 [lib]
@@ -35,9 +35,16 @@ rand = "0.8"
 # Noise IK attach transport shared with the desktop (crates/ferryx-attach-core): native direct
 # probe (src/attach_bridge) and the loopback dev-server preview proxy (src/preview_proxy).
 ferryx-attach-core = { path = "../../crates/ferryx-attach-core" }
+ferryx-mail = { path = "../../crates/ferryx-mail" }
+ferryx-mail-core = { path = "../../crates/ferryx-mail-core" }
+# Due times of scheduled mail notices, and the expiry of Google access tokens on Android.
+chrono = "0.4"
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+# The mail alert registry client (src/mail/alerts): the installation's signing key and requests.
+ed25519-dalek = "2.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
@@ -49,13 +56,15 @@ url = "2"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 security-framework = "3.7.0"
+objc2-authentication-services = { version = "0.3", default-features = false, features = ["std", "block2", "ASWebAuthenticationSession"] }
 security-framework-sys = "2.17"
 core-foundation = "0.10"
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext"] }
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSObject", "NSData", "NSPathUtilities"] }
-objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "UIActivity", "UIActivityViewController", "UIViewController", "UIResponder", "UIApplication", "UIFeedbackGenerator", "UISelectionFeedbackGenerator", "UIImpactFeedbackGenerator", "UINotificationFeedbackGenerator"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSObject", "NSData", "NSPathUtilities", "NSValue"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "UIActivity", "UIActivityViewController", "UIViewController", "UIView", "UIWindow", "UIPopoverPresentationController", "UIPresentationController", "objc2-core-foundation", "UIResponder", "UIApplication", "UIFeedbackGenerator", "UISelectionFeedbackGenerator", "UIImpactFeedbackGenerator", "UINotificationFeedbackGenerator"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
 
 [dev-dependencies]
@@ -64,3 +73,6 @@ tempfile = "3.17"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1.1"
+# Not used directly. A floor for the copy ferryx-mail-core and lettre share: from 0.7.1 the Kotlin
+# component is the org.rustls Maven artifact scripts/android-patches.mjs adds to the Gradle build.
+rustls-platform-verifier = "0.7.1"

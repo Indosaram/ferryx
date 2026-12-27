@@ -38,6 +38,17 @@ pub const INBOUND_URL_EVENT: &str = "ferryx:inbound-url";
 /// Name Ferryx registers under (Windows StartMenuInternet key, Linux desktop file id).
 pub const CLIENT_NAME: &str = "Ferryx";
 pub const LINUX_DESKTOP_FILE: &str = "ferryx-browser.desktop";
+pub const LINUX_MAIL_DESKTOP_FILE: &str = "ferryx-mail.desktop";
+pub const WINDOWS_MAIL_PROG_ID: &str = "Ferryx.mailto";
+pub const WINDOWS_MAIL_REGISTERED_NAME: &str = "FerryxMail";
+pub const WINDOWS_MAIL_DEFAULT_APPS_URI: &str =
+    "ms-settings:defaultapps?registeredAppUser=FerryxMail";
+/// Package family prefix of the MSIX identity in `windows/msix/AppxManifest.xml`.
+pub const WINDOWS_MSIX_FAMILY_PREFIX: &str = "ProjectMaho.Ferryx_";
+/// Desktop file the Linux bundles install (`{productName}.desktop`).
+pub const LINUX_PACKAGE_DESKTOP_FILE: &str = "Ferryx.desktop";
+/// Largest `mailto:` URL accepted, in bytes.
+pub const MAILTO_MAX_BYTES: usize = 64 * 1024;
 
 static INBOUND_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -81,10 +92,10 @@ pub enum MakeDefaultOutcome {
     OpenedSystemSettings,
 }
 
-/// The http(s) URL among process arguments, if the OS launched Ferryx to open one.
+/// The URL among process arguments, if the OS launched Ferryx to open one.
 ///
-/// Only a single `http://` or `https://` argument counts; flags and anything else are left
-/// to the normal command-line handling. The URL must parse and carry a host.
+/// Only a single accepted URL (see [`classify_inbound_url`]) counts; flags and anything else
+/// are left to the normal command-line handling.
 pub fn inbound_url_from_args<T: AsRef<str>>(args: &[T]) -> Option<String> {
     let mut found = None;
     for arg in args.iter().skip(1) {
@@ -100,13 +111,22 @@ pub fn inbound_url_from_args<T: AsRef<str>>(args: &[T]) -> Option<String> {
     found
 }
 
-/// Accepts a URL the OS asked Ferryx to open: http or https with a host. Returns it normalized.
+/// Accepts a URL the OS asked Ferryx to open: http or https with a host, or a bounded mailto: URL.
 pub fn classify_inbound_url(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    let is_mailto = trimmed
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"));
+    // Measured before parsing, so an oversized link is never processed.
+    if is_mailto && trimmed.len() > MAILTO_MAX_BYTES {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some_and(|host| !host.is_empty()) => {
             Some(parsed.to_string())
         }
+        "mailto" => Some(trimmed.to_string()),
         _ => None,
     }
 }
@@ -178,12 +198,10 @@ pub fn windows_registry_values(exe_path: &str) -> Vec<RegistryValue> {
 /// The Windows page where the user confirms a default browser (Windows does not let apps set it).
 pub const WINDOWS_DEFAULT_APPS_URI: &str = "ms-settings:defaultapps?registeredAppUser=Ferryx";
 
-/// The `.desktop` entry that lets Linux desktops pick Ferryx for http(s) links.
-///
 /// `Exec` holds the path as one quoted argument (Desktop Entry spec): `"`, `` ` ``, `$` and `\`
 /// are backslash-escaped inside the quotes, then the value's backslashes are doubled (string
 /// escaping) and `%` becomes `%%` so it is not read as a field code.
-pub fn linux_desktop_entry(exe_path: &str) -> String {
+fn desktop_exec_quote(exe_path: &str) -> String {
     let mut quoted = String::with_capacity(exe_path.len() + 2);
     quoted.push('"');
     for c in exe_path.chars() {
@@ -193,7 +211,12 @@ pub fn linux_desktop_entry(exe_path: &str) -> String {
         quoted.push(c);
     }
     quoted.push('"');
-    let exec = quoted.replace('\\', "\\\\").replace('%', "%%");
+    quoted.replace('\\', "\\\\").replace('%', "%%")
+}
+
+/// The `.desktop` entry that lets Linux desktops pick Ferryx for http(s) links.
+pub fn linux_desktop_entry(exe_path: &str) -> String {
+    let exec = desktop_exec_quote(exe_path);
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -365,6 +388,119 @@ pub fn windows_status_from_prog_ids(
                 .map(str::to_string),
         }
     }
+}
+
+/// The `.desktop` entry that lets Linux desktops pick Ferryx for `mailto:` links.
+pub fn linux_mail_desktop_entry(exe_path: &str) -> String {
+    let exec = desktop_exec_quote(exe_path);
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={CLIENT_NAME}\n\
+         Exec={exec} %u\n\
+         Icon=ferryx\n\
+         Terminal=false\n\
+         NoDisplay=true\n\
+         Categories=Network;Email;\n\
+         MimeType=x-scheme-handler/mailto;\n"
+    )
+}
+
+pub fn linux_mail_registration_commands() -> Vec<(&'static str, Vec<String>)> {
+    vec![(
+        "xdg-mime",
+        vec![
+            "default".into(),
+            LINUX_MAIL_DESKTOP_FILE.into(),
+            "x-scheme-handler/mailto".into(),
+        ],
+    )]
+}
+
+/// Reads `xdg-mime query default x-scheme-handler/mailto`. Both the per-user entry and the
+/// installed package's entry are Ferryx.
+pub fn linux_mail_status_from_xdg(output: &str) -> DefaultBrowserStatus {
+    let current = output.trim();
+    if current == LINUX_MAIL_DESKTOP_FILE || current == LINUX_PACKAGE_DESKTOP_FILE {
+        DefaultBrowserStatus::Default
+    } else {
+        DefaultBrowserStatus::NotDefault {
+            current: (!current.is_empty())
+                .then(|| current.trim_end_matches(".desktop").to_string()),
+        }
+    }
+}
+
+/// Per-user registration for the Windows Default Apps page. The installers
+/// (`windows/installer/`) write the same keys.
+pub fn windows_mail_registry_values(exe_path: &str) -> Vec<RegistryValue> {
+    let client = format!(r"Software\Clients\Mail\{CLIENT_NAME}");
+    let caps = format!(r"{client}\Capabilities");
+    let prog_key = format!(r"Software\Classes\{WINDOWS_MAIL_PROG_ID}");
+    let value = |key: &str, name: Option<&str>, data: &str| RegistryValue {
+        key: key.to_string(),
+        name: name.map(str::to_string),
+        data: data.to_string(),
+    };
+    vec![
+        value(&prog_key, None, "Ferryx Mail URL"),
+        value(&prog_key, Some("URL Protocol"), ""),
+        value(
+            &format!(r"{prog_key}\shell\open\command"),
+            None,
+            &format!("\"{exe_path}\" \"%1\""),
+        ),
+        value(&client, None, CLIENT_NAME),
+        value(&caps, Some("ApplicationName"), CLIENT_NAME),
+        value(&caps, Some("ApplicationDescription"), "Ferryx Mail"),
+        value(
+            &format!(r"{caps}\URLAssociations"),
+            Some("mailto"),
+            WINDOWS_MAIL_PROG_ID,
+        ),
+        value(
+            r"Software\RegisteredApplications",
+            Some(WINDOWS_MAIL_REGISTERED_NAME),
+            &caps,
+        ),
+    ]
+}
+
+/// Whether this executable runs from an MSIX package, whose registry writes are private to it.
+pub fn windows_is_packaged_exe(exe_path: &str) -> bool {
+    exe_path.to_ascii_lowercase().contains(r"\windowsapps\")
+}
+
+/// Whether the `UserChoice` ProgId for `mailto` is Ferryx. An MSIX install gets a generated
+/// `AppX...` ProgId, identified by the AppUserModelID registered under it.
+pub fn windows_mail_status_from_choice(
+    prog_id: Option<&str>,
+    app_user_model_id_query: Option<&str>,
+) -> DefaultBrowserStatus {
+    let prog_id = prog_id.map(str::trim).filter(|id| !id.is_empty());
+    let own_prog_id = prog_id.is_some_and(|id| id.eq_ignore_ascii_case(WINDOWS_MAIL_PROG_ID));
+    let own_package = app_user_model_id_query
+        .is_some_and(|output| output.contains(WINDOWS_MSIX_FAMILY_PREFIX));
+    if own_prog_id || own_package {
+        DefaultBrowserStatus::Default
+    } else {
+        DefaultBrowserStatus::NotDefault {
+            current: prog_id
+                .filter(|id| !id.starts_with("AppX"))
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Current default mail app status. Blocking, like [`status`].
+pub fn mail_status() -> DefaultBrowserStatus {
+    platform::mail_status()
+}
+
+/// Makes Ferryx the default mail app, or opens the OS page where the user does. Only ever
+/// called from an explicit click.
+pub fn make_default_mail() -> Result<MakeDefaultOutcome, String> {
+    platform::make_default_mail()
 }
 
 /// Current default-browser status. Blocking: reads the registry, Launch Services or runs

@@ -15,6 +15,43 @@ fn applications_dir() -> Option<std::path::PathBuf> {
     Some(data_home.join("applications"))
 }
 
+pub fn mail_status() -> DefaultBrowserStatus {
+    match Command::new("xdg-mime")
+        .args(["query", "default", "x-scheme-handler/mailto"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            super::linux_mail_status_from_xdg(&String::from_utf8_lossy(&output.stdout))
+        }
+        Ok(_) => DefaultBrowserStatus::NotDefault { current: None },
+        Err(_) => DefaultBrowserStatus::Unsupported,
+    }
+}
+
+pub fn make_default_mail() -> Result<MakeDefaultOutcome, String> {
+    let exe = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_exe)
+        .map_err(|error| format!("could not locate Ferryx: {error}"))?;
+    let dir = applications_dir().ok_or("no XDG data directory (HOME is unset)")?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let path = dir.join(super::LINUX_MAIL_DESKTOP_FILE);
+    std::fs::write(&path, super::linux_mail_desktop_entry(&exe.to_string_lossy()))
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    let _ = Command::new("update-desktop-database").arg(&dir).status();
+
+    for (program, args) in super::linux_mail_registration_commands() {
+        match Command::new(program).args(&args).status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => return Err(format!("{program} exited with {status}")),
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    }
+    Ok(MakeDefaultOutcome::Requested)
+}
+
 pub fn status() -> DefaultBrowserStatus {
     match Command::new("xdg-settings")
         .args(["get", "default-web-browser"])

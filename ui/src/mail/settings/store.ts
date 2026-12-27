@@ -100,13 +100,14 @@ export const mailSettingsHandler = {
   mailDeleteAccount: (accountId: string): Promise<Result> => callMail("DeleteAccount", [accountId]),
   mailReconnectAccount: (accountId: string): Promise<Result> => callMail("ReconnectAccount", [accountId]),
   mailTestConnection: (paramsJson: string): Promise<Result> => callMail("TestConnection", [paramsJson]),
+  mailProbeServerCertificate: (paramsJson: string): Promise<Result> => callMail("ProbeServerCertificate", [paramsJson]),
   /** Starts the loopback OAuth flow; the transport opens the consent page in the system browser. */
   mailBeginOAuth: async (provider: string): Promise<Result> => {
     const { handler } = await import("../app/mojo_client");
     const started = await handler.beginOAuth(provider, "");
     return started.ok
       ? { ok: true, resultJson: JSON.stringify({ state: started.state }) }
-      : { ok: false, resultJson: started.errorJson };
+      : { ok: false, resultJson: started.errorJson, error: started.error };
   },
   mailOAuthCancel: (state: string) => okOnly("OAuthCancel", [state]),
 

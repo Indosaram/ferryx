@@ -1372,6 +1372,8 @@ impl DaemonServer {
         self.spawn_foreground_observer();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
+        #[cfg(feature = "mail")]
+        crate::daemon::mail_watcher_host::spawn(&self.remote_state);
         self.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);
         self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
         self.spawn_account_probe_scheduler(crate::agent_accounts::PROBE_SCHEDULER_TICK);

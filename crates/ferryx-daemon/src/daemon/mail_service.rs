@@ -20,7 +20,7 @@
 //! copy of the disk can do; they do not make same-user shell access safe.
 
 pub use ferryx_daemon_client::daemon::mail_service::{
-    send_dedupe_key, MailStatus, MAIL_CAPABILITY,
+    send_dedupe_key, MailStatus, MAIL_CAPABILITY, MAIL_SCHEDULE_HANDOFF_CAPABILITY,
 };
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
@@ -159,6 +159,22 @@ mod enabled {
             configured,
             opened: false,
         }
+    }
+
+    /// This computer's accounts as `(id, address)`, opening the mail store.
+    pub async fn accounts() -> Result<Vec<(String, String)>, IpcError> {
+        ensure_open().await?;
+        ferryx_foundation::blocking::run_blocking(|| {
+            let ctx =
+                ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
+            let accounts = ferryx_mail::read::list_accounts(&ctx)
+                .map_err(|error| IpcError::internal(error.to_string()))?;
+            Ok(accounts
+                .into_iter()
+                .map(|account| (account.id, account.email))
+                .collect())
+        })
+        .await
     }
 
     /// Returns the live event sender if the mail backend is already open.
@@ -683,6 +699,12 @@ impl ferryx_remote_gateway::mail_service::MailGatewayService for DaemonMailGatew
 
     fn cached_attachment(&self, path: &str) -> Result<std::path::PathBuf, IpcError> {
         cached_attachment(path)
+    }
+
+    fn accounts(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<Vec<(String, String)>, IpcError>> {
+        Box::pin(accounts())
     }
 }
 

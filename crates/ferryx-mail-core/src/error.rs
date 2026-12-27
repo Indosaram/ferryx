@@ -26,6 +26,9 @@ pub enum AppError {
     #[error("Delivery uncertain: {0}")]
     DeliveryUncertain(String),
 
+    #[error("Not supported by this account: {0}")]
+    Unsupported(crate::mailbox::MailboxOperation),
+
     #[error("AI error: {0}")]
     Ai(String),
 

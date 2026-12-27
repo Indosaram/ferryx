@@ -2,7 +2,7 @@
 name = "ferryx-mail"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.93"
 description = "Mail backend: account auth, IMAP sync and backfill, compose, organize, calendar, crypto and AI over ferryx-mail-core"
 license = "MIT"
 publish = false
@@ -11,7 +11,7 @@ publish = false
 ferryx-mail-core = { path = "../ferryx-mail-core" }
 ferryx-mail-proto = { path = "../ferryx-mail-proto" }
 
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
 tokio-util = "0.7"
 # Pinned to the rusqlite line ferryx already links (libsqlite3-sys 0.30, shared with sqlx-sqlite).
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -34,6 +34,15 @@ sha2 = "0.10"
 pgp = "0.14"
 smallvec = "1"
 rand = "0.8"
+# Mail server discovery for custom domains: RFC 6186 SRV records and Mozilla autoconfig XML.
+hickory-resolver = "0.25"
+roxmltree = "0.21"
+# Exchange (EWS) sign-in. NTLMv2 from sspi (MIT OR Apache-2.0) without its aws-lc-rs default;
+# 0.24 is the first line whose RustCrypto versions agree with russh's; it needs rustc 1.93,
+# which is this crate's rust-version and that of every crate depending on it. The HTTP client asks the
+# operating system's certificate verifier on every platform.
+sspi = { version = "=0.24.0", default-features = false }
+rustls-platform-verifier = "0.7"
 
 [target.'cfg(not(windows))'.dependencies]
 # S/MIME. Same pin and vendoring as src-tauri.
@@ -47,3 +56,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
 ] }
+
+[dev-dependencies]
+tempfile = "3.17"
+# Paused time for the discovery deadline.
+tokio = { version = "1", features = ["test-util"] }

@@ -2,6 +2,15 @@ import { onInboundUrls, takeInboundUrls } from "./browserTauri";
 
 /** The schemes the OS may hand Ferryx. Mirrors `classify_inbound_url` on the Rust side. */
 const WEB_URL = /^https?:\/\/[^/?#\s]+/i;
+const MAILTO_URL = /^mailto:/i;
+const MAILTO_MAX_BYTES = 64 * 1024;
+const utf8Encoder = new TextEncoder();
+
+export function mailtoUrls(urls: readonly string[]): string[] {
+  return urls
+    .map((url) => url.trim())
+    .filter((url) => MAILTO_URL.test(url) && utf8Encoder.encode(url).length <= MAILTO_MAX_BYTES);
+}
 
 /**
  * Keeps only the URLs that can open in a browser tab. The backend drops non-http(s) links before
@@ -23,6 +32,8 @@ export type InboundUrlDelivery = {
   canDrain?: () => boolean;
   /** Opens one URL in a new browser tab. */
   open: (url: string) => void;
+  /** Opens one `mailto:` URL in a mail compose draft. */
+  openMailto?: (url: string) => void;
 };
 
 /**
@@ -39,7 +50,7 @@ export type InboundUrlDelivery = {
  * a drain is in flight is coalesced into that drain rather than dropped. After the disposer runs,
  * nothing opens: a take/listen that resolves late is ignored, and its listener is released.
  */
-export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInboundUrls, canDrain, open }: InboundUrlDelivery): { dispose: () => void; trigger: () => void } {
+export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInboundUrls, canDrain, open, openMailto }: InboundUrlDelivery): { dispose: () => void; trigger: () => void } {
   let disposed = false;
   let draining = false;
   let queuedWhileDraining = false;
@@ -56,11 +67,14 @@ export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInbound
       do {
         queuedWhileDraining = false;
         if (canDrain && !canDrain()) return;
-        const urls = webUrls(await take());
+        const raw = await take();
+        const urls = webUrls(raw);
+        const mailtos = openMailto ? mailtoUrls(raw) : [];
         // Unmounted while the take was in flight: those URLs were drained, and opening tabs for a
         // window that is gone would put them nowhere the user can see.
         if (disposed) return;
         for (const url of urls) open(url);
+        for (const url of mailtos) openMailto?.(url);
       } while (queuedWhileDraining && !disposed);
     } catch {
       // The queue is unchanged on failure, so the next event or start drains it; a broken

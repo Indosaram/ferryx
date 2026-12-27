@@ -2320,7 +2320,7 @@ async fn execute_request<R: tauri::Runtime>(
             } else {
                 error_response(IpcError::new(
                     IpcErrorCode::InvalidArgument,
-                    "an inbound URL must be http or https",
+                    "an inbound URL must be http, https or a mailto: link within 64 KiB",
                 ))
             }
         }

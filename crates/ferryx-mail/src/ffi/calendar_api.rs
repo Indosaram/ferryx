@@ -1397,7 +1397,8 @@ fn shared_calendar_http_client() -> std::result::Result<reqwest::Client, MailFfi
     if let Some(client) = CALENDAR_HTTP_CLIENT.get() {
         return Ok(client.clone());
     }
-    let built = reqwest::Client::builder()
+    let built = ferryx_mail_core::tls::http_client_builder()
+        .map_err(MailFfiError::Core)?
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {

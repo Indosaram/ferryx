@@ -9,7 +9,9 @@ fn database() -> rusqlite::Connection {
         "INSERT INTO accounts (id,email,display_name,auth_type,imap_host,smtp_host,username)
          VALUES ('acc1','acc1@example.invalid','Account 1','password','localhost','localhost','acc1');
          INSERT INTO folders (id,account_id,name,path,folder_type,last_synced_uid,uid_validity)
-         VALUES ('inbox-1','acc1','Inbox','INBOX','inbox',10,1234);",
+         VALUES ('inbox-1','acc1','Inbox','INBOX','inbox',10,1234);
+         INSERT INTO folders (id,account_id,name,path,folder_type,last_synced_uid,uid_validity)
+         VALUES ('trash-1','acc1','Trash','Trash','trash',0,1234);",
     )
     .unwrap();
     conn
@@ -18,6 +20,7 @@ fn database() -> rusqlite::Connection {
 fn envelope_with_sender(uid: u32, from: &str, subject: &str) -> ImapEnvelope {
     ImapEnvelope {
         uid,
+        remote_id: None,
         message_id: format!("<{uid}@example.invalid>"),
         in_reply_to: None,
         subject: subject.to_string(),
@@ -88,7 +91,7 @@ fn review_overlapping_sync_pages_apply_incoming_rules_once() {
         match action {
             "mark_read" => assert!(state.unwrap().1, "second pass undid mark-read rule"),
             "add_star" => assert!(state.unwrap().2, "second pass undid star rule"),
-            "delete" => assert!(state.is_none(), "second pass resurrected deleted mail"),
+            "delete" => assert_eq!(state.unwrap().0, "trash-1", "second pass undid the rule"),
             _ => assert_eq!(state.unwrap().0, "archive"),
         }
         assert_eq!(
@@ -240,7 +243,7 @@ fn incoming_rule_star_sets_flag_and_queues_remote_mutation() {
 }
 
 #[test]
-fn incoming_rule_delete_removes_email_and_queues_remote_mutation() {
+fn incoming_rule_delete_moves_email_to_trash_and_queues_remote_move() {
     let mut conn = database();
     add_rule(
         &conn,
@@ -260,20 +263,21 @@ fn incoming_rule_delete_removes_email_and_queues_remote_mutation() {
     let (_inserted, arrivals) =
         sync_envelopes_into_cache(&mut conn, "acc1", &target, &[env], 1234).unwrap();
 
-    // Email row must not exist in emails table
-    let count: i64 = conn
+    // The message is kept, in Trash
+    let folder_id: String = conn
         .query_row(
-            "SELECT COUNT(*) FROM emails WHERE account_id = 'acc1' AND uid = 11",
+            "SELECT folder_id FROM emails WHERE message_id = '<11@example.invalid>'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 0, "deleted email row still present in database");
+    assert_eq!(folder_id, "trash-1");
 
     // Durable remote intent queued in pending_mutations
     let mutations = offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
     assert_eq!(mutations.len(), 1, "rule deletion discarded remote intent");
-    assert_eq!(mutations[0].mutation_type, "delete");
+    assert_eq!(mutations[0].mutation_type, "move");
+    assert_eq!(mutations[0].target_folder.as_deref(), Some("Trash"));
     assert_eq!(mutations[0].email_uid, Some(11));
     assert_eq!(mutations[0].folder_path.as_deref(), Some("INBOX"));
 
@@ -282,6 +286,38 @@ fn incoming_rule_delete_removes_email_and_queues_remote_mutation() {
         arrivals.iter().all(|a| a.cursor != 11),
         "deleted email was published as arrival notification"
     );
+}
+
+#[test]
+fn incoming_rule_delete_without_trash_keeps_and_announces_the_message() {
+    let mut conn = database();
+    conn.execute("DELETE FROM folders WHERE id = 'trash-1'", [])
+        .unwrap();
+    add_rule(
+        &conn,
+        "rule-delete",
+        "acc1",
+        "Delete Rule",
+        json!([{"field": "from", "operator": "equals", "value": "spammer@example.invalid"}]),
+        json!([{"type": "delete"}]),
+    );
+    let target = sync_targets(&conn, "acc1")
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path == "INBOX")
+        .unwrap();
+
+    // The second delivery of the same message finds the execution already claimed.
+    for uid in [11, 12] {
+        let mut env = envelope_with_sender(uid, "spammer@example.invalid", "Spam offer");
+        env.message_id = "<twice@example.invalid>".into();
+        let (_inserted, arrivals) =
+            sync_envelopes_into_cache(&mut conn, "acc1", &target, &[env], 1234).unwrap();
+        assert!(arrivals.iter().any(|a| a.cursor == u64::from(uid)));
+    }
+    assert!(offline_queue::list_pending_mutations(&conn, "acc1")
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -845,4 +881,253 @@ fn invalid_rule_row_fails_sync_truthfully_and_rolls_back() {
         )
         .unwrap();
     assert_eq!(count, 0, "envelope persisted after invalid rule failure");
+}
+
+/// One IMAP server shared by two stores. It tracks which UID each mailbox
+/// holds, and like a real server ignores UIDs that are no longer there.
+#[derive(Default)]
+struct SharedServer {
+    mailboxes: std::collections::BTreeMap<String, Vec<u32>>,
+    next_uid: u32,
+    selected: String,
+    moves: usize,
+    expunges: usize,
+}
+
+impl SharedServer {
+    fn reply(&mut self, tag: &str, command: &str) -> String {
+        let upper = command.to_uppercase();
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let mut untagged = String::new();
+        if upper.starts_with("SELECT ") {
+            let name = words[1].trim_matches('"').to_string();
+            let exists = self.mailboxes.get(&name).map_or(0, Vec::len);
+            self.selected = name;
+            untagged = format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY 1234] epoch\r\n");
+        } else if upper.starts_with("CAPABILITY") {
+            untagged = "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n".into();
+        } else if upper.starts_with("UID FETCH ") {
+            let held = &self.mailboxes[&self.selected];
+            for (index, uid) in words[2].split(',').filter_map(|u| u.parse().ok()).enumerate() {
+                if held.contains(&uid) {
+                    untagged.push_str(&format!("* {} FETCH (UID {uid} FLAGS ())\r\n", index + 1));
+                }
+            }
+        } else if upper.starts_with("UID MOVE ") {
+            self.moves += 1;
+            let uid: u32 = words[2].parse().expect("single UID move");
+            let target = words[3].trim_matches('"').to_string();
+            let source = self.mailboxes.get_mut(&self.selected).expect("selected");
+            if let Some(at) = source.iter().position(|held| *held == uid) {
+                source.remove(at);
+                self.next_uid += 1;
+                let moved = self.next_uid;
+                self.mailboxes.entry(target).or_default().push(moved);
+            }
+        } else if upper.starts_with("UID SEARCH ") {
+            let uids: String = self.mailboxes[&self.selected]
+                .iter()
+                .map(|uid| format!(" {uid}"))
+                .collect();
+            untagged = format!("* SEARCH{uids}\r\n");
+        } else if upper.contains("EXPUNGE") {
+            self.expunges += 1;
+        } else if upper == "LOGOUT" {
+            untagged = "* BYE done\r\n".into();
+        }
+        format!("{untagged}{tag} OK complete\r\n")
+    }
+}
+
+struct SharedServerFixture {
+    port: u16,
+    state: std::sync::Arc<std::sync::Mutex<SharedServer>>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SharedServerFixture {
+    fn new(server: SharedServer) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rustls::pki_types::CertificateDer::from(
+            include_bytes!("../../ferryx-mail-core/src/imap_review_fixtures/localhost.der").to_vec(),
+        );
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+            include_bytes!("../../ferryx-mail-core/src/imap_review_fixtures/localhost-key.der")
+                .to_vec(),
+        );
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key.into())
+                .expect("valid TLS fixture config"),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("add localhost cert");
+        ferryx_mail_core::imap_client::set_test_root_certs_for_fixture(Some(roots));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback IMAP");
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(server));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (served, stop) = (Arc::clone(&state), Arc::clone(&shutdown));
+        let handle = std::thread::spawn(move || {
+            while let Ok((socket, _)) = listener.accept() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let session = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut wire = BufReader::new(rustls::StreamOwned::new(session, socket));
+                if wire.get_mut().write_all(b"* OK IMAP4rev1 ready\r\n").is_err() {
+                    continue;
+                }
+                let _ = wire.get_mut().flush();
+                let mut line = String::new();
+                while wire.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim_end();
+                    let (tag, command) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+                    let reply = served.lock().unwrap().reply(tag, command);
+                    let _ = wire.get_mut().write_all(reply.as_bytes());
+                    let _ = wire.get_mut().flush();
+                    if command.eq_ignore_ascii_case("LOGOUT") {
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+        Self {
+            port,
+            state,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for SharedServerFixture {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        ferryx_mail_core::imap_client::set_test_root_certs_for_fixture(None);
+    }
+}
+
+/// One device: its own store, the shared account and the same delete rule.
+fn device(port: u16) -> crate::state::AppCtx {
+    let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
+    {
+        let conn = ctx.pool.get().unwrap();
+        conn.execute(
+            "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+            [port],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE folders SET uid_validity=1234, last_synced_uid=10 WHERE id='fold1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (id,account_id,name,path,folder_type,last_synced_uid,uid_validity)
+             VALUES ('trash-1','acc1','Trash','Trash','trash',0,1234)",
+            [],
+        )
+        .unwrap();
+        add_rule(
+            &conn,
+            "rule-shared",
+            "acc1",
+            "Promotions",
+            json!([{"field":"from","operator":"equals","value":"promo@example.invalid"}]),
+            json!([{"type":"mark_read"}, {"type":"delete"}]),
+        );
+    }
+    ctx
+}
+
+/// Syncs one envelope of the shared message into `path`; returns arrivals.
+fn arrive(ctx: &crate::state::AppCtx, path: &str, uid: u32) -> usize {
+    let mut conn = ctx.pool.get().unwrap();
+    let target = sync_targets(&conn, "acc1")
+        .unwrap()
+        .into_iter()
+        .find(|folder| folder.path == path)
+        .unwrap();
+    let mut envelope = envelope_with_sender(uid, "promo@example.invalid", "Sale");
+    envelope.message_id = "<shared@example.invalid>".into();
+    let (_inserted, arrivals) =
+        sync_envelopes_into_cache(&mut conn, "acc1", &target, &[envelope], 1234).unwrap();
+    arrivals.len()
+}
+
+fn pending(ctx: &crate::state::AppCtx) -> usize {
+    let conn = ctx.pool.get().unwrap();
+    offline_queue::list_pending_mutations(&conn, "acc1")
+        .unwrap()
+        .len()
+}
+
+fn completed_executions(ctx: &crate::state::AppCtx) -> i64 {
+    ctx.pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM mail_rule_executions WHERE completed_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn two_devices_apply_a_rule_once_against_one_server() {
+    let _guard = crate::test_support::global_ctx_guard();
+    let mut server = SharedServer::default();
+    server.mailboxes.insert("INBOX".into(), vec![11]);
+    server.mailboxes.insert("Trash".into(), Vec::new());
+    let server = SharedServerFixture::new(server);
+    let first = device(server.port);
+    let second = device(server.port);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let flush = |ctx: &crate::state::AppCtx| {
+        runtime
+            .block_on(crate::ffi::write_api::flush_pending_mail(ctx, "acc1"))
+            .unwrap()
+    };
+
+    // Both engines see the same arrival before either has delivered.
+    assert_eq!(arrive(&first, "INBOX", 11), 0);
+    assert_eq!(arrive(&second, "INBOX", 11), 0);
+    assert_eq!((pending(&first), pending(&second)), (2, 2));
+
+    assert_eq!(flush(&first), 2);
+    // The second engine finds the item already moved and records completion.
+    assert_eq!(flush(&second), 2);
+    assert_eq!((pending(&first), pending(&second)), (0, 0));
+    assert_eq!(completed_executions(&first), 1);
+    assert_eq!(completed_executions(&second), 1);
+    {
+        let state = server.state.lock().unwrap();
+        assert!(state.mailboxes["INBOX"].is_empty());
+        assert_eq!(state.mailboxes["Trash"].len(), 1);
+        assert_eq!(state.moves, 1, "the second device moved it again");
+        assert_eq!(state.expunges, 0, "a rule deleted permanently");
+    }
+
+    // Neither the copy in Trash nor the same message put back re-runs the rule.
+    let in_trash = server.state.lock().unwrap().mailboxes["Trash"][0];
+    for ctx in [&first, &second] {
+        assert_eq!(arrive(ctx, "Trash", in_trash), 0);
+        assert_eq!(arrive(ctx, "INBOX", 12), 0);
+        assert_eq!(pending(ctx), 0, "the rule ran again after the move");
+    }
 }

@@ -36,6 +36,23 @@ fn state() -> &'static Mutex<Registration> {
     STATE.get_or_init(|| Mutex::new(Registration::Idle))
 }
 
+/// The start of the error a denied alert prompt returns.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) const PERMISSION_DENIED: &str = "notifications were not allowed";
+
+/// Runs `work` on the main thread, or in place before the app handle exists.
+#[cfg(target_os = "ios")]
+pub(crate) fn on_main_thread(work: impl FnOnce() + Send + 'static) {
+    match APP.get() {
+        Some(app) => {
+            if let Err(error) = app.run_on_main_thread(work) {
+                eprintln!("main thread work was dropped: {error}");
+            }
+        }
+        None => work(),
+    }
+}
+
 pub fn set_registered(token: String) {
     *state()
         .lock()
@@ -101,11 +118,13 @@ pub const NATIVE_PENDING_OPEN_URLS_KEY: &str = "__ferryxPendingOpenUrls";
 /// The window event carrying `{ captured: bool }` when screen recording or mirroring toggles.
 pub const SCREEN_CAPTURE_EVENT: &str = "ferryx:screen-capture-changed";
 
-const TAP_URL_PREFIXES: [&str; 4] = [
+const TAP_URL_PREFIXES: [&str; 5] = [
     "/?panel=decision&session=",
     "/?panel=session&session=",
     "/?panel=chat&thread=",
     "/#/supervisor?session=",
+    // A due scheduled mail (`mail::notices`).
+    "/?panel=mail&scheduled=",
 ];
 /// The hub's link that opens the decision panel without naming a card.
 const PANEL_ONLY_TAP_URL: &str = "/?panel=decision";
@@ -557,6 +576,7 @@ mod ios {
         let token = hex_token(bytes);
         record_launch_note(&format!("token received {}", token.len()));
         record_token_for_diagnostics(&token);
+        crate::push::ios::store_token(&token, super::apns_sandbox());
         set_registered(token);
         notify_waiter();
     }
@@ -834,6 +854,16 @@ mod ios {
     ) {
         // SAFETY: UIKit passes a live NSDictionary (or nil) for `userInfo`.
         let envelope = unsafe { extract_envelope_from_user_info(user_info) };
+        // A silent agent withdrawal keeps its own path below; relay signals go to the hooks.
+        if !envelope.as_ref().is_some_and(super::is_clear_envelope) {
+            // SAFETY: as above.
+            let signal = unsafe { user_info_json(user_info) }
+                .and_then(|info| crate::push::fields_from_apns(&info));
+            if let Some(fields) = signal {
+                crate::push::ios::handle_signal(fields, completion);
+                return;
+            }
+        }
         let Some(envelope) = envelope else {
             unsafe {
                 finish_unhandled_remote_notification(this, cmd, application, user_info, completion);
@@ -943,6 +973,27 @@ mod ios {
         let data = data.ok()?;
         let bytes = nsdata_bytes(&data);
         super::parse_raw_envelope(super::RawEnvelopePayload::JsonBytes(&bytes))
+    }
+
+    /// The whole `userInfo` as JSON; APNs payloads are JSON objects.
+    unsafe fn user_info_json(user_info: *mut AnyObject) -> Option<serde_json::Value> {
+        let user_info = user_info.as_ref()?;
+        let json_class = AnyClass::get(c"NSJSONSerialization")?;
+        let is_valid: objc2::runtime::Bool =
+            objc2::msg_send![json_class, isValidJSONObject: user_info];
+        if !is_valid.as_bool() {
+            return None;
+        }
+        let data: Result<
+            objc2::rc::Retained<objc2_foundation::NSData>,
+            objc2::rc::Retained<objc2_foundation::NSError>,
+        > = objc2::msg_send![
+            json_class,
+            dataWithJSONObject: user_info,
+            options: 0usize,
+            error: _
+        ];
+        serde_json::from_slice(&nsdata_bytes(&data.ok()?)).ok()
     }
 
     unsafe fn shared_ledger_path() -> Option<std::path::PathBuf> {
@@ -1108,6 +1159,15 @@ mod ios {
         completion: &block2::Block<dyn Fn()>,
     ) {
         // SAFETY: UIKit passes a live UNNotificationResponse (or nil).
+        if unsafe { is_attention_response(response) } {
+            if let Ok(platform) = crate::mail::keystore::app_platform() {
+                crate::mail::alerts::spawn_run(
+                    platform,
+                    crate::mail::alerts::Reason::AttentionNotice,
+                );
+            }
+        }
+        // SAFETY: as above.
         if let Some(url) = unsafe { response_url(response) } {
             let delivery = super::deliver_notification_tap(&url);
             record_launch_note(match delivery {
@@ -1131,6 +1191,12 @@ mod ios {
         completion: &block2::Block<dyn Fn(usize)>,
     ) {
         let captured = super::SCREEN_CAPTURED.load(std::sync::atomic::Ordering::Acquire);
+        // A due scheduled send has no in-app chip, so it is announced in front too.
+        // SAFETY: UIKit calls this on the main thread with a live UNNotification.
+        if !captured && unsafe { is_due_mail_notice(notification) } {
+            completion.call((super::PRESENT_BANNER | super::PRESENT_LIST | super::PRESENT_SOUND,));
+            return;
+        }
         // SAFETY: UIKit calls this on the main thread with a live UNNotification.
         let (active, level) = unsafe { (app_is_active(), interruption_level(notification)) };
         if active || captured {
@@ -1154,6 +1220,20 @@ mod ios {
         state == 0
     }
 
+    unsafe fn is_due_mail_notice(notification: *mut AnyObject) -> bool {
+        let Some(notification) = notification.as_ref() else {
+            return false;
+        };
+        let request: *mut AnyObject = objc2::msg_send![notification, request];
+        let Some(request) = request.as_ref() else {
+            return false;
+        };
+        let identifier: *mut objc2_foundation::NSString = objc2::msg_send![request, identifier];
+        identifier
+            .as_ref()
+            .is_some_and(|identifier| crate::mail::notices::is_due_notice(&identifier.to_string()))
+    }
+
     unsafe fn interruption_level(notification: *mut AnyObject) -> usize {
         let Some(notification) = notification.as_ref() else {
             return 1;
@@ -1170,12 +1250,23 @@ mod ios {
     }
 
     /// `response.notification.request.content.userInfo["url"]`, when it is a string.
-    unsafe fn response_url(response: *mut AnyObject) -> Option<String> {
+    unsafe fn response_user_info(response: *mut AnyObject) -> Option<*mut AnyObject> {
         let response = response.as_ref()?;
         let notification: *mut AnyObject = objc2::msg_send![response, notification];
         let request: *mut AnyObject = objc2::msg_send![notification.as_ref()?, request];
         let content: *mut AnyObject = objc2::msg_send![request.as_ref()?, content];
-        let user_info: *mut AnyObject = objc2::msg_send![content.as_ref()?, userInfo];
+        Some(objc2::msg_send![content.as_ref()?, userInfo])
+    }
+
+    /// Whether the tapped notification is the relay's attention notice.
+    unsafe fn is_attention_response(response: *mut AnyObject) -> bool {
+        response_user_info(response)
+            .and_then(|user_info| user_info_json(user_info))
+            .is_some_and(|info| info["ferryx"]["kind"] == "attention-notice")
+    }
+
+    unsafe fn response_url(response: *mut AnyObject) -> Option<String> {
+        let user_info = response_user_info(response)?;
         let key = objc2_foundation::NSString::from_str("url");
         let value: *mut AnyObject = objc2::msg_send![user_info.as_ref()?, objectForKey: &*key];
         let value = value.as_ref()?;
@@ -1452,12 +1543,13 @@ mod ios {
                 move |granted: Bool, error: *mut objc2_foundation::NSError| {
                     if !granted.as_bool() {
                         let reason = if error.is_null() {
-                            "notifications were not allowed".to_string()
+                            super::PERMISSION_DENIED.to_string()
                         } else {
                             // SAFETY: a non-null error is the object the callback passed.
                             let error = unsafe { &*error };
                             format!(
-                                "notifications were not allowed: {}",
+                                "{}: {}",
+                                super::PERMISSION_DENIED,
                                 error.localizedDescription()
                             )
                         };

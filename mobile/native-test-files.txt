@@ -1,0 +1,13 @@
+# Native Swift (.swift) and Kotlin (.kt) tests run by .github/workflows/mobile-mail.yml through
+# mobile/scripts/native-tests.mjs. One test per line, repo-relative:
+#   <test file> <source file under test>... [-- <argument of the test binary>...]
+# The run fails when a listed file is not run or a native test file is not listed here.
+mobile/ios-templates/CarPlay/tests/grammar_test.swift mobile/ios-templates/CarPlay/UtteranceGrammar.swift mobile/ios-templates/CarPlay/CarPlayChat.swift mobile/ios-templates/CarPlay/CarPlayRustBridge.swift
+mobile/android-templates/tests/CarAutoTest.kt mobile/android-templates/auto/CarAutoLogic.kt
+mobile/ios-templates/extensions/tests/sealed_push_test.swift mobile/ios-templates/extensions/shared/SealedPush.swift -- contracts/notification-wire-vectors.json
+mobile/ios-templates/extensions/tests/mail_alert_test.swift mobile/ios-templates/extensions/shared/MailAlert.swift
+mobile/android-templates/tests/PushPayloadTest.kt mobile/android-templates/PushPayloadDecoder.kt
+mobile/android-templates/tests/PushRoutingTest.kt mobile/android-templates/PushRouting.kt -- crates/ferryx-push/fixtures
+mobile/android-templates/tests/MailPolicyTest.kt mobile/android-templates/MailPolicy.kt
+mobile/android-templates/tests/ReceivedShareTest.kt mobile/android-templates/ReceivedShareStore.kt
+mobile/android-templates/tests/LiveUpdateStateTest.kt mobile/android-templates/LiveUpdateManager.kt

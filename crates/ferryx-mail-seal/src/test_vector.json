@@ -1,0 +1,13 @@
+{
+  "keyId": "k1",
+  "deviceId": "device-1",
+  "mailboxHandle": "mailbox-1",
+  "version": 7,
+  "recipientPrivateKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "recipientPublicKey": "j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8=",
+  "ephemeralPrivateKey": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+  "ephemeralPublicKey": "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=",
+  "nonce": "AQIDBAUGBwgJCgsM",
+  "ciphertext": "jQkTm/pnPtR/NzK7dRkWcfYcAinm1olqB0l0gI1z3UyOomRF4KhnFt2DB8gu7ErT9H2k25kdYoZwAHySGLjOzLtH7gQmAJjlbSwqnpboZ8oRbLiMJSy3qVwyK5Yij3X2l9IWr+Lv9KGt0+aZg1fNE5lC6wTqN37MBgTz3mxzUIcm5YzaMg==",
+  "plaintext": "{\"protocol\":\"imap\",\"host\":\"imap.naver.com\",\"port\":993,\"username\":\"vector@naver.com\",\"password\":\"app-password-vector\"}"
+}

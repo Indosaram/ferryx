@@ -168,6 +168,7 @@ fn accounts_changed_event_emission_and_reconnect() {
         oauth2_access_token: None,
         oauth2_refresh_token: None,
         oauth2_expires_at: None,
+        tls_pin_sha256: None,
     };
     let response = crate::account::create_account(&mut conn, &ctx.credential_key, req).unwrap();
     // The pool is one shared connection: release it before reconnect and delete take it.

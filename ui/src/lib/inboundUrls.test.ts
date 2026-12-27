@@ -256,3 +256,30 @@ describe("startInboundUrlDelivery", () => {
     delivery.dispose();
   });
 });
+
+describe("mailto delivery", () => {
+  it("opens a cold-start link and a later one once each, outside the browser tabs", async () => {
+    const queue = ["mailto:cold@example.test", "mailto:a@example.test?body=" + "a".repeat(64 * 1024)];
+    const state = { listener: null as (() => void) | null };
+    const take = vi.fn(async () => queue.splice(0, queue.length));
+    const tabs: string[] = [];
+    const drafts: string[] = [];
+    const delivery = startInboundUrlDelivery({
+      take,
+      on: async (listener) => {
+        state.listener = listener;
+        return () => {};
+      },
+      open: (url) => tabs.push(url),
+      openMailto: (url) => drafts.push(url),
+    });
+    await take.mock.results[0].value;
+    queue.push("mailto:running@example.test");
+    state.listener?.();
+    await take.mock.results[1].value;
+
+    expect(drafts).toEqual(["mailto:cold@example.test", "mailto:running@example.test"]);
+    expect(tabs).toEqual([]);
+    delivery.dispose();
+  });
+});

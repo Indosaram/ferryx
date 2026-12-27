@@ -606,7 +606,8 @@ pub async fn sync_caldav_calendar(
     account_id: &str,
 ) -> Result<GoogleCalendarSyncResult> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = reqwest::Client::builder()
+    let client = ferryx_mail_core::tls::http_client_builder()
+        .map_err(MailFfiError::Core)?
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {
@@ -831,7 +832,8 @@ pub async fn create_caldav_event(
     req: &CreateEventRequest,
 ) -> Result<CaldavUpsertedEvent> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = reqwest::Client::builder()
+    let client = ferryx_mail_core::tls::http_client_builder()
+        .map_err(MailFfiError::Core)?
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {
@@ -880,7 +882,8 @@ pub async fn update_caldav_event(
     req: &UpdateEventRequest,
 ) -> Result<CaldavUpsertedEvent> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = reqwest::Client::builder()
+    let client = ferryx_mail_core::tls::http_client_builder()
+        .map_err(MailFfiError::Core)?
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {
@@ -924,7 +927,8 @@ pub async fn delete_caldav_event(
     existing_etag: Option<&str>,
 ) -> Result<()> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = reqwest::Client::builder()
+    let client = ferryx_mail_core::tls::http_client_builder()
+        .map_err(MailFfiError::Core)?
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| {

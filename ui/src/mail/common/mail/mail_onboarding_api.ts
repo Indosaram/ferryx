@@ -14,6 +14,8 @@ export interface MailOnboardingApi {
   listAccounts(): Promise<MailHandlerResult>;
   addAccount(requestJson: string): Promise<MailHandlerResult>;
   testConnection(paramsJson: string): Promise<MailHandlerResult>;
+  discoverMailSettings(email: string): Promise<MailHandlerResult>;
+  probeServerCertificate(paramsJson: string): Promise<MailHandlerResult>;
   deleteAccount(accountId: string): Promise<MailHandlerResult>;
   beginOAuth(provider: string): Promise<MailBeginOAuthResult>;
   // Optional — welcome only (translation step); maho_mail omits → step skipped

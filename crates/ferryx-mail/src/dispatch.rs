@@ -121,6 +121,10 @@ use crate::ffi::onboarding_api::MahoMailRefreshOAuthToken;
 use crate::ffi::onboarding_api::MahoMailTestConnection;
 use crate::ffi::onboarding_api::MahoMailUpdateAccount;
 use crate::ffi::organize_api::MahoMailAddLabelToEmail;
+use crate::ffi::organize_api::handoff::{
+    MahoMailAcceptScheduleHandoff, MahoMailBeginScheduleHandoff, MahoMailCancelScheduleHandoff,
+    MahoMailQueryScheduleHandoff, MahoMailSettleScheduleHandoff,
+};
 use crate::ffi::organize_api::MahoMailCancelScheduledSend;
 use crate::ffi::organize_api::MahoMailClassifyEmailsSmart;
 use crate::ffi::organize_api::MahoMailClearReminder;
@@ -145,9 +149,11 @@ use crate::ffi::organize_api::MahoMailMuteThread;
 use crate::ffi::organize_api::MahoMailPinEmail;
 use crate::ffi::organize_api::MahoMailRemoveLabelFromEmail;
 use crate::ffi::organize_api::MahoMailReorderMailRules;
+use crate::ffi::organize_api::MahoMailRescheduleScheduledSend;
 use crate::ffi::organize_api::MahoMailRetryScheduledSend;
 use crate::ffi::organize_api::MahoMailSaveSearch;
 use crate::ffi::organize_api::MahoMailScheduleSend;
+use crate::ffi::organize_api::MahoMailSendScheduledNow;
 use crate::ffi::organize_api::MahoMailSetReminder;
 use crate::ffi::organize_api::MahoMailSnoozeEmail;
 use crate::ffi::organize_api::MahoMailStartScheduler;
@@ -220,6 +226,12 @@ impl DispatchError {
             {
                 crate::ffi::onboarding_api::MAIL_CREDENTIALS_REQUIRED
             }
+            // A pinned loopback certificate changed: the UI asks to confirm the new one.
+            Self::Failed(message)
+                if message.contains(ferryx_mail_core::tls::CERTIFICATE_CHANGED) =>
+            {
+                ferryx_mail_core::tls::CERTIFICATE_CHANGED
+            }
             // An RSVP saved while its organizer reply waits offline in the queue.
             Self::Failed(message)
                 if message.contains(crate::ffi::calendar_api::MAIL_RSVP_REPLY_QUEUED) =>
@@ -278,7 +290,10 @@ pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
     };
     match name {
         "SendEmail" | "QueueEmail" | "FlushOutbox" | "RetryOutboxItem" | "ScheduleSend"
-        | "RetryScheduledSend" | "SendMdnReceipt" | "DelegateEmail" | "UpdateRsvp" => {
+        | "RetryScheduledSend" | "RescheduleScheduledSend" | "SendScheduledNow" | "SendMdnReceipt"
+        | "AcceptScheduleHandoff" | "BeginScheduleHandoff" | "CancelScheduleHandoff"
+        | "SettleScheduleHandoff"
+        | "DelegateEmail" | "UpdateRsvp" => {
             Some("sends mail as the owner")
         }
         // A public key export is harmless; the private half, or an unreadable flag, is not.
@@ -306,6 +321,10 @@ pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
         | "DeleteAccount"
         | "ReconnectAccount"
         | "TestConnection"
+        | "DiscoverMailSettings"
+        | "DiscoverExchange"
+        | "ProbeServerCertificate"
+        | "ProbeMicrosoftAccess"
         | "OAuthStartUrl"
         | "OAuthComplete"
         | "OAuthLoopbackSignIn"
@@ -333,6 +352,7 @@ pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
 
 /// Every method `dispatch` answers, sorted.
 pub const METHODS: &[&str] = &[
+    "AcceptScheduleHandoff",
     "AddAccount",
     "AddLabelToEmail",
     "AdjustTone",
@@ -347,8 +367,10 @@ pub const METHODS: &[&str] = &[
     "BatchMove",
     "BatchPermanentDelete",
     "BatchToggleStar",
+    "BeginScheduleHandoff",
     "BlockSender",
     "CallBackend",
+    "CancelScheduleHandoff",
     "CancelScheduledSend",
     "CheckEventConflict",
     "ClassifyEmail",
@@ -380,6 +402,8 @@ pub const METHODS: &[&str] = &[
     "DeleteSignature",
     "DeleteSmimeIdentity",
     "DeleteTemplate",
+    "DiscoverExchange",
+    "DiscoverMailSettings",
     "DownloadAttachment",
     "DuplicateCalendarEvent",
     "EncryptAttachmentPgp",
@@ -395,6 +419,7 @@ pub const METHODS: &[&str] = &[
     "GeneratePgpKey",
     "GenerateRsvpReply",
     "GetAccount",
+    "GetAccountCapabilities",
     "GetAiActionHistory",
     "GetAiConfig",
     "GetAppSetting",
@@ -453,12 +478,16 @@ pub const METHODS: &[&str] = &[
     "PermanentDeleteEmail",
     "PinEmail",
     "PopulateContactsFromHistory",
+    "ProbeMicrosoftAccess",
+    "ProbeServerCertificate",
+    "QueryScheduleHandoff",
     "QueueEmail",
     "ReconnectAccount",
     "RefreshOAuthToken",
     "RemoveLabelFromEmail",
     "RenameFolder",
     "ReorderMailRules",
+    "RescheduleScheduledSend",
     "RetryOutboxItem",
     "RetryScheduledSend",
     "SaveAiConfig",
@@ -471,6 +500,7 @@ pub const METHODS: &[&str] = &[
     "SearchEmails",
     "SearchEmailsRemote",
     "SendEmail",
+    "SendScheduledNow",
     "SetAppSetting",
     "SetCalendarVisibility",
     "SetDefaultPgpKey",
@@ -478,6 +508,7 @@ pub const METHODS: &[&str] = &[
     "SetEmailNote",
     "SetGatekeeperEnabled",
     "SetReminder",
+    "SettleScheduleHandoff",
     "SignEmailPgp",
     "SignEmailSmime",
     "SnoozeEmail",
@@ -1138,6 +1169,34 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 )
             })
         }
+        // Which actions reach the account's server, so the UI can hide the others.
+        "GetAccountCapabilities" => {
+            let account_id = args.str(0, "account_id")?;
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let capabilities = tokio::task::spawn_blocking(move || {
+                ctx.with_db(|conn| crate::capabilities::account_capabilities(conn, &account_id))
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("GetAccountCapabilities join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(capabilities)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
+        }
+        "ProbeMicrosoftAccess" => {
+            let account_id = args.str(0, "account_id")?;
+            let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let access = tokio::task::spawn_blocking(move || {
+                crate::graph::access::probe_microsoft_access(
+                    &ctx.pool,
+                    &ctx.credential_key,
+                    &account_id,
+                )
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("ProbeMicrosoftAccess join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(access).map_err(|e| DispatchError::Failed(e.to_string()));
+        }
         "GetAccount" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
             call(method, |cb, ud| {
@@ -1605,6 +1664,19 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
                 MahoMailRetryOutboxItem(item_id.as_ptr(), cb, ud)
             })
         }
+        "RescheduleScheduledSend" => {
+            let id = cstr(args.str(0, "id")?)?;
+            let scheduled_at = cstr(args.str(1, "scheduled_at")?)?;
+            call(method, |cb, ud| {
+                MahoMailRescheduleScheduledSend(id.as_ptr(), scheduled_at.as_ptr(), cb, ud)
+            })
+        }
+        "SendScheduledNow" => {
+            let id = cstr(args.str(0, "id")?)?;
+            call(method, |cb, ud| {
+                MahoMailSendScheduledNow(id.as_ptr(), cb, ud)
+            })
+        }
         "RetryScheduledSend" => {
             let id = cstr(args.str(0, "id")?)?;
             call(method, |cb, ud| {
@@ -1629,6 +1701,56 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             let account_id = cstr(args.str(2, "account_id")?)?;
             call(method, |cb, ud| {
                 MahoMailSaveSearch(name.as_ptr(), query.as_ptr(), account_id.as_ptr(), cb, ud)
+            })
+        }
+        "AcceptScheduleHandoff" => {
+            let request_json = cstr(args.str(0, "request_json")?)?;
+            call(method, |cb, ud| {
+                MahoMailAcceptScheduleHandoff(request_json.as_ptr(), cb, ud)
+            })
+        }
+        "QueryScheduleHandoff" => {
+            let id = cstr(args.str(0, "schedule_id")?)?;
+            call(method, |cb, ud| {
+                MahoMailQueryScheduleHandoff(id.as_ptr(), cb, ud)
+            })
+        }
+        "CancelScheduleHandoff" => {
+            let id = cstr(args.str(0, "schedule_id")?)?;
+            call(method, |cb, ud| {
+                MahoMailCancelScheduleHandoff(id.as_ptr(), cb, ud)
+            })
+        }
+        "BeginScheduleHandoff" => {
+            let id = cstr(args.str(0, "id")?)?;
+            let host = cstr(args.str(1, "host")?)?;
+            let label = cstr(args.str(2, "label")?)?;
+            let resume = cstr(args.str(3, "resume")?)?;
+            call(method, |cb, ud| {
+                MahoMailBeginScheduleHandoff(
+                    id.as_ptr(),
+                    host.as_ptr(),
+                    label.as_ptr(),
+                    resume.as_ptr(),
+                    cb,
+                    ud,
+                )
+            })
+        }
+        "SettleScheduleHandoff" => {
+            let id = cstr(args.str(0, "id")?)?;
+            let handoff_id = cstr(args.str(1, "handoff_id")?)?;
+            let state = cstr(args.str(2, "state")?)?;
+            let scheduled_at = cstr(args.str(3, "scheduled_at")?)?;
+            call(method, |cb, ud| {
+                MahoMailSettleScheduleHandoff(
+                    id.as_ptr(),
+                    handoff_id.as_ptr(),
+                    state.as_ptr(),
+                    scheduled_at.as_ptr(),
+                    cb,
+                    ud,
+                )
             })
         }
         "ScheduleSend" => {
@@ -1792,6 +1914,48 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             call(method, |cb, ud| {
                 MahoMailTestAiConnection(config_json.as_ptr(), cb, ud)
             })
+        }
+        "DiscoverExchange" => {
+            let request = serde_json::from_str::<crate::ews::autodiscover::DiscoverRequest>(
+                &args.str(0, "params_json")?,
+            )
+            .map_err(|e| DispatchError::InvalidArgument {
+                name: "params_json".into(),
+                // The parse error could quote the password.
+                reason: format!("invalid request at column {}", e.column()),
+            })?;
+            let discovery = tokio::task::spawn_blocking(move || {
+                crate::ews::autodiscover::discover(&request)
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("DiscoverExchange join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(discovery)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
+        }
+        "DiscoverMailSettings" => {
+            let email = args.str(0, "email")?;
+            let discovery = crate::discovery::discover_mail_settings(&email)
+                .await
+                .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(discovery)
+                .map_err(|e| DispatchError::Failed(e.to_string()));
+        }
+        "ProbeServerCertificate" => {
+            let params = serde_json::from_str::<crate::account::CertificateProbeParams>(
+                &args.str(0, "params_json")?,
+            )
+            .map_err(|e| DispatchError::InvalidArgument {
+                name: "params_json".into(),
+                reason: e.to_string(),
+            })?;
+            let probe = tokio::task::spawn_blocking(move || {
+                crate::account::probe_server_certificate(&params)
+            })
+            .await
+            .map_err(|e| DispatchError::Failed(format!("ProbeServerCertificate join error: {e}")))?
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(probe).map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "TestConnection" => {
             let params_json = cstr(args.str(0, "params_json")?)?;

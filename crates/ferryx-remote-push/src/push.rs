@@ -847,7 +847,7 @@ impl PushService {
         sub: &crate::apns::ApnsSubscription,
         payload: &crate::apns::ApnsPayload,
     ) -> SendOutcome {
-        let outcome = sender.send(sub, payload).await;
+        let outcome = crate::apns::send(sender, sub, payload).await;
         if outcome == crate::apns::ApnsOutcome::Gone {
             let service = Arc::clone(self);
             let token = sub.token.clone();

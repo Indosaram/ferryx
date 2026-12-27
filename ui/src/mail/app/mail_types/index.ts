@@ -82,6 +82,7 @@ export interface AccountResponse {
   smtp_encryption: Encryption;
   username: string;
   oauth2_client_id?: string;
+  protocol?: string;
   created_at: string;
   updated_at: string;
   auto_draft_enabled?: boolean;

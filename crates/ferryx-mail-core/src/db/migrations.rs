@@ -103,8 +103,23 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     run_mig!(57, migrate_v57);
     run_mig!(58, migrate_v58);
     run_mig!(59, migrate_v59);
+    run_mig!(60, migrate_v60);
+    run_mig!(61, migrate_v61);
+    run_mig!(62, migrate_v62);
+    run_mig!(63, migrate_v63);
+    run_mig!(64, migrate_v64);
+    run_mig!(65, migrate_v65);
 
     let _ = ver;
+    Ok(())
+}
+
+/// The certificate a user confirmed for a mail server on this device (Proton Bridge).
+fn migrate_v60(conn: &Connection) -> Result<(), AppError> {
+    if table_exists(conn, "accounts") && !table_has_column(conn, "accounts", "tls_pin_sha256") {
+        conn.execute_batch("ALTER TABLE accounts ADD COLUMN tls_pin_sha256 TEXT;")?;
+    }
+    conn.execute_batch("INSERT OR IGNORE INTO schema_version(version) VALUES(60);")?;
     Ok(())
 }
 
@@ -2118,6 +2133,158 @@ mod tests {
     }
 }
 
+/// A queued `delete` without a Message-ID whose mailbox is not Trash was written by
+/// the old delete rule, which expunged. A user's permanent delete carries the
+/// Message-ID; the one that cannot (a message without it) is caught too, which
+/// only keeps mail that was to be erased.
+const OLD_RULE_DELETE: &str = "mutation_type = 'delete' AND calendar_event_id IS NULL
+    AND CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
+        THEN json_extract(payload_json, '$.message_id') IS NULL ELSE 1 END
+    AND NOT EXISTS (SELECT 1 FROM folders f WHERE f.account_id = pending_mutations.account_id
+        AND f.path = pending_mutations.folder_path AND f.folder_type = 'trash')";
+
+/// Turns a still-queued old rule delete into a move to Trash. Without a Trash
+/// folder the intent is dropped, so the next sync shows the message again.
+fn keep_old_rule_deletes(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(&format!(
+        "UPDATE pending_mutations SET mutation_type = 'move', target_folder =
+            (SELECT t.path FROM folders t WHERE t.account_id = pending_mutations.account_id
+                AND t.folder_type = 'trash' LIMIT 1)
+         WHERE {OLD_RULE_DELETE} AND EXISTS (SELECT 1 FROM folders t
+            WHERE t.account_id = pending_mutations.account_id AND t.folder_type = 'trash');
+         DELETE FROM pending_mutations WHERE {OLD_RULE_DELETE};"
+    ))?;
+    Ok(())
+}
+
+/// Multi-device mail rules: a revision on every rule and one execution record
+/// per (account, message, rule revision). It runs no rule over existing mail.
+fn migrate_v61(conn: &Connection) -> Result<(), AppError> {
+    if table_exists(conn, "mail_rules") {
+        if !table_has_column(conn, "mail_rules", "revision") {
+            conn.execute_batch(
+                "ALTER TABLE mail_rules ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
+        conn.execute_batch(
+            "UPDATE mail_rules SET id = lower(hex(randomblob(16))) WHERE id IS NULL OR id = '';",
+        )?;
+    }
+    if table_exists(conn, "pending_mutations") && table_exists(conn, "folders") {
+        keep_old_rule_deletes(conn)?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mail_rule_executions (
+            account_id TEXT NOT NULL,
+            message_key TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            rule_revision INTEGER NOT NULL,
+            executed_at TEXT NOT NULL DEFAULT (datetime('now')),
+            completed_at TEXT,
+            PRIMARY KEY (account_id, message_key, rule_id, rule_revision),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+        INSERT OR IGNORE INTO schema_version (version) VALUES (61);",
+    )?;
+    Ok(())
+}
+
+/// The mailbox backend seam: which protocol reaches an account, and the opaque id a
+/// backend names a message by. Existing accounts are IMAP and their rows are untouched.
+fn migrate_v62(conn: &Connection) -> Result<(), AppError> {
+    if !table_has_column(conn, "accounts", "protocol") {
+        conn.execute_batch(
+            "ALTER TABLE accounts ADD COLUMN protocol TEXT NOT NULL DEFAULT 'imap';",
+        )?;
+    }
+    if !table_has_column(conn, "emails", "remote_id") {
+        conn.execute_batch("ALTER TABLE emails ADD COLUMN remote_id TEXT;")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_emails_folder_remote_id ON emails(folder_id, remote_id)
+            WHERE remote_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS remote_uids (
+            folder_id TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            uid INTEGER NOT NULL,
+            gone INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (folder_id, remote_id),
+            UNIQUE (folder_id, uid),
+            FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS folder_sync_state (
+            folder_id TEXT PRIMARY KEY,
+            sync_state TEXT NOT NULL,
+            FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE CASCADE
+        );
+        INSERT OR IGNORE INTO schema_version (version) VALUES (62);",
+    )?;
+    Ok(())
+}
+
+/// How a scheduled send is released: `auto` by the scheduler when due, `confirm` only by the
+/// user's explicit send action (phones, which cannot be relied on to be running).
+fn migrate_v63(conn: &Connection) -> Result<(), AppError> {
+    if !table_has_column(conn, "send_later", "mode") {
+        conn.execute_batch("ALTER TABLE send_later ADD COLUMN mode TEXT NOT NULL DEFAULT 'auto';")?;
+    }
+    conn.execute_batch("INSERT OR IGNORE INTO schema_version (version) VALUES (63);")?;
+    Ok(())
+}
+
+/// POP3 accounts. `pop3_messages` holds each retrieved message once, so bodies and
+/// attachments stay readable after the server copy is gone. Deleting the local row
+/// drops the stored bytes but keeps the id, so it is never downloaded again.
+fn migrate_v64(conn: &Connection) -> Result<(), AppError> {
+    if !table_has_column(conn, "accounts", "pop3_delete_after_download") {
+        conn.execute_batch(
+            "ALTER TABLE accounts ADD COLUMN pop3_delete_after_download INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pop3_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            uidl TEXT NOT NULL,
+            folder TEXT NOT NULL,
+            raw BLOB,
+            complete INTEGER NOT NULL,
+            on_server INTEGER NOT NULL,
+            UNIQUE (account_id, uidl)
+        );
+        CREATE TRIGGER IF NOT EXISTS pop3_forget AFTER DELETE ON emails
+            WHEN OLD.remote_id IS NOT NULL
+        BEGIN
+            UPDATE pop3_messages SET raw = NULL
+             WHERE account_id = OLD.account_id AND uidl = OLD.remote_id;
+        END;
+        INSERT OR IGNORE INTO schema_version (version) VALUES (64);",
+    )?;
+    Ok(())
+}
+
+/// Scheduled mail handed to another device. On the device that hands off, the `send_later`
+/// columns are the reference to the new owner. On the device that takes over, the ledger
+/// remembers every schedule id: its content hash, a tombstone (no hash) that refuses a late
+/// request, and whether an attempt may already have reached the recipient.
+fn migrate_v65(conn: &Connection) -> Result<(), AppError> {
+    for column in ["handoff_id", "handoff_host", "handoff_label"] {
+        if !table_has_column(conn, "send_later", column) {
+            conn.execute_batch(&format!("ALTER TABLE send_later ADD COLUMN {column} TEXT;"))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schedule_handoffs (
+            id TEXT PRIMARY KEY,
+            payload_hash TEXT,
+            maybe_sent INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT OR IGNORE INTO schema_version (version) VALUES (65);",
+    )?;
+    Ok(())
+}
+
 fn migrate_v31(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         r#"UPDATE emails SET
@@ -2572,4 +2739,118 @@ pub(crate) fn migrate_v52(conn: &Connection) -> Result<(), AppError> {
         [],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod mailbox_seam_migration_tests {
+    #[test]
+    fn an_existing_database_keeps_its_messages_and_becomes_imap() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        // Back to the schema before this step.
+        conn.execute_batch(
+            "DROP INDEX idx_emails_folder_remote_id;
+             ALTER TABLE accounts DROP COLUMN protocol;
+             ALTER TABLE emails DROP COLUMN remote_id;
+             DROP TABLE remote_uids;
+             DROP TABLE folder_sync_state;
+             DELETE FROM schema_version WHERE version = 62;
+             INSERT INTO accounts (id, email, display_name, imap_host, smtp_host, username)
+                 VALUES ('a', 'a@example.com', 'A', 'imap.example.com', 'smtp.example.com', 'a');
+             INSERT INTO folders (id, account_id, name, path, folder_type)
+                 VALUES ('inbox', 'a', 'INBOX', 'INBOX', 'inbox');
+             INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, date)
+                 VALUES ('m1', 'a', 'inbox', 7, '<m1@example.com>', 'Kept', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        super::run_migrations(&conn).unwrap();
+        super::migrate_v62(&conn).expect("migrate_v62 must be idempotent");
+
+        let protocol: String = conn
+            .query_row("SELECT protocol FROM accounts WHERE id = 'a'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(protocol, "imap");
+        let message: (String, u32, String, Option<String>) = conn
+            .query_row("SELECT id, uid, subject, remote_id FROM emails", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(message, ("m1".into(), 7, "Kept".into(), None));
+    }
+}
+
+#[cfg(test)]
+mod rule_migration_tests {
+    #[test]
+    fn a_queued_old_rule_delete_never_expunges() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+             CREATE TABLE folders (account_id TEXT, path TEXT, folder_type TEXT);
+             CREATE TABLE pending_mutations (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT,
+                 mutation_type TEXT, target_folder TEXT, calendar_event_id TEXT, payload_json TEXT);
+             INSERT INTO folders VALUES ('a', 'INBOX', 'inbox'), ('a', 'Bin', 'trash'),
+                 ('b', 'INBOX', 'inbox');
+             INSERT INTO pending_mutations VALUES
+                 ('rule', 'a', 'INBOX', 'delete', NULL, NULL, '{"uid_validity":1}'),
+                 ('user', 'a', 'INBOX', 'delete', NULL, NULL, '{"uid_validity":1,"message_id":"<m>"}'),
+                 ('emptied', 'a', 'Bin', 'delete', NULL, NULL, '{"uid_validity":1}'),
+                 ('no-trash', 'b', 'INBOX', 'delete', NULL, NULL, '{"uid_validity":1}');"#,
+        )
+        .unwrap();
+
+        super::migrate_v61(&conn).unwrap();
+
+        let rows: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT id, mutation_type, target_folder FROM pending_mutations ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row = |id: &str, kind: &str, target: Option<&str>| {
+            (id.to_string(), kind.to_string(), target.map(str::to_string))
+        };
+        assert_eq!(
+            rows,
+            [
+                row("emptied", "delete", None),
+                row("rule", "move", Some("Bin")),
+                row("user", "delete", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn existing_rules_get_an_id_and_revision_without_running() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+             CREATE TABLE mail_rules (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO mail_rules (id, name) VALUES ('kept', 'a'), ('', 'b');",
+        )
+        .unwrap();
+
+        super::migrate_v61(&conn).unwrap();
+        super::migrate_v61(&conn).expect("migrate_v61 must be idempotent");
+
+        let rules: Vec<(String, i64)> = conn
+            .prepare("SELECT id, revision FROM mail_rules ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rules[0], ("kept".to_string(), 1));
+        assert!(!rules[1].0.is_empty());
+        let executions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM mail_rule_executions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(executions, 0);
+    }
 }

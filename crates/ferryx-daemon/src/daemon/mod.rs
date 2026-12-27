@@ -39,6 +39,8 @@ pub mod keeper_startup;
 pub mod launchd;
 pub use ferryx_foundation::logging;
 pub mod mail_service;
+#[cfg(feature = "mail")]
+pub use ferryx_remote_gateway::daemon::mail_watcher_host;
 pub use ferryx_daemon_protocol::manifest;
 pub mod owner_admission;
 pub(crate) mod paired_ssh_panes;

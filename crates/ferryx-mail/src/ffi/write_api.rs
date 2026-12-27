@@ -7,7 +7,8 @@ use std::os::raw::c_char;
 use rusqlite::OptionalExtension;
 use serde_json::json;
 
-use crate::account::{connect_imap, safe_logout};
+use crate::account::{connect_mailbox, safe_logout};
+use ferryx_mail_core::mailbox::{MailboxBackend, MessageFlag, MessageRef};
 use crate::error::{MailFfiError, Result};
 
 use super::read_api::{accept_read, accept_read_call, blocking_json, MahoMailReadCallback};
@@ -297,7 +298,7 @@ pub extern "C" fn MahoMailBatchMarkRead(
 }
 
 struct BatchFolderGroup {
-    uids: Vec<u32>,
+    messages: Vec<MessageRef>,
     epoch: u32,
 }
 
@@ -310,6 +311,7 @@ fn batch_mark_read_impl(
         account_id: String,
         folder_path: String,
         uid: u32,
+        remote_id: Option<String>,
         epoch: u32,
         folder_id: String,
     }
@@ -337,10 +339,16 @@ fn batch_mark_read_impl(
                 rusqlite::params![account_id, folder_path],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let remote_id = conn.query_row(
+                "SELECT remote_id FROM emails WHERE id=?1",
+                [email_id],
+                |row| row.get(0),
+            )?;
             planned.push(PlannedEmail {
                 account_id,
                 folder_path,
                 uid,
+                remote_id,
                 epoch,
                 folder_id,
             });
@@ -401,11 +409,14 @@ fn batch_mark_read_impl(
                 .or_default()
                 .entry(email.folder_path.clone())
                 .or_insert_with(|| BatchFolderGroup {
-                    uids: Vec::new(),
+                    messages: Vec::new(),
                     epoch: email.epoch,
                 })
-                .uids
-                .push(email.uid);
+                .messages
+                .push(MessageRef {
+                    uid: email.uid,
+                    remote_id: email.remote_id.clone(),
+                });
         }
 
         transaction.commit()?;
@@ -437,24 +448,19 @@ fn batch_mark_read_impl(
             continue;
         };
         let mut group_ok = true;
-        match connect_imap(resolved) {
+        match connect_mailbox(resolved) {
             Ok(mut client) => {
                 'folders: for (folder_path, group) in folders {
                     if client
-                        .validate_uid_validity(folder_path, group.epoch)
+                        .validate_epoch(folder_path, group.epoch)
                         .is_err()
                     {
                         group_ok = false;
                         break;
                     }
-                    for chunk in group.uids.chunks(MAIL_BATCH_STORE_CHUNK) {
-                        let uid_set = chunk
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(",");
+                    for chunk in group.messages.chunks(MAIL_BATCH_STORE_CHUNK) {
                         if client
-                            .set_flags_bulk(folder_path, &uid_set, "\\Seen")
+                            .set_flag(folder_path, chunk, MessageFlag::Seen, true)
                             .is_err()
                         {
                             group_ok = false;
@@ -961,17 +967,17 @@ fn remote_folder_op(
     ctx: &crate::state::AppCtx,
     account_id: &str,
     op: impl FnOnce(
-        &mut ferryx_mail_core::imap_client::ImapClient,
+        &mut dyn MailboxBackend,
     ) -> std::result::Result<(), ferryx_mail_core::error::AppError>,
 ) -> Result<()> {
     let mut resolved =
         crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
-    let mut client = crate::account::connect_imap_with_retry_pooled(
+    let mut client = crate::account::connect_mailbox_with_retry_pooled(
         &ctx.pool,
         &ctx.credential_key,
         &mut resolved,
     )?;
-    let outcome = op(&mut client).map_err(MailFfiError::Core);
+    let outcome = op(client.as_mut()).map_err(MailFfiError::Core);
     safe_logout(client);
     outcome
 }

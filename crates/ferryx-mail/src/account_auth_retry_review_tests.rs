@@ -207,7 +207,7 @@ fn oauth2_authentication_failed_does_not_retry_more_than_once_if_retry_still_fai
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_clone = Arc::clone(&attempts);
 
-    let result = connect_imap_with_retry_fn(&conn, &key, &mut resolved, move |_auth| {
+    let result = connect_imap_with_retry_fn(&conn, &key, &mut resolved, move |_auth| -> Result<(), MailFfiError> {
         attempts_clone.fetch_add(1, Ordering::SeqCst);
         Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Auth(
             "[AUTHENTICATIONFAILED] Invalid credentials (Failure)".to_string(),
@@ -250,7 +250,7 @@ fn oauth2_authentication_failed_aborts_when_token_refresh_fails() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_clone = Arc::clone(&attempts);
 
-    let result = connect_imap_with_retry_fn(&conn, &key, &mut resolved, move |_auth| {
+    let result = connect_imap_with_retry_fn(&conn, &key, &mut resolved, move |_auth| -> Result<(), MailFfiError> {
         attempts_clone.fetch_add(1, Ordering::SeqCst);
         Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Auth(
             "[AUTHENTICATIONFAILED] Invalid credentials (Failure)".to_string(),
@@ -292,7 +292,7 @@ fn password_account_authentication_failed_is_not_retried() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_clone = Arc::clone(&attempts);
 
-    let result = connect_imap_with_retry_fn(&conn, &key, &mut resolved, move |_auth| {
+    let result = connect_imap_with_retry_fn(&conn, &key, &mut resolved, move |_auth| -> Result<(), MailFfiError> {
         attempts_clone.fetch_add(1, Ordering::SeqCst);
         Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Auth(
             "[AUTHENTICATIONFAILED] Invalid credentials (Failure)".to_string(),

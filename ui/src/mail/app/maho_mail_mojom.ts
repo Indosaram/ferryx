@@ -70,6 +70,10 @@ export declare class PageCallbackRouter {
     addListener(listener: (accountId: string) => void): number;
     removeListener(id: number): void;
   };
+  onAuthSignInFailed: {
+    addListener(listener: (state: string) => void): number;
+    removeListener(id: number): void;
+  };
 }
 
 export declare class PageHandlerRemote {
@@ -79,6 +83,8 @@ export declare class PageHandlerRemote {
   listAccounts(): Promise<MailHandlerResult>;
   addAccount(requestJson: string): Promise<MailHandlerResult>;
   testConnection(paramsJson: string): Promise<MailHandlerResult>;
+  discoverMailSettings(email: string): Promise<MailHandlerResult>;
+  probeServerCertificate(paramsJson: string): Promise<MailHandlerResult>;
   deleteAccount(accountId: string): Promise<MailHandlerResult>;
   oAuthStartUrl(provider: string, clientId: string, redirectUri: string): Promise<MailHandlerResult>;
   beginOAuth(provider: string, reauthorizeAccountId: string): Promise<{ ok: boolean; errorJson: string; state: string }>;

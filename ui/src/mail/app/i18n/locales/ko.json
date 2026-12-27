@@ -1,4 +1,27 @@
 {
+  "graphSwitch": {
+    "title": "Microsoft Graph로 전환",
+    "imapDisabled": "조직에서 이 사서함의 IMAP을 꺼 두어 Ferryx가 메일을 동기화할 수 없습니다.",
+    "smtpDisabled": "조직에서 이 사서함의 SMTP 로그인을 꺼 두어 Ferryx에서 메일을 보낼 수 없습니다.",
+    "consent": "Ferryx는 대신 Microsoft Graph를 사용할 수 있습니다. Microsoft에서 메일 읽기 및 변경, 내 이름으로 메일 보내기, 로그인 유지를 허용할지 묻습니다. 허용하기 전까지 계정은 그대로 유지됩니다.",
+    "adminApproval": "Microsoft에서 승인이 필요하다고 하거나 접근이 거부되면, Microsoft 365 관리자에게 조직에서 Ferryx를 승인해 달라고 요청하세요.",
+    "accept": "Microsoft Graph로 전환",
+    "waiting": "Microsoft 로그인을 마치면 전환이 완료됩니다.",
+    "done": "이 계정은 이제 Microsoft Graph를 사용합니다."
+  },
+  "oauthErrors": {
+    "OAUTH_CANCELLED": "로그인이 취소되었습니다. 계정을 추가하지 않았습니다.",
+    "OAUTH_DENIED": "접근 권한이 허용되지 않아 계정을 추가하지 않았습니다.",
+    "OAUTH_EXPIRED": "로그인에 30분이 넘게 걸렸습니다. 다시 시작해 주세요.",
+    "OAUTH_NO_PENDING": "이 응답을 기다리는 로그인이 없습니다. 다시 시작해 주세요.",
+    "OAUTH_REDIRECT_MISMATCH": "로그인 응답이 예상과 다른 주소로 왔습니다. 다시 시작해 주세요.",
+    "OAUTH_STATE_MISMATCH": "다른 로그인 시도의 응답입니다. 다시 시작해 주세요.",
+    "OAUTH_MISSING_REFRESH_TOKEN": "제공업체가 오프라인 접근을 허용하지 않아 계정을 추가하지 않았습니다. 계정의 연결된 앱에서 Ferryx를 삭제한 뒤 다시 로그인해 주세요.",
+    "OAUTH_CONSENT_REQUIRED": "이 계정에 다시 로그인해 주세요.",
+    "OAUTH_NOT_CONFIGURED": "이 앱 버전에는 이 로그인이 설정되어 있지 않습니다.",
+    "OAUTH_UNAVAILABLE": "이 기기에서는 로그인할 수 없습니다.",
+    "OAUTH_FAILED": "로그인을 마치지 못해 계정을 추가하지 않았습니다."
+  },
   "common": {
     "save": "저장",
     "cancel": "취소",
@@ -55,6 +78,7 @@
     "labelWithUnread_other": "{{label}}, 읽지 않음 {{count}}개"
   },
   "account": {
+    "pop3Incoming": "POP3 (받는 서버)",
     "addAccount": "계정 추가",
     "editAccount": "계정 편집",
     "deleteAccount": "계정 삭제",
@@ -248,7 +272,37 @@
     "soundDescription": "새 이메일 도착 시 소리 재생",
     "toggleSound": "알림 소리 전환"
   },
+  "exchange": {
+    "title": "Exchange 서버",
+    "description": "조직에서 직접 운영하는 Exchange 2016 이상 서버의 메일함입니다. Exchange Online이나 Microsoft 365는 Outlook을 선택하세요.",
+    "pickerBody": "사내 Exchange 2016 이상",
+    "username": "사용자 이름 (선택)",
+    "server": "서버 주소",
+    "find": "서버 자동으로 찾기",
+    "confirmTitle": "서버를 찾기 위해 비밀번호가 다음 주소로 HTTPS를 통해 전송됩니다:",
+    "confirm": "보내고 찾기",
+    "notFound": "서버를 찾지 못했습니다. 주소를 직접 입력하세요. ({{reason}})",
+    "back": "뒤로",
+    "add": "계정 추가"
+  },
   "onboarding": {
+    "protocol": "받는 메일 프로토콜",
+    "pop3Limits": "POP3는 받은편지함만 가져옵니다. 읽음 상태, 별표, 이동, 삭제는 이 기기에만 적용되며 서버나 다른 기기와 동기화되지 않습니다. 보낸편지함, 임시보관함 등 다른 폴더는 이 기기에만 있습니다. 64MB를 넘는 메일은 헤더만 표시되고 서버에 남습니다.",
+    "pop3DeleteAfterDownload": "다운로드한 메일을 서버에서 삭제",
+    "pop3DeleteAfterDownloadHint": "기본값은 꺼짐입니다. 켜면 이 기기에 저장된 뒤에만 서버에서 삭제되므로, 이 기기에 유일한 사본이 남을 수 있습니다.",
+    "discoverySearching": "서버 설정을 찾는 중...",
+    "discoveryTitle": "이 주소에서 찾은 서버",
+    "discoveryRedirected": "다른 도메인에서 가져온 설정입니다: {{domain}}",
+    "discoveryConfirm": "이 서버 사용",
+    "discoveryNotFound": "서버 설정을 찾지 못했습니다. 직접 입력하세요.",
+    "discoveryRefused": "이 도메인이 안전하지 않은 리디렉션으로 응답했습니다. 서버 설정을 직접 입력하세요.",
+    "certificateTitle": "이 컴퓨터에 있는 메일 서버의 인증서",
+    "certificateHint": "Proton Mail Bridge에 표시된 인증서와 지문을 비교한 뒤 확인하세요.",
+    "certificateShow": "인증서 보기",
+    "certificateConfirm": "이 인증서 신뢰",
+    "certificateConfirmed": "인증서를 확인했습니다.",
+    "certificateChanged": "인증서가 바뀌었습니다. 아무것도 보내지 않았습니다. 확인한 뒤 새 인증서를 승인하세요.",
+    "certificateFailed": "인증서를 읽지 못했습니다. Bridge가 실행 중인지, 포트가 맞는지 확인하세요.",
     "welcome": "Mail에 오신 것을 환영합니다",
     "subtitle": "시작하려면 이메일 계정을 추가하세요",
     "sidebarTitle": "받은편지함을 Ferryx로 가져오세요",
@@ -273,6 +327,10 @@
     "providerYandex": "Yandex",
     "providerNaver": "Naver",
     "providerNaverDesc": "IMAP을 활성화하고 앱 비밀번호를 사용하세요",
+    "providerDaum": "Daum",
+    "providerKakao": "Kakao",
+    "providerProton": "Proton Mail",
+    "providerProtonDesc": "데스크톱에서 Proton Mail Bridge 필요",
     "providerOther": "기타",
     "providerOtherDesc": "IMAP/SMTP 수동 설정",
     "providerAppPasswordDesc": "앱 비밀번호 필요",
@@ -290,6 +348,7 @@
     "credentialsTitle": "자격 증명 입력",
     "advancedSettings": "고급 서버 설정",
     "emailPlaceholder": "you@example.com",
+    "usernamePlaceholder": "이메일 주소와 동일",
     "displayNamePlaceholder": "이름",
     "passwordPlaceholder": "앱 비밀번호 또는 계정 비밀번호",
     "imapHostPlaceholder": "imap.example.com",
@@ -319,6 +378,19 @@
     "icloudGuideStep1": "Apple ID에 2단계 인증을 활성화합니다",
     "icloudGuideStep2": "appleid.apple.com → 로그인 및 보안 → 앱 암호로 이동합니다",
     "icloudGuideStep3": "앱 비밀번호를 생성하여 아래에 입력합니다",
+    "daumGuideTitle": "Daum 메일 설정",
+    "daumGuideStep1": "Daum 메일 설정에서 IMAP/POP3를 사용함으로 설정합니다",
+    "daumGuideStep2": "카카오계정에서 2단계 인증을 활성화합니다",
+    "daumGuideStep3": "카카오계정 보안 설정에서 앱 비밀번호를 생성해 아래에 입력합니다",
+    "kakaoGuideTitle": "카카오메일 설정",
+    "kakaoGuideStep1": "카카오메일 설정에서 IMAP/POP3를 사용함으로 설정합니다",
+    "kakaoGuideStep2": "카카오계정에서 2단계 인증을 활성화합니다",
+    "kakaoGuideStep3": "카카오계정 보안 설정에서 앱 비밀번호를 생성해 아래에 입력합니다",
+    "protonGuideTitle": "Proton Mail Bridge 설정",
+    "protonGuideStep1": "이 컴퓨터에 Proton Mail Bridge를 설치하고 로그인합니다",
+    "protonGuideStep2": "Proton Mail Bridge에서 IMAP/SMTP 호스트, 포트, Bridge 비밀번호를 복사합니다",
+    "protonGuideStep3": "아래에 Bridge 자격 증명을 입력합니다 (127.0.0.1)",
+    "protonPhoneUnsupported": "Proton Mail은 데스크톱에서 실행되는 Proton Mail Bridge가 필요하며 휴대전화에서 직접 지원되지 않습니다.",
     "accountAdded": "계정이 추가되었습니다!",
     "accountAddedDescription": "이메일 계정이 성공적으로 설정되었습니다.",
     "getStarted": "시작하기",
@@ -541,7 +613,7 @@
     "blockSender": "발신자 차단",
     "senderBlocked": "발신자를 차단했습니다",
     "blockSenderTitle": "발신자 차단",
-    "blockSenderConfirm": "앞으로 {{address}}에서 오는 메일은 자동으로 삭제됩니다. 이 규칙은 설정에서 삭제할 수 있습니다.",
+    "blockSenderConfirm": "앞으로 {{address}}에서 오는 메일은 숨겨지고 알림이 오지 않습니다. 메일이 삭제되지는 않습니다. 설정에서 차단을 해제할 수 있습니다.",
     "comingSoon": "곧 출시",
     "featureNotAvailable": "아직 사용할 수 없는 기능입니다",
     "searchUnavailable": "이 창에서는 검색을 사용할 수 없습니다",
@@ -972,6 +1044,8 @@
     "schedule": "예약",
     "scheduleSend": "예약 발송",
     "attachFiles": "파일 첨부",
+    "attachPhotos": "사진 첨부",
+    "sharedFilesRefused": "너무 커서 첨부하지 못했습니다: {{names}}",
     "readReceipt": "수신 확인",
     "readReceiptTooltip": "수신자가 이 이메일을 열 때 알림을 요청합니다",
     "pgp": "PGP",
@@ -1576,6 +1650,15 @@
     "loadErrorTitle": "일정을 불러오지 못했습니다"
   },
   "mailSettings": {
+    "defaultApp": {
+      "title": "기본 메일 앱",
+      "description": "다른 앱의 mailto 링크를 Ferryx 초안으로 엽니다. 데스크톱 알림은 Ferryx가 실행 중일 때만 옵니다.",
+      "checking": "확인 중…",
+      "isDefault": "Ferryx가 기본 메일 앱입니다.",
+      "notDefault": "Ferryx가 기본 메일 앱이 아닙니다.",
+      "makeDefault": "Ferryx를 기본 앱으로 설정",
+      "chooseInSettings": "방금 열린 시스템 설정에서 메일 앱으로 Ferryx를 선택하세요."
+    },
     "dialogLabel": "메일 설정",
     "sectionsLabel": "메일 설정 섹션",
     "backToMail": "메일로 돌아가기",
@@ -1733,6 +1816,7 @@
       "appPassword": "앱 비밀번호",
       "appPasswordPlaceholder": "앱 전용 비밀번호",
       "imapHost": "IMAP 호스트",
+      "pop3Host": "POP3 호스트",
       "testingConnection": "연결을 테스트하는 중…",
       "connectAccount": "계정 연결",
       "editFor": "{{email}} 편집"
@@ -1805,7 +1889,7 @@
         "mark_unread": "안 읽음으로 표시",
         "add_star": "별표 추가",
         "remove_star": "별표 제거",
-        "delete": "삭제"
+        "delete": "휴지통으로 이동"
       }
     },
     "signatures": {
@@ -2094,5 +2178,36 @@
     "archiveSectionLabel": "{{section}} 전체 보관",
     "done": "완료",
     "archivedSection": "{{section}} 메일 {{count}}건을 보관했습니다"
+  },
+  "scheduleConfirm": {
+    "title": "예약한 메일을 보낼 시간입니다",
+    "sendNow": "지금 보내기",
+    "changeTime": "시간 변경",
+    "cancel": "취소",
+    "to": "받는 사람: {{to}}",
+    "noSubject": "(제목 없음)",
+    "notSent": "아직 보내지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+    "permissionDenied": "알림이 꺼져 있어 예약 시간에 알려드릴 수 없습니다. 지난 예약 메일은 다음에 앱을 열 때 표시됩니다.",
+    "notice": "이 휴대전화는 자동으로 보내지 않습니다. 예약 시간에 알림을 보내면 직접 확인해 보내세요.",
+    "noticeAndroid": "알림은 몇 분 늦을 수 있습니다.",
+    "outboxTitle": "아직 보내지 못한 메일",
+    "outboxBody": "앱을 열어 전송을 마치세요."
+  },
+  "scheduleHandoff": {
+    "title": "예약 메일과 내 컴퓨터",
+    "offer": "이 컴퓨터가 보내기 ({{computer}})",
+    "waiting": "{{computer}}에서 {{time}}에 보냅니다.",
+    "checking": "컴퓨터에 확인 중입니다. 그동안 이 휴대전화에서는 보내지 않습니다.",
+    "uncertain": "컴퓨터에서 전송 여부를 확인하지 못했습니다. 보낸편지함을 확인하세요.",
+    "computerFailed": "컴퓨터에서 보내지 못했습니다.",
+    "sent": "컴퓨터에서 이미 보냈습니다.",
+    "sending": "컴퓨터에서 지금 보내는 중입니다.",
+    "refused": "컴퓨터가 받지 않았습니다: {{reason}}",
+    "failed": "예약 메일을 변경하지 못했습니다.",
+    "takeBack": "이 휴대전화에 두기",
+    "remove": "목록에서 제거",
+    "copy": "새 초안으로 복사",
+    "copyWarning": "원본은 컴퓨터에서 여전히 전송될 수 있습니다. 복사본까지 보내면 메일이 두 번 전달될 수 있습니다.",
+    "copied": "새 초안으로 저장했습니다."
   }
 }

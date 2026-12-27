@@ -1,0 +1,42 @@
+{
+  "kind": "attention-notice",
+  "cases": [
+    {
+      "name": "attention",
+      "input": {
+        "kind": "attention-notice"
+      },
+      "collapseId": null,
+      "expiresInSecs": 86400,
+      "apns": {
+        "pushType": "alert",
+        "priority": 10,
+        "collapseId": "ferryx-mail-attention",
+        "payload": {
+          "aps": {
+            "alert": {
+              "title": "Ferryx",
+              "body": "Ferryx를 열어 메일 알림을 확인하세요"
+            },
+            "sound": "default"
+          },
+          "ferryx": {
+            "kind": "attention-notice"
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "attention-notice",
+          "title": "Ferryx",
+          "body": "Ferryx를 열어 메일 알림을 확인하세요"
+        },
+        "android": {
+          "priority": "HIGH",
+          "ttl": "86400s",
+          "collapse_key": "ferryx-mail-attention"
+        }
+      }
+    }
+  ]
+}

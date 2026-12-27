@@ -36,6 +36,18 @@ pub async fn cmd_default_browser_take_inbound_urls() -> Result<Vec<String>, IpcE
     ferryx_browser_desktop::ipc_default_browser::cmd_default_browser_take_inbound_urls().await
 }
 
+/// Settings > Mail "Default mail app" row status.
+#[tauri::command]
+pub async fn cmd_default_mail_status() -> Result<DefaultBrowserStatus, IpcError> {
+    ferryx_browser_desktop::ipc_default_browser::cmd_default_mail_status().await
+}
+
+/// Registers Ferryx with the OS and asks it to become the default mail app.
+#[tauri::command]
+pub async fn cmd_default_mail_make_default() -> Result<MakeDefaultOutcome, IpcError> {
+    ferryx_browser_desktop::ipc_default_browser::cmd_default_mail_make_default().await
+}
+
 #[tauri::command]
 pub async fn cmd_browser_detect_sign_in_block(
     url: String,

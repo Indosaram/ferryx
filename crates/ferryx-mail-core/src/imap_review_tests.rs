@@ -15,7 +15,7 @@ fn fixture(run: impl FnOnce(&mut ImapClient)) -> Vec<String> {
 #[test]
 fn passive_body_uses_peek() {
     let commands = fixture(|client| {
-        assert!(client.fetch_body_by_uid("INBOX", 7).unwrap().is_some());
+        assert!(client.fetch_body_with_mdn_by_uid("INBOX", 7).unwrap().is_some());
     });
     assert!(
         commands.iter().any(|c| c == "UID FETCH 7 BODY.PEEK[]"),

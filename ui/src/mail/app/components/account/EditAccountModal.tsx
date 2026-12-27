@@ -6,7 +6,10 @@ import type { Encryption, CreateAccountRequest, AccountResponse, UpdateAccountRe
 import { Button, Input, Select, Skeleton } from '../ui';
 import type { SelectOption } from '../ui';
 import { useToast } from '../ui/Toast';
+import { MicrosoftGraphSwitch } from './MicrosoftGraphSwitch';
 import { MAIL_ERROR_CODES, mailErrorCode, mailErrorMessage } from '../../mail_errors';
+import { MailServerTrustPanel } from '../../../common/mail/mail_server_trust_panel';
+import { mailServerKey, useMailServerTrust } from '../../../common/mail/use_mail_server_trust';
 
 const ENCRYPTION_OPTIONS: SelectOption[] = [
   { value: 'Tls', label: 'TLS' },
@@ -44,6 +47,21 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
   const [testResult, setTestResult] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const trust = useMailServerTrust({
+    email,
+    servers: { imapHost, imapPortText: imapPort, imapEncryption, smtpHost, smtpPortText: smtpPort, smtpEncryption },
+    probe: (request) => api.probeServerCertificate(request),
+    savedPin: original?.tls_pin_sha256
+      ? {
+          key: mailServerKey({
+            imapHost: original.imap_host, imapPortText: String(original.imap_port), imapEncryption: original.imap_encryption,
+            smtpHost: original.smtp_host, smtpPortText: String(original.smtp_port), smtpEncryption: original.smtp_encryption,
+          }),
+          fingerprint: original.tls_pin_sha256,
+        }
+      : undefined,
+  });
 
   const isOAuth = original?.auth_type.startsWith('oauth2') ?? false;
   const isDisabled = saving || testing || loading;
@@ -109,8 +127,11 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
       smtp_host: smtpHost,
       smtp_port: smtpPortNum,
       smtp_encryption: smtpEncryption,
-      username,
+      username: username.trim() || email,
       password: password || undefined,
+      tls_pin_sha256: trust.pin,
+      ...(original?.protocol === 'pop3' ? { protocol: 'pop3' as const } : {}),
+      ...(original?.protocol === 'ews' ? { protocol: 'ews' as const } : {}),
     };
   }
 
@@ -126,8 +147,10 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
     if (smtpHost !== original.smtp_host) req.smtp_host = smtpHost;
     if (smtpPortNum !== original.smtp_port) req.smtp_port = smtpPortNum;
     if (smtpEncryption !== original.smtp_encryption) req.smtp_encryption = smtpEncryption;
-    if (username !== original.username) req.username = username;
+    const loginName = username.trim() || email;
+    if (loginName !== original.username) req.username = loginName;
     if (password) req.password = password;
+    if (trust.pin && trust.pin !== original.tls_pin_sha256) req.tls_pin_sha256 = trust.pin;
     return req;
   }
 
@@ -140,6 +163,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
   }
 
   async function handleTestConnection() {
+    if (trust.blocked) return;
     const validationError = validateSettings();
     if (validationError) {
       setTestResult(null);
@@ -154,6 +178,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
       setTestResult(result);
     } catch (err) {
       setTestResult(false);
+      if (trust.noteFailure(`${mailErrorCode(err)} ${err instanceof Error ? err.message : ''}`)) return;
       const message = err instanceof Error ? err.message : t('account.testFailed');
       setError(message);
       toast('error', message);
@@ -163,6 +188,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
   }
 
   async function handleSave() {
+    if (password && trust.blocked) return;
     const validationError = validateSettings();
     if (validationError) {
       setError(validationError);
@@ -257,6 +283,10 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
             </div>
           ) : (
             <div className="space-y-4">
+              {original && original.protocol !== 'pop3' && original.protocol !== 'graph'
+                && /(office365|outlook)\.com$/i.test(original.imap_host) && (
+                <MicrosoftGraphSwitch accountId={accountId} />
+              )}
               {isOAuth && (
                 <div className="flex items-center gap-2 rounded-lg border border-primary/20 bg-primary/5 px-4 py-3">
                   <span className="rounded bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
@@ -301,9 +331,19 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                 />
               )}
 
+              {original?.protocol === 'ews' ? (
+                // EWS reads and sends through one service address.
+                <Input
+                  label={t('exchange.server')}
+                  value={imapHost}
+                  onChange={(value) => { setImapHost(value); setSmtpHost(value); }}
+                  disabled={isDisabled}
+                />
+              ) : (
+              <>
               <div>
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">
-                  {t('account.imapIncoming')}
+                  {t(original?.protocol === 'pop3' ? 'account.pop3Incoming' : 'account.imapIncoming')}
                 </h3>
                 <div className="grid grid-cols-3 gap-3">
                   <div className="col-span-3">
@@ -328,7 +368,9 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                       label={t('account.encryption')}
                       value={imapEncryption}
                       onChange={(v) => setImapEncryption(v as Encryption)}
-                      options={ENCRYPTION_OPTIONS.map((option) => option.value === "None" ? { ...option, label: t("account.encryptionNone") } : option)}
+                      options={ENCRYPTION_OPTIONS
+                        .filter((option) => original?.protocol !== 'pop3' || option.value !== 'None')
+                        .map((option) => option.value === "None" ? { ...option, label: t("account.encryptionNone") } : option)}
                       disabled={isDisabled}
                     />
                   </div>
@@ -368,6 +410,8 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                   </div>
                 </div>
               </div>
+              </>
+              )}
 
               {error && (
                 <div className="flex items-center gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/30 rounded-lg px-3 py-2">
@@ -375,6 +419,11 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                   {error}
                 </div>
               )}
+
+              <MailServerTrustPanel
+                trust={trust}
+                copy={(key, fallback, values) => t(key, { ...values, defaultValue: fallback })}
+              />
 
               {testResult === true && (
                 <div className="flex items-center gap-2 text-sm text-status-success-on bg-status-success/10 border border-status-success/30 rounded-lg px-3 py-2">
@@ -394,7 +443,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                 <Button
                   variant="secondary"
                   onClick={handleTestConnection}
-                  disabled={isDisabled || !email || !imapHost}
+                  disabled={isDisabled || trust.blocked || !email || !imapHost}
                   loading={testing}
                 >
                   {t('account.testConnection')}
@@ -403,7 +452,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
                 <Button
                   variant="primary"
                   onClick={handleSave}
-                  disabled={isDisabled}
+                  disabled={isDisabled || (password !== '' && trust.blocked)}
                   loading={saving}
                 >
                   {t('common.save')}

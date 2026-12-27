@@ -1,5 +1,8 @@
-import { useState, useEffect, useRef, useId } from "react";
-import { X, ChevronDown, ChevronUp, Loader2, Clock, FileText, Code, Paperclip, Lock, Shield, Maximize2, Minimize2, Trash2 } from "lucide-react";
+import { useState, useEffect, useRef, useId, useContext } from "react";
+import { MailSourceContext } from "../../pane_scope";
+import { clearStashedDraft, returnDraft, stashDraft } from "../../source_drafts";
+import { pinMailApi, pinMailTransport } from "../../../shellTransport";
+import { X, ChevronDown, ChevronUp, Loader2, Clock, FileText, Code, Paperclip, Lock, Shield, Maximize2, Minimize2, Trash2, Image as ImageIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
 import { ToneAdjustButton } from "./ToneAdjustButton";
@@ -11,10 +14,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/Tooltip";
 import { formatFileSize } from "../ui/utils";
 import { RichTextEditor } from "./RichTextEditor";
 import { SchedulePicker } from "../common/SchedulePicker";
+import { announceScheduleChanged, phoneScheduleNotice, scheduleMode } from "../../scheduled_confirm";
 import { ContactAutocomplete } from "./ContactAutocomplete";
 import { useSettings } from "../../hooks/useSettings";
 import { useComposeDraft, type DraftSnapshot } from "../../hooks/useComposeDraft";
 import { useComposeAttachments } from "../../hooks/useComposeAttachments";
+import { providerAttachmentLimit } from "../../utils/attachmentPolicy";
 import { useComposeRecipients } from "../../hooks/useComposeRecipients";
 import { useComposeSecurity } from "../../hooks/useComposeSecurity";
 import { useVirtualKeyboard } from "../../hooks/useVirtualKeyboard";
@@ -373,9 +378,14 @@ export function ComposeForm({
   const userHasTypedRef = useRef(false);
   const prevIsOpenRef = useRef(false);
   const security = useComposeSecurity({ isOpen: true, prevIsOpenRef, initialReadReceipt, initialPgpEncrypt, initialSmimeSign, initialSmimeEncrypt });
-  const attach = useComposeAttachments({ isOpen: true, prevIsOpenRef, t: (key, params) => String(t(key, params ?? {})), toast: toast as (type: string, message: string) => void });
+  // The phone enforces the provider's limit; the desktop keeps its own.
+  const phoneLimit = isMobile()
+    ? providerAttachmentLimit(accounts.find((a) => a.id === (sourceAccountId || accountId))?.email ?? accountEmail)
+    : undefined;
+  const attach = useComposeAttachments({ isOpen: true, prevIsOpenRef, sizeLimit: phoneLimit, t: (key, params) => String(t(key, params ?? {})), toast: toast as (type: string, message: string) => void });
   const [editorMode, setEditorMode] = useState<"rich" | "plain">("rich");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
   const [showTemplatePicker, setShowTemplatePicker] = useState(false);
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const templatePickerRef = useRef<HTMLDivElement>(null);
@@ -569,6 +579,57 @@ export function ComposeForm({
 
   draft.isDirtyRef.current = isFormDirty;
   userHasTypedRef.current = isFormDirty;
+
+  const mailSource = useContext(MailSourceContext);
+  const mountedRef = useRef(true);
+  /** Set while a send or save owns the composition, so a remounted view cannot send it again. */
+  const handedOffRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const compositionSnapshot = () => ({
+    accountId: effectiveAccountId,
+    to,
+    cc,
+    bcc,
+    subject,
+    body,
+    bodyHtml,
+    attachments: attach.attachments,
+    draftId: draft.draftIdRef.current,
+    replyTo,
+    forwardFrom,
+    forwardEmailUid,
+    forwardFolderId,
+    readReceipt: security.requestReadReceipt,
+    pgpEncrypt: security.pgpEncrypt,
+    smimeSign: security.smimeSign,
+    smimeEncrypt: security.smimeEncrypt,
+    inReplyTo: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
+    references: initialReferences ?? replyTo?.original_references ?? replyTo?.original_message_id ?? undefined,
+  });
+
+  /** Takes the composition out of the stash; the returned function puts it back after a failure. */
+  const handOff = () => {
+    if (mailSource === null) return () => {};
+    const composition = compositionSnapshot();
+    handedOffRef.current = true;
+    clearStashedDraft(mailSource);
+    return () => {
+      handedOffRef.current = false;
+      if (mountedRef.current) stashDraft(mailSource, composition);
+      else returnDraft(mailSource, { ...composition, draftId: draft.draftIdRef.current });
+    };
+  };
+
+  useEffect(() => {
+    if (mailSource === null || handedOffRef.current) return;
+    stashDraft(mailSource, compositionSnapshot());
+  }, [mailSource, effectiveAccountId, to, cc, bcc, subject, body, bodyHtml, attach.attachments, draft.draftId, security.requestReadReceipt, security.pgpEncrypt, security.smimeSign, security.smimeEncrypt]);
 
   useEffect(() => {
     if (!effectiveAccountId) {
@@ -775,9 +836,23 @@ export function ComposeForm({
       setSendError(t("compose.selectAccountRequired"));
       return;
     }
+    // Shared and restored files did not pass the picker, and the account may have changed.
+    if (isMobile()) {
+      const limit = providerAttachmentLimit(effectiveAccountEmail);
+      const total = attach.attachments.reduce((sum, file) => sum + base64ByteLength(file.data), 0);
+      if (total > limit) {
+        setSendError(t("compose.attachmentTotalTooLarge", { max: limit / (1024 * 1024) }));
+        return;
+      }
+    }
 
     submitRef.current = true;
     setSending(true);
+    // The send stays with the source on screen now, whatever is shown when its later steps run.
+    const pin = pinMailTransport();
+    const source = pinMailApi(api, pin);
+    const giveBack = handOff();
+    let handled = false;
     try {
     // An autosave still creating the draft must finish first, or its id is missed and the
     // draft outlives the send (F10).
@@ -805,7 +880,7 @@ export function ComposeForm({
           ...(cc ? recipients.parseRecipients(cc) : []),
           ...(bcc ? recipients.parseRecipients(bcc) : []),
         ];
-        const encrypted = await api.encryptEmailPgp(effectiveAccountId, allRecipients, currentBody);
+        const encrypted = await source.encryptEmailPgp(effectiveAccountId, allRecipients, currentBody);
         currentBody = encrypted;
         request.body_text = currentBody;
         request.body_html = `<pre>${currentBody}</pre>`;
@@ -814,7 +889,7 @@ export function ComposeForm({
           const encryptedAttachments: ComposeAttachment[] = [];
           for (const att of attach.attachments) {
             const plaintextBytes = base64ToUint8Array(att.data);
-            const ciphertextBytes = await api.encryptAttachmentPgp(
+            const ciphertextBytes = await source.encryptAttachmentPgp(
               effectiveAccountId,
               allRecipients,
               Array.from(plaintextBytes),
@@ -837,7 +912,7 @@ export function ComposeForm({
 
     if (security.smimeSign && !security.smimeEncrypt) {
       try {
-        const signed = await api.signEmailSmime(effectiveAccountId, currentBody);
+        const signed = await source.signEmailSmime(effectiveAccountId, currentBody);
         currentBody = signed;
         request.body_text = currentBody;
         request.body_html = `<pre>${currentBody}</pre>`;
@@ -851,7 +926,7 @@ export function ComposeForm({
 
     if (security.smimeEncrypt) {
       try {
-        const encrypted = await api.encryptEmailSmime({
+        const encrypted = await source.encryptEmailSmime({
           account_id: effectiveAccountId,
           recipient_emails: [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])],
           recipient_certs_pem: [],
@@ -873,12 +948,14 @@ export function ComposeForm({
     }
 
     if (scheduledAt) {
-      await api.scheduleSend({ ...request, scheduled_at: scheduledAt });
+      await source.scheduleSend({ ...request, scheduled_at: scheduledAt, ...pin(() => scheduleMode(scheduledAt, undoSendDelay ?? 0)) });
+      handled = true;
+      announceScheduleChanged();
       // The scheduled copy is now the source of truth; leaving the autosaved
       // draft behind lets it be sent a second time from Drafts.
       const scheduledDraftId = draft.draftIdRef.current;
       if (scheduledDraftId) {
-        void discardDraft(api, scheduledDraftId).catch(() => {});
+        void discardDraft(source, scheduledDraftId).catch(() => {});
       }
       toast("success", t("compose.scheduled"));
       onClose();
@@ -886,7 +963,7 @@ export function ComposeForm({
     }
 
     if (onSendRequested) {
-      await onSendRequested(request, {
+      const options = {
         draftId: draft.draftIdRef.current,
         composition: {
           accountId: effectiveAccountId,
@@ -909,7 +986,9 @@ export function ComposeForm({
           inReplyTo: initialInReplyTo ?? replyTo?.original_message_id ?? undefined,
           references: initialReferences ?? replyTo?.original_references ?? replyTo?.original_message_id ?? undefined,
         },
-      });
+      };
+      await pin(() => onSendRequested(request, options));
+      handled = true;
       // The shell owns delayed delivery; retain the draft until it can acknowledge success.
       onClose();
       return;
@@ -919,10 +998,11 @@ export function ComposeForm({
     if (isPopout && undoSendDelay && undoSendDelay > 0) {
       // The backend scheduler owns the delayed send (contract C5): closing the popout during
       // the undo window still delivers it, and Undo cancels the scheduled row.
-      const scheduledId = await queueUndoableSend(api, request, undoSendDelay);
+      const scheduledId = await queueUndoableSend(source, request, undoSendDelay);
+      handled = true;
       const sentDraftId = draft.draftIdRef.current;
       if (sentDraftId) {
-        void discardDraft(api, sentDraftId).catch(() => {});
+        void discardDraft(source, sentDraftId).catch(() => {});
       }
       draft.draftIdRef.current = null;
       draft.setDraftId(null);
@@ -934,26 +1014,28 @@ export function ComposeForm({
       return;
     }
 
-    await performSend(request);
+    handled = await performSend(request, source);
     } catch (error) {
       const message = error instanceof Error ? error.message : t("compose.failedToSchedule");
       setSendError(message);
       toast("error", message);
     } finally {
+      if (!handled) giveBack();
       submitRef.current = false;
       setSending(false);
     }
   }
 
-  async function performSend(request: ComposeEmailRequest) {
+  /** True once the message is sent or queued. */
+  async function performSend(request: ComposeEmailRequest, source: typeof api): Promise<boolean> {
     try {
       setSending(true);
       setSendError(null);
-      const receipt = await api.sendEmail(request);
+      const receipt = await source.sendEmail(request);
       await draft.whenSaved();
       const sentDraftId = draft.draftIdRef.current;
       if (sentDraftId) {
-        void discardDraft(api, sentDraftId).catch(() => {});
+        void discardDraft(source, sentDraftId).catch(() => {});
       }
       switch (receipt.status) {
         case "sent":
@@ -968,10 +1050,11 @@ export function ComposeForm({
       }
       void emitMailUpdated("", "send");
       onClose();
+      return true;
     } catch (err) {
       if (isMobile() && !navigator.onLine) {
         try {
-          await api.queueEmail({
+          await source.queueEmail({
             account_id: request.account_id,
             to: request.to,
             cc: request.cc,
@@ -979,15 +1062,16 @@ export function ComposeForm({
             subject: request.subject,
             body_text: request.body_text,
             body_html: request.body_html,
+            attachments: request.attachments,
           });
           toast("info", t("compose.queuedOffline"));
           await draft.whenSaved();
           const queuedDraftId = draft.draftIdRef.current;
           if (queuedDraftId) {
-            void discardDraft(api, queuedDraftId).catch(() => {});
+            void discardDraft(source, queuedDraftId).catch(() => {});
           }
           onClose();
-          return;
+          return true;
         } catch {
           // Fall through to normal error
         }
@@ -995,6 +1079,7 @@ export function ComposeForm({
       const message = err instanceof Error ? err.message : t("compose.failedToSend");
       setSendError(message);
       toast("error", message);
+      return false;
     } finally {
       setSending(false);
     }
@@ -1038,6 +1123,8 @@ export function ComposeForm({
       setSendError(t("compose.encryptedDraftNotSaved"));
       return;
     }
+    const source = pinMailApi(api);
+    const giveBack = handOff();
     try {
       setSending(true);
       setSendError(null);
@@ -1057,14 +1144,15 @@ export function ComposeForm({
       await draft.whenSaved();
       const existingDraftId = draft.draftIdRef.current;
       if (existingDraftId) {
-        await api.updateDraft(existingDraftId, request);
+        await source.updateDraft(existingDraftId, request);
       } else {
-        await api.saveDraft(request);
+        await source.saveDraft(request);
       }
       toast("success", t("compose.savedToDrafts"));
       onClose();
     } catch (err) {
       const message = err instanceof Error ? err.message : t("compose.failedToSaveDraft");
+      giveBack();
       setSendError(message);
       toast("error", message);
     } finally {
@@ -1078,6 +1166,7 @@ export function ComposeForm({
       onClose();
       return;
     }
+    const source = pinMailApi(api);
     const confirmed = await confirm({
       title: t("compose.discardDraft"),
       // Discarding also deletes the copy autosave already put in Drafts.
@@ -1089,7 +1178,7 @@ export function ComposeForm({
       await draft.whenSaved();
       const discardedDraftId = draft.draftIdRef.current;
       if (discardedDraftId) {
-        void discardDraft(api, discardedDraftId).catch(() => {});
+        void discardDraft(source, discardedDraftId).catch(() => {});
       }
       onClose();
     }
@@ -1507,6 +1596,31 @@ export function ComposeForm({
             className="hidden"
           />
 
+          {/* An image-only input opens the phone's photo picker instead of the file browser. */}
+          {mobile && (
+            <>
+              <button
+                type="button"
+                onClick={() => photoInputRef.current?.click()}
+                disabled={sending || frozen}
+                className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground pointer-coarse:h-11 pointer-coarse:w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                title={t("compose.attachPhotos")}
+                aria-label={t("compose.attachPhotos")}
+              >
+                <ImageIcon size={16} />
+              </button>
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/*,video/*"
+                multiple
+                onChange={handleFileSelected}
+                className="hidden"
+                data-testid="compose-photo-input"
+              />
+            </>
+          )}
+
           {/* Template Picker */}
           {templates.length > 0 && (
             <div className="relative" ref={templatePickerRef}>
@@ -1708,6 +1822,7 @@ export function ComposeForm({
         <SchedulePicker
           isOpen={showSchedule}
           onSchedule={handleScheduleSend}
+          notice={phoneScheduleNotice(t)}
           onClose={() => setShowSchedule(false)}
         />
       )}

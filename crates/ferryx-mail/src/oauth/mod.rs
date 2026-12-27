@@ -16,7 +16,9 @@
 //! returns the authorization URL for the browser to open, then a background
 //! thread catches the redirect and drives [`complete_oauth`].
 
+pub mod host_token;
 mod loopback;
+pub mod native;
 mod transport;
 
 pub use loopback::{sign_in_with_oauth_loopback, sign_in_with_oauth_loopback_with_options};
@@ -35,7 +37,7 @@ use crate::account;
 use crate::error::{MailFfiError, Result};
 use crate::state::{self, PkceEntry};
 
-use transport::{OAuthTransport, ReqwestTransport, TokenExchangeRequest};
+use transport::{OAuthTransport, ReqwestTransport, TokenExchange, TokenExchangeRequest, UserInfo};
 
 struct ProviderConfig {
     auth_endpoint: &'static str,
@@ -46,6 +48,11 @@ struct ProviderConfig {
     smtp_host: &'static str,
     smtp_port: u16,
 }
+
+/// The scope profile of the separate Graph consent for new-mail subscriptions.
+const MAIL_ALERTS_PROFILE: &str = "mail_alerts";
+const MAIL_ALERTS_SCOPES: &str =
+    "https://graph.microsoft.com/Mail.ReadBasic offline_access openid email profile";
 
 fn provider_config(provider: &str) -> Result<ProviderConfig> {
     match provider {
@@ -67,9 +74,27 @@ fn provider_config(provider: &str) -> Result<ProviderConfig> {
             smtp_host: "smtp.office365.com",
             smtp_port: 587,
         }),
+        // An existing Microsoft 365 account moving off IMAP and SMTP AUTH. Its servers are
+        // the Exchange Online ones it already has.
+        GRAPH_PROVIDER => Ok(ProviderConfig {
+            scopes: "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send offline_access openid email profile",
+            ..provider_config("outlook")?
+        }),
         other => Err(MailFfiError::InvalidRequest(format!(
             "unknown oauth provider {other}"
         ))),
+    }
+}
+
+/// The sign-in that grants Microsoft Graph instead of IMAP and SMTP.
+pub const GRAPH_PROVIDER: &str = "outlook_graph";
+
+/// The app registration a provider signs in with.
+fn registration(provider: &str) -> &str {
+    if provider == GRAPH_PROVIDER {
+        "outlook"
+    } else {
+        provider
     }
 }
 
@@ -212,6 +237,8 @@ pub fn build_authorization_url_with_options(
 /// `GMAIL_CLIENT_ID` baked at build time always wins over this default.
 const DEFAULT_GMAIL_CLIENT_ID: &str =
     "789444705286-c0roj9f9vs7d37mmlgtfj0eletq1pqdf.apps.googleusercontent.com";
+// Compiled out of phone builds, so the shipped app does not contain it.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const DEFAULT_GMAIL_CLIENT_SECRET: &str = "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";
 /// Outlook signs in with Ferryx's own Microsoft Entra registration (desktop
 /// public client), so the consent screen shows Ferryx out of the box instead of
@@ -230,6 +257,7 @@ const DEFAULT_OUTLOOK_CLIENT_ID: &str = "cd096c5b-e91c-42ec-92e1-efba1b3c92ed";
 /// OAuth app and hand that app the resulting grant. Returns `InvalidRequest`
 /// (never a panic) only when no client_id is available at all.
 pub fn resolve_client_id(provider: &str, client_id: &str) -> Result<String> {
+    let provider = registration(provider);
     let baked = match provider {
         "gmail" => option_env!("GMAIL_CLIENT_ID"),
         "outlook" => option_env!("OUTLOOK_CLIENT_ID"),
@@ -283,6 +311,21 @@ pub fn is_allowed_redirect_uri(redirect_uri: &str) -> bool {
 /// built-in registration is a pure PKCE public client, so it has no secret. An
 /// empty result is omitted from the token request.
 pub fn resolve_client_secret(provider: &str, client_secret: &str) -> String {
+    let provider = registration(provider);
+    // Phone registrations are public clients: nothing is baked into or added by a phone build.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = provider;
+        client_secret.to_string()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        desktop_client_secret(provider, client_secret)
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn desktop_client_secret(provider: &str, client_secret: &str) -> String {
     let baked = match provider {
         "gmail" => option_env!("GMAIL_CLIENT_SECRET"),
         "outlook" => option_env!("OUTLOOK_CLIENT_SECRET"),
@@ -394,6 +437,35 @@ impl ConnSource for PoolConn<'_> {
     }
 }
 
+fn account_request(
+    config: &ProviderConfig,
+    auth_type: String,
+    userinfo: UserInfo,
+    client_id: String,
+    client_secret: Option<String>,
+    token: TokenExchange,
+) -> CreateAccountRequest {
+    CreateAccountRequest {
+        email: userinfo.email.clone(),
+        display_name: userinfo.name,
+        auth_type: Some(auth_type),
+        imap_host: config.imap_host.to_string(),
+        imap_port: config.imap_port,
+        imap_encryption: Encryption::Tls,
+        smtp_host: config.smtp_host.to_string(),
+        smtp_port: config.smtp_port,
+        smtp_encryption: Encryption::StartTls,
+        username: userinfo.email,
+        password: None,
+        oauth2_client_id: Some(client_id),
+        oauth2_client_secret: client_secret,
+        oauth2_access_token: Some(token.access_token),
+        oauth2_refresh_token: token.refresh_token,
+        oauth2_expires_at: token.expires_at,
+        tls_pin_sha256: None,
+    }
+}
+
 struct OAuthCompletion<'a, C: ConnSource> {
     conn: C,
     credential_key: &'a [u8; 32],
@@ -422,7 +494,7 @@ impl<C: ConnSource> OAuthCompletion<'_, C> {
             normalize_expected_google_sub(entry.expected_google_sub.clone())?;
 
         let config = provider_config(&entry.provider)?;
-        let auth_type = format!("oauth2_{}", entry.provider);
+        let auth_type = format!("oauth2_{}", registration(&entry.provider));
         let token_url = account::token_endpoint(&auth_type)
             .ok_or_else(|| MailFfiError::OAuth(format!("unknown provider {}", entry.provider)))?;
 
@@ -456,34 +528,46 @@ impl<C: ConnSource> OAuthCompletion<'_, C> {
             }
         }
 
-        let request = CreateAccountRequest {
-            email: userinfo.email.clone(),
-            display_name: userinfo.name,
-            auth_type: Some(auth_type),
-            imap_host: config.imap_host.to_string(),
-            imap_port: config.imap_port,
-            imap_encryption: Encryption::Tls,
-            smtp_host: config.smtp_host.to_string(),
-            smtp_port: config.smtp_port,
-            smtp_encryption: Encryption::StartTls,
-            username: userinfo.email,
-            password: None,
-            oauth2_client_id: Some(entry.client_id),
-            oauth2_client_secret: Some(entry.client_secret).filter(|s| !s.is_empty()),
-            oauth2_access_token: Some(token.access_token),
-            oauth2_refresh_token: token.refresh_token,
-            oauth2_expires_at: token.expires_at,
-        };
+        let request = account_request(
+            &config,
+            auth_type,
+            userinfo,
+            entry.client_id,
+            Some(entry.client_secret).filter(|s| !s.is_empty()),
+            token,
+        );
         let credential_key = self.credential_key;
+        if entry.provider == GRAPH_PROVIDER {
+            let account_id = entry.reauthorize_account_id.ok_or_else(|| {
+                MailFfiError::InvalidRequest(
+                    "Microsoft Graph is offered to an account that already exists".into(),
+                )
+            })?;
+            // Checked before anything is written, so a refusal changes nothing.
+            self.transport
+                .verify_graph_mailbox(request.oauth2_access_token.as_deref().unwrap_or_default())?;
+            let conn = &mut self.conn;
+            return completion.commit(|| {
+                conn.with_conn(|conn| {
+                    crate::graph::access::switch_to_graph(conn, credential_key, &account_id, request)
+                })
+            });
+        }
         let conn = &mut self.conn;
-        if entry.provider == "outlook" && entry.scope_profile.as_deref() == Some("calendar") {
+        let graph = match entry.scope_profile.as_deref() {
+            Some("calendar") => Some(&account::GRAPH_CALENDAR),
+            Some(MAIL_ALERTS_PROFILE) => Some(&account::GRAPH_MAIL_ALERTS),
+            _ => None,
+        };
+        if let Some(profile) = graph.filter(|_| entry.provider == "outlook") {
             if let Some(account_id) = entry.reauthorize_account_id {
                 let access_token = request.oauth2_access_token.unwrap_or_default();
                 let refresh_token = request.oauth2_refresh_token;
                 let expires_at = request.oauth2_expires_at;
                 return completion.commit(|| {
                     conn.with_conn(|conn| {
-                        account::store_microsoft_graph_token(
+                        account::store_graph_token(
+                            profile,
                             conn,
                             credential_key,
                             &account_id,

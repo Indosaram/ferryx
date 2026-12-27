@@ -34,6 +34,14 @@ import {EditAccountModal} from '../app/components/account/EditAccountModal';
 import type {PaneDefinition} from './models';
 import type {MailSettingsHandler} from './store';
 import {PaneShell, SectionCard} from './shell';
+import {DefaultMailApp} from './mail_default_app';
+import {IncomingProtocolFields} from '../app/components/account/setup/IncomingProtocolFields';
+import {ExchangeSetup} from '../app/components/account/setup/ExchangeSetup';
+import type {IncomingProtocol} from '../app/types';
+import {localizedOAuthError} from '../app/utils/oauthErrors';
+import {useMailHost} from '../app/pane_scope';
+import {MailServerTrustPanel} from '../common/mail/mail_server_trust_panel';
+import {useMailServerTrust} from '../common/mail/use_mail_server_trust';
 import {classifyMailSettingsFailure, createMailSettingsContentState, mailSettingsFailureKey, type MailSettingsState} from './mail_settings_state';
 import type {MahoSettingsStore} from './store';
 import {
@@ -61,10 +69,12 @@ interface MailAccount {
   readonly status: string;
 }
 
-type View = 'list' | 'picker' | 'oauth' | 'imap';
+type View = 'list' | 'picker' | 'oauth' | 'imap' | 'exchange';
 type OAuthProvider = 'gmail' | 'outlook';
 type Encryption = 'Tls' | 'StartTls' | 'None';
 const ENCRYPTIONS: readonly Encryption[] = ['Tls', 'StartTls', 'None'];
+/** POP3 sign-in is refused without encryption. */
+const ENCRYPTED: readonly Encryption[] = ['Tls', 'StartTls'];
 
 function parsePort(text: string): number | null {
   const port = /^\d+$/.test(text.trim()) ? Number.parseInt(text, 10) : Number.NaN;
@@ -73,7 +83,7 @@ function parsePort(text: string): number | null {
 
 /** The SMTP host a provider usually pairs with `imapHost`, used while the SMTP field is left empty. */
 function guessSmtpHost(imapHost: string): string {
-  return imapHost.startsWith('imap.') ? `smtp.${imapHost.slice(5)}` : imapHost;
+  return imapHost.replace(/^(imap|pop|pop3)\./, 'smtp.');
 }
 type Feedback = {readonly kind: 'error' | 'success'; readonly message: string} | null;
 
@@ -82,6 +92,7 @@ const ADD_OPTIONS = [
   {view: 'oauth', provider: 'gmail', title: 'Gmail', bodyKey: 'mailSettings.accounts.addGmailBody', icon: Mail},
   {view: 'oauth', provider: 'outlook', title: 'Outlook', bodyKey: 'mailSettings.accounts.addOutlookBody', icon: Cloud},
   {view: 'imap', title: 'IMAP / other', titleKey: 'mailSettings.accounts.addImapTitle', bodyKey: 'mailSettings.accounts.addImapBody', icon: Server},
+  {view: 'exchange', title: 'Exchange', titleKey: 'exchange.title', bodyKey: 'exchange.pickerBody', icon: Server},
 ] as const;
 
 function parseMailAccounts(resultJson: string): MailAccount[] | null {
@@ -159,6 +170,9 @@ export function MailAccountsPane(
   const {t} = useTranslation();
   const confirm = useConfirm();
   const handler: MailSettingsHandler = store.getHandler();
+  // Registering a default mail app exists only in the desktop app, not on phone or web.
+  const host = useMailHost();
+  const desktopApp = (host === 'desktop-mode' || host === 'desktop-split') && '__TAURI_INTERNALS__' in window;
   const mountedRef = useRef(true);
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [modelState, setModelState] = useState<MailSettingsState<MailAccount[]>>({status: 'loading'});
@@ -175,6 +189,17 @@ export function MailAccountsPane(
   const [imapEncryption, setImapEncryption] = useState<Encryption>('Tls');
   const [smtpEncryption, setSmtpEncryption] = useState<Encryption>('StartTls');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [protocol, setProtocol] = useState<IncomingProtocol>('imap');
+  const [deleteAfterDownload, setDeleteAfterDownload] = useState(false);
+  const trust = useMailServerTrust({
+    email,
+    servers: {imapHost, imapPortText: imapPort, imapEncryption, smtpHost: smtpHost.trim() || guessSmtpHost(imapHost.trim()), smtpPortText: smtpPort, smtpEncryption},
+    probe: async (request) => {
+      const {ok, resultJson} = await handler.mailProbeServerCertificate(JSON.stringify(request));
+      if (!ok) throw new Error(resultJson);
+      return JSON.parse(resultJson);
+    },
+  });
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const hasLoadedRef = useRef(false);
   const viewRef = useRef<View>(view);
@@ -348,9 +373,9 @@ export function MailAccountsPane(
     setOAuthProvider(provider);
     preOAuthIds.current = new Set(accounts.map(account => account.id));
     try {
-      const {ok, resultJson} = await handler.mailBeginOAuth(provider);
+      const {ok, resultJson, error} = await handler.mailBeginOAuth(provider);
       if (!ok) {
-        setFeedback({kind: 'error', message: t('mailSettings.accounts.oauthUnavailable')});
+        setFeedback({kind: 'error', message: localizedOAuthError(error?.code) ?? t('mailSettings.accounts.oauthUnavailable')});
         return;
       }
       const oauthStart = parseOAuthStartResponse(resultJson);
@@ -381,6 +406,7 @@ export function MailAccountsPane(
   };
 
   const resetImapForm = () => {
+    trust.reset();
     setPassword('');
     setSmtpHost('');
     setImapPort('993');
@@ -388,9 +414,21 @@ export function MailAccountsPane(
     setImapEncryption('Tls');
     setSmtpEncryption('StartTls');
     setShowAdvanced(false);
+    setProtocol('imap');
+    setDeleteAfterDownload(false);
+  };
+
+  // The server fields describe one protocol, so switching starts them over.
+  const changeProtocol = (next: IncomingProtocol) => {
+    trust.reset();
+    setProtocol(next);
+    setImapHost('');
+    setImapPort(next === 'pop3' ? '995' : '993');
+    setImapEncryption('Tls');
   };
 
   const connectImap = async () => {
+    if (trust.blocked) return;
     const username = email.trim();
     const host = imapHost.trim();
     if (!username || !password || !host) {
@@ -407,18 +445,21 @@ export function MailAccountsPane(
     setBusy(true);
     setFeedback(null);
     const outgoingHost = smtpHost.trim() || guessSmtpHost(host);
-    const requestJson = JSON.stringify({email: username, display_name: username, auth_type: 'password', imap_host: host, imap_port: imapPortNumber, imap_encryption: imapEncryption, smtp_host: outgoingHost, smtp_port: smtpPortNumber, smtp_encryption: smtpEncryption, username, password});
+    const incoming = protocol === 'pop3' ? {protocol, pop3_delete_after_download: deleteAfterDownload} : {};
+    const requestJson = JSON.stringify({...incoming, email: username, display_name: username, auth_type: 'password', imap_host: host, imap_port: imapPortNumber, imap_encryption: imapEncryption, smtp_host: outgoingHost, smtp_port: smtpPortNumber, smtp_encryption: smtpEncryption, username, password, tls_pin_sha256: trust.pin});
     try {
       const probe = await handler.mailTestConnection(JSON.stringify({
-        imap_host: host, imap_port: imapPortNumber, imap_encryption: imapEncryption,
-        username, auth_type: 'password', password,
+        ...incoming, imap_host: host, imap_port: imapPortNumber, imap_encryption: imapEncryption,
+        username, auth_type: 'password', password, tls_pin_sha256: trust.pin,
       }));
       if (!probe.ok) {
+        if (trust.noteFailure(`${probe.error?.code ?? ''} ${probe.resultJson}`)) return;
         setFeedback({kind: 'error', message: t(mailSettingsFailureKey(probe.error, 'mailSettings.accounts.imapConnectFailed'))});
         return;
       }
       const {ok, error} = await handler.mailAddAccount(requestJson);
       if (!ok) {
+        if (trust.noteFailure(error?.code ?? '')) return;
         setFeedback({kind: 'error', message: t(mailSettingsFailureKey(error, 'mailSettings.accounts.addFailed'))});
         return;
       }
@@ -579,7 +620,7 @@ export function MailAccountsPane(
                         void startOAuth(option.provider);
                       } else {
                         setFeedback(null);
-                        setView('imap');
+                        setView(option.view);
                       }
                     }}>
                     <span className="flex size-9 items-center justify-center rounded-lg border border-border bg-card shadow-sm">
@@ -619,11 +660,30 @@ export function MailAccountsPane(
           </div>
         ) : null}
 
+        {view === 'exchange' ? (
+          <div className="border-b border-border px-6 py-5">
+            <ExchangeSetup
+              onBack={() => setView('picker')}
+              onSuccess={() => {
+                setFeedback({kind: 'success', message: t('mailSettings.accounts.added')});
+                setView('list');
+                void loadAccounts();
+              }}
+            />
+          </div>
+        ) : null}
+
         {view === 'imap' ? (
           <div className="flex flex-col gap-4 border-b border-border px-6 py-5">
             <MailField id="mail-account-email" label={t('mailSettings.accounts.email')} type="email" value={email} placeholder="you@example.com" onChange={setEmail} />
             <MailField id="mail-account-app-password" label={t('mailSettings.accounts.appPassword')} type="password" value={password} placeholder={t('mailSettings.accounts.appPasswordPlaceholder')} onChange={setPassword} />
-            <MailField id="mail-account-imap-host" label={t('mailSettings.accounts.imapHost')} value={imapHost} placeholder="imap.example.com" onChange={setImapHost} />
+            <IncomingProtocolFields
+              protocol={protocol}
+              onProtocolChange={changeProtocol}
+              deleteAfterDownload={deleteAfterDownload}
+              onDeleteAfterDownloadChange={setDeleteAfterDownload}
+            />
+            <MailField id="mail-account-imap-host" label={t(protocol === 'pop3' ? 'mailSettings.accounts.pop3Host' : 'mailSettings.accounts.imapHost')} value={imapHost} placeholder={protocol === 'pop3' ? 'pop.example.com' : 'imap.example.com'} onChange={setImapHost} />
             <button
               type="button"
               aria-expanded={showAdvanced}
@@ -636,7 +696,8 @@ export function MailAccountsPane(
               <div className="grid gap-4 border-l border-border pl-3 sm:grid-cols-2">
                 <ServerFields
                   idPrefix="mail-account-imap"
-                  title={t('account.imapIncoming')}
+                  title={t(protocol === 'pop3' ? 'account.pop3Incoming' : 'account.imapIncoming')}
+                  encryptions={protocol === 'pop3' ? ENCRYPTED : ENCRYPTIONS}
                   host={null}
                   port={imapPort}
                   encryption={imapEncryption}
@@ -654,8 +715,12 @@ export function MailAccountsPane(
                 />
               </div>
             ) : null}
+            <MailServerTrustPanel
+              trust={trust}
+              copy={(key, fallback, values) => t(key, {...values, defaultValue: fallback})}
+            />
             <div className="flex items-center gap-2">
-              <Button type="button" disabled={busy} onClick={() => { void connectImap(); }}>
+              <Button type="button" disabled={busy || trust.blocked} onClick={() => { void connectImap(); }}>
                 {busy ? t('mailSettings.accounts.testingConnection') : t('mailSettings.accounts.connectAccount')}
               </Button>
               <Button type="button" variant="ghost" disabled={busy} onClick={() => { resetImapForm(); setView('picker'); }}>
@@ -675,18 +740,20 @@ export function MailAccountsPane(
           onAccountUpdated={() => { void loadAccounts(); }}
         />
       ) : null}
+      {desktopApp ? <DefaultMailApp /> : null}
     </PaneShell>
   );
 }
 
 /** Port and encryption (and, for outgoing mail, the host) of one mail server. */
 function ServerFields(
-    {idPrefix, title, host, port, encryption, onPortChange, onEncryptionChange}: {
+    {idPrefix, title, host, port, encryption, encryptions = ENCRYPTIONS, onPortChange, onEncryptionChange}: {
       readonly idPrefix: string;
       readonly title: string;
       readonly host: {readonly value: string; readonly placeholder: string; readonly onChange: (value: string) => void} | null;
       readonly port: string;
       readonly encryption: Encryption;
+      readonly encryptions?: readonly Encryption[];
       readonly onPortChange: (value: string) => void;
       readonly onEncryptionChange: (value: Encryption) => void;
     }) {
@@ -708,7 +775,7 @@ function ServerFields(
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {ENCRYPTIONS.map(value => <SelectItem key={value} value={value}>{encryptionLabel(value)}</SelectItem>)}
+              {encryptions.map(value => <SelectItem key={value} value={value}>{encryptionLabel(value)}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>

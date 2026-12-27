@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mail_channel">Ferryx Mail</string>
+    <string name="mail_new_channel">새 메일</string>
+    <string name="mail_sync_channel">메일 동기화</string>
+    <string name="mail_checking">메일 확인 중</string>
+    <string name="mail_no_subject">(제목 없음)</string>
+    <string name="mail_attention_body">Ferryx를 열어 메일 알림을 확인하세요</string>
+</resources>

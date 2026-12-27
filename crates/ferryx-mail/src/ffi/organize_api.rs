@@ -703,6 +703,8 @@ pub struct MailRule {
     pub stop_processing: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// Bumped when the conditions or actions change.
+    pub revision: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -748,6 +750,7 @@ fn map_rule(row: &rusqlite::Row) -> rusqlite::Result<MailRule> {
         stop_processing: stop_processing != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+        revision: row.get("revision")?,
     })
 }
 
@@ -802,7 +805,7 @@ pub extern "C" fn MahoMailCreateMailRule(
                 )?;
 
                 let created = conn.query_row(
-                    "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at
+                    "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at, revision
                      FROM mail_rules WHERE id = ?1",
                     params![id],
                     map_rule,
@@ -833,11 +836,11 @@ pub extern "C" fn MahoMailUpdateMailRule(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
 
-                let _exists: String = conn
+                let (old_conditions, old_actions): (String, String) = conn
                     .query_row(
-                        "SELECT id FROM mail_rules WHERE id = ?1",
+                        "SELECT conditions_json, actions_json FROM mail_rules WHERE id = ?1",
                         params![rule.id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .map_err(|_| {
                         MailFfiError::Core(ferryx_mail_core::error::AppError::NotFound(
@@ -847,6 +850,7 @@ pub extern "C" fn MahoMailUpdateMailRule(
 
                 let mut set_clauses: Vec<String> = Vec::new();
                 let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
+                let mut behaviour_changed = false;
 
                 if let Some(ref name) = rule.name {
                     set_clauses.push("name = ?".to_string());
@@ -862,17 +866,23 @@ pub extern "C" fn MahoMailUpdateMailRule(
                 }
                 if let Some(ref conditions) = rule.conditions {
                     let json = serde_json::to_string(conditions)?;
+                    behaviour_changed |= json != old_conditions;
                     set_clauses.push("conditions_json = ?".to_string());
                     param_values.push(rusqlite::types::Value::Text(json));
                 }
                 if let Some(ref actions) = rule.actions {
                     let json = serde_json::to_string(actions)?;
+                    behaviour_changed |= json != old_actions;
                     set_clauses.push("actions_json = ?".to_string());
                     param_values.push(rusqlite::types::Value::Text(json));
                 }
                 if let Some(stop) = rule.stop_processing {
                     set_clauses.push("stop_processing = ?".to_string());
                     param_values.push(rusqlite::types::Value::Integer(if stop { 1 } else { 0 }));
+                }
+
+                if behaviour_changed {
+                    set_clauses.push("revision = revision + 1".to_string());
                 }
 
                 if !set_clauses.is_empty() {
@@ -890,7 +900,7 @@ pub extern "C" fn MahoMailUpdateMailRule(
                 }
 
                 let updated = conn.query_row(
-                    "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at
+                    "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at, revision
                      FROM mail_rules WHERE id = ?1",
                     params![rule.id],
                     map_rule,
@@ -941,7 +951,7 @@ pub extern "C" fn MahoMailListMailRules(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 let mut stmt = conn.prepare(
-                    "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at
+                    "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at, revision
                      FROM mail_rules WHERE account_id = ?1 ORDER BY priority ASC",
                 )?;
                 let rows = stmt
@@ -994,7 +1004,7 @@ pub fn evaluate_rules_for_email_in_tx(
     conn: &rusqlite::Connection,
     account_id: &str,
     email_id: &str,
-) -> std::result::Result<(), ferryx_mail_core::error::AppError> {
+) -> std::result::Result<bool, ferryx_mail_core::error::AppError> {
     let email = match load_email_for_rules(conn, account_id, email_id) {
         Ok(e) => e,
         Err(ferryx_mail_core::error::AppError::Database(rusqlite::Error::QueryReturnedNoRows)) => {
@@ -1002,14 +1012,14 @@ pub fn evaluate_rules_for_email_in_tx(
                 "evaluate_rules_for_email: email {} not found, skipping",
                 email_id
             );
-            return Ok(());
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at
+            "SELECT id, account_id, name, priority, is_enabled, conditions_json, actions_json, stop_processing, created_at, updated_at, revision
              FROM mail_rules WHERE account_id = ?1 AND is_enabled = 1 ORDER BY priority ASC",
         )
         .map_err(ferryx_mail_core::error::AppError::Database)?;
@@ -1019,6 +1029,7 @@ pub fn evaluate_rules_for_email_in_tx(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(ferryx_mail_core::error::AppError::Database)?;
 
+    let mut trashed = false;
     for rule in &rules {
         if rule.conditions.is_empty() {
             continue;
@@ -1029,20 +1040,44 @@ pub fn evaluate_rules_for_email_in_tx(
             continue;
         }
 
+        let origin = RuleOrigin {
+            rule_id: rule.id.clone(),
+            rule_revision: rule.revision,
+            message_key: rule_message_key(conn, account_id, email_id)?,
+        };
         let mut email_deleted = false;
-        for action in &rule.actions {
-            if execute_action(conn, email_id, action)? {
-                email_deleted = true;
-                break;
+        if claim_rule_execution(conn, account_id, &origin)? {
+            let mut skipped = false;
+            for action in &rule.actions {
+                match execute_action(conn, email_id, action, &origin)? {
+                    ActionOutcome::Applied => {}
+                    ActionOutcome::Skipped => skipped = true,
+                    ActionOutcome::Trashed => {
+                        email_deleted = true;
+                        break;
+                    }
+                }
             }
+            // With nothing left to deliver the execution is complete already.
+            if !skipped {
+                complete_rule_execution(conn, account_id, &origin)?;
+            }
+        } else {
+            // This message already had this rule revision applied, for example
+            // before it was moved back. Keep the chain behaviour, repeat nothing.
+            // Without a Trash folder the delete never happened, so the message
+            // is still announced.
+            email_deleted = rule.actions.iter().any(|a| a.action_type == "delete")
+                && trash_folder(conn, account_id)?.is_some();
         }
 
+        trashed |= email_deleted;
         if email_deleted || rule.stop_processing {
             break;
         }
     }
 
-    Ok(())
+    Ok(trashed)
 }
 
 pub fn evaluate_rules_for_email(
@@ -1053,6 +1088,81 @@ pub fn evaluate_rules_for_email(
     let transaction = db.unchecked_transaction()?;
     evaluate_rules_for_email_in_tx(&transaction, account_id, email_id)?;
     transaction.commit()?;
+    Ok(())
+}
+
+/// The execution a rule-generated mail intent belongs to. It travels in the
+/// intent's payload so replay can re-read the server item and record completion.
+#[derive(Debug, Clone)]
+pub(crate) struct RuleOrigin {
+    pub(crate) rule_id: String,
+    pub(crate) rule_revision: i64,
+    pub(crate) message_key: String,
+}
+
+impl RuleOrigin {
+    pub(crate) fn from_payload(payload: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            rule_id: payload.get("rule_id")?.as_str()?.to_string(),
+            rule_revision: payload.get("rule_revision")?.as_i64()?,
+            message_key: payload.get("message_key")?.as_str()?.to_string(),
+        })
+    }
+}
+
+/// Identifies a message across moves: its Message-ID, or the provider's remote
+/// ID (mailbox, UIDVALIDITY, UID) when it has none.
+fn rule_message_key(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    email_id: &str,
+) -> std::result::Result<String, ferryx_mail_core::error::AppError> {
+    db.query_row(
+        "SELECT CASE
+            WHEN COALESCE(e.message_id, '') <> '' THEN 'mid:' || e.message_id
+            WHEN COALESCE(e.uid, 0) > 0
+                THEN 'uid:' || COALESCE(f.uid_validity, 0) || ':' || e.uid || ':' || f.path
+            ELSE 'local:' || e.id END
+         FROM emails e JOIN folders f ON f.id = e.folder_id AND f.account_id = e.account_id
+         WHERE e.id = ?1 AND e.account_id = ?2",
+        params![email_id, account_id],
+        |row| row.get(0),
+    )
+    .map_err(ferryx_mail_core::error::AppError::Database)
+}
+
+/// Records that `origin` runs now; `false` when it already ran.
+fn claim_rule_execution(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    origin: &RuleOrigin,
+) -> std::result::Result<bool, ferryx_mail_core::error::AppError> {
+    let inserted = db.execute(
+        "INSERT OR IGNORE INTO mail_rule_executions (account_id, message_key, rule_id, rule_revision)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![account_id, origin.message_key, origin.rule_id, origin.rule_revision],
+    )?;
+    Ok(inserted == 1)
+}
+
+/// Marks an execution complete once none of its intents is still queued.
+pub(crate) fn complete_rule_execution(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    origin: &RuleOrigin,
+) -> std::result::Result<(), ferryx_mail_core::error::AppError> {
+    db.execute(
+        "UPDATE mail_rule_executions SET completed_at = datetime('now')
+         WHERE account_id = ?1 AND message_key = ?2 AND rule_id = ?3 AND rule_revision = ?4
+           AND completed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM pending_mutations WHERE account_id = ?1
+               AND CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json)
+                   THEN json_extract(payload_json, '$.message_key') = ?2
+                       AND json_extract(payload_json, '$.rule_id') = ?3
+                       AND json_extract(payload_json, '$.rule_revision') = ?4
+                   ELSE 0 END)",
+        params![account_id, origin.message_key, origin.rule_id, origin.rule_revision],
+    )?;
     Ok(())
 }
 
@@ -1147,11 +1257,112 @@ fn get_email_scope(
     .map_err(ferryx_mail_core::error::AppError::Database)
 }
 
+/// The account's Trash folder as `(id, path)`.
+fn trash_folder(
+    db: &rusqlite::Connection,
+    account_id: &str,
+) -> std::result::Result<Option<(String, String)>, ferryx_mail_core::error::AppError> {
+    let found = db.query_row(
+        "SELECT id, path FROM folders WHERE account_id = ?1 AND folder_type = 'trash' LIMIT 1",
+        params![account_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    );
+    match found {
+        Ok(folder) => Ok(Some(folder)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(ferryx_mail_core::error::AppError::Database(e)),
+    }
+}
+
+/// What one rule action did.
+enum ActionOutcome {
+    Applied,
+    /// The message left for Trash; no later action or rule applies.
+    Trashed,
+    /// A delete that could not run because the account has no Trash folder. A
+    /// rule never deletes permanently, so the message stays.
+    Skipped,
+}
+
+/// Queues the server side of a rule action, tagged with its execution.
+#[allow(clippy::too_many_arguments)]
+fn queue_rule_intent(
+    db: &rusqlite::Connection,
+    email_id: &str,
+    account_id: &str,
+    uid: i64,
+    folder_path: &str,
+    mutation_type: &str,
+    target_folder: Option<&str>,
+    origin: &RuleOrigin,
+) -> std::result::Result<(), ferryx_mail_core::error::AppError> {
+    if uid <= 0 {
+        return Ok(());
+    }
+    let message_id: Option<String> = db.query_row(
+        "SELECT NULLIF(message_id, '') FROM emails WHERE id = ?1",
+        params![email_id],
+        |row| row.get(0),
+    )?;
+    let queued = ferryx_mail_core::services::offline_queue::queue_mutation_with_payload(
+        db,
+        account_id,
+        uid,
+        folder_path,
+        mutation_type,
+        target_folder,
+        Some(&serde_json::json!({
+            "rule_id": origin.rule_id,
+            "rule_revision": origin.rule_revision,
+            "message_key": origin.message_key,
+            "message_id": message_id,
+        })),
+    );
+    match queued {
+        // The account cannot change its server: the rule acts on the local copy only.
+        Err(ferryx_mail_core::error::AppError::Unsupported(_)) => Ok(()),
+        other => other,
+    }
+}
+
+/// Moves a message for a rule. A message already in the target, or already in
+/// Trash (possibly moved there by another device), is left where it is.
+fn relocate_for_rule(
+    db: &rusqlite::Connection,
+    email_id: &str,
+    target_folder_id: &str,
+    target_path: &str,
+    origin: &RuleOrigin,
+) -> std::result::Result<(), ferryx_mail_core::error::AppError> {
+    let (account_id, source_path, uid) = get_email_scope(db, email_id)?;
+    let source_type: String = db.query_row(
+        "SELECT f.folder_type FROM emails e JOIN folders f ON f.id = e.folder_id WHERE e.id = ?1",
+        params![email_id],
+        |row| row.get(0),
+    )?;
+    if source_path == target_path || source_type == "trash" {
+        return Ok(());
+    }
+    // The intent keeps the pre-move mailbox and UID read above.
+    ferryx_mail_core::services::email::move_email(db, email_id, target_folder_id)?;
+    queue_rule_intent(
+        db,
+        email_id,
+        &account_id,
+        uid,
+        &source_path,
+        "move",
+        Some(target_path),
+        origin,
+    )
+}
+
 fn execute_action(
     db: &rusqlite::Connection,
     email_id: &str,
     action: &RuleAction,
-) -> std::result::Result<bool, ferryx_mail_core::error::AppError> {
+    origin: &RuleOrigin,
+) -> std::result::Result<ActionOutcome, ferryx_mail_core::error::AppError> {
     if matches!(
         action.action_type.as_str(),
         "mark_read" | "mark_unread" | "add_star" | "remove_star"
@@ -1169,16 +1380,7 @@ fn execute_action(
                 "UPDATE emails SET is_read = 1 WHERE id = ?1",
                 params![email_id],
             )?;
-            if uid > 0 {
-                ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db,
-                    &account_id,
-                    uid,
-                    &folder_path,
-                    "mark_read",
-                    None,
-                )?;
-            }
+            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "mark_read", None, origin)?;
         }
         "mark_unread" => {
             let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
@@ -1186,16 +1388,7 @@ fn execute_action(
                 "UPDATE emails SET is_read = 0 WHERE id = ?1",
                 params![email_id],
             )?;
-            if uid > 0 {
-                ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db,
-                    &account_id,
-                    uid,
-                    &folder_path,
-                    "mark_unread",
-                    None,
-                )?;
-            }
+            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "mark_unread", None, origin)?;
         }
         "add_star" => {
             let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
@@ -1203,16 +1396,7 @@ fn execute_action(
                 "UPDATE emails SET is_starred = 1 WHERE id = ?1",
                 params![email_id],
             )?;
-            if uid > 0 {
-                ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db,
-                    &account_id,
-                    uid,
-                    &folder_path,
-                    "star",
-                    None,
-                )?;
-            }
+            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "star", None, origin)?;
         }
         "remove_star" => {
             let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
@@ -1220,35 +1404,20 @@ fn execute_action(
                 "UPDATE emails SET is_starred = 0 WHERE id = ?1",
                 params![email_id],
             )?;
-            if uid > 0 {
-                ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db,
-                    &account_id,
-                    uid,
-                    &folder_path,
-                    "unstar",
-                    None,
-                )?;
-            }
+            queue_rule_intent(db, email_id, &account_id, uid, &folder_path, "unstar", None, origin)?;
         }
         "delete" => {
-            let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
-            if uid > 0 {
-                ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db,
-                    &account_id,
-                    uid,
-                    &folder_path,
-                    "delete",
-                    None,
-                )?;
-            }
-            db.execute(
-                "DELETE FROM attachments WHERE email_id = ?1",
-                params![email_id],
-            )?;
-            db.execute("DELETE FROM emails WHERE id = ?1", params![email_id])?;
-            return Ok(true);
+            let (account_id, _, _) = get_email_scope(db, email_id)?;
+            return match trash_folder(db, &account_id)? {
+                Some((trash_id, trash_path)) => {
+                    relocate_for_rule(db, email_id, &trash_id, &trash_path, origin)?;
+                    Ok(ActionOutcome::Trashed)
+                }
+                None => {
+                    log::warn!("rule delete skipped: account {account_id} has no Trash folder");
+                    Ok(ActionOutcome::Skipped)
+                }
+            };
         }
         "move_to_folder" => {
             let folder_name = action.value.as_deref().ok_or_else(|| {
@@ -1256,7 +1425,7 @@ fn execute_action(
                     "move_to_folder action missing target folder name".to_string(),
                 )
             })?;
-            let (account_id, current_folder_path, uid) = get_email_scope(db, email_id)?;
+            let (account_id, _, _) = get_email_scope(db, email_id)?;
             let target_result: rusqlite::Result<(String, String)> = db.query_row(
                 "SELECT f.id, f.path FROM folders f
                  WHERE f.account_id = ?1 AND (LOWER(f.name) = LOWER(?2) OR LOWER(f.path) = LOWER(?2))
@@ -1266,17 +1435,13 @@ fn execute_action(
             );
             match target_result {
                 Ok((target_folder_id, target_canonical_path)) => {
-                    ferryx_mail_core::services::email::move_email(db, email_id, &target_folder_id)?;
-                    if uid > 0 {
-                        ferryx_mail_core::services::offline_queue::queue_mutation(
-                            db,
-                            &account_id,
-                            uid,
-                            &current_folder_path,
-                            "move",
-                            Some(&target_canonical_path),
-                        )?;
-                    }
+                    relocate_for_rule(
+                        db,
+                        email_id,
+                        &target_folder_id,
+                        &target_canonical_path,
+                        origin,
+                    )?;
                 }
                 Err(rusqlite::Error::QueryReturnedNoRows) => {
                     return Err(ferryx_mail_core::error::AppError::NotFound(format!(
@@ -1290,7 +1455,7 @@ fn execute_action(
             log::warn!("Unknown rule action type: {}", action.action_type);
         }
     }
-    Ok(false)
+    Ok(ActionOutcome::Applied)
 }
 
 // ==========================================
@@ -1621,7 +1786,7 @@ fn validate_scheduled_at(scheduled_at: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SendLaterRequest {
     pub account_id: String,
     pub to: Vec<String>,
@@ -1635,12 +1800,39 @@ pub struct SendLaterRequest {
     pub read_receipt: Option<bool>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
+    #[serde(default)]
+    pub mode: SendMode,
+    /// Client-generated id of this schedule. Repeating it with equal content returns the row
+    /// already made for it; different content, or a cancelled id, is refused. Not part of the
+    /// content hash.
+    #[serde(default, skip_serializing)]
+    pub schedule_id: Option<String>,
+}
+
+/// Who releases a scheduled send once it is due.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendMode {
+    /// The scheduler sends it.
+    #[default]
+    Auto,
+    /// Only the user's explicit send does.
+    Confirm,
+}
+
+impl SendMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Confirm => "confirm",
+        }
+    }
 }
 
 /// One scheduled send as the UI lists it.
 ///
-/// `status` is the stored state: `pending`, `sending`, `sent`, `failed`, `uncertain` or
-/// `cancelled`. `stuck` is true for a `sending` row that no task in this process is
+/// `status` is the stored state: `pending`, `sending`, `sent`, `failed`, `uncertain`,
+/// `cancelled`, `handing_off` (another device may own it) or `handed_off` (it does). `stuck` is true for a `sending` row that no task in this process is
 /// delivering (a crash mid-attempt); such a row is never replayed automatically and can be
 /// retried or cancelled. `last_error` carries the last attempt's error (also set on a
 /// `pending` row that is waiting to retry after a network/auth failure, in which case
@@ -1661,12 +1853,19 @@ pub struct SendLaterItem {
     pub retry_count: i64,
     pub last_error: Option<String>,
     pub stuck: bool,
+    /// `auto` or `confirm`, see [`SendMode`].
+    pub mode: String,
+    /// The id, device key and device name of a handoff, see [`handoff`].
+    pub handoff_id: Option<String>,
+    pub handoff_host: Option<String>,
+    pub handoff_label: Option<String>,
 }
 
-const SEND_LATER_COLUMNS: &str = "id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, status, created_at, retry_count, last_error";
+const SEND_LATER_COLUMNS: &str = "id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, status, created_at, retry_count, last_error, mode, handoff_id, handoff_host, handoff_label";
 
 /// Rows the list shows: everything that still needs the user's attention or will still go out.
-const SEND_LATER_VISIBLE: &str = "status IN ('pending', 'sending', 'failed', 'uncertain')";
+const SEND_LATER_VISIBLE: &str =
+    "status IN ('pending', 'sending', 'failed', 'uncertain', 'handing_off', 'handed_off')";
 
 fn map_send_later_item(row: &rusqlite::Row) -> rusqlite::Result<SendLaterItem> {
     let id: String = row.get("id")?;
@@ -1687,6 +1886,10 @@ fn map_send_later_item(row: &rusqlite::Row) -> rusqlite::Result<SendLaterItem> {
         retry_count: row.get("retry_count")?,
         last_error: row.get("last_error")?,
         stuck,
+        mode: row.get("mode")?,
+        handoff_id: row.get("handoff_id")?,
+        handoff_host: row.get("handoff_host")?,
+        handoff_label: row.get("handoff_label")?,
     })
 }
 
@@ -1696,6 +1899,104 @@ fn send_later_item(conn: &rusqlite::Connection, id: &str) -> Result<SendLaterIte
         params![id],
         map_send_later_item,
     )?)
+}
+
+fn refused(reason: &str) -> MailFfiError {
+    MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(format!(
+        "{}: {reason}",
+        handoff::REFUSED
+    )))
+}
+
+/// Writes one `send_later` row. With a `schedule_id` the call is idempotent, and the ledger
+/// check and the insert are one transaction. `allow_overdue` is for a handoff, whose time may
+/// have passed while it travelled: it is then due at once.
+fn insert_scheduled(
+    conn: &rusqlite::Connection,
+    request: &SendLaterRequest,
+    allow_overdue: bool,
+) -> Result<SendLaterItem> {
+    use rusqlite::OptionalExtension;
+    use sha2::{Digest, Sha256};
+
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let id = match &request.schedule_id {
+        None => Uuid::new_v4().to_string(),
+        Some(id) => {
+            let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
+            let known: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT payload_hash FROM schedule_handoffs WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match known {
+                Some(None) => return Err(refused("this schedule was cancelled")),
+                Some(Some(stored)) if stored != hash => {
+                    return Err(refused("conflict: this schedule id has different content"))
+                }
+                // A row deleted with its account is not recreated: it may have been sent.
+                Some(Some(_)) => {
+                    return send_later_item(&tx, id)
+                        .map_err(|_| refused("this schedule no longer exists"))
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO schedule_handoffs (id, payload_hash) VALUES (?1, ?2)",
+                        params![id, hash],
+                    )?;
+                }
+            }
+            id.clone()
+        }
+    };
+    if allow_overdue {
+        chrono::DateTime::parse_from_rfc3339(&request.scheduled_at)
+            .map_err(|_| refused("scheduled_at is not RFC 3339"))?;
+    } else {
+        validate_scheduled_at(&request.scheduled_at)?;
+    }
+    let to_json = serde_json::to_string(&request.to)?;
+    let cc_json = request.cc.as_ref().map(serde_json::to_string).transpose()?;
+    let bcc_json = request.bcc.as_ref().map(serde_json::to_string).transpose()?;
+    let attachments_json = serde_json::to_string(&request.attachments)?;
+    let read_receipt: Option<i64> = request.read_receipt.map(i64::from);
+    tx.execute(
+        "INSERT INTO send_later (id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, attachments_json, read_receipt, in_reply_to, email_references, mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            id,
+            request.account_id,
+            to_json,
+            cc_json,
+            bcc_json,
+            request.subject,
+            request.body_html,
+            request.body_text,
+            request.scheduled_at,
+            attachments_json,
+            read_receipt,
+            request.in_reply_to,
+            request.references,
+            request.mode.as_str(),
+        ],
+    )?;
+    let item = send_later_item(&tx, &id)?;
+    tx.commit()?;
+    Ok(item)
+}
+
+/// Records that `id`, handed to this device, may already have reached its recipient, before a
+/// cancel or retry overwrites the status that said so.
+fn mark_maybe_sent(conn: &rusqlite::Connection, id: &str, stuck: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE schedule_handoffs SET maybe_sent = 1 WHERE id = ?1 AND EXISTS (
+             SELECT 1 FROM send_later WHERE id = ?1
+             AND (status = 'uncertain' OR (status = 'sending' AND ?2)))",
+        params![id, stuck],
+    )?;
+    Ok(())
 }
 
 /// `ScheduleSend(request_json) -> SendLaterItem`.
@@ -1721,45 +2022,11 @@ pub extern "C" fn MahoMailScheduleSend(
             let wake_ctx = std::sync::Arc::clone(&ctx);
             let scheduled_at = request.scheduled_at.clone();
             let insert = blocking_json(move || {
-                validate_scheduled_at(&request.scheduled_at)?;
-                let id = Uuid::new_v4().to_string();
-                let to_json = serde_json::to_string(&request.to)?;
-                let cc_json = request
-                    .cc
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_default());
-                let bcc_json = request
-                    .bcc
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_default());
-                let attachments_json = serde_json::to_string(&request.attachments).ok();
-                let read_receipt: Option<i64> = request.read_receipt.map(|v| if v { 1 } else { 0 });
-
                 let conn = ctx
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                conn.execute(
-                    "INSERT INTO send_later (id, account_id, to_addresses, cc_addresses, bcc_addresses, subject, body_html, body_text, scheduled_at, attachments_json, read_receipt, in_reply_to, email_references)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![
-                        id,
-                        request.account_id,
-                        to_json,
-                        cc_json,
-                        bcc_json,
-                        request.subject,
-                        request.body_html,
-                        request.body_text,
-                        request.scheduled_at,
-                        attachments_json,
-                        read_receipt,
-                        request.in_reply_to,
-                        request.references,
-                    ],
-                )?;
-
-                send_later_item(&conn, &id)
+                insert_scheduled(&conn, &request, false)
             });
             Box::pin(async move {
                 let json = insert.await?;
@@ -1802,6 +2069,7 @@ pub(crate) fn cancel_scheduled_send(
     id: &str,
 ) -> Result<SendLaterChange> {
     let stuck = !scheduler_delivery::attempt_is_live(id);
+    mark_maybe_sent(conn, id, stuck)?;
     let changed = conn.execute(
         "UPDATE send_later SET status = 'cancelled'
          WHERE id = ?1 AND (status IN ('pending', 'failed', 'uncertain') OR (status = 'sending' AND ?2))",
@@ -1823,6 +2091,7 @@ pub(crate) fn retry_scheduled_send(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<SendLaterChange> {
     let stuck = !scheduler_delivery::attempt_is_live(id);
+    mark_maybe_sent(conn, id, stuck)?;
     let changed = conn.execute(
         "UPDATE send_later SET status = 'pending', retry_count = 0, last_error = NULL, scheduled_at = ?3
          WHERE id = ?1 AND (status IN ('failed', 'uncertain') OR (status = 'sending' AND ?2))",
@@ -1888,6 +2157,91 @@ pub extern "C" fn MahoMailRetryScheduledSend(
     })
 }
 
+/// Moves a still-pending send to another time. A row already claimed is left alone.
+pub(crate) fn reschedule_scheduled_send(
+    conn: &rusqlite::Connection,
+    id: &str,
+    scheduled_at: &str,
+) -> Result<SendLaterChange> {
+    validate_scheduled_at(scheduled_at)?;
+    let changed = conn.execute(
+        "UPDATE send_later SET scheduled_at = ?2, retry_count = 0, last_error = NULL
+         WHERE id = ?1 AND status = 'pending'",
+        params![id, scheduled_at],
+    )? > 0;
+    Ok(SendLaterChange {
+        changed,
+        cancelled: None,
+        status: send_later_status(conn, id)?,
+    })
+}
+
+/// `RescheduleScheduledSend(id, scheduled_at) -> {changed, status}`.
+#[no_mangle]
+pub extern "C" fn MahoMailRescheduleScheduledSend(
+    id: *const c_char,
+    scheduled_at: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(id) = non_empty(id, "id") else {
+            return false;
+        };
+        let Ok(scheduled_at) = non_empty(scheduled_at, "scheduled_at") else {
+            return false;
+        };
+        accept_read(callback, user_data, move |ctx| {
+            let wake_ctx = std::sync::Arc::clone(&ctx);
+            let due = scheduled_at.clone();
+            let change = blocking_json(move || {
+                let conn = ctx
+                    .pool
+                    .get()
+                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                reschedule_scheduled_send(&conn, &id, &scheduled_at)
+            });
+            Box::pin(async move {
+                let json = change.await?;
+                wake_at(wake_ctx, &due);
+                Ok(json)
+            })
+        })
+    })
+}
+
+/// `SendScheduledNow(id) -> {changed, status}`: the explicit send of a `confirm` row. `changed`
+/// is false when another tap already claimed it; `status` is the row's state afterwards.
+#[no_mangle]
+pub extern "C" fn MahoMailSendScheduledNow(
+    id: *const c_char,
+    callback: MahoMailReadCallback,
+    user_data: *mut c_void,
+) -> bool {
+    accept_read_call(move || {
+        let Ok(id) = non_empty(id, "id") else {
+            return false;
+        };
+        accept_read(callback, user_data, move |ctx| {
+            Box::pin(async move {
+                let changed = scheduler_delivery::send_confirmed(&ctx, &id).await?;
+                blocking_json(move || {
+                    let conn = ctx
+                        .pool
+                        .get()
+                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                    Ok::<_, MailFfiError>(SendLaterChange {
+                        changed,
+                        cancelled: None,
+                        status: send_later_status(&conn, &id)?,
+                    })
+                })
+                .await
+            })
+        })
+    })
+}
+
 /// `ListScheduledSends(account_id?) -> SendLaterItem[]`: pending, sending (live or stuck),
 /// failed and uncertain rows, oldest due first. Sent and cancelled rows are not listed.
 #[no_mangle]
@@ -1934,6 +2288,9 @@ pub(crate) fn list_scheduled_sends(
 
 #[path = "scheduler_delivery.rs"]
 mod scheduler_delivery;
+
+#[path = "schedule_handoff.rs"]
+pub mod handoff;
 
 /// Reports a scheduler event through the backend's event callback (contract C1).
 ///
@@ -2065,6 +2422,22 @@ fn stop_scheduler() -> bool {
     SCHEDULER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     slot.task = None;
     true
+}
+
+#[cfg(test)]
+pub(crate) fn scheduler_is_running() -> bool {
+    scheduler_slot()
+        .task
+        .as_ref()
+        .is_some_and(|task| !task.is_finished())
+}
+
+/// Stops the scheduler loop unconditionally on behalf of `host::stop_workers`.
+pub(crate) fn stop_scheduler_for_host() {
+    let mut slot = scheduler_slot();
+    slot.daemon_owned = false;
+    SCHEDULER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    slot.task = None;
 }
 
 /// One lifecycle tick, also callable with a fixed instant for durable-work tests.

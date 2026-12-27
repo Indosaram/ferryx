@@ -15,6 +15,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ferryx_mail_core::imap_client::ImapClient;
+use ferryx_mail_core::pop3_client::Pop3Client;
+use ferryx_mail_core::mailbox::{
+    create_backend, MailProtocol, MailboxBackend, MailboxConfig, Pop3Backend, ServerEndpoint,
+};
+use ferryx_mail_core::tls::{is_loopback_host, normalize_fingerprint};
 use ferryx_mail_core::models::account::{
     Account, AccountResponse, CreateAccountRequest, Encryption,
 };
@@ -24,14 +29,11 @@ use uuid::Uuid;
 
 use crate::credentials::{get_encrypted_credential, store_encrypted_credential};
 use crate::error::{MailFfiError, Result};
+use crate::oauth::host_token::{host_access_token, HostTokenRequest, HOST_TOKEN_CLIENT_ID};
 use crate::state::AppCtx;
 
-/// Resolved IMAP authentication material for an account.
-#[derive(Clone)]
-pub enum ImapAuth {
-    Password(String),
-    OAuth2 { access_token: String },
-}
+/// Resolved authentication material for an account.
+pub use ferryx_mail_core::mailbox::MailboxAuth as ImapAuth;
 
 #[derive(Clone)]
 pub struct AccountAuth {
@@ -45,7 +47,7 @@ pub fn load_account(conn: &Connection, account_id: &str) -> Result<Account> {
         "SELECT id, email, display_name, auth_type, imap_host, imap_port, imap_encryption,
                 smtp_host, smtp_port, smtp_encryption, username, oauth2_client_id,
                 oauth2_client_secret, oauth2_refresh_token, oauth2_access_token,
-                oauth2_expires_at, password, created_at, updated_at
+                oauth2_expires_at, password, tls_pin_sha256, protocol, created_at, updated_at
          FROM accounts WHERE id = ?1",
         [account_id],
         Account::from_row,
@@ -87,27 +89,51 @@ pub fn resolve_account_auth(
     }
 }
 
-/// Establish an authenticated IMAP connection for the resolved account.
+/// The backend settings of an authenticated account.
+fn mailbox_config(resolved: &AccountAuth) -> MailboxConfig {
+    let account = &resolved.account;
+    MailboxConfig {
+        protocol: account.protocol,
+        username: account.username.clone(),
+        auth: resolved.auth.clone(),
+        tls_pin_sha256: account.tls_pin_sha256.clone(),
+        incoming: Some(ServerEndpoint {
+            host: account.imap_host.clone(),
+            port: account.imap_port,
+            encryption: account.imap_encryption.clone(),
+        }),
+        outgoing: Some(ServerEndpoint {
+            host: account.smtp_host.clone(),
+            port: account.smtp_port,
+            encryption: account.smtp_encryption.clone(),
+        }),
+    }
+}
+
+/// Open an authenticated mailbox for the resolved account.
 /// Blocking — must be called from a blocking context (e.g. `spawn_blocking`).
-pub fn connect_imap(resolved: &AccountAuth) -> Result<ImapClient> {
-    let acc = &resolved.account;
-    let client = match &resolved.auth {
-        ImapAuth::Password(password) => ImapClient::connect(
-            &acc.imap_host,
-            acc.imap_port,
-            &acc.imap_encryption,
-            &acc.username,
-            password,
-        )?,
-        ImapAuth::OAuth2 { access_token } => ImapClient::connect_oauth2(
-            &acc.imap_host,
-            acc.imap_port,
-            &acc.imap_encryption,
-            &acc.username,
-            access_token,
-        )?,
+pub fn connect_mailbox(resolved: &AccountAuth) -> Result<Box<dyn MailboxBackend>> {
+    let config = mailbox_config(resolved);
+    let mut mailbox: Box<dyn MailboxBackend> = if config.protocol == MailProtocol::Pop3 {
+        Box::new(crate::pop3::Pop3Mailbox::new(
+            Pop3Backend::new(config),
+            crate::state::ctx()?.pool.clone(),
+            resolved.account.id.clone(),
+        ))
+    } else {
+        open_backend(config)?
     };
-    Ok(client)
+    mailbox.connect()?;
+    Ok(mailbox)
+}
+
+/// The backend for `config`, adding the ones that live above the core factory.
+pub(crate) fn open_backend(config: MailboxConfig) -> Result<Box<dyn MailboxBackend>> {
+    Ok(match config.protocol {
+        MailProtocol::Graph => crate::graph::from_config(&config)?,
+        MailProtocol::Ews => crate::ews::from_config(&config)?,
+        _ => create_backend(config)?,
+    })
 }
 
 /// Check if an error represents an authentication failure from an IMAP/SMTP server
@@ -138,25 +164,25 @@ pub fn invalidate_oauth2_token(conn: &Connection, account_id: &str) -> Result<()
     Ok(())
 }
 
-/// Establish an authenticated IMAP connection for the resolved account, with
-/// one-shot token refresh and retry on OAuth2 authentication failure.
-pub fn connect_imap_with_retry(
+/// Open the account's mailbox, with one-shot token refresh and retry on OAuth2
+/// authentication failure.
+pub fn connect_mailbox_with_retry(
     conn: &Connection,
     credential_key: &[u8; 32],
     resolved: &mut AccountAuth,
-) -> Result<ImapClient> {
-    connect_imap_with_retry_fn(conn, credential_key, resolved, connect_imap)
+) -> Result<Box<dyn MailboxBackend>> {
+    connect_imap_with_retry_fn(conn, credential_key, resolved, connect_mailbox)
 }
 
 /// Parameterized connection helper accepting a custom connector for testing.
-pub fn connect_imap_with_retry_fn<F>(
+pub fn connect_imap_with_retry_fn<T, F>(
     conn: &Connection,
     credential_key: &[u8; 32],
     resolved: &mut AccountAuth,
     connect: F,
-) -> Result<ImapClient>
+) -> Result<T>
 where
-    F: Fn(&AccountAuth) -> Result<ImapClient>,
+    F: Fn(&AccountAuth) -> Result<T>,
 {
     match connect(resolved) {
         Ok(client) => Ok(client),
@@ -254,6 +280,9 @@ fn classify_reauth_reason(err: &MailFfiError) -> &'static str {
         return "unknown";
     };
     let lower = message.to_ascii_lowercase();
+    if lower.contains("consent_required") {
+        return "consent_required";
+    }
     if lower.contains("missing refresh_token") {
         return "refresh_token_missing";
     }
@@ -357,6 +386,8 @@ fn refresh_oauth2_token(
 struct OAuth2RefreshPlan {
     token_url: String,
     form: Vec<(&'static str, String)>,
+    /// Set for accounts whose tokens the host provides; no token endpoint is called.
+    host: Option<HostTokenRequest>,
 }
 
 struct OAuth2Refreshed {
@@ -373,6 +404,25 @@ fn prepare_oauth2_refresh(
     let token_url = token_endpoint(&account.auth_type).ok_or_else(|| {
         MailFfiError::OAuth2Refresh(format!("unknown provider {}", account.auth_type))
     })?;
+
+    if account.oauth2_client_id.as_deref() == Some(HOST_TOKEN_CLIENT_ID) {
+        let rejected_token = column_or_encrypted(
+            account.oauth2_access_token.clone(),
+            conn,
+            credential_key,
+            &account.id,
+            "oauth2_access_token",
+        )?;
+        return Ok(OAuth2RefreshPlan {
+            token_url: String::new(),
+            form: Vec::new(),
+            host: Some(HostTokenRequest {
+                provider: "gmail".to_string(),
+                email: account.email.clone(),
+                rejected_token,
+            }),
+        });
+    }
 
     #[cfg(test)]
     let token_url = if account.oauth2_client_id.as_deref() == Some("review-loopback") {
@@ -412,12 +462,77 @@ fn prepare_oauth2_refresh(
     Ok(OAuth2RefreshPlan {
         token_url: token_url.to_string(),
         form,
+        host: None,
     })
+}
+
+/// What refreshes an account's access token, for a copy the phone's notification extension keeps.
+pub struct RefreshCredential {
+    pub client_id: String,
+    /// Empty for a public client.
+    pub client_secret: String,
+    pub refresh_token: String,
+}
+
+/// Sender addresses the account blocked, as stored (lowercased).
+pub fn blocked_senders(conn: &Connection, account_id: &str) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT sender_email FROM sender_screening WHERE account_id = ?1 AND status = 'blocked'",
+    )?;
+    let senders = statement
+        .query_map([account_id], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<String>, _>>()?;
+    Ok(senders)
+}
+
+/// `None` for an account without a refresh token of its own.
+pub fn refresh_credential(
+    conn: &Connection,
+    credential_key: &[u8; 32],
+    account_id: &str,
+) -> Result<Option<RefreshCredential>> {
+    let account = load_account(conn, account_id)?;
+    let Some(client_id) = account
+        .oauth2_client_id
+        .clone()
+        .filter(|id| !id.is_empty() && id != HOST_TOKEN_CLIENT_ID)
+    else {
+        return Ok(None);
+    };
+    let client_secret = column_or_encrypted(
+        account.oauth2_client_secret.clone(),
+        conn,
+        credential_key,
+        account_id,
+        "oauth2_client_secret",
+    )?
+    .unwrap_or_default();
+    let refresh_token = column_or_encrypted(
+        account.oauth2_refresh_token.clone(),
+        conn,
+        credential_key,
+        account_id,
+        "oauth2_refresh_token",
+    )?;
+    Ok(refresh_token.map(|refresh_token| RefreshCredential {
+        client_id,
+        client_secret,
+        refresh_token,
+    }))
 }
 
 /// The token endpoint round trip. Touches no database state.
 fn execute_oauth2_refresh(plan: &OAuth2RefreshPlan) -> Result<OAuth2Refreshed> {
-    let http = reqwest::blocking::Client::builder()
+    if let Some(request) = &plan.host {
+        let token = host_access_token(request)?;
+        return Ok(OAuth2Refreshed {
+            access_token: token.access_token,
+            refresh_token: None,
+            expires_at: Some(token.expires_at),
+        });
+    }
+    let http = ferryx_mail_core::tls::http_blocking_client_builder()
+        .map_err(MailFfiError::Core)?
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| MailFfiError::OAuth2Refresh(format!("http client: {e}")))?;
@@ -474,9 +589,58 @@ pub const MS_GRAPH_TOKEN_CREDENTIAL: &str = "oauth2_access_token:ms_graph";
 pub const MS_GRAPH_CALENDAR_SCOPE: &str =
     "https://graph.microsoft.com/Calendars.ReadWrite offline_access";
 
+/// One Microsoft Graph delegation with its own consent and cached access token.
+pub struct GraphProfile {
+    resource: &'static str,
+    credential: &'static str,
+    pub scopes: &'static str,
+    /// Leads the error that asks the user to consent.
+    pub consent_required: &'static str,
+    purpose: &'static str,
+}
+
+pub const GRAPH_CALENDAR: GraphProfile = GraphProfile {
+    resource: MS_GRAPH_RESOURCE,
+    credential: MS_GRAPH_TOKEN_CREDENTIAL,
+    scopes: MS_GRAPH_CALENDAR_SCOPE,
+    consent_required: CALENDAR_REAUTH_REQUIRED,
+    purpose: "Calendar",
+};
+
+pub const MAIL_ALERTS_REAUTH_REQUIRED: &str = "MAIL_ALERTS_REAUTH_REQUIRED";
+
+/// New-mail subscriptions only. Never widened to `Mail.Read` without a new decision.
+pub const GRAPH_MAIL_ALERTS: GraphProfile = GraphProfile {
+    resource: "ms_graph_mail_alerts",
+    credential: "oauth2_access_token:ms_graph_mail_alerts",
+    scopes: "https://graph.microsoft.com/Mail.ReadBasic offline_access",
+    consent_required: MAIL_ALERTS_REAUTH_REQUIRED,
+    purpose: "new-mail alert",
+};
+
 /// Persist a Microsoft Graph access token obtained via incremental calendar consent
 /// (without disturbing the account's existing IMAP/SMTP access token).
 pub fn store_microsoft_graph_token(
+    conn: &Connection,
+    credential_key: &[u8; 32],
+    account_id: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<AccountResponse> {
+    store_graph_token(
+        &GRAPH_CALENDAR,
+        conn,
+        credential_key,
+        account_id,
+        access_token,
+        refresh_token,
+        expires_at,
+    )
+}
+
+pub fn store_graph_token(
+    profile: &GraphProfile,
     conn: &Connection,
     credential_key: &[u8; 32],
     account_id: &str,
@@ -490,7 +654,7 @@ pub fn store_microsoft_graph_token(
         &tx,
         credential_key,
         account_id,
-        MS_GRAPH_TOKEN_CREDENTIAL,
+        profile.credential,
         access_token,
     )?;
     if let Some(rt) = refresh_token.filter(|v| !v.is_empty()) {
@@ -509,8 +673,8 @@ pub fn store_microsoft_graph_token(
              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
         rusqlite::params![
             account_id,
-            MS_GRAPH_RESOURCE,
-            MS_GRAPH_CALENDAR_SCOPE,
+            profile.resource,
+            profile.scopes,
             expires_at
         ],
     )?;
@@ -528,6 +692,16 @@ pub fn resolve_microsoft_graph_token_pooled(
     credential_key: &[u8; 32],
     account_id: &str,
 ) -> Result<String> {
+    resolve_graph_token_pooled(&GRAPH_CALENDAR, pool, credential_key, account_id)
+}
+
+/// The cached or refreshed access token of one [`GraphProfile`].
+pub fn resolve_graph_token_pooled(
+    profile: &GraphProfile,
+    pool: &ferryx_mail_core::db::SqlitePool,
+    credential_key: &[u8; 32],
+    account_id: &str,
+) -> Result<String> {
     let lock = oauth_refresh_lock(account_id);
     let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -536,15 +710,15 @@ pub fn resolve_microsoft_graph_token_pooled(
         let account = load_account(&conn, account_id)?;
         if account.auth_type != "oauth2_outlook" {
             return Err(MailFfiError::InvalidRequest(
-                "Microsoft Graph calendar sync requires an Outlook OAuth2 account".into(),
+                "Microsoft Graph requires an Outlook OAuth2 account".into(),
             ));
         }
         let cached_token =
-            get_encrypted_credential(&conn, credential_key, account_id, MS_GRAPH_TOKEN_CREDENTIAL)?;
+            get_encrypted_credential(&conn, credential_key, account_id, profile.credential)?;
         let cached_expires: Option<String> = conn
             .query_row(
                 "SELECT expires_at FROM account_oauth_tokens WHERE account_id = ?1 AND resource = ?2",
-                rusqlite::params![account_id, MS_GRAPH_RESOURCE],
+                rusqlite::params![account_id, profile.resource],
                 |row| row.get(0),
             )
             .ok()
@@ -559,7 +733,7 @@ pub fn resolve_microsoft_graph_token_pooled(
 
         let mut plan = prepare_oauth2_refresh(&conn, credential_key, &account)?;
         plan.form
-            .push(("scope", MS_GRAPH_CALENDAR_SCOPE.to_string()));
+            .push(("scope", profile.scopes.to_string()));
         (account, cached_token, cached_expires, plan)
     };
 
@@ -575,7 +749,8 @@ pub fn resolve_microsoft_graph_token_pooled(
                 || lower.contains("invalid_scope")
             {
                 return Err(MailFfiError::OAuth2Refresh(format!(
-                    "{CALENDAR_REAUTH_REQUIRED}: Microsoft Calendar consent required ({err})"
+                    "{}: Microsoft {} consent required ({err})",
+                    profile.consent_required, profile.purpose
                 )));
             }
             return Err(err);
@@ -583,7 +758,8 @@ pub fn resolve_microsoft_graph_token_pooled(
     };
 
     let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-    store_microsoft_graph_token(
+    store_graph_token(
+        profile,
         &conn,
         credential_key,
         account_id,
@@ -703,14 +879,14 @@ pub fn resolve_account_auth_pooled(
     })
 }
 
-/// [`connect_imap_with_retry`] for pool holders: the IMAP connect and any
+/// [`connect_mailbox_with_retry`] for pool holders: the IMAP connect and any
 /// forced OAuth2 refresh run with no database lease held.
-pub fn connect_imap_with_retry_pooled(
+pub fn connect_mailbox_with_retry_pooled(
     pool: &ferryx_mail_core::db::SqlitePool,
     credential_key: &[u8; 32],
     resolved: &mut AccountAuth,
-) -> Result<ImapClient> {
-    match connect_imap(resolved) {
+) -> Result<Box<dyn MailboxBackend>> {
+    match connect_mailbox(resolved) {
         Ok(client) => Ok(client),
         Err(err) if resolved.account.auth_type.starts_with("oauth2") && is_auth_error(&err) => {
             log::warn!(
@@ -722,7 +898,7 @@ pub fn connect_imap_with_retry_pooled(
                 invalidate_oauth2_token(&conn, &resolved.account.id)?;
             }
             *resolved = resolve_account_auth_pooled(pool, credential_key, &resolved.account.id)?;
-            connect_imap(resolved)
+            connect_mailbox(resolved)
         }
         Err(err) => Err(err),
     }
@@ -772,8 +948,8 @@ pub(crate) fn token_endpoint(auth_type: &str) -> Option<&'static str> {
 }
 
 /// Best-effort logout that never surfaces an error (used on teardown paths).
-pub fn safe_logout(mut client: ImapClient) {
-    let _ = client.logout();
+pub fn safe_logout(mut mailbox: Box<dyn MailboxBackend>) {
+    let _ = mailbox.disconnect();
 }
 
 /// Create an account row from `request`, persist its secrets encrypted in
@@ -785,6 +961,64 @@ pub fn create_account(
     credential_key: &[u8; 32],
     request: CreateAccountRequest,
 ) -> Result<AccountResponse> {
+    create_account_with_incoming(conn, credential_key, request, IncomingChoice::default())
+}
+
+/// How a new account receives mail, sent beside the [`CreateAccountRequest`] fields.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct IncomingChoice {
+    /// `imap` or `pop3`; for POP3 the `imap_*` fields name the POP3 server.
+    #[serde(default)]
+    pub protocol: MailProtocol,
+    /// POP3 only. Off leaves mail on the server.
+    #[serde(default)]
+    pub pop3_delete_after_download: bool,
+}
+
+pub fn create_account_with_incoming(
+    conn: &mut Connection,
+    credential_key: &[u8; 32],
+    request: CreateAccountRequest,
+    incoming: IncomingChoice,
+) -> Result<AccountResponse> {
+    match incoming.protocol {
+        MailProtocol::Imap => {}
+        MailProtocol::Pop3 => {
+            if matches!(request.imap_encryption, Encryption::None) {
+                return Err(MailFfiError::InvalidRequest(
+                    "POP3 password sign-in requires TLS or STARTTLS".into(),
+                ));
+            }
+            if request
+                .auth_type
+                .as_deref()
+                .is_some_and(|auth| auth.starts_with("oauth2"))
+            {
+                return Err(MailFfiError::InvalidRequest(
+                    "POP3 accounts sign in with a password".into(),
+                ));
+            }
+        }
+        // For EWS both server fields hold the service's HTTPS address.
+        MailProtocol::Ews => {
+            crate::ews::server_url(&request.imap_host)?;
+            crate::ews::server_url(&request.smtp_host)?;
+            if request
+                .auth_type
+                .as_deref()
+                .is_some_and(|auth| auth.starts_with("oauth2"))
+            {
+                return Err(MailFfiError::InvalidRequest(
+                    "Exchange accounts sign in with a password".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(MailFfiError::InvalidRequest(
+                "protocol must be imap, pop3 or ews".into(),
+            ))
+        }
+    }
     if request.email.trim().is_empty() {
         return Err(MailFfiError::InvalidRequest("email is required".into()));
     }
@@ -802,6 +1036,11 @@ pub fn create_account(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "password".to_string());
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let pin = account_pin(
+        request.tls_pin_sha256.as_deref(),
+        &request.imap_host,
+        &request.smtp_host,
+    )?;
 
     let tx = conn.transaction()?;
 
@@ -809,8 +1048,9 @@ pub fn create_account(
         "INSERT INTO accounts (id, email, display_name, auth_type, imap_host, imap_port,
              imap_encryption, smtp_host, smtp_port, smtp_encryption, username, password,
              oauth2_client_id, oauth2_client_secret, oauth2_refresh_token, oauth2_access_token,
-             oauth2_expires_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, NULL, NULL, NULL, ?13, ?14, ?15)",
+             oauth2_expires_at, created_at, updated_at, tls_pin_sha256, protocol,
+             pop3_delete_after_download)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, NULL, NULL, NULL, ?13, ?14, ?15, ?16, ?17, ?18)",
         rusqlite::params![
             id,
             request.email,
@@ -827,6 +1067,9 @@ pub fn create_account(
             request.oauth2_expires_at,
             now,
             now,
+            pin,
+            incoming.protocol.as_str(),
+            incoming.protocol == MailProtocol::Pop3 && incoming.pop3_delete_after_download,
         ],
     )?;
 
@@ -858,6 +1101,69 @@ pub fn create_account(
     Ok(AccountResponse::from_account(&account))
 }
 
+/// The certificate pin to store for an account: canonical, and only when both of its
+/// servers are on this device. An absent or empty value means no pin.
+pub(crate) fn account_pin(
+    pin: Option<&str>,
+    imap_host: &str,
+    smtp_host: &str,
+) -> Result<Option<String>> {
+    let Some(raw) = pin.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if !is_loopback_host(imap_host) || !is_loopback_host(smtp_host) {
+        return Err(MailFfiError::InvalidRequest(
+            "a certificate can be pinned only for mail servers on this device".into(),
+        ));
+    }
+    normalize_fingerprint(raw).map(Some).ok_or_else(|| {
+        MailFfiError::InvalidRequest("tls_pin_sha256 is not a SHA-256 fingerprint".into())
+    })
+}
+
+/// Both servers of a loopback account, whose certificate is to be confirmed.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CertificateProbeParams {
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_encryption: Encryption,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_encryption: Encryption,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CertificateProbe {
+    pub fingerprint: String,
+}
+
+/// Read the certificate fingerprint of a loopback mail server without sending any
+/// credential. Both protocols must present the same certificate, because an account has
+/// one pin. Blocking.
+pub fn probe_server_certificate(params: &CertificateProbeParams) -> Result<CertificateProbe> {
+    if !is_loopback_host(&params.imap_host) || !is_loopback_host(&params.smtp_host) {
+        return Err(MailFfiError::InvalidRequest(
+            "a certificate can be pinned only for mail servers on this device".into(),
+        ));
+    }
+    let imap = ferryx_mail_core::imap_client::peer_certificate_sha256(
+        &params.imap_host,
+        params.imap_port,
+        &params.imap_encryption,
+    )?;
+    let smtp = ferryx_mail_core::smtp_client::peer_certificate_sha256(
+        &params.smtp_host,
+        params.smtp_port,
+        &params.smtp_encryption,
+    )?;
+    if imap != smtp {
+        return Err(MailFfiError::InvalidRequest(
+            "the IMAP and SMTP servers present different certificates".into(),
+        ));
+    }
+    Ok(CertificateProbe { fingerprint: imap })
+}
+
 /// Stored identity an OAuth reconnect must re-consent: the account's email
 /// (login hint) and the OAuth provider its credentials belong to.
 #[derive(Debug, PartialEq, Eq)]
@@ -872,6 +1178,7 @@ pub fn oauth_reauthorization_target(
 ) -> Result<OAuthReauthorizationTarget> {
     let account = load_account(conn, account_id)?;
     let provider = match account.auth_type.as_str() {
+        "oauth2_outlook" if account.protocol == MailProtocol::Graph => "outlook_graph",
         "oauth2_gmail" => "gmail",
         "oauth2_outlook" => "outlook",
         _ => {
@@ -893,6 +1200,11 @@ pub fn replace_oauth_credentials(
     request: CreateAccountRequest,
 ) -> Result<AccountResponse> {
     let account = load_account(conn, account_id)?;
+    if account.protocol == MailProtocol::Graph {
+        return Err(MailFfiError::InvalidRequest(format!(
+            "account {account_id} uses Microsoft Graph; sign in again for Microsoft Graph"
+        )));
+    }
     if !matches!(
         account.auth_type.as_str(),
         "oauth2_gmail" | "oauth2_outlook"
@@ -917,11 +1229,14 @@ pub fn replace_oauth_credentials(
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| MailFfiError::OAuth("missing access_token".to_string()))?;
+    let host_tokens = request.oauth2_client_id.as_deref() == Some(HOST_TOKEN_CLIENT_ID);
     let refresh_token = request
         .oauth2_refresh_token
         .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| MailFfiError::OAuth("missing refresh_token".to_string()))?;
+        .filter(|value| !value.is_empty());
+    if refresh_token.is_none() && !host_tokens {
+        return Err(MailFfiError::OAuth("missing refresh_token".to_string()));
+    }
 
     let tx = conn.transaction()?;
     tx.execute(
@@ -946,13 +1261,22 @@ pub fn replace_oauth_credentials(
         "oauth2_access_token",
         access_token,
     )?;
-    store_encrypted_credential(
-        &tx,
-        credential_key,
-        account_id,
-        "oauth2_refresh_token",
-        refresh_token,
-    )?;
+    match refresh_token {
+        Some(refresh_token) => store_encrypted_credential(
+            &tx,
+            credential_key,
+            account_id,
+            "oauth2_refresh_token",
+            refresh_token,
+        )?,
+        None => {
+            tx.execute(
+                "DELETE FROM encrypted_credentials
+                 WHERE account_id = ?1 AND credential_type = 'oauth2_refresh_token'",
+                [account_id],
+            )?;
+        }
+    }
     tx.execute(
         "DELETE FROM encrypted_credentials
          WHERE account_id = ?1 AND credential_type = 'oauth2_client_secret'",
@@ -1052,16 +1376,79 @@ pub struct ProbeParams {
     pub password: Option<String>,
     #[serde(default)]
     pub oauth2_access_token: Option<String>,
+    #[serde(default)]
+    pub tls_pin_sha256: Option<String>,
+    /// For POP3 the `imap_*` fields name the POP3 server.
+    #[serde(default)]
+    pub protocol: MailProtocol,
+    /// When all three are given, SMTP sign-in is tested too. Nothing is sent.
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_encryption: Option<Encryption>,
 }
 
-/// Test an IMAP connection for onboarding using transient credentials, without
+/// Test an incoming-server connection for onboarding using transient credentials, without
 /// touching the database. Malformed parameters are rejected before any network
 /// call (the unit-testable seam); a real connect failure is surfaced as a typed
 /// error rather than a panic. Blocking — call from a blocking context.
 pub fn probe_imap_connection(params: &ProbeParams) -> Result<()> {
     let auth = resolve_probe_auth(params)?;
-    let client = connect_probe(params, &auth)?;
-    safe_logout(client);
+    if params.protocol == MailProtocol::Ews {
+        let ImapAuth::Password(password) = &auth else {
+            return Err(MailFfiError::InvalidRequest(
+                "Exchange accounts sign in with a password".into(),
+            ));
+        };
+        // EWS both reads and sends, so there is no SMTP sign-in to test.
+        crate::ews::verify_access(&params.imap_host, &params.username, password)?;
+        return Ok(());
+    }
+    if params.protocol == MailProtocol::Pop3 {
+        let ImapAuth::Password(password) = &auth else {
+            return Err(MailFfiError::InvalidRequest(
+                "POP3 accounts sign in with a password".into(),
+            ));
+        };
+        let mut client = Pop3Client::connect(
+            &params.imap_host,
+            params.imap_port,
+            &params.imap_encryption,
+            &params.username,
+            password,
+            params.tls_pin_sha256.as_deref().filter(|pin| !pin.is_empty()),
+        )?;
+        let _ = client.quit();
+    } else {
+        let mut client = connect_probe(params, &auth)?;
+        let _ = client.logout();
+    }
+    probe_smtp_login(params, &auth)
+}
+
+fn probe_smtp_login(params: &ProbeParams, auth: &ImapAuth) -> Result<()> {
+    let (Some(host), Some(port), Some(encryption)) = (
+        params.smtp_host.as_deref().filter(|host| !host.trim().is_empty()),
+        params.smtp_port,
+        params.smtp_encryption.as_ref(),
+    ) else {
+        return Ok(());
+    };
+    let (secret, xoauth2) = match auth {
+        ImapAuth::Password(password) => (password, false),
+        ImapAuth::OAuth2 { access_token } => (access_token, true),
+    };
+    ferryx_mail_core::smtp_client::probe_auth(
+        host,
+        port,
+        encryption,
+        &params.username,
+        secret,
+        xoauth2,
+        params.tls_pin_sha256.as_deref().filter(|pin| !pin.is_empty()),
+    )?;
     Ok(())
 }
 
@@ -1098,12 +1485,13 @@ fn resolve_probe_auth(params: &ProbeParams) -> Result<ImapAuth> {
 
 fn connect_probe(params: &ProbeParams, auth: &ImapAuth) -> Result<ImapClient> {
     let client = match auth {
-        ImapAuth::Password(password) => ImapClient::connect(
+        ImapAuth::Password(password) => ImapClient::connect_pinned(
             &params.imap_host,
             params.imap_port,
             &params.imap_encryption,
             &params.username,
             password,
+            params.tls_pin_sha256.as_deref().filter(|pin| !pin.is_empty()),
         )?,
         ImapAuth::OAuth2 { access_token } => ImapClient::connect_oauth2(
             &params.imap_host,
@@ -1263,6 +1651,7 @@ mod tests {
             oauth2_access_token: None,
             oauth2_refresh_token: None,
             oauth2_expires_at: None,
+            tls_pin_sha256: None,
         }
     }
 
@@ -1386,6 +1775,7 @@ mod tests {
             oauth2_access_token: Some("initial-access".to_string()),
             oauth2_refresh_token: Some("initial-refresh".to_string()),
             oauth2_expires_at: Some("2026-01-01T00:00:00Z".to_string()),
+            tls_pin_sha256: None,
         };
         let response = create_account(&mut conn, &key, request).unwrap();
 
@@ -1441,6 +1831,7 @@ mod tests {
             oauth2_access_token: Some("known-expired-token".to_string()),
             oauth2_refresh_token: None,
             oauth2_expires_at: Some((Utc::now() - chrono::Duration::hours(1)).to_rfc3339()),
+            tls_pin_sha256: None,
         };
         let response = create_account(&mut conn, &key, request).unwrap();
 
@@ -1520,7 +1911,44 @@ mod tests {
             auth_type: None,
             password: password.map(str::to_string),
             oauth2_access_token: None,
+            tls_pin_sha256: None,
+            protocol: MailProtocol::Imap,
+            smtp_host: None,
+            smtp_port: None,
+            smtp_encryption: None,
         }
+    }
+
+    #[test]
+    fn a_pop3_account_is_stored_leaving_mail_on_the_server_and_refuses_plaintext() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        ferryx_mail_core::db::migrations::run_migrations(&conn).unwrap();
+        let request = |encryption: &str| -> CreateAccountRequest {
+            serde_json::from_value(serde_json::json!({
+                "email": "a@example.com", "display_name": "A",
+                "imap_host": "pop.example.com", "imap_port": 995, "imap_encryption": encryption,
+                "smtp_host": "smtp.example.com", "smtp_port": 465, "smtp_encryption": "Tls",
+                "username": "a@example.com", "password": "pw",
+            }))
+            .unwrap()
+        };
+        let pop3: IncomingChoice = serde_json::from_str(r#"{"protocol":"pop3"}"#).unwrap();
+
+        assert!(matches!(
+            create_account_with_incoming(&mut conn, &[0; 32], request("None"), pop3),
+            Err(MailFfiError::InvalidRequest(_))
+        ));
+        let account =
+            create_account_with_incoming(&mut conn, &[0; 32], request("Tls"), pop3).unwrap();
+
+        let stored: (String, bool) = conn
+            .query_row(
+                "SELECT protocol, pop3_delete_after_download FROM accounts WHERE id = ?1",
+                [&account.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, ("pop3".to_string(), false));
     }
 
     #[test]
@@ -1711,6 +2139,59 @@ mod tests {
             .as_deref(),
             Some("reconnected-access")
         );
+    }
+
+    #[test]
+    fn a_certificate_pin_is_stored_only_for_servers_on_this_device() {
+        let mut conn = migrated_conn();
+        let key = [21u8; 32];
+        let pin = "ab".repeat(32);
+
+        let mut remote = password_request("remote@example.com");
+        remote.tls_pin_sha256 = Some(pin.clone());
+        assert!(matches!(
+            create_account(&mut conn, &key, remote),
+            Err(MailFfiError::InvalidRequest(_))
+        ));
+
+        let mut bridge = password_request("bridge@proton.me");
+        bridge.imap_host = "127.0.0.1".to_string();
+        bridge.smtp_host = "127.0.0.1".to_string();
+        bridge.tls_pin_sha256 = Some(pin);
+        let created = create_account(&mut conn, &key, bridge).unwrap();
+        let stored = load_account(&conn, &created.id).unwrap().tls_pin_sha256;
+        assert_eq!(stored, Some(["AB"; 32].join(":")));
+    }
+
+    #[test]
+    fn create_account_preserves_separate_username() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let mut conn = pool.get().unwrap();
+        let key = [0x11u8; 32];
+        let request = CreateAccountRequest {
+            email: "user@example.com".to_string(),
+            display_name: "User".to_string(),
+            auth_type: Some("password".to_string()),
+            imap_host: "imap.example.com".to_string(),
+            imap_port: 993,
+            imap_encryption: Encryption::Tls,
+            smtp_host: "smtp.example.com".to_string(),
+            smtp_port: 465,
+            smtp_encryption: Encryption::Tls,
+            username: "custom-login-id".to_string(),
+            password: Some("app-password".to_string()),
+            oauth2_client_id: None,
+            oauth2_client_secret: None,
+            oauth2_refresh_token: None,
+            oauth2_access_token: None,
+            oauth2_expires_at: None,
+            tls_pin_sha256: None,
+        };
+        let created = create_account(&mut conn, &key, request).expect("create_account should succeed");
+        assert_eq!(created.email, "user@example.com");
+        assert_eq!(created.username, "custom-login-id");
+        let loaded = load_account(&conn, &created.id).expect("load_account should succeed");
+        assert_eq!(loaded.username, "custom-login-id");
     }
 }
 

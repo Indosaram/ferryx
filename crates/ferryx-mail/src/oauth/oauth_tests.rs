@@ -100,6 +100,47 @@ impl OAuthTransport for FakeTransport {
 }
 
 #[test]
+fn a_graph_sign_in_that_cannot_open_the_mailbox_leaves_the_account_alone() {
+    let mut conn = migrated_conn();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, display_name, auth_type, imap_host, smtp_host, username)
+         VALUES ('m365', 'user@contoso.com', 'U', 'oauth2_outlook', 'outlook.office365.com',
+                 'smtp.office365.com', 'user@contoso.com')",
+    )
+    .unwrap();
+    state::pending_pkce().insert(
+        "graph-refused".to_string(),
+        PkceEntry {
+            code_verifier: "verifier".to_string(),
+            provider: super::GRAPH_PROVIDER.to_string(),
+            client_id: "cid".to_string(),
+            client_secret: String::new(),
+            redirect_uri: "http://localhost".to_string(),
+            expected_google_sub: None,
+            reauthorize_account_id: Some("m365".to_string()),
+            scope_profile: None,
+            created_at: Instant::now(),
+        },
+    );
+
+    // The fake transport cannot open a Graph mailbox.
+    let result = OAuthCompletion {
+        conn: &mut conn,
+        credential_key: &[0; 32],
+        transport: &FakeTransport::new("user@contoso.com", Some("refresh")),
+    }
+    .complete("graph-refused", "code");
+
+    assert!(result.is_err());
+    let protocol: String = conn
+        .query_row("SELECT protocol FROM accounts WHERE id = 'm365'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(protocol, "imap");
+}
+
+#[test]
 fn pkce_challenge_matches_rfc7636_vector() {
     assert_eq!(
         pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),

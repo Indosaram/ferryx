@@ -52,6 +52,8 @@ export interface MobileOverflowSheetProps {
   onOpenBrowser?: () => void;
   onOpenMail?: () => void;
   mailUnreadCount?: number;
+  /** Offered instead of Open mail while this phone has no mail account. */
+  onAddMailAccount?: () => void;
   /** The secure channel is reconnecting: Open mail stays listed but disabled, with the reason. */
   mailReconnecting?: boolean;
   onOpenPhoneAlerts?: () => void;
@@ -84,6 +86,7 @@ export function MobileOverflowSheet({
   onOpenBrowser,
   onOpenMail,
   mailUnreadCount,
+  onAddMailAccount,
   mailReconnecting = false,
   onOpenPhoneAlerts,
   onOpenPreview,
@@ -238,6 +241,18 @@ export function MobileOverflowSheet({
             changeOpen(false);
           }}
           testId="overflow-action-open-mail"
+        />
+      ) : null}
+
+      {onAddMailAccount ? (
+        <MobileSheetItem
+          icon={Mail}
+          label={mailLabels.addAccount}
+          onSelect={() => {
+            onAddMailAccount();
+            changeOpen(false);
+          }}
+          testId="overflow-action-add-mail"
         />
       ) : null}
 

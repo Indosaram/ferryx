@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import * as api from "./api";
+import { getMailTransport, type MailTransport } from "../shellTransport";
 
 /** How one account shows in the unified mail list: its colour, a short name, its place. */
 export interface AccountDisplay {
@@ -38,7 +39,8 @@ interface Stored {
 
 const EMPTY: Stored = { order: [], accounts: {}, aiExcluded: [] };
 let state: Stored = EMPTY;
-let loaded = false;
+/** The source these settings were read from; another source has its own store. */
+let loadedFrom: MailTransport | null = null;
 const listeners = new Set<() => void>();
 
 function publish(next: Stored): void {
@@ -68,15 +70,17 @@ function parse(raw: string | null, aiExcludedRaw: string | null): Stored {
   };
 }
 
-/** Reads the stored display settings once per window. */
+/** Reads the stored display settings once per mail source. */
 export async function loadAccountDisplay(): Promise<void> {
-  if (loaded) return;
-  loaded = true;
+  const source = getMailTransport();
+  if (loadedFrom === source) return;
+  if (loadedFrom !== null) publish(EMPTY);
+  loadedFrom = source;
   try {
     const [raw, aiExcluded] = await Promise.all([api.getAppSetting(SETTING_KEY), api.getAppSetting(AI_EXCLUDED_KEY)]);
     publish(parse(raw, aiExcluded));
   } catch (error) {
-    loaded = false;
+    loadedFrom = null;
     throw error;
   }
 }

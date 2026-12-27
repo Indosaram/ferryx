@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lists Ferryx as a mail app in Windows Default Apps. It never changes the user's default. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="FerryxMailRegistration" Guid="7D0B6C3E-5B1F-4E0B-9C55-2D1A8F4E6B21">
+        <RegistryKey Root="HKLM" Key="Software\Classes\Ferryx.mailto">
+          <RegistryValue Type="string" Value="Ferryx Mail URL" KeyPath="yes" />
+          <RegistryValue Type="string" Name="URL Protocol" Value="" />
+        </RegistryKey>
+        <RegistryValue Root="HKLM" Key="Software\Classes\Ferryx.mailto\shell\open\command" Type="string" Value="&quot;[INSTALLDIR]ferryx.exe&quot; &quot;%1&quot;" />
+        <RegistryValue Root="HKLM" Key="Software\Clients\Mail\Ferryx" Type="string" Value="Ferryx" />
+        <RegistryValue Root="HKLM" Key="Software\Clients\Mail\Ferryx\Capabilities" Name="ApplicationName" Type="string" Value="Ferryx" />
+        <RegistryValue Root="HKLM" Key="Software\Clients\Mail\Ferryx\Capabilities" Name="ApplicationDescription" Type="string" Value="Ferryx Mail" />
+        <RegistryValue Root="HKLM" Key="Software\Clients\Mail\Ferryx\Capabilities\URLAssociations" Name="mailto" Type="string" Value="Ferryx.mailto" />
+        <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="FerryxMail" Type="string" Value="Software\Clients\Mail\Ferryx\Capabilities" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

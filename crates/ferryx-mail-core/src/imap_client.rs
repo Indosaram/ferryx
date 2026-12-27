@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use imap::extensions::idle::SetReadTimeout;
 use imap::Session;
@@ -126,8 +126,6 @@ pub struct ImapClient {
     pooled: bool,
 }
 
-type BodyFetchResult = Result<Option<(Option<String>, Option<String>)>, AppError>;
-
 pub struct BodyFetchWithMdn {
     pub body_text: Option<String>,
     pub body_html: Option<String>,
@@ -137,6 +135,8 @@ pub struct BodyFetchWithMdn {
 #[derive(Clone)]
 pub struct ImapEnvelope {
     pub uid: u32,
+    /// The backend's opaque id; IMAP messages are named by `uid` alone.
+    pub remote_id: Option<String>,
     pub message_id: String,
     pub in_reply_to: Option<String>,
     pub subject: String,
@@ -166,21 +166,69 @@ impl imap::Authenticator for XOAuth2Authenticator {
     }
 }
 
+thread_local! {
+    static SOCKET_DEADLINE: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct SocketDeadlineGuard(Option<Instant>);
+
+impl Drop for SocketDeadlineGuard {
+    fn drop(&mut self) {
+        SOCKET_DEADLINE.set(self.0);
+    }
+}
+
+/// Bounds the connect, read and write timeouts of every IMAP socket opened on the current
+/// thread during `f` by the time left until `deadline`. Once it has passed, no socket is
+/// opened. `None` keeps the default timeout.
+pub fn with_socket_deadline<T>(deadline: Option<Instant>, f: impl FnOnce() -> T) -> T {
+    let _guard = SocketDeadlineGuard(SOCKET_DEADLINE.replace(deadline));
+    f()
+}
+
+/// The deadline [`with_socket_deadline`] set on this thread, for the other mail protocols.
+pub fn socket_deadline() -> Option<Instant> {
+    SOCKET_DEADLINE.get()
+}
+
+fn effective_socket_timeout() -> Result<Duration, AppError> {
+    let default = Duration::from_secs(15);
+    let Some(deadline) = SOCKET_DEADLINE.get() else {
+        return Ok(default);
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(AppError::Network("IMAP deadline reached".to_string()));
+    }
+    Ok(remaining.min(default).max(Duration::from_millis(1)))
+}
+
 fn connect_with_timeout(host: &str, port: u16) -> Result<std::net::TcpStream, AppError> {
     use std::net::ToSocketAddrs;
-    let addrs = format!("{}:{}", host, port)
+    let addrs: Vec<_> = format!("{}:{}", host, port)
         .to_socket_addrs()
         .map_err(|e| {
             AppError::Network(format!(
                 "DNS resolution failed for {}:{}: {}",
                 host, port, e
             ))
-        })?;
+        })?
+        .collect();
+    connect_addresses(host, port, &addrs)
+}
 
-    let timeout = std::time::Duration::from_secs(15);
+/// Connects to one of `addrs`; `host` and `port` only name the server in errors.
+fn connect_addresses(
+    host: &str,
+    port: u16,
+    addrs: &[std::net::SocketAddr],
+) -> Result<TcpStream, AppError> {
     let mut last_err = None;
     for addr in addrs {
-        match std::net::TcpStream::connect_timeout(&addr, timeout) {
+        // Recomputed per address so several unreachable ones cannot overrun a deadline.
+        let timeout = effective_socket_timeout()?;
+        match std::net::TcpStream::connect_timeout(addr, timeout) {
             Ok(stream) => {
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
@@ -202,9 +250,32 @@ fn connect_with_timeout(host: &str, port: u16) -> Result<std::net::TcpStream, Ap
     )))
 }
 
-fn connect_starttls(host: &str, port: u16) -> Result<ImapTlsStream, AppError> {
-    let mut tcp = connect_with_timeout(host, port)?;
+fn connect_starttls(
+    tcp: TcpStream,
+    host: &str,
+    pin: Option<&str>,
+) -> Result<ImapTlsStream, AppError> {
+    let tcp = request_starttls(tcp)?;
+    let connector = crate::tls::imap_connector_for(host, pin)?;
+    // A server name has no brackets; only a pinned loopback host can be written with them.
+    let tls = connector
+        .connect(host.trim_start_matches('[').trim_end_matches(']'), tcp)
+        .map_err(|e| crate::tls::network_error(&e))?;
+    Ok(ImapTlsStream(tls))
+}
 
+/// Opens the socket for a password or probe connection. A pinned server is reached only
+/// through the addresses that were checked to be on this device, never by resolving again.
+fn open_socket(host: &str, port: u16, pinned: bool) -> Result<TcpStream, AppError> {
+    if pinned {
+        connect_addresses(host, port, &crate::tls::loopback_addresses(host, port)?)
+    } else {
+        connect_with_timeout(host, port)
+    }
+}
+
+/// Connect and complete the plaintext `STARTTLS` exchange, ready for the handshake.
+fn request_starttls(mut tcp: TcpStream) -> Result<TcpStream, AppError> {
     let mut buf = [0u8; 4096];
     let _n = tcp
         .read(&mut buf)
@@ -226,12 +297,42 @@ fn connect_starttls(host: &str, port: u16) -> Result<ImapTlsStream, AppError> {
         )));
     }
 
-    let connector = RustlsConnector::new_with_native_certs()
-        .map_err(|e| AppError::Network(format!("Failed to load system TLS certificates: {}", e)))?;
-    let tls = connector
-        .connect(host, tcp)
-        .map_err(|e| AppError::Network(e.to_string()))?;
-    Ok(ImapTlsStream(tls))
+    Ok(tcp)
+}
+
+/// The fingerprint of the certificate a loopback IMAP server presents, read without
+/// sending any credential, so the user can confirm it before it is pinned.
+pub fn peer_certificate_sha256(
+    host: &str,
+    port: u16,
+    encryption: &Encryption,
+) -> Result<String, AppError> {
+    let config = crate::tls::loopback_client_config(host, None)?;
+    let mut tcp = match encryption {
+        Encryption::Tls => open_socket(host, port, true)?,
+        Encryption::StartTls => request_starttls(open_socket(host, port, true)?)?,
+        Encryption::None => {
+            return Err(AppError::Validation(
+                "Plaintext IMAP connections are not supported. Use TLS or STARTTLS.".to_string(),
+            ));
+        }
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(
+        host.trim_start_matches('[').trim_end_matches(']').to_string(),
+    )
+    .map_err(|e| AppError::Validation(e.to_string()))?;
+    let mut connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+        .map_err(|e| crate::tls::network_error(&e))?;
+    while connection.is_handshaking() {
+        connection
+            .complete_io(&mut tcp)
+            .map_err(|e| crate::tls::network_error(&e))?;
+    }
+    connection
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .map(|certificate| crate::tls::certificate_fingerprint(certificate.as_ref()))
+        .ok_or_else(|| AppError::Network("The server sent no certificate".to_string()))
 }
 
 static TEST_ROOT_CERTS: RwLock<Option<rustls::RootCertStore>> = RwLock::new(None);
@@ -343,6 +444,7 @@ fn parse_fetch_envelope(msg: &imap::types::Fetch) -> Option<ImapEnvelope> {
         .unwrap_or_default();
     Some(ImapEnvelope {
         uid: msg.uid.unwrap_or(0),
+        remote_id: None,
         message_id: envelope
             .message_id
             .as_ref()
@@ -435,9 +537,31 @@ impl ImapClient {
         username: &str,
         password: &str,
     ) -> Result<Self, AppError> {
+        Self::connect_pinned(host, port, encryption, username, password, None)
+    }
+
+    /// [`Self::connect`] for an account with a pinned certificate. A pin is refused for any
+    /// server that is not on this device.
+    pub fn connect_pinned(
+        host: &str,
+        port: u16,
+        encryption: &Encryption,
+        username: &str,
+        password: &str,
+        pin: Option<&str>,
+    ) -> Result<Self, AppError> {
+        // Refused before any socket is opened, whatever the encryption.
+        if pin.is_some() {
+            crate::tls::loopback_addresses(host, port)?;
+        }
         let client = match encryption {
             Encryption::Tls => {
-                let tcp = connect_with_timeout(host, port)?;
+                let tcp = open_socket(host, port, pin.is_some())?;
+                if pin.is_some() {
+                    let connector = crate::tls::imap_connector_for(host, pin)?;
+                    let name = host.trim_start_matches('[').trim_end_matches(']');
+                    return Self::login_tls(tcp, name, username, password, connector);
+                }
                 if let Ok(guard) = TEST_ROOT_CERTS.read() {
                     if let Some(ref roots) = *guard {
                         let config = rustls::ClientConfig::builder()
@@ -446,13 +570,12 @@ impl ImapClient {
                         return Self::login_tls(tcp, host, username, password, config);
                     }
                 }
-                let connector = RustlsConnector::new_with_native_certs().map_err(|e| {
-                    AppError::Network(format!("Failed to load system TLS certificates: {}", e))
-                })?;
+                let connector = crate::tls::imap_connector()?;
                 return Self::login_tls(tcp, host, username, password, connector);
             }
             Encryption::StartTls => {
-                let tls_stream = connect_starttls(host, port)?;
+                let tcp = open_socket(host, port, pin.is_some())?;
+                let tls_stream = connect_starttls(tcp, host, pin)?;
                 imap::Client::new(tls_stream)
             }
             Encryption::None => {
@@ -488,7 +611,7 @@ impl ImapClient {
         let tls = connector
             .into()
             .connect(server_name, tcp)
-            .map_err(|e| AppError::Network(e.to_string()))?;
+            .map_err(|e| crate::tls::network_error(&e))?;
         let session = imap::Client::new(ImapTlsStream(tls))
             .login(username, password)
             .map_err(|e| AppError::Auth(e.0.to_string()))?;
@@ -518,17 +641,15 @@ impl ImapClient {
 
         let client = match encryption {
             Encryption::Tls => {
-                let connector = RustlsConnector::new_with_native_certs().map_err(|e| {
-                    AppError::Network(format!("Failed to load system TLS certificates: {}", e))
-                })?;
+                let connector = crate::tls::imap_connector()?;
                 let tcp = connect_with_timeout(host, port)?;
                 let tls_stream = connector
                     .connect(host, tcp)
-                    .map_err(|e| AppError::Network(e.to_string()))?;
+                    .map_err(|e| crate::tls::network_error(&e))?;
                 imap::Client::new(ImapTlsStream(tls_stream))
             }
             Encryption::StartTls => {
-                let tls_stream = connect_starttls(host, port)?;
+                let tls_stream = connect_starttls(connect_with_timeout(host, port)?, host, None)?;
                 imap::Client::new(tls_stream)
             }
             Encryption::None => {
@@ -1134,34 +1255,6 @@ impl ImapClient {
         Ok(())
     }
 
-    pub fn fetch_body_by_uid(&mut self, folder: &str, uid: u32) -> BodyFetchResult {
-        self.select_folder_if_needed(folder)?;
-
-        let messages = self
-            .session()
-            .uid_fetch(uid.to_string(), "BODY.PEEK[]")
-            .map_err(|e| AppError::Network(e.to_string()))?;
-
-        let message = match messages.iter().next() {
-            Some(m) => m,
-            None => return Ok(None),
-        };
-
-        let body_bytes = match message.body() {
-            Some(b) => b,
-            None => return Ok(None),
-        };
-
-        let parsed = mail_parser::MessageParser::default()
-            .parse(body_bytes)
-            .ok_or_else(|| AppError::Internal("Failed to parse email body".to_string()))?;
-
-        let body_text = parsed.body_text(0).map(|s| s.to_string());
-        let body_html = parsed.body_html(0).map(|s| s.to_string());
-
-        Ok(Some((body_text, body_html)))
-    }
-
     pub fn fetch_body_with_mdn_by_uid(
         &mut self,
         folder: &str,
@@ -1203,11 +1296,15 @@ impl ImapClient {
         }))
     }
 
-    /// APPEND one complete RFC 5322 message to `folder`, marked `\Seen` (a
-    /// copy of mail the user sent).
-    pub fn append_seen(&mut self, folder: &str, content: &[u8]) -> Result<(), AppError> {
+    /// APPEND one complete RFC 5322 message to `folder` with `flags`.
+    pub fn append(
+        &mut self,
+        folder: &str,
+        content: &[u8],
+        flags: &[imap::types::Flag<'_>],
+    ) -> Result<(), AppError> {
         self.session()
-            .append_with_flags(folder, content, &[imap::types::Flag::Seen])
+            .append_with_flags(folder, content, flags)
             .map_err(|e| AppError::Network(format!("APPEND failed: {e}")))
     }
 

@@ -17,10 +17,11 @@ test-support = []
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-notify = { path = "../ferryx-notify" }
+# APNs credentials and HTTP/2 transport (apns.rs).
+ferryx-push = { path = "../ferryx-push" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 async-trait = "0.1"
 base64 = "0.23"
-jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
 parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }

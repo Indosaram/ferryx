@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 pub use ferryx_daemon_client::daemon::mail_service::{
-    send_dedupe_key, MailStatus, MAIL_CAPABILITY,
+    send_dedupe_key, MailStatus, MAIL_CAPABILITY, MAIL_SCHEDULE_HANDOFF_CAPABILITY,
 };
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_mail_proto::MailEvent;
@@ -39,6 +39,9 @@ pub trait MailGatewayService: Send + Sync + 'static {
     fn ensure_open(&self) -> BoxFuture<'_, Result<MailEventSender, IpcError>>;
 
     fn cached_attachment(&self, path: &str) -> Result<PathBuf, IpcError>;
+
+    /// This computer's accounts as `(id, address)`, opening the mail store.
+    fn accounts(&self) -> BoxFuture<'_, Result<Vec<(String, String)>, IpcError>>;
 }
 
 /// Default mail gateway service when `feature = "mail"` is disabled or unregistered.
@@ -83,6 +86,10 @@ impl MailGatewayService for DisabledMailGatewayService {
 
     fn cached_attachment(&self, _path: &str) -> Result<PathBuf, IpcError> {
         Err(not_compiled())
+    }
+
+    fn accounts(&self) -> BoxFuture<'_, Result<Vec<(String, String)>, IpcError>> {
+        Box::pin(async { Err(not_compiled()) })
     }
 }
 

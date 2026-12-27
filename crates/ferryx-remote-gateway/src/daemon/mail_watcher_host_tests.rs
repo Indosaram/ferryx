@@ -1,0 +1,198 @@
+use super::*;
+
+use axum::body::Bytes;
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+const CAPABILITY: &str = "capability-0123456789-0123456789-abc";
+const KEY: [u8; 32] = [7; 32];
+
+#[derive(Default)]
+struct Phones {
+    unpaired: AtomicBool,
+    seq: AtomicU64,
+}
+
+impl PairedPhones for Phones {
+    fn paired(&self, _: &str) -> bool {
+        !self.unpaired.load(Ordering::SeqCst)
+    }
+
+    fn seal_key(&self, _: &str) -> Option<(String, u64)> {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        Some((URL_SAFE_NO_PAD.encode(KEY), seq))
+    }
+}
+
+#[derive(Default)]
+struct Relay {
+    requests: Mutex<Vec<(String, HeaderMap, Bytes)>>,
+    revoked: AtomicBool,
+}
+
+async fn relay() -> (String, Arc<Relay>) {
+    let fake = Arc::new(Relay::default());
+    let seen = Arc::clone(&fake);
+    let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.requests
+                .lock()
+                .unwrap()
+                .push((uri.path().to_string(), headers, body));
+            if seen.revoked.load(Ordering::SeqCst) {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::OK
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, fake)
+}
+
+fn request(relay_url: &str) -> HostWatchRequest {
+    HostWatchRequest {
+        account_email: "me@example.com".into(),
+        phone_account_id: "a".into(),
+        mailbox_handle: "handle1".into(),
+        relay_url: relay_url.into(),
+        capability: CAPABILITY.into(),
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    relay: Arc<Relay>,
+    phones: Arc<Phones>,
+    watcher: Watcher,
+    accounts: HashSet<String>,
+}
+
+async fn fixture() -> Fixture {
+    let (url, relay) = relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE);
+    select(&path, HostWatch::new("device-1", "host-account", request(&url)).unwrap()).unwrap();
+    let phones = Arc::new(Phones::default());
+    let watcher = Watcher::new(path.clone(), phones.clone()).unwrap();
+    Fixture {
+        _dir: dir,
+        path,
+        relay,
+        phones,
+        watcher,
+        accounts: HashSet::from(["host-account".to_string()]),
+    }
+}
+
+fn paths(relay: &Relay) -> Vec<String> {
+    relay
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, ..)| path.clone())
+        .collect()
+}
+
+fn new_mail(account_id: &str) -> MailEvent {
+    MailEvent::NewMail {
+        account_id: account_id.into(),
+        email_id: "e1".into(),
+        message_id: "<1@x>".into(),
+        sender: "Kim".into(),
+        subject: "Quarterly numbers".into(),
+        cursor: 1,
+        epoch: 1,
+    }
+}
+
+#[test]
+fn only_an_encrypted_relay_and_a_known_account_are_accepted() {
+    for url in ["http://relay.example.com", "ftp://relay.example.com", "not a url"] {
+        assert!(HostWatch::new("d", "a", request(url)).is_none(), "{url}");
+    }
+    assert!(HostWatch::new("d", "a", request("https://relay.example.com/")).is_some());
+    let accounts = [("1", "Me@Example.com")];
+    assert_eq!(account_for_email(accounts, " me@example.com"), Some("1".into()));
+    assert_eq!(account_for_email(accounts, "other@example.com"), None);
+}
+
+#[tokio::test]
+async fn check_ins_keep_their_interval_and_stop_without_the_account() {
+    let mut f = fixture().await;
+    f.watcher.tick(1_000, &f.accounts).await;
+    f.watcher.tick(1_000 + CHECKIN_INTERVAL_SECS - 1, &f.accounts).await;
+    assert_eq!(paths(&f.relay), ["/api/mail/v1/host-watch/handle1/checkin"]);
+    f.watcher.tick(1_000 + CHECKIN_INTERVAL_SECS, &f.accounts).await;
+    assert_eq!(paths(&f.relay).len(), 2);
+    f.watcher.tick(1_000 + 3 * CHECKIN_INTERVAL_SECS, &HashSet::new()).await;
+    f.watcher
+        .on_event(MailEvent::AuthRequired {
+            account_id: "host-account".into(),
+            provider: "gmail".into(),
+            reason: "revoked".into(),
+        })
+        .await;
+    f.watcher.tick(1_000 + 4 * CHECKIN_INTERVAL_SECS, &f.accounts).await;
+    assert_eq!(paths(&f.relay).len(), 2, "a computer that cannot watch is silent");
+}
+
+#[tokio::test]
+async fn new_mail_leaves_only_sealed_and_without_a_push_credential() {
+    let mut f = fixture().await;
+    f.watcher.on_event(new_mail("another-account")).await;
+    assert!(paths(&f.relay).is_empty());
+    f.watcher.on_event(new_mail("host-account")).await;
+
+    let requests = f.relay.requests.lock().unwrap();
+    let (path, headers, body) = &requests[0];
+    assert_eq!(path, "/api/mail/v1/host-watch/handle1/signal");
+    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {CAPABILITY}"));
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    for secret in ["Kim", "Quarterly", "me@example.com", "1@x"] {
+        assert!(!text.contains(secret), "{secret}");
+    }
+    let envelope: crate::remote::push_seal::SealedEnvelope = serde_json::from_str(&text).unwrap();
+    assert_eq!((envelope.grant.as_str(), envelope.kind.as_str()), ("device-1", "new-mail"));
+    let plain = crate::remote::push_seal::unseal_push_envelope(&KEY, &envelope).unwrap();
+    let plain: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(plain["title"], "Kim");
+    assert_eq!(plain["body"], "Quarterly numbers");
+    // Pinned by the phone's `the_key_matches_the_extension`.
+    assert_eq!(
+        plain["mail_key"],
+        "mail-new:0b5af033c02a935cc0f5e6904245d1cc78657039374e69430bd4fff220a99770"
+    );
+}
+
+#[tokio::test]
+async fn revocation_and_unpairing_forget_the_selection() {
+    let mut f = fixture().await;
+    f.relay.revoked.store(true, Ordering::SeqCst);
+    f.watcher.tick(1_000, &f.accounts).await;
+    assert!(load(&f.path).unwrap().is_empty());
+    f.watcher.on_event(new_mail("host-account")).await;
+    assert_eq!(paths(&f.relay).len(), 1);
+
+    let mut f = fixture().await;
+    f.phones.unpaired.store(true, Ordering::SeqCst);
+    f.watcher.on_event(new_mail("host-account")).await;
+    f.watcher.tick(1_000, &f.accounts).await;
+    assert!(paths(&f.relay).is_empty());
+    assert!(load(&f.path).unwrap().is_empty());
+
+    let f = fixture().await;
+    revoke(&f.path, "another-device", "handle1").unwrap();
+    assert_eq!(load(&f.path).unwrap().len(), 1);
+    revoke(&f.path, "device-1", "handle1").unwrap();
+    assert!(load(&f.path).unwrap().is_empty());
+}

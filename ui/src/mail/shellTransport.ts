@@ -9,6 +9,26 @@ import { listen as listenTauri, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toIpcError } from "@/lib/tauri";
 import type { MailErrorInfo } from "./app/mail_errors";
+import { parseMailtoUrl, type MailtoDraft } from "./mailto";
+
+export const MAILTO_COMPOSE_EVENT = "ferryx:mail-compose-mailto";
+
+// Held until a mail surface takes them: on a cold start none is mounted yet.
+const pendingMailtoDrafts: MailtoDraft[] = [];
+
+/** Queues one compose draft for a `mailto:` URL; false when the URL is refused. */
+export function openMailtoCompose(rawUrl: string): boolean {
+  const draft = parseMailtoUrl(rawUrl);
+  if (!draft) return false;
+  pendingMailtoDrafts.push(draft);
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(MAILTO_COMPOSE_EVENT));
+  return true;
+}
+
+/** Removes and returns the oldest queued draft, so each link opens exactly once. */
+export function takePendingMailtoDraft(): MailtoDraft | null {
+  return pendingMailtoDrafts.shift() ?? null;
+}
 
 export interface MailHandlerResult {
   readonly ok: boolean;
@@ -56,6 +76,7 @@ export type MailBackendEvent =
   | { readonly kind: "accountsChanged"; readonly accountId: string }
   | { readonly kind: "authRequired"; readonly accountId: string; readonly provider: string; readonly reason: string }
   | { readonly kind: "authRefreshSucceeded"; readonly accountId: string }
+  | { readonly kind: "authSignInFailed"; readonly state: string }
   | {
       readonly kind: "newMail";
       readonly accountId: string;
@@ -157,17 +178,47 @@ export interface MailSubscribeOptions {
   readonly passive?: boolean;
 }
 
+/** The OS notification of one scheduled send waiting for the user. */
+export interface ScheduleNotice {
+  readonly id: string;
+  readonly dueAtMs: number;
+  readonly title: string;
+  readonly body: string;
+}
+
+/** What another app handed to mail on a phone: a shared payload or a `mailto:` link. */
+export interface InboundCompose {
+  readonly mailto: string | null;
+  readonly text: string | null;
+  readonly files: readonly { readonly filename: string; readonly data: string }[];
+  /** Files left out because they exceed the attachment limits. */
+  readonly refused: readonly string[];
+}
+
 export interface MailTransport {
-  readonly kind: "tauri" | "remote";
+  readonly kind: "tauri" | "remote" | "mobile";
   call(method: string, args: readonly unknown[]): Promise<MailHandlerResult>;
   subscribe(listener: (event: MailBackendEvent) => void, options?: MailSubscribeOptions): () => void;
   status(): Promise<MailStatus>;
   openAttachment?(token: string): Promise<{ ok: boolean; errorMsg: string; error?: MailErrorInfo }>;
   saveAttachment?(token: string, filename?: string): Promise<{ ok: boolean; errorMsg: string; savedPath: string }>;
   downloadAttachmentBlob?(token: string, filename?: string): Promise<Blob>;
-  beginOAuth?(provider: string, reauthorizeAccountId: string): Promise<{ ok: boolean; errorJson: string; state: string }>;
+  beginOAuth?(provider: string, reauthorizeAccountId: string): Promise<{ ok: boolean; errorJson: string; state: string; error?: MailErrorInfo }>;
+  /** Reports sign-ins that finished with nothing waiting; returns the unsubscribe. */
+  watchSignIn?(onFailure: (code: string) => void): () => void;
   cancelOAuth?(state: string): Promise<{ accepted: boolean }>;
   getDownloadDir?(): Promise<{ path: string }>;
+  /** Removes and returns the oldest payload waiting for a draft. */
+  takeInbound?(): Promise<InboundCompose | null>;
+  /** Calls `listener` whenever a payload may have arrived; returns the unsubscribe. */
+  watchInbound?(listener: () => void): () => void;
+  /**
+   * Makes the OS-local due notifications match `notices`. Only a phone with its own engine has
+   * it; where it is absent the scheduler sends scheduled mail itself.
+   */
+  syncScheduleNotifications?(notices: readonly ScheduleNotice[]): Promise<{ permission: boolean }>;
+  /** The notice posted when the app leaves with mail still unsent. */
+  setOutboxNotice?(title: string, body: string): Promise<void>;
 }
 
 function toWire(value: unknown): unknown {
@@ -363,6 +414,39 @@ export function setMailTransport(transport: MailTransport | null): void {
 
 export function getMailTransport(): MailTransport {
   return activeTransport;
+}
+
+/** Runs one synchronous start of a backend call against the transport that was bound when pinned. */
+export type MailTransportPin = <T>(step: () => T) => T;
+
+/**
+ * Remembers the transport bound now. A flow that continues after an await, a dialog or an unmount
+ * uses this, so a source switch in between cannot redirect its remaining calls.
+ */
+export function pinMailTransport(): MailTransportPin {
+  const pinned = activeTransport;
+  return (step) => {
+    const current = activeTransport;
+    activeTransport = pinned;
+    try {
+      return step();
+    } finally {
+      activeTransport = current;
+    }
+  };
+}
+
+/** `api` with every function pinned; each must pick its transport before its first await. */
+export function pinMailApi<T extends object>(api: T, pin: MailTransportPin = pinMailTransport()): T {
+  // Over an empty target: a bundled module namespace is frozen, and a proxy of it could not
+  // answer with anything but the original function.
+  return new Proxy({} as T, {
+    get(_, key) {
+      const value: unknown = Reflect.get(api, key);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => pin(() => (value as (...values: unknown[]) => unknown)(...args));
+    },
+  });
 }
 
 export function callMail(method: string, args: readonly unknown[]): Promise<MailHandlerResult> {

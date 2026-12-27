@@ -1,0 +1,58 @@
+{
+  "kind": "gmail-changed",
+  "cases": [
+    {
+      "name": "gmail",
+      "input": {
+        "kind": "gmail-changed",
+        "mailbox": "0123456789abcdef0123456789abcdef"
+      },
+      "collapseId": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "expiresInSecs": 86400,
+      "apns": {
+        "pushType": "background",
+        "priority": 5,
+        "collapseId": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        "payload": {
+          "aps": {
+            "content-available": 1
+          },
+          "ferryx": {
+            "kind": "gmail-changed",
+            "mailbox": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      },
+      "fcm": {
+        "data": {
+          "kind": "gmail-changed",
+          "mailbox": "0123456789abcdef0123456789abcdef"
+        },
+        "android": {
+          "priority": "HIGH",
+          "ttl": "86400s"
+        }
+      },
+      "apnsWithGmailFiltering": {
+        "pushType": "alert",
+        "priority": 10,
+        "collapseId": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        "payload": {
+          "aps": {
+            "alert": {
+              "title": "Ferryx",
+              "body": "새 메일이 있습니다"
+            },
+            "sound": "default",
+            "mutable-content": 1,
+            "thread-id": "0123456789abcdef0123456789abcdef"
+          },
+          "ferryx": {
+            "kind": "gmail-changed",
+            "mailbox": "0123456789abcdef0123456789abcdef"
+          }
+        }
+      }
+    }
+  ]
+}

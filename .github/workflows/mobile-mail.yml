@@ -1,0 +1,117 @@
+name: Mobile Mail Native Gate
+
+# Builds both mobile apps unsigned through the real Tauri mobile build, so the mail engine
+# (SQLCipher and vendored OpenSSL included) has to link for iOS arm64 (device and simulator) and
+# Android arm64, then runs the native template tests. Nothing here signs or publishes.
+on:
+  push:
+    branches:
+      - "ci/mobile-mail-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+      - uses: oven-sh/setup-bun@v2
+      - name: Install prerequisites
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null || brew install xcodegen
+          bun install --frozen-lockfile
+          bun install --cwd ui --frozen-lockfile
+      - name: Release policy and patch tests
+        run: |
+          set -euo pipefail
+          bun scripts/release-workflow-policy.mjs
+          bun test mobile/scripts
+      - name: Run listed Swift native tests
+        run: bun mobile/scripts/native-tests.mjs swift
+      - name: Build the unsigned iOS apps
+        run: |
+          set -euo pipefail
+          cd mobile
+          bun run ios:init
+          bun scripts/tauri.mjs ios build --ci --no-sign --target aarch64-sim
+          bun scripts/tauri.mjs ios build --ci --no-sign --target aarch64
+      - name: Record app size
+        run: |
+          set -euo pipefail
+          cd mobile/src-tauri/gen/apple/build
+          {
+            echo "### iOS app size (KiB)"
+            find . \( -name '*.app' -o -name '*.ipa' \) -prune -exec du -sk {} +
+          } | tee "$RUNNER_TEMP/ios-app-size.txt"
+          grep -q '\.ipa\|\.app' "$RUNNER_TEMP/ios-app-size.txt"
+          cat "$RUNNER_TEMP/ios-app-size.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-app-size
+          path: ${{ runner.temp }}/ios-app-size.txt
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-linux-android
+      - uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: oven-sh/setup-bun@v2
+      - name: Install prerequisites
+        run: |
+          set -euo pipefail
+          # The NDK version android-patches.mjs pins (NDK_VERSION).
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          bun install --frozen-lockfile
+          bun install --cwd ui --frozen-lockfile
+      - name: Run listed Kotlin native tests
+        run: bun mobile/scripts/native-tests.mjs kotlin
+      - name: Build the unsigned Android app
+        run: |
+          set -euo pipefail
+          cd mobile
+          bun run android:init
+          bun scripts/tauri.mjs android build --ci --apk --target aarch64
+      - name: Record app size
+        run: |
+          set -euo pipefail
+          cd mobile/src-tauri/gen/android/app/build/outputs/apk
+          {
+            echo "### Android APK size (bytes)"
+            find . -name '*.apk' -exec stat -c '%s %n' {} +
+          } | tee "$RUNNER_TEMP/android-app-size.txt"
+          grep -q '\.apk' "$RUNNER_TEMP/android-app-size.txt"
+          cat "$RUNNER_TEMP/android-app-size.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-app-size
+          path: ${{ runner.temp }}/android-app-size.txt

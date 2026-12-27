@@ -9,6 +9,7 @@ use ferryx_mail_core::folder_normalize::{
     classify_folder, folder_type_to_string, is_visible_folder,
 };
 use ferryx_mail_core::imap_client::ImapEnvelope;
+use ferryx_mail_core::mailbox::{store, ListRange, ListRequest, MailboxBackend};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use futures::FutureExt as _;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::account::{
-    connect_imap_with_retry_pooled, resolve_account_auth_pooled, safe_logout, AccountAuth,
+    connect_mailbox_with_retry_pooled, resolve_account_auth_pooled, safe_logout, AccountAuth,
 };
 use crate::error::{MailFfiError, Result};
 use crate::state::{AppCtx, WorkerHandle};
@@ -54,6 +55,51 @@ struct FolderFetchResult {
     /// EXISTS of the mailbox when `reconciliation` was fetched.
     reconciliation_exists: u32,
     flag_snapshot: Option<reconciliation::Snapshot>,
+    /// Set for backends that list by cursor rather than by UID.
+    cursor: Option<CursorUpdate>,
+}
+
+struct CursorUpdate {
+    from: Option<String>,
+    to: Option<String>,
+    removed: Vec<String>,
+}
+
+/// One listing of what changed since the stored cursor. The backend has no UID pages,
+/// recent window or flag snapshot to reconcile.
+fn fetch_by_cursor(
+    client: &mut dyn MailboxBackend,
+    folder: FolderSyncTarget,
+    cursor: store::SyncCursor,
+) -> Result<FolderFetchResult> {
+    let range = ListRange::After(folder.last_synced_uid);
+    let mut list = client.list_messages(
+        &folder.path,
+        ListRequest {
+            range,
+            sync_state: cursor.state.as_deref(),
+            known_remote_ids: &cursor.known_remote_ids,
+        },
+    )?;
+    let mut from = cursor.state;
+    if folder.uid_validity != 0 && list.epoch != 0 && list.epoch != folder.uid_validity {
+        // The stored cursor and ids belong to the old epoch.
+        list = client.list_messages(&folder.path, ListRequest::range(range))?;
+        from = None;
+    }
+    Ok(FolderFetchResult {
+        folder,
+        envelopes: list.messages,
+        server_uid_validity: list.epoch,
+        reconciliation: Vec::new(),
+        reconciliation_exists: list.exists,
+        flag_snapshot: None,
+        cursor: Some(CursorUpdate {
+            from,
+            to: list.sync_state,
+            removed: list.removed,
+        }),
+    })
 }
 
 /// The newest-page size of the reconciliation window.
@@ -251,6 +297,75 @@ pub async fn sync_account_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<usi
     result
 }
 
+/// Delivery flushes under way, each on its own task.
+static FLUSHES: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+pub(crate) struct FlushInFlight;
+
+impl Drop for FlushInFlight {
+    fn drop(&mut self) {
+        FLUSHES.send_modify(|count| *count -= 1);
+    }
+}
+
+/// Counts a delivery as under way until the returned guard drops, so [`flushes_settled`] waits
+/// for it.
+pub(crate) fn delivery_in_flight() -> FlushInFlight {
+    FLUSHES.send_modify(|count| *count += 1);
+    FlushInFlight
+}
+
+/// Runs `work` on its own task. `stop_workers` aborts the sync workers, and a delivery cut off
+/// between the server accepting a message and the store recording it would lose its outcome or
+/// be sent again; aborting the caller only stops waiting for `work`.
+async fn finish_despite_abort(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let guard = delivery_in_flight();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        work.await;
+    });
+    if let Err(error) = task.await {
+        log::error!("[mail-ffi] delivery flush failed: {error}");
+    }
+}
+
+/// Resolves once no delivery flush is under way.
+pub(crate) async fn flushes_settled() {
+    // The sender is a static, so the channel cannot close.
+    let _ = FLUSHES.subscribe().wait_for(|count| *count == 0).await;
+}
+
+#[cfg(test)]
+mod flush_shutdown_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn an_aborted_worker_does_not_cut_off_its_flush() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(finish_despite_abort(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            let _ = done_tx.send(());
+        }));
+        started_rx.await.expect("flush started");
+        worker.abort();
+        assert!(worker.await.expect_err("aborted").is_cancelled());
+
+        release_tx.send(()).expect("the flush still waits");
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("flush deadline")
+            .expect("flush finished");
+        tokio::time::timeout(Duration::from_secs(5), flushes_settled())
+            .await
+            .expect("settle deadline");
+    }
+}
+
 async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> {
     let _account_permit = Arc::clone(&ACCOUNT_SYNC_SEMAPHORE)
         .acquire_owned()
@@ -259,19 +374,26 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
     let account_id = account_id.to_string();
     // Deliver queued intents first, so the fetch below sees the server after
     // them; whatever stays queued keeps hiding only its own UIDs.
-    if let Err(error) = crate::ffi::write_api::flush_pending_mail(&ctx, &account_id).await {
-        log::info!("[mail-ffi] pending mail intents for {account_id} stay queued: {error}");
-    }
-    // Calendar intents queued offline (RSVP replies, event changes) go out on the same pass.
-    if let Err(error) = crate::ffi::calendar_api::calendar_replay::flush(&ctx, &account_id).await {
-        log::info!("[mail-ffi] pending calendar intents for {account_id} stay queued: {error}");
-    }
-    // Outgoing mail queued while offline also drains on the sync pass.
-    if let Err(error) =
-        crate::ffi::compose_api::flush_outbox_for_account(&ctx, Some(&account_id)).await
-    {
-        log::info!("[mail-ffi] queued outbox items for {account_id} stay queued: {error}");
-    }
+    let (flush_ctx, flush_account) = (Arc::clone(&ctx), account_id.clone());
+    finish_despite_abort(async move {
+        let (ctx, account_id) = (flush_ctx, flush_account);
+        if let Err(error) = crate::ffi::write_api::flush_pending_mail(&ctx, &account_id).await {
+            log::info!("[mail-ffi] pending mail intents for {account_id} stay queued: {error}");
+        }
+        // Calendar intents queued offline (RSVP replies, event changes) go out on the same pass.
+        if let Err(error) =
+            crate::ffi::calendar_api::calendar_replay::flush(&ctx, &account_id).await
+        {
+            log::info!("[mail-ffi] pending calendar intents for {account_id} stay queued: {error}");
+        }
+        // Outgoing mail queued while offline also drains on the sync pass.
+        if let Err(error) =
+            crate::ffi::compose_api::flush_outbox_for_account(&ctx, Some(&account_id)).await
+        {
+            log::info!("[mail-ffi] queued outbox items for {account_id} stay queued: {error}");
+        }
+    })
+    .await;
     // No database lease is held across the network: credential resolution
     // (including an OAuth2 refresh) and the IMAP connect take their own short
     // leases (B6).
@@ -282,46 +404,9 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
     })
     .await?;
 
-    let folder_ctx = Arc::clone(&ctx);
-    let (folder_metadata, resolved) = {
-        let mut resolved = resolved.clone();
-        spawn_blocking_result("folder fetch", move || {
-            let mut client = connect_imap_with_retry_pooled(
-                &folder_ctx.pool,
-                &folder_ctx.credential_key,
-                &mut resolved,
-            )?;
-            let folders = client.list_folders();
-            safe_logout(client);
-            Ok((folders?, resolved))
-        })
-        .await?
-    };
-
-    let folder_ctx = Arc::clone(&ctx);
-    let folder_account_id = account_id.clone();
-    let missing = spawn_blocking_result("folder write", move || {
-        let mut conn = folder_ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        sync_folders(&mut conn, &folder_account_id, &folder_metadata)
-    })
-    .await?;
-
-    let targets_ctx = Arc::clone(&ctx);
-    let targets_account_id = account_id.clone();
-    let mut folders = spawn_blocking_result("sync target read", move || {
-        let conn = targets_ctx
-            .pool
-            .get()
-            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        sync_targets(&conn, &targets_account_id)
-    })
-    .await?;
-    // A folder this LIST did not return cannot be selected; keep its cache
-    // untouched until it is listed again or deleted for good.
-    folders.retain(|folder| !missing.contains(&folder.path));
+    let (folder_metadata, resolved) =
+        list_remote_folders(Arc::clone(&ctx), resolved, None).await?;
+    let folders = store_folder_list(Arc::clone(&ctx), account_id.clone(), folder_metadata).await?;
 
     let mut pending = FuturesUnordered::new();
     for folder in folders {
@@ -334,32 +419,83 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
     while let Some(result) = pending.next().await {
         let (folder, folder_inserted, arrivals) = result?;
         inserted += folder_inserted;
-        if should_emit_new_mail(&folder.folder_type, folder_inserted) {
-            for arrival in arrivals {
-                crate::ffi::emit_new_mail_event(
-                    &account_id,
-                    &arrival.email_id,
-                    &arrival.message_id,
-                    &arrival.sender,
-                    &arrival.subject,
-                    arrival.cursor,
-                    arrival.epoch,
-                );
-                let otp_ctx = Arc::clone(&ctx);
-                let otp_account = account_id.clone();
-                let otp_email = arrival.email_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::ffi::otp_api::maybe_emit_otp_for_email(
-                        &otp_ctx,
-                        &otp_account,
-                        &otp_email,
-                    );
-                })
-                .await;
-            }
-        }
+        emit_arrivals(&ctx, &account_id, &folder, folder_inserted, arrivals).await;
     }
     Ok(inserted)
+}
+
+async fn list_remote_folders(
+    ctx: Arc<AppCtx>,
+    mut resolved: AccountAuth,
+    deadline: Option<std::time::Instant>,
+) -> Result<(
+    Vec<ferryx_mail_core::folder_normalize::FolderMetadata>,
+    AccountAuth,
+)> {
+    spawn_blocking_result("folder fetch", move || {
+        ferryx_mail_core::imap_client::with_socket_deadline(deadline, || {
+            let mut client = connect_mailbox_with_retry_pooled(
+                &ctx.pool,
+                &ctx.credential_key,
+                &mut resolved,
+            )?;
+            let folders = client.list_folders();
+            safe_logout(client);
+            Ok((folders?, resolved))
+        })
+    })
+    .await
+}
+
+/// Mirrors one LIST response into the store and returns the folders to sync.
+async fn store_folder_list(
+    ctx: Arc<AppCtx>,
+    account_id: String,
+    folder_metadata: Vec<ferryx_mail_core::folder_normalize::FolderMetadata>,
+) -> Result<Vec<FolderSyncTarget>> {
+    spawn_blocking_result("folder write", move || {
+        let mut conn = ctx
+            .pool
+            .get()
+            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let missing = sync_folders(&mut conn, &account_id, &folder_metadata)?;
+        let mut folders = sync_targets(&conn, &account_id)?;
+        // A folder this LIST did not return cannot be selected; keep its cache
+        // untouched until it is listed again or deleted for good.
+        folders.retain(|folder| !missing.contains(&folder.path));
+        Ok(folders)
+    })
+    .await
+}
+
+async fn emit_arrivals(
+    ctx: &Arc<AppCtx>,
+    account_id: &str,
+    folder: &FolderSyncTarget,
+    inserted: usize,
+    arrivals: Vec<NewMailArrival>,
+) {
+    if !should_emit_new_mail(&folder.folder_type, inserted) {
+        return;
+    }
+    for arrival in arrivals {
+        crate::ffi::emit_new_mail_event(
+            account_id,
+            &arrival.email_id,
+            &arrival.message_id,
+            &arrival.sender,
+            &arrival.subject,
+            arrival.cursor,
+            arrival.epoch,
+        );
+        let otp_ctx = Arc::clone(ctx);
+        let otp_account = account_id.to_string();
+        let otp_email = arrival.email_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::ffi::otp_api::maybe_emit_otp_for_email(&otp_ctx, &otp_account, &otp_email);
+        })
+        .await;
+    }
 }
 
 async fn spawn_blocking_result<T, F>(operation: &'static str, work: F) -> Result<T>
@@ -539,8 +675,224 @@ fn sync_targets(conn: &rusqlite::Connection, account_id: &str) -> Result<Vec<Fol
     Ok(rows.filter_map(std::result::Result::ok).collect())
 }
 
+/// Drops arrivals of muted threads. A mute is stored under the Message-ID of whichever thread
+/// message was open, so the whole thread is matched. A lookup failure keeps the arrival.
+fn without_muted(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    mut arrivals: Vec<NewMailArrival>,
+) -> Vec<NewMailArrival> {
+    let muted = |message_id: &str| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM muted_threads WHERE account_id = ?1 AND thread_id = ?2)",
+            params![account_id, message_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    };
+    arrivals.retain(|arrival| {
+        !muted(&arrival.message_id)
+            && !ferryx_mail_core::services::email::list_thread_emails(
+                conn,
+                account_id,
+                &arrival.message_id,
+            )
+            .unwrap_or_default()
+            .iter()
+            .any(|email| muted(&email.message_id))
+    });
+    arrivals
+}
+
 fn should_emit_new_mail(folder_type: &str, inserted: usize) -> bool {
     folder_type == "inbox" && inserted > 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountRunStatus {
+    Complete,
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRunOutcome {
+    pub account_id: String,
+    pub status: AccountRunStatus,
+    pub inserted: usize,
+    pub folders_synced: usize,
+    pub folders_remaining: usize,
+    pub error: Option<String>,
+    /// What this pass stored that is worth a notification.
+    pub arrivals: Vec<NewMailArrival>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOnceReport {
+    pub accounts: Vec<AccountRunOutcome>,
+}
+
+/// Receive-only bounded sync pass for `host::run_once`.
+///
+/// Syncs Inbox first, then never-synced folders, then the rest, while `deadline` has time
+/// left. Bypasses `flush_pending_mail`, `calendar_replay::flush`, and
+/// `flush_outbox_for_account`.
+pub(crate) async fn run_once_receive_only(
+    ctx: Arc<AppCtx>,
+    deadline: std::time::Instant,
+    accounts: &[String],
+) -> RunOnceReport {
+    let mut outcomes = Vec::with_capacity(accounts.len());
+    for account_id in accounts {
+        let mut outcome = AccountRunOutcome {
+            account_id: account_id.clone(),
+            status: AccountRunStatus::Partial,
+            inserted: 0,
+            folders_synced: 0,
+            folders_remaining: 0,
+            error: None,
+            arrivals: Vec::new(),
+        };
+        if std::time::Instant::now() >= deadline {
+            outcomes.push(outcome);
+            continue;
+        }
+        crate::ffi::emit_event("sync", account_id, "started", "");
+        match sync_account_receive_only_pass(Arc::clone(&ctx), deadline, &mut outcome).await {
+            Ok(()) => {
+                outcome.status = AccountRunStatus::Complete;
+                crate::ffi::emit_event("sync", account_id, "finished", "");
+                crate::ffi::emit_connection_event(account_id, true);
+            }
+            // Running out of time is not a failure: the next pass continues from the
+            // stored cursors.
+            Err(_) if std::time::Instant::now() >= deadline => {
+                crate::ffi::emit_event("sync", account_id, "finished", "");
+            }
+            Err(error) => {
+                outcome.status = AccountRunStatus::Failed;
+                crate::ffi::emit_event("sync", account_id, "error", &error.to_string());
+                if is_connection_error(&error) {
+                    crate::ffi::emit_connection_event(account_id, false);
+                }
+                if is_auth_error(&error) && !matches!(error, MailFfiError::OAuth2Refresh(_)) {
+                    crate::ffi::emit_reauth_event(account_id, "unknown", &error.to_string());
+                }
+                outcome.error = Some(error.to_string());
+            }
+        }
+        if outcome.inserted > 0 {
+            let unread_ctx = Arc::clone(&ctx);
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::ffi::emit_unread_changed_for_ctx(&unread_ctx);
+            })
+            .await;
+        }
+        outcomes.push(outcome);
+    }
+    RunOnceReport { accounts: outcomes }
+}
+
+/// Runs `work` only while `deadline` has not passed, and abandons it when it does. Used for
+/// network and permit waits only: a store write that has started is always awaited, so a
+/// committed arrival never loses its event.
+async fn before<T>(
+    deadline: std::time::Instant,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let expired = || MailFfiError::Internal("run_once deadline reached".into());
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    tokio::time::timeout_at(deadline.into(), work)
+        .await
+        .unwrap_or_else(|_| Err(expired()))
+}
+
+async fn sync_account_receive_only_pass(
+    ctx: Arc<AppCtx>,
+    deadline: std::time::Instant,
+    outcome: &mut AccountRunOutcome,
+) -> Result<()> {
+    let _account_permit = before(deadline, async {
+        Arc::clone(&ACCOUNT_SYNC_SEMAPHORE)
+            .acquire_owned()
+            .await
+            .map_err(|_| MailFfiError::Internal("account sync semaphore closed".into()))
+    })
+    .await?;
+    let account_id = outcome.account_id.clone();
+
+    let auth_ctx = Arc::clone(&ctx);
+    let auth_account_id = account_id.clone();
+    let resolved = before(
+        deadline,
+        spawn_blocking_result("auth", move || {
+            resolve_account_auth_pooled(
+                &auth_ctx.pool,
+                &auth_ctx.credential_key,
+                &auth_account_id,
+            )
+        }),
+    )
+    .await?;
+
+    let (folder_metadata, resolved) = before(
+        deadline,
+        list_remote_folders(Arc::clone(&ctx), resolved, Some(deadline)),
+    )
+    .await?;
+    let mut folders =
+        store_folder_list(Arc::clone(&ctx), account_id.clone(), folder_metadata).await?;
+    // Inbox first; then folders an earlier, cut-short pass never reached.
+    folders.sort_by_key(|folder| {
+        if folder.folder_type.eq_ignore_ascii_case("inbox") {
+            0
+        } else if folder.uid_validity == 0 {
+            1
+        } else {
+            2
+        }
+    });
+    outcome.folders_remaining = folders.len();
+
+    for folder in folders {
+        let connect_ctx = Arc::clone(&ctx);
+        let fetched = before(
+            deadline,
+            fetch_folder(Arc::clone(&ctx), resolved.clone(), folder, move |auth| {
+                let mut auth_copy = auth.clone();
+                ferryx_mail_core::imap_client::with_socket_deadline(Some(deadline), || {
+                    connect_mailbox_with_retry_pooled(
+                        &connect_ctx.pool,
+                        &connect_ctx.credential_key,
+                        &mut auth_copy,
+                    )
+                })
+            }),
+        )
+        .await?;
+        let (folder, inserted, arrivals) = store_folder(Arc::clone(&ctx), fetched).await?;
+        outcome.inserted += inserted;
+        outcome.folders_synced += 1;
+        outcome.folders_remaining -= 1;
+        if should_emit_new_mail(&folder.folder_type, inserted) {
+            let mute_ctx = Arc::clone(&ctx);
+            let mute_account = account_id.clone();
+            let candidates = arrivals.clone();
+            let audible = spawn_blocking_result("mute filter", move || {
+                let conn = mute_ctx
+                    .pool
+                    .get()
+                    .map_err(|error| MailFfiError::Pool(error.to_string()))?;
+                Ok(without_muted(&conn, &mute_account, candidates))
+            })
+            .await?;
+            outcome.arrivals.extend(audible);
+        }
+        emit_arrivals(&ctx, &account_id, &folder, inserted, arrivals).await;
+    }
+    Ok(())
 }
 
 async fn sync_folder(
@@ -551,7 +903,7 @@ async fn sync_folder(
     let connect_ctx = Arc::clone(&ctx);
     sync_folder_with_connector(ctx, resolved, folder, move |auth| {
         let mut auth_copy = auth.clone();
-        connect_imap_with_retry_pooled(
+        connect_mailbox_with_retry_pooled(
             &connect_ctx.pool,
             &connect_ctx.credential_key,
             &mut auth_copy,
@@ -560,16 +912,41 @@ async fn sync_folder(
     .await
 }
 
-async fn sync_folder_with_connector<F>(
+async fn sync_folder_with_connector<B, F>(
     ctx: Arc<AppCtx>,
     resolved: AccountAuth,
     folder: FolderSyncTarget,
     connect: F,
 ) -> Result<(FolderSyncTarget, usize, Vec<NewMailArrival>)>
 where
-    F: FnOnce(&AccountAuth) -> Result<ferryx_mail_core::imap_client::ImapClient> + Send + 'static,
+    B: Into<Box<dyn MailboxBackend>>,
+    F: FnOnce(&AccountAuth) -> Result<B> + Send + 'static,
 {
-    let _folder_permit = Arc::clone(&FOLDER_SYNC_SEMAPHORE)
+    let fetched = fetch_folder(Arc::clone(&ctx), resolved, folder, connect).await?;
+    store_folder(ctx, fetched).await
+}
+
+/// One folder's server snapshot, not yet written to the store.
+struct FetchedFolder {
+    result: FolderFetchResult,
+    account_id: String,
+    backfill_wake: Option<Arc<tokio::sync::Notify>>,
+    /// Held until the snapshot is stored.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// The network half of a folder sync. It writes nothing, so it can be abandoned.
+async fn fetch_folder<B, F>(
+    ctx: Arc<AppCtx>,
+    resolved: AccountAuth,
+    folder: FolderSyncTarget,
+    connect: F,
+) -> Result<FetchedFolder>
+where
+    B: Into<Box<dyn MailboxBackend>>,
+    F: FnOnce(&AccountAuth) -> Result<B> + Send + 'static,
+{
+    let folder_permit = Arc::clone(&FOLDER_SYNC_SEMAPHORE)
         .acquire_owned()
         .await
         .map_err(|_| MailFfiError::Internal("folder sync semaphore closed".into()))?;
@@ -587,25 +964,42 @@ where
             |row| row.get(0),
         )?;
         let flag_selection = reconciliation::select(&conn, &fetched_folder)?;
+        let cursor = store::load_cursor(&conn, &fetched_folder.id)?;
         drop(conn);
-        let mut client = connect(&resolved)?;
+        let mut client: Box<dyn MailboxBackend> = connect(&resolved)?.into();
+        if !client.lists_by_uid() {
+            let fetched = fetch_by_cursor(client.as_mut(), fetched_folder, cursor);
+            safe_logout(client);
+            return fetched;
+        }
         let initial_since_uid = if fetched_folder.uid_validity == 0 {
             0
         } else {
             fetched_folder.last_synced_uid
         };
-        let (mut envelopes, server_uid_validity) =
-            client.fetch_envelopes_since_uid(&fetched_folder.path, initial_since_uid)?;
+        let first = client.list_messages(
+            &fetched_folder.path,
+            ListRequest::range(ListRange::After(initial_since_uid)),
+        )?;
+        let (mut envelopes, server_uid_validity) = (first.messages, first.epoch);
         let reset_required = fetched_folder.uid_validity != 0
             && server_uid_validity != 0
             && server_uid_validity != fetched_folder.uid_validity;
         if reset_required {
-            let (reset_envelopes, _) = client.fetch_envelopes_since_uid(&fetched_folder.path, 0)?;
-            envelopes = reset_envelopes;
+            envelopes = client
+                .list_messages(
+                    &fetched_folder.path,
+                    ListRequest::range(ListRange::After(0)),
+                )?
+                .messages;
         }
         // Revisit a bounded recent window even when there are no new UIDs.
+        let recent = client.list_messages(
+            &fetched_folder.path,
+            ListRequest::range(ListRange::Recent),
+        )?;
         let (reconciliation, reconciliation_epoch, reconciliation_exists) =
-            client.fetch_recent_envelopes(&fetched_folder.path)?;
+            (recent.messages, recent.epoch, recent.exists);
         if reconciliation_epoch != server_uid_validity {
             return Err(MailFfiError::Internal(
                 "mailbox epoch changed during reconciliation".into(),
@@ -613,8 +1007,11 @@ where
         }
         if !reset_required && fetched_folder.uid_validity != 0 {
             if let Some(oldest_uid) = oldest_uid.filter(|uid| *uid > 1) {
-                let (history, history_epoch) =
-                    client.fetch_envelopes_before_uid(&fetched_folder.path, oldest_uid)?;
+                let older = client.list_messages(
+                    &fetched_folder.path,
+                    ListRequest::range(ListRange::Before(oldest_uid)),
+                )?;
+                let (history, history_epoch) = (older.messages, older.epoch);
                 if history_epoch != server_uid_validity {
                     safe_logout(client);
                     return Err(MailFfiError::Internal(
@@ -624,9 +1021,12 @@ where
                 envelopes.extend(history);
             }
         }
-        let flag_snapshot = if !reset_required && fetched_folder.uid_validity != 0 {
+        let flag_snapshot = if !reset_required
+            && fetched_folder.uid_validity != 0
+            && client.capabilities().flags
+        {
             Some(reconciliation::fetch(
-                &mut client,
+                client.as_mut(),
                 &fetched_folder,
                 server_uid_validity,
                 flag_selection,
@@ -642,25 +1042,48 @@ where
             reconciliation,
             reconciliation_exists,
             flag_snapshot: flag_snapshot.transpose()?,
+            cursor: None,
         })
     })
     .await?;
 
+    Ok(FetchedFolder {
+        result: fetched,
+        account_id,
+        backfill_wake,
+        _permit: folder_permit,
+    })
+}
+
+async fn store_folder(
+    ctx: Arc<AppCtx>,
+    fetched: FetchedFolder,
+) -> Result<(FolderSyncTarget, usize, Vec<NewMailArrival>)> {
+    let FetchedFolder {
+        result: fetched,
+        account_id,
+        backfill_wake,
+        _permit,
+    } = fetched;
     let result_folder = fetched.folder.clone();
     let (inserted, arrivals) = spawn_blocking_result("message batch write", move || {
         let mut conn = ctx
             .pool
             .get()
             .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        sync_envelopes_with_snapshots(
+        sync_envelopes_with_cursor(
             &mut conn,
             &account_id,
             &fetched.folder,
             &fetched.envelopes,
             fetched.server_uid_validity,
-            Some(&fetched.reconciliation),
+            fetched
+                .cursor
+                .is_none()
+                .then_some(fetched.reconciliation.as_slice()),
             fetched.flag_snapshot.as_ref(),
             Some(fetched.reconciliation_exists),
+            fetched.cursor.as_ref(),
         )
     })
     .await?;
@@ -672,14 +1095,17 @@ where
     Ok((result_folder, inserted, arrivals))
 }
 
+/// One message a pass stored that is worth announcing: unread Inbox mail that the rules and the
+/// Gatekeeper let through, outside a baseline rebuild.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NewMailArrival {
-    email_id: String,
-    message_id: String,
-    sender: String,
-    subject: String,
-    cursor: u64,
-    epoch: u64,
+pub struct NewMailArrival {
+    pub email_id: String,
+    /// The `Message-ID` header, or `email_id` when the message has none.
+    pub message_id: String,
+    pub sender: String,
+    pub subject: String,
+    pub cursor: u64,
+    pub epoch: u64,
 }
 
 #[cfg(test)]
@@ -723,6 +1149,7 @@ fn sync_envelopes_with_reconciliation(
     )
 }
 
+#[cfg(test)]
 fn sync_envelopes_with_snapshots(
     conn: &mut rusqlite::Connection,
     account_id: &str,
@@ -732,6 +1159,32 @@ fn sync_envelopes_with_snapshots(
     reconciliation: Option<&[ImapEnvelope]>,
     flag_snapshot: Option<&reconciliation::Snapshot>,
     mailbox_exists: Option<u32>,
+) -> Result<(usize, Vec<NewMailArrival>)> {
+    sync_envelopes_with_cursor(
+        conn,
+        account_id,
+        folder,
+        envelopes,
+        server_uid_validity,
+        reconciliation,
+        flag_snapshot,
+        mailbox_exists,
+        None,
+    )
+}
+
+/// Writes one folder snapshot, its removals and its cursor in one transaction.
+#[allow(clippy::too_many_arguments)]
+fn sync_envelopes_with_cursor(
+    conn: &mut rusqlite::Connection,
+    account_id: &str,
+    folder: &FolderSyncTarget,
+    envelopes: &[ImapEnvelope],
+    server_uid_validity: u32,
+    reconciliation: Option<&[ImapEnvelope]>,
+    flag_snapshot: Option<&reconciliation::Snapshot>,
+    mailbox_exists: Option<u32>,
+    cursor: Option<&CursorUpdate>,
 ) -> Result<(usize, Vec<NewMailArrival>)> {
     let rebuilding_baseline = folder.uid_validity == 0
         || (server_uid_validity != 0 && server_uid_validity != folder.uid_validity);
@@ -757,7 +1210,23 @@ fn sync_envelopes_with_snapshots(
     // Both pages describe the same pre-rule server state. Merge their identities
     // before applying rules so no later pass can undo a rule or resurrect a row.
     let mut merged = envelopes.to_vec();
-    let mut seen: std::collections::HashSet<_> = envelopes.iter().map(|env| env.uid).collect();
+    if let Some(cursor) = cursor {
+        if folder.uid_validity != 0
+            && server_uid_validity != 0
+            && server_uid_validity != folder.uid_validity
+        {
+            store::reset_folder(&transaction, &folder.id)?;
+        }
+        store::save_cursor(
+            &transaction,
+            &folder.id,
+            cursor.from.as_deref(),
+            cursor.to.as_deref(),
+        )?;
+        store::remove_messages(&transaction, &folder.id, &cursor.removed)?;
+        store::assign_uids(&transaction, &folder.id, &mut merged)?;
+    }
+    let mut seen: std::collections::HashSet<_> = merged.iter().map(|env| env.uid).collect();
     if let Some(snapshot) = reconciliation {
         merged.extend(snapshot.iter().filter(|env| seen.insert(env.uid)).cloned());
     }
@@ -971,8 +1440,9 @@ fn insert_envelopes_with_arrivals_inner(
             "INSERT OR IGNORE INTO emails
              (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
               from_address, from_name, to_addresses, cc_addresses, date, snippet,
-              is_read, is_starred, is_draft, has_attachments, raw_size, created_at, smart_category)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19)",
+              is_read, is_starred, is_draft, has_attachments, raw_size, created_at, smart_category,
+              remote_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20)",
             params![
                 email_id,
                 account_id,
@@ -997,6 +1467,7 @@ fn insert_envelopes_with_arrivals_inner(
                 env.size as i64,
                 now,
                 smart_category,
+                env.remote_id,
             ],
         )?;
         if inserted_rows == 0 {
@@ -1046,7 +1517,14 @@ fn insert_envelopes_with_arrivals_inner(
 
         if is_new_incoming {
             // Explicit user mail rules always evaluate before Gatekeeper screening.
-            crate::ffi::organize_api::evaluate_rules_for_email_in_tx(conn, account_id, &email_id)?;
+            let rule_trashed = crate::ffi::organize_api::evaluate_rules_for_email_in_tx(
+                conn, account_id, &email_id,
+            )?;
+            // A delete rule's mail is never announced, including a copy that
+            // another device already moved to Trash.
+            if rule_trashed {
+                continue;
+            }
             let email_status: Option<(bool, String)> = conn
                 .query_row(
                     "SELECT is_read, folder_id FROM emails WHERE id = ?1",
@@ -1171,11 +1649,14 @@ async fn idle_wait_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<bool> {
         // for minutes: read what is needed, then release it before waiting.
         let mut resolved =
             resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, &account_id)?;
+        if !resolved.account.protocol.capabilities().watch {
+            return Ok(false);
+        }
         let folders = ctx.with_db(|conn| sync_targets(conn, &account_id))?;
         for folder in folders {
             let mut client =
-                connect_imap_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
-            let changed = client.idle_wait(&folder.path, IDLE_TIMEOUT)?;
+                connect_mailbox_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
+            let changed = client.wait_for_changes(&folder.path, IDLE_TIMEOUT)?;
             safe_logout(client);
             if changed {
                 return Ok(true);
@@ -1204,6 +1685,10 @@ mod rule_tests;
 mod backfill_wake_tests;
 
 #[cfg(test)]
+#[path = "sync_cursor_tests.rs"]
+mod cursor_tests;
+
+#[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
@@ -1223,6 +1708,7 @@ mod tests {
         let envelopes: Vec<ImapEnvelope> = (1..=40_000)
             .map(|uid| ImapEnvelope {
                 uid,
+                remote_id: None,
                 message_id: format!("<{uid}@example.com>"),
                 in_reply_to: None,
                 subject: "test".to_string(),
@@ -1266,6 +1752,7 @@ mod tests {
         .unwrap();
         let envelopes = vec![ImapEnvelope {
             uid: 10,
+            remote_id: None,
             message_id: "<same@example.com>".to_string(),
             in_reply_to: None,
             subject: "Subject".to_string(),
@@ -1365,6 +1852,7 @@ mod tests {
         };
         let envelopes = vec![ImapEnvelope {
             uid: 1,
+            remote_id: None,
             message_id: "".to_string(),
             in_reply_to: None,
             subject: "Fresh after reset".to_string(),
@@ -1428,6 +1916,7 @@ mod tests {
         let envelopes = vec![
             ImapEnvelope {
                 uid: 10,
+                remote_id: None,
                 message_id: "<dup@example.com>".to_string(),
                 in_reply_to: None,
                 subject: "First dup".to_string(),
@@ -1443,6 +1932,7 @@ mod tests {
             },
             ImapEnvelope {
                 uid: 11,
+                remote_id: None,
                 message_id: "<dup@example.com>".to_string(),
                 in_reply_to: None,
                 subject: "Second dup".to_string(),
@@ -1458,6 +1948,7 @@ mod tests {
             },
             ImapEnvelope {
                 uid: 12,
+                remote_id: None,
                 message_id: "".to_string(),
                 in_reply_to: None,
                 subject: "Empty id".to_string(),
@@ -1518,6 +2009,7 @@ mod tests {
         };
         let envelopes = vec![ImapEnvelope {
             uid: 10,
+            remote_id: None,
             message_id: "<with-att@example.com>".to_string(),
             in_reply_to: None,
             subject: "Attachment".to_string(),
@@ -1553,6 +2045,40 @@ mod tests {
     }
 
     #[test]
+    fn muted_threads_do_not_arrive() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ferryx_mail_core::db::migrations::run_migrations(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, display_name, auth_type, imap_host, smtp_host, username)
+             VALUES ('acc1', 'a@example.com', 'A', 'password', 'imap.example.com', 'smtp.example.com', 'a@example.com');
+             INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('inbox', 'acc1', 'Inbox', 'INBOX', 'inbox');
+             INSERT INTO emails (id, account_id, folder_id, uid, message_id, in_reply_to, subject, from_address, date)
+             VALUES ('e1', 'acc1', 'inbox', 1, '<root@x>', NULL, 's', 'b@x', '2026-01-01 00:00:00'),
+                    ('e2', 'acc1', 'inbox', 2, '<reply@x>', '<root@x>', 's', 'b@x', '2026-01-02 00:00:00'),
+                    ('e3', 'acc1', 'inbox', 3, '<other@x>', NULL, 't', 'c@x', '2026-01-03 00:00:00');
+             INSERT INTO muted_threads (id, account_id, thread_id) VALUES ('m', 'acc1', '<root@x>');",
+        )
+        .unwrap();
+        let arrival = |id: &str, message_id: &str| NewMailArrival {
+            email_id: id.to_string(),
+            message_id: message_id.to_string(),
+            sender: "b".to_string(),
+            subject: "s".to_string(),
+            cursor: 1,
+            epoch: 1,
+        };
+
+        let audible = without_muted(
+            &conn,
+            "acc1",
+            vec![arrival("e2", "<reply@x>"), arrival("e3", "<other@x>")],
+        );
+
+        assert_eq!(audible, vec![arrival("e3", "<other@x>")]);
+    }
+
+    #[test]
     fn new_inbox_insertions_emit_arrival_events() {
         assert!(should_emit_new_mail("inbox", 1));
         assert!(!should_emit_new_mail("inbox", 0));
@@ -1584,6 +2110,7 @@ mod tests {
         };
         let envelope = ImapEnvelope {
             uid: 7,
+            remote_id: None,
             message_id: "<epoch@example.com>".to_string(),
             in_reply_to: None,
             subject: "Epoch".to_string(),
@@ -1735,6 +2262,7 @@ mod tests {
     fn test_envelope(uid: u32, subject: &str) -> ImapEnvelope {
         ImapEnvelope {
             uid,
+            remote_id: None,
             message_id: format!("<message-{uid}@example.com>"),
             in_reply_to: None,
             subject: subject.to_string(),
@@ -1844,6 +2372,7 @@ mod tests {
         };
         let envelope = |subject: &str| ImapEnvelope {
             uid: 10,
+            remote_id: None,
             message_id: "<same@example.com>".to_string(),
             in_reply_to: None,
             subject: subject.to_string(),

@@ -139,6 +139,7 @@ IPA=$(find src-tauri/gen/apple -name "*.ipa" -newermt "-40 minutes" | head -1)
 echo "ipa=$IPA"
 ls -la "$IPA" || true
 if [ -n "$IPA" ]; then
+  bun scripts/check-release-secrets.mjs "$IPA"
   rm -rf /tmp/x && mkdir -p /tmp/x
   unzip -q "$IPA" -d /tmp/x
   APP=$(find /tmp/x/Payload -maxdepth 1 -name "*.app" | head -1)

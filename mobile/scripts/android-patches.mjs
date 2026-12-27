@@ -45,6 +45,46 @@ export const TRANSCRIPT_EXPORT_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile
     public static *;
 }
 `;
+// Mail store keys (android-templates/MailKeystoreBridge.kt); src-tauri/src/mail/keystore/android.rs
+// calls it over JNI. Its data directory is no-backup storage, which is what keeps the mail database
+// out of Android backup and device transfer.
+export const MAIL_KEYSTORE_BRIDGE_TEMPLATE = "android-templates/MailKeystoreBridge.kt";
+export const MAIL_KEYSTORE_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/MailKeystoreBridge.kt";
+export const MAIL_KEYSTORE_BRIDGE_PROGUARD = "app/proguard-mail-keystore-bridge.pro";
+export const MAIL_KEYSTORE_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.MailKeystoreBridge {
+    public static *;
+}
+`;
+// Mail attachment handoff (android-templates/MailAttachmentBridge.kt);
+// src-tauri/src/mail/attachments.rs calls it over JNI.
+export const MAIL_ATTACHMENT_BRIDGE_TEMPLATE = "android-templates/MailAttachmentBridge.kt";
+export const MAIL_ATTACHMENT_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/MailAttachmentBridge.kt";
+export const MAIL_ATTACHMENT_BRIDGE_PROGUARD = "app/proguard-mail-attachment-bridge.pro";
+export const MAIL_ATTACHMENT_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.MailAttachmentBridge {
+    public static *;
+}
+`;
+// Mail sign-in (android-templates/MailAuthBridge.kt); src-tauri/src/mail/oauth_android.rs calls it
+// over JNI. MailAuthRedirectActivity, installed with the extensions, receives the Microsoft redirect.
+export const MAIL_AUTH_BRIDGE_TEMPLATE = "android-templates/MailAuthBridge.kt";
+export const MAIL_AUTH_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/MailAuthBridge.kt";
+export const MAIL_AUTH_BRIDGE_PROGUARD = "app/proguard-mail-auth-bridge.pro";
+export const MAIL_AUTH_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.MailAuthBridge {
+    public static *;
+}
+-if class androidx.credentials.CredentialManager
+-keep class androidx.credentials.playservices.** {
+    *;
+}
+`;
+// MailSyncWork.kt and MailPeriodicWork.kt, with or without Firebase.
+export const WORK_DEPENDENCY = "androidx.work:work-runtime-ktx:2.10.0";
+export const MAIL_AUTH_DEPENDENCIES = [
+  "com.google.android.gms:play-services-auth:22.0.0",
+  "androidx.credentials:credentials:1.5.0",
+  "androidx.credentials:credentials-play-services-auth:1.5.0",
+  "com.google.android.libraries.identity.googleid:googleid:1.1.1",
+];
 // Haptic feedback bridge (preserved from Task 7).
 export const HAPTICS_BRIDGE_TEMPLATE = "android-templates/HapticsBridge.kt";
 export const HAPTICS_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/HapticsBridge.kt";
@@ -53,11 +93,28 @@ export const HAPTICS_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.HapticsBr
     public static *;
 }
 `;
+// The native push entry and permission prompt (android-templates/PushBridge.kt);
+// src-tauri/src/push/android.rs calls it, and the FCM token source, over JNI.
+export const PUSH_BRIDGE_TEMPLATE = "android-templates/PushBridge.kt";
+export const PUSH_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/PushBridge.kt";
+export const PUSH_BRIDGE_PROGUARD = "app/proguard-push-bridge.pro";
+export const PUSH_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.PushBridge {
+    *;
+}
+-keep class com.ferryx.mobile.FcmTokenSource {
+    public static *;
+}
+`;
 // Native Android extensions (FCM E2EE push, inbound Share, Android 16 Live Updates).
 export const ANDROID_EXTENSION_FILES = [
   { template: "android-templates/PushPayloadDecoder.kt", target: "app/src/main/java/com/ferryx/mobile/PushPayloadDecoder.kt" },
+  { template: "android-templates/PushRouting.kt", target: "app/src/main/java/com/ferryx/mobile/PushRouting.kt" },
+  { template: "android-templates/MailPolicy.kt", target: "app/src/main/java/com/ferryx/mobile/MailPolicy.kt" },
+  { template: "android-templates/MailSyncWork.kt", target: "app/src/main/java/com/ferryx/mobile/MailSyncWork.kt" },
+  { template: "android-templates/MailPeriodicWork.kt", target: "app/src/main/java/com/ferryx/mobile/MailPeriodicWork.kt" },
   { template: "android-templates/ReceivedShareStore.kt", target: "app/src/main/java/com/ferryx/mobile/ReceivedShareStore.kt" },
   { template: "android-templates/ShareReceiveActivity.kt", target: "app/src/main/java/com/ferryx/mobile/ShareReceiveActivity.kt" },
+  { template: "android-templates/MailAuthRedirectActivity.kt", target: "app/src/main/java/com/ferryx/mobile/MailAuthRedirectActivity.kt" },
   { template: "android-templates/LiveUpdateManager.kt", target: "app/src/main/java/com/ferryx/mobile/LiveUpdateManager.kt" },
 ];
 // Firebase config the app/build.gradle.kts guard reads. The FCM service compiles only against the
@@ -71,6 +128,7 @@ export const FCM_EXTENSION_FILE = {
 export const GOOGLE_SERVICES_CLASSPATH = "com.google.gms:google-services:4.4.4";
 export const FIREBASE_MESSAGING_DEPENDENCY = "com.google.firebase:firebase-messaging:24.1.0";
 export const POST_PROMOTED_NOTIFICATIONS_PERMISSION = "android.permission.POST_PROMOTED_NOTIFICATIONS";
+export const POST_NOTIFICATIONS_PERMISSION = "android.permission.POST_NOTIFICATIONS";
 // Release builds allow cleartext only to the loopback preview listener; debug builds keep the
 // cleartext dev server (`tauri android dev`) reachable.
 export const NETWORK_SECURITY_TEMPLATE = "android-templates/network_security_config.xml";
@@ -133,6 +191,66 @@ const SIGNING_CONFIG = `    signingConfigs {
     }
 `;
 
+// rustls-platform-verifier's Kotlin component (mail TLS). Setup from the crate's README: its Maven
+// archive, with the version read from the Cargo.lock entry of rustls-platform-verifier-android.
+export const RUSTLS_VERIFIER_PROGUARD = "app/proguard-rustls-platform-verifier.pro";
+export const RUSTLS_VERIFIER_KEEP_RULE = `-keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }
+`;
+const RUSTLS_VERIFIER_GRADLE = `
+// rustls-platform-verifier (Ferryx mail TLS): Kotlin component matching the Rust crate.
+repositories {
+    maven {
+        url = uri("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
+        content { includeGroup("org.rustls") }
+    }
+}
+
+abstract class RustlsVersion : ValueSource<String, RustlsVersion.Params> {
+    interface Params : ValueSourceParameters {
+        val lockFile: RegularFileProperty
+    }
+
+    override fun obtain(): String {
+        val lines = parameters.lockFile.get().asFile.readLines()
+        val name = lines.indexOfFirst { it.trim() == "name = \\"rustls-platform-verifier-android\\"" }
+        val version = if (name < 0) null else lines.drop(name + 1)
+            .firstOrNull { it.startsWith("version = ") }
+            ?.substringAfter('"')?.substringBefore('"')
+        return version ?: error("rustls-platform-verifier-android not found in Cargo.lock")
+    }
+}
+
+val rustlsPlatformVerifierVersion = providers.of(RustlsVersion::class.java) {
+    parameters.lockFile.set(layout.projectDirectory.file("../../../Cargo.lock"))
+}
+
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        if (requested.group == "org.rustls" && requested.name == "rustls-platform-verifier") {
+            useVersion(rustlsPlatformVerifierVersion.get())
+        }
+    }
+}
+
+dependencies {
+    add("implementation", "org.rustls:rustls-platform-verifier")
+}
+`;
+
+/** app/build.gradle.kts: add the certificate verifier's Kotlin component. Idempotent. */
+export function patchAppGradleRustlsVerifier(source) {
+  if (source.includes("org.rustls:rustls-platform-verifier")) return source;
+  return source.replace(/\s*$/, "\n") + RUSTLS_VERIFIER_GRADLE;
+}
+
+/** R8 cannot see the JNI calls into the verifier, so release minification must keep it. */
+export function installRustlsVerifierKeepRule(genRoot) {
+  const target = path.join(genRoot, RUSTLS_VERIFIER_PROGUARD);
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, RUSTLS_VERIFIER_KEEP_RULE);
+  return target;
+}
+
 /** app/build.gradle.kts: SDK 36, NDK r28, env versionCode, keystore-backed release signing. */
 export function patchAppGradle(source) {
   let s = replaceRequired(source, /compileSdk = \d+/, `compileSdk = ${ANDROID_SDK}`, "compileSdk");
@@ -150,7 +268,7 @@ export function patchAppGradle(source) {
     `getByName("release") {\n            signingConfigs.findByName("release")?.let { signingConfig = it }\n`,
     "release buildType",
   );
-  s = replaceRequired(s, /\ndependencies \{\n/, `\ndependencies {\n    implementation("${BIOMETRIC_DEPENDENCY}")\n`, "dependencies block");
+  s = replaceRequired(s, /\ndependencies \{\n/, `\ndependencies {\n    implementation("${BIOMETRIC_DEPENDENCY}")\n    implementation("${WORK_DEPENDENCY}")\n${MAIL_AUTH_DEPENDENCIES.map(dependency => `    implementation("${dependency}")\n`).join("")}`, "dependencies block");
   // Older templates used the AGP 9 DSL; keep the plain flag for AGP 8.
   return s.replace(/optimization\s*\{\s*enable = true\s*\}/, "isMinifyEnabled = true");
 }
@@ -193,8 +311,12 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     // The biometric secret store shows its BiometricPrompt over this activity.
     BiometricSecretBridge.attach(this)
+    // The notification permission prompt must be registered before the activity starts.
+    PushBridge.attach(this)
     // The transcript export's save dialog must be registered before the activity starts.
     TranscriptExportBridge.attach(this)
+    // Google's consent screen returns through a result launcher of this activity.
+    MailAuthBridge.attach(this)
     // A notification tapped while the app was not running arrives as the launch intent.
     NotificationTapBridge.handleIntent(intent)
     val content = findViewById<android.view.View>(android.R.id.content)
@@ -299,6 +421,48 @@ export function installTranscriptExportBridge(mobileRoot, genRoot) {
 }
 
 /**
+ * Copies the committed MailKeystoreBridge.kt beside MainActivity and writes its R8 keep rule.
+ * Throws when the template no longer puts the mail data directory in no-backup storage or lost a
+ * method src-tauri/src/mail/keystore/android.rs calls over JNI.
+ */
+export function installMailKeystoreBridge(mobileRoot, genRoot) {
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "MailKeystoreBridge",
+    template: MAIL_KEYSTORE_BRIDGE_TEMPLATE,
+    target: MAIL_KEYSTORE_BRIDGE_TARGET,
+    proguard: MAIL_KEYSTORE_BRIDGE_PROGUARD,
+    keepRule: MAIL_KEYSTORE_BRIDGE_KEEP_RULE,
+    anchors: [
+      /\bobject MailKeystoreBridge\b/,
+      /@JvmStatic\s+fun dataDir\(context: Context\): String = context\.noBackupFilesDir\.absolutePath/,
+      /@JvmStatic\s+fun load\(context: Context, name: String\): ByteArray\?/,
+      /@JvmStatic\s+fun store\(context: Context, name: String, value: ByteArray\)/,
+      /@JvmStatic\s+fun delete\(context: Context, name: String\)/,
+    ],
+  });
+}
+
+/**
+ * Copies the committed MailAttachmentBridge.kt beside MainActivity and writes its R8 keep rule.
+ * Throws when the template lost a method src-tauri/src/mail/attachments.rs calls over JNI.
+ */
+export function installMailAttachmentBridge(mobileRoot, genRoot) {
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "MailAttachmentBridge",
+    template: MAIL_ATTACHMENT_BRIDGE_TEMPLATE,
+    target: MAIL_ATTACHMENT_BRIDGE_TARGET,
+    proguard: MAIL_ATTACHMENT_BRIDGE_PROGUARD,
+    keepRule: MAIL_ATTACHMENT_BRIDGE_KEEP_RULE,
+    anchors: [
+      /\bobject MailAttachmentBridge\b/,
+      ...["open", "share", "save"].map(
+        method => new RegExp(`@JvmStatic\\s+fun ${method}\\(context: Context, path: String, name: String\\): Boolean`),
+      ),
+    ],
+  });
+}
+
+/**
  * Writes the release network policy (cleartext only to 127.0.0.1) and a debug override that keeps
  * the cleartext dev server reachable. Throws when the template stops being loopback-only.
  */
@@ -306,7 +470,7 @@ export function installNetworkSecurityConfig(mobileRoot, genRoot) {
   const source = readFileSync(path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE), "utf8");
   const domains = [...source.matchAll(/<domain(?:\s[^>]*)?>([^<]*)<\/domain>/g)].map(match => match[1].trim());
   if (
-    !/<base-config cleartextTrafficPermitted="false"\s*\/>/.test(source)
+    !/<base-config cleartextTrafficPermitted="false">\s*<trust-anchors>\s*<certificates src="system"\s*\/>\s*<certificates src="user"\s*\/>\s*<\/trust-anchors>\s*<\/base-config>/.test(source)
     || domains.length !== 1
     || domains[0] !== "127.0.0.1"
   ) {
@@ -365,6 +529,14 @@ export function patchManifestExtensions(source, { fcm }) {
       "AndroidManifest root element for POST_PROMOTED_NOTIFICATIONS",
     );
   }
+  if (!s.includes(`"${POST_NOTIFICATIONS_PERMISSION}"`)) {
+    s = replaceRequired(
+      s,
+      /<manifest\b[^>]*>/,
+      match => `${match}\n    <uses-permission android:name="${POST_NOTIFICATIONS_PERMISSION}"/>`,
+      "AndroidManifest root element for POST_NOTIFICATIONS",
+    );
+  }
   if (fcm && !s.includes('android:name="firebase_messaging_auto_init_enabled"')) {
     const meta = [
       "        <meta-data",
@@ -385,6 +557,21 @@ export function patchManifestExtensions(source, { fcm }) {
     ].join("\n");
     s = replaceRequired(s, /<\/application>/, `${service}\n    </application>`, "AndroidManifest application close for FerryxMessagingService");
   }
+  if (!s.includes('android:name=".MailAuthRedirectActivity"')) {
+    const redirect = [
+      "        <activity",
+      '            android:name=".MailAuthRedirectActivity"',
+      '            android:exported="true">',
+      "            <intent-filter>",
+      '                <action android:name="android.intent.action.VIEW"/>',
+      '                <category android:name="android.intent.category.DEFAULT"/>',
+      '                <category android:name="android.intent.category.BROWSABLE"/>',
+      '                <data android:scheme="msauth" android:host="com.ferryx.mobile"/>',
+      "            </intent-filter>",
+      "        </activity>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/application>/, `${redirect}\n    </application>`, "AndroidManifest application close for MailAuthRedirectActivity");
+  }
   if (!s.includes('android:name=".ShareReceiveActivity"')) {
     const activity = [
       "        <activity",
@@ -401,12 +588,66 @@ export function patchManifestExtensions(source, { fcm }) {
       '                <action android:name="android.intent.action.SEND_MULTIPLE"/>',
       '                <category android:name="android.intent.category.DEFAULT"/>',
       '                <data android:mimeType="image/*"/>',
+      '                <data android:mimeType="application/*"/>',
+      "            </intent-filter>",
+      "            <intent-filter>",
+      '                <action android:name="android.intent.action.VIEW"/>',
+      '                <category android:name="android.intent.category.DEFAULT"/>',
+      '                <category android:name="android.intent.category.BROWSABLE"/>',
+      '                <data android:scheme="mailto"/>',
+      "            </intent-filter>",
+      "            <intent-filter>",
+      '                <action android:name="android.intent.action.SENDTO"/>',
+      '                <category android:name="android.intent.category.DEFAULT"/>',
+      '                <data android:scheme="mailto"/>',
       "            </intent-filter>",
       "        </activity>",
     ].join("\n");
     s = replaceRequired(s, /<\/application>/, `${activity}\n    </application>`, "AndroidManifest application close for ShareReceiveActivity");
   }
   return s;
+}
+
+/**
+ * Copies PushBridge.kt beside MainActivity and writes the R8 keep rule of the classes Rust loads.
+ * Throws when the template lost a method either side of the JNI boundary calls.
+ */
+export function installPushBridge(mobileRoot, genRoot) {
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "PushBridge",
+    template: PUSH_BRIDGE_TEMPLATE,
+    target: PUSH_BRIDGE_TARGET,
+    proguard: PUSH_BRIDGE_PROGUARD,
+    keepRule: PUSH_BRIDGE_KEEP_RULE,
+    anchors: [
+      /\bobject PushBridge\b/,
+      /System\.loadLibrary\("ferryx_mobile_lib"\)/,
+      /\bfun attach\(activity: ComponentActivity\)/,
+      /@JvmStatic\s+fun requestPermission\(context: Context\): Boolean/,
+      /external fun nativeOnSignal\(context: Context, data: String\): Int/,
+      /external fun nativeOnDeletedMessages\(context: Context\): Int/,
+      /external fun nativeOnToken\(context: Context, token: String\)/,
+      /external fun nativeOnPeriodic\(context: Context\): Int/,
+    ],
+  });
+}
+
+/** Copies MailAuthBridge.kt beside MainActivity and writes its R8 keep rules. */
+export function installMailAuthBridge(mobileRoot, genRoot) {
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "MailAuthBridge",
+    template: MAIL_AUTH_BRIDGE_TEMPLATE,
+    target: MAIL_AUTH_BRIDGE_TARGET,
+    proguard: MAIL_AUTH_BRIDGE_PROGUARD,
+    keepRule: MAIL_AUTH_BRIDGE_KEEP_RULE,
+    anchors: [
+      /\bobject MailAuthBridge\b/,
+      /@JvmStatic\s+fun attach\(activity: ComponentActivity\)/,
+      ...["googleToken", "googleIdToken", "openBrowser"].map(
+        method => new RegExp(`@JvmStatic\\s+fun ${method}\\(context: Context,`),
+      ),
+    ],
+  });
 }
 
 /** Copies HapticsBridge.kt (preserved from Task 7) alongside MainActivity with R8 keep rules. */
@@ -422,6 +663,16 @@ export function installHapticsBridge(mobileRoot, genRoot) {
 }
 
 /** Copies Android extension Kotlin templates (Share, Live Updates and, with `fcm`, FCM) into the generated project. */
+export const MAIL_WORK_PROGUARD = "app/proguard-mail-work.pro";
+// src-tauri/src/mail/delivery.rs calls these by name.
+export const MAIL_WORK_KEEP_RULE = `-keep class com.ferryx.mobile.MailPeriodicWork {
+    public static *;
+}
+`;
+
+// Names shown by MailSyncWork.kt and MailNoticeBridge.kt, English by default and Korean.
+export const MAIL_STRING_DIRS = ["values", "values-ko"];
+
 export function installAndroidExtensions(mobileRoot, genRoot, { fcm }) {
   const installed = [];
   for (const entry of fcm ? [...ANDROID_EXTENSION_FILES, FCM_EXTENSION_FILE] : ANDROID_EXTENSION_FILES) {
@@ -434,6 +685,15 @@ export function installAndroidExtensions(mobileRoot, genRoot, { fcm }) {
     writeFileSync(targetPath, source);
     installed.push(targetPath);
   }
+  for (const directory of MAIL_STRING_DIRS) {
+    const target = path.join(genRoot, "app/src/main/res", directory, "mail_strings.xml");
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, readFileSync(path.join(mobileRoot, "android-templates/res", directory, "mail_strings.xml"), "utf8"));
+    installed.push(target);
+  }
+  const rules = path.join(genRoot, MAIL_WORK_PROGUARD);
+  mkdirSync(path.dirname(rules), { recursive: true });
+  writeFileSync(rules, MAIL_WORK_KEEP_RULE);
   return installed;
 }
 
