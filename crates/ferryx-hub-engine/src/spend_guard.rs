@@ -595,7 +595,15 @@ pub fn is_quota_exhausted(value: &serde_json::Value) -> bool {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     let lower = text.to_ascii_lowercase();
-    lower.contains("quota") || lower.contains("usage limit") || lower.contains("429")
+    [
+        "quota",
+        "usage limit",
+        "429",
+        "credit balance",
+        "resource_exhausted",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
 }
 
 /// Marks a lane's quota block idempotently. The first call counts one notice for the lane; later
@@ -2074,11 +2082,14 @@ mod tests {
             (Some(goal.as_str()), "429 quota exceeded", true),
             (None, "no answer", false),
             (None, "429 quota exceeded", true),
+            (None, "Credit balance is too low", true),
+            (None, "RESOURCE_EXHAUSTED: try again later", true),
         ] {
             let met = observe_failure(&pool, "h", goal, message).await.unwrap();
             assert_eq!(met, limit, "{goal:?} {message}");
             let fenced = !guard_request(&pool, &harness_session("h")).await.allow();
             assert_eq!(fenced, limit && goal.is_none(), "{goal:?} {message}");
+            resume(&pool).await.unwrap();
         }
     }
 
