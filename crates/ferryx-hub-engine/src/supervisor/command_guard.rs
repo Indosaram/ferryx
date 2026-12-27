@@ -9,6 +9,13 @@
 //! of a run. A run with no goal has nobody to wait for, so what is left is refused. A harness
 //! that asked its own permission for the same command makes the owner answer twice.
 //!
+//! A run of a goal that works in its own worktree is also refused, without asking, a command
+//! that writes the target branch of that repository ([`branch_write`]): `commit`, `cherry-pick`,
+//! `revert`, `am` and a moving `reset` while `HEAD` of the folder it acts on is the target
+//! branch, and `update-ref`, `branch -f/-M/-C`, `checkout -B` and `switch -C` naming it. The
+//! shim of a goal's run, known by its token ([`GOAL_TOKEN_PREFIX`]), asks the hub about these
+//! unless a `lane/` branch is checked out where a commit would go; other runs do not ask.
+//!
 //! For a run that belongs to a goal, merges into the target branch (`gh pr merge`, pushes to the
 //! target branch, and `git merge`/`git pull`/`git rebase` when `HEAD` is the target branch,
 //! wherever the folder is) are always refused without asking, because Ferryx delivers the change
@@ -21,12 +28,14 @@
 //! - a harness that takes no environment from the hub (a relay or a terminal agent), which runs
 //!   unguarded and is reported by `hub status`;
 //! - another program or spelling with the same effect (`find -delete`, a git alias, a `gh api`
-//!   call other than a merge or a write to a branch ref, or `git update-ref` / `git checkout` +
-//!   `git reset` on the target branch);
+//!   call other than a merge or a write to a branch ref);
+//! - a commit to the target branch made with `GIT_DIR` set instead of `--git-dir`, through
+//!   `git commit-tree`, `git fetch <src>:<target>`, `git symbolic-ref` or `git stash`
+//!   plumbing, or by a run whose goal works in no worktree of its own;
 //! - every command on Windows, where no guard is installed.
 //!
 //! A process that kept an ended run's token (a shared agent server, or a hub restart) is
-//! refused its governed commands.
+//! refused its governed commands, and a goal's run also the commits its shim asks about.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -59,6 +68,132 @@ const OWNER_WAIT: Duration = Duration::from_secs(10 * 60);
 const SHOWN_CHARS: usize = 2_000;
 const FERRYX_DELIVERS_REASON: &str =
     "Ferryx delivers the change itself after review; do not merge into the target branch";
+
+/// Which branch a git command writes to.
+#[derive(Debug, PartialEq, Eq)]
+enum BranchWrite {
+    /// The one checked out in the folder the command acts on.
+    Head,
+    Named(String),
+    /// Refs the arguments do not name.
+    Unlisted,
+}
+
+/// The commit or branch move `program` run with `argv` makes; merges and pushes are ruled apart.
+fn branch_write(program: &str, argv: &[String]) -> Option<BranchWrite> {
+    if program != "git" {
+        return None;
+    }
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let at = autonomy_rules::git_subcommand(&words)?;
+    let rest = &words[at + 1..];
+    let has = |flags: &[&str]| rest.iter().any(|arg| flags.contains(arg));
+    let names: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let named = |name: &str| {
+        let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+        BranchWrite::Named(name.to_owned())
+    };
+    // The value of `-B <name>` or `-B<name>`.
+    let value = |flags: &[&str]| {
+        rest.iter().enumerate().find_map(|(index, arg)| {
+            flags.iter().find_map(|flag| match arg.strip_prefix(flag)? {
+                "" => rest.get(index + 1).copied(),
+                joined => Some(joined.trim_start_matches('=')),
+            })
+        })
+    };
+    match words[at] {
+        "commit" => (!has(&["--dry-run"])).then_some(BranchWrite::Head),
+        "cherry-pick" | "revert" | "am" => {
+            (!has(&["--abort", "--quit", "--show-current-patch"])).then_some(BranchWrite::Head)
+        }
+        "reset" => {
+            let paths = rest
+                .iter()
+                .position(|arg| *arg == "--")
+                .is_some_and(|dashes| dashes + 1 < rest.len());
+            let stays = names.first().is_none_or(|first| *first == "HEAD");
+            (has(&["--hard", "--merge", "--keep"]) || !(paths || stays))
+                .then_some(BranchWrite::Head)
+        }
+        "update-ref" if has(&["--stdin"]) => Some(BranchWrite::Unlisted),
+        "update-ref" => {
+            let mut args = rest.iter();
+            while let Some(&arg) = args.next() {
+                if arg == "-m" {
+                    args.next();
+                } else if arg == "HEAD" {
+                    return Some(BranchWrite::Head);
+                } else if !arg.starts_with('-') {
+                    return Some(named(arg));
+                }
+            }
+            None
+        }
+        "branch" if has(&["-f", "--force"]) => names.first().map(|name| named(name)),
+        "branch" if has(&["-M", "-C"]) => names.last().map(|name| named(name)),
+        "checkout" => value(&["-B"]).map(named),
+        "switch" => value(&["-C", "--force-create"]).map(named),
+        _ => None,
+    }
+}
+
+/// The repository's common folder as seen from `cwd`; `None` outside a repository, where git
+/// itself writes nothing.
+async fn common_dir(cwd: &str, scope: &[String]) -> Result<Option<PathBuf>> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let output = git_in(cwd, scope, &args).await?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    Ok(path.canonicalize().ok())
+}
+
+/// The refusal of a write to the target branch of the repository `goal_id`'s worktree was made
+/// from. A goal without a worktree of its own works in the checkout and keeps committing there.
+async fn target_write_refusal(
+    pool: &SqlitePool,
+    goal_id: &str,
+    cwd: &str,
+    argv: &[String],
+    write: BranchWrite,
+) -> Result<Option<String>> {
+    let lane: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal_id)
+            .fetch_one(pool)
+            .await?;
+    let Some((tree, checkout, false)) = super::delivery_driver::run_tree(pool, &lane).await? else {
+        return Ok(None);
+    };
+    let scope = git_scope_args(argv);
+    let Some(acted) = common_dir(cwd, &scope).await? else {
+        return Ok(None);
+    };
+    // Another repository, such as one a test creates, is the worker's own.
+    if common_dir(&checkout, &[]).await? != Some(acted.clone()) {
+        return Ok(None);
+    }
+    let Some(target) = super::delivery_git::target_branch(&acted).await? else {
+        return Ok(None);
+    };
+    let writes = match write {
+        BranchWrite::Head => head_branch(cwd, &scope).await?.as_deref() == Some(target.as_str()),
+        BranchWrite::Named(name) => name == target,
+        BranchWrite::Unlisted => true,
+    };
+    Ok(writes.then(|| {
+        format!(
+            "Ferryx delivers the change itself after review; do not commit to {target} or move \
+             it. Edit and commit in your own worktree {tree}"
+        )
+    }))
+}
 
 #[cfg_attr(not(unix), allow(dead_code))]
 struct Control {
@@ -120,11 +255,21 @@ impl Drop for RunGuard {
     }
 }
 
-/// Mints the token of run `run_id` of the bot running now.
+/// How the token of a goal's run starts, so its shim knows without the hub to ask about a
+/// [`BranchWrite`]. The hub goes by its own records, so writing it gains nothing.
+#[cfg_attr(not(unix), allow(dead_code))]
+const GOAL_TOKEN_PREFIX: &str = "goal-";
+
+/// Mints the token of run `run_id`, which has no goal, of the bot running now.
 pub fn register(pool: SqlitePool, run_id: &str, cwd: &str) -> RunGuard {
+    mint(pool, run_id, cwd, "")
+}
+
+fn mint(pool: SqlitePool, run_id: &str, cwd: &str, prefix: &str) -> RunGuard {
     // Unguessable, yet the same when a start is retried: fap refuses a repeated start that hands
     // another value.
-    let token = super::sha256_hex(&format!("{}:{run_id}", *SECRET));
+    let digest = super::sha256_hex(&format!("{}:{run_id}", *SECRET));
+    let token = format!("{prefix}{digest}");
     let run = Run {
         pool,
         run_id: run_id.to_owned(),
@@ -162,7 +307,19 @@ pub(super) async fn arm(
         match installed {
             Ok(Ok(_)) => {
                 *lock(&GAP) = None;
-                Some(register(pool.clone(), run_id, cwd))
+                // Unread counts as a goal's run, whose commits are then never unchecked.
+                let goal = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE run_id = ?)",
+                )
+                .bind(run_id)
+                .fetch_one(pool)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "whether a run has a goal was not read");
+                    true
+                });
+                let prefix = if goal { GOAL_TOKEN_PREFIX } else { "" };
+                Some(mint(pool.clone(), run_id, cwd, prefix))
             }
             Ok(Err(error)) => {
                 record_gap(format!("the guard programs were not installed: {error}"));
@@ -278,7 +435,9 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    if autonomy_rules::is_governed(&program, &argv) {
+    let token = std::env::var(GUARD_RUN_ENV).ok();
+    let on_lane = |write: &BranchWrite| on_lane_branch(&real, &argv, write);
+    if asks_hub(token.as_deref(), &program, &argv, on_lane) {
         if let Err(reason) = check(Path::new(&socket), &program, argv) {
             eprintln!("ferryx: {program} was not run: {reason}");
             return BLOCKED_EXIT_CODE;
@@ -290,6 +449,33 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
         .exec();
     eprintln!("ferryx: {} did not start: {error}", real.display());
     BLOCKED_EXIT_CODE
+}
+
+/// Whether the shim holding `token` asks the hub before it runs the command: a governed one
+/// always, a [`BranchWrite`] only for a goal's run and unless `on_lane` says it stays on a lane
+/// branch.
+#[cfg(unix)]
+fn asks_hub(
+    token: Option<&str>,
+    program: &str,
+    argv: &[String],
+    on_lane: impl FnOnce(&BranchWrite) -> bool,
+) -> bool {
+    autonomy_rules::is_governed(program, argv)
+        || (token.is_some_and(|token| token.starts_with(GOAL_TOKEN_PREFIX))
+            && branch_write(program, argv).is_some_and(|write| !on_lane(&write)))
+}
+
+/// Whether `write` goes to a checked-out lane branch, which is never the target: such a commit,
+/// the common case, runs without asking the hub.
+#[cfg(unix)]
+fn on_lane_branch(git: &Path, argv: &[String], write: &BranchWrite) -> bool {
+    *write == BranchWrite::Head
+        && std::process::Command::new(git)
+            .args(git_scope_args(argv))
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .output()
+            .is_ok_and(|head| head.status.success() && head.stdout.starts_with(b"lane/"))
 }
 
 /// Asks the hub about a governed command. Anything but its allow refuses.
@@ -600,7 +786,9 @@ async fn refusal(
     program: &str,
     argv: &[String],
 ) -> Result<Option<String>> {
-    if !autonomy_rules::is_governed(program, argv) {
+    let write = branch_write(program, argv);
+    let governed = autonomy_rules::is_governed(program, argv);
+    if write.is_none() && !governed {
         return Ok(None);
     }
     let goal: Option<(String, String)> = sqlx::query_as(
@@ -611,6 +799,14 @@ async fn refusal(
     .bind(run_id)
     .fetch_optional(pool)
     .await?;
+    if let (Some(write), Some((goal_id, _))) = (write, &goal) {
+        if let Some(reason) = target_write_refusal(pool, goal_id, cwd, argv, write).await? {
+            return Ok(Some(reason));
+        }
+    }
+    if !governed {
+        return Ok(None);
+    }
     if is_local_git_merge(program, argv) {
         if goal.is_none() {
             return Ok(None);
@@ -853,6 +1049,91 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_goals_shim_asks_about_a_commit_off_a_lane_branch() {
+        let commit = ["commit", "-m", "x"].map(str::to_owned);
+        let push = ["push", "origin", "feat/x"].map(str::to_owned);
+        let goal = Some("goal-abc");
+        assert!(asks_hub(goal, "git", &commit, |_| false));
+        assert!(!asks_hub(goal, "git", &commit, |_| true));
+        for token in [Some("abc"), None] {
+            assert!(!asks_hub(token, "git", &commit, |_| false), "{token:?}");
+            assert!(asks_hub(token, "git", &push, |_| false), "{token:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_run_with_its_own_worktree_does_not_commit_on_the_target_branch() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("guard-own-{}", uuid::Uuid::new_v4())));
+        let main_repo = dir.0.join("main");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        git_sync(&main_repo, &["init", "-b", "main"]);
+        git_sync(&main_repo, &["commit", "--allow-empty", "-m", "base"]);
+        let tree = dir.0.join("wt");
+        let (main, wt) = (main_repo.to_str().unwrap(), tree.to_str().unwrap());
+        git_sync(&main_repo, &["worktree", "add", "-b", "lane/own", wt]);
+        let goal_id = uuid::Uuid::new_v4().to_string();
+        insert_goal_run(&pool, &goal_id, "own-run", "own").await;
+        let guard = register(pool.clone(), "own-run", wt);
+        let token = guard.env().1;
+        // Without a worktree of its own the goal works in the checkout.
+        let commit = "git commit -m x";
+        assert_eq!(verdict_in(&token, commit, Some(main)).await.0, "allow");
+
+        sqlx::query(
+            "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, origin_cwd)
+             VALUES('own', ?, 'registered', ?, 'lane/own', ?)",
+        )
+        .bind(wt)
+        .bind(main)
+        .bind(main)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let via = format!("git -C {main} commit -m x");
+        for (command, cwd) in [
+            (commit, main),
+            (via.as_str(), wt),
+            ("git cherry-pick abc", main),
+            ("git reset --hard HEAD", main),
+            ("git update-ref refs/heads/main HEAD", wt),
+            ("git branch -f main HEAD", wt),
+            ("git switch -C main", wt),
+        ] {
+            let (verdict, reason) = verdict_in(&token, command, Some(cwd)).await;
+            assert_eq!(verdict, "deny", "{command}");
+            assert!(reason.unwrap().contains(wt), "{command}");
+        }
+        for (command, cwd) in [
+            (commit, wt),
+            ("git commit --dry-run", main),
+            ("git cherry-pick --abort", main),
+            ("git reset HEAD file", main),
+            ("git reset -- file", main),
+            ("git branch -f other HEAD", wt),
+        ] {
+            let verdict = verdict_in(&token, command, Some(cwd)).await.0;
+            assert_eq!(verdict, "allow", "{command}");
+        }
+
+        let stored = crate::supervisor::admission::worker_instruction(
+            "Do it",
+            &[],
+            "Do it",
+            None,
+            main,
+            "local",
+            &[],
+        );
+        let sent = crate::supervisor::admission::for_send(&pool, "own", &stored)
+            .await
+            .unwrap();
+        assert!(sent.contains(&format!("Work folder: {wt}.")), "{sent}");
+        assert!(!sent.contains(&format!("Scope: {main}")), "{sent}");
     }
 
     #[tokio::test]

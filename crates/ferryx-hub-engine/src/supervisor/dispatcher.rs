@@ -1254,12 +1254,15 @@ impl Dispatcher {
         }
         // [`Self::grant_hold`] holds every binding that is not a terminal agent.
         let transport = Arc::clone(&self.pty);
+        // After the launch, which records the lane's worktree.
+        let text =
+            super::admission::for_send(&self.pool, &goal.lane_key, &claimed.instruction).await?;
         // The last check; the transmit follows with no other await in between.
         let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
         let send = WorkerSend {
             host_id: host.map(str::to_owned),
             session_id: session,
-            text: claimed.instruction.clone(),
+            text,
             request_id: request_id.to_owned(),
         };
         let (settle_tx, settle_rx) = oneshot::channel();

@@ -656,7 +656,13 @@ impl RunQueue {
                 })?
         };
         let cwd = tree.unwrap_or(cwd);
-        let mut prompt = super::admission::for_hub_run(&run.dispatch.instruction);
+        let instruction = super::admission::for_send(
+            &self.pool,
+            &run.goal.lane_key,
+            &run.dispatch.instruction,
+        )
+        .await?;
+        let mut prompt = super::admission::for_hub_run(&instruction);
         prompt.push_str(&self.merge_parts(&run.goal, &cwd).await?);
         if let Some(cause) = &run.cause {
             prompt.push_str(&format!(
@@ -934,6 +940,8 @@ impl RunQueue {
         };
         let now = now_rfc3339();
         if run.harness.steer {
+            let instruction =
+                super::admission::for_send(&self.pool, &run.goal.lane_key, &instruction).await?;
             let text = super::admission::for_hub_run(&instruction);
             match self.host.steer(thread, &text).await {
                 Ok(()) => {

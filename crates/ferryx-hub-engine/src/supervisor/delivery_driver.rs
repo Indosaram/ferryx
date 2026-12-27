@@ -170,6 +170,24 @@ pub(crate) async fn tree_lane(pool: &SqlitePool, lane_key: &str) -> Result<Strin
     Ok(lane)
 }
 
+/// The worktree Ferryx recorded for a run of the goal on `lane_key` (a repair's is the repaired
+/// goal's) and the checkout it was made from; `None` when the goal has no worktree of its own.
+/// The flag says whether it is on a paired host.
+pub(super) async fn run_tree(
+    pool: &SqlitePool,
+    lane_key: &str,
+) -> Result<Option<(String, String, bool)>, sqlx::Error> {
+    let lane = tree_lane(pool, lane_key).await?;
+    sqlx::query_as(
+        "SELECT path, COALESCE(origin_cwd, repo), host_id IS NOT NULL FROM lane_owned_worktrees
+          WHERE lane_key = ? AND COALESCE(origin_cwd, repo) IS NOT NULL
+          ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(lane)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The commit that reached the target, stored before the row is moved to `delivered`.
 async fn record_merged(
     pool: &SqlitePool,

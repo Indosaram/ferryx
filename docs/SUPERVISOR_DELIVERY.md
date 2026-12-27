@@ -11,7 +11,9 @@ For owners who hand coding work to the Ferryx supervisor.
    commit, and lands only a commit that passed both the checks and a review.
 3. You get one message: delivered, closed without delivering, or waiting for you.
 
-Ferryx does the merge itself. A worker's own merge into the target branch is refused.
+Ferryx does the merge itself. A worker's own merge into the target branch is refused. So is a
+commit to it (commit, cherry-pick, revert, am, a moving reset, or moving the branch ref) by a
+worker whose goal has its own work tree; the worker is told that folder as the only place to edit.
 Deliveries in one repository go one at a time, and none runs while everything is stopped.
 
 ## The three modes
@@ -119,7 +121,7 @@ message (inside a longer message it is not a command):
 - **The merge refusal is a guard, not a sandbox.** It does not catch a program called by its full
   path, a shell that reorders `PATH`, an agent that takes no environment from Ferryx (a relay or
   terminal agent; `hub status` reports it), or another command with the same effect (a git alias,
-  `git update-ref`, checkout plus reset).
+  `git commit-tree`, a fetch into the branch, `GIT_DIR` set in the environment).
 - **`gh api`:** treated as a merge are the pull request merge (`PUT .../pulls/N/merge`), the branch
   merge (`POST .../merges`), `PATCH`, `POST` and `DELETE` on `.../git/refs/heads/...`, and the
   GraphQL mutations that merge, enqueue, `updateRef` or `createCommitOnBranch`. Reads are not
