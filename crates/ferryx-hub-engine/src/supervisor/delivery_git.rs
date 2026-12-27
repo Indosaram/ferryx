@@ -385,7 +385,13 @@ pub(super) async fn target_merges(repo: &Path, from: &str, target: &str) -> Resu
         }
     }
     let range = format!("{from}..HEAD");
-    let args = ["rev-list", "--first-parent", "--merges", "--parents", &range];
+    let args = [
+        "rev-list",
+        "--first-parent",
+        "--merges",
+        "--parents",
+        &range,
+    ];
     let listed = git(repo, &args).await?;
     let mut merges = Vec::new();
     for line in listed.lines() {
