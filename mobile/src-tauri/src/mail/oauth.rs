@@ -148,7 +148,10 @@ fn unsupported() -> MailCommandError {
 }
 
 fn cancelled() -> MailCommandError {
-    MailCommandError::new("OAUTH_CANCELLED", "sign-in was cancelled; no account was added")
+    MailCommandError::new(
+        "OAUTH_CANCELLED",
+        "sign-in was cancelled; no account was added",
+    )
 }
 
 fn mail_error(error: ferryx_mail::error::MailFfiError) -> MailCommandError {
@@ -171,7 +174,9 @@ struct Waiting {
 static WAITING: Mutex<Option<Waiting>> = Mutex::new(None);
 
 fn waiting() -> MutexGuard<'static, Option<Waiting>> {
-    WAITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    WAITING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Registers a new waiter; an earlier one is told it was cancelled.
@@ -204,7 +209,9 @@ pub fn suspended() {
 fn take_redirect(data_dir: &std::path::Path) -> Option<String> {
     // Resume and focus arrive together: only one of them may claim the redirect.
     static CLAIM: Mutex<()> = Mutex::new(());
-    let _claim = CLAIM.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _claim = CLAIM
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = data_dir.join(REDIRECT_FILE);
     let redirect = std::fs::read_to_string(&path).ok()?;
     if let Err(error) = std::fs::remove_file(&path) {
@@ -280,7 +287,12 @@ fn store(host: &MailHost) -> Result<Arc<ferryx_mail::state::AppCtx>, MailCommand
 fn finish(host: &MailHost, redirect: &str) -> Result<SignedIn, MailCommandError> {
     let ctx = store(host)?;
     let data_dir = host.data_dir()?;
-    Ok(native::finish(&data_dir, &ctx.credential_key, &ctx.pool, redirect)?)
+    Ok(native::finish(
+        &data_dir,
+        &ctx.credential_key,
+        &ctx.pool,
+        redirect,
+    )?)
 }
 
 /// Drops the pending attempt. Blocking.
@@ -368,15 +380,21 @@ fn google_authorization(
 ) -> Result<(), MailCommandError> {
     let ctx = store(host)?;
     let email = match reauthorize_account_id {
-        Some(id) => ctx
-            .with_db(|conn| ferryx_mail::account::load_account(conn, id))
-            .map_err(mail_error)?
-            .email,
+        Some(id) => {
+            ctx.with_db(|conn| ferryx_mail::account::load_account(conn, id))
+                .map_err(mail_error)?
+                .email
+        }
         None => String::new(),
     };
     let token = super::oauth_android::authorize_google(&email)?;
-    native::complete_host_sign_in(&ctx.pool, &ctx.credential_key, token, reauthorize_account_id)
-        .map_err(mail_error)?;
+    native::complete_host_sign_in(
+        &ctx.pool,
+        &ctx.credential_key,
+        token,
+        reauthorize_account_id,
+    )
+    .map_err(mail_error)?;
     Ok(())
 }
 
@@ -561,7 +579,10 @@ mod tests {
             redirect_of(Platform::Ios, "gmail"),
             "com.googleusercontent.apps.123-abc:/oauth2redirect"
         );
-        assert_eq!(redirect_of(Platform::Ios, "outlook"), "msauth.com.ferryx.mobile://auth");
+        assert_eq!(
+            redirect_of(Platform::Ios, "outlook"),
+            "msauth.com.ferryx.mobile://auth"
+        );
         assert_eq!(
             redirect_of(Platform::Android, "outlook"),
             "msauth://com.ferryx.mobile/ab%2B%2Fcd%3D"
@@ -576,7 +597,11 @@ mod tests {
     fn a_missing_build_setting_is_reported_as_not_configured() {
         for (platform, provider, setting) in [
             (Platform::Ios, "gmail", "FERRYX_GOOGLE_IOS_CLIENT_ID"),
-            (Platform::Android, "outlook", "FERRYX_MICROSOFT_ANDROID_SIGNATURE_HASH"),
+            (
+                Platform::Android,
+                "outlook",
+                "FERRYX_MICROSOFT_ANDROID_SIGNATURE_HASH",
+            ),
         ] {
             let error = route(platform, provider, OAuthConfig::default()).expect_err(setting);
             assert_eq!(error.code, "OAUTH_NOT_CONFIGURED");
@@ -587,7 +612,11 @@ mod tests {
     #[test]
     fn a_failure_without_a_waiting_command_is_shown_once_and_forged_redirects_never() {
         let dir = tempfile::tempdir().unwrap();
-        for code in ["OAUTH_NO_PENDING", "OAUTH_REDIRECT_MISMATCH", "OAUTH_STATE_MISMATCH"] {
+        for code in [
+            "OAUTH_NO_PENDING",
+            "OAUTH_REDIRECT_MISMATCH",
+            "OAUTH_STATE_MISMATCH",
+        ] {
             record_failure(dir.path(), code);
         }
         assert_eq!(take_failure(dir.path()), None);
@@ -601,14 +630,20 @@ mod tests {
     fn a_redirect_reaches_the_waiting_sign_in_once_and_a_new_one_cancels_the_old() {
         let mut first = wait();
         let mut second = wait();
-        assert_eq!(first.try_recv().unwrap().unwrap_err().code, "OAUTH_CANCELLED");
+        assert_eq!(
+            first.try_recv().unwrap().unwrap_err().code,
+            "OAUTH_CANCELLED"
+        );
         assert!(deliver(Ok("redirect".into())));
         assert_eq!(second.try_recv().unwrap().unwrap(), "redirect");
         assert!(!deliver(Ok("again".into())));
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(REDIRECT_FILE), "msauth://x?code=1\n").unwrap();
-        assert_eq!(take_redirect(dir.path()).as_deref(), Some("msauth://x?code=1"));
+        assert_eq!(
+            take_redirect(dir.path()).as_deref(),
+            Some("msauth://x?code=1")
+        );
         assert_eq!(take_redirect(dir.path()), None);
     }
 }

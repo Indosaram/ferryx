@@ -62,7 +62,11 @@ pub fn take_next(inboxes: &[Inbox], max_total: u64) -> io::Result<Option<Inbound
             {
                 continue;
             }
-            entries.push((child.metadata()?.modified()?, child.path(), inbox.needs_manifest));
+            entries.push((
+                child.metadata()?.modified()?,
+                child.path(),
+                inbox.needs_manifest,
+            ));
         }
     }
     entries.sort();
@@ -94,9 +98,11 @@ fn read_entry(dir: &Path, has_manifest: bool, max_total: u64) -> io::Result<Inbo
         }
         if name == MAILTO_MARKER {
             if size <= MAX_TEXT_BYTES {
-                compose.mailto = Some(String::from_utf8_lossy(&fs::read(child.path())?).into_owned());
+                compose.mailto =
+                    Some(String::from_utf8_lossy(&fs::read(child.path())?).into_owned());
             }
-        } else if matches!(name.as_str(), "shared-text.txt" | "shared-url.txt") && size <= MAX_TEXT_BYTES
+        } else if matches!(name.as_str(), "shared-text.txt" | "shared-url.txt")
+            && size <= MAX_TEXT_BYTES
         {
             let part = String::from_utf8_lossy(&fs::read(child.path())?).into_owned();
             compose.text = Some(match compose.text.take() {
@@ -119,7 +125,9 @@ fn read_entry(dir: &Path, has_manifest: bool, max_total: u64) -> io::Result<Inbo
 /// Queues a `mailto:` link for the next compose screen. `false`: not a usable mail link.
 pub fn store_mailto(root: &Path, url: &str) -> io::Result<bool> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let is_mailto = url.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"));
+    let is_mailto = url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"));
     if !is_mailto || url.len() as u64 > MAX_TEXT_BYTES {
         return Ok(false);
     }
@@ -195,11 +203,13 @@ pub async fn cmd_mail_take_inbound(
 ) -> Result<Option<InboundCompose>, MailCommandError> {
     mail.authorize(&launch)?;
     let host = Arc::clone(mail.inner());
-    tauri::async_runtime::spawn_blocking(move || -> Result<Option<InboundCompose>, MailCommandError> {
-        let data_dir = host.data_dir()?;
-        take_next(&inboxes(&data_dir), MAX_TOTAL_BYTES)
-            .map_err(|error| MailCommandError::new("MAIL_STORAGE", error.to_string()))
-    })
+    tauri::async_runtime::spawn_blocking(
+        move || -> Result<Option<InboundCompose>, MailCommandError> {
+            let data_dir = host.data_dir()?;
+            take_next(&inboxes(&data_dir), MAX_TOTAL_BYTES)
+                .map_err(|error| MailCommandError::new("MAIL_STORAGE", error.to_string()))
+        },
+    )
     .await
     .map_err(|error| MailCommandError::new("MAIL_FAILED", format!("mail task: {error}")))?
 }
@@ -228,7 +238,8 @@ fn opened<R: tauri::Runtime>(app: &tauri::AppHandle<R>, urls: &[tauri::Url]) {
                 .data_dir()
                 .map_err(|error| error.message)
                 .and_then(|dir| {
-                    store_mailto(&dir.join(LINK_INBOX), url.as_str()).map_err(|error| error.to_string())
+                    store_mailto(&dir.join(LINK_INBOX), url.as_str())
+                        .map_err(|error| error.to_string())
                 }) {
                 Ok(stored) => waiting |= stored,
                 Err(error) => eprintln!("mail link was not kept: {error}"),
@@ -267,7 +278,11 @@ mod tests {
     #[test]
     fn a_share_is_taken_once_and_removed() {
         let dir = tempfile::tempdir().unwrap();
-        entry(dir.path(), "a", &[("photo.jpg", b"abc"), ("shared-text.txt", b"hello")]);
+        entry(
+            dir.path(),
+            "a",
+            &[("photo.jpg", b"abc"), ("shared-text.txt", b"hello")],
+        );
         let taken = take_next(&inbox(dir.path(), false), 10).unwrap().unwrap();
         assert_eq!(taken.text.as_deref(), Some("hello"));
         assert_eq!(
@@ -284,7 +299,11 @@ mod tests {
     #[test]
     fn an_oversized_file_is_refused_and_the_rest_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        entry(dir.path(), "a", &[("big.bin", &[0; 11]), ("small.bin", b"ok")]);
+        entry(
+            dir.path(),
+            "a",
+            &[("big.bin", &[0; 11]), ("small.bin", b"ok")],
+        );
         let taken = take_next(&inbox(dir.path(), false), 10).unwrap().unwrap();
         assert_eq!(taken.refused, vec!["big.bin".to_string()]);
         assert_eq!(taken.files.len(), 1);

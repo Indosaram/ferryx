@@ -12,7 +12,9 @@ const MARGIN: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookOutcome {
     /// A receive-only pass ran; `inserted` new messages were stored.
-    Synced { inserted: usize },
+    Synced {
+        inserted: usize,
+    },
     /// The foreground workers are running and sync by themselves; no second pass was started.
     LeftToWorkers,
     /// Nothing is registered for the signal, or its kind is unknown.
@@ -113,7 +115,10 @@ mod tests {
         let (completion, outcomes) = recording();
         assert!(completion.finish(HookOutcome::TimedOut));
         assert!(!completion.finish(HookOutcome::Synced { inserted: 3 }));
-        assert_eq!(outcomes.try_iter().collect::<Vec<_>>(), [HookOutcome::TimedOut]);
+        assert_eq!(
+            outcomes.try_iter().collect::<Vec<_>>(),
+            [HookOutcome::TimedOut]
+        );
     }
 
     #[test]

@@ -6,14 +6,14 @@
 //! All operations block on the keystore, the disk and the network.
 
 mod client;
-#[cfg(test)]
-mod tests;
 pub mod extension;
 pub mod fast;
 pub mod hosts;
 pub mod rules;
 pub mod settings;
 pub mod system;
+#[cfg(test)]
+mod tests;
 pub mod watches;
 
 use std::collections::BTreeMap;
@@ -59,7 +59,10 @@ pub enum AlertsError {
     /// The account has no mailbox at the relay.
     NoMailbox,
     Offline(String),
-    Relay { status: u16, code: String },
+    Relay {
+        status: u16,
+        code: String,
+    },
     Storage(String),
 }
 
@@ -99,7 +102,9 @@ pub enum AlertsStatus {
     /// Waiting for the push token's nonce.
     Pending,
     Registered,
-    Unavailable { reason: String },
+    Unavailable {
+        reason: String,
+    },
 }
 
 /// What the relay is told about a new mailbox. The collapse ID is made here.
@@ -247,7 +252,8 @@ fn storage(error: impl std::fmt::Display) -> AlertsError {
 }
 
 fn gate() -> MutexGuard<'static, ()> {
-    GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub struct Alerts<'a> {
@@ -488,7 +494,11 @@ impl<'a> Alerts<'a> {
             "pushToken": token.token,
         });
         if self.relay.push_platform == "apns" {
-            body["apnsEnv"] = json!(if token.sandbox { "sandbox" } else { "production" });
+            body["apnsEnv"] = json!(if token.sandbox {
+                "sandbox"
+            } else {
+                "production"
+            });
         }
         // Saved before the request: the nonce may be handled by another process.
         state.pending = Some(Pending {
@@ -712,7 +722,9 @@ impl<'a> Alerts<'a> {
             });
         entry.fast = fast;
         // Saved before the request, so a lost answer cannot leave an unknown mailbox behind.
-        state.mailboxes.insert(account_id.to_string(), entry.clone());
+        state
+            .mailboxes
+            .insert(account_id.to_string(), entry.clone());
         self.save(&state)?;
         let mut body = serde_json::to_value(mailbox).map_err(storage)?;
         body["collapseId"] = json!(entry.collapse_id);
@@ -724,7 +736,9 @@ impl<'a> Alerts<'a> {
             return Err(reply.error());
         };
         entry.handle = Some(handle.to_string());
-        state.mailboxes.insert(account_id.to_string(), entry.clone());
+        state
+            .mailboxes
+            .insert(account_id.to_string(), entry.clone());
         self.save(&state)?;
         if fast {
             self.fast_switched(&mut state);

@@ -22,7 +22,9 @@ impl LaunchToken {
     pub fn generate() -> Result<Self, rand::Error> {
         let mut bytes = [0u8; 32];
         OsRng.try_fill_bytes(&mut bytes)?;
-        Ok(Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect()))
+        Ok(Self(
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+        ))
     }
 
     /// Compares without stopping at the first different byte.
@@ -86,7 +88,10 @@ mod tests {
         let url = "ferryx-mail://localhost/token";
         let ok = token.respond(&request(Method::GET, url, Some(APP_ORIGIN)), &allowed);
         assert_eq!(ok.status(), StatusCode::OK);
-        assert_eq!(ok.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], APP_ORIGIN);
+        assert_eq!(
+            ok.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            APP_ORIGIN
+        );
         assert!(String::from_utf8_lossy(ok.body()).contains(token.value()));
 
         for (method, url, origin) in [
@@ -94,12 +99,18 @@ mod tests {
             (Method::GET, url, Some("null")),
             (Method::GET, url, None),
             (Method::POST, url, Some(APP_ORIGIN)),
-            (Method::GET, "ferryx-mail://localhost/other", Some(APP_ORIGIN)),
+            (
+                Method::GET,
+                "ferryx-mail://localhost/other",
+                Some(APP_ORIGIN),
+            ),
         ] {
             let denied = token.respond(&request(method, url, origin), &allowed);
             assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{origin:?} {url}");
             assert!(denied.body().is_empty());
-            assert!(!denied.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+            assert!(!denied
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
         }
     }
 

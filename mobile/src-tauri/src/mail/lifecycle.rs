@@ -166,7 +166,9 @@ mod tests {
         fn stop(&self) {
             self.entered.send(()).unwrap();
             let release = self.release.lock().unwrap();
-            release.recv_timeout(Duration::from_secs(5)).expect("release");
+            release
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release");
         }
     }
 
@@ -181,7 +183,9 @@ mod tests {
         let generation = lifecycle.background();
         let expiring = Arc::clone(&lifecycle);
         let stop = std::thread::spawn(move || expiring.expire(generation));
-        entered_rx.recv_timeout(Duration::from_secs(5)).expect("stopping");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stopping");
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let ui = Arc::clone(&lifecycle);
@@ -205,7 +209,10 @@ mod tests {
         assert!(!lifecycle.workers_running());
         assert!(lifecycle.foreground());
         lifecycle.start_if_foreground().unwrap();
-        assert!(lifecycle.workers_running(), "a background hook leaves the sync to them");
+        assert!(
+            lifecycle.workers_running(),
+            "a background hook leaves the sync to them"
+        );
         assert_eq!(*log.lock().unwrap(), ["stop", "start"]);
     }
 }

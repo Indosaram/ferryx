@@ -556,8 +556,11 @@ mod tests {
     fn an_unsupported_operation_is_refused_without_queuing() {
         let conn = setup_test_db();
         seed_account(&conn);
-        conn.execute("UPDATE accounts SET protocol = 'pop3' WHERE id = 'acc1'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE accounts SET protocol = 'from-a-newer-build' WHERE id = 'acc1'",
+            [],
+        )
+        .unwrap();
 
         let refused = queue_mutation(&conn, "acc1", 100, "INBOX", "star", None);
 

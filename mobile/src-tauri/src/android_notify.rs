@@ -64,7 +64,11 @@ mod tests {
             "/?panel=chat&thread=thr-123&next=https://evil.test",
             "/?panel=chat&thread=",
         ] {
-            assert_eq!(deliver_notification_tap(hostile), TapDelivery::Dropped, "{hostile}");
+            assert_eq!(
+                deliver_notification_tap(hostile),
+                TapDelivery::Dropped,
+                "{hostile}"
+            );
         }
     }
 }

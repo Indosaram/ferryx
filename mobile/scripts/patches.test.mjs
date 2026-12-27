@@ -8,7 +8,7 @@ import {
   NDK_VERSION, NETWORK_SECURITY_ATTRIBUTE, NETWORK_SECURITY_DEBUG_TARGET, NETWORK_SECURITY_TARGET, NETWORK_SECURITY_TEMPLATE,
   NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD,
   TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, FCM_EXTENSION_FILE, GOOGLE_SERVICES_CLASSPATH, installAndroidAuto, installAndroidExtensions, installBiometricBridge,
-  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchGoogleServicesClasspath, patchGradleWrapper,
+  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchGoogleServicesClasspath, patchGradleWrapper, patchKotlin, KOTLIN_VERSION,
   patchManifestAndroidAuto, patchManifestExtensions, patchManifestNetworkSecurity, installMailAuthBridge, MAIL_AUTH_BRIDGE_PROGUARD,
   patchTheme, installMailKeystoreBridge, MAIL_KEYSTORE_BRIDGE_PROGUARD, MAIL_KEYSTORE_BRIDGE_TARGET, MAIL_KEYSTORE_BRIDGE_TEMPLATE,
   installRustlsVerifierKeepRule, patchAppGradleRustlsVerifier, RUSTLS_VERIFIER_PROGUARD,
@@ -61,7 +61,8 @@ describe("android patches", () => {
     expect(() => patchAppGradle("plugins {}\n")).toThrow(/compileSdk/);
   });
 
-  test("AGP and Gradle wrapper are pinned", () => {
+  test("AGP, Kotlin and the Gradle wrapper are pinned", () => {
+    expect(patchKotlin(`classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25")`)).toBe(`classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:${KOTLIN_VERSION}")`);
     expect(patchAgp(`classpath("com.android.tools.build:gradle:8.11.0")`)).toBe(`classpath("com.android.tools.build:gradle:${AGP_VERSION}")`);
     expect(patchGradleWrapper("distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip"))
       .toContain(`gradle-${GRADLE_VERSION}-bin.zip`);

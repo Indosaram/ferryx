@@ -55,9 +55,11 @@ fn identifiers(delivered: bool) -> Result<Vec<String>, String> {
     // SAFETY: both selectors take one `void (^)(NSArray *)` block.
     unsafe {
         if delivered {
-            let _: () = msg_send![&*center, getDeliveredNotificationsWithCompletionHandler: &*handler];
+            let _: () =
+                msg_send![&*center, getDeliveredNotificationsWithCompletionHandler: &*handler];
         } else {
-            let _: () = msg_send![&*center, getPendingNotificationRequestsWithCompletionHandler: &*handler];
+            let _: () =
+                msg_send![&*center, getPendingNotificationRequestsWithCompletionHandler: &*handler];
         }
     }
     answer(receiver, ANSWER)
@@ -157,9 +159,8 @@ impl NoticePlatform for Notices {
         let shown = string_array(identifier)?;
         let center = UNUserNotificationCenter::currentNotificationCenter();
         // SAFETY: the selector takes an array of identifier strings.
-        let _: () = unsafe {
-            msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*shown]
-        };
+        let _: () =
+            unsafe { msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*shown] };
         let after = (notice.due_at_ms - chrono::Utc::now().timestamp_millis()) as f64 / 1000.0;
         add(
             identifier,
@@ -168,6 +169,7 @@ impl NoticePlatform for Notices {
             Some(&tap_link(&notice.id)),
             // A time-interval trigger must be in the future.
             Some(after.max(1.0)),
+            None,
         )
     }
 
@@ -177,7 +179,8 @@ impl NoticePlatform for Notices {
         // SAFETY: both selectors take an array of identifier strings.
         unsafe {
             let _: () = msg_send![&*center, removePendingNotificationRequestsWithIdentifiers: &*identifiers];
-            let _: () = msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*identifiers];
+            let _: () =
+                msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*identifiers];
         }
         Ok(())
     }
@@ -217,7 +220,14 @@ impl Notices {
                 arguments: None::<&AnyObject>
             ]
         };
-        add("ferryx-mail-attention", "Ferryx", &body.to_string(), None, None, None)
+        add(
+            "ferryx-mail-attention",
+            "Ferryx",
+            &body.to_string(),
+            None,
+            None,
+            None,
+        )
     }
 
     pub(super) fn show_outbox(&self, title: &str, body: &str) -> Result<(), String> {

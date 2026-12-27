@@ -51,7 +51,11 @@ impl AndroidKeystore {
     /// Runs `work` with the bridge class and the application context on an attached thread.
     fn with_bridge<T>(
         &self,
-        work: impl for<'local> FnOnce(&mut JNIEnv<'local>, &JClass<'local>, &JObject<'static>) -> jni::errors::Result<T>,
+        work: impl for<'local> FnOnce(
+            &mut JNIEnv<'local>,
+            &JClass<'local>,
+            &JObject<'static>,
+        ) -> jni::errors::Result<T>,
     ) -> Result<T, KeystoreError> {
         let mut guard = self.vm.attach_current_thread().map_err(unavailable)?;
         let env: &mut JNIEnv = &mut guard;
@@ -64,7 +68,12 @@ impl AndroidKeystore {
                 .l()?;
             let name = env.new_string(BRIDGE_CLASS)?;
             let class = env
-                .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+                .call_method(
+                    &loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&name)],
+                )?
                 .l()?;
             work(env, &JClass::from(class), context)
         });
@@ -86,7 +95,11 @@ fn take_exception(env: &mut JNIEnv) -> KeystoreError {
                 .ok()
         })
         .filter(|object| !object.is_null())
-        .and_then(|object| env.get_string(&JString::from(object)).ok().map(String::from))
+        .and_then(|object| {
+            env.get_string(&JString::from(object))
+                .ok()
+                .map(String::from)
+        })
         .unwrap_or_else(|| "Java exception".to_string());
     if message.ends_with(MALFORMED) {
         KeystoreError::Malformed
@@ -99,9 +112,16 @@ impl MailPlatform for AndroidKeystore {
     fn data_dir(&self) -> Result<PathBuf, KeystoreError> {
         self.with_bridge(|env, class, context| {
             let path = env
-                .call_static_method(class, "dataDir", "(Landroid/content/Context;)Ljava/lang/String;", &[JValue::Object(context)])?
+                .call_static_method(
+                    class,
+                    "dataDir",
+                    "(Landroid/content/Context;)Ljava/lang/String;",
+                    &[JValue::Object(context)],
+                )?
                 .l()?;
-            Ok(PathBuf::from(String::from(env.get_string(&JString::from(path))?)))
+            Ok(PathBuf::from(String::from(
+                env.get_string(&JString::from(path))?,
+            )))
         })
     }
 
@@ -140,7 +160,11 @@ impl MailPlatform for AndroidKeystore {
                 class,
                 "store",
                 "(Landroid/content/Context;Ljava/lang/String;[B)V",
-                &[JValue::Object(context), JValue::Object(&name), JValue::Object(&value)],
+                &[
+                    JValue::Object(context),
+                    JValue::Object(&name),
+                    JValue::Object(&value),
+                ],
             )?;
             Ok(())
         })

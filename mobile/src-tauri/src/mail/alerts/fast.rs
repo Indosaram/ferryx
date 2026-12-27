@@ -73,22 +73,21 @@ impl PasswordAccounts for StoreAccounts {
         if account.auth_type.starts_with("oauth2") || protocol_of(account.protocol).is_none() {
             return Ok(None);
         }
-        let resolved = ferryx_mail::account::resolve_account_auth(
-            &conn,
-            &ctx.credential_key,
-            account_id,
-        )
-        .map_err(|error| failed(error.to_string()))?;
+        let resolved =
+            ferryx_mail::account::resolve_account_auth(&conn, &ctx.credential_key, account_id)
+                .map_err(|error| failed(error.to_string()))?;
         let ImapAuth::Password(password) = resolved.auth else {
             return Ok(None);
         };
-        Ok(protocol_of(resolved.account.protocol).map(|protocol| Credentials {
-            protocol,
-            host: resolved.account.imap_host.clone(),
-            port: resolved.account.imap_port,
-            username: resolved.account.username.clone(),
-            password,
-        }))
+        Ok(
+            protocol_of(resolved.account.protocol).map(|protocol| Credentials {
+                protocol,
+                host: resolved.account.imap_host.clone(),
+                port: resolved.account.imap_port,
+                username: resolved.account.username.clone(),
+                password,
+            }),
+        )
     }
 }
 
@@ -254,7 +253,10 @@ impl Alerts<'_> {
             self.save(&state)?;
         }
         Ok(AlertChange {
-            problem: self.upload(account_id, sources).err().map(|error| error.code()),
+            problem: self
+                .upload(account_id, sources)
+                .err()
+                .map(|error| error.code()),
             revoked_handle,
         })
     }
@@ -500,8 +502,8 @@ pub async fn cmd_mail_alert_fast(
     blocking(move || {
         host.ensure_open()?;
         let platform = host.platform()?;
-        let alerts = Alerts::new(platform.as_ref(), Relay::from_build())
-            .waiting(super::CONFIRM_WAIT);
+        let alerts =
+            Alerts::new(platform.as_ref(), Relay::from_build()).waiting(super::CONFIRM_WAIT);
         let outcome = if on {
             alerts.turn_fast_on(
                 &account_id,
@@ -509,7 +511,9 @@ pub async fn cmd_mail_alert_fast(
                 &FastSources::store(),
             )
         } else {
-            alerts.turn_fast_off(&account_id).map(|()| AlertChange::default())
+            alerts
+                .turn_fast_off(&account_id)
+                .map(|()| AlertChange::default())
         };
         let change =
             outcome.map_err(|error| MailCommandError::new(&error.code(), error.to_string()))?;
@@ -546,9 +550,21 @@ mod tests {
             uploaded: Some("p".into()),
             ..Fast::default()
         };
-        for state in ["active", "login-rejected", "provider-refused", "disabled", "unreachable"] {
-            assert!(!needs_upload(&record, Some(&mailbox(state)), "p"), "{state}");
-            assert!(needs_upload(&record, Some(&mailbox(state)), "changed"), "{state}");
+        for state in [
+            "active",
+            "login-rejected",
+            "provider-refused",
+            "disabled",
+            "unreachable",
+        ] {
+            assert!(
+                !needs_upload(&record, Some(&mailbox(state)), "p"),
+                "{state}"
+            );
+            assert!(
+                needs_upload(&record, Some(&mailbox(state)), "changed"),
+                "{state}"
+            );
         }
         assert!(needs_upload(&record, Some(&mailbox("missing")), "p"));
         assert!(needs_upload(&record, None, "p"));
@@ -557,7 +573,11 @@ mod tests {
             ..record
         };
         assert!(!needs_upload(&rejected, None, "p"));
-        assert!(needs_upload(&rejected, Some(&mailbox("login-rejected")), "changed"));
+        assert!(needs_upload(
+            &rejected,
+            Some(&mailbox("login-rejected")),
+            "changed"
+        ));
     }
 
     #[test]

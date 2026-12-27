@@ -24,10 +24,14 @@ pub struct TokenStore {
 }
 
 fn gate() -> MutexGuard<'static, ()> {
-    GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 impl TokenStore {
     /// The store under the app's data directory, kept out of backups. Blocking.
     pub fn open(platform: &dyn MailPlatform) -> Result<Self, String> {
@@ -184,7 +188,11 @@ mod tests {
         assert_eq!(store.save("first", false), Ok(false));
         assert_eq!(store.pending(), None);
         assert_eq!(store.save("second", false), Ok(true));
-        assert_eq!(store.mark_registered("first"), Ok(false), "a stale acknowledgement");
+        assert_eq!(
+            store.mark_registered("first"),
+            Ok(false),
+            "a stale acknowledgement"
+        );
         assert_eq!(store.pending().expect("pending").token, "second");
         assert!(store.save("", false).is_err());
     }

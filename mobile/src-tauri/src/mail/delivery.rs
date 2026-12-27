@@ -97,13 +97,22 @@ pub async fn cmd_mail_alerts_delivery(
             .iter()
             .filter(|(_, watch)| watch.held_elsewhere)
             .map(|(id, _)| id.clone())
-            .chain(hosts.iter().filter(|h| h.late).map(|h| h.account_id.clone()))
+            .chain(
+                hosts
+                    .iter()
+                    .filter(|h| h.late)
+                    .map(|h| h.account_id.clone()),
+            )
             .collect();
         late_account_ids.sort();
         late_account_ids.dedup();
         let mut account_ids: Vec<String> = watches.into_keys().collect();
         account_ids.extend(hosts.into_iter().map(|host| host.account_id));
-        account_ids.extend(alerts.fast_accounts().map_err(|error| failed(error.code()))?);
+        account_ids.extend(
+            alerts
+                .fast_accounts()
+                .map_err(|error| failed(error.code()))?,
+        );
         account_ids.sort();
         account_ids.dedup();
         Ok(AlertDelivery {

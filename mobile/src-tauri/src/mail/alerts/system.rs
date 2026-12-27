@@ -31,9 +31,8 @@ pub(super) fn notifications_allowed() -> Result<bool, String> {
     });
     let center = UNUserNotificationCenter::currentNotificationCenter();
     // SAFETY: the selector takes a block of one settings object, retained for the call.
-    let _: () = unsafe {
-        msg_send![&*center, getNotificationSettingsWithCompletionHandler: &*handler]
-    };
+    let _: () =
+        unsafe { msg_send![&*center, getNotificationSettingsWithCompletionHandler: &*handler] };
     let status = receiver
         .recv_timeout(std::time::Duration::from_secs(5))
         .map_err(|_| "the notification center did not answer".to_string())?;
@@ -45,22 +44,19 @@ pub(super) fn notifications_allowed() -> Result<bool, String> {
 pub(super) fn notifications_allowed() -> Result<bool, String> {
     use jni::objects::JValue;
 
-    crate::push::android::with_app_class(
-        "android.app.NotificationManager",
-        |env, _, context| {
-            let name = env.new_string("notification")?;
-            let manager = env
-                .call_method(
-                    context,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[JValue::Object(&name)],
-                )?
-                .l()?;
-            env.call_method(&manager, "areNotificationsEnabled", "()Z", &[])?
-                .z()
-        },
-    )?
+    crate::push::android::with_app_class("android.app.NotificationManager", |env, _, context| {
+        let name = env.new_string("notification")?;
+        let manager = env
+            .call_method(
+                context,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        env.call_method(&manager, "areNotificationsEnabled", "()Z", &[])?
+            .z()
+    })?
     .ok_or_else(|| "the notification manager is missing".to_string())
 }
 
@@ -120,7 +116,12 @@ fn open(_: &tauri::AppHandle, screen: SettingsScreen) -> Result<(), String> {
     crate::push::android::with_app_class("android.content.Intent", |env, class, context| {
         let action = env.new_string(action)?;
         let intent = env.new_object(class, "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
-        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(NEW_TASK)])?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(NEW_TASK)],
+        )?;
         if screen == SettingsScreen::Notifications {
             let package = env
                 .call_method(context, "getPackageName", "()Ljava/lang/String;", &[])?

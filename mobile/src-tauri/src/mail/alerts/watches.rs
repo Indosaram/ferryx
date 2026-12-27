@@ -9,16 +9,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferryx_mail::account::{self, ImapAuth, GRAPH_MAIL_ALERTS};
+use ferryx_mail::host;
 use ferryx_mail::watch::{
     gmail_due, outlook_plan, Callback, Endpoints, Plan, Providers, Subscription, Trigger,
     WatchError,
 };
-use ferryx_mail::host;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    client, gate, storage, Alerts, AlertsError, MailboxSettings, NewMailbox, Relay,
-};
+use super::{client, gate, storage, Alerts, AlertsError, MailboxSettings, NewMailbox, Relay};
 use crate::mail::commands::{blocking, MailCommandError, MailHost};
 use crate::mail::keystore::{self, MailPlatform};
 use crate::push::signal::{MailSignal, SubscriptionAction};
@@ -120,8 +118,7 @@ impl MailAccounts for StoreAccounts {
 
     fn token(&self, account_id: &str, provider: Provider) -> Result<String, WatchFailure> {
         const UNAVAILABLE: &str = "MAIL_TOKEN_UNAVAILABLE";
-        let ctx =
-            ferryx_mail::state::ctx().map_err(|_| WatchFailure::Token("MAIL_UNAVAILABLE"))?;
+        let ctx = ferryx_mail::state::ctx().map_err(|_| WatchFailure::Token("MAIL_UNAVAILABLE"))?;
         match provider {
             Provider::Gmail => {
                 let resolved = account::resolve_account_auth_pooled(
@@ -246,8 +243,16 @@ impl Alerts<'_> {
         watch.sole = false;
         // Turning alerts on always starts the Gmail watch again.
         watch.watched_at = 0;
-        let outcome = self.refresh(account_id, watch, Trigger::Routine, sources, google_id_token);
-        watch.needs_app = outcome.as_ref().is_err_and(|failure| !held_elsewhere(failure));
+        let outcome = self.refresh(
+            account_id,
+            watch,
+            Trigger::Routine,
+            sources,
+            google_id_token,
+        );
+        watch.needs_app = outcome
+            .as_ref()
+            .is_err_and(|failure| !held_elsewhere(failure));
         watch.held_elsewhere = outcome.as_ref().is_err_and(held_elsewhere);
         self.save_watches(&watches)?;
         self.publish_extension();
@@ -361,7 +366,9 @@ impl Alerts<'_> {
         let topic = sources
             .gmail_topic
             .ok_or(WatchFailure::Unconfigured("FERRYX_MAIL_GMAIL_TOPIC"))?;
-        let registered = self.mailbox(account_id)?.is_some_and(|m| m.handle.is_some());
+        let registered = self
+            .mailbox(account_id)?
+            .is_some_and(|m| m.handle.is_some());
         let current = watch
             .expires_at
             .filter(|_| watch.watched_at > 0)
@@ -628,10 +635,8 @@ pub(super) fn after_hook(
             return;
         }
     }
-    report_watch(alerts.maintain_and_notify(
-        &Sources::store(),
-        lifecycle_event(signal),
-        || {
+    report_watch(
+        alerts.maintain_and_notify(&Sources::store(), lifecycle_event(signal), || {
             // The relay's own attention notice is already on screen.
             if matches!(signal, Some(MailSignal::AttentionNotice)) {
                 return;
@@ -639,8 +644,8 @@ pub(super) fn after_hook(
             if let Err(error) = crate::mail::notices::post_attention() {
                 eprintln!("the mail attention notice was not posted: {error}");
             }
-        },
-    ));
+        }),
+    );
     alerts.publish_extension();
 }
 

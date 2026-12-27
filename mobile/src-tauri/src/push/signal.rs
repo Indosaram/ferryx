@@ -28,14 +28,27 @@ pub enum SubscriptionAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailSignal {
-    RegistrationNonce { nonce: String },
-    GmailChanged { mailbox: String },
-    OutlookArrived { mailbox: String },
-    WatchedArrived { mailbox: String },
-    SubscriptionAction { mailbox: String, action: SubscriptionAction },
+    RegistrationNonce {
+        nonce: String,
+    },
+    GmailChanged {
+        mailbox: String,
+    },
+    OutlookArrived {
+        mailbox: String,
+    },
+    WatchedArrived {
+        mailbox: String,
+    },
+    SubscriptionAction {
+        mailbox: String,
+        action: SubscriptionAction,
+    },
     RefreshPulse,
     AttentionNotice,
-    SealedEnvelope { envelope: SealedEnvelope },
+    SealedEnvelope {
+        envelope: SealedEnvelope,
+    },
 }
 
 impl MailSignal {

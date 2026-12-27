@@ -103,7 +103,9 @@ fn trigger_platform(style: HapticStyle) -> Result<(), String> {
 }
 
 #[cfg(target_os = "ios")]
-fn dispatch_on_main(f: impl FnOnce(objc2::MainThreadMarker) + Send + 'static) -> Result<(), String> {
+fn dispatch_on_main(
+    f: impl FnOnce(objc2::MainThreadMarker) + Send + 'static,
+) -> Result<(), String> {
     use block2::RcBlock;
     use std::ffi::c_void;
     use std::sync::Mutex;
@@ -161,7 +163,12 @@ fn trigger_platform(style: HapticStyle) -> Result<(), String> {
     let env: &mut JNIEnv = &mut guard;
     let result = (|| -> jni::errors::Result<()> {
         let loader = env
-            .call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+            .call_method(
+                &app_context,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
             .l()?;
         let class_name = env.new_string(BRIDGE_CLASS)?;
         let class = env
@@ -245,7 +252,10 @@ mod tests {
             "\"warning\"",
             "\"error\"",
         ] {
-            assert!(kt.contains(wire), "missing wire name {wire} in HapticsBridge.kt");
+            assert!(
+                kt.contains(wire),
+                "missing wire name {wire} in HapticsBridge.kt"
+            );
         }
     }
 }

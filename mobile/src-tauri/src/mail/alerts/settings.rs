@@ -172,7 +172,10 @@ pub fn state_of(facts: &Facts) -> (AlertState, Option<AlertReason>) {
         late(Why::NeedsSignIn)
     } else if !facts.registered {
         late(Why::NotRegistered)
-    } else if watch.expires_at.is_none_or(|expires_at| expires_at <= facts.now) {
+    } else if watch
+        .expires_at
+        .is_none_or(|expires_at| expires_at <= facts.now)
+    {
         late(Why::NotSetUp)
     } else if facts.downgraded {
         late(Why::Downgraded)
@@ -196,7 +199,11 @@ pub struct AlertChange {
 impl Alerts<'_> {
     /// Removes the account's provider subscription, relay mailbox and computer. What cannot be
     /// sent now stays queued.
-    pub fn alerts_off(&self, account_id: &str, sources: &Sources) -> Result<AlertChange, AlertsError> {
+    pub fn alerts_off(
+        &self,
+        account_id: &str,
+        sources: &Sources,
+    ) -> Result<AlertChange, AlertsError> {
         let revoked_handle = self
             .load()?
             .and_then(|state| state.hosts.get(account_id).cloned());
@@ -234,7 +241,9 @@ impl Alerts<'_> {
                 })
             }
         }
-        let mailbox = self.mailbox(account_id)?.is_some_and(|m| m.handle.is_some());
+        let mailbox = self
+            .mailbox(account_id)?
+            .is_some_and(|m| m.handle.is_some());
         if !mailbox {
             // A failure shows again as the problem of the watch below, which stays listed.
             if let Err(error) = self.register_first() {
@@ -378,7 +387,9 @@ pub(crate) fn follow_synced_rules(alerts: &Alerts) -> Result<(), MailCommandErro
                 ))
             })
             .map_err(unavailable)?;
-        let held = watches.get(&account.id).is_some_and(|watch| !watch.removing)
+        let held = watches
+            .get(&account.id)
+            .is_some_and(|watch| !watch.removing)
             || state.hosts.contains_key(&account.id)
             || state
                 .mailboxes
@@ -610,71 +621,130 @@ mod tests {
         let late = |why| (State::BestEffort, Some(why));
         assert_eq!(state_of(&working(&good)), (State::Immediate, None));
         assert_eq!(
-            state_of(&Facts { off: true, ..working(&good) }),
+            state_of(&Facts {
+                off: true,
+                ..working(&good)
+            }),
             (State::Off, None)
         );
         assert_eq!(
-            state_of(&Facts { permission: Some(false), ..working(&good) }),
+            state_of(&Facts {
+                permission: Some(false),
+                ..working(&good)
+            }),
             (State::Unavailable, Some(Why::Permission))
         );
         let off = (State::Unavailable, Some(Why::AlertsSwitchedOff));
-        assert_eq!(state_of(&Facts { relay_off: true, ..working(&good) }), off);
         assert_eq!(
-            state_of(&Facts { relay_off: true, provider: "imap", computer: Some(false), ..working(&good) }),
+            state_of(&Facts {
+                relay_off: true,
+                ..working(&good)
+            }),
             off
         );
         assert_eq!(
-            state_of(&Facts { relay_off: true, provider: "imap", ..working(&good) }),
+            state_of(&Facts {
+                relay_off: true,
+                provider: "imap",
+                computer: Some(false),
+                ..working(&good)
+            }),
+            off
+        );
+        assert_eq!(
+            state_of(&Facts {
+                relay_off: true,
+                provider: "imap",
+                ..working(&good)
+            }),
             late(Why::Periodic)
         );
         assert_eq!(
-            state_of(&Facts { computer: Some(false), ..working(&good) }),
+            state_of(&Facts {
+                computer: Some(false),
+                ..working(&good)
+            }),
             (State::Computer, None)
         );
         assert_eq!(
-            state_of(&Facts { computer: Some(true), ..working(&good) }),
+            state_of(&Facts {
+                computer: Some(true),
+                ..working(&good)
+            }),
             late(Why::ComputerLost)
         );
         assert_eq!(
-            state_of(&Facts { provider: "imap", ..working(&good) }),
+            state_of(&Facts {
+                provider: "imap",
+                ..working(&good)
+            }),
             late(Why::Periodic)
         );
         assert_eq!(
-            state_of(&Facts { provider: "pop3", computer_chosen: true, ..working(&good) }),
+            state_of(&Facts {
+                provider: "pop3",
+                computer_chosen: true,
+                ..working(&good)
+            }),
             late(Why::ComputerPending)
         );
         assert_eq!(
-            state_of(&Facts { watch: None, ..working(&good) }),
+            state_of(&Facts {
+                watch: None,
+                ..working(&good)
+            }),
             late(Why::NotSetUp)
         );
         assert_eq!(
-            state_of(&Facts { registered: false, ..working(&good) }),
+            state_of(&Facts {
+                registered: false,
+                ..working(&good)
+            }),
             late(Why::NotRegistered)
         );
         assert_eq!(
-            state_of(&Facts { downgraded: true, ..working(&good) }),
+            state_of(&Facts {
+                downgraded: true,
+                ..working(&good)
+            }),
             late(Why::Downgraded)
         );
         assert_eq!(
-            state_of(&Facts { ios: true, ..working(&good) }),
+            state_of(&Facts {
+                ios: true,
+                ..working(&good)
+            }),
             late(Why::GmailDelayed)
         );
         assert_eq!(
-            state_of(&Facts { ios: true, filtering: true, ..working(&good) }),
+            state_of(&Facts {
+                ios: true,
+                filtering: true,
+                ..working(&good)
+            }),
             (State::Immediate, None)
         );
         assert_eq!(
-            state_of(&Facts { gmail_configured: false, ..working(&good) }),
+            state_of(&Facts {
+                gmail_configured: false,
+                ..working(&good)
+            }),
             late(Why::Unconfigured)
         );
         assert_eq!(
-            state_of(&Facts { now: 2_000, ..working(&good) }),
+            state_of(&Facts {
+                now: 2_000,
+                ..working(&good)
+            }),
             late(Why::NotSetUp)
         );
         // Fast alerts: every watcher state replaces the fast label with its reason.
         let fast = |watch_state, accepted| Facts {
             provider: "imap",
-            fast: Some(FastFacts { watch_state, accepted }),
+            fast: Some(FastFacts {
+                watch_state,
+                accepted,
+            }),
             ..working(&good)
         };
         assert_eq!(state_of(&fast(Some("active"), true)), (State::Fast, None));
@@ -688,9 +758,15 @@ mod tests {
         ] {
             assert_eq!(state_of(&fast(watch_state, true)), late(why));
         }
-        assert_eq!(state_of(&fast(Some("active"), false)), late(Why::FastPending));
         assert_eq!(
-            state_of(&Facts { downgraded: true, ..fast(Some("active"), true) }),
+            state_of(&fast(Some("active"), false)),
+            late(Why::FastPending)
+        );
+        assert_eq!(
+            state_of(&Facts {
+                downgraded: true,
+                ..fast(Some("active"), true)
+            }),
             late(Why::Downgraded)
         );
         for (code, why) in [
@@ -698,12 +774,22 @@ mod tests {
             ("PROVIDER_UNCONFIRMED", Why::ProviderUnconfirmed),
             ("PORT_NOT_ALLOWED", Why::ServerRefused),
         ] {
-            let facts = Facts { provider: "imap", refused: Some(code), ..working(&good) };
+            let facts = Facts {
+                provider: "imap",
+                refused: Some(code),
+                ..working(&good)
+            };
             assert_eq!(state_of(&facts), late(why));
         }
-        let taken = Watch { held_elsewhere: true, ..watch() };
+        let taken = Watch {
+            held_elsewhere: true,
+            ..watch()
+        };
         assert_eq!(state_of(&working(&taken)), late(Why::OtherDevice));
-        let waiting = Watch { needs_app: true, ..watch() };
+        let waiting = Watch {
+            needs_app: true,
+            ..watch()
+        };
         assert_eq!(state_of(&working(&waiting)), late(Why::NeedsSignIn));
     }
 }

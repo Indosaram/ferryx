@@ -134,8 +134,7 @@ pub(super) fn send(
             .request(verb.clone(), format!("{}{path}", relay.url))
             .timeout(timeout);
         if let Some(key) = key {
-            for (name, value) in
-                signed_headers(key, method, &path, &body, timestamp, &random_id())
+            for (name, value) in signed_headers(key, method, &path, &body, timestamp, &random_id())
             {
                 request = request.header(name, value);
             }

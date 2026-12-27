@@ -55,17 +55,17 @@ pub fn seal_key_account(grant: &str) -> String {
 /// Validates a device grant identifier before using it as a Keychain/preference key.
 pub fn validate_grant(grant: &str) -> Result<String, String> {
     let trimmed = grant.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 200
-        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
-    {
+    if trimmed.is_empty() || trimmed.len() > 200 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("invalid push grant identifier".to_string());
     }
     Ok(trimmed.to_string())
 }
 
 /// Generates a fresh CSPRNG 32-byte push seal key encoded as base64url (no padding).
-#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub fn generate_seal_key_b64() -> String {
     let mut raw = Zeroizing::new([0u8; KEY_LEN]);
     OsRng.fill_bytes(raw.as_mut());
@@ -116,16 +116,30 @@ impl IosKeychainSealStore {
         unsafe { core_foundation::string::CFString::wrap_under_get_rule(constant) }
     }
 
-    fn base_query(account: &str) -> Vec<(core_foundation::string::CFString, core_foundation::base::CFType)> {
+    fn base_query(
+        account: &str,
+    ) -> Vec<(
+        core_foundation::string::CFString,
+        core_foundation::base::CFType,
+    )> {
         use core_foundation::base::TCFType;
         use core_foundation::string::CFString;
         use security_framework_sys::item::{
             kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword,
         };
         vec![
-            (Self::cf_key(unsafe { kSecClass }), Self::cf_key(unsafe { kSecClassGenericPassword }).as_CFType()),
-            (Self::cf_key(unsafe { kSecAttrService }), CFString::new(KEYCHAIN_SERVICE).as_CFType()),
-            (Self::cf_key(unsafe { kSecAttrAccount }), CFString::new(account).as_CFType()),
+            (
+                Self::cf_key(unsafe { kSecClass }),
+                Self::cf_key(unsafe { kSecClassGenericPassword }).as_CFType(),
+            ),
+            (
+                Self::cf_key(unsafe { kSecAttrService }),
+                CFString::new(KEYCHAIN_SERVICE).as_CFType(),
+            ),
+            (
+                Self::cf_key(unsafe { kSecAttrAccount }),
+                CFString::new(account).as_CFType(),
+            ),
         ]
     }
 }
@@ -143,7 +157,10 @@ impl SealKeyStore for IosKeychainSealStore {
 
         let account = seal_key_account(grant);
         let mut pairs = Self::base_query(&account);
-        pairs.push((Self::cf_key(unsafe { kSecReturnData }), CFBoolean::true_value().as_CFType()));
+        pairs.push((
+            Self::cf_key(unsafe { kSecReturnData }),
+            CFBoolean::true_value().as_CFType(),
+        ));
         let query = CFDictionary::from_CFType_pairs(&pairs);
         let mut result: CFTypeRef = std::ptr::null();
         // SAFETY: valid CFDictionary query and out-pointer.
@@ -178,7 +195,10 @@ impl SealKeyStore for IosKeychainSealStore {
         let _ = unsafe { SecItemDelete(existing.as_concrete_TypeRef()) };
 
         let mut attrs = Self::base_query(&account);
-        attrs.push((Self::cf_key(unsafe { kSecValueData }), CFData::from_buffer(raw.as_ref()).as_CFType()));
+        attrs.push((
+            Self::cf_key(unsafe { kSecValueData }),
+            CFData::from_buffer(raw.as_ref()).as_CFType(),
+        ));
         attrs.push((
             Self::cf_key(unsafe { kSecAttrAccessible }),
             Self::cf_key(unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }).as_CFType(),
@@ -223,7 +243,12 @@ pub fn ensure_push_seal_key(grant: &str) -> Result<String, String> {
     let env: &mut JNIEnv = &mut guard;
     let outcome = (|| -> jni::errors::Result<String> {
         let loader = env
-            .call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+            .call_method(
+                &app_context,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
             .l()?;
         let class_name = env.new_string(BRIDGE_CLASS)?;
         let class = env
@@ -287,7 +312,10 @@ impl std::fmt::Display for PushSealError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PayloadTooLarge { size } => {
-                write!(f, "push payload exceeds MAX_SEALED_BYTES ({size} > {MAX_SEALED_BYTES})")
+                write!(
+                    f,
+                    "push payload exceeds MAX_SEALED_BYTES ({size} > {MAX_SEALED_BYTES})"
+                )
             }
             Self::UnsupportedVersion(v) => write!(f, "unsupported sealed push version: {v}"),
             Self::InvalidKey => write!(f, "invalid push seal key length or encoding"),
@@ -295,7 +323,10 @@ impl std::fmt::Display for PushSealError {
             Self::InvalidEncoding(e) => write!(f, "invalid base64url encoding: {e}"),
             Self::AuthFailed => write!(f, "AEAD authentication failed"),
             Self::ReplayRejected { grant, seq, id } => {
-                write!(f, "replayed or out-of-order push envelope (grant={grant}, seq={seq}, id={id})")
+                write!(
+                    f,
+                    "replayed or out-of-order push envelope (grant={grant}, seq={seq}, id={id})"
+                )
             }
             Self::CryptoFailed => write!(f, "push seal encryption failed"),
             Self::Storage(e) => write!(f, "seq ledger storage error: {e}"),
@@ -364,7 +395,12 @@ pub fn structural_key(kind: &str, session_id: &str, action_type: &str) -> String
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             .collect::<String>()
     };
-    format!("{}:{}:{}", clean(kind), clean(session_id), clean(action_type))
+    format!(
+        "{}:{}:{}",
+        clean(kind),
+        clean(session_id),
+        clean(action_type)
+    )
 }
 
 /// Decodes a 32-byte base64url (no-pad) or standard base64 key.
@@ -596,8 +632,7 @@ impl SeqLedger {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| PushSealError::Storage(e.to_string()))?;
         }
-        let bytes =
-            serde_json::to_vec(self).map_err(|e| PushSealError::Storage(e.to_string()))?;
+        let bytes = serde_json::to_vec(self).map_err(|e| PushSealError::Storage(e.to_string()))?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, &bytes).map_err(|e| PushSealError::Storage(e.to_string()))?;
         if let Err(e) = std::fs::rename(&tmp, path) {
@@ -774,7 +809,10 @@ mod tests {
         assert_eq!(out, plaintext);
 
         let other = derive_push_key(master_key.as_ref(), &[], b"ferryx-secret-seal-v1");
-        assert_ne!(derive_default_push_key(&master_key).as_ref(), other.as_ref());
+        assert_ne!(
+            derive_default_push_key(&master_key).as_ref(),
+            other.as_ref()
+        );
     }
 
     #[test]

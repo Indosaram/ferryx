@@ -52,9 +52,12 @@ pub fn announce(
 ) {
     let mut shown = false;
     for arrival in arrivals {
-        let Some((title, body)) =
-            rule.alert(new_mail, &arrival.category, &arrival.sender, &arrival.subject)
-        else {
+        let Some((title, body)) = rule.alert(
+            new_mail,
+            &arrival.category,
+            &arrival.sender,
+            &arrival.subject,
+        ) else {
             continue;
         };
         let key = notification_key(account_id, &arrival.message_id);
@@ -140,9 +143,12 @@ pub fn announce_slot(
     let mut newest: Option<(u64, String, String)> = None;
     let mut latest_arrival = i64::MIN;
     for arrival in arrivals {
-        let Some((title, body)) =
-            rule.alert(new_mail, &arrival.category, &arrival.sender, &arrival.subject)
-        else {
+        let Some((title, body)) = rule.alert(
+            new_mail,
+            &arrival.category,
+            &arrival.sender,
+            &arrival.subject,
+        ) else {
             continue;
         };
         let key = notification_key(account_id, &arrival.message_id);
@@ -151,7 +157,10 @@ pub fn announce_slot(
         }
         keys.push(key);
         latest_arrival = latest_arrival.max(arrival.arrived_at_ms);
-        if newest.as_ref().is_none_or(|(cursor, ..)| arrival.cursor >= *cursor) {
+        if newest
+            .as_ref()
+            .is_none_or(|(cursor, ..)| arrival.cursor >= *cursor)
+        {
             newest = Some((arrival.cursor, title, body));
         }
     }
@@ -198,7 +207,13 @@ pub fn announce_report(report: &RunOnceReport, slots: &BTreeMap<String, Slot>) {
             }
             continue;
         }
-        announce(&sink, &account.account_id, rule, &new_mail, &account.arrivals);
+        announce(
+            &sink,
+            &account.account_id,
+            rule,
+            &new_mail,
+            &account.arrivals,
+        );
         // A later sync with nothing new removes the generic alert only when nothing it may
         // have stood for is still unannounced.
         #[cfg(target_os = "android")]
@@ -291,10 +306,25 @@ mod tests {
     fn the_fallback_is_removed_only_by_an_announced_message() {
         let sink = Fake::default();
         announce(&sink, "a", AlertRule::default(), "New mail", &[]);
-        assert!(sink.1.lock().expect("lock").is_empty(), "nothing new proves nothing");
-        announce(&sink, "a", AlertRule::default(), "New mail", &[arrival("<1@x>", "Hi")]);
+        assert!(
+            sink.1.lock().expect("lock").is_empty(),
+            "nothing new proves nothing"
+        );
+        announce(
+            &sink,
+            "a",
+            AlertRule::default(),
+            "New mail",
+            &[arrival("<1@x>", "Hi")],
+        );
         // A message another path announced already counts too.
-        announce(&sink, "a", AlertRule::default(), "New mail", &[arrival("<1@x>", "Hi")]);
+        announce(
+            &sink,
+            "a",
+            AlertRule::default(),
+            "New mail",
+            &[arrival("<1@x>", "Hi")],
+        );
         assert_eq!(*sink.1.lock().expect("lock"), ["a", "a"]);
     }
 
@@ -309,7 +339,13 @@ mod tests {
             category: "newsletter".into(),
             ..arrival("<n@x>", "Digest")
         };
-        announce(&sink, "a", rule, "New mail", &[newsletter, arrival("<p@x>", "Lunch")]);
+        announce(
+            &sink,
+            "a",
+            rule,
+            "New mail",
+            &[newsletter, arrival("<p@x>", "Lunch")],
+        );
         let posted = sink.0.lock().expect("lock");
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].1, "Lunch");
@@ -335,10 +371,18 @@ mod tests {
             Ok(())
         }
         fn listed_count(&self, slot: &str) -> Result<usize, String> {
-            Ok(self.listed.lock().expect("lock").get(slot).map_or(0, |a| a.count))
+            Ok(self
+                .listed
+                .lock()
+                .expect("lock")
+                .get(slot)
+                .map_or(0, |a| a.count))
         }
         fn post_slot(&self, slot: &str, alert: &SlotAlert) -> Result<(), String> {
-            self.listed.lock().expect("lock").insert(slot.into(), alert.clone());
+            self.listed
+                .lock()
+                .expect("lock")
+                .insert(slot.into(), alert.clone());
             Ok(())
         }
         fn record(&self, keys: &[String]) -> Result<(), String> {
@@ -352,8 +396,15 @@ mod tests {
             id: format!("slot-{account}"),
             handle: Some("h".into()),
         };
-        announce_slot(sink, account, &slot, AlertRule::default(), "New mail", arrivals)
-            .expect("announced");
+        announce_slot(
+            sink,
+            account,
+            &slot,
+            AlertRule::default(),
+            "New mail",
+            arrivals,
+        )
+        .expect("announced");
     }
 
     fn listed(sink: &Slots, account: &str) -> SlotAlert {
@@ -372,7 +423,10 @@ mod tests {
             ..arrival("<2@x>", "Two")
         };
         pass(&sink, "a", &[newer]);
-        assert_eq!((listed(&sink, "a").body.as_str(), listed(&sink, "a").count), ("Two", 2));
+        assert_eq!(
+            (listed(&sink, "a").body.as_str(), listed(&sink, "a").count),
+            ("Two", 2)
+        );
         // A repeated signal finds nothing new and posts nothing.
         pass(&sink, "a", &[arrival("<1@x>", "One")]);
         assert_eq!(listed(&sink, "a").body, "Two");
@@ -408,8 +462,15 @@ mod tests {
             handle: None,
         };
         let arrivals = [arrival("<1@x>", "One")];
-        announce_slot(&sink, "a", &slot, AlertRule::default(), "New mail", &arrivals)
-            .expect("announced");
+        announce_slot(
+            &sink,
+            "a",
+            &slot,
+            AlertRule::default(),
+            "New mail",
+            &arrivals,
+        )
+        .expect("announced");
         assert!(!listed(&sink, "a").silent);
     }
 
@@ -419,7 +480,10 @@ mod tests {
         let full: Vec<String> = (0..LEDGER_LIMIT).map(|n| n.to_string()).collect();
         let next = announced(full, "new").expect("added");
         assert_eq!(next.len(), LEDGER_LIMIT);
-        assert_eq!((next[0].as_str(), next[LEDGER_LIMIT - 1].as_str()), ("1", "new"));
+        assert_eq!(
+            (next[0].as_str(), next[LEDGER_LIMIT - 1].as_str()),
+            ("1", "new")
+        );
     }
 
     /// The Swift extension pins the same value in `mail_alert_test.swift`.

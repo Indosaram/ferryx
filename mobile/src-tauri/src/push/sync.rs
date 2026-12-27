@@ -15,7 +15,10 @@ use crate::mail::arrivals;
 use crate::mail::commands::MailHost;
 use crate::mail::keystore::{self, MailPlatform};
 
-#[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios", test)),
+    allow(dead_code)
+)]
 pub enum PhoneSync {
     /// The process hosts the app: its host opens the store, so events reach the webview.
     App(Arc<MailHost>),

@@ -77,7 +77,8 @@ pub(super) fn present(
                 return finish(None);
             }
             // SAFETY: the pointer is the live UIViewController Tauri owns for this window.
-            let controller: &UIViewController = unsafe { &*(controller as *const UIViewController) };
+            let controller: &UIViewController =
+                unsafe { &*(controller as *const UIViewController) };
             let Some(window) = controller.view().and_then(|view| view.window()) else {
                 return finish(None);
             };

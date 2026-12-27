@@ -95,9 +95,10 @@ fn exception_code(env: &mut JNIEnv) -> Option<String> {
 
 fn command_error(code: String) -> MailCommandError {
     match code.as_str() {
-        "OAUTH_DENIED" => {
-            MailCommandError::new("OAUTH_DENIED", "access was not granted; no account was added")
-        }
+        "OAUTH_DENIED" => MailCommandError::new(
+            "OAUTH_DENIED",
+            "access was not granted; no account was added",
+        ),
         "CONSENT_REQUIRED" => {
             MailCommandError::new("OAUTH_CONSENT_REQUIRED", "sign in to this account again")
         }
@@ -126,9 +127,7 @@ pub(super) fn google_id_token(client_id: &str, nonce: &str) -> Result<String, Ma
 }
 
 pub(super) fn open_browser(url: &str) -> Result<(), MailCommandError> {
-    call("openBrowser", &[url])
-        .map(drop)
-        .map_err(command_error)
+    call("openBrowser", &[url]).map(drop).map_err(command_error)
 }
 
 struct AndroidTokens;

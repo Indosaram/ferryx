@@ -12,6 +12,7 @@ import path from "node:path";
 // minimum Gradle 8.13). We pin the latest 8.x line known on Google Maven.
 export const ANDROID_SDK = 36;
 export const AGP_VERSION = "8.13.2";
+export const KOTLIN_VERSION = "2.1.21";
 export const GRADLE_VERSION = "8.14.3";
 // r28+ links native libraries with 16 KB ELF alignment (Play requirement for API 35+).
 export const NDK_VERSION = "28.2.13676358";
@@ -143,6 +144,11 @@ function replaceRequired(source, pattern, replacement, label) {
 
 export function patchAgp(source) {
   return replaceRequired(source, /com\.android\.tools\.build:gradle:[^"\s]+/, `com.android.tools.build:gradle:${AGP_VERSION}`, "AGP classpath");
+}
+
+/** Root build.gradle.kts: the template's Kotlin 1.9 cannot read the Kotlin 2.1 metadata of androidx.car.app 1.8. */
+export function patchKotlin(source) {
+  return replaceRequired(source, /org\.jetbrains\.kotlin:kotlin-gradle-plugin:[^"\s]+/, `org.jetbrains.kotlin:kotlin-gradle-plugin:${KOTLIN_VERSION}`, "Kotlin classpath");
 }
 
 /**

@@ -113,7 +113,10 @@ impl Alerts<'_> {
         for handle in state.host_removals.clone() {
             let path = format!("/mailboxes/{handle}/host-watcher");
             let reply = self.request(state, "DELETE", &path, String::new())?;
-            if !matches!((reply.status, reply.code()), (204, _) | (404, "MAILBOX_NOT_FOUND")) {
+            if !matches!(
+                (reply.status, reply.code()),
+                (204, _) | (404, "MAILBOX_NOT_FOUND")
+            ) {
                 return Err(reply.error());
             }
             state.host_removals.retain(|queued| queued != &handle);
@@ -145,7 +148,10 @@ impl Alerts<'_> {
 pub(super) fn account(account_id: &str) -> Result<(String, String), MailCommandError> {
     let unavailable = |error: String| MailCommandError::new("MAIL_UNAVAILABLE", error);
     let ctx = ferryx_mail::state::ctx().map_err(|error| unavailable(error.to_string()))?;
-    let conn = ctx.pool.get().map_err(|error| unavailable(error.to_string()))?;
+    let conn = ctx
+        .pool
+        .get()
+        .map_err(|error| unavailable(error.to_string()))?;
     let account = ferryx_mail::account::load_account(&conn, account_id)
         .map_err(|error| unavailable(error.to_string()))?;
     let provider = match account.auth_type.as_str() {

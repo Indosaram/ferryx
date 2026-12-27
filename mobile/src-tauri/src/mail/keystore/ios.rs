@@ -40,9 +40,18 @@ fn key(constant: CFStringRef) -> CFString {
 
 fn item_query(name: &str) -> Vec<(CFString, CFType)> {
     vec![
-        (key(unsafe { kSecClass }), key(unsafe { kSecClassGenericPassword }).as_CFType()),
-        (key(unsafe { kSecAttrService }), CFString::new(SERVICE).as_CFType()),
-        (key(unsafe { kSecAttrAccount }), CFString::new(name).as_CFType()),
+        (
+            key(unsafe { kSecClass }),
+            key(unsafe { kSecClassGenericPassword }).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrService }),
+            CFString::new(SERVICE).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrAccount }),
+            CFString::new(name).as_CFType(),
+        ),
     ]
 }
 
@@ -57,9 +66,18 @@ pub(crate) fn replace_shared_item(
     value: Option<&[u8]>,
 ) -> Result<(), KeystoreError> {
     let query = vec![
-        (key(unsafe { kSecClass }), key(unsafe { kSecClassGenericPassword }).as_CFType()),
-        (key(unsafe { kSecAttrService }), CFString::new(service).as_CFType()),
-        (key(unsafe { kSecAttrAccount }), CFString::new(account).as_CFType()),
+        (
+            key(unsafe { kSecClass }),
+            key(unsafe { kSecClassGenericPassword }).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrService }),
+            CFString::new(service).as_CFType(),
+        ),
+        (
+            key(unsafe { kSecAttrAccount }),
+            CFString::new(account).as_CFType(),
+        ),
     ];
     let found = CFDictionary::from_CFType_pairs(&query);
     // SAFETY: a valid query dictionary.
@@ -71,7 +89,10 @@ pub(crate) fn replace_shared_item(
         return Ok(());
     };
     let mut attributes = query;
-    attributes.push((key(unsafe { kSecValueData }), CFData::from_buffer(value).as_CFType()));
+    attributes.push((
+        key(unsafe { kSecValueData }),
+        CFData::from_buffer(value).as_CFType(),
+    ));
     attributes.push((
         key(unsafe { kSecAttrAccessible }),
         key(unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }).as_CFType(),
@@ -91,7 +112,11 @@ impl MailPlatform for IosKeychain {
     /// found without an `AppHandle` so a background launch can use it.
     fn data_dir(&self) -> Result<PathBuf, KeystoreError> {
         std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join("Library/Application Support").join(BUNDLE_ID))
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library/Application Support")
+                    .join(BUNDLE_ID)
+            })
             .ok_or_else(|| KeystoreError::Unavailable("no app container".to_string()))
     }
 
@@ -113,7 +138,10 @@ impl MailPlatform for IosKeychain {
 
     fn load(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
         let mut query = item_query(name);
-        query.push((key(unsafe { kSecReturnData }), CFBoolean::true_value().as_CFType()));
+        query.push((
+            key(unsafe { kSecReturnData }),
+            CFBoolean::true_value().as_CFType(),
+        ));
         let query = CFDictionary::from_CFType_pairs(&query);
         let mut result: CFTypeRef = std::ptr::null();
         // SAFETY: a valid query dictionary and out pointer.
@@ -132,7 +160,10 @@ impl MailPlatform for IosKeychain {
     /// Only adds: an existing item is never overwritten.
     fn store(&self, name: &str, secret: &[u8; 32]) -> Result<(), KeystoreError> {
         let mut attributes = item_query(name);
-        attributes.push((key(unsafe { kSecValueData }), CFData::from_buffer(secret).as_CFType()));
+        attributes.push((
+            key(unsafe { kSecValueData }),
+            CFData::from_buffer(secret).as_CFType(),
+        ));
         attributes.push((
             key(unsafe { kSecAttrAccessible }),
             key(unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }).as_CFType(),

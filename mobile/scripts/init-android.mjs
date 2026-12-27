@@ -5,7 +5,7 @@ import path from "node:path";
 import {
   MAIN_ACTIVITY, NDK_VERSION, GOOGLE_SERVICES_TARGET, installAndroidAuto, installAndroidExtensions, installBiometricBridge, installHapticsBridge, installMailAttachmentBridge, installMailAuthBridge, installMailKeystoreBridge,
   installNetworkSecurityConfig, installNotificationTapBridge, installPushBridge, installRustlsVerifierKeepRule,
-  installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchAppGradleFirebaseGuard, patchAppGradleRustlsVerifier, patchBuildTask, patchColors, patchGoogleServicesClasspath,
+  installTranscriptExportBridge, patchAgp, patchAppGradle, patchAppGradleAndroidAuto, patchAppGradleFirebaseGuard, patchAppGradleRustlsVerifier, patchBuildTask, patchColors, patchGoogleServicesClasspath, patchKotlin,
   patchGradleProperties, patchGradleWrapper, patchManifestAndroidAuto, patchManifestExtensions, patchManifestNetworkSecurity, patchTheme,
 } from "./android-patches.mjs";
 import { installMailNoticeBridge, patchManifestMailNotice } from "./android-mail-notice.mjs";
@@ -37,7 +37,10 @@ function patch(file, transform) {
   const target = path.join(gen, file);
   writeFileSync(target, transform(readFileSync(target, "utf8")));
 }
-patch("build.gradle.kts", s => (fcm ? patchGoogleServicesClasspath(patchAgp(s)) : patchAgp(s)));
+patch("build.gradle.kts", s => {
+  const out = patchKotlin(patchAgp(s));
+  return fcm ? patchGoogleServicesClasspath(out) : out;
+});
 patch("buildSrc/build.gradle.kts", patchAgp);
 patch("gradle/wrapper/gradle-wrapper.properties", patchGradleWrapper);
 patch("app/build.gradle.kts", s => {

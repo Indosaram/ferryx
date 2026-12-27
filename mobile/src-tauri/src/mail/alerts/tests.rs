@@ -95,7 +95,10 @@ impl Fake {
                         })
                     })
                     .collect();
-                (200, json!({ "mailboxes": list, "alertsOff": self.alerts_off }))
+                (
+                    200,
+                    json!({ "mailboxes": list, "alertsOff": self.alerts_off }),
+                )
             }
             ("PUT", _) if handle.ends_with("/host-watcher") => {
                 (200, json!({ "watchState": "active", "watchStateNum": 1 }))
@@ -133,7 +136,10 @@ fn serve(stream: TcpStream, fake: &Mutex<Fake>) -> std::io::Result<()> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut parts = line.split_whitespace().map(str::to_string);
-    let (method, path) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let (method, path) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
     let mut headers = HashMap::new();
     loop {
         let mut header = String::new();
@@ -152,7 +158,10 @@ fn serve(stream: TcpStream, fake: &Mutex<Fake>) -> std::io::Result<()> {
     let body = String::from_utf8(body).expect("utf-8 body");
 
     let below = path.strip_prefix(client::BASE_PATH).expect("registry path");
-    let device = headers.get("x-ferryx-device-key").cloned().unwrap_or_default();
+    let device = headers
+        .get("x-ferryx-device-key")
+        .cloned()
+        .unwrap_or_default();
     if below != "/register" {
         let key: [u8; 32] = URL_SAFE_NO_PAD
             .decode(&device)
@@ -163,13 +172,8 @@ fn serve(stream: TcpStream, fake: &Mutex<Fake>) -> std::io::Result<()> {
             .decode(&headers["x-ferryx-signature"])
             .expect("signature");
         let timestamp = headers["x-ferryx-timestamp"].parse().expect("timestamp");
-        let message = client::signing_string(
-            &method,
-            &path,
-            &body,
-            timestamp,
-            &headers["x-ferryx-nonce"],
-        );
+        let message =
+            client::signing_string(&method, &path, &body, timestamp, &headers["x-ferryx-nonce"]);
         VerifyingKey::from_bytes(&key)
             .expect("public key")
             .verify(
@@ -277,7 +281,13 @@ impl MailPlatform for Phone {
         Ok(())
     }
     fn load(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
-        Ok(self.secrets.lock().unwrap().get(name).cloned().map(Zeroizing::new))
+        Ok(self
+            .secrets
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .map(Zeroizing::new))
     }
     fn store(&self, name: &str, secret: &[u8; 32]) -> Result<(), KeystoreError> {
         self.secrets
@@ -369,7 +379,10 @@ fn registration_is_confirmed_by_the_pushed_nonce() {
     assert_eq!(alerts(&phone, &relay, 100).status(), Ok(AlertsStatus::Off));
     phone.token("first");
     alerts(&phone, &relay, 100).enable().expect("enable");
-    assert_eq!(alerts(&phone, &relay, 100).status(), Ok(AlertsStatus::Pending));
+    assert_eq!(
+        alerts(&phone, &relay, 100).status(),
+        Ok(AlertsStatus::Pending)
+    );
     let (_, body) = requests(&fake, "POST", "/register").remove(0);
     assert_eq!(body["pushPlatform"], "apns");
     assert_eq!(body["apnsEnv"], "sandbox");
@@ -385,7 +398,10 @@ fn registration_is_confirmed_by_the_pushed_nonce() {
     );
     assert_eq!(outcome, HookOutcome::Synced { inserted: 0 });
     assert_eq!(requests(&fake, "POST", "/confirm")[0].1["nonce"], "n-1");
-    assert_eq!(alerts(&phone, &relay, 100).status(), Ok(AlertsStatus::Registered));
+    assert_eq!(
+        alerts(&phone, &relay, 100).status(),
+        Ok(AlertsStatus::Registered)
+    );
     assert_eq!(TokenStore::open(&phone).unwrap().pending(), None);
 }
 
@@ -422,14 +438,20 @@ fn a_rotated_token_is_registered_and_confirmed_with_the_same_identity() {
     let phone = Phone::new();
     registered(&phone, &relay, 100);
     phone.token("second");
-    alerts(&phone, &relay, 200).run(Reason::Background).expect("run");
+    alerts(&phone, &relay, 200)
+        .run(Reason::Background)
+        .expect("run");
     // The challenge is still valid: no second registration yet.
-    alerts(&phone, &relay, 201).run(Reason::Background).expect("run");
+    alerts(&phone, &relay, 201)
+        .run(Reason::Background)
+        .expect("run");
     let registrations = requests(&fake, "POST", "/register");
     assert_eq!(registrations.len(), 2);
     assert_eq!(registrations[0].0, registrations[1].0);
     assert_eq!(registrations[1].1["pushToken"], "second");
-    alerts(&phone, &relay, 202).confirm("again").expect("confirm");
+    alerts(&phone, &relay, 202)
+        .confirm("again")
+        .expect("confirm");
     assert_eq!(TokenStore::open(&phone).unwrap().pending(), None);
 }
 
@@ -452,7 +474,11 @@ fn check_ins_keep_the_interval_unless_something_forces_them() {
     run(later + 2, Reason::AttentionNotice);
     run(later + 3, Reason::Foreground);
     run(later + 4, Reason::Foreground);
-    assert_eq!(count(), 4, "the notice lasts until a foreground run checked in");
+    assert_eq!(
+        count(),
+        4,
+        "the notice lasts until a foreground run checked in"
+    );
 
     // A fast mailbox that is not active checks in on every run.
     let mailbox = alerts(&phone, &relay, later + 5)
@@ -493,8 +519,18 @@ fn a_switched_off_relay_is_learned_at_check_in_and_asked_again_every_run() {
     let (relay, fake) = fake_relay();
     let phone = Phone::new();
     registered(&phone, &relay, 1_000);
-    let run = |now: u64| alerts(&phone, &relay, now).run(Reason::Background).expect("run");
-    let off = || alerts(&phone, &relay, 0).load().expect("read").expect("state").alerts_off;
+    let run = |now: u64| {
+        alerts(&phone, &relay, now)
+            .run(Reason::Background)
+            .expect("run")
+    };
+    let off = || {
+        alerts(&phone, &relay, 0)
+            .load()
+            .expect("read")
+            .expect("state")
+            .alerts_off
+    };
     let later = 1_000 + CHECKIN_INTERVAL_SECS;
 
     fake.lock().unwrap().alerts_off = true;
@@ -531,13 +567,17 @@ fn an_offline_removal_is_retried_and_unregisters_after_the_watcher_acknowledged(
     );
 
     fake.lock().unwrap().offline = false;
-    alerts(&phone, &relay, 102).run(Reason::Foreground).expect("run");
+    alerts(&phone, &relay, 102)
+        .run(Reason::Foreground)
+        .expect("run");
     assert!(fake.lock().unwrap().mailboxes.is_empty());
     assert_eq!(alerts(&phone, &relay, 102).deletion_pending("a"), Ok(true));
     assert!(requests(&fake, "DELETE", "/device").is_empty());
 
     fake.lock().unwrap().watcher_pending.remove(&handle);
-    alerts(&phone, &relay, 103).run(Reason::Background).expect("run");
+    alerts(&phone, &relay, 103)
+        .run(Reason::Background)
+        .expect("run");
     assert_eq!(alerts(&phone, &relay, 103).deletion_pending("a"), Ok(false));
     assert_eq!(requests(&fake, "DELETE", "/device").len(), 1);
     assert_eq!(alerts(&phone, &relay, 103).status(), Ok(AlertsStatus::Off));
@@ -586,13 +626,21 @@ fn a_removal_that_ended_before_it_was_queued_is_found_again() {
     let unreadable = alerts(&phone, &relay, 102)
         .reconcile_accounts(|| Err(AlertsError::Storage("locked".into())));
     assert!(unreadable.is_err());
-    assert_eq!(alerts(&phone, &relay, 102).deletion_pending("removed"), Ok(false));
+    assert_eq!(
+        alerts(&phone, &relay, 102).deletion_pending("removed"),
+        Ok(false)
+    );
 
     alerts(&phone, &relay, 103)
         .reconcile_accounts(|| Ok(vec!["kept".into()]))
         .expect("reconcile");
-    assert_eq!(alerts(&phone, &relay, 103).deletion_pending("removed"), Ok(true));
-    alerts(&phone, &relay, 104).run(Reason::Foreground).expect("run");
+    assert_eq!(
+        alerts(&phone, &relay, 103).deletion_pending("removed"),
+        Ok(true)
+    );
+    alerts(&phone, &relay, 104)
+        .run(Reason::Foreground)
+        .expect("run");
     assert_eq!(fake.lock().unwrap().mailboxes.len(), 1);
     assert!(requests(&fake, "DELETE", "/device").is_empty());
 }
@@ -604,7 +652,10 @@ fn a_wrong_phone_clock_is_corrected_from_the_relay() {
     fake.lock().unwrap().clock = Some(1_000_000);
     registered(&phone, &relay, 100);
     assert_eq!(requests(&fake, "POST", "/confirm").len(), 1);
-    assert_eq!(alerts(&phone, &relay, 100).status(), Ok(AlertsStatus::Registered));
+    assert_eq!(
+        alerts(&phone, &relay, 100).status(),
+        Ok(AlertsStatus::Registered)
+    );
 }
 
 #[test]
@@ -612,7 +663,9 @@ fn a_phone_that_never_turned_alerts_on_is_left_alone() {
     let (relay, fake) = fake_relay();
     let phone = Phone::new();
     phone.token("agent-alerts-only");
-    alerts(&phone, &relay, 100).run(Reason::Foreground).expect("run");
+    alerts(&phone, &relay, 100)
+        .run(Reason::Foreground)
+        .expect("run");
     alerts(&phone, &relay, 100)
         .queue_mailbox_deletion("a")
         .expect("removal");
@@ -636,7 +689,11 @@ fn a_computer_is_selected_without_a_server_watch_and_revoked_until_the_relay_con
     let (_, put) = requests(&fake, "PUT", "/mailboxes/handle1/host-watcher").remove(0);
     let hash = base64::engine::general_purpose::STANDARD
         .encode(sha2::Sha256::digest(chosen.capability.as_bytes()));
-    assert_eq!(put, json!({ "capabilityHash": hash }), "the capability stays on the paired route");
+    assert_eq!(
+        put,
+        json!({ "capabilityHash": hash }),
+        "the capability stays on the paired route"
+    );
     let late = |now| alerts(&phone, &relay, now).hosts().unwrap()[0].late;
     assert!(!late(100));
     alerts(&phone, &relay, 200)
@@ -652,9 +709,16 @@ fn a_computer_is_selected_without_a_server_watch_and_revoked_until_the_relay_con
     assert!(alerts(&phone, &relay, 300).remove_host("a").is_err());
     assert!(alerts(&phone, &relay, 300).hosts().unwrap().is_empty());
     fake.lock().unwrap().offline = false;
-    alerts(&phone, &relay, 400).run(Reason::Background).expect("revoked");
-    alerts(&phone, &relay, 500).run(Reason::Background).expect("nothing left");
-    assert_eq!(requests(&fake, "DELETE", "/mailboxes/handle1/host-watcher").len(), 1);
+    alerts(&phone, &relay, 400)
+        .run(Reason::Background)
+        .expect("revoked");
+    alerts(&phone, &relay, 500)
+        .run(Reason::Background)
+        .expect("nothing left");
+    assert_eq!(
+        requests(&fake, "DELETE", "/mailboxes/handle1/host-watcher").len(),
+        1
+    );
 }
 
 #[test]
@@ -669,9 +733,13 @@ fn a_computer_is_not_selected_while_the_server_watches_or_still_deletes() {
             .code()
     };
 
-    alerts(&phone, &relay, 100).create_mailbox("a", &imap(true)).expect("fast");
+    alerts(&phone, &relay, 100)
+        .create_mailbox("a", &imap(true))
+        .expect("fast");
     assert_eq!(code("a"), "SERVER_WATCH_ACTIVE");
-    alerts(&phone, &relay, 100).delete_mailbox("a").expect("queued");
+    alerts(&phone, &relay, 100)
+        .delete_mailbox("a")
+        .expect("queued");
     assert_eq!(code("a"), "WATCH_DELETION_PENDING");
     assert!(fake
         .lock()
@@ -737,9 +805,8 @@ fn uploads(fake: &Mutex<Fake>, handle: &str) -> Vec<(u64, String)> {
                 .collect();
             let envelope: ferryx_mail_seal::Envelope =
                 serde_json::from_value(body).expect("envelope");
-            let opened =
-                ferryx_mail_seal::open(&watcher_keys().0, &device_id, handle, &envelope)
-                    .expect("the watcher opens it");
+            let opened = ferryx_mail_seal::open(&watcher_keys().0, &device_id, handle, &envelope)
+                .expect("the watcher opens it");
             (envelope.version, opened.password.clone())
         })
         .collect()
@@ -753,26 +820,42 @@ fn turning_fast_alerts_on_needs_consent_and_a_key_and_uploads_sealed() {
     let accounts = stored("secret-1");
     let at = |now| alerts(&phone, &relay, now);
 
-    let refused = at(100).turn_fast_on("a", 0, &sources(&accounts)).expect("answered");
+    let refused = at(100)
+        .turn_fast_on("a", 0, &sources(&accounts))
+        .expect("answered");
     assert_eq!(refused.problem.as_deref(), Some("MAIL_WATCH_CONSENT"));
     let unkeyed = fast::FastSources {
         accounts: &accounts,
         key: Err(ferryx_mail_seal::PinnedKeyError::Unconfigured),
     };
-    let unavailable = at(100).turn_fast_on("a", fast::CONSENT_VERSION, &unkeyed).expect("answered");
-    assert_eq!(unavailable.problem.as_deref(), Some("MAIL_WATCH_KEY_MISSING"));
+    let unavailable = at(100)
+        .turn_fast_on("a", fast::CONSENT_VERSION, &unkeyed)
+        .expect("answered");
+    assert_eq!(
+        unavailable.problem.as_deref(),
+        Some("MAIL_WATCH_KEY_MISSING")
+    );
     at(100).maintain_fast(&sources(&accounts));
-    assert!(requests(&fake, "POST", "/mailboxes").is_empty(), "nothing leaves before consent");
+    assert!(
+        requests(&fake, "POST", "/mailboxes").is_empty(),
+        "nothing leaves before consent"
+    );
 
     let on = at(100)
         .turn_fast_on("a", fast::CONSENT_VERSION, &sources(&accounts))
         .expect("on");
     assert_eq!(on.problem, None);
     let record = at(100).load().unwrap().unwrap().fast["a"].clone();
-    assert_eq!((record.consent_version, record.consented_at), (fast::CONSENT_VERSION, 100));
+    assert_eq!(
+        (record.consent_version, record.consented_at),
+        (fast::CONSENT_VERSION, 100)
+    );
     assert_eq!(uploads(&fake, "handle1")[0].1, "secret-1");
     let slot = at(100).slots().unwrap()["a"].id.clone();
-    assert_eq!(requests(&fake, "POST", "/mailboxes")[0].1["collapseId"], json!(slot));
+    assert_eq!(
+        requests(&fake, "POST", "/mailboxes")[0].1["collapseId"],
+        json!(slot)
+    );
 
     // Unchanged credentials are not sent again; a changed password is.
     at(101).maintain_fast(&sources(&accounts));
@@ -800,12 +883,18 @@ fn a_lost_record_is_uploaded_again_and_a_rejected_password_is_not() {
         number,
     };
 
-    fake.lock().unwrap().watch.insert("handle1".into(), ("missing".into(), 2));
+    fake.lock()
+        .unwrap()
+        .watch
+        .insert("handle1".into(), ("missing".into(), 2));
     at(200).run(report("missing", 2)).ok();
     at(200).maintain_fast(&sources(&accounts));
     assert_eq!(uploads(&fake, "handle1").len(), 2);
 
-    fake.lock().unwrap().watch.insert("handle1".into(), ("login-rejected".into(), 3));
+    fake.lock()
+        .unwrap()
+        .watch
+        .insert("handle1".into(), ("login-rejected".into(), 3));
     at(300).run(report("login-rejected", 3)).ok();
     at(300).maintain_fast(&sources(&accounts));
     at(301).maintain_fast(&sources(&accounts));
@@ -922,7 +1011,9 @@ fn a_watched_signal_whose_sync_fails_posts_the_accounts_fallback() {
     let (relay, _) = fake_relay();
     let phone = Phone::new();
     registered(&phone, &relay, 100);
-    alerts(&phone, &relay, 100).create_mailbox("a", &imap(false)).expect("create");
+    alerts(&phone, &relay, 100)
+        .create_mailbox("a", &imap(false))
+        .expect("create");
     let router = crate::push::Router::new();
     fast::register_handler(&router, relay.clone());
     let syncer = Unreachable(phone.clone(), Default::default());
@@ -931,7 +1022,10 @@ fn a_watched_signal_whose_sync_fails_posts_the_accounts_fallback() {
 
     for _ in 0..2 {
         let deadline = Instant::now() + Duration::from_secs(5);
-        assert_eq!(router.dispatch(&trigger, &syncer, deadline), HookOutcome::Failed);
+        assert_eq!(
+            router.dispatch(&trigger, &syncer, deadline),
+            HookOutcome::Failed
+        );
     }
     // The same identifier both times, so the second replaces the first.
     assert_eq!(*syncer.1.lock().unwrap(), ["a", "a"]);

@@ -185,7 +185,9 @@ pub(super) async fn backgrounded() {
         .clone();
     let Some((title, body)) = text else { return };
     let posted = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        if !host::is_open() || !has_unsent(&list("ListOutbox")?, &list("ListScheduledSends")?, now_ms()) {
+        if !host::is_open()
+            || !has_unsent(&list("ListOutbox")?, &list("ListScheduledSends")?, now_ms())
+        {
             return Ok(());
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -313,17 +315,23 @@ mod tests {
         let now = chrono::DateTime::parse_from_rfc3339("2026-09-05T12:00:00Z")
             .unwrap()
             .timestamp_millis();
-        let row = |mode: &str, status: &str, at: &str, retries: i64| {
-            json!([{ "mode": mode, "status": status, "scheduled_at": at, "retry_count": retries }])
-        };
+        let row = |mode: &str, status: &str, at: &str, retries: i64| json!([{ "mode": mode, "status": status, "scheduled_at": at, "retry_count": retries }]);
         let none = json!([]);
         let later = "2026-09-06T12:00:00Z";
         assert!(has_unsent(&json!([{ "status": "queued" }]), &none, now));
         assert!(!has_unsent(&json!([{ "status": "uncertain" }]), &none, now));
-        assert!(has_unsent(&none, &row("auto", "pending", "2026-09-05T12:00:10Z", 0), now));
+        assert!(has_unsent(
+            &none,
+            &row("auto", "pending", "2026-09-05T12:00:10Z", 0),
+            now
+        ));
         assert!(has_unsent(&none, &row("auto", "pending", later, 2), now));
         assert!(!has_unsent(&none, &row("auto", "pending", later, 0), now));
-        assert!(!has_unsent(&none, &row("confirm", "pending", "2026-09-05T11:00:00Z", 0), now));
+        assert!(!has_unsent(
+            &none,
+            &row("confirm", "pending", "2026-09-05T11:00:00Z", 0),
+            now
+        ));
         assert!(!has_unsent(&none, &row("auto", "uncertain", later, 1), now));
     }
 }

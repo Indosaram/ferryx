@@ -30,7 +30,10 @@ use signal::{MailSignal, SignalKind, SubscriptionAction};
 pub const REFRESH_TASK_ID: &str = "com.ferryx.mobile.refresh";
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub enum Trigger {
     Signal(Map<String, Value>),
     /// The OS periodic run.
@@ -76,7 +79,10 @@ pub fn fields_from_apns(user_info: &Value) -> Option<Map<String, Value>> {
     Some(fields)
 }
 
-#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 impl Router {
     /// Arrivals, pulses and resyncs sync; the other kinds wait for a registered handler.
     pub fn new() -> Self {
@@ -114,7 +120,12 @@ impl Router {
             .insert(kind, handler);
     }
 
-    pub fn dispatch(&self, trigger: &Trigger, syncer: &dyn Syncer, deadline: Instant) -> HookOutcome {
+    pub fn dispatch(
+        &self,
+        trigger: &Trigger,
+        syncer: &dyn Syncer,
+        deadline: Instant,
+    ) -> HookOutcome {
         let fields = match trigger {
             Trigger::Signal(fields) => fields,
             Trigger::Periodic | Trigger::DeletedMessages => {
@@ -136,9 +147,7 @@ impl Router {
         let outcome = handler.map_or(HookOutcome::Ignored, |handler| {
             handler(&signal, syncer, deadline)
         });
-        syncer.with_platform(&mut |platform| {
-            alerts::after_hook(platform, Some(&signal), deadline)
-        });
+        syncer.with_platform(&mut |platform| alerts::after_hook(platform, Some(&signal), deadline));
         outcome
     }
 }

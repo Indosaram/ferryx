@@ -57,8 +57,7 @@ pub struct MailStatus {
     pub opened: bool,
 }
 
-type PlatformFactory =
-    Box<dyn Fn() -> Result<Box<dyn MailPlatform>, MailKeyError> + Send + Sync>;
+type PlatformFactory = Box<dyn Fn() -> Result<Box<dyn MailPlatform>, MailKeyError> + Send + Sync>;
 
 pub struct MailHost {
     token: LaunchToken,
@@ -117,9 +116,7 @@ impl MailHost {
 
     /// The app-private directory that holds the mail store. Blocking.
     pub(super) fn data_dir(&self) -> Result<std::path::PathBuf, MailCommandError> {
-        Ok((self.platform)()?
-            .data_dir()
-            .map_err(MailKeyError::from)?)
+        Ok((self.platform)()?.data_dir().map_err(MailKeyError::from)?)
     }
 
     pub(crate) fn authorize(&self, launch: &str) -> Result<(), MailCommandError> {
@@ -185,8 +182,7 @@ impl MailHost {
             return Ok(Vec::new());
         }
         self.ensure_open()?;
-        let unavailable =
-            |error: String| MailCommandError::new("MAIL_UNAVAILABLE", error);
+        let unavailable = |error: String| MailCommandError::new("MAIL_UNAVAILABLE", error);
         let ctx = ferryx_mail::state::ctx().map_err(|error| unavailable(error.to_string()))?;
         let accounts = ferryx_mail::read::list_accounts(&ctx)
             .map_err(|error| unavailable(error.to_string()))?;
@@ -273,23 +269,21 @@ pub fn on_background<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     #[cfg(target_os = "ios")]
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        loop {
+        tokio::time::sleep(BACKGROUND_GRACE).await;
+        // iOS also reports a pulled-down notification shade as suspended, and may not
+        // report the return from it: stop only an app that really is in the background.
+        #[cfg(target_os = "ios")]
+        while host.lifecycle.is_current(generation)
+            && !super::lifecycle_ios::in_background(&app).await
+        {
             tokio::time::sleep(BACKGROUND_GRACE).await;
-            if !host.lifecycle.is_current(generation) {
-                break;
-            }
-            // iOS also reports a pulled-down notification shade as suspended, and may not
-            // report the return from it: stop only an app that really is in the background.
-            #[cfg(target_os = "ios")]
-            if !super::lifecycle_ios::in_background(&app).await {
-                continue;
-            }
+        }
+        if host.lifecycle.is_current(generation) {
             let expiring = Arc::clone(&host);
-            let stopped = tauri::async_runtime::spawn_blocking(move || {
-                expiring.lifecycle.expire(generation)
-            })
-            .await
-            .unwrap_or(false);
+            let stopped =
+                tauri::async_runtime::spawn_blocking(move || expiring.lifecycle.expire(generation))
+                    .await
+                    .unwrap_or(false);
             if stopped {
                 if tokio::time::timeout(SEND_GRACE, host.settled())
                     .await
@@ -299,7 +293,6 @@ pub fn on_background<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                 }
                 super::notices::backgrounded().await;
             }
-            break;
         }
         #[cfg(target_os = "ios")]
         task.end();
@@ -405,7 +398,14 @@ pub async fn cmd_mail_open_attachment(
     launch: String,
     path: String,
 ) -> Result<bool, MailCommandError> {
-    hand_off(window, Arc::clone(mail.inner()), launch, path, Handoff::Open).await
+    hand_off(
+        window,
+        Arc::clone(mail.inner()),
+        launch,
+        path,
+        Handoff::Open,
+    )
+    .await
 }
 
 /// `false`: the user dismissed the sheet and nothing was saved.
@@ -416,7 +416,14 @@ pub async fn cmd_mail_save_attachment(
     launch: String,
     path: String,
 ) -> Result<bool, MailCommandError> {
-    hand_off(window, Arc::clone(mail.inner()), launch, path, Handoff::Save).await
+    hand_off(
+        window,
+        Arc::clone(mail.inner()),
+        launch,
+        path,
+        Handoff::Save,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -426,7 +433,14 @@ pub async fn cmd_mail_share_attachment(
     launch: String,
     path: String,
 ) -> Result<bool, MailCommandError> {
-    hand_off(window, Arc::clone(mail.inner()), launch, path, Handoff::Share).await
+    hand_off(
+        window,
+        Arc::clone(mail.inner()),
+        launch,
+        path,
+        Handoff::Share,
+    )
+    .await
 }
 
 /// The bytes of a fetched attachment, for inline previews.
@@ -490,7 +504,13 @@ mod tests {
         }
 
         fn load(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
-            Ok(self.secrets.lock().unwrap().get(name).cloned().map(Zeroizing::new))
+            Ok(self
+                .secrets
+                .lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .map(Zeroizing::new))
         }
 
         fn store(&self, name: &str, secret: &[u8; 32]) -> Result<(), KeystoreError> {
@@ -539,7 +559,11 @@ mod tests {
         let (mail, platform) = host();
         let launch = mail.token().value().to_string();
         let error = Arc::clone(&mail)
-            .call(&launch, "OAuthLoopbackSignIn".into(), json!(["gmail", "{}"]))
+            .call(
+                &launch,
+                "OAuthLoopbackSignIn".into(),
+                json!(["gmail", "{}"]),
+            )
             .await
             .expect_err("unsupported");
         assert_eq!(error.code, "MAIL_UNSUPPORTED");

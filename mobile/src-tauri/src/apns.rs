@@ -995,7 +995,8 @@ mod ios {
             options: 0usize,
             error: _
         ];
-        serde_json::from_slice(&nsdata_bytes(&data.ok()?)).ok()
+        let data = data.ok()?;
+        serde_json::from_slice(&nsdata_bytes(&data)).ok()
     }
 
     unsafe fn shared_ledger_path() -> Option<std::path::PathBuf> {

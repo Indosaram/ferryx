@@ -217,10 +217,7 @@ fn load(
     Ok(Some(secret))
 }
 
-fn create(
-    platform: &dyn MailPlatform,
-    name: &str,
-) -> Result<Zeroizing<[u8; 32]>, MailKeyError> {
+fn create(platform: &dyn MailPlatform, name: &str) -> Result<Zeroizing<[u8; 32]>, MailKeyError> {
     let mut secret = Zeroizing::new([0u8; 32]);
     OsRng
         .try_fill_bytes(secret.as_mut())
@@ -269,7 +266,10 @@ mod tests {
         }
 
         fn put(&self, name: &str, value: &[u8]) {
-            self.secrets.lock().unwrap().insert(name.to_string(), value.to_vec());
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), value.to_vec());
         }
 
         fn secret(&self, name: &str) -> Option<Vec<u8>> {
@@ -320,7 +320,10 @@ mod tests {
         assert_eq!(first.data_dir, platform.dir.path());
         assert_eq!(platform.secret(STORE_KEY_NAME), Some(first.key.to_vec()));
         let mail_dir = platform.db().parent().unwrap().to_path_buf();
-        assert_eq!(*platform.excluded.lock().unwrap(), vec![mail_dir.clone(), mail_dir]);
+        assert_eq!(
+            *platform.excluded.lock().unwrap(),
+            vec![mail_dir.clone(), mail_dir]
+        );
     }
 
     #[test]
@@ -330,7 +333,10 @@ mod tests {
             let callers: Vec<_> = (0..8)
                 .map(|_| scope.spawn(|| *open_store_key(&platform).expect("open").key))
                 .collect();
-            callers.into_iter().map(|caller| caller.join().unwrap()).collect()
+            callers
+                .into_iter()
+                .map(|caller| caller.join().unwrap())
+                .collect()
         });
         assert!(keys.iter().all(|key| *key == keys[0]));
         assert_eq!(platform.secret(STORE_KEY_NAME), Some(keys[0].to_vec()));
@@ -355,10 +361,16 @@ mod tests {
         open_store_key(&platform).expect("create");
         std::fs::write(platform.db(), b"db").unwrap();
         platform.put(STORE_KEY_NAME, b"short");
-        assert_eq!(open_store_key(&platform).err(), Some(MailKeyError::KeyMalformed));
+        assert_eq!(
+            open_store_key(&platform).err(),
+            Some(MailKeyError::KeyMalformed)
+        );
         assert_eq!(platform.secret(STORE_KEY_NAME), Some(b"short".to_vec()));
         platform.faults.lock().unwrap().load = Some(KeystoreError::Malformed);
-        assert_eq!(open_store_key(&platform).err(), Some(MailKeyError::KeyMalformed));
+        assert_eq!(
+            open_store_key(&platform).err(),
+            Some(MailKeyError::KeyMalformed)
+        );
         assert_eq!(std::fs::read(platform.db()).unwrap(), b"db");
     }
 
@@ -380,25 +392,43 @@ mod tests {
         let platform = FakePlatform::new();
         open_store_key(&platform).expect("create");
         std::fs::write(platform.db(), b"db").unwrap();
-        assert_eq!(reset_store(&platform, true), Err(MailKeyError::ResetNotNeeded));
+        assert_eq!(
+            reset_store(&platform, true),
+            Err(MailKeyError::ResetNotNeeded)
+        );
         let identity = load_or_create_secret(&platform, "relay-identity").unwrap();
         platform.delete(STORE_KEY_NAME).unwrap();
-        assert_eq!(reset_store(&platform, false), Err(MailKeyError::ResetNotConfirmed));
+        assert_eq!(
+            reset_store(&platform, false),
+            Err(MailKeyError::ResetNotConfirmed)
+        );
         assert!(platform.db().exists());
         reset_store(&platform, true).expect("reset");
         assert!(!platform.db().parent().unwrap().exists());
         open_store_key(&platform).expect("fresh store");
-        assert_eq!(*load_or_create_secret(&platform, "relay-identity").unwrap(), *identity);
+        assert_eq!(
+            *load_or_create_secret(&platform, "relay-identity").unwrap(),
+            *identity
+        );
     }
 
     #[test]
     fn nothing_is_created_without_the_backup_exclusion_or_a_kept_key() {
         let platform = FakePlatform::new();
         platform.faults.lock().unwrap().exclusion = true;
-        assert!(matches!(open_store_key(&platform), Err(MailKeyError::Unavailable(_))));
+        assert!(matches!(
+            open_store_key(&platform),
+            Err(MailKeyError::Unavailable(_))
+        ));
         assert_eq!(platform.secret(STORE_KEY_NAME), None);
-        *platform.faults.lock().unwrap() = Faults { drop_writes: true, ..Faults::default() };
-        assert!(matches!(open_store_key(&platform), Err(MailKeyError::Unavailable(_))));
+        *platform.faults.lock().unwrap() = Faults {
+            drop_writes: true,
+            ..Faults::default()
+        };
+        assert!(matches!(
+            open_store_key(&platform),
+            Err(MailKeyError::Unavailable(_))
+        ));
     }
 
     #[test]

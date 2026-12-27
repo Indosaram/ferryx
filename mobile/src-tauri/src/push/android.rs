@@ -133,8 +133,8 @@ pub extern "system" fn Java_com_ferryx_mobile_PushBridge_nativeOnToken<'local>(
     match saved {
         // On this thread: the process may end once the service callback returns.
         Ok((true, platform)) => {
-            let alerts = Alerts::new(&platform, Relay::from_build())
-                .until(Instant::now() + MESSAGE_BUDGET);
+            let alerts =
+                Alerts::new(&platform, Relay::from_build()).until(Instant::now() + MESSAGE_BUDGET);
             if let Err(error) = alerts.run(Reason::Background) {
                 eprintln!("the rotated FCM token was not registered: {error}");
             }
