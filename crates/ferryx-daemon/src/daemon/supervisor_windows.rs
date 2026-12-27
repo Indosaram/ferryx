@@ -104,7 +104,7 @@ fn supervisor_dir(env: Env<'_>) -> Result<PathBuf> {
 }
 
 /// The definition file of one task: what `/Create /XML` imported, one file per task name.
-fn task_xml_path(env: Env<'_>, name: &str) -> Result<PathBuf> {
+pub fn task_xml_path(env: Env<'_>, name: &str) -> Result<PathBuf> {
     Ok(supervisor_dir(env)?.join(format!("{}.xml", name.replace('\\', "-"))))
 }
 
@@ -356,7 +356,7 @@ pub trait TaskScheduler {
 }
 
 /// Registers one task definition from `content` (`/Create /XML /F`), never `/Run`.
-fn import_definition(
+pub fn import_definition(
     scheduler: &mut dyn TaskScheduler,
     name: &str,
     xml_path: &Path,
@@ -499,7 +499,7 @@ pub fn migrate_legacy_task_with(
 /// Re-imports `name` without its logon trigger. The registered definition (`/Query /XML`) is
 /// the source, so nothing else about the task changes. A task that is gone only loses its stale
 /// definition file; a task already without the trigger is left alone.
-fn remove_logon_trigger(
+pub fn remove_logon_trigger(
     env: Env<'_>,
     scheduler: &mut dyn TaskScheduler,
     name: &str,
