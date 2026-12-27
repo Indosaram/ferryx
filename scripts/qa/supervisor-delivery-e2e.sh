@@ -622,6 +622,7 @@ scenario_backlog() {
     wait_for "backlog item Add $word" 60 item_is "Add $word" queued
   done
   [ "$(db "SELECT COUNT(*) FROM supervisor_goals")" -eq 0 ] || fail "a goal started while the backlog was paused"
+  command_owner "backlog" "Backlog: 3 item(s)"
   command_owner "resume backlog" "resumed"
   # No further message: the hub starts them.
   deadline=$((SECONDS + TIMEOUT * 2))
@@ -640,7 +641,8 @@ scenario_backlog() {
     wait_delivery delivered 60
     owner_told "merged into main"
   done
-  command_owner "backlog" "Backlog: 3 item(s)"
+  # The list holds open items only, and all three are done.
+  command_owner "backlog" "Backlog is empty"
 }
 
 # The daemon is killed while the delivery is running the check; it lands once after the restart.
