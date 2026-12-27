@@ -1320,12 +1320,29 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
 }
 
 /// A listing's unavailable reason in the owner's words. It reads `code` or `code: next action`
-/// (fap-drivers' codes); one that is already a sentence stays as it is.
+/// (fap-drivers' codes) per surface, joined by `; `; one that is already a sentence stays as it is.
 fn plain_reason(reason: &str) -> String {
     let code = reason.split(':').next().unwrap_or(reason).trim();
     if code.contains(char::is_whitespace) {
         return reason.to_owned();
     }
+    let mut parts: Vec<String> = Vec::new();
+    for part in reason.split("; ") {
+        let (code, action) = part.split_once(':').unwrap_or((part, ""));
+        let words = code_words(code.trim());
+        let part = match action.trim() {
+            "" => words,
+            action => format!("{words}: {action}"),
+        };
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join("; ")
+}
+
+/// One unavailable code in plain words; an unknown code is never shown raw.
+fn code_words(code: &str) -> String {
     let (korean, english) = match code {
         "not_located" => ("프로그램을 찾을 수 없음", "its program was not found"),
         "not_signed_in" | "sign_in_refused" => ("로그인이 필요함", "it needs a sign-in"),

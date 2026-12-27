@@ -912,3 +912,27 @@ fn write_scopes_overlap_by_path_prefix() {
     assert!(!scopes_overlap(&scope(&["src/a"]), &scope(&["src/ab"])));
     assert!(!scopes_overlap(&scope(&[]), &scope(&["src"])));
 }
+
+#[test]
+fn an_unavailable_harness_keeps_every_surface_and_its_next_action() {
+    let told = |reason: &str| {
+        let harness = HarnessInfo {
+            id: "alpha".into(),
+            unavailable_reason: Some(reason.to_owned()),
+            ..HarnessInfo::default()
+        };
+        super::why_none(&[harness], &[])
+    };
+
+    let one = told("not_signed_in: run alpha login");
+    assert!(one.contains("run alpha login"), "{one}");
+    assert!(!one.contains("not_signed_in"), "{one}");
+
+    let two = told("mystery_code: restart alpha; not_located: install alpha");
+    assert!(two.contains("restart alpha"), "{two}");
+    assert!(two.contains("install alpha"), "{two}");
+    assert!(!two.contains("mystery_code"), "{two}");
+
+    let bare = told("not_located");
+    assert!(!bare.contains("not_located"), "{bare}");
+}

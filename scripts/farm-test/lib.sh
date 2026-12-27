@@ -265,8 +265,6 @@ ensure_nextest() {
   fi
 }
 
-# Fast Linux linking (clang + mold), matching scripts/provision-linux-build-host.sh so GHA
-# runners and Linux build hosts both link 5-10x faster and share identical R2 sccache keys.
 # Checks out the submodules when ghostty is missing. A checkout that skips submodules still gets
 # vendor/ghostty/zig-pkg back from actions/cache, and git refuses to clone into a non-empty folder.
 ensure_ghostty_submodule() {
@@ -284,6 +282,8 @@ ensure_ghostty_submodule() {
   return "$status"
 }
 
+# Fast Linux linking (clang + mold), matching scripts/provision-linux-build-host.sh so GHA
+# runners and Linux build hosts both link 5-10x faster and share identical R2 sccache keys.
 ensure_fast_linux_linker() {
   [ "$(os)" = linux ] || return 0
   [ "${HEADLESS:-0}" != 1 ] || return 0
