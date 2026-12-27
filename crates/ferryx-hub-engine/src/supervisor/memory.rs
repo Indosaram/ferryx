@@ -19,6 +19,7 @@
 //!   (an explicit, single learning request).
 //! - A task-only exception is task context for one goal: it is appended to that goal's
 //!   instruction and never reaches learning.
+pub use super::owner_text::{split_task_only, TASK_ONLY_PREFIXES};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -287,18 +288,6 @@ pub const MEMORY_CONTENT_RETAINED: &str = "MEMORY_CONTENT_RETAINED";
 /// A memory request was refused with a code the hub does not map.
 pub const MEMORY_REFUSED: &str = "MEMORY_REFUSED";
 
-/// Line prefixes an owner uses to mark text as an exception for this one task. Such a line is
-/// task context only: it is never sent to learning. Inbound parsing is language-tolerant: every
-/// form is accepted whatever the owner's configured language.
-pub const TASK_ONLY_PREFIXES: [&str; 6] = [
-    "once:",
-    "this time only:",
-    "just this once:",
-    "for this task only:",
-    "이번만:",
-    "이번 작업만:",
-];
-
 /// Longest list the engine serves in one read.
 const LIST_LIMIT_MAX: u64 = 1000;
 
@@ -320,33 +309,6 @@ pub struct ForgetPayload {
     pub memory_id: String,
     #[serde(default)]
     pub reason: Option<String>,
-}
-
-/// Splits owner text into what may be learned and its task-only lines. A line whose start
-/// (case-insensitive, after whitespace) is one of [`TASK_ONLY_PREFIXES`] is task-only; the
-/// prefix is removed from the task-only text.
-pub fn split_task_only(text: &str) -> (String, Vec<String>) {
-    let mut learnable = Vec::new();
-    let mut once = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let lower = trimmed.to_lowercase();
-        match TASK_ONLY_PREFIXES
-            .iter()
-            .find(|prefix| lower.starts_with(*prefix))
-        {
-            Some(prefix) => {
-                // The prefixes are ASCII or whole Hangul syllables; lowercasing keeps byte
-                // lengths of both, so the prefix length indexes the original line.
-                let rest = trimmed.get(prefix.len()..).unwrap_or("").trim();
-                if !rest.is_empty() {
-                    once.push(rest.to_owned());
-                }
-            }
-            None => learnable.push(line),
-        }
-    }
-    (learnable.join("\n").trim().to_owned(), once)
 }
 
 /// The worker instruction block of task-only exceptions, appended to one goal's instruction.

@@ -4,6 +4,7 @@
 //! a command counts, and callers pass only the owner's own words (never forwarded, webhook or
 //! agent text).
 
+pub use crate::control_state::supervisor_stopped as is_stopped;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -116,14 +117,6 @@ fn parse(text: &str) -> Option<Command> {
         }
         _ => None,
     }
-}
-
-pub async fn is_stopped(pool: &SqlitePool) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
-            .fetch_one(pool)
-            .await?,
-    )
 }
 
 /// The reply to an ordinary app message under a stop, in place of a turn that cannot start.

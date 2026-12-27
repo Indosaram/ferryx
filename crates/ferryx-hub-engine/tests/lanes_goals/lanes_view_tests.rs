@@ -49,7 +49,7 @@ async fn admitted_lane(pool: &SqlitePool) -> (String, String, String) {
         &AdmitRequest {
             supervisor_id: identity.supervisor_id.clone(),
             owner_principal: OWNER.into(),
-            source_adapter: ChannelProvider::SLACK,
+            source_adapter: ferryx_hub_engine::chat::slack::PROVIDER,
             source_message_id: "D1/1.1".into(),
             body: "Create result.txt".into(),
             project_id: project.project_id.clone(),
@@ -99,7 +99,7 @@ async fn a_view_reads_the_lane_goal_request_and_dispatch_as_one_lifecycle() {
     assert_eq!(goal.run_state, RunState::Ready);
     let request = by_key.supervisor_request.as_ref().unwrap();
     assert_eq!(request.source_message_id, "D1/1.1");
-    assert_eq!(request.source_adapter, ChannelProvider::SLACK);
+    assert_eq!(request.source_adapter, ferryx_hub_engine::chat::slack::PROVIDER);
     assert_eq!(request.body, "Create result.txt");
     let dispatch = by_key.supervisor_dispatch.as_ref().unwrap();
     assert_eq!(dispatch.request_id, request_id);

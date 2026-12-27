@@ -1,4 +1,4 @@
-use crate::supervisor::*;
+use super::*;
 
 /// `lanes.done_signals` of an admitted lane: the typed checks of its contract's requirements,
 /// as a JSON array of [`crate::lanes::signals::DoneSignal`]. The settlement re-reads the live

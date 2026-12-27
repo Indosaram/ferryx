@@ -1,4 +1,4 @@
-use crate::supervisor::*;
+use super::*;
 
 pub(in crate::supervisor) type WaitRow = (
     String,

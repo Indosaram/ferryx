@@ -24,9 +24,8 @@ pub const PLATFORM: &str = "discord";
 const OWNER_KEY: &str = "ownerDiscordId";
 const HOME_KEY: &str = "discordHomeChannel";
 
-impl ChannelProvider {
-    pub const DISCORD: Self = Self::messenger(PLATFORM);
-}
+/// This messenger as a source of work.
+pub const PROVIDER: ChannelProvider = ChannelProvider::messenger(PLATFORM);
 pub const INTENT_GUILDS: u64 = 1;
 pub const INTENT_GUILD_VOICE_STATES: u64 = 1 << 7;
 pub const INTENT_GUILD_MESSAGES: u64 = 1 << 9;
@@ -1130,7 +1129,7 @@ pub struct DiscordAdapter;
 #[async_trait::async_trait]
 impl ChannelAdapter for DiscordAdapter {
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::DISCORD
+        crate::chat::discord::PROVIDER
     }
 
     fn bound_session(&self, channel: &str, thread: Option<String>, _: &str) -> SessionKey {
@@ -1914,7 +1913,7 @@ mod tests {
             .await
             .unwrap();
         let address = crate::supervisor::ChannelAddress {
-            provider: crate::supervisor::ChannelProvider::DISCORD,
+            provider: crate::chat::discord::PROVIDER,
             workspace_id: String::new(),
             account_id: String::new(),
             channel_id: "900".into(),

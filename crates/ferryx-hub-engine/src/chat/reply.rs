@@ -1,4 +1,6 @@
 //! Outbound chat replies. The text is what the caller supplies. Nothing here reads a pane.
+pub use super::turn_outcome::is_explicit_silence;
+pub use super::adapter::PostedMessage;
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
@@ -228,14 +230,6 @@ async fn note_failed_post(
     .execute(pool)
     .await?;
     Ok(())
-}
-
-/// Where a posted message landed: the channel the platform reports and the message id
-/// (Slack `ts`) when it returned one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PostedMessage {
-    pub channel: String,
-    pub ts: Option<String>,
 }
 
 /// [`publish`] that returns where the message landed: the channel and message id the platform
@@ -790,38 +784,6 @@ impl Outbound for OutboxOutbound {
     async fn send(&self, _session: &SessionKey, _text: &str) -> Result<()> {
         Ok(())
     }
-}
-
-/// omo-gateway's intentional silence tokens (`[SILENT]`, `NO_REPLY`, "(no response)", "…").
-pub fn is_explicit_silence(text: &str) -> bool {
-    static NARRATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    const SENTINELS: &[&str] = &["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"];
-    let stripped = text.trim();
-    if stripped.is_empty() || stripped.chars().count() > 64 {
-        return false;
-    }
-    let normalize = |value: &str| {
-        value
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_uppercase()
-    };
-    if SENTINELS.contains(&normalize(stripped).as_str()) {
-        return true;
-    }
-    let edge = stripped.trim_matches(|c: char| c.is_ascii_punctuation() && c != '[' && c != ']');
-    if !edge.is_empty() && SENTINELS.contains(&normalize(edge).as_str()) {
-        return true;
-    }
-    NARRATION
-        .get_or_init(|| {
-            regex::Regex::new(
-                r"(?i)^[\s*_~`]*\(?\s*(silent|silence|no\s+response|no\s+reply)\s*\.?\)?[\s*_~`]*$|^[\s*_~`]*[\x{1f507}\.\x{2026}]+[\s*_~`]*$",
-            )
-            .expect("valid silence regex")
-        })
-        .is_match(stripped)
 }
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
 //! The typed work tools a supervisor conversation calls, and the parser of the wire request.
+pub use super::turns::WorkToolRejection;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::supervisor::fault::redact;
 use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::panel_contract::SessionRef;
 use crate::supervisor::scope::ConversationScope;
@@ -115,21 +115,6 @@ pub struct WorkToolRequest {
     /// sent there instead. Without it a follow-up is admitted as new work, as before.
     pub engine_corrects: bool,
     pub call: WorkToolCall,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkToolRejection {
-    pub code: String,
-    pub message: String,
-}
-
-impl WorkToolRejection {
-    pub fn new(code: &str, message: &str) -> Self {
-        Self {
-            code: code.to_owned(),
-            message: redact(message),
-        }
-    }
 }
 
 /// The supervisor service side of the typed work tools. The result is the persisted receipt

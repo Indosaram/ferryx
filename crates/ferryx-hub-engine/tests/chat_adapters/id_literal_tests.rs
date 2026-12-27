@@ -3,7 +3,7 @@
 //! [`ferryx_hub_engine::chat::adapter::ChannelAdapter`].
 use std::path::Path;
 
-use ferryx_hub_engine::chat::adapter::{ChannelAdapter, ADAPTERS};
+use ferryx_hub_engine::chat::adapter::{adapters, ChannelAdapter};
 use ferryx_hub_engine::chat::memory_adapter::MemoryAdapter;
 
 /// Sources that may name a messenger, by path under `src`, and why.
@@ -54,7 +54,7 @@ const ALLOWED: &[(&str, &str)] = &[
 
 /// The shipped messengers; the in-memory one's id is an ordinary word.
 fn messengers() -> impl Iterator<Item = &'static str> {
-    ADAPTERS
+    adapters()
         .iter()
         .map(|adapter| adapter.id())
         .filter(|id| *id != MemoryAdapter.id())

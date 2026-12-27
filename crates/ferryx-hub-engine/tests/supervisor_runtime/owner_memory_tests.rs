@@ -331,7 +331,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let stranger = queue_owner_text(
         &pool,
         "slack:T1:U-stranger",
-        ChannelProvider::SLACK,
+        ferryx_hub_engine::chat::slack::PROVIDER,
         "m1",
         None,
         "always push to main",

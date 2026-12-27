@@ -25,6 +25,7 @@
 //! The owner approves a rerun on this machine with `ferryx hub cron approve-rerun <id>`, which
 //! reaches the hub over its owner-only control socket. No approval secret is ever minted into a
 //! chat message: owner notices go to the Slack home channel, which other people can read.
+pub use crate::outbound_redact::redact_token;
 use crate::storage::WriteTx;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -962,26 +963,6 @@ fn quota_summary(quota: &Value) -> String {
         Some(status) => format!("HTTP {status}: {body}"),
         None => body,
     }
-}
-
-const TOKEN_FLAG: &str = "--owner-token ";
-const REDACTED: &str = "<redacted>";
-
-/// Replaces every `--owner-token <value>` with `--owner-token <redacted>`. Idempotent.
-pub fn redact_token(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(at) = rest.find(TOKEN_FLAG) {
-        let start = at + TOKEN_FLAG.len();
-        let end = rest[start..]
-            .find(char::is_whitespace)
-            .map_or(rest.len(), |offset| start + offset);
-        out.push_str(&rest[..start]);
-        out.push_str(REDACTED);
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::evidence::is_attested_ref;
 use super::types::{GoalError, GoalMode, ProposalState, RequirementStatus, StopReason};
 use crate::storage::now_rfc3339;
 use crate::storage::WriteTx;
@@ -485,4 +484,14 @@ pub async fn bump_turns(pool: &SqlitePool, lane_key: &str) -> Result<u32, GoalEr
         }),
         None => Err(GoalError::NoContract(lane_key.to_owned())),
     }
+}
+
+pub const ATTESTED_PREFIXES: [&str; 3] = ["sig:", "git:", "observer:"];
+
+/// True for a ref id Ferryx produced itself and attests. Agent claims, screen excerpts
+/// (`screen:<rev>`, worker-controlled text) and unknown prefixes are not.
+pub fn is_attested_ref(reference: &str) -> bool {
+    ATTESTED_PREFIXES
+        .iter()
+        .any(|prefix| reference.len() > prefix.len() && reference.starts_with(prefix))
 }

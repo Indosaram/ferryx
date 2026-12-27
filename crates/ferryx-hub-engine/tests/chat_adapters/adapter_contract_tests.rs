@@ -14,9 +14,8 @@ use ferryx_hub_core::HubError;
     feature = "hub-slack"
 ))]
 use ferryx_hub_engine::chat::adapter::Attachment;
-use ferryx_hub_engine::chat::adapter::{
-    adapter_for, available, Abilities, ChannelAdapter, ADAPTERS,
-};
+use ferryx_hub_engine::chat::adapter::{adapters, 
+    adapter_for, available, Abilities, ChannelAdapter};
 use ferryx_hub_engine::chat::intake::{intake, Incoming, Intake};
 use ferryx_hub_engine::chat::memory_adapter::{owner_turn, Room, ROOM};
 use ferryx_hub_engine::chat::owner_turn::{Ended, Engine, TEST_CONVERSATION};
@@ -58,7 +57,7 @@ fn turn(text: &str) -> Intake {
 #[tokio::test]
 async fn a_message_is_taken_once_in_any_order_and_across_a_reconnect() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         let later = from(OWNER, "12", "second");
         let earlier = from(OWNER, "11", "first");
         assert_eq!(take(&pool, adapter, &later).await, turn("second"));
@@ -72,7 +71,7 @@ async fn a_message_is_taken_once_in_any_order_and_across_a_reconnect() {
 #[tokio::test]
 async fn only_the_owner_gets_a_turn_and_a_forward_is_read_only() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         let stranger = from("999", "1", "stop everything");
         assert_eq!(take(&pool, adapter, &stranger).await, Intake::Ignored);
         let bot = Incoming {
@@ -99,7 +98,7 @@ async fn only_the_owner_gets_a_turn_and_a_forward_is_read_only() {
 #[test]
 fn long_text_is_split_within_each_limit_without_losing_any() {
     let text = "가".repeat(10_000);
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         let abilities = adapter.abilities();
         let parts = adapter.split(&text, false);
         assert!(parts.len() > 1);
@@ -121,7 +120,7 @@ fn long_text_is_split_within_each_limit_without_losing_any() {
 #[tokio::test]
 async fn a_message_that_was_not_sent_stays_queued() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         let platform = adapter.id();
         let session = SessionKey::new(platform, None::<String>, "4242", None::<String>, "4242");
         let id = enqueue(
@@ -295,7 +294,7 @@ async fn attempt(
 #[tokio::test]
 async fn a_failed_part_is_retried_without_repeating_the_ones_before_it() {
     let text = "가".repeat(10_000);
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         for failure in [Outcome::Transient, Outcome::Offline] {
             let pool = ferryx_hub_core::storage::memory().await.unwrap();
             let transport = StandIn::of(adapter, [Outcome::Posted, failure]);
@@ -314,7 +313,7 @@ async fn a_failed_part_is_retried_without_repeating_the_ones_before_it() {
 
 #[tokio::test]
 async fn a_later_message_is_not_held_back_by_an_earlier_failure() {
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let platform = adapter.id();
         let transport = StandIn::of(adapter, [Outcome::Transient]);
@@ -329,7 +328,7 @@ async fn a_later_message_is_not_held_back_by_an_earlier_failure() {
 
 #[tokio::test]
 async fn a_permanent_refusal_reaches_the_owner() {
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         let pool = ferryx_hub_core::storage::memory().await.unwrap();
         let platform = adapter.id();
         let owner = SessionKey::new(platform, None::<String>, "4242", None::<String>, "4242");

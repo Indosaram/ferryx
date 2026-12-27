@@ -1,4 +1,4 @@
-use crate::supervisor::*;
+use super::*;
 
 pub(in crate::supervisor) async fn owner_of_supervisor(
     conn: &mut SqliteConnection,

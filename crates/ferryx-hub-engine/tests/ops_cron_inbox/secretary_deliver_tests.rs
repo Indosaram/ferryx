@@ -45,7 +45,7 @@ async fn a_bound_slack_origin_is_queued_in_its_thread_once() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let identity = ensure_identity(&pool, OWNER).await.unwrap();
     let address = ChannelAddress {
-        provider: ChannelProvider::SLACK,
+        provider: ferryx_hub_engine::chat::slack::PROVIDER,
         workspace_id: "T1".into(),
         account_id: "B1".into(),
         channel_id: "C1".into(),
@@ -63,7 +63,7 @@ async fn a_bound_slack_origin_is_queued_in_its_thread_once() {
     };
     let target = target_of(&pool, &origin).await.unwrap();
     let expected = ferryx_hub_engine::supervisor::goal_report::session_of(
-        ChannelProvider::SLACK,
+        ferryx_hub_engine::chat::slack::PROVIDER,
         "C1",
         "111.222",
         OWNER,

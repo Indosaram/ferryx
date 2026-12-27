@@ -34,7 +34,7 @@ use super::session::SessionKey;
 use crate::supervisor::app_work::OwnerChannel;
 use crate::supervisor::obligations::{OpenRequest, OwnerLanguage, Resume, TurnEnd};
 use crate::supervisor::scope::ConversationScope;
-use crate::supervisor::{ChannelAddress, ChannelProvider};
+use crate::supervisor::ChannelAddress;
 
 pub const PLATFORM: &str = super::discord::PLATFORM;
 const CHANNEL_PREFIX: &str = "discord:";
@@ -94,7 +94,7 @@ impl MessageFacts {
 pub fn owner_channel(channel_id: &str) -> OwnerChannel {
     OwnerChannel {
         channel_key: Cow::Owned(format!("{CHANNEL_PREFIX}{channel_id}")),
-        adapter: ChannelProvider::DISCORD,
+        adapter: crate::chat::discord::PROVIDER,
         owner_authored: true,
     }
 }
@@ -138,7 +138,7 @@ pub enum Route {
 /// The binding address of `inbound`'s channel for `owner`.
 fn address(inbound: &Inbound, owner: String) -> ChannelAddress {
     ChannelAddress {
-        provider: ChannelProvider::DISCORD,
+        provider: crate::chat::discord::PROVIDER,
         workspace_id: inbound.guild_id.clone().unwrap_or_default(),
         account_id: String::new(),
         channel_id: inbound.channel_id.clone(),

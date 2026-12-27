@@ -588,7 +588,7 @@ pub async fn scrub_stored(pool: &SqlitePool) -> Result<u64> {
 /// The masked form of one stored value, or `None` when it is already clean (or is JSON this
 /// build cannot read, which is left as it is rather than broken).
 fn scrub_copy(stored: &str, shape: StoredShape, literals: &str) -> Option<String> {
-    let text = |raw: &str| redact_with(&crate::cron_remediate::redact_token(raw), literals);
+    let text = |raw: &str| redact_with(&redact_token(raw), literals);
     match shape {
         StoredShape::Text => Some(text(stored)).filter(|clean| clean != stored),
         StoredShape::Chunks => {
@@ -724,6 +724,28 @@ fn redact_text_fields(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(redact_text_fields),
         _ => {}
     }
+}
+
+const TOKEN_FLAG: &str = "--owner-token ";
+
+/// What a redacted owner token reads as.
+const REDACTED_TOKEN: &str = "<redacted>";
+
+/// Replaces every `--owner-token <value>` with `--owner-token <redacted>`. Idempotent.
+pub fn redact_token(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find(TOKEN_FLAG) {
+        let start = at + TOKEN_FLAG.len();
+        let end = rest[start..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |offset| start + offset);
+        out.push_str(&rest[..start]);
+        out.push_str(REDACTED_TOKEN);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

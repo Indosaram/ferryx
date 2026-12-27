@@ -34,15 +34,16 @@
 //! else [`SupervisorRuntime::fallback`], whose report notices the daemon forwards for its whole
 //! life, so a phone report written between generations is still pushed.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use tokio::sync::{watch, Notify};
+use serde::Serialize;
+use tokio::sync::{broadcast, watch, Notify};
 
-use super::app_work::TurnRegistry;
 use super::changes::Changes;
 use super::delivery::Revocations;
-use super::goal_report::ReportNotices;
-use super::role_health::RoleObservations;
+use super::turns::TurnRegistry;
+use super::RunState;
 
 /// See the module documentation.
 pub struct SupervisorRuntime {
@@ -195,5 +196,90 @@ impl SupervisorRuntime {
             static RUNTIME: Arc<SupervisorRuntime> = SupervisorRuntime::new();
         }
         RUNTIME.with(Arc::clone)
+    }
+}
+
+/// A report newly written for a goal that came from the phone: the daemon pushes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportNotice {
+    pub goal_id: String,
+    pub state: RunState,
+    pub title: String,
+}
+
+/// One hub generation's phone-origin report notices (in its
+/// [`super::runtime::SupervisorRuntime`]): its daemon push forwarder subscribes to them, so a
+/// forwarder started with a later generation hears that generation's reports.
+pub struct ReportNotices(broadcast::Sender<ReportNotice>);
+
+impl ReportNotices {
+    pub fn new() -> Self {
+        Self(broadcast::channel(64).0)
+    }
+
+    /// Announces `notice`; no listening forwarder is not an error, only a debug line.
+    pub fn announce(&self, notice: ReportNotice) {
+        if self.0.send(notice).is_err() {
+            tracing::debug!("no push forwarder is listening for goal reports");
+        }
+    }
+
+    /// Receives the phone-origin reports written from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<ReportNotice> {
+        self.0.subscribe()
+    }
+}
+
+/// One role's model health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleHealth {
+    pub role: String,
+    /// `ok`, `failing` or `idle`.
+    pub state: &'static str,
+    /// [`ROLE_FAILING`] while failing.
+    pub code: Option<&'static str>,
+    /// Failed calls since the role's last success.
+    pub consecutive_failures: i64,
+    /// Typed outcome of the newest failed call since the last success.
+    pub last_error: Option<String>,
+    /// When the first of those failed calls was made: failing since then.
+    pub failing_since: Option<String>,
+    pub last_ok_at: Option<String>,
+    pub last_call_at: Option<String>,
+}
+
+impl RoleHealth {
+    pub fn failing(&self) -> bool {
+        self.state == "failing"
+    }
+}
+
+/// A change of a role between failing and not failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    EnteredFailure,
+    Recovered,
+}
+
+/// The failing state one hub generation last observed per role (in its
+/// [`super::runtime::SupervisorRuntime`]). It only decides what is logged; the owner alert is
+/// deduplicated durably in `hub_meta` ([`alert_owner`]), whatever this holds.
+#[derive(Default)]
+pub struct RoleObservations(Mutex<BTreeMap<String, bool>>);
+
+impl RoleObservations {
+    /// Notes `health` against the state last observed for its role and returns the transition,
+    /// if any. The first observation of a role in a generation is a transition only when it is
+    /// failing, so a restart while a role fails logs it once and a healthy start logs nothing.
+    pub fn note(&self, health: &RoleHealth) -> Option<Transition> {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let failing = health.failing();
+        let before = seen.insert(health.role.clone(), failing);
+        match (before, failing) {
+            (Some(false) | None, true) => Some(Transition::EnteredFailure),
+            (Some(true), false) => Some(Transition::Recovered),
+            _ => None,
+        }
     }
 }

@@ -1,4 +1,4 @@
-use crate::supervisor::*;
+use super::*;
 
 /// Records one delivery receipt for a claimed intent. Accepted, started, settled and
 /// uncertain are separate facts: acceptance never implies a start, and a receipt from a stale

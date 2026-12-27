@@ -113,9 +113,8 @@ fn telegram_health(
     health
 }
 
-impl ChannelProvider {
-    pub const TELEGRAM: Self = Self::messenger(PLATFORM);
-}
+/// This messenger as a source of work.
+pub const PROVIDER: ChannelProvider = ChannelProvider::messenger(PLATFORM);
 /// The secret name of the bot token.
 pub const TOKEN_KEY: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
 /// The setting name of the owner's numeric user id.
@@ -388,7 +387,7 @@ pub async fn with_test_api<F: std::future::Future>(
 pub fn owner_channel(chat_id: &str) -> OwnerChannel {
     OwnerChannel {
         channel_key: Cow::Owned(format!("{CHANNEL_PREFIX}{chat_id}")),
-        adapter: ChannelProvider::TELEGRAM,
+        adapter: crate::chat::telegram::PROVIDER,
         owner_authored: true,
     }
 }
@@ -878,7 +877,7 @@ impl Telegram {
                 let turn = self.owner_message(&message, &id);
                 if owner_turn::already_owned(
                     &self.pool,
-                    ChannelProvider::TELEGRAM,
+                    crate::chat::telegram::PROVIDER,
                     &turn.exchange.source_message_id,
                 )
                 .await
@@ -965,7 +964,7 @@ impl Telegram {
     /// The chat's binding to the owner's supervisor, created on first contact.
     async fn binding(&self, chat: &str) -> Option<String> {
         let address = crate::supervisor::ChannelAddress {
-            provider: ChannelProvider::TELEGRAM,
+            provider: crate::chat::telegram::PROVIDER,
             workspace_id: String::new(),
             account_id: String::new(),
             channel_id: chat.to_owned(),
@@ -1528,7 +1527,7 @@ pub struct TelegramAdapter;
 #[async_trait]
 impl ChannelAdapter for TelegramAdapter {
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::TELEGRAM
+        crate::chat::telegram::PROVIDER
     }
 
     /// A binding is the owner's private chat, whose id is the owner's user id; it has no

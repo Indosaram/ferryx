@@ -31,7 +31,7 @@ impl WorkScopeKind {
             Some(Self::System)
         } else if *scope == crate::supervisor::assistant::assistant_scope() {
             Some(Self::Assistant)
-        } else if crate::chat::adapter::ADAPTERS
+        } else if crate::chat::adapter::adapters()
             .iter()
             .any(|adapter| adapter.scope_owner(scope).is_some())
         {

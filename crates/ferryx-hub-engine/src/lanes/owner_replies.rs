@@ -499,7 +499,7 @@ mod tests {
         for key in ["plain", "goal"] {
             let actor = ActorContext {
                 principal: OWNER.into(),
-                source_adapter: ChannelProvider::SLACK,
+                source_adapter: ChannelProvider::messenger("slack"),
                 source_message_id: format!("m-{key}"),
                 source_body: "adopt it".into(),
                 original_body: None,

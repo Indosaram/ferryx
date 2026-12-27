@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-use super::adapter::{ScopeOwner, ADAPTERS};
+use super::adapter::{adapters, ScopeOwner};
 use crate::supervisor::app_work::{AppWorkTools, OwnerChannel};
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{
@@ -62,7 +62,7 @@ impl WorkToolHandler for ChatWorkTools {
                 "no authenticated owner message is in flight for this conversation turn",
             )
         };
-        let Some((adapter, owner)) = ADAPTERS.iter().find_map(|adapter| {
+        let Some((adapter, owner)) = adapters().iter().find_map(|adapter| {
             adapter
                 .scope_owner(&request.scope)
                 .map(|owner| (adapter, owner))

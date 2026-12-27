@@ -50,7 +50,7 @@ async fn admit(pool: &SqlitePool, message_id: &str) -> (String, String) {
         &AdmitRequest {
             supervisor_id: identity.supervisor_id.clone(),
             owner_principal: OWNER.into(),
-            source_adapter: ChannelProvider::SLACK,
+            source_adapter: ferryx_hub::chat::slack::PROVIDER,
             source_message_id: message_id.into(),
             body: "Create result.txt".into(),
             project_id: project.project_id.clone(),

@@ -1,5 +1,6 @@
 //! Event-armed inbox. A message older than 24 hours is filed as fyi without a model call.
 //! The production path has no model fallback: a missing classification is an error.
+pub use crate::mirror::DIGEST_JOB_ID;
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -790,7 +791,6 @@ pub fn parse_due_at(text: &str, sent_at: DateTime<Utc>) -> Option<DateTime<Utc>>
         .map(|d| d.with_timezone(&Utc))
 }
 
-pub const DIGEST_JOB_ID: &str = "omon:inbox-digest";
 /// Conversations shown in the owner section; the rest join the overflow line.
 const DIGEST_OWNER_MAX_GROUPS: usize = 10;
 /// An open owner item older than this is not listed in the digest unless it has a due date

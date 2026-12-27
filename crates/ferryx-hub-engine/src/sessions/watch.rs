@@ -1,5 +1,6 @@
 //! Session notices driven by observer events. Delivery waits `notify_after` and
 //! holds through the owner's local quiet hours on a timer. Nothing here polls the panes.
+pub use crate::chat::notice::{ApprovalCard, Notice};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -183,17 +184,6 @@ fn parse_quiet_hours(value: &str) -> Option<(u32, u32)> {
     (start != end).then_some((start, end % 24))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Notice {
-    pub dedupe_key: String,
-    pub target: String,
-    pub kind: String,
-    pub text: String,
-    /// The pending prompt behind a question or blocked notice, so the owner can answer it
-    /// from the notice. None for a completion or a pane with no detected prompt.
-    pub approval: Option<ApprovalCard>,
-}
-
 /// Plain text for an owner escalation that has no answer card. A prompt that already
 /// has a card is posted once, as that card, so the owner does not also get
 /// "approval … needs the owner".
@@ -203,16 +193,6 @@ pub fn escalation_plain_text(prompt_id: &str, target: &str, has_card: bool) -> O
     } else {
         Some(format!("approval {prompt_id} on {target} needs the owner"))
     }
-}
-
-/// A detected prompt a notice can carry as buttons. An answer is checked against
-/// `screen_revision`, so a card for a screen that moved on is refused, not misfired.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ApprovalCard {
-    pub session_id: String,
-    pub prompt_id: String,
-    pub screen_revision: String,
-    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

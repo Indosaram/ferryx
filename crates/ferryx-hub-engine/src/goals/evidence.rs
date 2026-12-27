@@ -2,6 +2,7 @@
 //! attests the observer state, the done-signal checks and git. A screen excerpt and an agent's
 //! own claim are carried as unattested context: screen text is never evidence, so neither can
 //! satisfy a requirement.
+pub use super::contract::is_attested_ref;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -24,16 +25,6 @@ pub const VERIFIER_UNPINNED: &str = "VERIFIER_UNPINNED";
 const SCRIPT_INTERPRETERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "python", "python3", "node", "bun", "ruby", "perl",
 ];
-
-const ATTESTED_PREFIXES: [&str; 3] = ["sig:", "git:", "observer:"];
-
-/// True for a ref id Ferryx produced itself and attests. Agent claims, screen excerpts
-/// (`screen:<rev>`, worker-controlled text) and unknown prefixes are not.
-pub fn is_attested_ref(reference: &str) -> bool {
-    ATTESTED_PREFIXES
-        .iter()
-        .any(|prefix| reference.len() > prefix.len() && reference.starts_with(prefix))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceItem {

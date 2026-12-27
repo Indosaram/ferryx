@@ -4,6 +4,7 @@
 //! conversation scope while the harness can resume; otherwise every turn starts a thread that is
 //! handed the hub's task records and the recent exchange, which the hub keeps. A core that cannot
 //! run is reported with its reason; only the owner's configured fallback takes its place.
+pub use super::owner_text::question_text;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1083,26 +1084,6 @@ fn stopped(reason: impl std::fmt::Display) -> HubError {
         code: CORE_STOPPED,
         message: format!("the supervisor core cannot run: {reason}"),
     }
-}
-
-/// A harness's question as the owner reads it in a chat.
-pub fn question_text(prompt: &Value) -> String {
-    let mut out = ["title", "message", "question"]
-        .iter()
-        .find_map(|key| prompt[*key].as_str())
-        .unwrap_or("The agent has a question.")
-        .to_owned();
-    for option in prompt["options"].as_array().into_iter().flatten() {
-        if let Some(label) = option
-            .as_str()
-            .or_else(|| option["label"].as_str())
-            .or_else(|| option["name"].as_str())
-        {
-            out.push_str("\n- ");
-            out.push_str(label);
-        }
-    }
-    out
 }
 
 fn clipped(text: &str) -> String {

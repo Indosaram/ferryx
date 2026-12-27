@@ -82,7 +82,7 @@ pub async fn try_handle(
     });
     let channel = OwnerChannel {
         channel_key: scope.channel_key.clone().into(),
-        adapter: ChannelProvider::SLACK,
+        adapter: crate::chat::slack::PROVIDER,
         owner_authored: true,
     };
     let message = OwnerMessage::new(
@@ -270,7 +270,7 @@ fn exchange<'a>(
     let thread_id = admitted.reply_thread.as_deref();
     Exchange {
         pool,
-        adapter: ChannelProvider::SLACK,
+        adapter: crate::chat::slack::PROVIDER,
         conversation_id: admitted.channel.clone(),
         source_message_id: source_message_id.to_owned(),
         channel_id: Some(&admitted.channel),

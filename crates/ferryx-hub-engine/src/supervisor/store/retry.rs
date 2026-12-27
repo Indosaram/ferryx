@@ -1,4 +1,4 @@
-use crate::supervisor::*;
+use super::*;
 
 /// Most automatic retries of one goal held for a configuration launch failure.
 pub const AUTO_RETRY_LIMIT: u32 = 3;

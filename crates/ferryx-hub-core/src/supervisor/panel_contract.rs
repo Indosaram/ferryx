@@ -38,11 +38,11 @@ pub struct PanelSnapshot {
     /// cancelled in the panel's window. Absent from an older hub's snapshot.
     #[serde(default)]
     pub work: Vec<WorkItem>,
-    /// The pull-request lane with its typed status ([`crate::supervisor::pr_lane::PrLane::feed`]),
+    /// The pull-request lane with its typed status ([`super::pr_feed::PrLane::feed`]),
     /// each PR with its individual checks. Absent before the first refresh and from an older
     /// hub's snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr_lane: Option<crate::supervisor::pr_lane::PrLaneFeed>,
+    pub pr_lane: Option<super::pr_feed::PrLaneFeed>,
 }
 
 // `WorkOrigin` is re-exported above.
@@ -64,7 +64,7 @@ pub struct WorkItem {
 
 /// Text sent to resume a session after a retry or cancel. `None`: unknown agent, escalate.
 pub fn resume_text(agent: &str) -> Option<&'static str> {
-    crate::lanes::oversight::Backend::of_pane(agent, true).resume_text()
+    crate::agent_backend::Backend::of_pane(agent, true).resume_text()
 }
 
 /// Persisted action log (task 2).

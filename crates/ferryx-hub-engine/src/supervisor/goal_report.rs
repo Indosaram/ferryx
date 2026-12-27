@@ -23,10 +23,10 @@
 //!
 //! Every line that looks like a credential ([`looks_like_secret`]) is dropped: a settle detail
 //! can quote a log line, and a credential never reaches the owner's chat.
+pub use super::runtime::{ReportNotice, ReportNotices};
 use std::str::FromStr;
 
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::memory_import::looks_like_secret;
@@ -34,30 +34,6 @@ use super::transcript::{self, Role};
 use super::{ChannelProvider, RunState, SupervisorError};
 use crate::report_gate::{Report, Salience};
 use crate::storage::{now_rfc3339, WriteTx};
-
-/// A report newly written for a goal that came from the phone: the daemon pushes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReportNotice {
-    pub goal_id: String,
-    pub state: RunState,
-    pub title: String,
-}
-
-/// One hub generation's phone-origin report notices (in its
-/// [`super::runtime::SupervisorRuntime`]): its daemon push forwarder subscribes to them, so a
-/// forwarder started with a later generation hears that generation's reports.
-pub struct ReportNotices(broadcast::Sender<ReportNotice>);
-
-impl ReportNotices {
-    pub fn new() -> Self {
-        Self(broadcast::channel(64).0)
-    }
-
-    /// Receives the phone-origin reports written from now on.
-    pub fn subscribe(&self) -> broadcast::Receiver<ReportNotice> {
-        self.0.subscribe()
-    }
-}
 
 /// The request id the report of `goal_id` at `revision` in `state` is stored under, and the
 /// topic key of its chat delivery: one goal revision settling one way is reported once, however
@@ -580,9 +556,7 @@ async fn append_transcript(
             .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     if let Some((notices, notice)) = push.filter(|_| created) {
         // No receiver is not an error: the push is best effort, the transcript row is the report.
-        if notices.0.send(notice).is_err() {
-            tracing::debug!("no push forwarder is listening for goal reports");
-        }
+        notices.announce(notice);
     }
     Ok(created)
 }

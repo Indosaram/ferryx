@@ -1,4 +1,4 @@
-use crate::supervisor::*;
+use super::*;
 
 pub(in crate::supervisor) const DISPATCH_COLUMNS: &str =
     "id, goal_id, goal_revision, ordinal, request_id, generation, \

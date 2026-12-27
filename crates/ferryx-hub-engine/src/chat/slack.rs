@@ -1,5 +1,6 @@
 //! Slack Socket Mode frames. The websocket loop is compiled only with `hub-slack`.
 //! Tokens come from `SLACK_APP_TOKEN` / `SLACK_BOT_TOKEN` or the matching `*_FILE` vars.
+pub use super::adapter::SlackSend;
 use serde_json::{json, Value};
 
 use super::approval::slack_approval_op;
@@ -9,6 +10,9 @@ use crate::config::secret_from_env;
 use crate::error::{HubError, Result};
 
 pub const PLATFORM: &str = "slack";
+/// This messenger as a source of work.
+pub const PROVIDER: crate::supervisor::ChannelProvider =
+    crate::supervisor::ChannelProvider::messenger(PLATFORM);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SlackFrame {
@@ -1342,18 +1346,6 @@ async fn slack_call_checked(
         ))));
     }
     Ok(Some(value))
-}
-
-/// The outcome of one outbox post to Slack, as far as a retry is concerned.
-#[derive(Debug)]
-pub enum SlackSend {
-    /// Nothing was sent: there is no bot token, this hub is a standby, or the rate cap holds it.
-    NotSent,
-    Posted(super::reply::PostedMessage),
-    /// Slack certainly did not post it; a retry may send it.
-    Rejected(HubError),
-    /// Slack may have posted it; a retry could duplicate it.
-    Uncertain(HubError),
 }
 
 /// The Slack messages an outbox text posts as: tables become image placeholders, then

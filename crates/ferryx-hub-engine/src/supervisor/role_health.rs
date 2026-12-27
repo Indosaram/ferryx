@@ -25,8 +25,8 @@
 //! loop at once ([`alert_wake`]), so the line goes out when the third failure is recorded, not
 //! only at the loop's next minute: on 2026-12-14 the `decision` role failed a third time at
 //! 02:29 UTC and the owner heard it at 11:50.
-use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+pub use super::runtime::{RoleHealth, RoleObservations, Transition};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -74,31 +74,6 @@ const OVERDUE_LOOKBACK_SECS: i64 = 24 * 60 * 60;
 pub fn alert_wake() -> &'static tokio::sync::Notify {
     static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
     WAKE.get_or_init(tokio::sync::Notify::new)
-}
-
-/// One role's model health.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoleHealth {
-    pub role: String,
-    /// `ok`, `failing` or `idle`.
-    pub state: &'static str,
-    /// [`ROLE_FAILING`] while failing.
-    pub code: Option<&'static str>,
-    /// Failed calls since the role's last success.
-    pub consecutive_failures: i64,
-    /// Typed outcome of the newest failed call since the last success.
-    pub last_error: Option<String>,
-    /// When the first of those failed calls was made: failing since then.
-    pub failing_since: Option<String>,
-    pub last_ok_at: Option<String>,
-    pub last_call_at: Option<String>,
-}
-
-impl RoleHealth {
-    pub fn failing(&self) -> bool {
-        self.state == "failing"
-    }
 }
 
 /// The health of `role` from its recorded calls.
@@ -193,35 +168,6 @@ pub async fn owner_turns(
         last_ok_at: None,
         last_call_at: newest,
     })
-}
-
-/// A change of a role between failing and not failing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    EnteredFailure,
-    Recovered,
-}
-
-/// The failing state one hub generation last observed per role (in its
-/// [`super::runtime::SupervisorRuntime`]). It only decides what is logged; the owner alert is
-/// deduplicated durably in `hub_meta` ([`alert_owner`]), whatever this holds.
-#[derive(Default)]
-pub struct RoleObservations(Mutex<BTreeMap<String, bool>>);
-
-impl RoleObservations {
-    /// Notes `health` against the state last observed for its role and returns the transition,
-    /// if any. The first observation of a role in a generation is a transition only when it is
-    /// failing, so a restart while a role fails logs it once and a healthy start logs nothing.
-    pub fn note(&self, health: &RoleHealth) -> Option<Transition> {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let failing = health.failing();
-        let before = seen.insert(health.role.clone(), failing);
-        match (before, failing) {
-            (Some(false) | None, true) => Some(Transition::EnteredFailure),
-            (Some(true), false) => Some(Transition::Recovered),
-            _ => None,
-        }
-    }
 }
 
 /// Re-reads `role` after one of its calls was recorded and logs a transition once against

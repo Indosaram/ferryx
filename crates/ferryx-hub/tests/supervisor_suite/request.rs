@@ -62,7 +62,7 @@ fn request(
     AdmitRequest {
         supervisor_id: supervisor_id.into(),
         owner_principal: owner.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: ferryx_hub::chat::slack::PROVIDER,
         source_message_id: message_id.into(),
         body: format!("Do {message_id}."),
         project_id: project_id.into(),

@@ -23,6 +23,9 @@
 //! committed ready intents. An admission made inside the daemon wakes it with
 //! [`super::dispatcher::poke`]. One made in another process (`ferryx-cli mcp`) is picked up
 //! from the durable ready intent by the dispatcher's rescan.
+pub use super::turns::{
+    admitted_goals, ActorContext, AdmittedWork, OwnerChoices, SubmitOutcome,
+};
 use std::collections::BTreeSet;
 
 use serde::Serialize;
@@ -45,40 +48,6 @@ pub use ferryx_hub_proto::supervisor::{
     LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, SUPERVISOR_GOAL_LIVE,
 };
 
-/// Choices the owner made explicitly in the adapter (a picker, a button, a flag) for this one
-/// request. They are the only way to widen a grant beyond the baseline.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OwnerChoices {
-    pub project_id: Option<String>,
-    pub host_id: Option<String>,
-    pub kind: Option<ExecutionKind>,
-    pub cwd: Option<String>,
-    pub turn_limit: Option<u32>,
-    pub operations: Vec<OperationClass>,
-    /// An existing terminal pane on `host_id` to deliver the work to, instead of launching
-    /// one. Only the owner's authenticated adapter sets it (`ferryx-cli supervisor submit
-    /// --session`); the model's [`SubmitWork`] has no such field, and a sender who is not the
-    /// owner is refused before it is read. Requires `host_id`.
-    pub session_id: Option<String>,
-}
-
-/// Who sent a request and what they wrote, as the authenticated adapter established it. Never
-/// built from model arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActorContext {
-    /// The verified sender, e.g. `slack:T1:U123`.
-    pub principal: String,
-    pub source_adapter: ChannelProvider,
-    pub source_message_id: String,
-    /// The original message exactly as authored.
-    pub source_body: String,
-    /// The owner-authored root of the thread this message replies in, when it is not this
-    /// message. Context for the worker only: the dedupe id and body hash stay `source_body`'s.
-    pub original_body: Option<String>,
-    pub channel_binding_id: Option<String>,
-    pub choices: OwnerChoices,
-}
-
 // `SubmitWork`, `AdoptWork`, `AdoptSession` are re-exported from `ferryx_hub_proto::supervisor`.
 
 /// Most recent messages of an adopted session the worker may read as context.
@@ -89,40 +58,6 @@ pub const ADOPTED_HISTORY_MAX_CHARS: usize = 8_000;
 
 /// How many project names a `needs_choice` detail lists, so the owner can answer with one.
 const LISTED_PROJECT_NAMES: i64 = 20;
-
-/// A persisted goal as admission reports it, read back after commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdmittedWork {
-    pub receipt: AdmissionReceipt,
-    /// True when this source message was admitted before; nothing new was written.
-    pub duplicate: bool,
-    pub run_state: RunState,
-    pub state_detail: Option<String>,
-    /// Current goal revision (the receipt carries the admitted one).
-    pub revision: i64,
-    pub mode: GoalMode,
-    pub turn_limit: u32,
-    pub turns_remaining: u32,
-    /// The operations the goal was granted, read back from the persisted goal (also on a
-    /// replay).
-    pub grant: Vec<OperationClass>,
-    /// Generated from the persisted rows, never from model text.
-    pub acknowledgment: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum SubmitOutcome {
-    /// Persisted and `ready`: the daemon dispatcher starts its first turn.
-    Admitted(Box<AdmittedWork>),
-    /// Persisted on hold: its scope needs the owner, and nothing is sent to a worker.
-    AwaitingOwner(Box<AdmittedWork>),
-    /// Not work. Nothing was persisted.
-    Conversational { reason: String },
-    /// The owner has to pick a project, host or worker kind first. Nothing was persisted.
-    NeedsChoice { missing: String, detail: String },
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AdmissionError {
@@ -325,19 +260,6 @@ pub struct TurnSubmit<'a> {
     pub owner_hold: Option<String>,
     /// The engine can send `correct` ([`handle_message`]).
     pub engine_corrects: bool,
-}
-
-/// The goals a turn's outcomes registered.
-pub fn admitted_goals(outcomes: &[SubmitOutcome]) -> Vec<String> {
-    outcomes
-        .iter()
-        .filter_map(|outcome| match outcome {
-            SubmitOutcome::Admitted(work) | SubmitOutcome::AwaitingOwner(work) => {
-                Some(work.receipt.goal_id.clone())
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 /// Admits one piece of work of a conversation turn. Like [`submit_work`], but the message may

@@ -74,12 +74,6 @@ const MAX_TEXT_CHARS: usize = 64_000;
 
 pub use crate::request_failure::{status_for_code, Action, ErrorAction, RequestFailure};
 
-impl From<SupervisorError> for RequestFailure {
-    fn from(error: SupervisorError) -> Self {
-        RequestFailure::new(error.code(), error.to_string())
-    }
-}
-
 impl From<AdmissionError> for RequestFailure {
     fn from(error: AdmissionError) -> Self {
         RequestFailure::new(error.code(), error.to_string())
@@ -91,22 +85,6 @@ impl From<DependencyError> for RequestFailure {
         let mut failure = RequestFailure::new(error.code(), error.to_string());
         failure.status = error.http_status();
         failure
-    }
-}
-
-impl From<crate::goals::types::GoalError> for RequestFailure {
-    fn from(error: crate::goals::types::GoalError) -> Self {
-        use crate::goals::types::GoalError;
-        let code = match &error {
-            GoalError::TurnInFlight(_) | GoalError::RevisionChanged { .. } => "REVISION_CONFLICT",
-            GoalError::NoContract(_) => "NOT_FOUND",
-            GoalError::TurnLimit { .. } => TURN_LIMIT,
-            GoalError::JudgeUnavailable => "JUDGE_UNAVAILABLE",
-            GoalError::SupervisorFault(fault) => fault.code(),
-            GoalError::Sql(_) | GoalError::Hub(_) => "STORAGE",
-            _ => "INVALID_REQUEST",
-        };
-        RequestFailure::new(code, error.to_string())
     }
 }
 

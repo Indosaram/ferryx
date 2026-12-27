@@ -49,6 +49,7 @@
 //! ([`SupervisorRuntime::poke_dispatcher`]). Admissions committed by another
 //! process reach it through the durable ready intent and the bounded [`DISPATCH_RESCAN`].
 //! That rescan is a database query, never a model call.
+pub use super::TURN_LIMIT;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,7 +104,6 @@ pub use super::receipts::MHC_WORKER_UNAVAILABLE;
 pub const REMOTE_LAUNCH_UNAVAILABLE: &str = "REMOTE_LAUNCH_UNAVAILABLE";
 pub const GRANT_REVOKED: &str = "GRANT_REVOKED";
 pub const OWNER_APPROVAL_REQUIRED: &str = "OWNER_APPROVAL_REQUIRED";
-pub const TURN_LIMIT: &str = "TURN_LIMIT";
 pub const LAUNCH_FAILED: &str = "LAUNCH_FAILED";
 /// A launch the launcher refused for a setup cause (a [`HubError::Config`] error, or
 /// [`AGENT_LAUNCH_UNAVAILABLE`]); [`Dispatcher::retry_config_failures`] retries it.

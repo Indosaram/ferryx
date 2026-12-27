@@ -366,7 +366,7 @@ async fn a_degraded_goal_reports_its_retry_status() {
                 &pool,
                 OWNER,
                 &[],
-                ChannelProvider::SLACK,
+                crate::chat::slack::PROVIDER,
                 Some(("CRETRY", root)),
             )
             .await
@@ -394,7 +394,7 @@ async fn a_degraded_goal_reports_its_retry_status() {
     // A goal the reply cites is found without any thread.
     let cited = goal_of(&pool, &other).await.unwrap().unwrap();
     assert_eq!(
-        stalled_goal(&pool, OWNER, &[cited], ChannelProvider::SLACK, None)
+        stalled_goal(&pool, OWNER, &[cited], crate::chat::slack::PROVIDER, None)
             .await
             .unwrap()
             .retry,
@@ -406,7 +406,7 @@ async fn a_degraded_goal_reports_its_retry_status() {
             &pool,
             "slack:T1:USOMEONE",
             &[],
-            ChannelProvider::SLACK,
+            crate::chat::slack::PROVIDER,
             Some(("CRETRY", "9203.000001"))
         )
         .await,
@@ -417,7 +417,7 @@ async fn a_degraded_goal_reports_its_retry_status() {
             &pool,
             OWNER,
             &[],
-            ChannelProvider::SLACK,
+            crate::chat::slack::PROVIDER,
             Some(("CRETRY", "9999.000001"))
         )
         .await,
@@ -441,7 +441,7 @@ async fn owner_thread_hold_and_continue_names_and_releases_every_working_lane() 
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::SLACK,
+            provider: crate::chat::slack::PROVIDER,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CHOLD".into(),
@@ -516,7 +516,7 @@ async fn owner_thread_hold_readback_failure_reports_not_held() {
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::SLACK,
+            provider: crate::chat::slack::PROVIDER,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CHOLD_FAIL".into(),
@@ -576,7 +576,7 @@ async fn every_owner_message_reaches_the_supervisor_and_others_keep_the_legacy_t
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::SLACK,
+            provider: crate::chat::slack::PROVIDER,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CBOUND".into(),
@@ -680,7 +680,7 @@ async fn an_unmentioned_owner_reply_in_a_bound_supervisor_thread_is_admitted_and
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::SLACK,
+            provider: crate::chat::slack::PROVIDER,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "CTHREAD".into(),
@@ -937,7 +937,7 @@ async fn a_slack_plan_infers_its_project_from_the_message_like_a_single_submit()
         &scope,
         ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::SLACK,
+            source_adapter: crate::chat::slack::PROVIDER,
             source_message_id: "D10/2.1".into(),
             source_body: "Create result.txt containing READY in ferryx.".into(),
             original_body: None,

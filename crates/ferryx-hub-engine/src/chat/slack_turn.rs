@@ -21,7 +21,6 @@ use crate::running_bot::BotSlot;
 use crate::supervisor::core_agent::{self, AgentCore};
 use crate::supervisor::obligations::OwnerLanguage;
 use crate::supervisor::restricted::{self, RestrictedTurn};
-use crate::supervisor::ChannelProvider;
 use ferryx_hub_proto::harness::Unattendee;
 
 #[path = "slack_turn_thread_context.rs"]
@@ -2236,7 +2235,7 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
     }
     // Cut off between storing its request and releasing it: the request runs again by itself.
     let source = format!("{}/{}", admitted.channel, admitted.message_ts);
-    if super::owner_turn::already_owned(pool, ChannelProvider::SLACK, &source).await {
+    if super::owner_turn::already_owned(pool, crate::chat::slack::PROVIDER, &source).await {
         super::intake::keep(pool, PLATFORM, &admitted.channel, &admitted.message_ts).await;
         return false;
     }

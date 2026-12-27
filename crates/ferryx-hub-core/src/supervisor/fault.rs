@@ -199,7 +199,7 @@ enum ErrorClass {
 }
 
 /// Whether an error text says that nobody is signed in, or that the sign-in was refused.
-pub(super) fn is_sign_in(text: &str) -> bool {
+pub fn is_sign_in(text: &str) -> bool {
     classify_error_text(text) == ErrorClass::Auth
 }
 

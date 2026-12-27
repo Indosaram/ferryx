@@ -19,15 +19,18 @@
 //!   and is refused without one. The app scope never reaches the fallback.
 //!
 //! This module does not depend on `hub-slack`, so the app path works with Slack compiled out.
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+pub use super::turns::{
+    AppTurn, OwnerChannel, QuestionAnswer, RetryStatus, StalledGoal, TurnOrigin, TurnRecord,
+    TurnRegistry,
+};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::admission::{
-    self, ActorContext, AdmissionError, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
+    self, ActorContext, AdmissionError, OperationClass, SubmitOutcome, SubmitWork,
 };
 use super::discovery;
 use super::orchestration::PlanPart;
@@ -61,21 +64,6 @@ pub use submit::*;
 /// The conversation channel of the app.
 pub const APP_CHANNEL: &str = "app";
 
-/// An owner conversation the hub authenticates itself: its scope and how admission names the
-/// source of a turn's work. The app and the hub's own events ([`super::system_work`]) share one
-/// handler path ([`AppWorkTools`]); only the channel differs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnerChannel {
-    /// A fixed key (`app`, `system`) or one per chat (`telegram:<chat id>`).
-    pub channel_key: std::borrow::Cow<'static, str>,
-    pub adapter: ChannelProvider,
-    /// The turn text is the owner's own words: it may hand over, pause or resume a session and
-    /// answer a project question. Hub event text is not, so it never does any of that, and
-    /// (owner 2026-12-09) its turn only reads and reports status ([`hub_event_tool`]): it never
-    /// types into, answers or stops a pane, and the work it submits waits for the owner.
-    pub owner_authored: bool,
-}
-
 /// Rejection code of a tool a hub-event turn may not use.
 pub const SUPERVISOR_TOOL_NOT_ALLOWED: &str = "SUPERVISOR_TOOL_NOT_ALLOWED";
 
@@ -104,71 +92,9 @@ pub const APP_TURNS: OwnerChannel = OwnerChannel {
     owner_authored: true,
 };
 
-impl OwnerChannel {
-    /// The conversation scope of every turn of this channel: no project, its channel key.
-    pub fn scope(&self) -> ConversationScope {
-        ConversationScope {
-            project_id: None,
-            channel_key: self.channel_key.clone().into_owned(),
-        }
-    }
-
-    /// The `channel_id` a question this channel asks is recorded under: the chat after the
-    /// channel's prefix (`telegram:<chat id>` records `<chat id>`), or the fixed key (`app`).
-    pub fn question_channel_id(&self) -> &str {
-        self.channel_key
-            .split_once(':')
-            .map_or(self.channel_key.as_ref(), |(_, chat)| chat)
-    }
-
-    /// The actor of one turn: the installation's `owner`, never the model, with the turn's
-    /// text as the source body and `<channel>:<request_id>` as its admission source id.
-    pub fn actor(&self, owner: &str, request_id: &str, body: &str) -> ActorContext {
-        ActorContext {
-            principal: owner.to_owned(),
-            source_adapter: self.adapter,
-            source_message_id: format!("{}:{request_id}", self.channel_key),
-            source_body: body.to_owned(),
-            original_body: None,
-            channel_binding_id: None,
-            choices: OwnerChoices::default(),
-        }
-    }
-}
-
 /// The conversation scope of every app turn: no project, channel `"app"`.
 pub fn app_scope() -> ConversationScope {
     APP_TURNS.scope()
-}
-
-/// A turn in flight: its channel, the message, the sessions it addressed and what its submits
-/// did.
-struct AppTurn {
-    channel: OwnerChannel,
-    /// The chat's channel binding, when the channel has one (a Telegram chat): admission reads
-    /// the bound project from it and a goal report goes back to that chat.
-    binding_id: Option<String>,
-    request_id: String,
-    text: String,
-    question: Option<QuestionAnswer>,
-    mentions: Vec<SessionRef>,
-    record: TurnRecord,
-    origin: TurnOrigin,
-}
-
-#[derive(Default)]
-struct Registry {
-    next: u64,
-    live: HashMap<u64, AppTurn>,
-}
-
-/// The live owner-conversation turns of one hub generation (its [`SupervisorRuntime`]). A turn
-/// token carries the generation's runtime id in its high 32 bits, so a token another generation
-/// issued names no turn here, whatever its sequence number: the work tools of a later generation
-/// refuse it.
-pub struct TurnRegistry {
-    runtime: u64,
-    turns: Mutex<Registry>,
 }
 
 /// Registers one owner message of the app conversation for the turn that answers it, in the

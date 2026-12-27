@@ -6,9 +6,9 @@
 pub(crate) use ferryx_hub_core::test_dirs;
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_core::{
-    account_routing, agent_control, archive, chat_stream, child_env, context, control_state,
+    account_routing, agent_backend, agent_control, archive, chat_stream, child_env, clock, context, control_state,
     effect, engine_children, error, holder, hub_env, lane_state, locale, memory, meta,
-    model_policy, request_failure, running_bot, runs, runtime_signals, ssrf, storage,
+    model_policy, process, request_failure, running_bot, runs, runtime_signals, ssrf, storage,
     supervisor_home, table_image, text_guard, tool_exec, tracker, vault_pass, webhooks, HubError,
     Result,
 };
@@ -20,9 +20,7 @@ pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm}
 
 pub mod autonomy;
 pub mod chat;
-pub mod chat_gate;
 pub mod commitments;
-pub mod config;
 pub mod control;
 pub mod cron;
 pub mod cron_exec;
@@ -45,10 +43,8 @@ pub mod lane_settle;
 pub mod lanes;
 pub mod ledger;
 pub mod mail_brief;
-pub mod mirror;
 pub mod outages;
 pub mod outbound_rate;
-pub mod outbound_redact;
 pub mod owner_alert;
 pub mod owner_directives;
 pub mod paired_lane;
@@ -66,4 +62,5 @@ pub mod supervisor;
 pub mod usage;
 pub mod voice_session;
 
-pub use config::{secret_from_env, HubConfig};
+pub use ferryx_hub_core::config::{secret_from_env, HubConfig};
+pub use ferryx_hub_core::{chat_gate, config, mirror, outbound_redact};

@@ -50,16 +50,12 @@ fn slack_health(
     health
 }
 
-impl ChannelProvider {
-    pub const SLACK: Self = Self::messenger(super::slack::PLATFORM);
-}
-
 pub struct SlackChannel;
 
 #[async_trait]
 impl ChannelAdapter for SlackChannel {
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::SLACK
+        crate::chat::slack::PROVIDER
     }
 
     fn available(&self) -> bool {

@@ -12,9 +12,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::chat::adapter::{Secret, ADAPTERS};
+use crate::chat::adapter::{adapters, Secret};
 use crate::supervisor_home::SupervisorId;
-use crate::usage::sha256_hex;
+use crate::archive::sha256_hex;
 
 /// Another bot of the account uses the token.
 pub const CHAT_TOKEN_IN_USE: &str = "CHAT_TOKEN_IN_USE";
@@ -30,7 +30,7 @@ const RECHECK: Duration = Duration::from_secs(5);
 /// table declares ([`Secret`]), with its platform.
 /// [`crate::config::configured_secret_for`] resolves every name through this.
 fn secrets() -> impl Iterator<Item = (&'static str, &'static Secret)> {
-    ADAPTERS.iter().flat_map(|adapter| {
+    adapters().iter().flat_map(|adapter| {
         adapter
             .secrets()
             .iter()
@@ -44,7 +44,7 @@ fn secret_entry(name: &str) -> Option<(&'static str, &'static Secret)> {
 
 /// The platforms whose tokens are checked.
 pub fn platforms() -> impl Iterator<Item = &'static str> {
-    ADAPTERS
+    adapters()
         .iter()
         .filter(|adapter| !adapter.secrets().is_empty())
         .map(|adapter| adapter.id())

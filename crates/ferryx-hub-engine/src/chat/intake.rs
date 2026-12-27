@@ -3,6 +3,7 @@
 //! dedupe store of all messengers), forwards as
 //! quoted text, and a reply to a notice as that pane's answer. The turn itself, question
 //! matching and delivery are [`super::owner_turn`]'s.
+pub use super::adapter::Incoming;
 use std::sync::LazyLock;
 
 use sqlx::SqlitePool;
@@ -15,22 +16,6 @@ use crate::agent_control::AgentControl;
 const SEEN_DAYS: i64 = 7;
 /// This process, in the record of a message it is still handling.
 static INSTANCE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
-
-/// One inbound message, normalized by its messenger.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Incoming {
-    pub chat: String,
-    pub message_id: String,
-    pub sender: String,
-    pub sender_is_bot: bool,
-    /// A one-to-one chat with the bot.
-    pub private: bool,
-    pub text: String,
-    /// The message this one replies to.
-    pub reply_to: Option<String>,
-    /// Who wrote it, when the sender forwarded it.
-    pub forwarded_from: Option<String>,
-}
 
 /// What became of one inbound message.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1686,7 +1686,7 @@ mod tests {
         .await
         .unwrap();
         crate::supervisor::goal_report::session_of(
-            ChannelProvider::SLACK,
+            ChannelProvider::messenger("slack"),
             "C1",
             "111.222",
             "slack:T1:U-owner",

@@ -95,7 +95,6 @@ pub fn filter_reasoning(text: &str) -> String {
     re.replace_all(text, "").trim().to_owned()
 }
 
-pub use crate::chat::reply::is_explicit_silence;
 
 /// What a chat posts when the turn completes: nothing for a silence token or a reply that was
 /// only agent scaffolding (see [`crate::outbound_redact::strip_scaffolding`]); the text without
@@ -328,3 +327,35 @@ pub fn owner_failure_reason(error: &str) -> &'static str {
 }
 
 pub const STOPPED: &str = "turn stopped by /omo-stop";
+
+/// omo-gateway's intentional silence tokens (`[SILENT]`, `NO_REPLY`, "(no response)", "…").
+pub fn is_explicit_silence(text: &str) -> bool {
+    static NARRATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    const SENTINELS: &[&str] = &["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"];
+    let stripped = text.trim();
+    if stripped.is_empty() || stripped.chars().count() > 64 {
+        return false;
+    }
+    let normalize = |value: &str| {
+        value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase()
+    };
+    if SENTINELS.contains(&normalize(stripped).as_str()) {
+        return true;
+    }
+    let edge = stripped.trim_matches(|c: char| c.is_ascii_punctuation() && c != '[' && c != ']');
+    if !edge.is_empty() && SENTINELS.contains(&normalize(edge).as_str()) {
+        return true;
+    }
+    NARRATION
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)^[\s*_~`]*\(?\s*(silent|silence|no\s+response|no\s+reply)\s*\.?\)?[\s*_~`]*$|^[\s*_~`]*[\x{1f507}\.\x{2026}]+[\s*_~`]*$",
+            )
+            .expect("valid silence regex")
+        })
+        .is_match(stripped)
+}

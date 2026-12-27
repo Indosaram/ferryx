@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::chat::adapter::{adapter_for, default_home, ADAPTERS};
+use crate::chat::adapter::{adapter_for, adapters, default_home};
 use crate::chat::router::ProfileRoute;
 use crate::error::{HubError, Result};
 
@@ -135,7 +135,7 @@ impl HubConfig {
         if let Some(token) = lookup("FERRYX_HUB_TRACKER_TOKEN") {
             config.tracker_owner_token = Some(token);
         }
-        for adapter in ADAPTERS {
+        for adapter in adapters() {
             adapter.apply_env(config, &lookup);
         }
         config.home_platform = Some(

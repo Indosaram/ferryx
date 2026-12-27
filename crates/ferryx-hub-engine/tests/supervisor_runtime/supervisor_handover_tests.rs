@@ -60,7 +60,7 @@ impl Fixture {
         AdmitRequest {
             supervisor_id: self.supervisor_id.clone(),
             owner_principal: OWNER.into(),
-            source_adapter: ChannelProvider::SLACK,
+            source_adapter: ferryx_hub_engine::chat::slack::PROVIDER,
             source_message_id: handover_source_id(host_id, session_id),
             body: BODY.into(),
             project_id: self.project_id.clone(),

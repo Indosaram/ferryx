@@ -1,4 +1,4 @@
-use crate::supervisor::*;
+use super::*;
 
 pub(in crate::supervisor) const GOAL_COLUMNS: &str =
     "goal_id, supervisor_id, project_id, lane_key, owner_principal, \
@@ -666,13 +666,6 @@ pub async fn advance_generation(
         ..binding
     })
 }
-
-/// Refusal code of a legacy lane API (`lane.drive`, `lane.transition`, `lane.pause`,
-/// `lane.resume`, goal set, mode, approve, discard, revision accept and reject, a tracker
-/// move or lane action, a lane close's worktree removal, and the legacy runner's pane attach)
-/// aimed at a lane that belongs to a supervisor goal. An owner reply in such a lane's thread
-/// is not refused but left to normal routing.
-pub const SUPERVISOR_OWNED: &str = "SUPERVISOR_OWNED";
 
 /// True when the supervisor owns the lane: a supervisor goal's own lane, whose worker is
 /// started only by the hub's supervisor dispatcher and whose requirements, mode and budget

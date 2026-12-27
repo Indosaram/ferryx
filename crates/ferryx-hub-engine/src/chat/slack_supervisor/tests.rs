@@ -38,7 +38,7 @@ fn slack_turn(
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
         OwnerChannel {
             channel_key: scope.channel_key.clone().into(),
-            adapter: ChannelProvider::SLACK,
+            adapter: crate::chat::slack::PROVIDER,
             owner_authored: true,
         },
         &actor.source_message_id,
@@ -334,7 +334,7 @@ async fn thread_goal(
         pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::SLACK,
+            provider: crate::chat::slack::PROVIDER,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: channel.into(),
@@ -348,7 +348,7 @@ async fn thread_goal(
     .unwrap();
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: crate::chat::slack::PROVIDER,
         source_message_id: format!("{channel}/{root}"),
         source_body: WORK.into(),
         original_body: None,

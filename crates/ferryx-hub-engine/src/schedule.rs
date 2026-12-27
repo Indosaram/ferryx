@@ -4,7 +4,8 @@
 //! is gone, or after the stale-lease safety net. Retries back off. Delivery targets
 //! come from the job payload (`<messenger>:CHAT`, `origin`).
 //! The scheduler sleeps until the next `next_run_at`; it does not poll.
-use crate::chat::adapter::{adapter_for, imported_home, ADAPTERS};
+pub use crate::process::process_alive;
+use crate::chat::adapter::{adapters, adapter_for, imported_home};
 use crate::storage::WriteTx;
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -179,11 +180,11 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
         }
     };
     // Bare chats (the legacy `channel_id` and unprefixed targets) belong to one messenger.
-    let bare = ADAPTERS
+    let bare = adapters()
         .iter()
         .find(|adapter| adapter.takes_bare_targets())
         .map(|adapter| adapter.id());
-    let named = |name: &str| ADAPTERS.iter().find(|adapter| adapter.id() == name);
+    let named = |name: &str| adapters().iter().find(|adapter| adapter.id() == name);
     if let Some((platform, chat)) = bare.zip(payload.get("channel_id").and_then(|value| {
         value
             .as_u64()
@@ -1684,76 +1685,6 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
     Ok(())
 }
 
-/// Whether a process with this pid currently exists. A direct, non-blocking OS query (no
-/// child process, no shell), safe to call on the async runtime. pid 0 is never live.
-/// An answer the OS cannot give errs toward live: a lease holder is never abandoned on a guess.
-///
-/// Unix: signal 0 tests existence without delivering a signal. EPERM means the pid exists
-/// but belongs to another user, which is still a live owner; any other failure is gone.
-///
-/// Windows: the process object is opened for `SYNCHRONIZE` and waited on with a zero timeout:
-/// live while unsignaled, gone once signaled (it exited; the object outlives the exit while any
-/// handle is open). `OpenProcess` failing with `ERROR_INVALID_PARAMETER` means no such pid;
-/// every other failure (`ERROR_ACCESS_DENIED`: another account's process) is reported live.
-///
-/// Other targets have no query and report every pid gone.
-pub fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: kill with signal 0 performs only the existence and permission check.
-        let result = unsafe { sys::kill(pid, 0) };
-        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
-    }
-    #[cfg(windows)]
-    {
-        const SYNCHRONIZE: u32 = 0x0010_0000;
-        const ERROR_INVALID_PARAMETER: u32 = 87;
-        const WAIT_OBJECT_0: u32 = 0;
-        // SAFETY: OpenProcess returns a handle or null; it is closed exactly once below and
-        // never escapes this block.
-        let handle = unsafe { sys::OpenProcess(SYNCHRONIZE, 0, pid) };
-        if handle.is_null() {
-            // SAFETY: reads this thread's last error right after the failed call.
-            return unsafe { sys::GetLastError() } != ERROR_INVALID_PARAMETER;
-        }
-        // SAFETY: a zero timeout never blocks; the handle is valid until CloseHandle.
-        let signaled = unsafe { sys::WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
-        // SAFETY: closes the handle opened above.
-        unsafe { sys::CloseHandle(handle) };
-        !signaled
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
-#[cfg(unix)]
-mod sys {
-    unsafe extern "C" {
-        pub fn kill(pid: i32, sig: i32) -> i32;
-    }
-}
-
-#[cfg(windows)]
-mod sys {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        pub fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-        pub fn CloseHandle(handle: *mut c_void) -> i32;
-        pub fn GetLastError() -> u32;
-    }
-}
-
 fn parse_instant(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text)
         .ok()
@@ -2505,7 +2436,7 @@ pub async fn finish_run(
             let lower = err.to_lowercase();
             obj.insert("last_error".to_owned(), Value::String(err.clone()));
             if lower.contains("deliver")
-                || ADAPTERS.iter().any(|adapter| lower.contains(adapter.id()))
+                || adapters().iter().any(|adapter| lower.contains(adapter.id()))
             {
                 obj.insert("last_delivery_error".to_owned(), Value::String(err));
             } else {
@@ -3610,7 +3541,7 @@ fn deliver_wants_home(payload: &Value) -> bool {
     };
     parts.iter().any(|part| {
         matches!(*part, "origin" | "all")
-            || ADAPTERS
+            || adapters()
                 .iter()
                 .any(|adapter| adapter.id() == *part && adapter.has_home_channel())
     })

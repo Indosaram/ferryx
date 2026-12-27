@@ -1,6 +1,6 @@
 //! Owner alerts that do not depend on an agent turn.
 //! A triage verdict that needs the owner is one plain line, recorded as a delivery obligation.
-use crate::chat::adapter::{adapter_for, default_home, imported_home, ADAPTERS};
+use crate::chat::adapter::{adapters, adapter_for, default_home, imported_home};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
@@ -67,7 +67,7 @@ fn is_chat(source: &str) -> bool {
 fn alert_sources() -> String {
     ["mail", "kakao", "imessage", "github", "cron"]
         .into_iter()
-        .chain(ADAPTERS.iter().map(|adapter| adapter.id()))
+        .chain(adapters().iter().map(|adapter| adapter.id()))
         .map(|source| format!("'{source}'"))
         .collect::<Vec<_>>()
         .join(",")

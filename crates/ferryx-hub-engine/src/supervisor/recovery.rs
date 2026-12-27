@@ -7,6 +7,7 @@
 //! - [`RecoveryEscalations`]: where a session the supervisor cannot recover on its own is
 //!   handed to the owner, and where that hand-off is withdrawn once the session is healthy.
 //! - [`RecoveryDeps`]: every collaborator the scheduler needs, as trait objects.
+pub use crate::clock::{Clock, SystemClock};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -24,21 +25,6 @@ pub const GOAL_QUOTA_PREFIX: &str = "recovery:goalquota:";
 
 mod scheduler;
 pub use scheduler::{resume_for, CardError, RecoveryScheduler, Refusal, BUDGET_MS, CARD_PREFIX};
-
-/// Wall clock in epoch milliseconds.
-pub trait Clock: Send + Sync {
-    fn now_ms(&self) -> i64;
-}
-
-/// The real clock.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> i64 {
-        chrono::Utc::now().timestamp_millis()
-    }
-}
 
 /// Whether the owner paused the supervisor.
 #[async_trait]

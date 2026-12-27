@@ -75,7 +75,7 @@ async fn admit(pool: &SqlitePool) -> (String, String) {
 async fn admit_source(pool: &SqlitePool) -> Box<AdmittedWork> {
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: ferryx_hub::chat::slack::PROVIDER,
         source_message_id: "m-1".into(),
         source_body: BODY.into(),
         original_body: None,

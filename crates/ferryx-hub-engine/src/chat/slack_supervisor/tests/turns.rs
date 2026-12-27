@@ -581,7 +581,7 @@ async fn slack_two_open_questions_select_nothing() {
     };
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: crate::chat::slack::PROVIDER,
         source_message_id: "slack:D8/7".into(),
         source_body: "1".into(),
         original_body: None,
@@ -599,7 +599,7 @@ async fn slack_two_open_questions_select_nothing() {
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::SLACK,
+        adapter: crate::chat::slack::PROVIDER,
         conversation_id: scope.key(),
         channel_id: "D8".into(),
         thread_id: "".into(),
@@ -619,7 +619,7 @@ async fn slack_two_open_questions_select_nothing() {
         &actor.principal,
         &crate::supervisor::app_work::OwnerChannel {
             channel_key: "slack:D8".into(),
-            adapter: ChannelProvider::SLACK,
+            adapter: crate::chat::slack::PROVIDER,
             owner_authored: true,
         },
         &crate::chat::session::SessionKey::new(
@@ -769,7 +769,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
     let (pool, supervisor_id, _, _) = multi_project_pool().await;
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: crate::chat::slack::PROVIDER,
         source_message_id: "slack:D9/1".into(),
         source_body: WORK.into(),
         original_body: None,
@@ -787,7 +787,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::SLACK,
+        adapter: crate::chat::slack::PROVIDER,
         conversation_id: "slack:T1:UBOT:D9:".into(),
         channel_id: "D9".into(),
         thread_id: "".into(),
@@ -863,7 +863,7 @@ async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_threa
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::SLACK,
+            provider: crate::chat::slack::PROVIDER,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "C_WORK".into(),
@@ -989,7 +989,7 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
     };
     let actor = |id: &str, body: &str| ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: crate::chat::slack::PROVIDER,
         source_message_id: id.into(),
         source_body: body.into(),
         original_body: None,

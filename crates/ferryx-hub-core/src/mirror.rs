@@ -150,7 +150,7 @@ pub async fn mirror_cron_delivery(
     thread_id: Option<&str>,
     content: &str,
 ) -> Result<bool> {
-    if job_id == crate::inbox::DIGEST_JOB_ID {
+    if job_id == DIGEST_JOB_ID {
         return Ok(false);
     }
     let job_session: Option<String> =
@@ -181,7 +181,7 @@ pub async fn mirror_cron_delivery(
     let Some(key) = key else {
         return Ok(false);
     };
-    let content = crate::cron_remediate::redact_token(content);
+    let content = crate::outbound_redact::redact_token(content);
     mirror_to_session(
         pool,
         &key,
@@ -234,7 +234,7 @@ pub async fn mirror_hub_delivery(
     let Some(key) = key else {
         return Ok(false);
     };
-    let redacted = crate::cron_remediate::redact_token(trimmed);
+    let redacted = crate::outbound_redact::redact_token(trimmed);
     // Avoid duplicate mirroring when `mirror_cron_delivery` already recorded the exact same text.
     let duplicate: bool = sqlx::query_scalar(
         "SELECT EXISTS(
@@ -282,7 +282,7 @@ pub async fn peek_pending_cron_briefings(
          ORDER BY created_at ASC, sequence ASC",
     )
     .bind(session_key)
-    .bind(format!("cron:{}", crate::inbox::DIGEST_JOB_ID))
+    .bind(format!("cron:{}", DIGEST_JOB_ID))
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {
@@ -341,3 +341,5 @@ pub async fn mark_cron_briefings_injected(pool: &SqlitePool, message_ids: &[Stri
     tx.commit().await?;
     Ok(())
 }
+
+pub const DIGEST_JOB_ID: &str = "omon:inbox-digest";

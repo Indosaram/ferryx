@@ -2,6 +2,7 @@
 //! inbox items collected against those that passed the prefilter. omo's `omon usage --since
 //! Nm|Nh|Nd [--json]` is `GET /api/usage?since=..&json=1` on the hub, and the daily digest
 //! carries yesterday's line.
+pub use crate::archive::sha256_hex;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -171,15 +172,6 @@ pub fn split_prompt(prompt: &str) -> Option<(&str, &str)> {
 /// `prefix + DELTA_MARKER + delta`.
 pub fn with_delta(prefix: &str, delta: &str) -> String {
     format!("{prefix}{DELTA_MARKER}{delta}")
-}
-
-/// Lowercase hex SHA-256 of `text`.
-pub fn sha256_hex(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// Why a supervisor engine call happens. Set by the caller around the call with [`with_cause`]

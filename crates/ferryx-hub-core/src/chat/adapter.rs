@@ -3,7 +3,7 @@
 //! no messenger.
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use std::collections::BTreeMap;
 
@@ -11,15 +11,12 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-use super::intake::Incoming;
-use super::reply::PostedMessage;
+use super::notice::ApprovalCard;
 use super::router::ProfileRouter;
 use super::session::SessionKey;
-use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
 use crate::config::HubConfig;
 use crate::error::{HubError, Result};
-use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
 
@@ -179,7 +176,7 @@ pub struct ChannelHealth {
 /// Every messenger's status entry, by id.
 pub async fn health_of_all(probe: &HealthProbe<'_>) -> BTreeMap<String, ChannelHealth> {
     let mut all = BTreeMap::new();
-    for adapter in ADAPTERS {
+    for adapter in adapters() {
         all.insert(adapter.id().to_owned(), adapter.health(probe).await);
     }
     all
@@ -500,19 +497,29 @@ pub trait ChannelAdapter: Send + Sync {
     }
 }
 
+static ADAPTERS: OnceLock<&'static [&'static dyn ChannelAdapter]> = OnceLock::new();
+
+/// Installs the messengers of this process; the first call wins. The composition root
+/// (`ferryx_hub_engine::install`) calls it before anything reads a hub setting. The first entry
+/// is the home platform of a hub that names none.
+pub fn register(adapters: &'static [&'static dyn ChannelAdapter]) {
+    let _ = ADAPTERS.set(adapters);
+}
+
 /// Every messenger with an implementation.
-/// The first entry is the home platform of a hub that names none.
-pub static ADAPTERS: &[&dyn ChannelAdapter] = &[
-    &super::slack_transport::SlackChannel,
-    &super::discord::DiscordAdapter,
-    &super::telegram::TelegramAdapter,
-    #[cfg(any(test, feature = "test-support"))]
-    &super::memory_adapter::MemoryAdapter,
-];
+///
+/// # Panics
+/// When no composition root registered them: a process that reads hub settings without
+/// `ferryx_hub_engine::install` would otherwise silently have no messenger.
+pub fn adapters() -> &'static [&'static dyn ChannelAdapter] {
+    ADAPTERS
+        .get()
+        .expect("ferryx_hub_engine::install registers the messenger adapters first")
+}
 
 /// The adapter of the messenger named `platform`.
 pub fn adapter_for(platform: &str) -> Option<&'static dyn ChannelAdapter> {
-    ADAPTERS
+    adapters()
         .iter()
         .copied()
         .find(|adapter| platform.eq_ignore_ascii_case(adapter.id()))
@@ -520,14 +527,14 @@ pub fn adapter_for(platform: &str) -> Option<&'static dyn ChannelAdapter> {
 
 /// The home platform of a hub whose settings name none.
 pub fn default_home() -> &'static dyn ChannelAdapter {
-    ADAPTERS[0]
+    adapters()[0]
 }
 
 /// The first home channel an import left, with the messenger it belongs to.
 pub async fn imported_home(
     pool: &SqlitePool,
 ) -> Result<Option<(&'static dyn ChannelAdapter, String)>> {
-    for &adapter in ADAPTERS {
+    for &adapter in adapters() {
         if let Some(channel) = adapter.imported_home(pool).await? {
             return Ok(Some((adapter, channel)));
         }
@@ -537,8 +544,44 @@ pub async fn imported_home(
 
 /// The messengers this build can use.
 pub fn available() -> impl Iterator<Item = &'static dyn ChannelAdapter> {
-    ADAPTERS
+    adapters()
         .iter()
         .copied()
         .filter(|adapter| adapter.available())
+}
+
+/// Where a posted message landed: the channel the platform reports and the message id
+/// (Slack `ts`) when it returned one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedMessage {
+    pub channel: String,
+    pub ts: Option<String>,
+}
+
+/// One inbound message, normalized by its messenger.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Incoming {
+    pub chat: String,
+    pub message_id: String,
+    pub sender: String,
+    pub sender_is_bot: bool,
+    /// A one-to-one chat with the bot.
+    pub private: bool,
+    pub text: String,
+    /// The message this one replies to.
+    pub reply_to: Option<String>,
+    /// Who wrote it, when the sender forwarded it.
+    pub forwarded_from: Option<String>,
+}
+
+/// The outcome of one outbox post to Slack, as far as a retry is concerned.
+#[derive(Debug)]
+pub enum SlackSend {
+    /// Nothing was sent: there is no bot token, this hub is a standby, or the rate cap holds it.
+    NotSent,
+    Posted(PostedMessage),
+    /// Slack certainly did not post it; a retry may send it.
+    Rejected(HubError),
+    /// Slack may have posted it; a retry could duplicate it.
+    Uncertain(HubError),
 }

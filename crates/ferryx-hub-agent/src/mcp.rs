@@ -416,7 +416,7 @@ pub fn tool_list() -> Vec<Value> {
             "chat.reply",
             "Submit a report through the owner reporting gate. Admission is not a delivery receipt. Use a stable topic and factual state for repeated reports.",
             schema(
-                json!({"platform": {"type": "string", "enum": crate::chat::adapter::ADAPTERS.iter().map(|adapter| adapter.id()).collect::<Vec<_>>()}, "channelId": {"type": "string"},
+                json!({"platform": {"type": "string", "enum": crate::chat::adapter::adapters().iter().map(|adapter| adapter.id()).collect::<Vec<_>>()}, "channelId": {"type": "string"},
                 "userId": {"type": "string"}, "text": {"type": "string"},
                 "topic": {"type": "string"}, "state": {"type": "string"}}),
                 &["channelId", "text", "topic", "state"],
