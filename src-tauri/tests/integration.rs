@@ -33,6 +33,7 @@ pub(crate) mod support {
     pub(crate) mod relay_clients;
     #[allow(dead_code, unused_imports)]
     pub(crate) mod relay_suite;
+    #[cfg(target_os = "macos")]
     #[allow(dead_code, unused_imports)]
     pub(crate) mod session_metadata_provider;
 }
