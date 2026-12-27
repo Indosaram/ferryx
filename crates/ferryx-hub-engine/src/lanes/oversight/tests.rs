@@ -385,6 +385,22 @@ async fn a_quota_blocked_lane_is_silent_and_gets_exactly_one_lead_notice() {
 }
 
 #[tokio::test]
+async fn a_lane_is_overseen_again_after_the_owners_resume() {
+    let rig = rig(Backend::Claude, AgentState::Idle).await;
+    crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "Credit balance is too low", 1)
+        .await
+        .unwrap();
+    rig.minutes(0, 60).await;
+    assert!(rig.reminders().is_empty());
+    assert!(crate::supervisor::owner_commands::resume(&rig.pool)
+        .await
+        .unwrap());
+    rig.minutes(61, 120).await;
+    assert!(!rig.reminders().is_empty(), "an idle lane is nudged again");
+    assert!(!rig.events(STALL_EVENT).await.is_empty());
+}
+
+#[tokio::test]
 async fn an_observe_only_backend_gets_no_reminders() {
     for backend in [Backend::MhcEngine, Backend::Unknown] {
         let rig = rig(backend, AgentState::Idle).await;

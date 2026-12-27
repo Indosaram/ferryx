@@ -436,11 +436,13 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     Ok(outcome)
 }
 
-/// Lifts a stop and every harness fence known here; returns whether there was either. It is recorded
-/// without a stop too: another computer may still hold an older one this hub never heard of.
+/// Lifts a stop, every harness fence known here and the quota block of every lane; returns whether
+/// there was any. It is recorded without a stop too: another computer may still hold an older one
+/// this hub never heard of.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
-    let fenced = owner_decision::read(&mut tx, "main").await?.fenced();
+    let held = owner_decision::read(&mut tx, "main").await?.fenced()
+        || crate::spend_guard::any_lane_quota_blocked(&mut *tx).await?;
     sqlx::query(
         "INSERT INTO hub_meta(key, value) SELECT ?, stopped_at FROM supervisor_stop WHERE true
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -453,7 +455,7 @@ pub async fn resume(pool: &SqlitePool) -> Result<bool> {
     announce_stop_change();
     // Cron jobs that fell due under the stop run now.
     crate::schedule::poke_scheduler();
-    Ok(stopped || fenced)
+    Ok(stopped || held)
 }
 
 /// The owner's last decision, as a standby asks this holder for it.
@@ -944,6 +946,9 @@ pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
                 || crate::spend_guard::harness_fenced(pool)
                     .await
                     .unwrap_or(true)
+                || crate::spend_guard::any_lane_quota_blocked(pool)
+                    .await
+                    .unwrap_or(true)
         }
         Some(_) => true,
     }
@@ -1265,6 +1270,33 @@ mod tests {
                 assert!(!exchange(&standby, &holder).await);
                 assert_eq!(hold(fenced, "omo", None).await.unwrap(), None);
                 assert_eq!(told([&holder, &standby]).await, 0, "the line is taken back");
+            }
+        }
+    }
+
+    /// The quota block of a lane ends with a "resume" said to either computer, wherever it stands.
+    /// Nothing else the two tell each other lifts it.
+    #[tokio::test]
+    async fn a_resume_said_to_either_computer_lifts_the_quota_block_of_a_lane() {
+        use crate::spend_guard::{lane_quota_blocked, mark_quota_blocked};
+        for holder_blocked in [true, false] {
+            for said_to_holder in [true, false] {
+                let holder = crate::storage::memory().await.unwrap();
+                let standby = crate::storage::memory().await.unwrap();
+                let blocked = if holder_blocked { &holder } else { &standby };
+                crate::lanes::state::insert_lane(blocked, "l", "l", "lead", "/tmp", "done")
+                    .await
+                    .unwrap();
+                mark_quota_blocked(blocked, "l", "429", 1).await.unwrap();
+                assert!(is_immediate(blocked, "resume").await);
+                assert!(!exchange(&standby, &holder).await);
+                assert!(lane_quota_blocked(blocked, "l").await);
+                let said_to = if said_to_holder { &holder } else { &standby };
+                let here = said_to_holder == holder_blocked;
+                assert_eq!(resume(said_to).await.unwrap(), here);
+                assert!(!exchange(&standby, &holder).await);
+                assert!(!lane_quota_blocked(blocked, "l").await);
+                assert!(!is_immediate(blocked, "resume").await);
             }
         }
     }

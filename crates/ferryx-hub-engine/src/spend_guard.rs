@@ -2,15 +2,16 @@
 //!
 //! The hub never buys credit, resets a quota, enables overage or switches account, provider or
 //! model on a harness's offer. Every agent run the core or a queue starts asks [`hold`] and
-//! [`model_for`] first. A question offering to spend ends the run; three offers on a harness
-//! inside ten minutes fence it. A run that fails with a provider overage
-//! fences the harness, and an exhausted quota blocks the lane (or, without one, fences the
-//! harness). The owner's `resume` lifts the harness fences known where he says it, on whichever
-//! computer they stand ([`crate::supervisor::owner_decision`]); a take-over keeps the others
-//! ([`carry_fences`]). The owner is told of what never happens, a skipped run or a message
-//! without an answer, as an event, kept until it is delivered; those a standby keeps go to the
-//! holder ([`take_notice`]). What merely waits the holder tells as long as it does ([`waits`]); a
-//! standby hands over the jobs it holds as events ([`tell_job_held`]).
+//! [`model_for`] first. A question offering to spend ends the run; three offers on a harness inside
+//! ten minutes fence it. A run that fails with a provider overage fences the harness, and an
+//! exhausted quota blocks the lane (or, without one, fences the harness). A lane's block ends with
+//! a later run or check of its goal that succeeds, or with the owner's `resume` on any computer.
+//! The owner's `resume` lifts the harness fences known where he says it, on whichever computer they
+//! stand ([`crate::supervisor::owner_decision`]); a take-over keeps the others ([`carry_fences`]).
+//! The owner is told of what never happens, a skipped run or a message without an answer, as an
+//! event, kept until it is delivered; those a standby keeps go to the holder ([`take_notice`]).
+//! What merely waits the holder tells as long as it does ([`waits`]); a standby hands over the jobs
+//! it holds as events ([`tell_job_held`]).
 //!
 //! Every decision is pure or a small idempotent database write; nothing here calls a model.
 use std::sync::OnceLock;
@@ -657,6 +658,70 @@ pub async fn mark_quota_blocked(
     }
     tx.commit().await?;
     Ok(changed == 1)
+}
+
+/// Lifts the quota block of the lane of `goal_id` after a run or check of it succeeded. When a
+/// harness met a limit first in the same call (`met_limit`), it will at the next one too, so the
+/// lead is not told of that again.
+pub async fn observe_success(pool: &SqlitePool, goal_id: &str, met_limit: bool) -> Result<()> {
+    let Some(lane) = lane_of_goal(pool, goal_id).await? else {
+        return Ok(());
+    };
+    // Most runs find no block and take no write lock.
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM lanes l
+           LEFT JOIN spend_guard_sessions s ON s.session_key = l.lead_session_key
+          WHERE l.key = ? AND (l.quota_blocked = 1 OR s.quota_blocked = 1))",
+    )
+    .bind(&lane)
+    .fetch_one(pool)
+    .await?;
+    if !blocked {
+        return Ok(());
+    }
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("UPDATE lanes SET quota_blocked = 0 WHERE key = ?")
+        .bind(&lane)
+        .execute(&mut *tx)
+        .await?;
+    if !met_limit {
+        // The lead's other lanes share its notice.
+        sqlx::query(
+            "UPDATE spend_guard_sessions SET quota_blocked = 0, notice_count = 0
+              WHERE session_key = (SELECT lead_session_key FROM lanes WHERE key = ?)
+                AND NOT EXISTS(SELECT 1 FROM lanes l
+                     WHERE l.lead_session_key = spend_guard_sessions.session_key
+                       AND l.quota_blocked = 1)",
+        )
+        .bind(&lane)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether the quota of any lane is blocked.
+pub async fn any_lane_quota_blocked(db: impl sqlx::SqliteExecutor<'_>) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM main.lanes WHERE quota_blocked = 1)")
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+/// Lifts the quota block of every lane for the owner's "resume". The next block is told again.
+pub async fn lift_quota_blocks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::query("UPDATE main.lanes SET quota_blocked = 0 WHERE quota_blocked = 1")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE main.spend_guard_sessions SET quota_blocked = 0, notice_count = 0
+          WHERE quota_blocked = 1",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// True when a lane's quota is blocked (a missing row is unblocked).
@@ -2827,6 +2892,49 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(kind, vec![QUOTA_NOTICE_EVENT.to_owned()]);
+    }
+
+    /// How many times the lead was told of a used-up quota.
+    async fn quota_notices(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = ?")
+            .bind(QUOTA_NOTICE_EVENT)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The owner's "resume" lifts the block of a lane and says so. A block after it is told again.
+    #[tokio::test]
+    async fn a_resume_lifts_the_quota_block_of_a_lane() {
+        let pool = crate::storage::memory().await.unwrap();
+        let goal = pinned_goal(&pool, "provider/large").await;
+        for told in [1, 2] {
+            observe_failure(&pool, "h", Some(&goal), "Credit balance is too low")
+                .await
+                .unwrap();
+            assert!(lane_quota_blocked(&pool, "ledger").await);
+            assert_eq!(quota_notices(&pool).await, told);
+            assert!(resume(&pool).await.unwrap());
+            assert!(!lane_quota_blocked(&pool, "ledger").await);
+            assert!(!session_quota_blocked(&pool, "lead").await);
+            assert!(!resume(&pool).await.unwrap());
+        }
+    }
+
+    /// A lane whose checks the fallback does after the core met its limit is not blocked, and its
+    /// lead is told of the limit once, until a check meets none.
+    #[tokio::test]
+    async fn a_fallback_lifts_the_quota_block_without_a_notice_for_each_check() {
+        let pool = crate::storage::memory().await.unwrap();
+        let goal = pinned_goal(&pool, "provider/large").await;
+        for (met_limit, told) in [(true, 1), (true, 1), (false, 1), (true, 2)] {
+            observe_failure(&pool, "h", Some(&goal), "429 quota exceeded")
+                .await
+                .unwrap();
+            assert_eq!(quota_notices(&pool).await, told);
+            observe_success(&pool, &goal, met_limit).await.unwrap();
+            assert!(!lane_quota_blocked(&pool, "ledger").await);
+        }
     }
 
     /// A goal in a lane pinned to `model`; its id is the same in every database.

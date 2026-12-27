@@ -257,6 +257,9 @@ pub async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bool> {
         crate::spend_guard::drop_overruled_lines(conn).await?;
     }
     crate::spend_guard::lift_fences(conn, &said).await?;
+    if !stopped {
+        crate::spend_guard::lift_quota_blocks(conn).await?;
+    }
     Ok(moved)
 }
 
@@ -284,6 +287,7 @@ pub async fn merge(
     let mut wake = overruled.is_some();
     wake |= crate::spend_guard::lift_fences(conn, &decision).await?;
     if decision.resumed_since(&mine) {
+        crate::spend_guard::lift_quota_blocks(conn).await?;
         wake |= crate::spend_guard::tell_fences_kept(conn).await?;
     }
     Ok(Merged {
