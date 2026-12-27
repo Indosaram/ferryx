@@ -8,6 +8,7 @@ on:
       - ci/darwin-free-test
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -21,6 +22,9 @@ jobs:
     name: Cross-compile tests (Linux ARM)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    outputs:
+      count: ${{ steps.shards.outputs.count }}
+      list: ${{ steps.shards.outputs.list }}
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -93,6 +97,9 @@ jobs:
         with:
           accept-apple-sdk-license: "true"
           sdk-major-version: "15"
+          # The default is a new random directory per run. Its path is in every compiler flag, so
+          # no sccache entry of an earlier run would ever match.
+          work-dir: /home/runner/macos-cross
 
       - name: Install cargo-nextest
         run: |
@@ -164,16 +171,36 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      # Last, so that the count is fresh when the macOS jobs start.
+      - name: Choose the number of macOS shards
+        id: shards
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Free macOS slots: 5 per account, minus this repository's running and queued macOS jobs.
+          busy=0
+          for status in in_progress queued; do
+            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id'); do
+              n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.status != "completed" and any(.labels[]; test("^(macos|xcode)-")))] | length')
+              busy=$((busy + n))
+            done
+          done
+          n=$((5 - busy)); [ "$n" -ge 1 ] || n=1
+          echo "macOS jobs running or queued: $busy, shards: $n" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          echo "list=$(seq "$n" | jq -sc .)" >> "$GITHUB_OUTPUT"
+
   test:
-    name: macos-26 shard ${{ matrix.shard }}/2
+    name: macos-26 shard ${{ matrix.shard }}/${{ needs.build.outputs.count }}
     needs: build
-    if: ${{ !cancelled() }}
     runs-on: macos-26
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: ${{ fromJSON(needs.build.outputs.list) }}
     steps:
       # Fixture suites resolve HEAD~1, so they need history.
       - uses: actions/checkout@v4
@@ -229,7 +256,7 @@ jobs:
             DYLD_FALLBACK_LIBRARY_PATH="$PWD/src-tauri/resources/ffmpeg/sdk/lib" \
             cargo-nextest nextest run --profile ci --archive-file "$RUNNER_TEMP/bundle/$bundle.tar.zst" \
               --extract-to "$PWD" --extract-overwrite --workspace-remap "$PWD" \
-              --partition "slice:${{ matrix.shard }}/2" --no-tests=pass \
+              --partition "slice:${{ matrix.shard }}/${{ needs.build.outputs.count }}" --no-tests=pass \
               -E "not (test(/^native_terminal::renderer::/) or test(=terminal::tests::test_spawn_startup_command_omo)) and (not binary(integration) or test(/^($suites)::/))" || rc=1
             echo "${bundle}_RUN_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
           done
