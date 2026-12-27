@@ -486,21 +486,39 @@ async fn fast_spawn_close_race_is_safe() {
 }
 
 // SIGINT and foreground process groups are POSIX concepts; Windows has no equivalent signal.
+//
+// The interrupt is sent only once the child has its own INT handler and says so: a shell that is
+// still starting may take the signal in its startup handler and then exec the command without
+// acting on it. The child spins on shell builtins, so it never enters a blocking call after its
+// last check for a pending signal, and its exit code shows that the interrupt ended it.
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupt_signal_targets_foreground_pty_process_group() {
     let manager = PtyManager::new();
     let mut cmd = test_shell();
     cmd.arg("-c");
-    cmd.arg("sleep 30");
+    cmd.arg("trap 'exit 7' INT; echo READY; while :; do :; done");
 
-    let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn");
+    let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn");
+    let session = manager.get_session(&session_id).expect("session");
+    timeout(Duration::from_secs(20), async {
+        let mut seen = Vec::new();
+        while !seen.windows(5).any(|window| window == b"READY") {
+            seen.extend_from_slice(&rx.recv().await.expect("the child is running"));
+        }
+    })
+    .await
+    .expect("the child installed its INT handler");
     manager
         .signal(&session_id, TerminalSignal::Interrupt)
         .expect("interrupt");
 
     wait_for_session_removal(&manager, &session_id).await;
-    assert!(!manager.has_session(&session_id));
+    assert_eq!(
+        session.state(),
+        PtySessionState::Exited { code: Some(7) },
+        "the child's INT handler ended it"
+    );
 }
 
 // `$TERM` is a POSIX environment contract; cmd.exe children carry no equivalent.
