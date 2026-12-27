@@ -508,6 +508,8 @@ test("runs that GitHub does not let us cancel are named instead of waited for", 
 
 test("giving up on a host ends the ssh its script waits for, so that the script's trap runs", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fleet-host-")), path = process.env.PATH;
+  const abort = new AbortController();
+  const procs = new Set();
   try {
     // Stands for the bash that runs build-remote.sh: a trap, and a child in the foreground that never
     // ends by itself and loses the first signal, as one that bash is just starting does.
@@ -520,14 +522,19 @@ trap 'echo released; exit 143' TERM
 `);
     chmodSync(join(dir, "bash"), 0o755);
     process.env.PATH = `${dir}:${path}`;
-    const abort = new AbortController();
-    const done = onHost([{ id: "fmt", kind: "cmd", group: "fmt", cmd: "true" }], { sha: SHA, os: "darwin", dir }, "slug", false, abort.signal);
+    const done = onHost([{ id: "fmt", kind: "cmd", group: "fmt", cmd: "true" }], { sha: SHA, os: "darwin", dir, procs }, "slug", false, abort.signal);
     // Ends once the child has opened the pipe, after its trap is set.
     await Bun.spawn(["cat", ready], { stdout: "ignore" }).exited;
     abort.abort();
     expect(await done).toEqual([]);
     expect(readFileSync(join(dir, "host-slug.log"), "utf8")).toContain("released");
   } finally {
+    abort.abort();
+    for (const p of procs) {
+      try {
+        process.kill(-p.pid, "SIGKILL");
+      } catch {}
+    }
     process.env.PATH = path;
     rmSync(dir, { recursive: true, force: true });
   }

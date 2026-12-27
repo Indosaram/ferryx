@@ -168,3 +168,29 @@ test("does not count build scripts of different packages as variants of one crat
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(scripts.map(existsSync), [true, true, true]);
 });
+
+test("LRU budget pass evicts oldest recent build/<pkg>/<hash> units when target exceeds cap", linuxOnly, t => {
+  const { root, run } = target(t);
+  const profile = join(root, "debug");
+  const payload = "x".repeat(256 * 1024);
+  const hashes = ["0000000000000011", "0000000000000022", "0000000000000033", "0000000000000044"];
+  const dirs = hashes.map((h, i) => {
+    const dir = join(profile, "build", "ferryx_hub", h);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "blob"), payload);
+    const at = new Date(Date.now() - (hashes.length - i) * 60_000);
+    utimesSync(join(dir, "blob"), at, at);
+    utimesSync(dir, at, at);
+    return dir;
+  });
+  const r = run({
+    freeGb: 500,
+    env: {
+      FERRYX_SHARED_TARGET: root,
+      FERRYX_TARGET_MAX_KB: "600",
+      FERRYX_TARGET_LOW_DISK_KB: "0",
+    },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(dirs.map(existsSync), [false, false, true, true]);
+});

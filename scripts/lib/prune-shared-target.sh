@@ -79,6 +79,56 @@ fx_target_user() {
   return 1
 }
 
+# Budget / low-disk LRU eviction for build/<pkg>/<16-hex> and deps/; caller holds .cargo-lock.
+fx_prune_lru() {
+  fx_max_kb=${FERRYX_TARGET_MAX_KB:-$(( ${FERRYX_TARGET_MAX_GB:-40} * 1024 * 1024 ))}
+  fx_low_kb=${FERRYX_TARGET_LOW_DISK_KB:-$(( ${FERRYX_TARGET_LOW_DISK_GB:-30} * 1024 * 1024 ))}
+  fx_goal_kb=${FERRYX_TARGET_FREE_KB:-$(( ${FERRYX_TARGET_FREE_GB:-45} * 1024 * 1024 ))}
+  fx_free_kb=$(df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}')
+  fx_tgt_kb=$(du -sk "$fx_prune_target" 2>/dev/null | awk '{print $1}')
+  fx_need_kb=0
+  if [ "$fx_max_kb" -gt 0 ] && [ "${fx_tgt_kb:-0}" -gt "$fx_max_kb" ]; then
+    fx_need_kb=$((fx_tgt_kb - fx_max_kb))
+  fi
+  if [ "$fx_low_kb" -gt 0 ] && [ "${fx_free_kb:-$fx_low_kb}" -lt "$fx_low_kb" ]; then
+    [ "$fx_goal_kb" -ge "$fx_low_kb" ] || fx_goal_kb=$fx_low_kb
+    fx_dneed=$((fx_goal_kb - fx_free_kb))
+    [ "$fx_dneed" -gt "$fx_need_kb" ] && fx_need_kb=$fx_dneed
+  fi
+  [ "$fx_need_kb" -gt 0 ] || return 0
+  fx_lru_list=$(
+    {
+      if [ -d "$1/build" ]; then
+        find "$1/build" -mindepth 2 -maxdepth 2 -type d \
+          -name "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]" \
+          -printf '%T@ %p\n' 2>/dev/null
+      fi
+      if [ -d "$1/deps" ]; then
+        find "$1/deps" -mindepth 1 -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null
+      fi
+    } | sort -k1,1n | sed 's/^[^ ]* //'
+  )
+  [ -n "$fx_lru_list" ] || return 0
+  fx_lru_pick=$(
+    printf '%s\n' "$fx_lru_list" | tr '\n' '\0' | xargs -0 du -sk -- 2>/dev/null |
+      awk -v need="$fx_need_kb" '
+        {
+          kb = $1 + 0
+          sub(/^[0-9]+[ \t]+/, "")
+          if (reclaimed < need && $0 != "") {
+            print $0
+            reclaimed += kb
+          }
+        }'
+  )
+  [ -n "$fx_lru_pick" ] || return 0
+  if fx_user=$(fx_target_user "$fx_prune_target" "$fx_prune_real"); then
+    echo "build-remote: $fx_prune_target is used by pid $fx_user; not pruned" >&2
+    return 0
+  fi
+  printf '%s\n' "$fx_lru_pick" | tr '\n' '\0' | xargs -0 rm -rf --
+}
+
 # Cleans one profile directory; the caller holds its .cargo-lock.
 fx_prune_profile() {
   fx_age=$(( ${FERRYX_TARGET_KEEP_HOURS:-48} * 60 ))
@@ -89,12 +139,14 @@ fx_prune_profile() {
     find "$1/incremental" -mindepth 1 -maxdepth 1 -type d -mmin +"$fx_age" 2>/dev/null
     find "$1/deps" -mindepth 1 -maxdepth 1 -type f -mmin +"$fx_age" 2>/dev/null
     fx_stale_variants "$1/incremental")
-  [ -n "$fx_stale" ] || return 0
-  if fx_user=$(fx_target_user "$fx_prune_target" "$fx_prune_real"); then
-    echo "build-remote: $fx_prune_target is used by pid $fx_user; not pruned" >&2
-    return 0
+  if [ -n "$fx_stale" ]; then
+    if fx_user=$(fx_target_user "$fx_prune_target" "$fx_prune_real"); then
+      echo "build-remote: $fx_prune_target is used by pid $fx_user; not pruned" >&2
+      return 0
+    fi
+    printf '%s\n' "$fx_stale" | tr '\n' '\0' | xargs -0 rm -rf --
   fi
-  printf '%s\n' "$fx_stale" | tr '\n' '\0' | xargs -0 rm -rf --
+  fx_prune_lru "$1"
 }
 
 fx_prune_target=${FERRYX_SHARED_TARGET:-${CARGO_TARGET_DIR:-$HOME/code/ferryx-wt/.target}}
@@ -121,5 +173,5 @@ if [ -d "$fx_prune_target" ] && [ -d /proc/self ] && command -v flock >/dev/null
     done
   fi
 fi
-unset -f fx_stale_variants fx_ppid fx_is_own fx_target_user fx_prune_profile
-unset fx_prune_target fx_prune_real fx_prune_lock fx_ancestors fx_a fx_user
+unset -f fx_stale_variants fx_ppid fx_is_own fx_target_user fx_prune_lru fx_prune_profile
+unset fx_prune_target fx_prune_real fx_prune_lock fx_ancestors fx_a fx_user fx_max_kb fx_low_kb fx_goal_kb fx_free_kb fx_tgt_kb fx_need_kb fx_dneed fx_lru_list fx_lru_pick

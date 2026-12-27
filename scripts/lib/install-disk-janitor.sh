@@ -74,11 +74,99 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
   fi
 fi
 
-if command -v systemctl >/dev/null 2>&1; then
-  if ! systemctl --user show-environment >/dev/null 2>&1; then
-    echo "install-disk-janitor: cannot connect to systemd user bus (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}); ferryx-disk-janitor.timer is not active" >&2
-    exit 1
+shq() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Fallback for systemd-less hosts (e.g. Docker containers): install and run a single
+# flock-guarded detached loop that invokes ~/bin/ferryx-disk-janitor.sh every 2 hours.
+install_fallback_loop() {
+  loop_bin=$bin_dir/ferryx-disk-janitor-loop.sh
+  state_dir=${XDG_STATE_HOME:-$HOME/.local/state}
+  pid_file=${FERRYX_JANITOR_LOOP_PID:-$state_dir/ferryx-disk-janitor-loop.pid}
+  lock_file=${FERRYX_JANITOR_LOOP_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/ferryx-disk-janitor-loop.lock}
+  interval=${FERRYX_JANITOR_INTERVAL_SECS:-7200}
+  mkdir -p "$state_dir" "$(dirname "$lock_file")" || return 1
+
+  cat > "$tmp_dir/loop.sh" <<LOOP
+#!/usr/bin/env sh
+set -u
+lock_file=$(shq "$lock_file")
+pid_file=$(shq "$pid_file")
+interval=$(shq "$interval")
+canon=$(shq "$canonical")
+wt_root=$(shq "$worktree_root")
+tgt_dir=$(shq "$target_dir")
+janitor_bin=$(shq "$dest_bin")
+mkdir -p "\$(dirname "\$pid_file")" "\$(dirname "\$lock_file")" 2>/dev/null || true
+if command -v flock >/dev/null 2>&1; then
+  exec 7>"\$lock_file" || exit 1
+  flock -w 2 7 2>/dev/null || flock -n 7 || exit 0
+fi
+printf '%s\n' "\$\$" > "\$pid_file"
+cleanup() { rm -f "\$pid_file"; }
+trap 'cleanup; exit 0' EXIT INT TERM HUP
+while :; do
+  sleep "\$interval" &
+  _sp=\$!
+  trap 'kill "\$_sp" 2>/dev/null || true; cleanup; exit 0' INT TERM HUP
+  wait "\$_sp" 2>/dev/null || true
+  FERRYX_CANONICAL_ROOT="\$canon" FERRYX_WORKTREE_ROOT="\$wt_root" FERRYX_TARGET_DIR="\$tgt_dir" \\
+    "\$janitor_bin" >/dev/null 2>&1 || true
+done
+LOOP
+
+  loop_changed=0
+  if [ ! -x "$loop_bin" ] || ! cmp -s "$tmp_dir/loop.sh" "$loop_bin"; then
+    install -m 755 "$tmp_dir/loop.sh" "$loop_bin" || return 1
+    loop_changed=1
   fi
+
+  live_pid=""
+  if [ -r "$pid_file" ]; then
+    _cand=$(cat "$pid_file" 2>/dev/null || true)
+    case "$_cand" in
+      ''|*[!0-9]*) ;;
+      *)
+        if kill -0 "$_cand" 2>/dev/null; then
+          _cmd=$(ps -p "$_cand" -o args= 2>/dev/null || true)
+          case "$_cmd" in
+            *ferryx-disk-janitor-loop.sh*) live_pid="$_cand" ;;
+          esac
+        fi ;;
+    esac
+  fi
+
+  if [ -n "$live_pid" ] && [ "$changed" = 0 ] && [ "$loop_changed" = 0 ]; then
+    echo "install-disk-janitor: systemd user bus unavailable; background janitor loop already running (pid $live_pid)" >&2
+    return 0
+  fi
+  if [ -n "$live_pid" ]; then
+    kill "$live_pid" 2>/dev/null || true
+  fi
+
+  # Scrub target env vars so the long-lived supervisor loop's /proc/<pid>/environ never
+  # causes target_usage_status to treat any target directory as busy.
+  started_pid=$(
+    unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR FERRYX_SHARED_TARGET FERRYX_TARGET_DIR
+    nohup sh "$loop_bin" </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!"
+  )
+  case "${started_pid:-}" in
+    ''|*[!0-9]*)
+      echo "install-disk-janitor: failed to start background janitor loop; the disk will fill without it" >&2
+      return 1 ;;
+  esac
+  if ! kill -0 "$started_pid" 2>/dev/null; then
+    echo "install-disk-janitor: background janitor loop exited immediately; the disk will fill without it" >&2
+    return 1
+  fi
+  printf '%s\n' "$started_pid" > "$pid_file"
+  echo "install-disk-janitor: systemd user bus unavailable; started background janitor loop (pid $started_pid)" >&2
+  return 0
+}
+
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   if command -v loginctl >/dev/null 2>&1; then
     _user=$(id -un 2>/dev/null || true)
     _linger=""
@@ -104,4 +192,6 @@ if command -v systemctl >/dev/null 2>&1; then
     echo "install-disk-janitor: ferryx-disk-janitor.timer is not active; the disk will fill without it" >&2
     exit 1
   fi
+else
+  install_fallback_loop || exit 1
 fi

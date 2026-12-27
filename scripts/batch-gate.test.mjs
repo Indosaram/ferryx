@@ -13,9 +13,24 @@ const SCRIPTS = import.meta.dir;
 const FARM_TEST = join(SCRIPTS, "farm-test.sh");
 
 const tempDirs = [];
+const activeChildGroups = new Set();
 afterEach(() => {
+  for (const pid of activeChildGroups) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+  }
+  activeChildGroups.clear();
   while (tempDirs.length) rmSync(tempDirs.pop(), { recursive: true, force: true });
 });
+
+function cleanChildEnv(extra) {
+  const env = { ...process.env, ...extra };
+  delete env.CARGO_TARGET_DIR;
+  delete env.CARGO_BUILD_TARGET_DIR;
+  delete env.FERRYX_SHARED_TARGET;
+  return env;
+}
 
 function mkTmp(prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -433,8 +448,8 @@ fi
     new Promise(resolve => {
       const child = spawn("bash", [join(scriptsDir, "build-remote.sh"), ...args], {
         cwd: f.repo,
-        env: {
-          ...process.env,
+        detached: true,
+        env: cleanChildEnv({
           LC_ALL: "C",
           PATH: `${sBin}:${process.env.PATH}`,
           FERRYX_BUILD_LOCKDIR: lockDir,
@@ -443,13 +458,17 @@ fi
           FERRYX_BATCH_WT_ROOT: f.wtRoot,
           FERRYX_BATCH_REMOTE_CHECKOUT: "0",
           SSH_CALLS_LOG: sshLog,
-        },
+        }),
       });
+      if (child.pid) activeChildGroups.add(child.pid);
       let out = "";
       let err = "";
       child.stdout.on("data", d => (out += d));
       child.stderr.on("data", d => (err += d));
-      child.on("close", code => resolve({ code, out, err }));
+      child.on("close", code => {
+        if (child.pid) activeChildGroups.delete(child.pid);
+        resolve({ code, out, err });
+      });
     });
 
   // 1) Conflict exits 12 before claiming host or invoking ssh.
@@ -511,14 +530,16 @@ case "$1 $2" in
   "cloud acquire") echo '{"machine":"box-1","leaseId":"lease-1"}' ;;
   "cloud exec")
     case "$cmd" in
-      *"nohup setsid"*) rm -f "$HOME/ended"; mkfifo "$HOME/ended"; bash -c "$cmd" && cat "$HOME/ended" ;;
+      *"nohup setsid"*)
+        rm -f "$HOME/ended"; mkfifo "$HOME/ended"
+        bash -c "$cmd" && { if command -v timeout >/dev/null 2>&1; then timeout 15 cat "$HOME/ended"; else cat "$HOME/ended"; fi; } ;;
       *"fxjob/rc"*) [ -e "$HOME/fxjob/rc" ] && bash -c "$cmd" ;;
       *) bash -c "$cmd" ;;
     esac ;;
 esac
 `,
   );
-  writeFileSync(join(sBin, "setsid"), '#!/bin/sh\n"$@"\necho ended >"$HOME/ended"\n');
+  writeFileSync(join(sBin, "setsid"), '#!/bin/sh\ntrap \'echo ended >"$HOME/ended"\' EXIT\n"$@"\n');
   writeFileSync(join(sBin, "sleep"), "#!/bin/sh\n");
   for (const stub of ["ferryx-cli", "setsid", "sleep"]) chmodSync(join(sBin, stub), 0o755);
   const checkout = `rm -rf "$3"; git clone -q '${f.origin}' "$3"`;
@@ -594,21 +615,25 @@ HOME="${remoteHome}" bash -l -s
     new Promise(resolve => {
       const child = spawn("bash", [join(scriptsDir, "build-remote.sh"), ...args], {
         cwd: f.repo,
-        env: {
-          ...process.env,
+        detached: true,
+        env: cleanChildEnv({
           LC_ALL: "C",
           PATH: `${sBin}:${process.env.PATH}`,
           FERRYX_BUILD_LOCKDIR: lockDir,
           FERRYX_BUILD_HOSTS_FILE: roster,
           FERRYX_BUILD_CLAIM_GRACE: "0",
           FERRYX_BATCH_WT_ROOT: f.wtRoot,
-        },
+        }),
       });
+      if (child.pid) activeChildGroups.add(child.pid);
       let out = "";
       let err = "";
       child.stdout.on("data", d => (out += d));
       child.stderr.on("data", d => (err += d));
-      child.on("close", code => resolve({ code, out, err }));
+      child.on("close", code => {
+        if (child.pid) activeChildGroups.delete(child.pid);
+        resolve({ code, out, err });
+      });
     });
 
   // 1) Missing remote clone must fail loudly instead of silently running in $HOME.
