@@ -15,6 +15,7 @@ use ferryx_hub_engine::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
 use ferryx_hub_engine::supervisor::changes::Change;
+use ferryx_hub_engine::supervisor::completion::WORKER_BLOCKED;
 use ferryx_hub_engine::supervisor::dispatcher::{DispatchResult, Dispatcher};
 use ferryx_hub_engine::supervisor::goal_of;
 use ferryx_hub_engine::supervisor::orchestration::AgentHost;
@@ -25,7 +26,9 @@ use ferryx_hub_engine::supervisor::orchestration::RunRequest;
 use ferryx_hub_engine::supervisor::run_queue::*;
 use ferryx_hub_engine::supervisor::RunState;
 use ferryx_hub_engine::supervisor::SupervisorRuntime;
-use ferryx_hub_engine::supervisor::{provision_owner, ChannelProvider};
+use ferryx_hub_engine::supervisor::{
+    backlog, backlog_start, provision_owner, transition_goal, ChannelProvider,
+};
 use serde_json::json;
 
 const OWNER: &str = "qa-owner";
@@ -38,6 +41,8 @@ struct FakeHost {
     runs: mpsc::UnboundedSender<Started>,
     stopped: Mutex<Vec<String>>,
     steers: AtomicBool,
+    /// No harness can be started while this is set.
+    signed_out: AtomicBool,
     /// What the hub told the harness: `steer <text>`, `answer <json>`, `stop <thread>`.
     calls: mpsc::UnboundedSender<String>,
 }
@@ -50,7 +55,11 @@ impl AgentHost for FakeHost {
             .map(|id| HarnessInfo {
                 id: id.into(),
                 label: id.into(),
-                available: true,
+                available: !self.signed_out.load(Ordering::SeqCst),
+                unavailable_reason: self
+                    .signed_out
+                    .load(Ordering::SeqCst)
+                    .then(|| "not_signed_in".to_owned()),
                 steer: self.steers.load(Ordering::SeqCst),
                 ..HarnessInfo::default()
             })
@@ -129,6 +138,7 @@ async fn fixture() -> Fixture {
         runs: run_tx,
         stopped: Mutex::default(),
         steers: AtomicBool::new(false),
+        signed_out: AtomicBool::new(false),
         calls: call_tx,
     });
     let runtime = SupervisorRuntime::of_test_thread();
@@ -277,6 +287,66 @@ async fn run_states(pool: &SqlitePool, goal: &str) -> Vec<(String, String)> {
     .unwrap()
 }
 
+const NO_AGENT_NOTICES: &str =
+    "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held-no-agent:%'";
+
+async fn no_agent_notices(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(NO_AGENT_NOTICES)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn no_available_harness_for_a_minute_tells_the_owner_once_for_all_waiting_goals() {
+    let mut f = fixture().await;
+    f.host.signed_out.store(true, Ordering::SeqCst);
+    let goal = admit(&f.pool, "m-1").await;
+    admit(&f.pool, "m-2").await;
+    f.dispatcher.drain().await;
+    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
+    // The stored start of the wait is moved two minutes back.
+    sqlx::query(
+        "UPDATE hub_meta SET value = printf('%d,%d', CAST(strftime('%s','now') AS INTEGER) - 120,
+                CAST(strftime('%s','now') AS INTEGER))
+          WHERE key = 'no_harness_since'",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        f.dispatcher.drain().await;
+    }
+    let messages = no_agent_notices(&f.pool).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("alpha:"), "{messages:?}");
+    assert!(messages[0].contains("beta:"), "{messages:?}");
+    assert!(!messages[0].contains("not_signed_in"), "{messages:?}");
+
+    f.host.signed_out.store(false, Ordering::SeqCst);
+    start(&mut f, "thread-1").await;
+    assert_eq!(run_states(&f.pool, &goal).await.len(), 1);
+    // The unsent message is not sent once a run was admitted.
+    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_listing_that_recovers_within_a_minute_says_nothing() {
+    let mut f = fixture().await;
+    f.host.signed_out.store(true, Ordering::SeqCst);
+    admit(&f.pool, "m-1").await;
+    f.dispatcher.drain().await;
+    f.host.signed_out.store(false, Ordering::SeqCst);
+    start(&mut f, "thread-1").await;
+    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
+    let waiting: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM hub_meta WHERE key = 'no_harness_since'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(waiting, 0);
+}
+
 #[tokio::test]
 async fn a_full_harness_queues_the_goal_until_a_run_ends() {
     let mut f = fixture().await;
@@ -356,6 +426,119 @@ async fn a_failed_goal_is_retried_twice_then_held_for_the_owner() {
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::AwaitingOwner);
     assert!(f.dispatcher.drain().await.is_empty());
+}
+
+/// Queues one backlog item and starts its first goal.
+async fn backlog_item(f: &Fixture) -> (String, String) {
+    let work = SubmitWork {
+        project_id: None,
+        host_id: None,
+        kind: None,
+        title: "Write result.txt".into(),
+        instruction: "Create result.txt containing READY.".into(),
+        requirements: vec![RequirementSpec {
+            id: "r1".into(),
+            text: "result.txt contains READY".into(),
+            verifier: "verify.sh exits 0".into(),
+        }],
+        cwd: None,
+        operations: OperationClass::BASELINE.to_vec(),
+        turn_limit: None,
+    };
+    let item = backlog::add(&f.pool, &work, 0, None).await.unwrap();
+    pass(f).await;
+    let started = backlog::get(&f.pool, &item.item_id).await.unwrap().unwrap();
+    (item.item_id, started.goal_id.unwrap())
+}
+
+async fn pass(f: &Fixture) {
+    backlog_start::tick(&f.pool, &f.queue.runtime)
+        .await
+        .unwrap();
+}
+
+/// Fails every run of the one dispatchable goal until no harness is left to try.
+async fn fail_for_good(f: &mut Fixture, goal: &str) {
+    for attempt in 0..3 {
+        f.dispatcher.drain().await;
+        let (_, events) = next(&mut f.runs).await;
+        let failed = RunEnd::Failed {
+            code: "E_BOOM".into(),
+            message: "it broke".into(),
+        };
+        end(&events, &format!("{goal}-{attempt}"), failed).await;
+        next(&mut f.ended).await;
+    }
+    let held = goal_of(&f.pool, goal).await.unwrap().unwrap();
+    assert!(
+        run_failed_for_good(held.run_state, held.state_detail.as_deref()),
+        "{held:?}"
+    );
+}
+
+async fn told(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_backlog_goal_that_fails_for_good_is_queued_once_more_then_asks() {
+    let mut f = fixture().await;
+    let (item_id, first) = backlog_item(&f).await;
+
+    fail_for_good(&mut f, &first).await;
+    assert_eq!(told(&f.pool).await, Vec::<String>::new());
+    pass(&f).await;
+
+    let retried = backlog::get(&f.pool, &item_id).await.unwrap().unwrap();
+    assert_eq!(retried.state, backlog::State::Started);
+    assert_eq!(retried.attempts, 1);
+    let second = retried.goal_id.unwrap();
+    assert_ne!(second, first);
+    let replaced = goal_of(&f.pool, &first).await.unwrap().unwrap();
+    assert_eq!(replaced.run_state, RunState::Cancelled);
+
+    fail_for_good(&mut f, &second).await;
+    pass(&f).await;
+    pass(&f).await;
+
+    let asking = backlog::get(&f.pool, &item_id).await.unwrap().unwrap();
+    assert_eq!(asking.state, backlog::State::Question);
+    assert_eq!(asking.attempts, 2);
+    let messages = told(&f.pool).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("it broke"), "{messages:?}");
+}
+
+#[tokio::test]
+async fn a_backlog_goal_waiting_on_a_run_question_is_left_to_the_owner() {
+    let mut f = fixture().await;
+    let (item_id, goal) = backlog_item(&f).await;
+    start(&mut f, "thread-1").await;
+    let running = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    let question = format!("{WORKER_BLOCKED}: which word?");
+    let before = transition_goal(
+        &f.pool,
+        &f.queue.runtime,
+        &goal,
+        running.revision,
+        running.run_state,
+        RunState::AwaitingOwner,
+        Some(&question),
+    )
+    .await
+    .unwrap();
+
+    pass(&f).await;
+
+    let item = backlog::get(&f.pool, &item_id).await.unwrap().unwrap();
+    assert_eq!(item.state, backlog::State::Started);
+    assert_eq!(item.attempts, 0);
+    assert_eq!(item.goal_id.as_deref(), Some(goal.as_str()));
+    let after = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(after, before);
 }
 
 #[tokio::test]

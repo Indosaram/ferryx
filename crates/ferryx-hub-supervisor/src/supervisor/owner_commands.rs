@@ -1,4 +1,5 @@
-//! The owner's direct commands: stop everything, resume, status, autonomy rules and usage limits.
+//! The owner's direct commands: stop everything, resume, status, autonomy rules, usage limits,
+//! the backlog and delivery.
 //! They are matched and run by the hub itself before any model call, so they work from every
 //! channel and the app while the supervisor's core is down. Only a whole message that is exactly
 //! a command counts, and callers pass only the owner's own words (never forwarded, webhook or
@@ -11,11 +12,14 @@ use chrono::Utc;
 use sqlx::SqlitePool;
 
 use super::autonomy_rules::{self, Action, Decision};
+use super::delivery_report;
+use super::goal_delivery::{self, Mode};
 use super::orchestration::AgentHost;
-use super::run_queue::RunQueue;
+use super::run_queue::{RunQueue, RUN_UNCONFIRMED};
 use super::usage_limits::{self, Scope};
+use super::{RunState, SupervisorRuntime};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
 use crate::storage::now_rfc3339;
 
@@ -31,6 +35,11 @@ pub fn install_agent_host(host: Arc<dyn AgentHost>) {
 /// Gives "stop everything" the control that stops workers running in terminal panes.
 pub fn install_agent_control(control: Arc<dyn AgentControl>) {
     CONTROL.set(control);
+}
+
+/// The control [`install_agent_control`] gave the bot running now.
+pub(crate) fn agent_control() -> Option<Arc<dyn AgentControl>> {
+    CONTROL.get()
 }
 
 /// Gives `answer <code> ...` the queue whose runs ask.
@@ -59,6 +68,9 @@ enum Command {
     Resume,
     Status,
     Rules,
+    Backlog,
+    PauseBacklog,
+    ResumeBacklog,
     Rule {
         action: Action,
         /// `None` removes the rule.
@@ -69,6 +81,31 @@ enum Command {
         scope: Scope,
         max_tokens: Option<i64>,
     },
+    DeliveryMode {
+        /// `None` goes back to the default.
+        mode: Option<Mode>,
+        project: Option<String>,
+    },
+    RetryDelivery {
+        goal_id: String,
+    },
+    AnswerDelivery {
+        goal_id: String,
+        approve: bool,
+    },
+    ResendGoal {
+        goal_id: String,
+    },
+    CancelGoal {
+        goal_id: String,
+    },
+}
+
+/// Whether `word` can only be meant as a goal id, so "deliver yes please" stays conversation.
+fn is_goal_id(word: &str) -> bool {
+    word.len() >= 8
+        && word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && word.chars().any(|c| c.is_ascii_digit())
 }
 
 fn parse(text: &str) -> Option<Command> {
@@ -82,10 +119,55 @@ fn parse(text: &str) -> Option<Command> {
         }
         "status" | "상태" => return Some(Command::Status),
         "rules" | "autonomy rules" | "규칙 목록" => return Some(Command::Rules),
+        "backlog" | "백로그" => return Some(Command::Backlog),
+        "pause backlog" | "백로그 일시정지" | "백로그 멈춰" => {
+            return Some(Command::PauseBacklog)
+        }
+        "resume backlog" | "백로그 재개" => return Some(Command::ResumeBacklog),
         _ => {}
     }
     let words: Vec<&str> = line.split_whitespace().collect();
     match words.as_slice() {
+        ["retry", "delivery", id] | ["전달", "재시도", id] if is_goal_id(id) => {
+            Some(Command::RetryDelivery {
+                goal_id: (*id).to_owned(),
+            })
+        }
+        ["resend", "goal", id] | ["작업", "다시", "보내기", id] if is_goal_id(id) => {
+            Some(Command::ResendGoal {
+                goal_id: (*id).to_owned(),
+            })
+        }
+        ["cancel", "goal", id] | ["작업", "취소", id] if is_goal_id(id) => {
+            Some(Command::CancelGoal {
+                goal_id: (*id).to_owned(),
+            })
+        }
+        ["deliver", verb @ ("yes" | "no"), id] | ["전달", verb @ ("승인" | "거절"), id]
+            if is_goal_id(id) =>
+        {
+            Some(Command::AnswerDelivery {
+                goal_id: (*id).to_owned(),
+                approve: matches!(*verb, "yes" | "승인"),
+            })
+        }
+        [head @ ("deliver" | "전달"), mode, rest @ ..] => {
+            let korean = *head == "전달";
+            let mode = match (korean, *mode) {
+                (false, "local") | (true, "로컬") => Some(Mode::Local),
+                (false, "push") | (true, "푸시") => Some(Mode::LocalPush),
+                (false, "pr") | (true, "pr") => Some(Mode::Pr),
+                (false, "default") | (true, "기본") => None,
+                _ => return None,
+            };
+            let marker = if korean { "프로젝트" } else { "for" };
+            let project = match rest {
+                [] => None,
+                [first, name @ ..] if *first == marker && !name.is_empty() => Some(name.join(" ")),
+                _ => return None,
+            };
+            Some(Command::DeliveryMode { mode, project })
+        }
         ["limit", scope @ ("goal" | "day"), amount] => {
             let scope = if *scope == "goal" {
                 Scope::Goal
@@ -270,6 +352,88 @@ async fn project_id(pool: &SqlitePool, name: &str) -> Result<Option<String>> {
     )
 }
 
+async fn backlog_status(pool: &SqlitePool) -> Result<String> {
+    let settings = super::backlog::settings(pool).await?;
+    let items = super::backlog::list(pool, false).await?;
+    let blocked = super::backlog::start_block_reason(pool).await?;
+    if items.is_empty() {
+        let mut msg = crate::locale::text(
+            &format!(
+                "백로그가 비어 있습니다 (최대 동시 {}, {}).",
+                settings.max_open,
+                if settings.paused {
+                    "일시정지"
+                } else {
+                    "활성"
+                }
+            ),
+            &format!(
+                "Backlog is empty (max open {}, {}).",
+                settings.max_open,
+                if settings.paused { "paused" } else { "active" }
+            ),
+        );
+        if let Some(reason) = blocked {
+            msg.push('\n');
+            msg.push_str(&reason);
+        }
+        return Ok(msg);
+    }
+    let lines: Vec<String> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let state = match item.state {
+                super::backlog::State::Queued => crate::locale::text("대기 중", "waiting"),
+                super::backlog::State::Started => crate::locale::text("진행 중", "running"),
+                super::backlog::State::Question => crate::locale::text("확인 필요", "needs answer"),
+                super::backlog::State::Done => crate::locale::text("완료", "done"),
+                super::backlog::State::Cancelled => crate::locale::text("취소됨", "cancelled"),
+            };
+            let mut line = format!(
+                "{}. [p{}] {} ({})",
+                idx + 1,
+                item.priority,
+                item.title,
+                state
+            );
+            if item.state == super::backlog::State::Question {
+                if let Some(reason) = &item.reason {
+                    line.push_str(&format!(" - {reason}"));
+                }
+            }
+            line
+        })
+        .collect();
+    let mut out = format!(
+        "{}\n{}",
+        crate::locale::text(
+            &format!(
+                "백로그 {}건 (최대 동시 {}, {}):",
+                items.len(),
+                settings.max_open,
+                if settings.paused {
+                    "일시정지"
+                } else {
+                    "활성"
+                }
+            ),
+            &format!(
+                "Backlog: {} item(s) (max open {}, {}):",
+                items.len(),
+                settings.max_open,
+                if settings.paused { "paused" } else { "active" }
+            ),
+        ),
+        lines.join("\n")
+    );
+    if let Some(reason) = blocked {
+        out.push('\n');
+        out.push_str(&reason);
+    }
+    Ok(out)
+}
+
 async fn rules(pool: &SqlitePool) -> Result<String> {
     let rules = autonomy_rules::list_rules(pool).await?;
     if rules.is_empty() {
@@ -299,8 +463,137 @@ async fn rules(pool: &SqlitePool) -> Result<String> {
         .join("\n"))
 }
 
+/// Sets how later deliveries of a project, or of every project, happen. A delivery already
+/// under way keeps the mode it started with.
+async fn delivery_mode(
+    pool: &SqlitePool,
+    mode: Option<Mode>,
+    project: Option<String>,
+) -> Result<String> {
+    let id = match &project {
+        None => String::new(),
+        Some(name) => match project_id(pool, name).await? {
+            Some(id) => id,
+            None => {
+                return Ok(crate::locale::text(
+                    &format!("'{name}' 프로젝트가 없어 전달 방식을 바꾸지 않았습니다."),
+                    &format!("There is no project '{name}', so no delivery mode was changed."),
+                ))
+            }
+        },
+    };
+    match mode {
+        Some(mode) => goal_delivery::set_mode(pool, &id, mode).await?,
+        None => {
+            goal_delivery::remove_mode(pool, &id).await?;
+        }
+    }
+    let how = delivery_report::mode_words(goal_delivery::mode_for(pool, &id).await?);
+    let korean = project.as_deref().unwrap_or("모든 프로젝트 기본값");
+    let english = project
+        .as_deref()
+        .unwrap_or("the default for every project");
+    Ok(crate::locale::text(
+        &format!("전달 방식을 저장했습니다. {korean}: {how}. 앞으로의 전달부터 적용합니다."),
+        &format!("Delivery saved for {english}: {how}. It applies to later deliveries."),
+    ))
+}
+
+/// Sends the instruction of a goal whose start was never confirmed once more.
+async fn resend_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
+    let failed = |error: String| HubError::message(error);
+    let goal = super::goal_of(pool, goal_id)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let Some(goal) = goal.filter(|goal| goal.run_state == RunState::DeliveryUncertain) else {
+        return Ok(crate::locale::text(
+            &format!(
+                "작업 {goal_id}은(는) 시작 확인을 기다리는 상태가 아니어서 다시 보내지 않았습니다."
+            ),
+            &format!(
+                "Goal {goal_id} is not waiting on an unconfirmed start, so nothing was sent again."
+            ),
+        ));
+    };
+    let owner = super::admission::installation_owner(pool)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    super::request::resend_uncertain(pool, &SupervisorRuntime::current(), &goal, &owner)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    Ok(crate::locale::text(
+        &format!("작업 {goal_id}을(를) 다시 보냅니다."),
+        &format!("Sending goal {goal_id} again."),
+    ))
+}
+
+async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
+    let failed = |error: String| HubError::message(error);
+    let goal = super::goal_of(pool, goal_id)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let Some(goal) = goal.filter(|goal| !goal.run_state.is_terminal()) else {
+        return Ok(crate::locale::text(
+            &format!("취소할 수 있는 작업 {goal_id}이(가) 없습니다."),
+            &format!("There is no open goal {goal_id} to cancel."),
+        ));
+    };
+    let uncertain = goal.run_state == RunState::DeliveryUncertain;
+    // Read before the cancel replaces the detail: a run that could not be confirmed stopped at
+    // a restart has no worker the cancel can reach.
+    let unconfirmed = |goal: &super::SupervisorGoal| {
+        goal.state_detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(RUN_UNCONFIRMED))
+    };
+    let parts = super::plan_parts::open_parts(pool, goal_id)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let unconfirmed_run = unconfirmed(&goal) || parts.iter().any(unconfirmed);
+    let receipt = super::request::cancel_goal(
+        pool,
+        &SupervisorRuntime::current(),
+        &goal,
+        goal.revision,
+        "cancelled by owner",
+        agent_control().as_ref(),
+    )
+    .await
+    .map_err(|error| failed(error.to_string()))?;
+    let mut reply = crate::locale::text(
+        &format!("작업 {goal_id}을(를) 취소했습니다."),
+        &format!("Cancelled goal {goal_id}."),
+    );
+    // A part that could not be cancelled has a worker nobody asked to stop either.
+    let unstopped = |stop: &serde_json::Value| {
+        matches!(stop["state"].as_str(), Some("failed" | "not_available"))
+    };
+    let parts_unstopped = receipt["parts"].as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part["applied"] == false || unstopped(&part["workerStop"]))
+    });
+    if unstopped(&receipt) || parts_unstopped || unconfirmed_run {
+        reply.push(' ');
+        reply.push_str(&crate::locale::text(
+            "작업자를 중지하지 못해 아직 실행 중일 수 있으니 직접 중지해 주세요.",
+            "Its worker was not stopped and may still be running, so stop it yourself.",
+        ));
+    }
+    if uncertain {
+        reply.push(' ');
+        reply.push_str(&crate::locale::text(
+            "첫 작업자가 시작했다면 그 작업자는 중지되지 않았습니다.",
+            "A first worker, if it started, was not stopped.",
+        ));
+    }
+    Ok(reply)
+}
+
 async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
     Ok(Some(match command {
+        Command::ResendGoal { goal_id } => resend_goal(pool, &goal_id).await?,
+        Command::CancelGoal { goal_id } => cancel_goal(pool, &goal_id).await?,
         Command::Stop => {
             let outcome = stop_all(pool).await?;
             let stopped = outcome.stopped;
@@ -330,6 +623,23 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
         }
         Command::Status => status(pool).await?,
         Command::Rules => rules(pool).await?,
+        Command::Backlog => backlog_status(pool).await?,
+        Command::PauseBacklog => {
+            super::backlog::set_paused(pool, true).await?;
+            crate::locale::text(
+                "백로그 자동 시작을 일시정지했습니다.",
+                "Backlog automatic start is paused.",
+            )
+        }
+        Command::ResumeBacklog => {
+            super::backlog::set_paused(pool, false).await?;
+            // As the panel's resume does: queued items start now.
+            SupervisorRuntime::current().poke_dispatcher();
+            crate::locale::text(
+                "백로그 자동 시작을 재개했습니다.",
+                "Backlog automatic start is resumed.",
+            )
+        }
         Command::Rule {
             action,
             decision,
@@ -362,6 +672,17 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
                 &format!("규칙을 저장했습니다: {target}: {action} = {value}"),
                 &format!("Rule saved: {target}: {action} = {value}"),
             )
+        }
+        Command::DeliveryMode { mode, project } => delivery_mode(pool, mode, project).await?,
+        Command::RetryDelivery { goal_id } => {
+            delivery_report::retry(pool, &SupervisorRuntime::current(), &goal_id)
+                .await?
+                .unwrap_or_else(|refusal| refusal)
+        }
+        Command::AnswerDelivery { goal_id, approve } => {
+            delivery_report::answer(pool, &SupervisorRuntime::current(), &goal_id, approve)
+                .await?
+                .unwrap_or_else(|refusal| refusal)
         }
         Command::Limit { scope, max_tokens } => {
             usage_limits::set_limit(pool, scope, max_tokens).await?;
@@ -455,6 +776,96 @@ mod tests {
             })
         );
         assert_eq!(parse("limit day -1"), None);
+    }
+
+    #[test]
+    fn delivery_commands_are_whole_messages_in_both_languages() {
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        for (text, mode, project) in [
+            ("deliver local", Some(Mode::Local), None),
+            (
+                "Deliver push for my app.",
+                Some(Mode::LocalPush),
+                Some("my app"),
+            ),
+            ("deliver pr for ferryx", Some(Mode::Pr), Some("ferryx")),
+            ("deliver default", None, None),
+            ("전달 로컬", Some(Mode::Local), None),
+            (
+                "전달 푸시 프로젝트 ferryx",
+                Some(Mode::LocalPush),
+                Some("ferryx"),
+            ),
+            ("전달 pr", Some(Mode::Pr), None),
+            ("전달 기본 프로젝트 ferryx", None, Some("ferryx")),
+        ] {
+            let project = project.map(str::to_owned);
+            assert_eq!(
+                parse(text),
+                Some(Command::DeliveryMode { mode, project }),
+                "{text}"
+            );
+        }
+        for (text, approve) in [("deliver yes", true), ("전달 거절", false)] {
+            assert_eq!(
+                parse(&format!("{text} {id}")),
+                Some(Command::AnswerDelivery {
+                    goal_id: id.to_owned(),
+                    approve,
+                })
+            );
+        }
+        for text in ["retry delivery", "전달 재시도"] {
+            assert_eq!(
+                parse(&format!("{text} {id}")),
+                Some(Command::RetryDelivery {
+                    goal_id: id.to_owned()
+                })
+            );
+        }
+        for text in [
+            "deliver yes please",
+            "deliver pr and tell me",
+            "please deliver local",
+            "retry delivery of the package",
+            "전달 pr 해 줘",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delivery_mode_changes_one_project_and_an_unknown_one_changes_nothing() {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "owner")
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for name in ["ferryx", "site"] {
+            let project = crate::supervisor::create_project(
+                &pool,
+                &identity.supervisor_id,
+                name,
+                &format!("github.com/example/{name}"),
+            )
+            .await
+            .unwrap();
+            ids.push(project.project_id);
+        }
+        assert!(handle(&pool, "deliver pr for ferryx").await.is_some());
+        assert_eq!(
+            goal_delivery::mode_for(&pool, &ids[0]).await.unwrap(),
+            Mode::Pr
+        );
+        assert_eq!(
+            goal_delivery::mode_for(&pool, &ids[1]).await.unwrap(),
+            Mode::Local
+        );
+        let refused = handle(&pool, "deliver push for nowhere").await.unwrap();
+        assert!(refused.contains("nowhere"), "{refused}");
+        assert_eq!(goal_delivery::list_modes(&pool).await.unwrap().len(), 1);
+        assert!(handle(&pool, "deliver default for ferryx").await.is_some());
+        assert!(goal_delivery::list_modes(&pool).await.unwrap().is_empty());
     }
 
     #[tokio::test]

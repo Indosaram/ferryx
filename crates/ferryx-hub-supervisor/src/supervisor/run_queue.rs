@@ -19,12 +19,14 @@ use tokio::sync::{broadcast, Mutex};
 use super::autonomy::DecisionGate;
 use super::changes::Change;
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::receipts::PAIRED_SETTLE_UNOBSERVED;
 use super::usage_limits::record_usage;
 use super::{
     attach_session, claim_dispatch, confirm_claim_before_transmit, goal_of, record_start,
     require_goal, transition_goal_in, Dispatch, ExecutionBinding, ExecutionKind, Receipt, RunState,
     SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
+use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// The goal is waiting for a run slot; the reason follows the code.
@@ -37,6 +39,29 @@ pub const RUN_NEEDS_ANSWER: &str = "RUN_NEEDS_ANSWER";
 pub const RUN_UNCONFIRMED: &str = "RUN_UNCONFIRMED";
 /// Marks the failure that used up a goal's retries; counting starts again after it.
 const EXHAUSTED: &str = "EXHAUSTED: ";
+
+/// Whether a goal's run failed with no harness left to try: the queue then holds it for the
+/// owner with a [`RUN_FAILED`] detail. Any other hold waits for the owner's answer.
+pub fn run_failed_for_good(state: RunState, detail: Option<&str>) -> bool {
+    state == RunState::AwaitingOwner && detail.is_some_and(|detail| detail.starts_with(RUN_FAILED))
+}
+
+/// Whether `goal` failed for good, so nothing but a new goal gets past it: `degraded` with no
+/// launch retry to come and no paired host that may still finish it, or held for a run that
+/// failed with no harness left.
+pub(crate) async fn failed_for_good(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+) -> Result<bool, SupervisorError> {
+    let detail = goal.state_detail.as_deref();
+    if goal.run_state != RunState::Degraded {
+        return Ok(run_failed_for_good(goal.run_state, detail));
+    }
+    let paired = detail.is_some_and(|detail| {
+        detail.starts_with(PAIRED_HOST_UNREACHABLE) || detail.starts_with(PAIRED_SETTLE_UNOBSERVED)
+    });
+    Ok(!paired && !super::launch_retry_pending(pool, &goal.goal_id, detail).await?)
+}
 
 /// Names the harness (and account, `''` for none) a goal asks to run on, inside the caller's
 /// transaction. Without it the goal runs on the default harness.
@@ -226,6 +251,11 @@ impl RunQueue {
         }
     }
 
+    /// The host this queue runs workers on; delivery reviews run there too.
+    pub(super) fn agent_host(&self) -> Arc<dyn AgentHost> {
+        Arc::clone(&self.host)
+    }
+
     /// The harness of goals that name none; otherwise the first available one.
     pub fn with_default_harness(mut self, harness_id: impl Into<String>) -> Self {
         self.default_harness = Some(harness_id.into());
@@ -316,7 +346,16 @@ impl RunQueue {
         let history = self.history(&goal.goal_id).await?;
         let (harness_id, account) = match self.choose(&history, &harnesses) {
             Ok(choice) => choice,
-            Err(reason) => return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}"))),
+            Err(reason) => {
+                // The listing answered and names nothing to start: that waits until the owner acts.
+                let listed = why_none(&harnesses, &history.failed);
+                crate::spend_guard::tell_no_harness(&self.pool, &goal.goal_id, &listed)
+                    .await
+                    .map_err(guard_error)?;
+                return Ok(RunAdmission::Waiting(format!(
+                    "{RUN_QUEUED}: {reason} ({listed})"
+                )));
+            }
         };
         let Some(harness) = harnesses.into_iter().find(|info| info.id == harness_id) else {
             let why = format!("harness {harness_id} is not registered");
@@ -330,6 +369,9 @@ impl RunQueue {
             let why = format!("harness {harness_id} is unavailable: {why}");
             return self.agent_missing(goal, &harness_id, &why).await;
         }
+        crate::spend_guard::harness_available(&self.pool)
+            .await
+            .map_err(guard_error)?;
         let account_env = if account.is_empty() {
             Vec::new()
         } else {
@@ -614,7 +656,10 @@ impl RunQueue {
                 })?
         };
         let cwd = tree.unwrap_or(cwd);
-        let mut prompt = super::admission::for_hub_run(&run.dispatch.instruction);
+        let instruction =
+            super::admission::for_send(&self.pool, &run.goal.lane_key, &run.dispatch.instruction)
+                .await?;
+        let mut prompt = super::admission::for_hub_run(&instruction);
         prompt.push_str(&self.merge_parts(&run.goal, &cwd).await?);
         if let Some(cause) = &run.cause {
             prompt.push_str(&format!(
@@ -892,6 +937,8 @@ impl RunQueue {
         };
         let now = now_rfc3339();
         if run.harness.steer {
+            let instruction =
+                super::admission::for_send(&self.pool, &run.goal.lane_key, &instruction).await?;
             let text = super::admission::for_hub_run(&instruction);
             match self.host.steer(thread, &text).await {
                 Ok(()) => {
@@ -1245,6 +1292,87 @@ pub(super) fn cannot_work(failure: &str) -> bool {
     failure.contains("HARNESS_UNSUPPORTED") || super::fault::is_sign_in(failure)
 }
 
+/// What keeps each listed harness from taking a task, short enough for a message.
+fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
+    const HARNESSES: usize = 6;
+    const REASON_CHARS: usize = 160;
+    let mut lines: Vec<String> = harnesses
+        .iter()
+        .take(HARNESSES)
+        .map(|harness| {
+            let why = if failed.iter().any(|(id, _)| *id == harness.id) {
+                crate::locale::text("이 작업에서 이미 실패함", "already failed this task")
+            } else {
+                harness.unavailable_reason.as_deref().map_or_else(
+                    || crate::locale::text("이유 없음", "no reason given"),
+                    plain_reason,
+                )
+            };
+            let why: String = why.chars().take(REASON_CHARS).collect();
+            format!("{}: {why}", harness.id)
+        })
+        .collect();
+    if harnesses.len() > HARNESSES {
+        lines.push(format!("+{}", harnesses.len() - HARNESSES));
+    }
+    if lines.is_empty() {
+        return crate::locale::text(
+            "에이전트 호스트에 등록된 에이전트가 없음",
+            "the agent host lists no harness",
+        );
+    }
+    lines.join("; ")
+}
+
+/// A listing's unavailable reason in the owner's words. It reads `code` or `code: next action`
+/// (fap-drivers' codes) per surface, joined by `; `; one that is already a sentence stays as it is.
+fn plain_reason(reason: &str) -> String {
+    let code = reason.split(':').next().unwrap_or(reason).trim();
+    if code.contains(char::is_whitespace) {
+        return reason.to_owned();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for part in reason.split("; ") {
+        let (code, action) = part.split_once(':').unwrap_or((part, ""));
+        let words = code_words(code.trim());
+        let part = match action.trim() {
+            "" => words,
+            action => format!("{words}: {action}"),
+        };
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join("; ")
+}
+
+/// One unavailable code in plain words; an unknown code is never shown raw.
+fn code_words(code: &str) -> String {
+    let (korean, english) = match code {
+        "not_located" => ("프로그램을 찾을 수 없음", "its program was not found"),
+        "not_signed_in" | "sign_in_refused" => ("로그인이 필요함", "it needs a sign-in"),
+        "not_runnable" => ("프로그램을 실행할 수 없음", "its program does not run"),
+        "probe_failed" | "handshake_failed" => {
+            ("상태 확인에 실패함", "it did not answer its check")
+        }
+        "no_running_server" => ("실행 중인 서버가 없음", "its server is not running"),
+        "sdk_not_installed" | "hc_not_installed" => (
+            "필요한 구성 요소가 설치되지 않음",
+            "a part it needs is not installed",
+        ),
+        "sdk_unusable" | "sdk_version_unsupported" | "t3_too_old" => (
+            "설치된 버전을 사용할 수 없음",
+            "the installed version cannot be used",
+        ),
+        "device_offline" | "relay_only" => (
+            "해당 컴퓨터에 연결할 수 없음",
+            "its computer cannot be reached",
+        ),
+        _ => ("지금 사용할 수 없음", "it cannot be used now"),
+    };
+    crate::locale::text(korean, english)
+}
+
 /// The harness of the attempt after `failed`: the same one after a first real failure, else one
 /// that was not tried. The third real failure ends the retries; a harness that cannot work at all
 /// ([`cannot_work`]) does not count, so every usable harness gets its turn.
@@ -1324,5 +1452,29 @@ mod tests {
         assert!(scopes_overlap(&scope(&["."]), &scope(&["docs"])));
         assert!(!scopes_overlap(&scope(&["src/a"]), &scope(&["src/ab"])));
         assert!(!scopes_overlap(&scope(&[]), &scope(&["src"])));
+    }
+
+    #[test]
+    fn an_unavailable_harness_keeps_every_surface_and_its_next_action() {
+        let told = |reason: &str| {
+            let harness = HarnessInfo {
+                id: "alpha".into(),
+                unavailable_reason: Some(reason.to_owned()),
+                ..HarnessInfo::default()
+            };
+            why_none(&[harness], &[])
+        };
+
+        let one = told("not_signed_in: run alpha login");
+        assert!(one.contains("run alpha login"), "{one}");
+        assert!(!one.contains("not_signed_in"), "{one}");
+
+        let two = told("mystery_code: restart alpha; not_located: install alpha");
+        assert!(two.contains("restart alpha"), "{two}");
+        assert!(two.contains("install alpha"), "{two}");
+        assert!(!two.contains("mystery_code"), "{two}");
+
+        let bare = told("not_located");
+        assert!(!bare.contains("not_located"), "{bare}");
     }
 }

@@ -84,6 +84,25 @@ fn an_acceptance_claim_without_a_persisted_goal_is_not_rendered_as_accepted() {
 }
 
 #[test]
+fn a_turn_that_stored_a_backlog_item_is_never_told_nothing_was_registered() {
+    let answer = "Queued \"Add beta\" in your backlog for later; it is not submitted.";
+    let mut record = TurnRecord {
+        queued: true,
+        ..TurnRecord::default()
+    };
+    assert_eq!(render_reply(answer, &record), answer);
+    // A refused submit in the same turn is still reported.
+    record.rejected.push("REQUEST_CONFLICT".into());
+    let shown = render_reply(answer, &record);
+    assert!(shown.starts_with(answer), "{shown}");
+    assert!(shown.contains("refused (REQUEST_CONFLICT)"), "{shown}");
+    assert!(!shown.contains(NO_GOAL_NOTICE), "{shown}");
+    // The claim alone stored nothing.
+    let shown = render_reply(answer, &TurnRecord::default());
+    assert!(shown.ends_with(NO_GOAL_NOTICE), "{shown}");
+}
+
+#[test]
 fn a_tried_submit_that_persisted_nothing_always_carries_the_notice() {
     // Wording the pattern does not know still gets the notice once a submit was refused.
     let refused = TurnRecord {

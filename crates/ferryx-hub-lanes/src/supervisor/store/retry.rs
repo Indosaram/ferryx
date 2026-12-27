@@ -130,6 +130,17 @@ impl LaunchHold {
     }
 }
 
+/// Whether an automatic retry of a configuration launch failure is still to come for a goal held
+/// `degraded` with `detail`.
+pub async fn launch_retry_pending(
+    pool: &SqlitePool,
+    goal_id: &str,
+    detail: Option<&str>,
+) -> Result<bool, SupervisorError> {
+    Ok(detail.is_some_and(is_config_launch_failure)
+        && auto_retry_count(pool, goal_id).await? < AUTO_RETRY_LIMIT)
+}
+
 /// How many automatic retries `goal_id` has used (0 when it has none or its record was removed
 /// at a terminal state).
 pub async fn auto_retry_count(pool: &SqlitePool, goal_id: &str) -> Result<u32, SupervisorError> {

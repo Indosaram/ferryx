@@ -151,6 +151,7 @@ async fn a_completed_desktop_goal_is_reported_in_the_app_transcript_once() {
     let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
     assert!(text.starts_with("완료: Finish the fetch cache\n"), "{text}");
     assert!(text.contains("the fetch cache is wired"), "{text}");
+    assert!(!text.contains("전달:"), "a goal with no delivery: {text}");
     // The same settle again writes nothing.
     assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
     assert_eq!(transcripts(&fx.pool).await, 1);

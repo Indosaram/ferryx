@@ -6,8 +6,22 @@
 //! the command takes a governed action. Then the hub decides over `control.sock` ([`reply`]):
 //! the rules, then without one what the run was given ([`within_grant`]: deleting in its own
 //! folder, a push the goal was granted), and for a goal's run the owner, asked like any question
-//! of a run. A run with no goal has nobody to wait for, so what is left is refused. A harness that asked
-//! its own permission for the same command makes the owner answer twice.
+//! of a run. A run with no goal has nobody to wait for, so what is left is refused. A harness
+//! that asked its own permission for the same command makes the owner answer twice.
+//!
+//! A run of a goal that works in its own worktree is also refused, without asking, a command
+//! that writes what is not its own in that repository ([`branch_write`]): `commit`,
+//! `cherry-pick`, `revert`, `am` and a moving `reset` in the owner's main checkout on any branch,
+//! or anywhere `HEAD` is the target branch; `merge`, `pull` and `rebase` in that checkout too,
+//! except to `--abort` or `--quit`; `update-ref`, `branch -f/-M/-C`, `checkout -B` and
+//! `switch -C` naming the target; and `update-ref --stdin`, whose refs cannot be read. The
+//! shim of a goal's run, known by its token ([`GOAL_TOKEN_PREFIX`]), asks the hub about these
+//! unless a commit would go to a `lane/` branch of a linked worktree; other runs do not ask.
+//!
+//! For a run that belongs to a goal, merges into the target branch (`gh pr merge`, pushes to the
+//! target branch, and `git merge`/`git pull`/`git rebase` when `HEAD` is the target branch,
+//! wherever the folder is) are always refused without asking, because Ferryx delivers the change
+//! itself after review.
 //!
 //! **What still gets past:**
 //! - a command called by an absolute or relative path (`/usr/bin/git`, `./node_modules/.bin/x`);
@@ -15,11 +29,15 @@
 //!   system folders (`git`, `rm`) ahead of the guard, and `npx`/`bun x` prepend their own;
 //! - a harness that takes no environment from the hub (a relay or a terminal agent), which runs
 //!   unguarded and is reported by `hub status`;
-//! - another program or spelling with the same effect (`find -delete`, a git alias, `gh api`);
+//! - another program or spelling with the same effect (`find -delete`, a git alias, a `gh api`
+//!   call other than a merge or a write to a branch ref);
+//! - a commit to the target branch made with `GIT_DIR` set instead of `--git-dir`, through
+//!   `git commit-tree`, `git fetch <src>:<target>`, `git symbolic-ref` or `git stash`
+//!   plumbing, or by a run whose goal works in no worktree of its own;
 //! - every command on Windows, where no guard is installed.
 //!
 //! A process that kept an ended run's token (a shared agent server, or a hub restart) is
-//! refused its governed commands.
+//! refused its governed commands, and a goal's run also the commits its shim asks about.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -50,6 +68,181 @@ const NOT_FOUND_EXIT_CODE: i32 = 127;
 const OWNER_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Longest command shown to the owner.
 const SHOWN_CHARS: usize = 2_000;
+const FERRYX_DELIVERS_REASON: &str =
+    "Ferryx delivers the change itself after review; do not merge into the target branch";
+
+/// Which branch a git command writes to.
+#[derive(Debug, PartialEq, Eq)]
+enum BranchWrite {
+    /// The one checked out in the folder the command acts on.
+    Head,
+    Named(String),
+    /// Refs the arguments do not name.
+    Unlisted,
+}
+
+/// The commit or branch move `program` run with `argv` makes; merges and pushes are ruled apart.
+fn branch_write(program: &str, argv: &[String]) -> Option<BranchWrite> {
+    if program != "git" {
+        return None;
+    }
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let at = autonomy_rules::git_subcommand(&words)?;
+    let rest = &words[at + 1..];
+    let has = |flags: &[&str]| rest.iter().any(|arg| flags.contains(arg));
+    let names: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let named = |name: &str| {
+        let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+        BranchWrite::Named(name.to_owned())
+    };
+    // The value of `-B <name>` or `-B<name>`.
+    let value = |flags: &[&str]| {
+        rest.iter().enumerate().find_map(|(index, arg)| {
+            flags.iter().find_map(|flag| match arg.strip_prefix(flag)? {
+                "" => rest.get(index + 1).copied(),
+                joined => Some(joined.trim_start_matches('=')),
+            })
+        })
+    };
+    match words[at] {
+        "commit" => (!has(&["--dry-run"])).then_some(BranchWrite::Head),
+        "cherry-pick" | "revert" | "am" => {
+            (!has(&["--abort", "--quit", "--show-current-patch"])).then_some(BranchWrite::Head)
+        }
+        "reset" => {
+            let paths = rest
+                .iter()
+                .position(|arg| *arg == "--")
+                .is_some_and(|dashes| dashes + 1 < rest.len());
+            let stays = names.first().is_none_or(|first| *first == "HEAD");
+            (has(&["--hard", "--merge", "--keep"]) || !(paths || stays))
+                .then_some(BranchWrite::Head)
+        }
+        "update-ref" if has(&["--stdin"]) => Some(BranchWrite::Unlisted),
+        "update-ref" => {
+            let mut args = rest.iter();
+            while let Some(&arg) = args.next() {
+                if arg == "-m" {
+                    args.next();
+                } else if arg == "HEAD" {
+                    return Some(BranchWrite::Head);
+                } else if !arg.starts_with('-') {
+                    return Some(named(arg));
+                }
+            }
+            None
+        }
+        "branch" if has(&["-f", "--force"]) => names.first().map(|name| named(name)),
+        "branch" if has(&["-M", "-C"]) => names.last().map(|name| named(name)),
+        "checkout" => value(&["-B"]).map(named),
+        "switch" => value(&["-C", "--force-create"]).map(named),
+        _ => None,
+    }
+}
+
+/// The repository's common folder as seen from `cwd`; `None` outside a repository, where git
+/// itself writes nothing.
+async fn common_dir(cwd: &str, scope: &[String]) -> Result<Option<PathBuf>> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let output = git_in(cwd, scope, &args).await?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    Ok(path.canonicalize().ok())
+}
+
+/// Whether `cwd` is in a repository's main checkout: a linked worktree has a git folder of its own.
+async fn in_main_checkout(cwd: &str, scope: &[String], common: &Path) -> Result<bool> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-dir"];
+    let output = git_in(cwd, scope, &args).await?;
+    if !output.status.success() {
+        return Err(HubError::message(format!(
+            "git rev-parse --git-dir failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let path = path
+        .canonicalize()
+        .map_err(|error| HubError::message(format!("the git folder was not read: {error}")))?;
+    Ok(path == common)
+}
+
+/// The worktree of the goal `goal_id` and the common git folder of the repository it was made
+/// from, when the command in `cwd` acts on that repository. `None` for a goal without a local
+/// worktree of its own, and for another repository, such as one a test creates.
+async fn own_tree(
+    pool: &SqlitePool,
+    goal_id: &str,
+    cwd: &str,
+    scope: &[String],
+) -> Result<Option<(String, PathBuf)>> {
+    let lane: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal_id)
+            .fetch_one(pool)
+            .await?;
+    let Some((tree, checkout, false)) = super::delivery_driver::run_tree(pool, &lane).await? else {
+        return Ok(None);
+    };
+    let Some(acted) = common_dir(cwd, scope).await? else {
+        return Ok(None);
+    };
+    if common_dir(&checkout, &[]).await? != Some(acted.clone()) {
+        return Ok(None);
+    }
+    Ok(Some((tree, acted)))
+}
+
+fn owners_checkout_reason(tree: &str) -> String {
+    format!(
+        "this is the owner's checkout; do not commit, merge or reset in it, whatever branch it \
+         is on. Edit and commit in your own worktree {tree}"
+    )
+}
+
+/// The refusal of a write by the run of `goal_id` to the owner's checkout, or to the target branch
+/// of the repository its worktree was made from. A goal without a worktree of its own works in
+/// the checkout and keeps committing there.
+async fn target_write_refusal(
+    pool: &SqlitePool,
+    goal_id: &str,
+    cwd: &str,
+    argv: &[String],
+    write: BranchWrite,
+) -> Result<Option<String>> {
+    let scope = git_scope_args(argv);
+    let Some((tree, acted)) = own_tree(pool, goal_id, cwd, &scope).await? else {
+        return Ok(None);
+    };
+    if write == BranchWrite::Unlisted {
+        return Ok(Some(format!(
+            "Ferryx must see which refs a command moves: pass them to `git update-ref` as \
+             arguments instead of --stdin, in your own worktree {tree}"
+        )));
+    }
+    if write == BranchWrite::Head && in_main_checkout(cwd, &scope, &acted).await? {
+        return Ok(Some(owners_checkout_reason(&tree)));
+    }
+    let Some(target) = super::delivery_git::target_branch(&acted).await? else {
+        return Ok(None);
+    };
+    let writes = match write {
+        BranchWrite::Named(name) => name == target,
+        _ => head_branch(cwd, &scope).await?.as_deref() == Some(target.as_str()),
+    };
+    Ok(writes.then(|| {
+        format!(
+            "Ferryx delivers the change itself after review; do not commit to {target} or move \
+             it. Edit and commit in your own worktree {tree}"
+        )
+    }))
+}
 
 #[cfg_attr(not(unix), allow(dead_code))]
 struct Control {
@@ -111,11 +304,21 @@ impl Drop for RunGuard {
     }
 }
 
-/// Mints the token of run `run_id` of the bot running now.
+/// How the token of a goal's run starts, so its shim knows without the hub to ask about a
+/// [`BranchWrite`]. The hub goes by its own records, so writing it gains nothing.
+#[cfg_attr(not(unix), allow(dead_code))]
+const GOAL_TOKEN_PREFIX: &str = "goal-";
+
+/// Mints the token of run `run_id`, which has no goal, of the bot running now.
 pub fn register(pool: SqlitePool, run_id: &str, cwd: &str) -> RunGuard {
+    mint(pool, run_id, cwd, "")
+}
+
+fn mint(pool: SqlitePool, run_id: &str, cwd: &str, prefix: &str) -> RunGuard {
     // Unguessable, yet the same when a start is retried: fap refuses a repeated start that hands
     // another value.
-    let token = super::sha256_hex(&format!("{}:{run_id}", *SECRET));
+    let digest = super::sha256_hex(&format!("{}:{run_id}", *SECRET));
+    let token = format!("{prefix}{digest}");
     let run = Run {
         pool,
         run_id: run_id.to_owned(),
@@ -153,7 +356,19 @@ pub(super) async fn arm(
         match installed {
             Ok(Ok(_)) => {
                 *lock(&GAP) = None;
-                Some(register(pool.clone(), run_id, cwd))
+                // Unread counts as a goal's run, whose commits are then never unchecked.
+                let goal = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE run_id = ?)",
+                )
+                .bind(run_id)
+                .fetch_one(pool)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "whether a run has a goal was not read");
+                    true
+                });
+                let prefix = if goal { GOAL_TOKEN_PREFIX } else { "" };
+                Some(mint(pool.clone(), run_id, cwd, prefix))
             }
             Ok(Err(error)) => {
                 record_gap(format!("the guard programs were not installed: {error}"));
@@ -269,7 +484,9 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    if autonomy_rules::is_governed(&program, &argv) {
+    let token = std::env::var(GUARD_RUN_ENV).ok();
+    let on_lane = |write: &BranchWrite| on_lane_branch(&real, &argv, write);
+    if asks_hub(token.as_deref(), &program, &argv, on_lane) {
         if let Err(reason) = check(Path::new(&socket), &program, argv) {
             eprintln!("ferryx: {program} was not run: {reason}");
             return BLOCKED_EXIT_CODE;
@@ -281,6 +498,48 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
         .exec();
     eprintln!("ferryx: {} did not start: {error}", real.display());
     BLOCKED_EXIT_CODE
+}
+
+/// Whether the shim holding `token` asks the hub before it runs the command: a governed one
+/// always, a [`BranchWrite`] only for a goal's run and unless `on_lane` says it stays on a lane
+/// branch.
+#[cfg(unix)]
+fn asks_hub(
+    token: Option<&str>,
+    program: &str,
+    argv: &[String],
+    on_lane: impl FnOnce(&BranchWrite) -> bool,
+) -> bool {
+    autonomy_rules::is_governed(program, argv)
+        || (token.is_some_and(|token| token.starts_with(GOAL_TOKEN_PREFIX))
+            && branch_write(program, argv).is_some_and(|write| !on_lane(&write)))
+}
+
+/// Whether `write` goes to a lane branch checked out in a linked worktree: such a commit, the
+/// common case, is neither on the target nor in the owner's checkout and runs without asking.
+#[cfg(unix)]
+fn on_lane_branch(git: &Path, argv: &[String], write: &BranchWrite) -> bool {
+    *write == BranchWrite::Head
+        && std::process::Command::new(git)
+            .args(git_scope_args(argv))
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+                "--symbolic-full-name",
+                "HEAD",
+            ])
+            .output()
+            .is_ok_and(|output| {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut lines = text.lines();
+                output.status.success()
+                    && lines.next() != lines.next()
+                    && lines
+                        .next()
+                        .is_some_and(|head| head.starts_with("refs/heads/lane/"))
+            })
 }
 
 /// Asks the hub about a governed command. Anything but its allow refuses.
@@ -394,6 +653,10 @@ fn deletes_inside(folder: &Path, cwd: &Path, targets: &[PathBuf]) -> bool {
     let temporary = std::env::temp_dir().canonicalize().ok();
     cwd.starts_with(&folder)
         && targets.iter().all(|target| {
+            // Windows resolves a trailing `..` while joining onto the canonical `cwd`.
+            if target.components().next_back() == Some(std::path::Component::ParentDir) {
+                return false;
+            }
             let target = cwd.join(target);
             // Without a last name it is a folder itself (`..`), possibly this one or above.
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
@@ -411,6 +674,169 @@ fn deletes_inside(folder: &Path, cwd: &Path, targets: &[PathBuf]) -> bool {
         })
 }
 
+fn is_local_git_merge(program: &str, argv: &[String]) -> bool {
+    if program != "git" {
+        return false;
+    }
+    let rest: Vec<&str> = argv.iter().map(String::as_str).collect();
+    autonomy_rules::git_subcommand(&rest)
+        .is_some_and(|at| matches!(rest[at], "merge" | "pull" | "rebase"))
+}
+
+fn is_git_push(program: &str, argv: &[String]) -> bool {
+    if program != "git" {
+        return false;
+    }
+    let rest: Vec<&str> = argv.iter().map(String::as_str).collect();
+    autonomy_rules::git_subcommand(&rest).is_some_and(|at| rest[at] == "push")
+}
+
+/// Leading `-C`, `--git-dir` and `--work-tree` options (joined and separate, in order).
+fn git_scope_args(argv: &[String]) -> Vec<String> {
+    let mut scope = Vec::new();
+    let mut at = 0;
+    while let Some(arg) = argv.get(at).map(String::as_str) {
+        match arg {
+            "-C" | "--git-dir" | "--work-tree" => {
+                if let Some(val) = argv.get(at + 1) {
+                    scope.push(arg.to_owned());
+                    scope.push(val.clone());
+                    at += 2;
+                    continue;
+                }
+                break;
+            }
+            arg if arg.starts_with("-C") && arg.len() > 2
+                || arg.starts_with("--git-dir=")
+                || arg.starts_with("--work-tree=") =>
+            {
+                scope.push(arg.to_owned());
+                at += 1;
+            }
+            "-c" | "--namespace" => at += 2,
+            option if option.starts_with('-') => at += 1,
+            _ => break,
+        }
+    }
+    scope
+}
+
+async fn git_in(cwd: &str, scope: &[String], args: &[&str]) -> Result<std::process::Output> {
+    let all: Vec<&str> = scope
+        .iter()
+        .map(String::as_str)
+        .chain(args.iter().copied())
+        .collect();
+    crate::lanes::worktree::git_raw(Path::new(cwd), &all).await
+}
+
+async fn repo_git_dir(cwd: &str, scope: &[String]) -> Result<PathBuf> {
+    let output = git_in(cwd, scope, &["rev-parse", "--absolute-git-dir"]).await?;
+    if !output.status.success() {
+        return Err(HubError::message(format!(
+            "git rev-parse --absolute-git-dir failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if path.is_empty() {
+        return Err(HubError::message(
+            "git rev-parse --absolute-git-dir was empty",
+        ));
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// Current branch name, or `None` on detached HEAD (exit code 1). Other failures error.
+async fn head_branch(cwd: &str, scope: &[String]) -> Result<Option<String>> {
+    let output = git_in(cwd, scope, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    if output.status.success() {
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !name.is_empty() {
+            return Ok(Some(name));
+        }
+    }
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    Err(HubError::message(format!(
+        "git symbolic-ref HEAD failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
+async fn local_merge_targets_main(cwd: &str, argv: &[String]) -> Result<bool> {
+    let scope = git_scope_args(argv);
+    let Some(head) = head_branch(cwd, &scope).await? else {
+        return Ok(false);
+    };
+    let repo = repo_git_dir(cwd, &scope).await?;
+    let target = super::delivery_git::target_branch(&repo).await?;
+    Ok(target.as_deref() == Some(head.as_str()))
+}
+
+async fn push_targets_target_branch(cwd: &str, argv: &[String]) -> Result<bool> {
+    let scope = git_scope_args(argv);
+    let rest: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let Some(at) = autonomy_rules::git_subcommand(&rest) else {
+        return Ok(false);
+    };
+    let push_args = &rest[at + 1..];
+    let mut named: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while let Some(&arg) = push_args.get(i) {
+        if arg == "--" {
+            named.extend_from_slice(&push_args[i + 1..]);
+            break;
+        }
+        if matches!(arg, "--all" | "--mirror" | "--branches") {
+            return Ok(true);
+        }
+        if matches!(
+            arg,
+            "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        named.push(arg);
+        i += 1;
+    }
+    let repo = repo_git_dir(cwd, &scope).await?;
+    let Some(target) = super::delivery_git::target_branch(&repo).await? else {
+        return Ok(false);
+    };
+    if named.len() <= 1 {
+        let head = head_branch(cwd, &scope).await?;
+        return Ok(head.as_deref() == Some(target.as_str()));
+    }
+    for refspec in &named[1..] {
+        let dest = refspec.rsplit(':').next().unwrap_or(refspec);
+        let dest = dest.strip_prefix('+').unwrap_or(dest);
+        if dest.is_empty() || dest.contains('*') {
+            return Ok(true);
+        }
+        let dest = dest
+            .strip_prefix("refs/heads/")
+            .or_else(|| dest.strip_prefix("heads/"))
+            .unwrap_or(dest);
+        if dest == target {
+            return Ok(true);
+        }
+        if dest == "HEAD" {
+            let head = head_branch(cwd, &scope).await?;
+            if head.as_deref() == Some(target.as_str()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Why the command may not run; `None` when it may.
 async fn refusal(
     pool: &SqlitePool,
@@ -420,7 +846,9 @@ async fn refusal(
     program: &str,
     argv: &[String],
 ) -> Result<Option<String>> {
-    if !autonomy_rules::is_governed(program, argv) {
+    let write = branch_write(program, argv);
+    let governed = autonomy_rules::is_governed(program, argv);
+    if write.is_none() && !governed {
         return Ok(None);
     }
     let goal: Option<(String, String)> = sqlx::query_as(
@@ -431,14 +859,49 @@ async fn refusal(
     .bind(run_id)
     .fetch_optional(pool)
     .await?;
+    if let (Some(write), Some((goal_id, _))) = (write, &goal) {
+        if let Some(reason) = target_write_refusal(pool, goal_id, cwd, argv, write).await? {
+            return Ok(Some(reason));
+        }
+    }
+    if !governed {
+        return Ok(None);
+    }
+    if is_local_git_merge(program, argv) {
+        let Some((goal_id, _)) = &goal else {
+            return Ok(None);
+        };
+        if local_merge_targets_main(cwd, argv).await? {
+            return Ok(Some(FERRYX_DELIVERS_REASON.to_owned()));
+        }
+        // Undoing an unfinished merge or rebase writes nothing new.
+        if argv.iter().any(|arg| arg == "--abort" || arg == "--quit") {
+            return Ok(None);
+        }
+        let scope = git_scope_args(argv);
+        let Some((tree, acted)) = own_tree(pool, goal_id, cwd, &scope).await? else {
+            return Ok(None);
+        };
+        return Ok(in_main_checkout(cwd, &scope, &acted)
+            .await?
+            .then(|| owners_checkout_reason(&tree)));
+    }
     let project = match &goal {
         Some((_, project)) => project.clone(),
         None => autonomy_rules::project_for_path(pool, Some(cwd)).await?,
     };
-    match autonomy_rules::decide_argv(pool, &project, program, argv).await? {
-        Decision::Allow => return Ok(None),
-        Decision::Deny => return Ok(Some(autonomy_rules::DENIED_REASON.to_owned())),
-        Decision::Ask => {}
+    let decision = autonomy_rules::decide_argv(pool, &project, program, argv).await?;
+    if decision == Decision::Deny {
+        return Ok(Some(autonomy_rules::DENIED_REASON.to_owned()));
+    }
+    if goal.is_some()
+        && (autonomy_rules::is_merge_action(program, argv)
+            || (is_git_push(program, argv) && push_targets_target_branch(cwd, argv).await?))
+    {
+        return Ok(Some(FERRYX_DELIVERS_REASON.to_owned()));
+    }
+    if decision == Decision::Allow {
+        return Ok(None);
     }
     if let Some((action, plain)) = autonomy_rules::unruled(pool, &project, program, argv).await? {
         let grant = match &goal {
@@ -487,11 +950,26 @@ mod tests {
     use super::*;
     use crate::supervisor::autonomy_rules::{set_rule, Action};
 
-    async fn verdict(token: &str, command: &str) -> String {
+    async fn verdict_in(token: &str, command: &str, cwd: Option<&str>) -> (String, Option<String>) {
         let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
-        let reply = reply(token, &words[0], &words[1..], None).await;
+        let reply = reply(token, &words[0], &words[1..], cwd).await;
         let reply: serde_json::Value = serde_json::from_str(reply.trim()).unwrap();
-        reply["verdict"].as_str().unwrap().to_owned()
+        (
+            reply["verdict"].as_str().unwrap().to_owned(),
+            reply["reason"].as_str().map(str::to_owned),
+        )
+    }
+
+    async fn verdict(token: &str, command: &str) -> String {
+        verdict_in(token, command, None).await.0
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[tokio::test]
@@ -553,5 +1031,372 @@ mod tests {
         assert_eq!(verdict(&token, "rm -rf build").await, "deny");
         drop(guard);
         assert_eq!(verdict(&token, "git push origin feat/x").await, "deny");
+    }
+
+    fn git_sync(repo: &Path, args: &[&str]) {
+        crate::lanes::worktree::isolate_test_env();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    async fn insert_goal_run(pool: &SqlitePool, goal_id: &str, run_id: &str, lane_key: &str) {
+        let now = "2026-12-26T00:00:00Z";
+        let supervisor = "11111111-1111-4111-8111-111111111111";
+        let project = "22222222-2222-4222-8222-222222222222";
+        sqlx::query(
+            "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
+             VALUES(?, 'owner-1', ?)",
+        )
+        .bind(supervisor)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+             VALUES(?, ?, 'proj', 'repo', ?)",
+        )
+        .bind(project)
+        .bind(supervisor)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
+                    last_activity_at)
+             VALUES(?, 'title', 'lead', '/tmp/wt', 'lead', 'working', 'file marker', ?)",
+        )
+        .bind(lane_key)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)")
+            .bind(lane_key)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goals(
+                goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state,
+                created_at, updated_at
+             ) VALUES(?, ?, ?, ?, 'owner-1', 'running', ?, ?)",
+        )
+        .bind(goal_id)
+        .bind(supervisor)
+        .bind(project)
+        .bind(lane_key)
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goal_runs(
+                run_id, goal_id, attempt, harness_id, state, created_at
+             ) VALUES(?, ?, 1, 'author', 'running', ?)",
+        )
+        .bind(run_id)
+        .bind(goal_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_goals_shim_asks_about_a_commit_off_a_lane_branch() {
+        let commit = ["commit", "-m", "x"].map(str::to_owned);
+        let push = ["push", "origin", "feat/x"].map(str::to_owned);
+        let goal = Some("goal-abc");
+        assert!(asks_hub(goal, "git", &commit, |_| false));
+        assert!(!asks_hub(goal, "git", &commit, |_| true));
+        for token in [Some("abc"), None] {
+            assert!(!asks_hub(token, "git", &commit, |_| false), "{token:?}");
+            assert!(asks_hub(token, "git", &push, |_| false), "{token:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_run_with_its_own_worktree_does_not_commit_on_the_target_branch() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("guard-own-{}", uuid::Uuid::new_v4())));
+        let main_repo = dir.0.join("main");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        git_sync(&main_repo, &["init", "-b", "main"]);
+        git_sync(&main_repo, &["commit", "--allow-empty", "-m", "base"]);
+        let tree = dir.0.join("wt");
+        let (main, wt) = (main_repo.to_str().unwrap(), tree.to_str().unwrap());
+        git_sync(&main_repo, &["worktree", "add", "-b", "lane/own", wt]);
+        let goal_id = uuid::Uuid::new_v4().to_string();
+        insert_goal_run(&pool, &goal_id, "own-run", "own").await;
+        let guard = register(pool.clone(), "own-run", wt);
+        let token = guard.env().1;
+        // Without a worktree of its own the goal works in the checkout.
+        let commit = "git commit -m x";
+        assert_eq!(verdict_in(&token, commit, Some(main)).await.0, "allow");
+
+        sqlx::query(
+            "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, origin_cwd)
+             VALUES('own', ?, 'registered', ?, 'lane/own', ?)",
+        )
+        .bind(wt)
+        .bind(main)
+        .bind(main)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let via = format!("git -C {main} commit -m x");
+        for (command, cwd) in [
+            (commit, main),
+            (via.as_str(), wt),
+            ("git cherry-pick abc", main),
+            ("git reset --hard HEAD", main),
+            ("git update-ref refs/heads/main HEAD", wt),
+            ("git branch -f main HEAD", wt),
+            ("git switch -C main", wt),
+        ] {
+            let (verdict, reason) = verdict_in(&token, command, Some(cwd)).await;
+            assert_eq!(verdict, "deny", "{command}");
+            assert!(reason.unwrap().contains(wt), "{command}");
+        }
+        for (command, cwd) in [
+            (commit, wt),
+            ("git commit --dry-run", main),
+            ("git cherry-pick --abort", main),
+            ("git reset HEAD file", main),
+            ("git reset -- file", main),
+            ("git branch -f other HEAD", wt),
+        ] {
+            let verdict = verdict_in(&token, command, Some(cwd)).await.0;
+            assert_eq!(verdict, "allow", "{command}");
+        }
+        // Nor may it merge there; in its own worktree that stays allowed.
+        git_sync(&main_repo, &["switch", "-c", "side"]);
+        for command in ["git merge x", "git pull origin x", "git rebase x"] {
+            let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
+            assert_eq!(verdict, "deny", "{command}");
+            assert!(reason.unwrap().contains("owner's checkout"), "{command}");
+            assert_eq!(verdict_in(&token, command, Some(wt)).await.0, "allow");
+        }
+        for command in ["git merge --abort", "git rebase --quit"] {
+            assert_eq!(verdict_in(&token, command, Some(main)).await.0, "allow");
+        }
+        git_sync(&main_repo, &["switch", "main"]);
+        let stdin = verdict_in(&token, "git update-ref --stdin", Some(wt)).await;
+        let why = stdin.1.unwrap();
+        assert!(why.contains("instead of --stdin"), "{why}");
+        assert!(!why.contains("do not commit"), "{why}");
+        // The owner's checkout is not the worker's, whatever it has checked out.
+        for switch in [
+            ["switch", "-c", "feature-x"],
+            ["switch", "--detach", "HEAD"],
+        ] {
+            git_sync(&main_repo, &switch);
+            for command in [commit, "git reset --hard HEAD"] {
+                let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
+                assert_eq!(verdict, "deny", "{switch:?} {command}");
+                let reason = reason.unwrap();
+                assert!(reason.contains("owner's checkout"), "{reason}");
+                assert!(reason.contains(wt), "{reason}");
+            }
+            assert_eq!(verdict_in(&token, commit, Some(wt)).await.0, "allow");
+        }
+        #[cfg(unix)]
+        {
+            git_sync(&main_repo, &["switch", "-c", "lane/owners"]);
+            let fast = |folder: &str| {
+                let argv = ["-C", folder, "commit"].map(str::to_owned);
+                on_lane_branch(Path::new("git"), &argv, &BranchWrite::Head)
+            };
+            assert!(fast(wt));
+            assert!(!fast(main));
+        }
+
+        let stored = crate::supervisor::admission::worker_instruction(
+            "Do it",
+            &[],
+            "Do it",
+            None,
+            main,
+            "local",
+            &[],
+        );
+        let sent = crate::supervisor::admission::for_send(&pool, "own", &stored)
+            .await
+            .unwrap();
+        assert!(sent.contains(&format!("Work folder: {wt}.")), "{sent}");
+        assert!(!sent.contains(&format!("Scope: {main}")), "{sent}");
+        let owners = "Scope: the login page.\nThen work only inside your starting directory. \
+                      Allowed operations: edit.";
+        let sent = crate::supervisor::admission::for_send(&pool, "own", owners)
+            .await
+            .unwrap();
+        assert_eq!(sent, owners);
+    }
+
+    #[tokio::test]
+    async fn goal_run_refuses_merge_even_when_merge_rule_allows() {
+        let pool = crate::storage::memory().await.unwrap();
+        set_rule(&pool, "", Action::Merge, Decision::Allow)
+            .await
+            .unwrap();
+
+        let plain_guard = register(pool.clone(), "plain-run", "/tmp");
+        let plain_token = plain_guard.env().1;
+        assert_eq!(verdict(&plain_token, "gh pr merge 5").await, "allow");
+
+        let goal_id = uuid::Uuid::new_v4().to_string();
+        insert_goal_run(&pool, &goal_id, "goal-run", "lane-1").await;
+        let goal_guard = register(pool.clone(), "goal-run", "/tmp/wt");
+        let goal_token = goal_guard.env().1;
+        for cmd in ["gh pr merge 5", "git push origin main"] {
+            let (v, reason) = verdict_in(&goal_token, cmd, None).await;
+            assert_eq!(v, "deny", "{cmd}");
+            assert!(
+                reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Ferryx delivers the change itself"),
+                "{cmd}: {reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_run_allows_local_merge_on_feature_and_refuses_on_target_branch() {
+        let pool = crate::storage::memory().await.unwrap();
+        set_rule(&pool, "", Action::Merge, Decision::Allow)
+            .await
+            .unwrap();
+        set_rule(&pool, "", Action::PushBranch, Decision::Allow)
+            .await
+            .unwrap();
+
+        let dir = TempDir(std::env::temp_dir().join(format!("guard-git-{}", uuid::Uuid::new_v4())));
+        let main_repo = dir.0.join("main");
+        let wt_repo = dir.0.join("wt");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        git_sync(&main_repo, &["init", "-b", "main"]);
+        std::fs::write(main_repo.join("a.txt"), "init\n").unwrap();
+        git_sync(&main_repo, &["add", "a.txt"]);
+        git_sync(&main_repo, &["commit", "-m", "init"]);
+        git_sync(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                wt_repo.to_str().unwrap(),
+            ],
+        );
+
+        let goal_id = uuid::Uuid::new_v4().to_string();
+        insert_goal_run(&pool, &goal_id, "goal-run-2", "lane-2").await;
+        let guard = register(pool.clone(), "goal-run-2", wt_repo.to_str().unwrap());
+        let token = guard.env().1;
+        let wt_cwd = wt_repo.to_str().unwrap();
+        let main_cwd = main_repo.to_str().unwrap();
+
+        for cmd in ["git merge main", "git pull", "git rebase main"] {
+            assert_eq!(
+                verdict_in(&token, cmd, Some(wt_cwd)).await.0,
+                "allow",
+                "{cmd}"
+            );
+        }
+
+        for cmd in ["git merge feature", "git pull", "git rebase feature"] {
+            let (verdict, reason) = verdict_in(&token, cmd, Some(main_cwd)).await;
+            assert_eq!(verdict, "deny", "{cmd}");
+            assert_eq!(reason.as_deref(), Some(FERRYX_DELIVERS_REASON), "{cmd}");
+        }
+
+        let cross = format!("git -C {main_cwd} merge feature");
+        assert_eq!(verdict_in(&token, &cross, Some(wt_cwd)).await.0, "deny");
+
+        // --git-dir=<main>/.git --work-tree=<wt> still targets main and must be refused.
+        let split_opts =
+            format!("git --git-dir={main_cwd}/.git --work-tree={wt_cwd} merge feature");
+        assert_eq!(
+            verdict_in(&token, &split_opts, Some(wt_cwd)).await.0,
+            "deny"
+        );
+
+        let missing = "git -C /nonexistent-guard-dir merge feature";
+        assert_eq!(verdict_in(&token, missing, Some(wt_cwd)).await.0, "deny");
+
+        // Checking out main in own worktree and merging is also refused.
+        git_sync(&main_repo, &["checkout", "--detach"]);
+        git_sync(&wt_repo, &["checkout", "main"]);
+        assert_eq!(
+            verdict_in(&token, "git merge feature", Some(wt_cwd))
+                .await
+                .0,
+            "deny"
+        );
+
+        // origin/HEAD = develop refuses push to develop (explicit, HEAD, or omitted).
+        git_sync(&wt_repo, &["checkout", "-b", "develop"]);
+        git_sync(
+            &wt_repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
+        );
+        for cmd in [
+            "git push origin HEAD:develop",
+            "git push origin +develop",
+            "git push -o ci.skip origin +develop",
+            "git push origin refs/heads/*:refs/heads/*",
+            "git push origin :",
+            "git push origin +:",
+            "git push origin HEAD:heads/develop",
+            "git push --all origin",
+            "git push --mirror origin",
+            "git push --branches origin",
+            "git push -o ci.skip origin",
+            "git push origin",
+            "git push",
+        ] {
+            let (verdict, reason) = verdict_in(&token, cmd, Some(wt_cwd)).await;
+            assert_eq!(verdict, "deny", "{cmd}");
+            assert_eq!(reason.as_deref(), Some(FERRYX_DELIVERS_REASON), "{cmd}");
+        }
+        assert_eq!(
+            verdict_in(&token, "git push origin HEAD:feature", Some(wt_cwd))
+                .await
+                .0,
+            "allow"
+        );
+
+        let plain_guard = register(pool.clone(), "plain-run-2", main_cwd);
+        let plain_token = plain_guard.env().1;
+        assert_eq!(
+            verdict_in(&plain_token, "git merge feature", Some(main_cwd))
+                .await
+                .0,
+            "allow"
+        );
     }
 }

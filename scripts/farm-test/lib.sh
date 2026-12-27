@@ -265,6 +265,23 @@ ensure_nextest() {
   fi
 }
 
+# Checks out the submodules when ghostty is missing. A checkout that skips submodules still gets
+# vendor/ghostty/zig-pkg back from actions/cache, and git refuses to clone into a non-empty folder.
+ensure_ghostty_submodule() {
+  local ghostty=src-tauri/vendor/ghostty aside='' status=0
+  [ -f "$ghostty/build.zig" ] && return 0
+  if [ -d "$ghostty/zig-pkg" ]; then
+    # Beside the submodule, so both moves are renames on one filesystem.
+    aside=$(mktemp -d "$ghostty-zig-pkg.XXXXXX") || return
+    mv "$ghostty/zig-pkg" "$aside/zig-pkg" || return
+  fi
+  git submodule update --init --recursive --depth 1 || status=$?
+  if [ -n "$aside" ]; then
+    mkdir -p "$ghostty" && mv "$aside/zig-pkg" "$ghostty/zig-pkg" && rmdir "$aside" || return
+  fi
+  return "$status"
+}
+
 # Fast Linux linking (clang + mold), matching scripts/provision-linux-build-host.sh so GHA
 # runners and Linux build hosts both link 5-10x faster and share identical R2 sccache keys.
 ensure_fast_linux_linker() {
@@ -286,24 +303,6 @@ ensure_fast_linux_linker() {
       echo "fast-linker: clang + mold (aarch64-unknown-linux-gnu)"
       ;;
   esac
-}
-
-# Checks out the ghostty submodule only (never macOS-only drivers/macos/third_party/libASPL). The
-# workflow restores the cached zig-pkg into its directory first, and git refuses to clone into a
-# directory with files in it, so the packages step aside for the clone.
-checkout_ghostty() {
-  local dir=src-tauri/vendor/ghostty kept=
-  [ ! -f "$dir/build.zig" ] || return 0
-  if [ -d "$dir/zig-pkg" ]; then
-    kept=$(mktemp -d "$PWD/target-zig-pkg.XXXXXX")
-    mv "$dir/zig-pkg" "$kept/zig-pkg"
-  fi
-  git submodule update --init --depth 1 "$dir"
-  if [ -n "$kept" ]; then
-    rm -rf "$dir/zig-pkg"
-    mv "$kept/zig-pkg" "$dir/zig-pkg"
-    rmdir "$kept"
-  fi
 }
 
 ensure_all_linux_deps() {

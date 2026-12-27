@@ -121,7 +121,12 @@ async fn attach(
 
 #[tokio::test]
 async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
-    if supervisor::run("machine_streams_use_original_owner_and_ignore_mirror_focus").await {
+    if supervisor::run(
+        module_path!(),
+        "machine_streams_use_original_owner_and_ignore_mirror_focus",
+    )
+    .await
+    {
         return;
     }
     let (root, owner) = tokio::task::spawn_blocking(|| {

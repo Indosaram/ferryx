@@ -1288,6 +1288,47 @@ pub(super) fn within(root: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
 }
 
+/// What both scope sentences (here and in a corrective instruction) end with.
+const SCOPE_END: &str = "work only inside your starting directory. Allowed operations:";
+
+/// `instruction` as it is sent to a run of the goal on `lane_key`. A goal with its own worktree
+/// is told that folder instead of the checkout it was made from, which a worker otherwise takes
+/// for the place to work. The stored instruction is unchanged: the worktree may not exist when
+/// it is written.
+pub(in crate::supervisor) async fn for_send(
+    pool: &SqlitePool,
+    lane_key: &str,
+    instruction: &str,
+) -> Result<String, sqlx::Error> {
+    let Some((tree, checkout, _)) = super::delivery_driver::run_tree(pool, lane_key).await? else {
+        return Ok(instruction.to_owned());
+    };
+    let folder = format!(
+        "Work folder: {tree}. It is your own git worktree and your starting directory: edit and \
+         commit only there. {checkout} is the owner's checkout; do not edit or commit in it. \
+         Allowed operations:"
+    );
+    let mut sent = String::new();
+    let mut rest = instruction;
+    while let Some(end) = rest.find(SCOPE_END) {
+        let after = end + SCOPE_END.len();
+        // Only the hub's one-line sentence: a "Scope:" the owner wrote paragraphs earlier stays.
+        let scope = rest[..end]
+            .rfind("Scope: ")
+            .filter(|start| !rest[*start..end].contains('\n'));
+        match scope {
+            Some(start) => {
+                sent.push_str(&rest[..start]);
+                sent.push_str(&folder);
+            }
+            None => sent.push_str(&rest[..after]),
+        }
+        rest = &rest[after..];
+    }
+    sent.push_str(rest);
+    Ok(sent)
+}
+
 /// The first worker instruction: the proposal, the owner's verbatim request, the grant and the
 /// contract. When the message replies in a thread the owner started, the thread's root is the
 /// verbatim request and the message is its follow-up. The grant line lists only what the

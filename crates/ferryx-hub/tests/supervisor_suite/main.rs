@@ -27,6 +27,7 @@ mod behaviour;
 mod bound_session;
 mod completion;
 mod cutover;
+mod delivery;
 mod fence;
 mod finish;
 mod lifecycle;

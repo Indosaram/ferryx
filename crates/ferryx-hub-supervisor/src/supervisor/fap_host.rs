@@ -1071,7 +1071,8 @@ fn unavailable_reason(row: &Value) -> String {
         .filter_map(|entry| {
             let reason = entry["reason"].as_str()?;
             Some(match entry["next_action"].as_str() {
-                Some(next) => format!("{reason}: {next}"),
+                // Readers split the joined surfaces on `; `, so an action must not hold one.
+                Some(next) => format!("{reason}: {}", next.replace("; ", ", ")),
                 None => reason.to_owned(),
             })
         })
