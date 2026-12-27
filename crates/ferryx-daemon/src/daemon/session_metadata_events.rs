@@ -285,7 +285,9 @@ mod tests {
         let started = Instant::now();
         hub.publish("title", b"\x1b]2;hello\x07".to_vec());
         assert_eq!(next(&mut refreshed).await.as_deref(), Some("hello"));
-        assert!(started.elapsed() < CWD_REFRESH_DELAY);
+        // The paused clock moves only when every task waits on a timer, so no delay of any length
+        // sat between the title and its refresh.
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
