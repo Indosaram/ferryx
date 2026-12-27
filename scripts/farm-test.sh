@@ -8,7 +8,7 @@
 # run 50898760530). Run full unfiltered src-tauri gates on a real host via build-remote.sh.
 #
 # Usage:
-#   scripts/farm-test.sh [--ref main|wip/x|<sha>] [--runner ubuntu-latest] [--profile dev|release] [--logdir DIR] [--no-preflight] [--detach] -- 'cargo test ...'
+#   scripts/farm-test.sh [--ref main|wip/x|<sha>] [--runner ubuntu-latest] [--profile dev|release] [--mode auto|pure-rust|vt-rust|full|js|fmt] [--logdir DIR] [--no-preflight] [--detach] -- 'cargo test ...'
 #   scripts/farm-test.sh --ref br1 --ref br2 [--base origin/main] [--attribute] [--no-preflight] -- 'cargo test ...'
 #   scripts/farm-test.sh --refs br1,br2 [--base origin/main] [--attribute] [--no-preflight] -- 'cargo test ...'
 #   scripts/farm-test.sh --attach RUN_ID [--logdir DIR]
@@ -31,6 +31,7 @@ WORKFLOW="${FERRYX_FARM_WORKFLOW:-farm-test.yml}"
 WORKFLOW_REF="${FERRYX_FARM_WORKFLOW_REF:-main}"
 runner="${FARM_RUNNER:-ubuntu-latest}"
 profile="${BUILD_PROFILE:-dev}"
+mode="${FARM_MODE:-auto}"
 logdir="${FARM_LOGDIR:-$HOME/.cache/farm-test}"
 detach=0
 id=""
@@ -59,6 +60,7 @@ while [ $# -gt 0 ]; do
     --repo) REPO="$2"; shift 2 ;;
     --runner) runner="$2"; shift 2 ;;
     --profile) profile="$2"; shift 2 ;;
+    --mode) mode="$2"; shift 2 ;;
     --logdir) logdir="$2"; shift 2 ;;
     --detach) detach=1; shift ;;
     --attach) id="$2"; shift 2 ;;
@@ -94,6 +96,49 @@ gh_wait() {
   return "$rc"
 }
 
+# Infer the lightest valid farm-test.yml runner mode from cmd_str so even manual farm-test.sh
+# invocations skip submodules and heavy Linux GUI/media apt installs whenever possible.
+infer_mode() {
+  local cmd="$1" manifests m crate cm result
+  case "$cmd" in
+    *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*|*cargo-test-run.sh*|*test-fleet/shard.mjs*|*gridFrameSeam*)
+      case "$cmd" in
+        *"src-tauri"*|*test-fleet/shard.mjs*|*gridFrameSeam*|*voice-processing*|*"--workspace"*)
+          echo full; return 0 ;;
+        *"crates/"*"/Cargo.toml"*)
+          manifests=$(printf '%s\n' "$cmd" | grep -oE 'crates/[A-Za-z0-9._-]+/Cargo\.toml' | sort -u || true)
+          if [ -n "$manifests" ]; then
+            result=pure-rust
+            for m in $manifests; do
+              crate=${m#crates/}; crate=${crate%/Cargo.toml}
+              case "$crate" in
+                browser-engine-protocol|ferryx-account|ferryx-agent-control-proto|ferryx-agent-detect|\
+                ferryx-attach-core|ferryx-browser|ferryx-browser-import|ferryx-calendar|ferryx-core|\
+                ferryx-daemon-protocol|ferryx-foundation|ferryx-hub|ferryx-hub-agent|ferryx-hub-checkpoint|\
+                ferryx-hub-core|ferryx-hub-engine|ferryx-hub-http|ferryx-hub-proto|ferryx-hub-sync|\
+                ferryx-hub-voice|ferryx-mail|ferryx-mail-core|ferryx-mail-proto|ferryx-mcp-server|\
+                ferryx-notify|ferryx-paired-host|ferryx-power|ferryx-ptykeeper|ferryx-relay|\
+                ferryx-remote-chat|ferryx-remote-core|ferryx-remote-push|ferryx-terminal-types|\
+                ferryx-theme|fxsh|session-core) cm=pure-rust ;;
+                ferryx-agent-accounts|ferryx-agent-control|ferryx-browser-host|ferryx-cloud-host|\
+                ferryx-daemon-client|ferryx-dag|ferryx-file-preview|ferryx-native-vt|\
+                ferryx-paired-host-runtime|ferryx-reference-chat|ferryx-remote-direct|\
+                ferryx-remote-relay-client|ferryx-remote-ssh-server|ferryx-scope|ferryx-session|\
+                ferryx-terminal-runtime|ferryx-vault|ferryx-worktree) cm=vt-rust ;;
+                *) cm=full ;;
+              esac
+              if [ "$cm" = full ]; then echo full; return 0; fi
+              if [ "$cm" = vt-rust ]; then result=vt-rust; fi
+            done
+            echo "$result"; return 0
+          fi ;;
+      esac
+      echo full ;;
+    *"cargo fmt"*) echo fmt ;;
+    *) echo js ;;
+  esac
+}
+
 # Sets run_conclusion to how GitHub says the run ended; empty when there is no such answer.
 dispatch_one() {
   run_conclusion=""
@@ -109,11 +154,15 @@ dispatch_one() {
   if [ "$no_preflight" = "1" ]; then
     effective_cmd="export FERRYX_NO_PREFLIGHT=1; $cmd_str"
   fi
+  local effective_mode="$mode"
+  if [ "$effective_mode" = auto ] || [ -z "$effective_mode" ]; then
+    effective_mode=$(infer_mode "$cmd_str")
+  fi
   local run_id="$attach_id" tag=""
   if [ -z "$run_id" ]; then
     tag="ft-$(date +%s)-$$-$RANDOM"
     GH_AGAIN='rate limit|HTTP 429' gh_wait workflow run "$WORKFLOW" -R "$REPO" --ref "$WORKFLOW_REF" \
-      -f ref="$target_ref" -f cmd="$effective_cmd" -f runner="$runner" -f profile="$profile" -f tag="$tag" >/dev/null
+      -f ref="$target_ref" -f cmd="$effective_cmd" -f runner="$runner" -f profile="$profile" -f mode="$effective_mode" -f tag="$tag" >/dev/null
     local _attempt _pid
     for _attempt in $(seq 1 30); do
       run_id=$(gh_wait run list -R "$REPO" -w "$WORKFLOW" -L 30 --json databaseId,displayTitle -q "[.[] | select(.displayTitle | contains(\"$tag\"))][0].databaseId")

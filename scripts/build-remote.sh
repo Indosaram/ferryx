@@ -276,9 +276,48 @@ if [ -z \"\${TMPDIR:-}\" ] && [ \"\$(uname -s)\" = Linux ]; then
   export TMPDIR=\"\$HOME/.cache/fx-tmp\"
   mkdir -p \"\$TMPDIR\" || exit $not_started
   find \"\$TMPDIR\" -mindepth 1 -maxdepth 1 -mtime +3 ! -name 'fx-sccache-*' -exec rm -rf {} + 2>/dev/null
+fi
+for _fx_nd in \"\$HOME/.build-farm\"/nextest-*; do
+  [ -d \"\$_fx_nd\" ] && PATH=\"\$_fx_nd:\$PATH\"
+done
+export PATH
+if [ \"\$(uname -s)\" = Linux ] && command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+  case \"\$(uname -m)\" in
+    x86_64)
+      [ -n \"\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}\" ] || export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
+      [ -n \"\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}\" ] || export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+      ;;
+    aarch64)
+      [ -n \"\${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-}\" ] || export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang
+      [ -n \"\${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}\" ] || export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+      ;;
+  esac
 fi"
 
 quoted=$(fx_quote_argv "$@")
+_fx_is_release=0
+case "$quoted" in
+  *"--release"*|*"BUILD_PROFILE=release"*|*release-local*|*build-notarized*|*"tauri build"*) _fx_is_release=1 ;;
+esac
+if [ "$_fx_is_release" -eq 0 ] && [ "${FERRYX_REMOTE_CI_PROFILE:-1}" != "0" ]; then
+  slot_env="$slot_env
+export CARGO_INCREMENTAL=\"\${CARGO_INCREMENTAL:-0}\"
+export CARGO_PROFILE_DEV_DEBUG=\"\${CARGO_PROFILE_DEV_DEBUG:-0}\"
+export CARGO_PROFILE_TEST_DEBUG=\"\${CARGO_PROFILE_TEST_DEBUG:-0}\"
+if [ -f scripts/sccache/ci-profile.sh ] && [ ! -f .cargo/ci-profile.toml ]; then
+  sh scripts/sccache/ci-profile.sh
+fi
+if [ \"\$(uname -s)\" = Linux ] && [ -z \"\${OPENSSL_NO_VENDOR:-}\" ] && [ -z \"\${OPENSSL_DIR:-}\" ] && [ -f /usr/include/openssl/ssl.h ]; then
+  for _fx_ossl in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib; do
+    if [ -f \"\$_fx_ossl/libssl.so\" ] || [ -f \"\$_fx_ossl/libssl.a\" ]; then
+      export OPENSSL_NO_VENDOR=1
+      export OPENSSL_INCLUDE_DIR=/usr/include
+      export OPENSSL_LIB_DIR=\"\$_fx_ossl\"
+      break
+    fi
+  done
+fi"
+fi
 echo "build-remote: $host ($transport, slot $build_slot) <- $quoted" >&2
 batch_remote_enter=""
 batch_remote_leave=""
@@ -332,6 +371,10 @@ if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; t
       fi
       batch_remote_setup="$(cat "$HERE/lib/batch-setup.sh")
 ${batch_skip_ui}fx_batch_setup \"\$_fx_b_repo\" \"\$_fx_b_wt\" || exit 13"
+      if [ "$_fx_is_release" -eq 0 ] && [ "${FERRYX_REMOTE_CI_PROFILE:-1}" != "0" ]; then
+        batch_remote_setup="$batch_remote_setup
+[ ! -f \"\$_fx_b_wt/scripts/sccache/ci-profile.sh\" ] || sh \"\$_fx_b_wt/scripts/sccache/ci-profile.sh\""
+      fi
       batch_remote_leave='if [ -n "${_fx_b_wt:-}" ] && [ -n "${_fx_b_repo:-}" ]; then cd "$HOME" || true; git -C "$_fx_b_repo" worktree remove --force "$_fx_b_wt" >/dev/null 2>&1 || rm -rf -- "$_fx_b_wt"; git -C "$_fx_b_repo" worktree prune >/dev/null 2>&1 || true; fi'
       ;;
   esac
