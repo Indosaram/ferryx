@@ -340,7 +340,11 @@ struct PausingLauncher {
 
 #[async_trait]
 impl TaskLauncher for PausingLauncher {
-    async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> ferryx_hub::error::Result<String> {
+    async fn launch_pane(
+        &self,
+        _cwd: &str,
+        _command: &[String],
+    ) -> ferryx_hub::error::Result<String> {
         self.hold().await
     }
 
@@ -383,7 +387,11 @@ struct SequenceLauncher {
 
 #[async_trait]
 impl TaskLauncher for SequenceLauncher {
-    async fn launch_pane(&self, cwd: &str, _command: &[String]) -> ferryx_hub::error::Result<String> {
+    async fn launch_pane(
+        &self,
+        cwd: &str,
+        _command: &[String],
+    ) -> ferryx_hub::error::Result<String> {
         Ok(self.next(cwd))
     }
 
@@ -415,7 +423,11 @@ struct BreakingLauncher {
 
 #[async_trait]
 impl TaskLauncher for BreakingLauncher {
-    async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> ferryx_hub::error::Result<String> {
+    async fn launch_pane(
+        &self,
+        _cwd: &str,
+        _command: &[String],
+    ) -> ferryx_hub::error::Result<String> {
         self.break_table().await;
         Ok(PANE.to_owned())
     }
@@ -453,7 +465,11 @@ struct RefusingControl;
 
 #[async_trait]
 impl AgentControl for RefusingControl {
-    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> ferryx_hub::error::Result<Value> {
+    async fn execute(
+        &self,
+        _host_id: Option<&str>,
+        _op: AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
         Err(ferryx_hub::error::HubError::message(
             "CONTROL_CONFLICT a person typed in this pane",
         ))
@@ -468,7 +484,11 @@ impl AgentControl for RefusingControl {
 
 #[async_trait]
 impl AgentControl for SignalControl {
-    async fn execute(&self, _host_id: Option<&str>, op: AgentOp) -> ferryx_hub::error::Result<Value> {
+    async fn execute(
+        &self,
+        _host_id: Option<&str>,
+        op: AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
         if let AgentOp::Send { request_id, .. } = op {
             let _ = self.sent.send(request_id);
         }
@@ -520,7 +540,9 @@ async fn one_request_admits_one_goal_and_starts_one_worker_without_a_drive_call(
         ferryx_hub::goals::turns::origin_for_request_id(Some(&request_id)),
         Some(TurnOrigin::SubmittedRequest)
     );
-    assert!(ferryx_hub::goals::turns::records_own_turn(Some(&request_id)));
+    assert!(ferryx_hub::goals::turns::records_own_turn(Some(
+        &request_id
+    )));
 
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
@@ -1486,7 +1508,11 @@ struct RefusingWithReason(&'static str, &'static str);
 
 #[async_trait]
 impl AgentControl for RefusingWithReason {
-    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> ferryx_hub::error::Result<Value> {
+    async fn execute(
+        &self,
+        _host_id: Option<&str>,
+        _op: AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
         Ok(json!({}))
     }
 
@@ -1531,7 +1557,11 @@ async fn a_refusal_hold_names_the_target_reason() {
 
 #[async_trait]
 impl AgentControl for RefusingWith {
-    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> ferryx_hub::error::Result<Value> {
+    async fn execute(
+        &self,
+        _host_id: Option<&str>,
+        _op: AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
         Ok(json!({}))
     }
 
@@ -1548,7 +1578,11 @@ struct RevokedWhileWaiting(Arc<ferryx_hub::supervisor::delivery::Revocations>);
 
 #[async_trait]
 impl AgentControl for RevokedWhileWaiting {
-    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> ferryx_hub::error::Result<Value> {
+    async fn execute(
+        &self,
+        _host_id: Option<&str>,
+        _op: AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
         Ok(json!({}))
     }
 
@@ -2659,7 +2693,11 @@ struct AdoptingLauncher {
 
 #[async_trait]
 impl TaskLauncher for AdoptingLauncher {
-    async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> ferryx_hub::error::Result<String> {
+    async fn launch_pane(
+        &self,
+        _cwd: &str,
+        _command: &[String],
+    ) -> ferryx_hub::error::Result<String> {
         let outcome = adopt_work(
             &self.pool,
             &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -2782,10 +2820,10 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
 /// never sends to its pane. The adopting goal is the one worker.
 #[tokio::test]
 async fn an_adopted_lane_is_not_reopened_or_sent_to_by_the_legacy_paths() {
-    use ferryx_hub::lanes::owner_replies::{intercept, OwnerReply};
-    use ferryx_hub::lanes::state::reopen_unless_supervised;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use ferryx_hub::lanes::owner_replies::{intercept, OwnerReply};
+    use ferryx_hub::lanes::state::reopen_unless_supervised;
     use tower::ServiceExt;
 
     let pool = owner_pool().await;

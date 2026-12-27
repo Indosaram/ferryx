@@ -178,15 +178,9 @@ fn router_with_options(
         // The server-owned sidebar order and its lifecycle writes (T5). Nested with no pool of its
         // own: its handlers take `State<HttpState>`, the state this router already carries, exactly
         // as every other surface mounted here does.
-        .nest(
-            "/api/lanes/lifecycle",
-            crate::lanes_lifecycle_api::router(),
-        )
+        .nest("/api/lanes/lifecycle", crate::lanes_lifecycle_api::router())
         .nest("/api/supervisor", crate::harness_api::router())
-        .nest(
-            "/api/supervisor/chat",
-            crate::supervisor_chat_api::router(),
-        )
+        .nest("/api/supervisor/chat", crate::supervisor_chat_api::router())
         .nest("/api/sync", crate::sync_api::router())
         .fallback(static_or_missing)
         .layer(axum::middleware::from_fn(api::validate_host_and_origin))

@@ -12,9 +12,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::supervisor_chat::ops::{run_op, ActivityState, ChatCaller, ChatEvent, ChatOp};
 use crate::http::HttpState;
 use crate::supervisor::request::RequestFailure;
+use crate::supervisor_chat::ops::{run_op, ActivityState, ChatCaller, ChatEvent, ChatOp};
 use crate::supervisor_chat::{self, CreateThreadInput, SendTurnInput, ThreadListQuery};
 
 pub fn router() -> Router<HttpState> {

@@ -340,7 +340,7 @@ impl Registry {
         self.state().handler = Some(handler);
     }
 
-    fn bind(&self, credential: &str, scope: &ConversationScope, actor: &str) {
+    pub fn bind(&self, credential: &str, scope: &ConversationScope, actor: &str) {
         let mut state = self.state();
         state.bound.retain(|_, binding| binding.scope != *scope);
         state.bound.insert(
@@ -352,11 +352,11 @@ impl Registry {
         );
     }
 
-    fn begin_turn(&self, scope: &ConversationScope, turn: u64, grants: Grants) {
+    pub fn begin_turn(&self, scope: &ConversationScope, turn: u64, grants: Grants) {
         self.state().live.insert(scope.key(), Live { turn, grants });
     }
 
-    fn end_turn(&self, turn: u64) {
+    pub fn end_turn(&self, turn: u64) {
         self.state().live.retain(|_, live| live.turn != turn);
     }
 
@@ -421,4 +421,3 @@ impl Registry {
         })
     }
 }
-

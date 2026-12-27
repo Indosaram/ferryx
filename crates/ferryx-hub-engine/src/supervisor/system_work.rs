@@ -521,417 +521,420 @@ pub mod tests {
                 .storage_key()
         }
 
-    #[test]
-    fn project_of_prefers_the_sessions_own_host_then_the_deepest_checkout() {
-        let hosts = vec![
-            ("p1".to_owned(), "local".to_owned(), "/a/.git".to_owned()),
-            ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
-        ];
-        assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
-        assert_eq!(
-            project_of(&hosts, "host-b", "/a/b/c"),
-            Some(("p2", "host-b"))
-        );
-        assert_eq!(
-            project_of(&hosts, "host-c", "/a/b/c"),
-            Some(("p2", "host-b"))
-        );
-        assert_eq!(project_of(&hosts, "local", "/ab"), None);
-    }
+        #[test]
+        fn project_of_prefers_the_sessions_own_host_then_the_deepest_checkout() {
+            let hosts = vec![
+                ("p1".to_owned(), "local".to_owned(), "/a/.git".to_owned()),
+                ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
+            ];
+            assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
+            assert_eq!(
+                project_of(&hosts, "host-b", "/a/b/c"),
+                Some(("p2", "host-b"))
+            );
+            assert_eq!(
+                project_of(&hosts, "host-c", "/a/b/c"),
+                Some(("p2", "host-b"))
+            );
+            assert_eq!(project_of(&hosts, "local", "/ab"), None);
+        }
 
-    #[test]
-    fn a_cron_job_takes_the_deepest_checkout_then_this_host() {
-        let hosts = vec![
-            ("p1".to_owned(), "local".to_owned(), "/a/.git".to_owned()),
-            ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
-            ("p3".to_owned(), "host-a".to_owned(), "/a/b/.git".to_owned()),
-        ];
-        // A session prefers its own host's checkout; a cron job the deepest one.
-        assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
-        assert_eq!(
-            deepest_checkout(&hosts, "local", "/a/b/c"),
-            Some(("p3", "host-a"))
-        );
-        assert_eq!(
-            deepest_checkout(&hosts, "host-b", "/a/b/c"),
-            Some(("p2", "host-b"))
-        );
-    }
+        #[test]
+        fn a_cron_job_takes_the_deepest_checkout_then_this_host() {
+            let hosts = vec![
+                ("p1".to_owned(), "local".to_owned(), "/a/.git".to_owned()),
+                ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
+                ("p3".to_owned(), "host-a".to_owned(), "/a/b/.git".to_owned()),
+            ];
+            // A session prefers its own host's checkout; a cron job the deepest one.
+            assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
+            assert_eq!(
+                deepest_checkout(&hosts, "local", "/a/b/c"),
+                Some(("p3", "host-a"))
+            );
+            assert_eq!(
+                deepest_checkout(&hosts, "host-b", "/a/b/c"),
+                Some(("p2", "host-b"))
+            );
+        }
 
-    async fn count(pool: &SqlitePool, sql: &str) -> i64 {
-        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
-    }
+        async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+            sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+        }
 
-    #[tokio::test]
-    async fn a_lane_event_runs_one_system_turn_in_the_engine() {
-        let pool = owner_pool().await;
-        queue_event(&pool, &dm(), "action_loop", "WORK on the failing build").await;
-        let (core, host, _data) = fake_core_host::core(&pool).await;
-        let turns = SystemTurns::new(pool.clone(), core, dm());
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-        turns.settled().await;
-        let prompts = host.messages();
-        assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(
-            prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
-            "{prompts:?}"
-        );
-        let reason: String = sqlx::query_scalar("SELECT delivery_reason FROM lane_events")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(reason, "lead_turn");
-    }
-
-    #[tokio::test]
-    async fn an_upgraded_hub_with_legacy_history_runs_lane_events_in_the_engine() {
-        // Legacy history (an omo import) once kept lane events on the legacy Slack loop. That loop
-        // is gone: the engine is the one dispatcher whatever the history.
-        let pool = owner_pool().await;
-        crate::supervisor::cutover::note_import(&pool)
-            .await
-            .unwrap();
-        queue_event(&pool, &dm(), "action_loop", "item").await;
-        let (core, host, _data) = fake_core_host::core(&pool).await;
-        let turns = SystemTurns::new(pool.clone(), core, dm());
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-        turns.settled().await;
-        assert_eq!(host.messages().len(), 1);
-        assert_eq!(
-            count(
-                &pool,
-                "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
-            )
-            .await,
-            0
-        );
-    }
-
-    /// A hub without an engine strands no lane event: each batch reaches its session through the
-    /// report gate as received (the owner-urgent one now, the routine one in the digest), is
-    /// receipted once, and no model runs.
-    #[tokio::test]
-    async fn without_an_engine_lane_events_reach_the_owner_as_received_once() {
-        let pool = owner_pool().await;
-        let urgent = "a cron job failed three times";
-        let routine = "nightly build retried";
-        queue_event(&pool, &dm(), "cron_problem", urgent).await;
-        queue_event(&pool, &home(), "action_loop", routine).await;
-        assert_eq!(
-            relay_without_engine(
-                &pool,
-                &crate::supervisor::SupervisorRuntime::of_test_thread(),
-                &dm(),
-                chrono::Utc::now()
-            )
-            .await
-            .unwrap(),
-            2
-        );
-        let outbox: Vec<(String, String)> =
-            sqlx::query_as("SELECT session_key, text FROM chat_outbox")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(outbox.len(), 1, "{outbox:?}");
-        assert_eq!(outbox[0].0, dm());
-        assert!(
-            outbox[0].1.contains(urgent) && outbox[0].1.contains("cron_problem"),
-            "{outbox:?}"
-        );
-        let digested: Vec<String> = sqlx::query_scalar(
-            "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(digested.len(), 1, "{digested:?}");
-        assert!(digested[0].contains(routine), "{digested:?}");
-        assert_eq!(
-            count(
-                &pool,
-                "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
-            )
-            .await,
-            0
-        );
-        assert_eq!(
-            relay_without_engine(
-                &pool,
-                &crate::supervisor::SupervisorRuntime::of_test_thread(),
-                &dm(),
-                chrono::Utc::now()
-            )
-            .await
-            .unwrap(),
-            0,
-            "delivered once"
-        );
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_engine_turn_hands_its_batch_to_the_owner_once_as_received() {
-        let pool = owner_pool().await;
-        let urgent = "Ada가 보낸 메일: 오늘 마감 계약서 서명 대기";
-        let routine = "nightly 빌드 재시도 완료";
-        queue_event(&pool, &dm(), "inbox_urgent", urgent).await;
-        queue_event(&pool, &home(), "action_loop", routine).await;
-        let (core, host, _data) = fake_core_host::core(&pool).await;
-        host.fail_runs();
-        let turns = SystemTurns::new(pool.clone(), core, dm());
-        // A failed launch ends its turn at once; the next batch still waits for the next tick.
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-        turns.settled().await;
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-        turns.settled().await;
-        assert!(host.messages().is_empty());
-        let decided: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        let of = |target: &str| {
-            decided
-                .iter()
-                .find(|(topic, _, _)| {
-                    topic.starts_with(&format!("system_turn_unhandled:{target}:"))
-                })
-                .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
-        };
-        // The owner-urgent batch reaches the owner DM now, its text as received.
-        assert_eq!(
-            of(&dm()),
-            Some(("action".into(), "sent".into())),
-            "{decided:?}"
-        );
-        let outbox: Vec<(String, String)> =
-            sqlx::query_as("SELECT session_key, text FROM chat_outbox")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(outbox.len(), 1, "{outbox:?}");
-        assert_eq!(outbox[0].0, dm());
-        assert!(
-            outbox[0].1.contains(urgent) && outbox[0].1.contains("inbox_urgent"),
-            "{outbox:?}"
-        );
-        // The routine batch goes to the digest, its text as received.
-        assert_eq!(
-            of(&home()),
-            Some(("fyi".into(), "digest".into())),
-            "{decided:?}"
-        );
-        let digested: Vec<String> = sqlx::query_scalar(
-            "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(digested.len(), 1, "{digested:?}");
-        assert!(digested[0].contains(routine), "{digested:?}");
-        // Both batches were receipted at admission and are never dispatched again.
-        assert_eq!(
-            count(
-                &pool,
-                "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
-            )
-            .await,
-            0
-        );
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 0);
-        turns.settled().await;
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn a_system_submit_beyond_the_baseline_waits_for_the_owner() {
-        let pool = owner_pool().await;
-        let work = SubmitWork {
-            project_id: None,
-            host_id: None,
-            kind: None,
-            title: "Fix cron nightly".into(),
-            instruction: "Fix the nightly job.".into(),
-            requirements: vec![crate::supervisor::app_work::requirement_spec(
-                0,
-                "the next run succeeds",
-                &crate::lanes::signals::DoneSignal::command(vec!["cargo".into(), "test".into()]),
-            )],
-            cwd: None,
-            operations: vec![OperationClass::Edit, OperationClass::Push],
-            turn_limit: None,
-        };
-        let outcome = submit(
-            &pool,
-            &crate::supervisor::SupervisorRuntime::of_test_thread(),
-            "cron-nightly-1",
-            "cron_problem: nightly failed",
-            &work,
-        )
-        .await
-        .unwrap();
-        let SubmitOutcome::AwaitingOwner(held) = outcome else {
-            panic!("expected awaiting_owner, got {outcome:?}");
-        };
-        assert!(
-            held.state_detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("push")),
-            "{held:?}"
-        );
-        assert_eq!(held.grant, vec![OperationClass::Edit]);
-        let (adapter, source): (String, String) =
-            sqlx::query_as("SELECT source_adapter, source_message_id FROM supervisor_requests")
+        #[tokio::test]
+        async fn a_lane_event_runs_one_system_turn_in_the_engine() {
+            let pool = owner_pool().await;
+            queue_event(&pool, &dm(), "action_loop", "WORK on the failing build").await;
+            let (core, host, _data) = fake_core_host::core(&pool).await;
+            let turns = SystemTurns::new(pool.clone(), core, dm());
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            let prompts = host.messages();
+            assert_eq!(prompts.len(), 1, "{prompts:?}");
+            assert!(
+                prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
+                "{prompts:?}"
+            );
+            let reason: String = sqlx::query_scalar("SELECT delivery_reason FROM lane_events")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(
-            (adapter.as_str(), source.as_str()),
-            ("system", "system:cron-nightly-1")
-        );
-    }
+            assert_eq!(reason, "lead_turn");
+        }
 
-    #[tokio::test]
-    async fn a_no_reply_answer_queues_nothing() {
-        let pool = owner_pool().await;
-        queue_event(&pool, &dm(), "inbox_urgent", "SAY_NOTHING").await;
-        let (core, host, _data) = fake_core_host::core(&pool).await;
-        let turns = SystemTurns::new(pool.clone(), core, dm());
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-        turns.settled().await;
-        assert_eq!(host.messages().len(), 1);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
-            0
-        );
-    }
+        #[tokio::test]
+        async fn an_upgraded_hub_with_legacy_history_runs_lane_events_in_the_engine() {
+            // Legacy history (an omo import) once kept lane events on the legacy Slack loop. That loop
+            // is gone: the engine is the one dispatcher whatever the history.
+            let pool = owner_pool().await;
+            crate::supervisor::cutover::note_import(&pool)
+                .await
+                .unwrap();
+            queue_event(&pool, &dm(), "action_loop", "item").await;
+            let (core, host, _data) = fake_core_host::core(&pool).await;
+            let turns = SystemTurns::new(pool.clone(), core, dm());
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            assert_eq!(host.messages().len(), 1);
+            assert_eq!(
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+                )
+                .await,
+                0
+            );
+        }
 
-    #[tokio::test]
-    async fn an_owner_urgent_reply_is_an_action_report_and_a_routine_one_a_digest_topic() {
-        let pool = owner_pool().await;
-        let body = "결제 승인 요청 확인 필요 오늘 마감 계약서 서명 대기";
-        queue_event(&pool, &dm(), "inbox_urgent", body).await;
-        queue_event(&pool, &home(), "action_loop", body).await;
-        let (core, _host, _data) = fake_core_host::core(&pool).await;
-        let turns = SystemTurns::new(pool.clone(), core, dm());
-        // One system turn at a time: the second batch waits for the next tick.
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-        turns.settled().await;
-        assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-        turns.settled().await;
-        let decided: Vec<(String, String, String)> = sqlx::query_as(
+        /// A hub without an engine strands no lane event: each batch reaches its session through the
+        /// report gate as received (the owner-urgent one now, the routine one in the digest), is
+        /// receipted once, and no model runs.
+        #[tokio::test]
+        async fn without_an_engine_lane_events_reach_the_owner_as_received_once() {
+            let pool = owner_pool().await;
+            let urgent = "a cron job failed three times";
+            let routine = "nightly build retried";
+            queue_event(&pool, &dm(), "cron_problem", urgent).await;
+            queue_event(&pool, &home(), "action_loop", routine).await;
+            assert_eq!(
+                relay_without_engine(
+                    &pool,
+                    &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                    &dm(),
+                    chrono::Utc::now()
+                )
+                .await
+                .unwrap(),
+                2
+            );
+            let outbox: Vec<(String, String)> =
+                sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(outbox.len(), 1, "{outbox:?}");
+            assert_eq!(outbox[0].0, dm());
+            assert!(
+                outbox[0].1.contains(urgent) && outbox[0].1.contains("cron_problem"),
+                "{outbox:?}"
+            );
+            let digested: Vec<String> = sqlx::query_scalar(
+                "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(digested.len(), 1, "{digested:?}");
+            assert!(digested[0].contains(routine), "{digested:?}");
+            assert_eq!(
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                relay_without_engine(
+                    &pool,
+                    &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                    &dm(),
+                    chrono::Utc::now()
+                )
+                .await
+                .unwrap(),
+                0,
+                "delivered once"
+            );
+            assert_eq!(
+                count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
+                2
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_engine_turn_hands_its_batch_to_the_owner_once_as_received() {
+            let pool = owner_pool().await;
+            let urgent = "Ada가 보낸 메일: 오늘 마감 계약서 서명 대기";
+            let routine = "nightly 빌드 재시도 완료";
+            queue_event(&pool, &dm(), "inbox_urgent", urgent).await;
+            queue_event(&pool, &home(), "action_loop", routine).await;
+            let (core, host, _data) = fake_core_host::core(&pool).await;
+            host.fail_runs();
+            let turns = SystemTurns::new(pool.clone(), core, dm());
+            // A failed launch ends its turn at once; the next batch still waits for the next tick.
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            assert!(host.messages().is_empty());
+            let decided: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
-        let of = |target: &str| {
-            decided
-                .iter()
-                .find(|(topic, _, _)| topic.starts_with(&format!("system_turn:{target}:")))
-                .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
-        };
-        assert_eq!(
-            of(&dm()),
-            Some(("action".into(), "sent".into())),
-            "{decided:?}"
-        );
-        assert_eq!(
-            of(&home()),
-            Some(("fyi".into(), "digest".into())),
-            "{decided:?}"
-        );
-        let outbox: Vec<String> = sqlx::query_scalar("SELECT session_key FROM chat_outbox")
+            let of = |target: &str| {
+                decided
+                    .iter()
+                    .find(|(topic, _, _)| {
+                        topic.starts_with(&format!("system_turn_unhandled:{target}:"))
+                    })
+                    .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
+            };
+            // The owner-urgent batch reaches the owner DM now, its text as received.
+            assert_eq!(
+                of(&dm()),
+                Some(("action".into(), "sent".into())),
+                "{decided:?}"
+            );
+            let outbox: Vec<(String, String)> =
+                sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(outbox.len(), 1, "{outbox:?}");
+            assert_eq!(outbox[0].0, dm());
+            assert!(
+                outbox[0].1.contains(urgent) && outbox[0].1.contains("inbox_urgent"),
+                "{outbox:?}"
+            );
+            // The routine batch goes to the digest, its text as received.
+            assert_eq!(
+                of(&home()),
+                Some(("fyi".into(), "digest".into())),
+                "{decided:?}"
+            );
+            let digested: Vec<String> = sqlx::query_scalar(
+                "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
+            )
             .fetch_all(&pool)
             .await
             .unwrap();
-        assert_eq!(outbox, vec![dm()]);
-        assert_eq!(
-            count(
+            assert_eq!(digested.len(), 1, "{digested:?}");
+            assert!(digested[0].contains(routine), "{digested:?}");
+            // Both batches were receipted at admission and are never dispatched again.
+            assert_eq!(
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+                )
+                .await,
+                0
+            );
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 0);
+            turns.settled().await;
+            assert_eq!(
+                count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
+                2
+            );
+        }
+
+        #[tokio::test]
+        async fn a_system_submit_beyond_the_baseline_waits_for_the_owner() {
+            let pool = owner_pool().await;
+            let work = SubmitWork {
+                project_id: None,
+                host_id: None,
+                kind: None,
+                title: "Fix cron nightly".into(),
+                instruction: "Fix the nightly job.".into(),
+                requirements: vec![crate::supervisor::app_work::requirement_spec(
+                    0,
+                    "the next run succeeds",
+                    &crate::lanes::signals::DoneSignal::command(vec![
+                        "cargo".into(),
+                        "test".into(),
+                    ]),
+                )],
+                cwd: None,
+                operations: vec![OperationClass::Edit, OperationClass::Push],
+                turn_limit: None,
+            };
+            let outcome = submit(
                 &pool,
-                "SELECT COUNT(*) FROM report_digest_pending WHERE source = 'system_turn'"
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                "cron-nightly-1",
+                "cron_problem: nightly failed",
+                &work,
             )
-            .await,
-            1
-        );
-    }
-
-    #[derive(Default)]
-    struct OtherScope {
-        calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl WorkToolHandler for OtherScope {
-        async fn handle(&self, _request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({ "handledBy": "slack" }))
+            .await
+            .unwrap();
+            let SubmitOutcome::AwaitingOwner(held) = outcome else {
+                panic!("expected awaiting_owner, got {outcome:?}");
+            };
+            assert!(
+                held.state_detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("push")),
+                "{held:?}"
+            );
+            assert_eq!(held.grant, vec![OperationClass::Edit]);
+            let (adapter, source): (String, String) =
+                sqlx::query_as("SELECT source_adapter, source_message_id FROM supervisor_requests")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (adapter.as_str(), source.as_str()),
+                ("system", "system:cron-nightly-1")
+            );
         }
-    }
 
-    #[tokio::test]
-    async fn router_keeps_system_scope_refusals_with_the_system_handler() {
-        use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
+        #[tokio::test]
+        async fn a_no_reply_answer_queues_nothing() {
+            let pool = owner_pool().await;
+            queue_event(&pool, &dm(), "inbox_urgent", "SAY_NOTHING").await;
+            let (core, host, _data) = fake_core_host::core(&pool).await;
+            let turns = SystemTurns::new(pool.clone(), core, dm());
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            assert_eq!(host.messages().len(), 1);
+            assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+            assert_eq!(
+                count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
+                0
+            );
+        }
 
-        let pool = owner_pool().await;
-        let other_handler = Arc::new(OtherScope::default());
-        let mut tools = WorkToolRouter::default();
-        tools.register(
-            WorkScopeKind::System,
-            Arc::new(SystemWorkTools::new(
-                pool.clone(),
-                crate::supervisor::SupervisorRuntime::of_test_thread(),
-            )),
-        );
-        tools.register(WorkScopeKind::Chat, other_handler.clone());
-        let submit = WorkToolCall::Submit {
-            title: "ship it".into(),
-            requirements: vec!["tests pass | check: command [\"cargo\",\"test\"]".into()],
-            worker: WorkerPreference::Any,
-            project: None,
-            cwd: None,
-            checks: Vec::new(),
-        };
-        let request = |scope: ConversationScope, turn: Option<u64>| WorkToolRequest {
-            engine_corrects: false,
-            request_id: "req".into(),
-            scope,
-            turn,
-            call: submit.clone(),
-        };
-        // No system turn in flight, and an app turn's token is not a system turn's.
-        let app_turn = AppTurnGuard::begin(
-            crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
-            "app-1",
-            "ship it",
-        );
-        for turn in [None, Some(app_turn.token())] {
-            let refused = tools
-                .handle(request(system_scope(), turn))
+        #[tokio::test]
+        async fn an_owner_urgent_reply_is_an_action_report_and_a_routine_one_a_digest_topic() {
+            let pool = owner_pool().await;
+            let body = "결제 승인 요청 확인 필요 오늘 마감 계약서 서명 대기";
+            queue_event(&pool, &dm(), "inbox_urgent", body).await;
+            queue_event(&pool, &home(), "action_loop", body).await;
+            let (core, _host, _data) = fake_core_host::core(&pool).await;
+            let turns = SystemTurns::new(pool.clone(), core, dm());
+            // One system turn at a time: the second batch waits for the next tick.
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
+            turns.settled().await;
+            let decided: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+            let of = |target: &str| {
+                decided
+                    .iter()
+                    .find(|(topic, _, _)| topic.starts_with(&format!("system_turn:{target}:")))
+                    .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
+            };
+            assert_eq!(
+                of(&dm()),
+                Some(("action".into(), "sent".into())),
+                "{decided:?}"
+            );
+            assert_eq!(
+                of(&home()),
+                Some(("fyi".into(), "digest".into())),
+                "{decided:?}"
+            );
+            let outbox: Vec<String> = sqlx::query_scalar("SELECT session_key FROM chat_outbox")
+                .fetch_all(&pool)
                 .await
-                .unwrap_err();
-            assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");
+                .unwrap();
+            assert_eq!(outbox, vec![dm()]);
+            assert_eq!(
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM report_digest_pending WHERE source = 'system_turn'"
+                )
+                .await,
+                1
+            );
         }
-        assert_eq!(other_handler.calls.load(Ordering::SeqCst), 0);
-        let other = ConversationScope {
-            project_id: None,
-            channel_key: "slack:T1:C1".into(),
-        };
-        tools.handle(request(other, None)).await.unwrap();
-        assert_eq!(other_handler.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
-            0
-        );
-    }
+
+        #[derive(Default)]
+        struct OtherScope {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl WorkToolHandler for OtherScope {
+            async fn handle(&self, _request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "handledBy": "slack" }))
+            }
+        }
+
+        #[tokio::test]
+        async fn router_keeps_system_scope_refusals_with_the_system_handler() {
+            use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
+
+            let pool = owner_pool().await;
+            let other_handler = Arc::new(OtherScope::default());
+            let mut tools = WorkToolRouter::default();
+            tools.register(
+                WorkScopeKind::System,
+                Arc::new(SystemWorkTools::new(
+                    pool.clone(),
+                    crate::supervisor::SupervisorRuntime::of_test_thread(),
+                )),
+            );
+            tools.register(WorkScopeKind::Chat, other_handler.clone());
+            let submit = WorkToolCall::Submit {
+                title: "ship it".into(),
+                requirements: vec!["tests pass | check: command [\"cargo\",\"test\"]".into()],
+                worker: WorkerPreference::Any,
+                project: None,
+                cwd: None,
+                checks: Vec::new(),
+            };
+            let request = |scope: ConversationScope, turn: Option<u64>| WorkToolRequest {
+                engine_corrects: false,
+                request_id: "req".into(),
+                scope,
+                turn,
+                call: submit.clone(),
+            };
+            // No system turn in flight, and an app turn's token is not a system turn's.
+            let app_turn = AppTurnGuard::begin(
+                crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+                "app-1",
+                "ship it",
+            );
+            for turn in [None, Some(app_turn.token())] {
+                let refused = tools
+                    .handle(request(system_scope(), turn))
+                    .await
+                    .unwrap_err();
+                assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");
+            }
+            assert_eq!(other_handler.calls.load(Ordering::SeqCst), 0);
+            let other = ConversationScope {
+                project_id: None,
+                channel_key: "slack:T1:C1".into(),
+            };
+            tools.handle(request(other, None)).await.unwrap();
+            assert_eq!(other_handler.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+                0
+            );
+        }
     }
 }

@@ -129,8 +129,14 @@ fn a_messenger_is_named_only_by_its_adapter_and_the_allowed_features() {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(crates_dir).unwrap() {
         let dir = entry.unwrap().path();
-        let Some(fname) = dir.file_name().and_then(|n| n.to_str()) else { continue };
-        if fname == "ferryx-hub" || (fname.starts_with("ferryx-hub-") && fname != "ferryx-hub-proto" && fname != "ferryx-hub-runtime") {
+        let Some(fname) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname == "ferryx-hub"
+            || (fname.starts_with("ferryx-hub-")
+                && fname != "ferryx-hub-proto"
+                && fname != "ferryx-hub-runtime")
+        {
             let root = dir.join("src");
             if root.is_dir() {
                 scan(&root, &root, &mut found);

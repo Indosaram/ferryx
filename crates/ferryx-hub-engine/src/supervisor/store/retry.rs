@@ -140,9 +140,7 @@ pub async fn auto_retry_count(pool: &SqlitePool, goal_id: &str) -> Result<u32, S
 /// Degraded goals held for a configuration launch failure whose retry record allows a retry
 /// now, as (goal id, revision). Only a filter: [`requeue_after_launch_failure`] decides again
 /// inside its transaction.
-pub async fn config_failures_due(
-    pool: &SqlitePool,
-) -> Result<Vec<(String, i64)>, SupervisorError> {
+pub async fn config_failures_due(pool: &SqlitePool) -> Result<Vec<(String, i64)>, SupervisorError> {
     let rows: Vec<(String, i64, String)> = sqlx::query_as(
         "SELECT goal_id, revision, state_detail FROM supervisor_goals
          WHERE run_state = 'degraded' AND instr(state_detail, 'LAUNCH_FAILED') = 1

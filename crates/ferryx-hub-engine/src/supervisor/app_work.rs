@@ -195,11 +195,7 @@ impl AppWorkTools {
     }
 
     /// The same tools serving `channel`'s scope instead of the app's.
-    pub fn on(
-        pool: SqlitePool,
-        runtime: Arc<SupervisorRuntime>,
-        channel: OwnerChannel,
-    ) -> Self {
+    pub fn on(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, channel: OwnerChannel) -> Self {
         Self {
             pool,
             runtime,

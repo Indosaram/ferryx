@@ -17,10 +17,10 @@ use std::time::Duration;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-use crate::sessions::omo_probe::{self, MachineSnapshot};
-use crate::sessions::watch::{compact, Observation};
 use crate::error::{HubError, Result};
 use crate::hub::Hub;
+use crate::sessions::omo_probe::{self, MachineSnapshot};
+use crate::sessions::watch::{compact, Observation};
 
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_INTERVAL: Duration = Duration::from_secs(10);

@@ -1546,14 +1546,20 @@ async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_i
     )
     .await
     .unwrap();
-    let changed =
-        ferryx_hub::supervisor::request::lane_pause(&fixture.pool, &context(OWNER), &other_lane, false)
-            .await
-            .unwrap();
+    let changed = ferryx_hub::supervisor::request::lane_pause(
+        &fixture.pool,
+        &context(OWNER),
+        &other_lane,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(changed, Some(true));
-    assert!(!ferryx_hub::lanes::pause::is_paused(&fixture.pool, &other_lane)
-        .await
-        .unwrap());
+    assert!(
+        !ferryx_hub::lanes::pause::is_paused(&fixture.pool, &other_lane)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         state(&fixture.pool, &other).await,
         (RunState::Ready, 1),

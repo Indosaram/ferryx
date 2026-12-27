@@ -1445,11 +1445,7 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
 
 /// [`deliver_omo`] without its exemption from the rate cap: `false` when every chunk was held.
 #[cfg(feature = "hub-slack")]
-pub async fn deliver_omo_chunks(
-    channel: &str,
-    thread: Option<&str>,
-    text: &str,
-) -> Result<bool> {
+pub async fn deliver_omo_chunks(channel: &str, thread: Option<&str>, text: &str) -> Result<bool> {
     if bot_token().is_none() {
         return Ok(false);
     }

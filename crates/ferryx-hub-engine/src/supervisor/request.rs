@@ -94,7 +94,6 @@ impl From<DependencyError> for RequestFailure {
     }
 }
 
-
 impl From<crate::goals::types::GoalError> for RequestFailure {
     fn from(error: crate::goals::types::GoalError) -> Self {
         use crate::goals::types::GoalError;
@@ -110,7 +109,6 @@ impl From<crate::goals::types::GoalError> for RequestFailure {
         RequestFailure::new(code, error.to_string())
     }
 }
-
 
 /// Who asks and through which channel, as the authenticated adapter established it.
 #[derive(Clone)]

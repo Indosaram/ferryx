@@ -687,7 +687,9 @@ mod import {
     #[tokio::test]
     async fn an_import_that_finds_nothing_still_completes_setup_memory_step() {
         use ferryx_hub::supervisor::core_agent::CoreStatus;
-        use ferryx_hub::supervisor::setup::{set_setup_flags, setup_status, CoreReading, NextAction};
+        use ferryx_hub::supervisor::setup::{
+            set_setup_flags, setup_status, CoreReading, NextAction,
+        };
 
         let fixture = fixture().await;
         let core = || CoreReading {

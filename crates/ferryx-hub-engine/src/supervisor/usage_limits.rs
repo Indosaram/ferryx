@@ -30,11 +30,7 @@ impl Scope {
 }
 
 /// Sets or, with `None`, lifts the owner's limit.
-pub async fn set_limit(
-    pool: &SqlitePool,
-    scope: Scope,
-    max_tokens: Option<i64>,
-) -> Result<()> {
+pub async fn set_limit(pool: &SqlitePool, scope: Scope, max_tokens: Option<i64>) -> Result<()> {
     match max_tokens {
         Some(max) => {
             sqlx::query(

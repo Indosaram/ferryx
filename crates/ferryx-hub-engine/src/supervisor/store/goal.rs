@@ -156,7 +156,7 @@ pub async fn execution_binding_of(
 
 /// True when the goal has a started, unsettled dispatch on its binding's current generation,
 /// run and provider session.
-pub(in crate::supervisor) async fn has_live_run(
+pub async fn has_live_run(
     conn: &mut SqliteConnection,
     goal_id: &str,
 ) -> Result<bool, SupervisorError> {
@@ -258,12 +258,7 @@ pub async fn transition_goal(
 /// [`transition_goal`], so the report has to be raised at the commit site to happen at all.
 /// [`goal_report::report_settled`] keys on the goal and its state, so calling it again for the
 /// same settle writes nothing.
-pub async fn after_settle(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal_id: &str,
-    to: RunState,
-) {
+pub async fn after_settle(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &str, to: RunState) {
     if !goal_report::is_settled(to) {
         return;
     }

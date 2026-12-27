@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use crate::effect::{classify_command, requires_always_ask, Effect};
+use crate::effect::classify_command;
 use crate::error::{HubError, Result};
 
 pub const NAMES: &[&str] = &[

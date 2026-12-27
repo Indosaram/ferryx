@@ -389,8 +389,8 @@ pub(super) async fn close_claims(pool: &SqlitePool) -> Vec<ferryx_hub::lanes::se
             .fetch_all(pool)
             .await
             .unwrap();
-    let after =
-        Utc::now() + chrono::Duration::seconds(ferryx_hub::lanes::settle::OBJECTION_WINDOW_SECS + 1);
+    let after = Utc::now()
+        + chrono::Duration::seconds(ferryx_hub::lanes::settle::OBJECTION_WINDOW_SECS + 1);
     let mut settled = Vec::new();
     for (key, cwd) in lanes {
         settled.push(
@@ -708,9 +708,10 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
         .clone();
     requirement.verifier = product.into();
     let requirements = [requirement];
-    let unpinned = ferryx_hub::goals::evidence::unpinned_verifiers(&pool, &lane, None, &requirements)
-        .await
-        .unwrap();
+    let unpinned =
+        ferryx_hub::goals::evidence::unpinned_verifiers(&pool, &lane, None, &requirements)
+            .await
+            .unwrap();
     assert!(unpinned.is_empty(), "{unpinned:?}");
     for (output, passed) in [("echo WRONG", false), ("echo READY", true)] {
         std::fs::write(repo.0.join("check.sh"), output).unwrap();
@@ -2453,8 +2454,9 @@ async fn a_grading_failing_for_fifteen_minutes_alerts_before_five_failures() {
         skip(JUDGE_UNAVAILABLE)
     );
     assert!(judge_lines(&pool).await.is_empty());
-    let began =
-        ferryx_hub::supervisor::transcript::now_ms() - JUDGE_ALERT_AFTER.as_millis() as i64 - 60_000;
+    let began = ferryx_hub::supervisor::transcript::now_ms()
+        - JUDGE_ALERT_AFTER.as_millis() as i64
+        - 60_000;
     sqlx::query(
         "UPDATE supervisor_goals
             SET verify_judge_first_failed_at_ms = ?, verify_judge_retry_at_ms = 0
@@ -2714,8 +2716,9 @@ async fn a_streak_fifteen_minutes_old_is_announced_without_another_failure() {
         grade(&pool, &goal, &failing, &control).await,
         skip(JUDGE_UNAVAILABLE)
     );
-    let began =
-        ferryx_hub::supervisor::transcript::now_ms() - JUDGE_ALERT_AFTER.as_millis() as i64 - 60_000;
+    let began = ferryx_hub::supervisor::transcript::now_ms()
+        - JUDGE_ALERT_AFTER.as_millis() as i64
+        - 60_000;
     sqlx::query(
         "UPDATE supervisor_goals SET verify_judge_first_failed_at_ms = ? WHERE goal_id = ?",
     )
@@ -3545,7 +3548,10 @@ async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
     )
     .await
     .unwrap();
-    assert_eq!(closed, ferryx_hub::supervisor::settlement::ClaimClose::Completed);
+    assert_eq!(
+        closed,
+        ferryx_hub::supervisor::settlement::ClaimClose::Completed
+    );
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::Completed);
     let intent: Option<String> =
         sqlx::query_scalar("SELECT close_intent_json FROM lanes WHERE key = ?")

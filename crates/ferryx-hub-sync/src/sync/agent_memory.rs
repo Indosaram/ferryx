@@ -38,8 +38,8 @@ use super::exchange::Tx;
 use super::{sha256_hex, MemoryStore, EXCHANGE_PAGE_BYTES};
 use crate::error::{HubError, Result};
 use crate::storage::WriteTx;
-use crate::text_guard::looks_like_secret;
 use crate::supervisor_home::SupervisorId;
+use crate::text_guard::looks_like_secret;
 
 /// Most content bytes one row holds: the largest file mhc still syncs. The 64 KiB limit of
 /// supervisor memories does not apply to this kind.

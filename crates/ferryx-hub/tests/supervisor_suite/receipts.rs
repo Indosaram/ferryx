@@ -415,7 +415,11 @@ struct IdleBeforeCommit {
 
 #[async_trait]
 impl AgentControl for IdleBeforeCommit {
-    async fn execute(&self, _host_id: Option<&str>, _op: AgentOp) -> ferryx_hub::error::Result<Value> {
+    async fn execute(
+        &self,
+        _host_id: Option<&str>,
+        _op: AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
         Ok(json!({"ok": true}))
     }
 

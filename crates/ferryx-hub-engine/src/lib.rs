@@ -1,6 +1,9 @@
 //! Core hub domain engine: supervisor, lanes, chat adapters, reporting, inbox, secretary, and cron.
 #![deny(clippy::print_stdout)]
 
+#[cfg(any(test, feature = "test-support"))]
+#[allow(unused_imports)]
+pub(crate) use ferryx_hub_core::test_dirs;
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_core::{
     account_routing, agent_control, archive, chat_stream, child_env, context, control_state,
@@ -9,14 +12,11 @@ pub(crate) use ferryx_hub_core::{
     supervisor_home, table_image, text_guard, tool_exec, tracker, vault_pass, webhooks, HubError,
     Result,
 };
-#[cfg(any(test, feature = "test-support"))]
-#[allow(unused_imports)]
-pub(crate) use ferryx_hub_core::test_dirs;
-#[allow(unused_imports)]
-pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
 #[cfg(feature = "hub-voice")]
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_voice::{codex_speech, realtime_speech};
+#[allow(unused_imports)]
+pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
 
 pub mod autonomy;
 pub mod chat;

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use sqlx::SqlitePool;
 
-use ferryx_hub::agent_control::{pty_run_id, AgentOp, FixedLauncher, RecordingControl, LOCAL_HOST_ID};
+use ferryx_hub::agent_control::{
+    pty_run_id, AgentOp, FixedLauncher, RecordingControl, LOCAL_HOST_ID,
+};
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::SendOutcome;
 use ferryx_hub::paired_lane::{fake::FakeHost, scoped, HostRefusal, PAIRED_HOST_UNREACHABLE};

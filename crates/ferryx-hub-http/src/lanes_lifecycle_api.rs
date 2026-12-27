@@ -18,11 +18,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use crate::error::{HubError, Result};
+use crate::http::HttpState;
 use crate::lanes::lifecycle::{
     self, Applied, LaneLifecycle, LaneLifecycleModel, LifecycleOp, DEFAULT_SNOOZE_SECONDS,
 };
-use crate::error::{HubError, Result};
-use crate::http::HttpState;
 
 pub fn router() -> Router<HttpState> {
     Router::new()

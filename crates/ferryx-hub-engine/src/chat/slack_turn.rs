@@ -17,12 +17,12 @@ use super::intake::{intake, Incoming, Intake};
 use super::session::{SessionKey, SessionState};
 use super::turn_outcome::{self, TurnRequest};
 use crate::error::Result;
-use ferryx_hub_proto::harness::Unattendee;
 use crate::running_bot::BotSlot;
 use crate::supervisor::core_agent::{self, AgentCore};
 use crate::supervisor::obligations::OwnerLanguage;
 use crate::supervisor::restricted::{self, RestrictedTurn};
 use crate::supervisor::ChannelProvider;
+use ferryx_hub_proto::harness::Unattendee;
 
 #[path = "slack_turn_thread_context.rs"]
 pub mod thread_context;
@@ -1035,11 +1035,7 @@ impl TurnStatus {
     }
 
     /// [`Self::finish`] with `answered` saying whether the turn posts its own message.
-    pub async fn finish_answered(
-        self,
-        outcome: std::result::Result<(), String>,
-        answered: bool,
-    ) {
+    pub async fn finish_answered(self, outcome: std::result::Result<(), String>, answered: bool) {
         self.ticker.abort();
         let _ = self.ticker.await;
         if let Some(message) = self.driver.lock().await.take() {
@@ -2280,11 +2276,7 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
 }
 
 /// The agent turn of an admitted message: the supervisor's conversation or an omo turn.
-pub async fn run_admitted_turn(
-    config: &SlackTurnConfig,
-    pool: &SqlitePool,
-    admitted: Admitted,
-) {
+pub async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admitted) {
     // The owner's DM and the channels/threads the owner bound to the supervisor are the
     // supervisor's conversation once its engine is ready; every other message keeps the omo
     // app-server turn.

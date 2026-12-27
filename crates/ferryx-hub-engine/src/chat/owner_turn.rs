@@ -283,11 +283,7 @@ async fn record_question(
 
 /// What the core reads when `text` answers its question `question_id`; `None` when that is not a
 /// question of the core.
-pub async fn core_answer(
-    pool: &SqlitePool,
-    question_id: &str,
-    text: &str,
-) -> Option<String> {
+pub async fn core_answer(pool: &SqlitePool, question_id: &str, text: &str) -> Option<String> {
     let (draft, options): (String, String) = sqlx::query_as(
         "SELECT draft_json, options_json FROM supervisor_questions
          WHERE question_id = ? AND missing = ?",
@@ -321,11 +317,7 @@ pub async fn core_answer(
 
 /// Closes the core's open questions in `place` and the `answered` one: the owner's next message
 /// there reaches the same thread, whatever it says.
-pub async fn close_core_questions(
-    pool: &SqlitePool,
-    place: &Place<'_>,
-    answered: Option<&str>,
-) {
+pub async fn close_core_questions(pool: &SqlitePool, place: &Place<'_>, answered: Option<&str>) {
     if let Err(error) = sqlx::query(
         "UPDATE supervisor_questions SET status = 'answered', answered_at = ?
          WHERE missing = ? AND status = 'open'
@@ -812,12 +804,7 @@ impl<'a> OwnerMessage<'a> {
 
     /// What its channel authenticated about the message, what it adds to its turn, and the text
     /// its transcript stores.
-    pub fn placed(
-        self,
-        origin: TurnOrigin,
-        context: &'a dyn TurnContext,
-        heard: &'a str,
-    ) -> Self {
+    pub fn placed(self, origin: TurnOrigin, context: &'a dyn TurnContext, heard: &'a str) -> Self {
         Self {
             origin,
             context: Some(context),
@@ -1148,10 +1135,7 @@ pub async fn owner_principal(pool: &SqlitePool) -> Option<String> {
 }
 
 /// The binding of the chat at `address`, when there is one.
-pub async fn existing_binding(
-    pool: &SqlitePool,
-    address: &ChannelAddress,
-) -> Option<String> {
+pub async fn existing_binding(pool: &SqlitePool, address: &ChannelAddress) -> Option<String> {
     sqlx::query_scalar(
         "SELECT binding_id FROM supervisor_channel_bindings
          WHERE provider = ? AND channel_id = ? AND thread_id = '' AND owner_principal = ?

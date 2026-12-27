@@ -3506,7 +3506,9 @@ async fn filled_hub(version: i64) -> Fixture {
         .run(&pool)
         .await
         .unwrap();
-    ferryx_hub::lanes::kibitzer::ensure_schema(&pool).await.unwrap();
+    ferryx_hub::lanes::kibitzer::ensure_schema(&pool)
+        .await
+        .unwrap();
     let fixture = fixture_on(pool).await;
     let supervisor_id = &fixture.identity.supervisor_id;
     let binding_id = "11111111-1111-1111-1111-111111111111";

@@ -93,11 +93,7 @@ pub async fn within_grant(
 const UNPUSHED: &str = "unpushed ";
 
 /// [`lane_reasons`] that the lane's worker is allowed to fix ([`within_grant`]).
-pub async fn worktree_reasons(
-    pool: &SqlitePool,
-    key: &str,
-    cwd: &str,
-) -> Result<Vec<String>> {
+pub async fn worktree_reasons(pool: &SqlitePool, key: &str, cwd: &str) -> Result<Vec<String>> {
     let reasons = lane_reasons(pool, key, cwd).await?;
     within_grant(pool, key, reasons).await
 }

@@ -1,6 +1,7 @@
 use chrono::{TimeZone, Utc};
 use sqlx::SqlitePool;
 
+use async_trait::async_trait;
 use ferryx_hub::supervisor::fault::SupervisorFault;
 use ferryx_hub::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use ferryx_hub::supervisor::memory_import::{daily_tokens, OMO_MEMORY_CAUSE};
@@ -8,7 +9,6 @@ use ferryx_hub::supervisor::{
     ensure_identity,
     memory_import::{import_sessions_budgeted, ImportBounds, ImportSession, ImportTurn},
 };
-use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 

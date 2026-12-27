@@ -7,12 +7,12 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::http::HttpState;
 use crate::sync::{
     append_session_event, forget_memory, list_peer_cursors, list_session_events, merge_memories,
     merge_session_events, put_memory, query_memories, MemoryQuery, MemoryWriteInput,
     SessionEventInput, SyncedMemory, SyncedSessionEvent,
 };
-use crate::http::HttpState;
 
 pub fn router() -> Router<HttpState> {
     Router::new()

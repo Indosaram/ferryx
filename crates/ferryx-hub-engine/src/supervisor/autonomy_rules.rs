@@ -138,11 +138,7 @@ pub async fn set_rule(
 }
 
 /// Returns whether there was a rule to remove.
-pub async fn remove_rule(
-    pool: &SqlitePool,
-    project_id: &str,
-    action: Action,
-) -> Result<bool> {
+pub async fn remove_rule(pool: &SqlitePool, project_id: &str, action: Action) -> Result<bool> {
     let removed =
         sqlx::query("DELETE FROM supervisor_autonomy_rules WHERE project_id = ? AND action = ?")
             .bind(project_id)

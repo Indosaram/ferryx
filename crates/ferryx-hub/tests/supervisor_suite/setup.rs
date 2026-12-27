@@ -408,9 +408,12 @@ mod status {
             ),
             ("converting", "upgrade")
         );
-        ferryx_hub::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(10))
-            .await
-            .unwrap();
+        ferryx_hub::supervisor::cutover::convert_at_startup(
+            &pool,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
         let converted = setup_status(&pool, ready()).await.unwrap();
         assert_eq!(converted.next_action, NextAction::Adopt);
         assert_eq!(converted.projects, 1);
@@ -547,7 +550,10 @@ mod status {
             .unwrap();
         let status = setup_status(&pool, CoreReading::default()).await.unwrap();
         let fault = status.mhc_install.clone().expect("install fault");
-        assert_eq!(fault.code, ferryx_hub::supervisor::setup::MHC_INSTALL_FAILED);
+        assert_eq!(
+            fault.code,
+            ferryx_hub::supervisor::setup::MHC_INSTALL_FAILED
+        );
         assert!(fault.message.contains("bad signature"), "{}", fault.message);
         assert_eq!(status.fault, Some(fault));
         ferryx_hub::supervisor::setup::record_mhc_install(&pool, None)

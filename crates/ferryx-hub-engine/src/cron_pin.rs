@@ -587,7 +587,13 @@ fn instant_of(text: &Option<String>) -> Option<DateTime<Utc>> {
 /// can keep (`None` when the expression has none).
 fn next_from_now(expression: &str, payload: &str) -> Option<String> {
     let payload: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
-    crate::schedule::next_run_tz(expression, chrono::Utc::now(), crate::schedule::payload_timezone(&payload)).map(|next| next.to_rfc3339()).ok()
+    crate::schedule::next_run_tz(
+        expression,
+        chrono::Utc::now(),
+        crate::schedule::payload_timezone(&payload),
+    )
+    .map(|next| next.to_rfc3339())
+    .ok()
 }
 
 /// `defining`'s payload with this machine's scheduler keys (and repeat count) from `local`.

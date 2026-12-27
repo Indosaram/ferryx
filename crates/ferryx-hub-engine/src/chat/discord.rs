@@ -785,8 +785,9 @@ async fn answer_command(
             ))
         }
         "skill" | "skills" => {
-            let names =
-                crate::tool_exec::list_skills(crate::tool_exec::skills_root(&serde_json::json!({})));
+            let names = crate::tool_exec::list_skills(crate::tool_exec::skills_root(
+                &serde_json::json!({}),
+            ));
             let total = names.len();
             Ok(format!(
                 "📚 *Available OMO Skills* ({total} total):\n`{}`",

@@ -93,7 +93,7 @@ pub(super) async fn read_meta<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-pub(super) async fn write_meta<T: Serialize>(
+pub async fn write_meta<T: Serialize>(
     pool: &SqlitePool,
     key: &str,
     value: &T,

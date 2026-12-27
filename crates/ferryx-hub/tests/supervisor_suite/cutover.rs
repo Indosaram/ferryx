@@ -495,9 +495,11 @@ async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_ba
         .await
         .unwrap(),
     );
-    assert!(ferryx_hub::supervisor::supervisor_owns_lane(&pool, "ledger")
-        .await
-        .unwrap());
+    assert!(
+        ferryx_hub::supervisor::supervisor_owns_lane(&pool, "ledger")
+            .await
+            .unwrap()
+    );
     assert!(
         !ferryx_hub::supervisor::supervisor_owns_lane(&pool, "nightly")
             .await
@@ -698,9 +700,11 @@ async fn a_legacy_lane_is_adopted_with_its_parsed_done_checks() {
     .await
     .unwrap_err();
     assert_eq!(refused.code(), LEGACY_DONE_CHECK_INVALID);
-    assert!(!ferryx_hub::supervisor::supervisor_owns_lane(&pool, "empty")
-        .await
-        .unwrap());
+    assert!(
+        !ferryx_hub::supervisor::supervisor_owns_lane(&pool, "empty")
+            .await
+            .unwrap()
+    );
     adopt_work(
         &pool,
         &runtime,

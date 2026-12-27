@@ -316,7 +316,8 @@ async fn s05_a_breaker_trip_writes_no_chat_row_and_status_shows_it() {
         0,
         "no owner notice"
     );
-    let status = ferryx_hub::control::status_report(&pool, &ferryx_hub::control::LiveHub::default()).await;
+    let status =
+        ferryx_hub::control::status_report(&pool, &ferryx_hub::control::LiveHub::default()).await;
     let breakers = status["judgeBreakers"]
         .as_array()
         .cloned()
@@ -573,7 +574,10 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
         &pool,
         "nightly-report",
         "v1",
-        &format!("{}{goal_id}", ferryx_hub::schedule::STARTED_BY_VERIFIER_PREFIX),
+        &format!(
+            "{}{goal_id}",
+            ferryx_hub::schedule::STARTED_BY_VERIFIER_PREFIX
+        ),
     )
     .await;
 
@@ -628,7 +632,9 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
         ferryx_hub::schedule::STARTED_BY_SCHEDULED,
     )
     .await;
-    ferryx_hub::cron_remediate::follow_goals(&pool).await.unwrap();
+    ferryx_hub::cron_remediate::follow_goals(&pool)
+        .await
+        .unwrap();
     let goal = ferryx_hub::supervisor::goal_of(&pool, &goal_id)
         .await
         .unwrap()
@@ -965,7 +971,8 @@ mod slack {
                     let Resume::Slack(admitted) = due.resume.clone() else {
                         panic!("a Slack request");
                     };
-                    ferryx_hub::chat::slack_turn::run_admitted_turn(&config, &pool, *admitted).await;
+                    ferryx_hub::chat::slack_turn::run_admitted_turn(&config, &pool, *admitted)
+                        .await;
                     assert_eq!(open(&pool).await, [], "answered");
                 })
                 .await;
@@ -1032,11 +1039,12 @@ mod slack {
             status_ts: Some(ts.into()),
             text: "deploy it".into(),
         };
-        let never_acknowledged = || -> ferryx_hub::Result<ferryx_hub::chat::turn_outcome::TurnOutcome> {
-            Err(ferryx_hub::HubError::message(
-                ferryx_hub::chat::turn_outcome::TURN_START_ACK_TIMEOUT,
-            ))
-        };
+        let never_acknowledged =
+            || -> ferryx_hub::Result<ferryx_hub::chat::turn_outcome::TurnOutcome> {
+                Err(ferryx_hub::HubError::message(
+                    ferryx_hub::chat::turn_outcome::TURN_START_ACK_TIMEOUT,
+                ))
+            };
         assert!(matches!(
             notify_ack_failure(&pool, &turn("1.0"), &never_acknowledged()).await,
             Some(AckNotice::Queued(_))
@@ -1202,7 +1210,9 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         use std::sync::Arc;
 
         use ferryx_hub::chat::owner_turn::Engine;
-        use ferryx_hub::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
+        use ferryx_hub::chat::telegram::stub_tests::{
+            calls_of, private, serve_stub, OWNER_ID, TOKEN,
+        };
         use ferryx_hub::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;

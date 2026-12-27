@@ -249,10 +249,7 @@ pub fn current() -> Arc<dyn PairedLaneHost> {
 
 /// Runs `future` with `host` as [`current`], for tests that must not share a process-wide one.
 #[cfg(any(test, feature = "test-support"))]
-pub async fn scoped<F: std::future::Future>(
-    host: Arc<dyn PairedLaneHost>,
-    future: F,
-) -> F::Output {
+pub async fn scoped<F: std::future::Future>(host: Arc<dyn PairedLaneHost>, future: F) -> F::Output {
     SCOPED.scope(host, future).await
 }
 

@@ -64,10 +64,7 @@ impl<'a> VersionKey<'a> {
 /// The `updated_at` of a local write: now, or just after the version it replaces when that one
 /// carries a later stamp (another machine's clock ahead of this one), so a local edit always
 /// outranks the version it edits.
-pub fn local_write_stamp(
-    now: chrono::DateTime<chrono::Utc>,
-    replaced: Option<&str>,
-) -> String {
+pub fn local_write_stamp(now: chrono::DateTime<chrono::Utc>, replaced: Option<&str>) -> String {
     let replaced = replaced
         .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
         .map(|stamp| stamp.with_timezone(&chrono::Utc));

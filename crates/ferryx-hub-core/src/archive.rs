@@ -247,7 +247,10 @@ pub fn safe_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
 
-pub fn stream_private(entry: &mut dyn Read, path: &Path) -> std::result::Result<(), CheckpointError> {
+pub fn stream_private(
+    entry: &mut dyn Read,
+    path: &Path,
+) -> std::result::Result<(), CheckpointError> {
     let mut file = create_private(path)?;
     io::copy(entry, &mut file)?;
     file.sync_all()?;

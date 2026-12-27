@@ -879,7 +879,9 @@ async fn s9_a_paused_supervisor_does_nothing_for_a_day() {
     let start = at(1, 0);
     rig.tick(start).await.expect("a wake before the pause");
     assert_eq!(held(&rig.pool).await, ["[opportunity] PR 7 could merge"]);
-    ferryx_hub::control::set_paused(&rig.pool, true).await.unwrap();
+    ferryx_hub::control::set_paused(&rig.pool, true)
+        .await
+        .unwrap();
     let settings = windows_only();
     for minute in 1..=1440 {
         let now = start + TimeDelta::minutes(minute);
@@ -901,7 +903,9 @@ async fn s9_a_paused_supervisor_does_nothing_for_a_day() {
     );
     assert_eq!(held(&rig.pool).await, ["[opportunity] PR 7 could merge"]);
 
-    ferryx_hub::control::set_paused(&rig.pool, false).await.unwrap();
+    ferryx_hub::control::set_paused(&rig.pool, false)
+        .await
+        .unwrap();
     rig.fleet.set(vec![session("s1", "waiting", "main")]);
     assert!(rig.tick(start + TimeDelta::minutes(1441)).await.is_some());
 }

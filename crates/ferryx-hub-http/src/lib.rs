@@ -7,6 +7,9 @@ pub(crate) use ferryx_hub_agent::{
 };
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_checkpoint::{adoption, checkpoint, checkpoint_import};
+#[cfg(any(test, feature = "test-support"))]
+#[allow(unused_imports)]
+pub(crate) use ferryx_hub_core::test_dirs;
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_core::{
     account_routing, agent_control, archive, chat_stream, child_env, context, control_state,
@@ -15,28 +18,25 @@ pub(crate) use ferryx_hub_core::{
     supervisor_home, table_image, text_guard, tool_exec, tracker, vault_pass, webhooks, HubError,
     Result,
 };
-#[cfg(any(test, feature = "test-support"))]
-#[allow(unused_imports)]
-pub(crate) use ferryx_hub_core::test_dirs;
-#[allow(unused_imports)]
-pub(crate) use ferryx_hub_engine::{
-    autonomy, chat, chat_gate, commitments, config, control, cron, cron_exec, cron_pin, cron_presets,
-    cron_remediate, fleet, goals, inbox, inbox_cards, inbox_mail, inbox_prefilter, inbox_sources,
-    inbox_watch, judge, lane_pr_sync, lane_settle, lanes, ledger, mail_brief, mirror, outages,
-    outbound_rate, outbound_redact, owner_alert, owner_directives, paired_lane, report_adoption,
-    report_feedback, report_gate, report_mutation, report_rules, schedule, secretary, security, sessions,
-    spend_guard, supervisor, usage, voice_session, HubConfig,
-};
 #[cfg(feature = "hub-discord")]
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_engine::discord_voice;
 #[allow(unused_imports)]
-pub(crate) use ferryx_hub_sync::sync;
+pub(crate) use ferryx_hub_engine::{
+    autonomy, chat, chat_gate, commitments, config, control, cron, cron_exec, cron_pin,
+    cron_presets, cron_remediate, fleet, goals, inbox, inbox_cards, inbox_mail, inbox_prefilter,
+    inbox_sources, inbox_watch, judge, lane_pr_sync, lane_settle, lanes, ledger, mail_brief,
+    mirror, outages, outbound_rate, outbound_redact, owner_alert, owner_directives, paired_lane,
+    report_adoption, report_feedback, report_gate, report_mutation, report_rules, schedule,
+    secretary, security, sessions, spend_guard, supervisor, usage, voice_session, HubConfig,
+};
 #[allow(unused_imports)]
-pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
+pub(crate) use ferryx_hub_sync::sync;
 #[cfg(feature = "hub-voice")]
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_voice::{codex_speech, realtime_speech};
+#[allow(unused_imports)]
+pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
 
 pub mod agent_api;
 pub mod dashboard_api;

@@ -17,9 +17,9 @@
 mod breaker;
 pub use breaker::{daily_cap, daily_tokens, DailyTokens, DailyTokensTime};
 
-use std::collections::HashSet;
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::collections::HashSet;
 
 use super::memory::{queue_owner_text, split_task_only};
 use super::{identity_of, ChannelProvider, SupervisorError};
@@ -133,8 +133,6 @@ pub async fn hub_driven_session_ids(pool: &SqlitePool) -> Result<HashSet<String>
     .await?;
     Ok(ids.into_iter().collect())
 }
-
-
 
 /// The learnable owner text of one user turn, or `None` when it must not teach: empty, a
 /// tagged wrapper (`<...`), hub or harness text (`[ferryx ...` or any of [`HUB_MARKERS`]), or

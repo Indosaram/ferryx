@@ -1740,7 +1740,10 @@ struct CauseJudge(Mutex<Vec<Option<ferryx_hub::usage::CallCause>>>);
 #[async_trait]
 impl WakeJudge for CauseJudge {
     async fn score(&self, _state: &str) -> Result<f64, String> {
-        self.0.lock().unwrap().push(ferryx_hub::usage::current_cause());
+        self.0
+            .lock()
+            .unwrap()
+            .push(ferryx_hub::usage::current_cause());
         Ok(0.9)
     }
 }

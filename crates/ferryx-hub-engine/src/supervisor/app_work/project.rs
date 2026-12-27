@@ -289,10 +289,7 @@ pub async fn open_project_question(
 /// Why a request on a project the hub inferred must be confirmed first: it is destructive or
 /// reaches third parties (todo 24's class, [`crate::security::destructive_or_external`]), or it
 /// declares a publish, spend or destructive operation. `None` lets it go ahead.
-pub fn inferred_needs_confirmation(
-    owner_text: &str,
-    work: &SubmitWork,
-) -> Option<&'static str> {
+pub fn inferred_needs_confirmation(owner_text: &str, work: &SubmitWork) -> Option<&'static str> {
     let declared = work
         .operations
         .iter()

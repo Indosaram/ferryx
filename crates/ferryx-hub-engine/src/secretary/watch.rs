@@ -568,299 +568,307 @@ pub mod tests {
         use super::*;
 
         fn now() -> DateTime<Utc> {
-        crate::secretary::tools::unstamp("2026-12-10T00:00:00Z").unwrap()
-    }
+            crate::secretary::tools::unstamp("2026-12-10T00:00:00Z").unwrap()
+        }
 
-    async fn look(condition: &WatchCondition, state: Option<&str>, probe: &FakeProbe) -> Verdict {
-        let pool = crate::storage::memory().await.unwrap();
-        evaluate(condition, state, now(), now(), probe, &pool, None).await
-    }
+        async fn look(
+            condition: &WatchCondition,
+            state: Option<&str>,
+            probe: &FakeProbe,
+        ) -> Verdict {
+            let pool = crate::storage::memory().await.unwrap();
+            evaluate(condition, state, now(), now(), probe, &pool, None).await
+        }
 
-    fn pr(state: &str, ci: CiState) -> Option<Result<PrSnapshot, String>> {
-        Some(Ok(PrSnapshot {
-            state: state.into(),
-            ci,
-            title: "Fix it".into(),
-        }))
-    }
+        fn pr(state: &str, ci: CiState) -> Option<Result<PrSnapshot, String>> {
+            Some(Ok(PrSnapshot {
+                state: state.into(),
+                ci,
+                title: "Fix it".into(),
+            }))
+        }
 
-    #[test]
-    fn ci_rollups_are_read_as_one_state() {
-        use serde_json::json;
-        assert_eq!(ci_of(&json!([])), CiState::None);
-        assert_eq!(
-            ci_of(&json!([{"status": "COMPLETED", "conclusion": "SUCCESS"}, {"state": "SUCCESS"}])),
-            CiState::Passed
-        );
-        assert_eq!(
-            ci_of(&json!([{"status": "IN_PROGRESS", "conclusion": ""}])),
-            CiState::Pending
-        );
-        assert_eq!(
-            ci_of(&json!([{"status": "COMPLETED", "conclusion": "FAILURE"}, {"status": "QUEUED"}])),
-            CiState::Failed
-        );
-        assert_eq!(ci_of(&json!([{"state": "PENDING"}])), CiState::Pending);
-    }
+        #[test]
+        fn ci_rollups_are_read_as_one_state() {
+            use serde_json::json;
+            assert_eq!(ci_of(&json!([])), CiState::None);
+            assert_eq!(
+                ci_of(
+                    &json!([{"status": "COMPLETED", "conclusion": "SUCCESS"}, {"state": "SUCCESS"}])
+                ),
+                CiState::Passed
+            );
+            assert_eq!(
+                ci_of(&json!([{"status": "IN_PROGRESS", "conclusion": ""}])),
+                CiState::Pending
+            );
+            assert_eq!(
+                ci_of(
+                    &json!([{"status": "COMPLETED", "conclusion": "FAILURE"}, {"status": "QUEUED"}])
+                ),
+                CiState::Failed
+            );
+            assert_eq!(ci_of(&json!([{"state": "PENDING"}])), CiState::Pending);
+        }
 
-    #[tokio::test]
-    async fn a_pr_watch_fires_on_its_state() {
-        let probe = FakeProbe::default();
-        let merged = WatchCondition::Pr {
-            repo: "a/b".into(),
-            number: 7,
-            until: PrUntil::Merged,
-        };
-        *probe.pr.lock().unwrap() = pr("OPEN", CiState::Passed);
-        assert_eq!(
-            look(&merged, None, &probe).await,
-            Verdict::Wait { new_state: None }
-        );
-        *probe.pr.lock().unwrap() = pr("MERGED", CiState::Passed);
-        assert!(matches!(
-            look(&merged, None, &probe).await,
-            Verdict::Fire { .. }
-        ));
-        let finished = WatchCondition::Pr {
-            repo: "a/b".into(),
-            number: 7,
-            until: PrUntil::CiFinished,
-        };
-        *probe.pr.lock().unwrap() = pr("OPEN", CiState::Pending);
-        assert!(matches!(
-            look(&finished, None, &probe).await,
-            Verdict::Wait { .. }
-        ));
-        *probe.pr.lock().unwrap() = pr("OPEN", CiState::Failed);
-        assert!(matches!(
-            look(&finished, None, &probe).await,
-            Verdict::Fire { .. }
-        ));
-        *probe.pr.lock().unwrap() = Some(Err("gh: not logged in".into()));
-        assert_eq!(
-            look(&finished, None, &probe).await,
-            Verdict::Error("gh: not logged in".into())
-        );
-    }
+        #[tokio::test]
+        async fn a_pr_watch_fires_on_its_state() {
+            let probe = FakeProbe::default();
+            let merged = WatchCondition::Pr {
+                repo: "a/b".into(),
+                number: 7,
+                until: PrUntil::Merged,
+            };
+            *probe.pr.lock().unwrap() = pr("OPEN", CiState::Passed);
+            assert_eq!(
+                look(&merged, None, &probe).await,
+                Verdict::Wait { new_state: None }
+            );
+            *probe.pr.lock().unwrap() = pr("MERGED", CiState::Passed);
+            assert!(matches!(
+                look(&merged, None, &probe).await,
+                Verdict::Fire { .. }
+            ));
+            let finished = WatchCondition::Pr {
+                repo: "a/b".into(),
+                number: 7,
+                until: PrUntil::CiFinished,
+            };
+            *probe.pr.lock().unwrap() = pr("OPEN", CiState::Pending);
+            assert!(matches!(
+                look(&finished, None, &probe).await,
+                Verdict::Wait { .. }
+            ));
+            *probe.pr.lock().unwrap() = pr("OPEN", CiState::Failed);
+            assert!(matches!(
+                look(&finished, None, &probe).await,
+                Verdict::Fire { .. }
+            ));
+            *probe.pr.lock().unwrap() = Some(Err("gh: not logged in".into()));
+            assert_eq!(
+                look(&finished, None, &probe).await,
+                Verdict::Error("gh: not logged in".into())
+            );
+        }
 
-    /// A token without the checks permission still sees the merge; a watch on the checks
-    /// themselves reports that it cannot read them.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_token_that_cannot_read_checks_still_sees_the_merge() {
-        let gh = r#"case "$*" in *statusCheckRollup*)
+        /// A token without the checks permission still sees the merge; a watch on the checks
+        /// themselves reports that it cannot read them.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_token_that_cannot_read_checks_still_sees_the_merge() {
+            let gh = r#"case "$*" in *statusCheckRollup*)
             echo 'GraphQL: Resource not accessible by personal access token' >&2; exit 1;;
         esac
         echo '{"state":"MERGED","title":"Fix it"}'"#;
-        let seen = read_pull_request(&["sh", "-c", gh, "gh"], "a/b", 7).await;
-        assert_eq!(
-            seen,
-            Ok(PrSnapshot {
-                state: "MERGED".into(),
-                ci: CiState::Unreadable,
-                title: "Fix it".into(),
-            })
-        );
-        let probe = FakeProbe::default();
-        *probe.pr.lock().unwrap() = Some(seen);
-        let watch = |until| WatchCondition::Pr {
-            repo: "a/b".into(),
-            number: 7,
-            until,
-        };
-        assert!(matches!(
-            look(&watch(PrUntil::Merged), None, &probe).await,
-            Verdict::Fire { .. }
-        ));
-        assert!(matches!(
-            look(&watch(PrUntil::CiFinished), None, &probe).await,
-            Verdict::Error(_)
-        ));
-    }
+            let seen = read_pull_request(&["sh", "-c", gh, "gh"], "a/b", 7).await;
+            assert_eq!(
+                seen,
+                Ok(PrSnapshot {
+                    state: "MERGED".into(),
+                    ci: CiState::Unreadable,
+                    title: "Fix it".into(),
+                })
+            );
+            let probe = FakeProbe::default();
+            *probe.pr.lock().unwrap() = Some(seen);
+            let watch = |until| WatchCondition::Pr {
+                repo: "a/b".into(),
+                number: 7,
+                until,
+            };
+            assert!(matches!(
+                look(&watch(PrUntil::Merged), None, &probe).await,
+                Verdict::Fire { .. }
+            ));
+            assert!(matches!(
+                look(&watch(PrUntil::CiFinished), None, &probe).await,
+                Verdict::Error(_)
+            ));
+        }
 
-    #[tokio::test]
-    async fn a_url_watch_needs_every_given_condition() {
-        let probe = FakeProbe::default();
-        let both = WatchCondition::Url {
-            url: "https://example.com/".into(),
-            status: Some(200),
-            body_contains: Some("ready".into()),
-        };
-        *probe.url.lock().unwrap() = Some(Ok((200, "starting".into())));
-        assert!(matches!(
-            look(&both, None, &probe).await,
-            Verdict::Wait { .. }
-        ));
-        *probe.url.lock().unwrap() = Some(Ok((503, "ready".into())));
-        assert!(matches!(
-            look(&both, None, &probe).await,
-            Verdict::Wait { .. }
-        ));
-        *probe.url.lock().unwrap() = Some(Ok((200, "all ready".into())));
-        assert!(matches!(
-            look(&both, None, &probe).await,
-            Verdict::Fire { .. }
-        ));
-    }
+        #[tokio::test]
+        async fn a_url_watch_needs_every_given_condition() {
+            let probe = FakeProbe::default();
+            let both = WatchCondition::Url {
+                url: "https://example.com/".into(),
+                status: Some(200),
+                body_contains: Some("ready".into()),
+            };
+            *probe.url.lock().unwrap() = Some(Ok((200, "starting".into())));
+            assert!(matches!(
+                look(&both, None, &probe).await,
+                Verdict::Wait { .. }
+            ));
+            *probe.url.lock().unwrap() = Some(Ok((503, "ready".into())));
+            assert!(matches!(
+                look(&both, None, &probe).await,
+                Verdict::Wait { .. }
+            ));
+            *probe.url.lock().unwrap() = Some(Ok((200, "all ready".into())));
+            assert!(matches!(
+                look(&both, None, &probe).await,
+                Verdict::Fire { .. }
+            ));
+        }
 
-    #[tokio::test]
-    async fn a_file_watch_takes_a_baseline_then_fires_on_change() {
-        let probe = FakeProbe::default();
-        let file = WatchCondition::File {
-            path: "/tmp/report.csv".into(),
-        };
-        let first = FileStamp {
-            len: 10,
-            modified_ms: 1,
-        };
-        *probe.file.lock().unwrap() = Some(Ok(Some(first)));
-        let Verdict::Wait {
-            new_state: Some(baseline),
-        } = look(&file, None, &probe).await
-        else {
-            panic!("the first look is a baseline");
-        };
-        assert!(matches!(
-            look(&file, Some(&baseline), &probe).await,
-            Verdict::Wait { .. }
-        ));
-        *probe.file.lock().unwrap() = Some(Ok(Some(FileStamp {
-            len: 12,
-            modified_ms: 2,
-        })));
-        assert!(matches!(
-            look(&file, Some(&baseline), &probe).await,
-            Verdict::Fire { .. }
-        ));
-        *probe.file.lock().unwrap() = Some(Ok(None));
-        let Verdict::Fire { message, .. } = look(&file, Some(&baseline), &probe).await else {
-            panic!("a removed file fires");
-        };
-        assert!(message.contains("/tmp/report.csv"));
-    }
+        #[tokio::test]
+        async fn a_file_watch_takes_a_baseline_then_fires_on_change() {
+            let probe = FakeProbe::default();
+            let file = WatchCondition::File {
+                path: "/tmp/report.csv".into(),
+            };
+            let first = FileStamp {
+                len: 10,
+                modified_ms: 1,
+            };
+            *probe.file.lock().unwrap() = Some(Ok(Some(first)));
+            let Verdict::Wait {
+                new_state: Some(baseline),
+            } = look(&file, None, &probe).await
+            else {
+                panic!("the first look is a baseline");
+            };
+            assert!(matches!(
+                look(&file, Some(&baseline), &probe).await,
+                Verdict::Wait { .. }
+            ));
+            *probe.file.lock().unwrap() = Some(Ok(Some(FileStamp {
+                len: 12,
+                modified_ms: 2,
+            })));
+            assert!(matches!(
+                look(&file, Some(&baseline), &probe).await,
+                Verdict::Fire { .. }
+            ));
+            *probe.file.lock().unwrap() = Some(Ok(None));
+            let Verdict::Fire { message, .. } = look(&file, Some(&baseline), &probe).await else {
+                panic!("a removed file fires");
+            };
+            assert!(message.contains("/tmp/report.csv"));
+        }
 
-    #[tokio::test]
-    async fn a_command_watch_fires_on_its_exit_code() {
-        let probe = FakeProbe::default();
-        let command = WatchCondition::Command {
-            argv: vec!["test".into(), "-f".into(), "/tmp/done".into()],
-            exit_code: 0,
-            cwd: None,
-        };
-        *probe.command.lock().unwrap() = Some(Ok(1));
-        assert!(matches!(
-            look(&command, None, &probe).await,
-            Verdict::Wait { .. }
-        ));
-        *probe.command.lock().unwrap() = Some(Ok(0));
-        assert!(matches!(
-            look(&command, None, &probe).await,
-            Verdict::Fire { .. }
-        ));
-        assert_eq!(
-            probe.calls.lock().unwrap().last().unwrap(),
-            "command test -f /tmp/done"
-        );
-    }
+        #[tokio::test]
+        async fn a_command_watch_fires_on_its_exit_code() {
+            let probe = FakeProbe::default();
+            let command = WatchCondition::Command {
+                argv: vec!["test".into(), "-f".into(), "/tmp/done".into()],
+                exit_code: 0,
+                cwd: None,
+            };
+            *probe.command.lock().unwrap() = Some(Ok(1));
+            assert!(matches!(
+                look(&command, None, &probe).await,
+                Verdict::Wait { .. }
+            ));
+            *probe.command.lock().unwrap() = Some(Ok(0));
+            assert!(matches!(
+                look(&command, None, &probe).await,
+                Verdict::Fire { .. }
+            ));
+            assert_eq!(
+                probe.calls.lock().unwrap().last().unwrap(),
+                "command test -f /tmp/done"
+            );
+        }
 
-    #[tokio::test]
-    async fn a_mail_watch_fires_only_for_mail_after_it_was_set() {
-        let pool = crate::storage::memory().await.unwrap();
-        let probe = FakeProbe::default();
-        let insert = |id: &'static str, author: &'static str, collected: &'static str| {
-            let pool = pool.clone();
-            async move {
-                sqlx::query(
-                    "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet,
+        #[tokio::test]
+        async fn a_mail_watch_fires_only_for_mail_after_it_was_set() {
+            let pool = crate::storage::memory().await.unwrap();
+            let probe = FakeProbe::default();
+            let insert = |id: &'static str, author: &'static str, collected: &'static str| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query(
+                        "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet,
                             received_at, raw_hash, collected_at)
                      VALUES(?, 'mail', ?, ?, 'Quarterly numbers', 's', ?, 'h', ?)",
-                )
-                .bind(id)
-                .bind(id)
-                .bind(author)
-                .bind(collected)
-                .bind(collected)
-                .execute(&pool)
-                .await
-                .unwrap();
-            }
-        };
-        insert(
-            "old",
-            "Boss <boss@example.com>",
-            "2026-12-09T00:00:00+00:00",
-        )
-        .await;
-        let mail = WatchCondition::Mail {
-            from: "BOSS@example.com".into(),
-        };
-        let verdict = evaluate(&mail, None, now(), now(), &probe, &pool, None).await;
-        assert_eq!(verdict, Verdict::Wait { new_state: None });
-        insert(
-            "new",
-            "Boss <boss@example.com>",
-            "2026-12-10T01:00:00+00:00",
-        )
-        .await;
-        let verdict = evaluate(&mail, None, now(), now(), &probe, &pool, None).await;
-        let Verdict::Fire { message, .. } = verdict else {
-            panic!("new mail from the sender fires");
-        };
-        assert!(message.contains("Quarterly numbers"), "{message}");
-    }
+                    )
+                    .bind(id)
+                    .bind(id)
+                    .bind(author)
+                    .bind(collected)
+                    .bind(collected)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+            };
+            insert(
+                "old",
+                "Boss <boss@example.com>",
+                "2026-12-09T00:00:00+00:00",
+            )
+            .await;
+            let mail = WatchCondition::Mail {
+                from: "BOSS@example.com".into(),
+            };
+            let verdict = evaluate(&mail, None, now(), now(), &probe, &pool, None).await;
+            assert_eq!(verdict, Verdict::Wait { new_state: None });
+            insert(
+                "new",
+                "Boss <boss@example.com>",
+                "2026-12-10T01:00:00+00:00",
+            )
+            .await;
+            let verdict = evaluate(&mail, None, now(), now(), &probe, &pool, None).await;
+            let Verdict::Fire { message, .. } = verdict else {
+                panic!("new mail from the sender fires");
+            };
+            assert!(message.contains("Quarterly numbers"), "{message}");
+        }
 
-    #[tokio::test]
-    async fn a_calendar_watch_without_a_calendar_is_an_error() {
-        let probe = FakeProbe::default();
-        let calendar = WatchCondition::Calendar {
-            within_minutes: 15,
-            title_contains: None,
-        };
-        assert!(matches!(
-            look(&calendar, None, &probe).await,
-            Verdict::Error(_)
-        ));
-    }
+        #[tokio::test]
+        async fn a_calendar_watch_without_a_calendar_is_an_error() {
+            let probe = FakeProbe::default();
+            let calendar = WatchCondition::Calendar {
+                within_minutes: 15,
+                title_contains: None,
+            };
+            assert!(matches!(
+                look(&calendar, None, &probe).await,
+                Verdict::Error(_)
+            ));
+        }
 
-    #[tokio::test]
-    async fn a_calendar_watch_announces_each_upcoming_event_once() {
-        let pool = crate::storage::memory().await.unwrap();
-        let probe = FakeProbe::default();
-        let registry = crate::secretary::tests_support::ics_registry(
+        #[tokio::test]
+        async fn a_calendar_watch_announces_each_upcoming_event_once() {
+            let pool = crate::storage::memory().await.unwrap();
+            let probe = FakeProbe::default();
+            let registry = crate::secretary::tests_support::ics_registry(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:standup\r\nSUMMARY:Standup\r\nDTSTART:20261210T001000Z\r\nDTEND:20261210T003000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:lunch\r\nSUMMARY:Lunch\r\nDTSTART:20261210T030000Z\r\nDTEND:20261210T040000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        let calendar = WatchCondition::Calendar {
-            within_minutes: 15,
-            title_contains: None,
-        };
-        let verdict = evaluate(
-            &calendar,
-            None,
-            now(),
-            now(),
-            &probe,
-            &pool,
-            Some(&registry.0),
-        )
-        .await;
-        let Verdict::Fire { message, new_state } = verdict else {
-            panic!("the standup starts within 15 minutes");
-        };
-        assert!(
-            message.contains("Standup") && !message.contains("Lunch"),
-            "{message}"
-        );
-        let again = evaluate(
-            &calendar,
-            new_state.as_deref(),
-            now(),
-            now(),
-            &probe,
-            &pool,
-            Some(&registry.0),
-        )
-        .await;
-        assert!(matches!(again, Verdict::Wait { .. }), "{again:?}");
-    }
+            let calendar = WatchCondition::Calendar {
+                within_minutes: 15,
+                title_contains: None,
+            };
+            let verdict = evaluate(
+                &calendar,
+                None,
+                now(),
+                now(),
+                &probe,
+                &pool,
+                Some(&registry.0),
+            )
+            .await;
+            let Verdict::Fire { message, new_state } = verdict else {
+                panic!("the standup starts within 15 minutes");
+            };
+            assert!(
+                message.contains("Standup") && !message.contains("Lunch"),
+                "{message}"
+            );
+            let again = evaluate(
+                &calendar,
+                new_state.as_deref(),
+                now(),
+                now(),
+                &probe,
+                &pool,
+                Some(&registry.0),
+            )
+            .await;
+            assert!(matches!(again, Verdict::Wait { .. }), "{again:?}");
+        }
     }
 }

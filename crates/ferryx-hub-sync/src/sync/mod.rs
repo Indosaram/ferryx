@@ -50,12 +50,12 @@ pub use exchange::{
     MemorySyncPeer, PreparedExchange, EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
 };
 
+/// Wire code of a memory write over [`MEMORY_CONTENT_MAX_BYTES`].
+pub use crate::text_guard::MEMORY_TOO_LARGE;
 /// Most bytes one memory's text (content, project binding and thread id together) may hold.
 /// Even fully JSON-escaped (6 bytes a byte) such a row stays well under
 /// [`EXCHANGE_PAGE_BYTES`], so every memory a machine can write fits one exchange page.
 pub use ferryx_hub_proto::sync::MEMORY_CONTENT_MAX_BYTES;
-/// Wire code of a memory write over [`MEMORY_CONTENT_MAX_BYTES`].
-pub use crate::text_guard::MEMORY_TOO_LARGE;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
