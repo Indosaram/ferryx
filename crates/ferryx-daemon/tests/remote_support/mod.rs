@@ -9,7 +9,7 @@ pub mod hermetic_home;
 #[path = "../../../../src-tauri/tests/support/machine_input_fixture.rs"]
 pub mod machine_input_fixture;
 
-#[path = "../../../../src-tauri/src/paired_host/test_e2e_relay.rs"]
+#[path = "../support/test_e2e_relay.rs"]
 pub mod test_e2e_relay;
 // `test_e2e_relay` reaches its `paired_host` siblings through `super::`.
 use ferryx_paired_host_runtime::{inventory, secure_http, service};

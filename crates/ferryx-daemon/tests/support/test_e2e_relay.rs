@@ -1,6 +1,5 @@
-//! Re-exports the in-process Noise IK E2E mock relay from `ferryx-paired-host-runtime`
-//! alongside the `src-tauri`-only helpers that pair against a live `RelayClient` and
-//! `RemoteGatewayState`.
+//! The in-process Noise IK mock relay of `ferryx-paired-host-runtime`, and helpers that pair against
+//! a live `RelayClient` and `RemoteGatewayState`.
 
 use std::time::Duration;
 

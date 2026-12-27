@@ -526,7 +526,6 @@ fn not_ready_report(session_id: &str, request_id: &str, message: Option<&str>) -
 /// An owner hold revoked the supervisor request after its claim: the daemon's delivery
 /// path (the fence `DaemonBridge::deliver` passes) types nothing and the hub reads it as a
 /// refusal, never an uncertain send.
-#[cfg(feature = "hub")]
 #[tokio::test(start_paused = true)]
 async fn a_revoked_supervisor_request_types_nothing() {
     let session_id = "deliver-revoked";
@@ -564,7 +563,6 @@ async fn a_revoked_supervisor_request_types_nothing() {
 
 /// The fence refuses only before the first byte: once it passed, the ask before Enter
 /// passes too, even if a revoke landed in between.
-#[cfg(feature = "hub")]
 #[test]
 fn the_supervisor_fence_refuses_only_before_the_first_byte() {
     let request_id = "sv-goal-one-shot-r1-d1";

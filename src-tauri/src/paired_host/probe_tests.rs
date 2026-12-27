@@ -50,7 +50,7 @@ struct Fixture {
     /// Capabilities requests the relay answered.
     hits: Arc<AtomicUsize>,
     events: tokio::sync::mpsc::UnboundedReceiver<HostReachability>,
-    relay: super::test_e2e_relay::MockE2eRelay,
+    relay: ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay,
 }
 
 /// A loopback relay whose Capabilities answer is the next entry of `script`, else `mode`.
@@ -89,7 +89,7 @@ async fn fixture() -> Fixture {
             }
         }),
     );
-    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let relay = ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = relay.pair(&service).await;
     // Subscribed after pair: every event below comes from the code under test.

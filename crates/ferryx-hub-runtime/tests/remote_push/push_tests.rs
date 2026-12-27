@@ -1006,7 +1006,6 @@ async fn push_test_reports_a_missing_apple_key_instead_of_success() {
     server.abort();
 }
 
-#[cfg(feature = "hub")]
 #[tokio::test]
 async fn a_settled_phone_goal_sends_one_report_push_unless_the_panel_is_shown() {
     use ferryx_hub::supervisor::goal_report::ReportNotice;
@@ -1304,7 +1303,6 @@ fn desktop_presence_multiplexed_window_a_blur_does_not_clear_window_b_focus() {
     assert!(!state.desktop_window_focus_suppresses_push());
 }
 
-#[cfg(feature = "hub")]
 #[tokio::test]
 async fn capture_guard_suppresses_decision_attention_and_goal_report_paths() {
     use crate::notification::capture_guard::CaptureGuard;
@@ -1667,7 +1665,6 @@ async fn bare_session_id_acknowledge_cancels_held_decision_gate_entry() {
     assert_eq!(mock.flush_and_receive(&state).await.len(), 1);
 }
 
-#[cfg(feature = "hub")]
 #[tokio::test]
 async fn delivered_structural_keys_stay_bounded_at_capacity() {
     use ferryx_hub::supervisor::goal_report::ReportNotice;
@@ -1910,7 +1907,6 @@ async fn batched_decision_flushes_do_not_collide_across_repeated_batches() {
     );
 }
 
-#[cfg(feature = "hub")]
 #[tokio::test]
 async fn repeated_goal_report_transitions_do_not_collide_and_respect_needs_input_and_desktop_privacy(
 ) {
@@ -2413,7 +2409,6 @@ async fn mirror_device_blocked_from_goal_report_and_chat_reply_while_machine_rec
         "only Machine device may receive ChatReply push"
     );
 
-    #[cfg(feature = "hub")]
     {
         use ferryx_hub::supervisor::goal_report::ReportNotice;
         let notice = ReportNotice {

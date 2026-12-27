@@ -108,7 +108,7 @@ pub(crate) mod supervisor_takeover {
 // `test_e2e_relay` reaches its `paired_host` siblings through `super::`.
 use ferryx_paired_host_runtime::{inventory, secure_http, service};
 
-#[path = "../../../../src-tauri/src/paired_host/test_e2e_relay.rs"]
+#[path = "../support/test_e2e_relay.rs"]
 pub(crate) mod test_e2e_relay;
 
 pub(crate) mod paired_host {

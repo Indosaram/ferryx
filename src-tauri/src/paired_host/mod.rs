@@ -10,9 +10,6 @@ pub use ferryx_paired_host_runtime::{
 };
 
 #[cfg(test)]
-pub(crate) mod test_e2e_relay;
-
-#[cfg(test)]
 mod probe_tests;
 
 #[cfg(test)]
