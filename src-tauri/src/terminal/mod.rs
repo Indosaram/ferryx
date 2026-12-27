@@ -33,6 +33,3 @@ pub use suspension::{
     classify_stop_source, resume_owned, stop_for_owned_suspension, ActuationReceipt, StopGuarantee,
     SuspensionError, SuspensionSource, SuspensionTarget,
 };
-
-#[cfg(test)]
-mod screen_mirror_grid_tests;

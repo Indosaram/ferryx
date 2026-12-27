@@ -14,7 +14,3 @@ use {
     std::sync::Arc,
     tokio::sync::broadcast::error::RecvError,
 };
-
-#[cfg(test)]
-#[path = "chat_events_tests.rs"]
-mod tests;

@@ -18,7 +18,3 @@ use {
     serde_json::Value,
     std::sync::Arc,
 };
-
-#[cfg(test)]
-#[path = "chat_dispatch_tests.rs"]
-mod tests;

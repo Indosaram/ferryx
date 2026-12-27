@@ -15,7 +15,3 @@ use {
     std::sync::atomic::{AtomicUsize, Ordering},
     std::sync::Arc,
 };
-
-#[cfg(test)]
-#[path = "supervisor_checkpoint_tests.rs"]
-mod tests;

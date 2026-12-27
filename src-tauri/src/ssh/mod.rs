@@ -54,12 +54,5 @@ pub use ferryx_ssh::worktree;
 
 pub use ferryx_ssh::{SshAuthMethod, SshHost, SshHostSource};
 
-#[cfg(test)]
-mod daemon_route_tests;
 #[cfg(all(test, feature = "desktop"))]
 mod password_cli_tests;
-#[cfg(all(test, feature = "desktop"))]
-mod projects_tests;
-#[cfg(test)]
-#[path = "tunnel_refusals_tests.rs"]
-mod tunnel_refusals;

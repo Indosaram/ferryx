@@ -30,7 +30,7 @@ fn in_child_with(name: &str, vars: &[(&str, &str)]) -> bool {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args([
-            &format!("hub_runtime::tests::chat_wiring::{name}"),
+            &format!("{}::{name}", module_path!()),
             "--exact",
             "--nocapture",
         ])

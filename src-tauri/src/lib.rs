@@ -49,8 +49,6 @@ pub mod power;
 #[cfg(feature = "remote-desktop")]
 pub mod rd_host;
 pub mod remote;
-#[cfg(test)]
-mod rollout_tests;
 pub use ferryx_foundation::scoped_contracts;
 pub mod session;
 #[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
