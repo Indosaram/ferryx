@@ -1,0 +1,48 @@
+[package]
+name = "ferryx-hub-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Core storage, migrations, error, environment, holder lease, and shared primitives for Ferryx hub"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+hub-slack = ["dep:reqwest"]
+hub-discord = ["dep:reqwest"]
+hub-voice = ["dep:reqwest"]
+hub-telegram = ["dep:reqwest"]
+hub-mcp-client = ["dep:reqwest"]
+test-env-isolation = []
+test-support = []
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json", "ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+chrono-tz = "0.10"
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+hmac = "=0.12.1"
+libc = "0.2"
+plist = "1.10"
+regex = "1"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
+resvg = "0.48.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate", "macros"] }
+tar = { version = "0.4", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+url = "2.5.8"
+usvg = "0.48.1"
+uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
+tower = { version = "0.5", features = ["util"] }

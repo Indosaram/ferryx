@@ -15,6 +15,13 @@ crates/ferryx-remote-core/Cargo.toml
 crates/ferryx-native-terminal/Cargo.toml
 crates/ferryx-notify/Cargo.toml
 crates/ferryx-hub-proto/Cargo.toml
+crates/ferryx-hub-core/Cargo.toml
+crates/ferryx-hub-voice/Cargo.toml
+crates/ferryx-hub-sync/Cargo.toml
+crates/ferryx-hub-engine/Cargo.toml
+crates/ferryx-hub-checkpoint/Cargo.toml
+crates/ferryx-hub-agent/Cargo.toml
+crates/ferryx-hub-http/Cargo.toml
 crates/ferryx-mail-proto/Cargo.toml
 crates/ferryx-account/Cargo.toml
 crates/ferryx-relay/Cargo.toml

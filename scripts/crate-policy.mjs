@@ -19,6 +19,13 @@ export const FORBIDDEN = [
   ["crates/ferryx-relay", ["ferryx", "tauri", "ferryx-daemon-client", "ferryx-terminal", "ferryx-native-vt"], "the relay server never pulls the app, UI, daemon client, or terminal stack"],
   ["crates/ferryx-cli", [...WINDOW, "ferryx-account", "ferryx-relay", "ferryx-native-terminal", "ferryx-browser-desktop"], "the CLI crate stays headless and free of GUI or server crates"],
   ["src-tauri", ["ferryx-account", "ferryx-relay"], "production src-tauri shares contracts via ferryx-remote-core; server crates are dev-dependencies only"],
+  ["crates/ferryx-hub-core", ["ferryx-hub-voice", "ferryx-hub-sync", "ferryx-hub-engine", "ferryx-hub-checkpoint", "ferryx-hub-agent", "ferryx-hub-http", "ferryx-hub"], "ferryx-hub-core is the hub foundation layer"],
+  ["crates/ferryx-hub-voice", ["ferryx-hub-sync", "ferryx-hub-engine", "ferryx-hub-checkpoint", "ferryx-hub-agent", "ferryx-hub-http", "ferryx-hub"], "ferryx-hub-voice sits below engine, sync, checkpoint, agent, and http"],
+  ["crates/ferryx-hub-sync", ["ferryx-hub-voice", "ferryx-hub-engine", "ferryx-hub-checkpoint", "ferryx-hub-agent", "ferryx-hub-http", "ferryx-hub"], "ferryx-hub-sync sits below engine, voice, checkpoint, agent, and http"],
+  ["crates/ferryx-hub-engine", ["ferryx-hub-sync", "ferryx-hub-checkpoint", "ferryx-hub-agent", "ferryx-hub-http", "ferryx-hub"], "ferryx-hub-engine sits below checkpoint, agent, http, and the hub facade"],
+  ["crates/ferryx-hub-checkpoint", ["ferryx-hub-agent", "ferryx-hub-http", "ferryx-hub"], "ferryx-hub-checkpoint sits below http and independent of agent"],
+  ["crates/ferryx-hub-agent", ["ferryx-hub-checkpoint", "ferryx-hub-http", "ferryx-hub"], "ferryx-hub-agent sits below http and independent of checkpoint"],
+  ["crates/ferryx-hub-http", ["ferryx-hub"], "ferryx-hub-http sits below the thin ferryx-hub facade"],
 ];
 
 const TEST = /#\[(tokio::)?test\b/;

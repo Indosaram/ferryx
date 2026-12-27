@@ -107,9 +107,9 @@ export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4
   const uiTests = Array.from({ length: uiShards }, (_, i) => command(`ui-test-${i}`, `bun run --cwd ui test -- --shard=${i + 1}/${uiShards}`, "ui"));
   const crateJobs = crates.filter(m => !NOT_ON_LINUX[m]).flatMap(m => {
     const name = m.split("/").at(-2);
-    if (name === "ferryx-hub" && hubShards > 1) {
+    if (name === "ferryx-hub-engine" && hubShards > 1) {
       return Array.from({ length: hubShards }, (_, i) =>
-        command(`ferryx-hub-${i}`, crateCommand(m, `--partition hash:${i + 1}/${hubShards}`), "crates"),
+        command(`ferryx-hub-engine-${i}`, crateCommand(m, `--partition hash:${i + 1}/${hubShards}`), "crates"),
       );
     }
     return [command(name, crateCommand(m), "crates")];
@@ -145,7 +145,11 @@ export function select(jobs, only) {
 // into one run up to PACK_SECONDS; a job that has no figure yet counts as 300 s.
 export const SECONDS = {
   "ferryx-foundation": 21, "ferryx-remote-chat": 29, "ferryx-cloud-host": 44, "ferryx-vault": 171,
-  "ferryx-hub": 420, "ferryx-hub-0": 260, "ferryx-hub-1": 260, "ferryx-hub-2": 260, "ferryx-hub-3": 260, "ferryx-rd": 320, "ferryx-core": 18, "fmt": 18, "policy": 5,
+  "ferryx-hub": 180,
+  "ferryx-hub-core": 90, "ferryx-hub-voice": 60, "ferryx-hub-sync": 60,
+  "ferryx-hub-engine": 320, "ferryx-hub-engine-0": 150, "ferryx-hub-engine-1": 150, "ferryx-hub-engine-2": 150, "ferryx-hub-engine-3": 150,
+  "ferryx-hub-checkpoint": 80, "ferryx-hub-agent": 140, "ferryx-hub-http": 120,
+  "ferryx-rd": 320, "ferryx-core": 18, "fmt": 18, "policy": 5,
   "browser-engine-protocol": 9, "ferryx-agent-control-proto": 134, "ferryx-agent-detect": 32,
   "ferryx-attach-core": 18, "ferryx-browser": 114, "ferryx-browser-import": 55, "ferryx-calendar": 39,
   "ferryx-daemon-client": 360, "ferryx-daemon-protocol": 114, "ferryx-host": 231, "ferryx-mail": 224,
@@ -171,7 +175,7 @@ const PACK_SECONDS = 900;
 // and non-Rust jobs stay on the fast-boot path in farm-test.yml.
 function pack(queue, seconds) {
   const [head] = queue;
-  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-");
+  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || j.id.startsWith("ferryx-hub-engine-");
   if (!head || !seconds || alone(head)) return queue.slice(0, 1);
   const cost = j => seconds[j.id] ?? 300;
   let total = cost(head);

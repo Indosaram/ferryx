@@ -1,0 +1,43 @@
+[package]
+name = "ferryx-hub-agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "BYOK/BYO harness runner, supervisor chat, MCP server/client, tools, and browser bridge for Ferryx hub"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+hub-slack = ["ferryx-hub-core/hub-slack", "ferryx-hub-engine/hub-slack", "dep:reqwest"]
+hub-discord = ["ferryx-hub-core/hub-discord", "ferryx-hub-engine/hub-discord", "dep:reqwest"]
+hub-voice = ["ferryx-hub-core/hub-voice", "ferryx-hub-engine/hub-voice", "dep:reqwest"]
+hub-telegram = ["ferryx-hub-core/hub-telegram", "ferryx-hub-engine/hub-telegram", "dep:reqwest"]
+hub-mcp-client = ["ferryx-hub-core/hub-mcp-client", "ferryx-hub-engine/hub-mcp-client", "dep:reqwest"]
+test-support = ["ferryx-hub-core/test-support", "ferryx-hub-sync/test-support", "ferryx-hub-engine/test-support"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ferryx-hub-core = { path = "../ferryx-hub-core" }
+ferryx-hub-engine = { path = "../ferryx-hub-engine" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+ferryx-hub-sync = { path = "../ferryx-hub-sync" }
+libc = "0.2"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+url = "2.5.8"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["json", "ws"] }
+ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
+ferryx-hub-engine = { path = "../ferryx-hub-engine", features = ["test-support"] }
+ferryx-hub-sync = { path = "../ferryx-hub-sync", features = ["test-support"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

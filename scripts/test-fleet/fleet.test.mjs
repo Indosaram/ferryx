@@ -54,16 +54,16 @@ test("UI shards fan out onto separate runners and never pack with Rust jobs", ()
   expect(nextPicked.map(j => j.id)).toEqual(["ui-test-0"]);
 });
 
-test("ferryx-hub shards fan out across runners with nextest --partition hash:k/N", () => {
-  const jobs = list({ hubShards: 4 });
-  const hubJobs = jobs.filter(j => j.id.startsWith("ferryx-hub-"));
-  expect(hubJobs.map(j => j.id)).toEqual(["ferryx-hub-0", "ferryx-hub-1", "ferryx-hub-2", "ferryx-hub-3"]);
+test("ferryx-hub-engine shards fan out across runners with nextest --partition hash:k/N", () => {
+  const jobs = list({ crates: [...crates, "crates/ferryx-hub-engine/Cargo.toml"], hubShards: 4 });
+  const hubJobs = jobs.filter(j => j.id.startsWith("ferryx-hub-engine-"));
+  expect(hubJobs.map(j => j.id)).toEqual(["ferryx-hub-engine-0", "ferryx-hub-engine-1", "ferryx-hub-engine-2", "ferryx-hub-engine-3"]);
   expect(hubJobs.map(j => j.cmd)).toEqual(
     [1, 2, 3, 4].map(n => expect.stringContaining(`--partition hash:${n}/4`)),
   );
   const gha = { cls: "gha", name: "g1" };
   const picked = claim(gha, hubJobs, [gha], { seconds: SECONDS });
-  expect(picked.map(j => j.id)).toEqual(["ferryx-hub-0"]);
+  expect(picked.map(j => j.id)).toEqual(["ferryx-hub-engine-0"]);
 });
 
 test("check and bins gate commands do not pass the removed server feature", () => {
