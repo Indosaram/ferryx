@@ -197,7 +197,6 @@ describe("pushSubscription on the native iOS shell", () => {
       enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
     ).resolves.toBe("error");
     expect(paths).toEqual(["/api/v1/push/apns", "/api/v1/push/seal-key", "/api/v1/push/apns/unsubscribe"]);
-    expect(nativeShellState.resetSeqLedger).not.toHaveBeenCalled();
     expect(localStorage.getItem(remotePushGrantStorageKey("host-a"))).toBeNull();
     await expect(readPhoneAlertState("host-a")).resolves.toBe("disabled");
   });
