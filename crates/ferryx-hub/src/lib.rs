@@ -29,7 +29,7 @@ pub use ferryx_hub_engine::discord_voice;
 pub use ferryx_hub_engine::{
     autonomy, chat, chat_gate, commitments, config, control, cron, cron_exec, cron_pin,
     cron_presets, cron_remediate, fleet, goals, inbox, inbox_cards, inbox_mail, inbox_prefilter,
-    inbox_sources, inbox_watch, judge, lane_pr_sync, lane_settle, ledger, mail_brief, mirror,
+    inbox_sources, inbox_watch, install, judge, lane_pr_sync, lane_settle, ledger, mail_brief, mirror,
     outages, outbound_rate, outbound_redact, owner_alert, owner_directives, paired_lane,
     report_adoption, report_feedback, report_gate, report_mutation, report_rules, schedule,
     secret_from_env, secretary, security, spend_guard, supervisor, usage, voice_session, HubConfig,

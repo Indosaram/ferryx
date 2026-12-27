@@ -9,6 +9,7 @@ use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ferryx_hub::install();
     let path = std::path::PathBuf::from(
         std::env::args()
             .nth(1)

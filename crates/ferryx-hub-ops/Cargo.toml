@@ -1,0 +1,46 @@
+[package]
+name = "ferryx-hub-ops"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Schedules, cron remediation, inbox triage and the owner control socket for Ferryx hub"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+hub-slack = ["ferryx-hub-supervisor/hub-slack", "dep:reqwest"]
+hub-discord = ["ferryx-hub-supervisor/hub-discord", "dep:reqwest"]
+hub-voice = ["ferryx-hub-supervisor/hub-voice", "dep:reqwest"]
+hub-telegram = ["ferryx-hub-supervisor/hub-telegram"]
+hub-mcp-client = ["ferryx-hub-supervisor/hub-mcp-client"]
+test-env-isolation = ["ferryx-hub-supervisor/test-env-isolation"]
+test-support = ["ferryx-hub-supervisor/test-support"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
+ferryx-calendar = { path = "../ferryx-calendar" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+url = "2.5.8"
+uuid = { version = "1", features = ["v4"] }
+ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor" }
+
+[dev-dependencies]
+ferryx-hub-chat = { path = "../ferryx-hub-chat", features = ["test-support"] }
+ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor", features = ["test-support"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

@@ -57,6 +57,7 @@ impl Runtime for ReplayRuntime {
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    ferryx_hub::install();
     for (case, output, expected, cause) in [
         ("audit47-login-skipped", "프리모아 로그인이 필요해 수집을 건너뜁니다. Aside(u0)에서 프리모아 Google 로그인(패스키 확인 포함)을 해 주세요.", "needs_owner", None),
         ("audit64-empty", "", "needs_owner", None),

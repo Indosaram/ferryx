@@ -29,7 +29,6 @@ pub use super::turns::{
 };
 use std::collections::BTreeSet;
 
-use serde::Serialize;
 use sqlx::SqlitePool;
 
 use super::dispatcher::{OWNER_APPROVAL_REQUIRED, TURN_LIMIT};

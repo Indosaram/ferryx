@@ -33,3 +33,12 @@ pub mod turn_approval;
 #[cfg(feature = "hub-slack")]
 pub mod turn_status;
 pub mod work_tools;
+
+/// Every messenger of this build, the home platform of a hub that names none first.
+pub static ADAPTERS: &[&dyn adapter::ChannelAdapter] = &[
+    &slack_transport::SlackChannel,
+    &discord::DiscordAdapter,
+    &telegram::TelegramAdapter,
+    #[cfg(any(test, feature = "test-support"))]
+    &memory_adapter::MemoryAdapter,
+];

@@ -32,6 +32,7 @@ pub mod request_failure;
 pub mod running_bot;
 pub mod runs;
 pub mod runtime_signals;
+pub mod skills;
 pub mod ssrf;
 pub mod storage;
 pub mod supervisor;

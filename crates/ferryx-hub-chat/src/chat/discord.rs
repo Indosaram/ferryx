@@ -1,7 +1,10 @@
 //! Discord gateway dispatch parsing. The live connection is compiled only with `hub-discord`.
 //! The bot token is the first one set of `DISCORD_BOT_TOKEN` and `DISCORD_TOKEN`, each also by
 //! its `_FILE` form or the bot's secrets file ([`crate::chat_gate::names_of`]).
+use std::sync::Arc;
+
 use serde_json::Value;
+use sqlx::SqlitePool;
 
 use super::adapter::{
     split_text, Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery,
@@ -13,6 +16,7 @@ use super::reply::PostedMessage;
 use super::router::Inbound;
 use super::session::SessionKey;
 use super::slack::SlackSend;
+use crate::agent_control::AgentControl;
 use crate::config::{normalize_channel_home, secret_from_env, HubConfig};
 use crate::error::{HubError, Result};
 use crate::supervisor::scope::ConversationScope;
@@ -1490,7 +1494,7 @@ fn gateway(context: &ListenContext) -> Option<Listener> {
                         let owner = context.config.setting(OWNER_KEY).unwrap_or_default().to_owned();
                         if let Ok(DiscordDispatch::Inbound(inbound)) = handle_dispatch(&frame) {
                             if let Err(error) =
-                                crate::inbox_watch::note_gateway(&context.pool, &inbound, &owner)
+                                crate::ports::ports().note_inbound(&context.pool, &inbound, &owner)
                                     .await
                             {
                                 tracing::warn!(%error, "discord message was not recorded for the inbox");

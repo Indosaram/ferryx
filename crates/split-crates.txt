@@ -21,6 +21,8 @@ crates/ferryx-hub-sync/Cargo.toml
 crates/ferryx-hub-policy/Cargo.toml
 crates/ferryx-hub-lanes/Cargo.toml
 crates/ferryx-hub-supervisor/Cargo.toml
+crates/ferryx-hub-chat/Cargo.toml
+crates/ferryx-hub-ops/Cargo.toml
 crates/ferryx-hub-engine/Cargo.toml
 crates/ferryx-hub-checkpoint/Cargo.toml
 crates/ferryx-hub-agent/Cargo.toml

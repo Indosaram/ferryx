@@ -1,5 +1,8 @@
 //! Slack in the adapter table: its posting, its Socket Mode connection with what runs beside it
 //! (turns, missed-message backfill, outbox sweeps), inbound events, edits and files.
+#[cfg(feature = "hub-slack")]
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -15,6 +18,8 @@ use super::slack::{
     approval_blocks, deliver_omo, finish_outbox_post, outbox_chunks, post_chunk, publish_posted,
     SlackSend,
 };
+#[cfg(feature = "hub-slack")]
+use crate::agent_control::AgentControl;
 use crate::config::{normalize_slack_home, slack_owner_from, HubConfig};
 #[cfg(feature = "hub-slack")]
 use crate::error::HubError;

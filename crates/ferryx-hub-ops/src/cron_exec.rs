@@ -11,6 +11,7 @@
 //! id, display label or host id. Without it (or naming this machine) they run here, on the
 //! supervisor holder. Scheduling, the run row, the agent turn and delivery always stay on this
 //! hub; only the programs run on the named host, from `run_cwd` there (its home without one).
+pub use crate::skills::find_skill_file;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -409,14 +410,6 @@ pub fn skill_names(payload: &Value) -> Vec<String> {
         }
     }
     names
-}
-
-pub fn find_skill_file(root: &Path, name: &str) -> Option<PathBuf> {
-    let direct = [
-        root.join(format!("{name}.md")),
-        root.join(name).join("SKILL.md"),
-    ];
-    direct.into_iter().find(|path| path.is_file())
 }
 
 pub async fn load_skills(root: &Path, names: &[String]) -> Result<String> {

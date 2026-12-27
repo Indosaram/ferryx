@@ -29,7 +29,6 @@ pub use super::runtime::{RoleHealth, RoleObservations, Transition};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use serde::Serialize;
 use sqlx::SqlitePool;
 
 use crate::report_gate::Salience;

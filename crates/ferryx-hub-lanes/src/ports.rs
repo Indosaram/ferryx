@@ -19,7 +19,7 @@ pub trait LanePorts: Send + Sync {
         rt: &SupervisorRuntime,
         lane: &str,
         close_at: DateTime<Utc>,
-    ) -> Result<ClaimClose, SupervisorError>;
+    ) -> crate::error::Result<ClaimClose>;
 
     /// Sends a refused goal claim back to its worker; `None` without a claim record.
     async fn reject_claim(

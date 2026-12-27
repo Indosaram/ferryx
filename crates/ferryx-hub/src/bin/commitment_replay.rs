@@ -182,6 +182,7 @@ fn audit_judge(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    ferryx_hub::install();
     let args: Vec<String> = std::env::args().collect();
     let [_, rows_path, pairs_path] = args.as_slice() else {
         fail("usage: commitment_replay <slack-audit-182.jsonl> <promises-20.json>".to_owned());

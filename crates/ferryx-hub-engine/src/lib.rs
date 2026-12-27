@@ -1,25 +1,11 @@
-//! Core hub domain engine: supervisor, lanes, chat adapters, reporting, inbox, secretary, and cron.
+//! The hub engine: the composition of the hub crates. It re-exports every engine module under one
+//! path and gives each lower crate the implementation of the ports it declares.
 #![deny(clippy::print_stdout)]
 
-pub use ferryx_hub_supervisor::*;
-#[cfg(feature = "hub-voice")]
-#[allow(unused_imports)]
-pub(crate) use ferryx_hub_voice::{codex_speech, realtime_speech};
-#[allow(unused_imports)]
-pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
+mod wiring;
 
-pub mod chat;
-pub mod control;
-pub mod cron_exec;
-pub mod cron_pin;
-pub mod cron_remediate;
-#[cfg(feature = "hub-discord")]
-pub mod discord_voice;
-pub mod inbox;
-pub mod inbox_cards;
-pub mod inbox_watch;
-pub mod report_adoption;
-pub mod report_mutation;
-pub mod schedule;
-pub mod voice_session;
-
+pub use ferryx_hub_chat::*;
+pub use ferryx_hub_ops::{
+    control, cron_exec, cron_pin, cron_remediate, inbox, inbox_cards, inbox_watch, schedule,
+};
+pub use wiring::install;

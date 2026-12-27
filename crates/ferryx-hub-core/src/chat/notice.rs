@@ -20,3 +20,10 @@ pub struct Notice {
     /// from the notice. None for a completion or a pane with no detected prompt.
     pub approval: Option<ApprovalCard>,
 }
+
+/// Feedback for the clicker: a line replacing the card's buttons, and/or an ephemeral note.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClickReply {
+    pub card_line: Option<String>,
+    pub ephemeral: Option<String>,
+}

@@ -760,7 +760,7 @@ async fn cron(env: &SlashEnv<'_>, action: &str) -> Result<SlashReply> {
     if action != "list" {
         return Ok(SlashReply::public("Usage: `/omo-cron [list]`"));
     }
-    let lines = crate::schedule::health_lines(env.pool).await?;
+    let lines = crate::ports::ports().schedule_health_lines(env.pool).await?;
     // `health_lines` also carries the supervisor measurement table; only job lines are jobs.
     let jobs = lines.iter().filter(|line| line.starts_with("• ")).count();
     Ok(SlashReply::public(format!(
@@ -794,7 +794,7 @@ async fn skill(env: &SlashEnv<'_>, action: &str, arg: Option<&str>) -> Result<Sl
             };
             let root = crate::tool_exec::skills_root(&serde_json::json!({}));
             let text = root.as_ref().and_then(|root| {
-                crate::cron_exec::find_skill_file(root, name)
+                crate::skills::find_skill_file(root, name)
                     .and_then(|path| std::fs::read_to_string(path).ok())
             });
             Ok(SlashReply::public(
@@ -807,7 +807,7 @@ async fn skill(env: &SlashEnv<'_>, action: &str, arg: Option<&str>) -> Result<Sl
             };
             let root = crate::tool_exec::skills_root(&serde_json::json!({}));
             let from_file = root.as_ref().and_then(|root| {
-                crate::cron_exec::find_skill_file(root, name)
+                crate::skills::find_skill_file(root, name)
                     .and_then(|path| std::fs::read_to_string(path).ok())
             });
             let prompt: Option<String> = if from_file.is_some() {

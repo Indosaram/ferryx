@@ -304,7 +304,8 @@ pub async fn apply_frame_routed(
                 return Ok(SlackFrame::Ignore);
             }
             if let Some(reply) =
-                crate::inbox_cards::approval::handle_click(pool, payload, owner_id).await?
+                crate::ports::ports()
+                    .inbox_card_click(pool, payload, owner_id).await?
             {
                 let target = click_target(payload, None);
                 let user = payload
@@ -336,7 +337,7 @@ pub async fn apply_frame_routed(
     let (_ack, frame) = handle_frame(text, owner_id)?;
     if let SlackFrame::Inbound(inbound) = &frame {
         if let Some(pool) = pool {
-            if let Err(error) = crate::inbox_watch::note_gateway(pool, inbound, owner_id).await {
+            if let Err(error) = crate::ports::ports().note_inbound(pool, inbound, owner_id).await {
                 tracing::warn!(%error, "slack message was not recorded for the inbox");
             }
             // omo: the owner's reply in a finished lane's thread reopens that lane.

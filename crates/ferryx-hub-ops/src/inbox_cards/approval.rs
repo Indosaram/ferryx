@@ -8,6 +8,7 @@
 //! `proposal:{id}` outcome row, retried by the action loop like any handed-off item).
 //! "Always" records an exact allow precedent and is refused for an effect that must be asked
 //! every time (a tainted outward send).
+pub use crate::chat::notice::ClickReply;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -172,13 +173,6 @@ pub enum Resolution {
     Unknown,
     /// The proposal has no lead to hand the work to. Nothing changed.
     NoLead,
-}
-
-/// Feedback for the clicker: a line replacing the card's buttons, and/or an ephemeral note.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClickReply {
-    pub card_line: Option<String>,
-    pub ephemeral: Option<String>,
 }
 
 fn clicked(payload: &Value) -> Vec<&str> {

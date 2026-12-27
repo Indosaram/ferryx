@@ -29,7 +29,7 @@ use super::{
     RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
 use crate::goals::types::RequirementStatus;
-use crate::lanrage::{now_rfc3339, WriteTx};
+use crate::storage::{now_rfc3339, WriteTx};
 
 /// What a converged grading claimed, kept on the lane until its window closes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
