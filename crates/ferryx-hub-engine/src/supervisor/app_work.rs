@@ -107,6 +107,7 @@ pub fn only_reads(call: &WorkToolCall) -> bool {
             | WorkToolCall::ListSessions
             | WorkToolCall::ReadSession { .. }
             | WorkToolCall::RecommendOption { .. }
+            | WorkToolCall::BacklogList { .. }
             | WorkToolCall::Memory(MemoryCall::Recall { .. })
     )
 }
@@ -124,7 +125,10 @@ fn changes_work(call: &WorkToolCall) -> bool {
     submits(call)
         || matches!(
             call,
-            WorkToolCall::Correct { .. } | WorkToolCall::Cancel { .. }
+            WorkToolCall::Correct { .. }
+                | WorkToolCall::Cancel { .. }
+                | WorkToolCall::BacklogAdd { .. }
+                | WorkToolCall::BacklogUpdate { .. }
         )
 }
 
@@ -165,31 +169,6 @@ impl OwnerChannel {
             choices: OwnerChoices::default(),
         }
     }
-}
-
-/// Applies the model's `project` and `cwd` hints to `work` and returns the project they name;
-/// `None` leaves `work` unchanged ([`project_of_hints`]).
-async fn apply_project_hints(
-    pool: &SqlitePool,
-    owner: &str,
-    work: &mut SubmitWork,
-    project: Option<&str>,
-    cwd: Option<String>,
-) -> Result<Option<String>, WorkToolRejection> {
-    let Some(identity) = identity_of(pool, owner)
-        .await
-        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-    else {
-        return Ok(None);
-    };
-    let hinted = project_of_hints(pool, &identity.supervisor_id, project, cwd.as_deref())
-        .await
-        .map_err(|error| refused(&error))?;
-    if let Some(project_id) = &hinted {
-        work.project_id = Some(project_id.clone());
-        work.cwd = cwd;
-    }
-    Ok(hinted)
 }
 
 /// The conversation scope of every app turn: no project, channel `"app"`.
@@ -1116,9 +1095,9 @@ impl AppWorkTools {
                     WorkerPreference::Any,
                     &actor,
                 )?;
-                let hinted = apply_project_hints(
+                hint_project(
                     &self.pool,
-                    &owner,
+                    &actor,
                     &mut work,
                     project.as_deref(),
                     cwd.clone(),
@@ -1128,7 +1107,7 @@ impl AppWorkTools {
                 // watching, so a project the owner named is used or the add is refused.
                 if let Some(name) = project.as_deref() {
                     let bound = actor.choices.project_id.as_deref();
-                    let Some(hinted) = hinted.as_deref() else {
+                    let Some(hinted) = work.project_id.as_deref() else {
                         return Err(WorkToolRejection::new(
                             "SUPERVISOR_WORK_INVALID",
                             &format!("project '{name}' does not name exactly one project; nothing was queued"),
@@ -1141,7 +1120,11 @@ impl AppWorkTools {
                         ));
                     }
                 }
-                let (mut work, inferred) = resolve_for_turn(
+                let conversation = self
+                    .conversation(&actor, turn)
+                    .await
+                    .map_err(|error| refused(&error))?;
+                let (mut work, inferred, answers) = resolve_for_turn(
                     &self.pool,
                     turns,
                     &self.channel,
@@ -1150,9 +1133,15 @@ impl AppWorkTools {
                     &work,
                     turn,
                     self.sessions.as_deref(),
+                    &conversation,
                 )
                 .await
                 .map_err(|error| refused(&error))?;
+                // The turn may have been stopped before its words were recorded as the answer.
+                if answers.is_some() && !turn_current(turns, &self.channel, turn) {
+                    let ended = questions::withdraw(&self.pool, &actor, None).await;
+                    return Err(refused(&ended));
+                }
                 let Some(project_id) = work.project_id.clone() else {
                     return Err(WorkToolRejection::new(
                         "SUPERVISOR_WORK_INVALID",
@@ -1187,6 +1176,8 @@ impl AppWorkTools {
                 let item = super::backlog::add(&self.pool, &work, priority, Some(&source_key))
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                // The question these words answered is done: its work must not start besides.
+                self.supersede_unanswered(&actor, turn).await?;
                 turns.update(turn, |record| record.queued = true);
                 // The starter runs after the dispatcher's drain.
                 self.runtime.poke_dispatcher();

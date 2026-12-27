@@ -60,11 +60,8 @@ async fn saturated_production_input_is_cancellable() {
     let listener = tokio::net::UnixListener::bind(root.path().join("control")).unwrap();
     let manager = PtyManager::new();
     let mut command = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
-    command.args([
-        "--exact",
-        "pty_input_cancellation::input_child",
-        "--nocapture",
-    ]);
+    let child = full_test_name(module_path!(), "input_child");
+    command.args(["--exact", child.as_str(), "--nocapture"]);
     command.cwd(root.path());
     command.env("A10_INPUT_CONTROL", root.path().join("control"));
     let (id, mut output) = manager.spawn(command, 80, 24).unwrap();

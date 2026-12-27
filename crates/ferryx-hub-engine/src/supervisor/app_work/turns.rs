@@ -26,6 +26,8 @@ pub struct TurnRecord {
     /// The turn's model acted on the message (a correction, an answer to a session), so the hub
     /// does not read an answer to an open question into it afterwards.
     pub acted: bool,
+    /// The turn stored a backlog item.
+    pub queued: bool,
 }
 
 /// A goal of this owner held `degraded`, as the reply has to report it.

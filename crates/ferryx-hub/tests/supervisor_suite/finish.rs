@@ -26,9 +26,7 @@ use ferryx_hub::supervisor::completion::{
 use ferryx_hub::supervisor::goal_report::report_settled;
 use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use ferryx_hub::supervisor::owner_commands::resume;
-use ferryx_hub::supervisor::parts_finish::{
-    committed_files, integrate, merge_when_allowed, Integration,
-};
+use ferryx_hub::supervisor::parts_finish::{committed_files, integrate, Integration};
 use ferryx_hub::supervisor::{
     admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
     AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorRuntime,
@@ -536,7 +534,7 @@ async fn a_review_goes_to_a_harness_that_is_not_held() {
     let quota = UsedUp::Fails("429 quota exceeded");
     host.used_up.lock().unwrap().insert("other", quota);
     let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
-    let driver = split.driver(&answers, Arc::clone(&host));
+    let driver = split.driver(&answers, host.clone());
 
     let first = review_to_its_end(&split, &driver).await;
     assert!(
@@ -570,7 +568,7 @@ async fn a_review_that_meets_the_limit_waits_for_it() {
         ("spare", UsedUp::Fails("Credit balance is too low")),
     ]);
     let answers = [ASSESS_COMPLETE, CONVERGED].repeat(20);
-    let driver = split.driver(&answers, Arc::clone(&host));
+    let driver = split.driver(&answers, host.clone());
 
     for _ in 0..2 {
         let why = review_to_its_end(&split, &driver).await.unwrap_err();
@@ -601,7 +599,7 @@ async fn a_question_of_a_reviewer_does_not_hold_its_harness() {
     let question = UsedUp::Asks("Should \"Change model\" also reset the session?");
     host.used_up.lock().unwrap().insert("other", question);
     let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
-    let driver = split.driver(&answers, Arc::clone(&host));
+    let driver = split.driver(&answers, host.clone());
 
     let reviewed = review_to_its_end(&split, &driver).await;
     assert!(
@@ -623,7 +621,7 @@ async fn a_review_that_keeps_offering_to_spend_goes_to_the_owner() {
     let offers = ["author", "other", "spare"].map(|harness| (harness, offer));
     host.used_up.lock().unwrap().extend(offers);
     let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
-    let driver = split.driver(&answers, Arc::clone(&host));
+    let driver = split.driver(&answers, host.clone());
 
     let reviewed = review_to_its_end(&split, &driver).await;
     assert!(

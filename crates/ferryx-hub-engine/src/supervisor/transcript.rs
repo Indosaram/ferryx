@@ -274,16 +274,16 @@ pub async fn append(
     request_id: &str,
     now_ms: i64,
 ) -> Result<(TranscriptMessage, bool), RequestFailure> {
-    let mut conn = pool.acquire().await?;
-    let inserted = insert(&mut conn, role, text, evidence, request_id, now_ms).await?;
-    drop(conn);
+    let mut tx = pool.begin_write().await?;
+    let inserted = insert(&mut tx, role, text, evidence, request_id, now_ms).await?;
+    tx.commit().await?;
     let stored = by_request(pool, request_id)
         .await?
         .ok_or_else(|| internal(format!("transcript row {request_id} vanished after insert")))?;
     Ok((stored, inserted))
 }
 
-/// The write of [`append`], for a caller that stores more in the same transaction. Returns
+/// The writes of [`append`], for a caller that stores more in the same transaction. Returns
 /// whether it inserted.
 pub(crate) async fn insert(
     conn: &mut SqliteConnection,
@@ -294,7 +294,6 @@ pub(crate) async fn insert(
     now_ms: i64,
 ) -> Result<bool, RequestFailure> {
     let evidence_json = serde_json::to_string(evidence).map_err(internal)?;
-    let mut tx = pool.begin_write().await?;
     let done = sqlx::query(
         "INSERT INTO supervisor_app_transcript (role, text, evidence_json, request_id, created_at)
          VALUES (?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING",
@@ -304,17 +303,13 @@ pub(crate) async fn insert(
     .bind(evidence_json)
     .bind(request_id)
     .bind(now_ms)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     let adapter = ChannelProvider::DESKTOP.as_str();
     if let Some(answered) = request_id.strip_prefix(REPLY_PREFIX) {
-        questions::settle_turn(&mut tx, adapter, answered, TurnEnded::Completed).await?;
+        questions::settle_turn(conn, adapter, answered, TurnEnded::Completed).await?;
     }
-    tx.commit().await?;
-    let stored = by_request(pool, request_id)
-        .await?
-        .ok_or_else(|| internal(format!("transcript row {request_id} vanished after insert")))?;
-    Ok((stored, done.rows_affected() == 1))
+    Ok(done.rows_affected() == 1)
 }
 
 /// The last thing the supervisor had said in the app by `at_ms`. Neither the marker of a dropped

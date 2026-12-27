@@ -671,6 +671,24 @@ pub async fn view(
             .await?;
     let elsewhere =
         super::owner_commands::jobs_elsewhere(pool, &crate::cron_pin::current()).await?;
+    let modes = goal_delivery::list_modes(pool).await?;
+    let mut project_entries = Vec::with_capacity(projects.len());
+    // The rule under "" is every project's; one with neither delivers locally.
+    let mode_of = |id: &str| {
+        modes
+            .iter()
+            .find(|rule| rule.project_id == id)
+            .map(|rule| rule.mode)
+    };
+    for (id, name) in &projects {
+        let own = mode_of(id);
+        project_entries.push(json!({
+            "projectId": id,
+            "name": name,
+            "deliveryMode": own.or_else(|| mode_of("")).unwrap_or(Mode::Local),
+            "deliveryModeSet": own,
+        }));
+    }
     Ok(json!({
         "deliveryModes": modes.iter().map(|rule| json!({
             "projectId": rule.project_id, "mode": rule.mode,

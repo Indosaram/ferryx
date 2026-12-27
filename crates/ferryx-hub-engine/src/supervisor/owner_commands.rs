@@ -18,12 +18,12 @@ use super::goal_delivery::{self, Mode};
 use super::orchestration::AgentHost;
 use super::owner_decision::{self, OwnerDecision};
 use super::questions;
-use super::run_queue::RunQueue;
+use super::run_queue::{RunQueue, RUN_UNCONFIRMED};
 use super::usage_limits::{self, Scope};
 use super::{RunState, SupervisorRuntime};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::chat::turns::CommandReply;
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
 use crate::storage::{now_rfc3339, WriteTx};
 
