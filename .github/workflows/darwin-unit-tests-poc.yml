@@ -99,6 +99,7 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/meson-wrap/meson"
           export PATH="$RUNNER_TEMP/meson-wrap:$PATH"
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-} -C link-arg=-Wl,-m"
 
           START_TS=$(date +%s)
           cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
