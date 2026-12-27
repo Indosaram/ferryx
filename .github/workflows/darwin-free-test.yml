@@ -146,6 +146,8 @@ jobs:
           done < <(fx_split_crates_list . | bun scripts/lib/crate-features.mjs --batch)
           cargo nextest archive --locked --target aarch64-apple-darwin "${args[@]}" \
             --archive-file "$RUNNER_TEMP/bundle/crates.tar.zst"
+          cargo build --locked --target aarch64-apple-darwin -p ferryx-ptykeeper
+          cp target/aarch64-apple-darwin/debug/ferryx-ptykeeper "$RUNNER_TEMP/bundle/"
           echo "CRATES_COMPILE_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Report sizes
@@ -201,6 +203,8 @@ jobs:
           curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-universal-apple-darwin.tar.gz" | tar xz -C "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           bun install --frozen-lockfile
+          bun install --cwd ui --frozen-lockfile
+          chmod +x "$RUNNER_TEMP/bundle/ferryx-ptykeeper"
           bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
           git config --global user.name "ferryx-ci"
           git config --global user.email "ferryx-ci@users.noreply.github.com"
@@ -218,6 +222,7 @@ jobs:
           suites=$(sed -nE 's/^  ([a-z0-9_]+)::.*/\1/p' scripts/ci-native-tests.sh | paste -sd '|' -)
           suites="$suites|attach_handshake_hides_sentinel_from_relay|relay_pairing_generation_regression|relay_two_node|relay_node_processes"
           export FERRYX_RELAY_BIN="$PWD/target/aarch64-apple-darwin/debug/ferryx-relay"
+          export FERRYX_PTY_KEEPER_BIN="$RUNNER_TEMP/bundle/ferryx-ptykeeper"
           rc=0
           for bundle in crates app; do
             SECONDS=0
