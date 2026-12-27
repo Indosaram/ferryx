@@ -543,6 +543,264 @@ async fn the_default_ceiling_holds_a_run_that_was_never_blocked() {
         .unwrap());
 }
 
+/// What can hold a run while its agent and its grading do nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// The owner's "stop".
+    Stop,
+    /// The owner paused every supervisor action.
+    PauseAll,
+    /// The owner paused the goal ("pause this session").
+    GoalPause,
+    /// The lane is held.
+    LanePause,
+    /// The quota of the lane is used up.
+    Quota,
+    /// Its check was refused (a limit, a fence, a missing agent) or failed.
+    Check,
+    /// Its review was refused.
+    Review,
+    /// It waits for its parts.
+    Parts,
+    /// Its goal is in this state, which neither runs nor is graded.
+    Goal(&'static str),
+    /// Its agent shows the owner a question.
+    Question,
+    /// Its pane cannot be read.
+    Unreadable,
+    /// No hub runs: the daemon is off, or the hub moves to another computer.
+    HubOff,
+}
+
+impl Held {
+    /// The state of the goal once nothing holds the run.
+    fn freed(self) -> &'static str {
+        match self {
+            Self::Quota | Self::Check | Self::Review | Self::Parts => "verifying",
+            _ => "running",
+        }
+    }
+
+    async fn begin(self, rig: &Rig, minute: i64) {
+        let run = |sql: &'static str| sqlx::query(sql).execute(&rig.pool);
+        match self {
+            Self::Stop => {
+                run("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, 'now')")
+                    .await
+                    .unwrap();
+            }
+            Self::PauseAll => crate::control::set_paused(&rig.pool, true).await.unwrap(),
+            Self::GoalPause => {
+                crate::supervisor::ownership::set_paused(&rig.pool, &goal_id(rig).await, true)
+                    .await
+                    .unwrap();
+            }
+            Self::LanePause => {
+                let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+                crate::lanes::pause::pause(&rig.pool, &runtime, "ledger", "session:lead")
+                    .await
+                    .unwrap();
+            }
+            Self::Quota => {
+                let now = T0 + minute * MINUTE_MS;
+                crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429", now)
+                    .await
+                    .unwrap();
+            }
+            Self::Check => {
+                run("UPDATE supervisor_goals SET verify_judge_retry_at_ms = 1")
+                    .await
+                    .unwrap();
+            }
+            Self::Review => {
+                let why = format!("{}fenced", crate::supervisor::run_queue::RUN_HELD);
+                crate::lanes::guard::set_queued_reason(&rig.pool, "ledger", Some(&why))
+                    .await
+                    .unwrap();
+            }
+            Self::Parts => {
+                insert_lane(&rig.pool, "part", "part", "lead", "/tmp", "")
+                    .await
+                    .unwrap();
+                run("INSERT INTO lane_goal(lane_key, updated_at) VALUES('part', 'now')")
+                    .await
+                    .unwrap();
+                run(
+                    "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
+                            owner_principal, run_state, created_at, updated_at)
+                     SELECT '00000000-0000-0000-0000-000000000001', supervisor_id, project_id,
+                            'part', owner_principal, 'running', 'now', 'now'
+                       FROM supervisor_goals",
+                )
+                .await
+                .unwrap();
+                run(
+                    "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key,
+                            position)
+                     SELECT '00000000-0000-0000-0000-000000000001', goal_id, 'a', 0
+                       FROM supervisor_goals WHERE lane_key = 'ledger'",
+                )
+                .await
+                .unwrap();
+            }
+            Self::Goal(state) => set_goal(rig, state).await,
+            Self::Question => {
+                *rig.states.0.lock().unwrap() = (Backend::Claude, AgentState::AwaitingOwner);
+            }
+            Self::Unreadable => {
+                *rig.states.0.lock().unwrap() = (Backend::Unknown, AgentState::Unknown);
+            }
+            Self::HubOff => {}
+        }
+    }
+
+    async fn end(self, rig: &Rig) {
+        let run = |sql: &'static str| sqlx::query(sql).execute(&rig.pool);
+        match self {
+            Self::Stop | Self::Quota => {
+                assert!(crate::supervisor::owner_commands::resume(&rig.pool)
+                    .await
+                    .unwrap());
+            }
+            Self::PauseAll => crate::control::set_paused(&rig.pool, false).await.unwrap(),
+            Self::GoalPause => {
+                crate::supervisor::ownership::set_paused(&rig.pool, &goal_id(rig).await, false)
+                    .await
+                    .unwrap();
+            }
+            Self::LanePause => {
+                assert!(crate::lanes::pause::resume(&rig.pool, "ledger")
+                    .await
+                    .unwrap());
+            }
+            Self::Check => {
+                run("UPDATE supervisor_goals SET verify_judge_retry_at_ms = NULL")
+                    .await
+                    .unwrap();
+            }
+            Self::Review => {
+                crate::lanes::guard::set_queued_reason(&rig.pool, "ledger", None)
+                    .await
+                    .unwrap();
+            }
+            Self::Parts => {
+                run("DELETE FROM supervisor_goal_parts").await.unwrap();
+            }
+            Self::Goal(_) => set_goal(rig, "running").await,
+            Self::Question | Self::Unreadable => {
+                *rig.states.0.lock().unwrap() = (Backend::Claude, AgentState::Idle);
+            }
+            Self::HubOff => {}
+        }
+    }
+}
+
+async fn goal_id(rig: &Rig) -> String {
+    sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = 'ledger'")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap()
+}
+
+async fn set_goal(rig: &Rig, run_state: &str) {
+    sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE lane_key = 'ledger'")
+        .bind(run_state)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+}
+
+/// Five hours under any hold count toward nothing, and the time after it still does.
+#[tokio::test]
+async fn the_clocks_stand_still_under_every_hold() {
+    for held in [
+        Held::Stop,
+        Held::PauseAll,
+        Held::GoalPause,
+        Held::LanePause,
+        Held::Quota,
+        Held::Check,
+        Held::Review,
+        Held::Parts,
+        Held::Goal("ready"),
+        Held::Goal("dispatching"),
+        Held::Goal("waiting_children"),
+        Held::Goal("waiting_event"),
+        Held::Goal("awaiting_owner"),
+        Held::Goal("paused"),
+        Held::Goal("degraded"),
+        Held::Goal("delivery_uncertain"),
+        Held::Question,
+        Held::Unreadable,
+        Held::HubOff,
+    ] {
+        let mut rig = rig(Backend::Claude, AgentState::Idle).await;
+        goal_of_ledger(&rig.pool, held.freed()).await;
+        rig.minutes(0, 5).await;
+        held.begin(&rig, 5).await;
+        if held != Held::HubOff {
+            rig.minutes(6, 305).await;
+        }
+        assert!(rig.reminders().is_empty(), "{held:?}");
+        assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "{held:?}");
+        held.end(&rig).await;
+        rig.restart();
+        // Five or six quiet minutes passed before the hold.
+        rig.minutes(306, 309).await;
+        assert!(rig.reminders().is_empty(), "{held:?}");
+        rig.minutes(310, 315).await;
+        assert_eq!(rig.reminders().len(), 1, "{held:?}");
+        rig.minutes(316, 538).await;
+        assert_eq!(rig.reminders().len(), 2, "{held:?}");
+        assert_eq!(rig.events(STALL_EVENT).await.len(), 1, "{held:?}");
+        assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "{held:?}");
+        let lane_held = || crate::supervisor::hold::lane_held(&rig.pool, "ledger");
+        assert!(!lane_held().await.unwrap(), "{held:?}");
+        // The time it really had still ends at the ceiling.
+        rig.minutes(539, 542).await;
+        assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1, "{held:?}");
+        assert!(lane_held().await.unwrap(), "{held:?}");
+    }
+}
+
+/// An earlier build counted a wait and held the lane at its ceiling. The first pass gives such a
+/// lane back to its grading; one whose agent ran, or that a person held, stays held.
+#[tokio::test]
+async fn a_lane_held_at_the_ceiling_through_a_wait_is_released_once() {
+    for (run_state, by, released) in [
+        ("verifying", CEILING_HOLD, true),
+        ("ready", CEILING_HOLD, true),
+        ("running", CEILING_HOLD, false),
+        ("verifying", "session:lead", false),
+    ] {
+        let rig = rig(Backend::Claude, AgentState::Idle).await;
+        goal_of_ledger(&rig.pool, run_state).await;
+        start_run(&rig.pool, "ledger", Ceilings::default(), T0)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE lane_oversight SET reminders_sent = 1, ceiling_reported = 1")
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        let hold = || async {
+            let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+            crate::supervisor::hold::hold_lane(&rig.pool, &runtime, "ledger", by)
+                .await
+                .unwrap()
+        };
+        let lane_held = || crate::supervisor::hold::lane_held(&rig.pool, "ledger");
+        assert!(hold().await);
+        rig.minutes(300, 319).await;
+        assert_eq!(!lane_held().await.unwrap(), released, "{run_state} {by}");
+        assert!(rig.reminders().is_empty(), "{run_state} {by}");
+        assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
+        // A later hold is real.
+        assert_eq!(hold().await, released);
+        rig.minutes(320, 340).await;
+        assert!(lane_held().await.unwrap(), "{run_state} {by}");
+    }
+}
+
 /// The block comes from the hub's own checks, so an agent that works on the goal in its pane is
 /// watched; a goal that waits is not nagged.
 #[tokio::test]
