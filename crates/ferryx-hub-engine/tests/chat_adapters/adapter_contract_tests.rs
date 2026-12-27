@@ -14,8 +14,9 @@ use ferryx_hub_core::HubError;
     feature = "hub-slack"
 ))]
 use ferryx_hub_engine::chat::adapter::Attachment;
-use ferryx_hub_engine::chat::adapter::{adapters, 
-    adapter_for, available, Abilities, ChannelAdapter};
+use ferryx_hub_engine::chat::adapter::{
+    adapter_for, adapters, available, Abilities, ChannelAdapter,
+};
 use ferryx_hub_engine::chat::intake::{intake, Incoming, Intake};
 use ferryx_hub_engine::chat::memory_adapter::{owner_turn, Room, ROOM};
 use ferryx_hub_engine::chat::owner_turn::{Ended, Engine, TEST_CONVERSATION};

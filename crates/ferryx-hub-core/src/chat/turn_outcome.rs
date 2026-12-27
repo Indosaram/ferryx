@@ -95,7 +95,6 @@ pub fn filter_reasoning(text: &str) -> String {
     re.replace_all(text, "").trim().to_owned()
 }
 
-
 /// What a chat posts when the turn completes: nothing for a silence token or a reply that was
 /// only agent scaffolding (see [`crate::outbound_redact::strip_scaffolding`]); the text without
 /// its scaffolding; a line saying the work ran but no answer was written when tools ran and the user has seen nothing

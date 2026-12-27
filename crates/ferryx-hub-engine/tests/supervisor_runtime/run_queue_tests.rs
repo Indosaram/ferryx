@@ -452,7 +452,7 @@ async fn backlog_item(f: &Fixture) -> (String, String) {
 }
 
 async fn pass(f: &Fixture) {
-    backlog_start::tick(&f.pool, &f.queue.runtime)
+    backlog_start::tick(&f.pool, &SupervisorRuntime::of_test_thread())
         .await
         .unwrap();
 }
@@ -521,7 +521,7 @@ async fn a_backlog_goal_waiting_on_a_run_question_is_left_to_the_owner() {
     let question = format!("{WORKER_BLOCKED}: which word?");
     let before = transition_goal(
         &f.pool,
-        &f.queue.runtime,
+        &SupervisorRuntime::of_test_thread(),
         &goal,
         running.revision,
         running.run_state,

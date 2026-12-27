@@ -23,8 +23,8 @@
 //! without a command has no safe shape ([`shape_key`] is `None`): it is never recorded and no
 //! history ever answers it. The history is bounded (per shape and overall) and records one
 //! answer once, however many paths (card route, terminal observer) report it.
-use crate::irreversible::tokenize;
 pub use crate::irreversible::irreversible_or_external;
+use crate::irreversible::tokenize;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 

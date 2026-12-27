@@ -225,11 +225,7 @@ pub async fn object_claim(
     }
     announce(pool, key, OBJECTION_EVENT, &detail, None).await?;
     // A supervisor goal's claim goes back to its worker with the reasons.
-    match Box::pin(crate::ports::ports().reject_claim(
-        pool, rt, key, reasons,
-    ))
-    .await
-    {
+    match Box::pin(crate::ports::ports().reject_claim(pool, rt, key, reasons)).await {
         Ok(Some(outcome)) => {
             tracing::info!(
                 lane = key,
@@ -359,7 +355,9 @@ impl Settler<'_> {
             return object(pool, rt, key, reasons).await;
         }
         match crate::ports::ports()
-            .complete_claim(pool, rt, key, close_at).await? {
+            .complete_claim(pool, rt, key, close_at)
+            .await?
+        {
             crate::supervisor::settlement::ClaimClose::NotGoal => {
                 record_close_intent(pool, key, "done claim", close_at).await?;
             }

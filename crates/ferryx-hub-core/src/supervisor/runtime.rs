@@ -33,8 +33,8 @@
 //! outside any generation's context (cron recovery): it is the live generation's while one runs,
 //! else [`SupervisorRuntime::fallback`], whose report notices the daemon forwards for its whole
 //! life, so a phone report written between generations is still pushed.
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::Serialize;

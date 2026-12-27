@@ -31,6 +31,15 @@ serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate", "macros"] }
 
 [dev-dependencies]
+chrono-tz = "0.10"
+ferryx-calendar = { path = "../ferryx-calendar" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
 ctor = "0.8"
 axum = { version = "0.8", features = ["json", "ws"] }
 ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }

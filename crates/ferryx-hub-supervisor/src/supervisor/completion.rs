@@ -79,8 +79,8 @@
 //! - Completion records its provenance (project, goal revision, host, run, request, session and
 //!   source revision, the latter only for a run on this machine) in the goal's state detail and
 //!   on every met requirement.
-pub use ferryx_hub_lanes::supervisor::settlement::Verification;
 pub use super::REMOTE_CHECK_UNAVAILABLE;
+pub use ferryx_hub_lanes::supervisor::settlement::Verification;
 use std::sync::Arc;
 use std::time::Duration;
 

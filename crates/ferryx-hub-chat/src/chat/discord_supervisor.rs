@@ -368,11 +368,13 @@ async fn open(
         true,
     )
     .await;
-    let resume = resumable.then(|| Resume::Discord(Resume::stored(&DiscordTurn {
-        inbound: inbound.clone(),
-        facts,
-        files: files.to_vec(),
-    })));
+    let resume = resumable.then(|| {
+        Resume::Discord(Resume::stored(&DiscordTurn {
+            inbound: inbound.clone(),
+            facts,
+            files: files.to_vec(),
+        }))
+    });
     turn.exchange.open(resume.as_ref()).await
 }
 

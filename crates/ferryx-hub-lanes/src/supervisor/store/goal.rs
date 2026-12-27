@@ -1,7 +1,6 @@
 use super::*;
 
-pub const GOAL_COLUMNS: &str =
-    "goal_id, supervisor_id, project_id, lane_key, owner_principal, \
+pub const GOAL_COLUMNS: &str = "goal_id, supervisor_id, project_id, lane_key, owner_principal, \
      run_state, state_detail, revision, created_at, updated_at";
 
 pub type GoalRow = (
@@ -17,9 +16,7 @@ pub type GoalRow = (
     String,
 );
 
-pub fn goal_from_row(
-    row: GoalRow,
-) -> Result<SupervisorGoal, SupervisorError> {
+pub fn goal_from_row(row: GoalRow) -> Result<SupervisorGoal, SupervisorError> {
     let (
         goal_id,
         supervisor_id,
@@ -80,9 +77,7 @@ pub type BindingRow = (
     String,
 );
 
-pub fn binding_from_row(
-    row: BindingRow,
-) -> Result<ExecutionBinding, SupervisorError> {
+pub fn binding_from_row(row: BindingRow) -> Result<ExecutionBinding, SupervisorError> {
     let (goal_id, kind, host_id, provider_session_id, run_id, generation, updated_at) = row;
     Ok(ExecutionBinding {
         goal_id,
@@ -264,7 +259,8 @@ pub async fn after_settle(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &s
     }
     if let Err(error) = crate::ports::ports()
         .report_settled(pool, rt, goal_id)
-        .await {
+        .await
+    {
         tracing::warn!(goal_id, %error, "could not report the settled goal to its origin");
     }
 }

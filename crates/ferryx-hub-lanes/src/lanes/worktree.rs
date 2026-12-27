@@ -434,7 +434,7 @@ fn agent_cache_path(entry: &str) -> Option<&str> {
 }
 
 /// Whether a `git status --porcelain` line only names such a cache, so it leaves the tree clean.
-pub(crate) fn is_agent_cache(line: &str) -> bool {
+pub fn is_agent_cache(line: &str) -> bool {
     agent_cache_path(line).is_some()
 }
 
@@ -479,7 +479,7 @@ async fn remove_worktree(repo: &Path, path: &str) -> Result<()> {
 /// Returns the uncommitted, untracked and ignored files of a tree it kept for them; empty when
 /// the tree is gone, including one already removed. Wholly ignored folders are build output and
 /// go with the tree.
-pub(crate) async fn remove_delivered_tree(tree: &Path) -> Result<Vec<String>> {
+pub async fn remove_delivered_tree(tree: &Path) -> Result<Vec<String>> {
     if !tokio::fs::try_exists(tree)
         .await
         .map_err(|error| HubError::message(format!("{}: {error}", tree.display())))?

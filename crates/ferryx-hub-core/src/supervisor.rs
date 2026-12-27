@@ -67,7 +67,9 @@ pub const ADOPT_MESSAGE_PREFIX: &str = "adopt:";
 /// session is adopted once, whichever adapter asks (migration 0025 enforces it in the schema).
 pub const ADOPT_SESSION_PREFIX: &str = "adopt-session:";
 
-pub use ferryx_hub_proto::supervisor::{ExecutionKind, OperationClass, SESSION_ALREADY_BOUND, SETUP_CONFLICT};
+pub use ferryx_hub_proto::supervisor::{
+    ExecutionKind, OperationClass, SESSION_ALREADY_BOUND, SETUP_CONFLICT,
+};
 
 /// Longest source message id, event id, run id or event key.
 pub const MAX_ID_CHARS: usize = 512;
@@ -217,8 +219,12 @@ impl SupervisorError {
             SupervisorError::CrossOwner(_) => "CROSS_OWNER",
             SupervisorError::SelfWait(_) | SupervisorError::WaitCycle { .. } => "WAIT_CYCLE",
             SupervisorError::SupervisorOwned { .. } => SUPERVISOR_OWNED,
-            SupervisorError::LegacyLaneLive { .. } => ferryx_hub_proto::supervisor::LEGACY_LANE_LIVE,
-            SupervisorError::LegacyTermsChanged { .. } => ferryx_hub_proto::supervisor::LEGACY_TERMS_CHANGED,
+            SupervisorError::LegacyLaneLive { .. } => {
+                ferryx_hub_proto::supervisor::LEGACY_LANE_LIVE
+            }
+            SupervisorError::LegacyTermsChanged { .. } => {
+                ferryx_hub_proto::supervisor::LEGACY_TERMS_CHANGED
+            }
             SupervisorError::SetupConflict(_) => SETUP_CONFLICT,
             SupervisorError::SessionAlreadyBound { .. } => SESSION_ALREADY_BOUND,
             SupervisorError::Standby { .. } => crate::holder::SUPERVISOR_STANDBY,
@@ -918,14 +924,14 @@ pub mod delivery;
 pub mod fault;
 pub mod lane_admission;
 pub mod measurements;
-pub mod panel_contract;
-pub mod runtime;
-pub mod scope;
-pub mod settings;
 pub mod model_turn;
 pub mod obligation_status;
 pub mod owner_text;
+pub mod panel_contract;
 pub mod pr_feed;
+pub mod runtime;
+pub mod scope;
+pub mod settings;
 pub mod turns;
 
 /// Refusal code of a legacy lane API (`lane.drive`, `lane.transition`, `lane.pause`,

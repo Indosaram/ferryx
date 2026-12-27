@@ -1,7 +1,6 @@
 use super::*;
 
-pub const DISPATCH_COLUMNS: &str =
-    "id, goal_id, goal_revision, ordinal, request_id, generation, \
+pub const DISPATCH_COLUMNS: &str = "id, goal_id, goal_revision, ordinal, request_id, generation, \
      instruction, state, run_id, provider_session_id, uncertain_code, claimed_at, accepted_at, \
      started_at, settled_at, uncertain_at, owner_resolved_at, created_at";
 
@@ -10,9 +9,7 @@ pub const DISPATCH_COLUMNS: &str =
 pub const IN_FLIGHT: &str = "(d.state IN ('claimed','accepted','started') \
      OR (d.state = 'uncertain' AND d.owner_resolved_at IS NULL))";
 
-pub fn dispatch_from_row(
-    row: DispatchRow,
-) -> Result<Dispatch, SupervisorError> {
+pub fn dispatch_from_row(row: DispatchRow) -> Result<Dispatch, SupervisorError> {
     Ok(Dispatch {
         id: row.id,
         goal_id: row.goal_id,

@@ -298,7 +298,7 @@ impl Governed {
 }
 
 /// Where git's subcommand is in its arguments, past the global options and their values.
-pub(super) fn git_subcommand(args: &[&str]) -> Option<usize> {
+pub fn git_subcommand(args: &[&str]) -> Option<usize> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         match *arg {
@@ -409,7 +409,7 @@ fn gh_api_merges(rest: &[&str]) -> bool {
 }
 
 /// Whether running `program` with `argv` takes [`Action::Merge`].
-pub(super) fn is_merge_action(program: &str, argv: &[String]) -> bool {
+pub fn is_merge_action(program: &str, argv: &[String]) -> bool {
     governed_argv(program, argv)
         .actions
         .contains(&Action::Merge)

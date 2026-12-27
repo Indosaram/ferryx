@@ -13,9 +13,9 @@ use super::{
     deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
 };
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
+use crate::clock::Clock;
 use crate::error::Result;
 use crate::storage::WriteTx;
-use crate::clock::Clock;
 
 /// Longest wait between passes when no deadline is armed: agent state changes are polled.
 const POLL: Duration = Duration::from_secs(60);
@@ -118,7 +118,10 @@ impl Oversight {
 impl Oversight {
     /// One pass over every live, unheld lane. Returns the earliest armed deadline.
     pub async fn tick(&self) -> Result<Option<i64>> {
-        if crate::control_state::is_paused(&self.pool).await.unwrap_or(true) {
+        if crate::control_state::is_paused(&self.pool)
+            .await
+            .unwrap_or(true)
+        {
             return Ok(None);
         }
         let now = self.clock.now_ms();

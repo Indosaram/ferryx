@@ -23,7 +23,7 @@ use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest}
 use super::plan_parts::{parts_of, PartStatus};
 use super::run_queue::cannot_work;
 use super::{RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
-use crate::lanes::worktree::{git, git_raw, is_agent_cache};
+pub use crate::lanes::worktree::{git, git_raw, is_agent_cache};
 use crate::storage::now_rfc3339;
 
 /// Opens the correction sent to a parent after a review found defects; its presence in a

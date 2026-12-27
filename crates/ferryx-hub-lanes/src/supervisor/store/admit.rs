@@ -130,8 +130,7 @@ pub async fn replayed_admission(
 }
 
 /// Status, attached pane, legacy proposal state and legacy goal mode of a legacy lane.
-pub type LegacyLaneRow =
-    (String, Option<String>, Option<String>, Option<String>);
+pub type LegacyLaneRow = (String, Option<String>, Option<String>, Option<String>);
 
 /// Refuses a legacy lane that cannot be adopted at `admitted_mode` now. `LEGACY_LANE_LIVE`: a
 /// worker attached to a lane that has not ended, a legacy goal turn `pending` or `sent` (left

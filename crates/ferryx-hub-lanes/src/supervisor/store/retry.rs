@@ -28,10 +28,7 @@ pub async fn retry_record_in(
 }
 
 /// Why `record` allows no retry at `now`, or `None` when one is due.
-pub fn retry_refusal(
-    record: &RetryRecord,
-    now: DateTime<Utc>,
-) -> Option<String> {
+pub fn retry_refusal(record: &RetryRecord, now: DateTime<Utc>) -> Option<String> {
     if record.count >= AUTO_RETRY_LIMIT {
         return Some(format!(
             "all {AUTO_RETRY_LIMIT} automatic retries were used"
@@ -76,8 +73,7 @@ pub fn launch_hold(detail: &str) -> Option<LaunchHold> {
             .map(|rest| rest.lines().next().unwrap_or("").trim().to_owned())
     };
     if is_config_launch_failure(detail) {
-        let setup =
-            reason(LAUNCH_FAILED_CONFIG).or_else(|| reason(LAUNCH_FAILED));
+        let setup = reason(LAUNCH_FAILED_CONFIG).or_else(|| reason(LAUNCH_FAILED));
         return Some(LaunchHold::Setup(setup.unwrap_or_default()));
     }
     reason(LAUNCH_FAILED).map(LaunchHold::Failed)

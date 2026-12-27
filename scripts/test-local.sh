@@ -228,6 +228,11 @@ if want crates; then
       --exclude ferryx-hub-core \
       --exclude ferryx-hub-voice \
       --exclude ferryx-hub-sync \
+      --exclude ferryx-hub-policy \
+      --exclude ferryx-hub-lanes \
+      --exclude ferryx-hub-supervisor \
+      --exclude ferryx-hub-chat \
+      --exclude ferryx-hub-ops \
       --exclude ferryx-hub-engine \
       --exclude ferryx-hub-checkpoint \
       --exclude ferryx-hub-agent \
@@ -243,7 +248,9 @@ if want crates; then
       hub_flags="--features $(IFS=,; echo "${_prefixed[*]}")"
     fi
     bash scripts/lib/cargo-test-run.sh --locked \
-      -p ferryx-hub-core -p ferryx-hub-voice -p ferryx-hub-sync -p ferryx-hub-engine \
+      -p ferryx-hub-core -p ferryx-hub-voice -p ferryx-hub-sync \
+      -p ferryx-hub-policy -p ferryx-hub-lanes -p ferryx-hub-supervisor -p ferryx-hub-chat -p ferryx-hub-ops \
+      -p ferryx-hub-engine \
       -p ferryx-hub-checkpoint -p ferryx-hub-agent -p ferryx-hub-http -p ferryx-hub \
       $hub_flags
     # 3. Excluded sub-workspaces (ferryx-rd under PipeWire, plus standalone prototype/engine crates).

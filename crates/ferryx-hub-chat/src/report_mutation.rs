@@ -1,23 +1,23 @@
 //! Owner-socket follow-ups bound to an actual gated Slack receipt.
-pub use ferryx_hub_supervisor::report_mutation::*;
 use crate::storage::WriteTx;
 use crate::{HubError, Result};
+pub use ferryx_hub_supervisor::report_mutation::*;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 /// One running call's ownership of a claim; dropping it (return, error, cancellation) ends it.
-struct Flight {
+pub struct Flight {
     token: String,
 }
 
 impl Flight {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let token = uuid::Uuid::new_v4().to_string();
         live().insert(token.clone());
         Self { token }
     }
 
-    fn lease(&self) -> (String, &'static str, i64, String) {
+    pub fn lease(&self) -> (String, &'static str, i64, String) {
         (
             self.token.clone(),
             instance(),
@@ -68,7 +68,7 @@ pub async fn reply(pool: &SqlitePool, request: &Request) -> Value {
 /// completion is final, never repeated, and stops holding the parent once its call has ended.
 /// An unknown card update is resolved only by observing its unique block IDs on Slack, never
 /// by sending it again. No later edit is claimed before that original update is observed.
-async fn perform(pool: &SqlitePool, request: &Request) -> Result<&'static str> {
+pub async fn perform(pool: &SqlitePool, request: &Request) -> Result<&'static str> {
     request.validate()?;
     if !matches!(request.change, Change::Attachment { .. }) {
         return perform_card(pool, request).await;
@@ -886,38 +886,6 @@ mod tests {
         assert_eq!(reply(&pool, &request).await["status"], "failed");
     }
 
-    #[tokio::test]
-    async fn claimed_mutation_is_not_replayed_and_identity_cannot_change() {
-        let pool = crate::storage::memory().await.unwrap();
-        let mut request = parent(&pool).await;
-        sqlx::query("INSERT INTO report_mutations(outbox_id,mutation_id,request_json,status) VALUES(?,?,?,'claimed')")
-            .bind(request.outbox_id).bind(&request.mutation_id).bind(serde_json::to_string(&request).unwrap())
-            .execute(&pool).await.unwrap();
-        assert_eq!(perform(&pool, &request).await.unwrap(), "uncertain");
-        let status = crate::control::report_status_reply(&pool, request.outbox_id).await;
-        assert_eq!(
-            status["mutations"],
-            json!([{"mutation_id":"attachment:1","delivery":"uncertain"}])
-        );
-        request.change = Change::RestoreActions;
-        assert!(perform(&pool, &request).await.is_err());
-        sqlx::query("UPDATE chat_outbox SET blocks_json='[]' WHERE id=?")
-            .bind(request.outbox_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        request.mutation_id = "restore:2".into();
-        // The attachment's call ended without an outcome: it is final and no longer holds the
-        // parent, so a later edit proceeds (here its transport is not configured, so it asks again).
-        assert_eq!(perform(&pool, &request).await.unwrap(), "recovering");
-        assert_eq!(reply(&pool, &request).await["blocked_by"], "restore:2");
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_mutations")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 2);
-    }
-
     async fn claim_as(
         pool: &SqlitePool,
         request: &Request,
@@ -1432,73 +1400,6 @@ mod tests {
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn in_flight_attachment_is_pending_until_its_call_ends_then_uncertain() {
-        let pool = crate::storage::memory().await.unwrap();
-        let mut request = parent(&pool).await;
-        sqlx::query("INSERT INTO report_mutations(outbox_id,mutation_id,request_json,status) VALUES(?,?,?,'claimed')")
-            .bind(request.outbox_id).bind(&request.mutation_id).bind(serde_json::to_string(&request).unwrap())
-            .execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM report_mutations")
-            .execute(&pool)
-            .await
-            .unwrap();
-        // The upload is still running in this process: the producer must ask again, not give up.
-        let flight = Flight::new();
-        let (token, owner, pid, until) = flight.lease();
-        claim_as(&pool, &request, &token, owner, pid, &until).await;
-        let own = reply(&pool, &request).await;
-        assert_eq!(
-            (own["delivery"].as_str(), own["progress"].as_str()),
-            (Some("pending"), Some("in_flight"))
-        );
-        let receipt = crate::control::report_status_reply(&pool, request.outbox_id).await;
-        assert_eq!(
-            receipt["mutations"],
-            json!([{"mutation_id":"attachment:1","delivery":"pending","progress":"in_flight","stalled":false}])
-        );
-        let status: String = sqlx::query_scalar(
-            "SELECT status FROM report_mutations WHERE mutation_id='attachment:1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(status, "claimed");
-        let attachment = request.clone();
-        sqlx::query("UPDATE chat_outbox SET blocks_json='[]' WHERE id=?")
-            .bind(request.outbox_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        request.mutation_id = "restore:2".into();
-        request.change = Change::RestoreActions;
-        let sibling = reply(&pool, &request).await;
-        assert_eq!(
-            (sibling["delivery"].as_str(), sibling["blocked_by"].as_str()),
-            (Some("pending"), Some("restore:2"))
-        );
-        assert_eq!(sibling["progress"], "recovering");
-        // The call ended without an outcome (restart): the completion is final and unknown.
-        drop(flight);
-        assert_eq!(perform(&pool, &attachment).await.unwrap(), "uncertain");
-        assert_eq!(perform(&pool, &attachment).await.unwrap(), "uncertain");
-        let status: String = sqlx::query_scalar(
-            "SELECT status FROM report_mutations WHERE mutation_id='attachment:1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(status, "uncertain");
-        // A non-idempotent attachment is never replayed; once final it no longer holds the parent.
-        assert_eq!(reply(&pool, &request).await["blocked_by"], "restore:2");
-        assert_eq!(perform(&pool, &attachment).await.unwrap(), "uncertain");
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_mutations")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 2);
     }
 
     #[tokio::test]

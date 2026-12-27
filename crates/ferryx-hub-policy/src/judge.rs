@@ -480,7 +480,7 @@ fn default_fallback() -> Option<Arc<dyn crate::supervisor::model_turn::ModelTurn
 }
 
 /// Today in the owner's time zone: daily caps and the breaker log reset at the owner's midnight.
-fn owner_today() -> NaiveDate {
+pub fn owner_today() -> NaiveDate {
     crate::locale::current().local_date(Utc::now())
 }
 
@@ -494,7 +494,7 @@ pub const OWNER_JUDGE_DAILY_KEY: &str = "FERRYX_HUB_JUDGE_OWNER_DAILY";
 /// Hub setting for the internal checks' daily jev cap.
 pub const INTERNAL_JUDGE_DAILY_KEY: &str = "FERRYX_HUB_JUDGE_INTERNAL_DAILY";
 /// `hub_meta` key holding the owner day whose spent owner triage budget was already alerted.
-const OWNER_BUDGET_ALERT_KEY: &str = "judge_budget_alert:owner_triage";
+pub const OWNER_BUDGET_ALERT_KEY: &str = "judge_budget_alert:owner_triage";
 /// omo's daily fallback turn cap (`OMON_JUDGE_FALLBACK_DAILY_CAP`).
 pub const FALLBACK_DAILY_CAP: usize = 50;
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -564,7 +564,9 @@ enum FallbackModel {
     /// The hub's configured model: the supervisor core of this process when one runs
     /// ([`crate::ports::PolicyPorts::configured_model`]), else [`default_fallback`], which
     /// is resolved on first use because it reads the hub env file.
-    Configured(Arc<tokio::sync::OnceCell<Option<Arc<dyn crate::supervisor::model_turn::ModelTurn>>>>),
+    Configured(
+        Arc<tokio::sync::OnceCell<Option<Arc<dyn crate::supervisor::model_turn::ModelTurn>>>>,
+    ),
 }
 
 #[derive(Clone)]
@@ -687,7 +689,10 @@ impl Judge {
         self
     }
 
-    pub fn with_fallback(mut self, fallback: Arc<dyn crate::supervisor::model_turn::ModelTurn>) -> Self {
+    pub fn with_fallback(
+        mut self,
+        fallback: Arc<dyn crate::supervisor::model_turn::ModelTurn>,
+    ) -> Self {
         self.fallback = FallbackModel::Set(Some(fallback));
         self
     }
@@ -747,15 +752,13 @@ impl Judge {
     async fn fallback_model(&self) -> Option<Arc<dyn crate::supervisor::model_turn::ModelTurn>> {
         match &self.fallback {
             FallbackModel::Set(model) => model.clone(),
-            FallbackModel::Configured(cell) => {
-                match crate::ports::ports().configured_model() {
-                    Some(core) => Some(core),
-                    None => cell
-                        .get_or_init(|| async { default_fallback() })
-                        .await
-                        .clone(),
-                }
-            }
+            FallbackModel::Configured(cell) => match crate::ports::ports().configured_model() {
+                Some(core) => Some(core),
+                None => cell
+                    .get_or_init(|| async { default_fallback() })
+                    .await
+                    .clone(),
+            },
         }
     }
 
@@ -1193,7 +1196,7 @@ impl Judge {
     /// only its own purposes, so a spent internal budget never caps owner triage. Operational
     /// purposes (`CronCause`, `CronOutcome`) keep their own reserved slice past their budget's cap
     /// (`min(reserved, cap)`). A spent owner triage budget alerts the owner once a day.
-    async fn jev_cap_reached(&self, purpose: Purpose) -> bool {
+    pub async fn jev_cap_reached(&self, purpose: Purpose) -> bool {
         let budget = purpose.budget();
         let cap = self.budget_cap(budget);
         if self.budget_count_today(budget).await < cap {
@@ -2341,89 +2344,6 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert!(notices(&pool).await.is_empty());
     }
 
-    #[tokio::test]
-    async fn a_spent_owner_triage_budget_alerts_the_owner_once_a_day() {
-        assert!(
-            crate::chat::slack::bot_token().is_none(),
-            "refusing to post a budget alert while a Slack token is configured"
-        );
-        let pool = crate::storage::memory().await.unwrap();
-        sqlx::query("INSERT INTO hub_meta(key, value) VALUES('slack_home_channel', 'C0HOME')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let judge = Judge::bare()
-            .with_pool(pool.clone())
-            .with_bin(script("echo hold"))
-            .with_budget_caps(2, 5);
-        let inbox = ["owner_must_act", "unclassified", "hold"];
-        for _ in 0..2 {
-            assert_eq!(
-                judge
-                    .choice(Purpose::InboxClass, "mail", "i", &inbox)
-                    .await
-                    .unwrap(),
-                Choice::new("hold")
-            );
-        }
-        assert!(
-            notices(&pool).await.is_empty(),
-            "no alert before the budget is spent"
-        );
-        for _ in 0..3 {
-            assert_eq!(
-                judge
-                    .choice(Purpose::InboxClass, "mail", "i", &inbox)
-                    .await
-                    .unwrap(),
-                Choice::capped("unclassified")
-            );
-        }
-        assert_eq!(
-            judge
-                .choice(Purpose::OwnerIntent, "dm", "i", &["wake", "hold"])
-                .await
-                .unwrap(),
-            Choice::capped("wake")
-        );
-        // A restarted hub (a new judge on the same database) stays silent the same day.
-        let restarted = Judge::bare().with_pool(pool.clone()).with_budget_caps(2, 5);
-        assert!(restarted.jev_cap_reached(Purpose::InboxClass).await);
-        let alerts = notices(&pool).await;
-        assert_eq!(alerts.len(), 1, "{alerts:?}");
-        assert!(alerts[0].contains(OWNER_JUDGE_DAILY_KEY), "{}", alerts[0]);
-        assert!(alerts[0].contains('2'), "{}", alerts[0]);
-        let session: String = sqlx::query_scalar("SELECT session_key FROM chat_outbox")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert!(session.contains("C0HOME"), "{session}");
-        assert_eq!(
-            owner_budget_alert_day(&pool).await,
-            Some(owner_today().to_string())
-        );
-        // Internal checks keep their own budget meanwhile.
-        assert_eq!(
-            judge
-                .choice(Purpose::Commitment, "s", "i", &["none", "hold"])
-                .await
-                .unwrap(),
-            Choice::new("hold")
-        );
-        // A lost hub_meta claim is still one post: the gate withholds the identical notice.
-        sqlx::query("DELETE FROM hub_meta WHERE key = ?")
-            .bind(OWNER_BUDGET_ALERT_KEY)
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(restarted.jev_cap_reached(Purpose::InboxClass).await);
-        assert_eq!(
-            owner_budget_alert_day(&pool).await,
-            Some(owner_today().to_string())
-        );
-        assert_eq!(notices(&pool).await.len(), 1);
-    }
-
     /// Seeds `judge_calls` rows for `purpose` in the order they were made: `failed`, then `ok`.
     async fn seed_calls(pool: &SqlitePool, purpose: &str, failed: usize, ok: usize) {
         let outcomes = std::iter::repeat_n("failed", failed).chain(std::iter::repeat_n("ok", ok));
@@ -2455,87 +2375,6 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
             .with_pool(pool.clone())
             .with_bin(script(&format!("echo 1 >> {}; echo hold", ran.display())))
             .with_caps(1000, 1000)
-    }
-
-    #[tokio::test]
-    async fn a_purpose_breaker_trips_at_half_failed_calls_and_skips_the_model() {
-        assert_eq!(PURPOSE_BREAKER_OPEN, Duration::from_secs(3600));
-        assert_eq!(PURPOSE_BREAKER_WINDOW, 50);
-        assert_eq!(PURPOSE_BREAKER_RATE, 0.5);
-        let pool = crate::storage::memory().await.unwrap();
-        let ran = std::env::temp_dir().join(format!("fx-pb-{}", uuid::Uuid::new_v4()));
-        let judge = counting_judge(&pool, &ran);
-        // 52% of the calls in the window already failed: this call completes the fiftieth, so it
-        // is the one that trips the breaker for the next hour.
-        seed_calls(&pool, "inbox_class", 26, 23).await;
-        let options = ["owner_must_act", "hold"];
-        assert_eq!(
-            judge
-                .choice(Purpose::InboxClass, "s", "i", &options)
-                .await
-                .unwrap(),
-            Choice::new("hold")
-        );
-        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1);
-        let states = purpose_breaker_states(&pool).await.unwrap();
-        assert_eq!(states.len(), 1);
-        assert_eq!(states[0].purpose, "inbox_class");
-        assert!(states[0].closed_at.is_none());
-        assert!(states[0].trip_notice_at.is_some());
-        assert!(
-            states[0].trip_baseline.contains("broken="),
-            "{}",
-            states[0].trip_baseline
-        );
-        // The trip is logged, never queued to the owner chat; `hub status` lists it instead.
-        assert!(
-            notices(&pool).await.is_empty(),
-            "a breaker trip queues no chat_outbox row"
-        );
-        let status =
-            crate::control::status_report(&pool, &crate::control::LiveHub::default()).await;
-        assert_eq!(
-            status["judgeBreakers"].as_array().map(Vec::len),
-            Some(1),
-            "{status}"
-        );
-        assert_eq!(status["judgeBreakers"][0]["purpose"], "inbox_class");
-        assert_eq!(
-            status["judgeBreakers"][0]["openedAt"].as_str(),
-            Some(states[0].opened_at.as_str())
-        );
-        assert_eq!(
-            status["judgeBreakers"][0]["openUntil"].as_str(),
-            Some(states[0].open_until.as_str())
-        );
-
-        // While open the purpose answers conservatively and never reaches the binary.
-        assert_eq!(
-            judge
-                .choice(Purpose::InboxClass, "s", "i", &options)
-                .await
-                .unwrap(),
-            Choice::capped("owner_must_act")
-        );
-        assert_eq!(
-            std::fs::read_to_string(&ran).unwrap().lines().count(),
-            1,
-            "a held call sends nothing to the model"
-        );
-        let rows = calls(&pool).await;
-        assert!(
-            rows.iter()
-                .any(|(_, outcome, _)| outcome == "breaker_open:owner_must_act"),
-            "{rows:?}"
-        );
-        // Another semantic purpose keeps calling its model.
-        assert_eq!(
-            judge
-                .choice(Purpose::Commitment, "s", "i", &["none", "hold"])
-                .await
-                .unwrap(),
-            Choice::new("hold")
-        );
     }
 
     #[tokio::test]

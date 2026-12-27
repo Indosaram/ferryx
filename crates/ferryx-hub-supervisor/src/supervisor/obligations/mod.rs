@@ -398,7 +398,7 @@ pub async fn note_status(pool: &SqlitePool, adapter: &str, source_message_id: &s
 /// continuation lists it.
 pub const UNANSWERED: &str = "unanswered";
 
-async fn load(pool: &SqlitePool, id: i64) -> crate::error::Result<Option<Obligation>> {
+pub async fn load(pool: &SqlitePool, id: i64) -> crate::error::Result<Option<Obligation>> {
     Ok(
         sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE id = ?")
             .bind(id)

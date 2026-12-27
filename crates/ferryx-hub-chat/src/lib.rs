@@ -2,12 +2,12 @@
 //! the lower crates is reachable here under the same path.
 #![deny(clippy::print_stdout)]
 
+pub use ferryx_hub_supervisor::*;
 #[cfg(feature = "hub-voice")]
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_voice::{codex_speech, realtime_speech};
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
-pub use ferryx_hub_supervisor::*;
 
 pub mod chat;
 #[cfg(feature = "hub-discord")]
@@ -16,3 +16,10 @@ pub mod ports;
 pub mod report_adoption;
 pub mod report_mutation;
 pub mod voice_session;
+
+/// The unit tests of this crate post through the real adapters, not the stand-ins.
+#[cfg(test)]
+#[ctor::ctor]
+fn register_adapters_for_tests() {
+    chat::adapter::register(chat::ADAPTERS);
+}

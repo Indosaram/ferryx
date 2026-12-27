@@ -760,7 +760,9 @@ async fn cron(env: &SlashEnv<'_>, action: &str) -> Result<SlashReply> {
     if action != "list" {
         return Ok(SlashReply::public("Usage: `/omo-cron [list]`"));
     }
-    let lines = crate::ports::ports().schedule_health_lines(env.pool).await?;
+    let lines = crate::ports::ports()
+        .schedule_health_lines(env.pool)
+        .await?;
     // `health_lines` also carries the supervisor measurement table; only job lines are jobs.
     let jobs = lines.iter().filter(|line| line.starts_with("• ")).count();
     Ok(SlashReply::public(format!(
@@ -1251,50 +1253,6 @@ mod tests {
             team_id: "T1".into(),
             thread_ts: None,
         }
-    }
-
-    #[tokio::test]
-    async fn yolo_cron_stop_and_huddle_follow_the_gateway() {
-        let pool = crate::storage::memory().await.unwrap();
-        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, next_run_at) VALUES('daily','0 9 * * *','{}','2026-10-23T00:00:00Z')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let control = RecordingControl::default();
-        let env = SlashEnv {
-            pool: &pool,
-            owner_id: "UOWNER",
-            bot_user_id: "B1",
-            control: &control,
-            meta_session_id: "meta",
-            huddle_enabled: false,
-            model: None,
-        };
-        let yolo = execute(&env, &invocation("/omo-yolo", "on")).await.unwrap();
-        assert!(yolo.ephemeral);
-        assert!(yolo.text.contains("YOLO is on"));
-        let listed = execute(&env, &invocation("/omo-cron", "list"))
-            .await
-            .unwrap();
-        assert!(listed.text.contains("daily"));
-        let stopped = execute(&env, &invocation("/omo-stop", "")).await.unwrap();
-        assert!(stopped.text.contains("Stopped"));
-        assert!(matches!(
-            control.ops.lock().unwrap().last(),
-            Some((_, AgentOp::Stop { session_id, .. })) if session_id == "meta"
-        ));
-        let huddle = execute(&env, &invocation("/omo-huddle", "status"))
-            .await
-            .unwrap();
-        assert!(huddle.text.contains("huddles are off"));
-        let stranger = SlashInvocation {
-            user_id: "USTRANGER".into(),
-            ..invocation("/omo-status", "")
-        };
-        let refused = execute(&env, &stranger).await.unwrap();
-        assert!(refused.text.contains("not authorized"));
-        let line = huddle_line(&HuddleAction::Join("https://slack.example/huddle".into()));
-        assert!(line.contains("\"op\":\"join\""));
     }
 
     #[test]

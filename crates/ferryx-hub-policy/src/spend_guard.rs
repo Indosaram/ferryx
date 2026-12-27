@@ -856,7 +856,7 @@ const NO_HARNESS_GAP_SECS: i64 = 300;
 /// that has lasted a minute and at most once a day. `listed` says why for each harness. A stop the
 /// owner asked for is not reported back.
 pub async fn tell_no_harness(pool: &SqlitePool, goal_id: &str, listed: &str) -> Result<()> {
-    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+    if crate::control_state::supervisor_stopped(pool).await? {
         return Ok(());
     }
     let now = chrono::Utc::now();

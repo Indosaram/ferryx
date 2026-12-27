@@ -506,15 +506,16 @@ pub fn register(adapters: &'static [&'static dyn ChannelAdapter]) {
     let _ = ADAPTERS.set(adapters);
 }
 
-/// Every messenger with an implementation.
+/// Every messenger with an implementation. Tests of the crates below the adapters see stand-ins.
 ///
 /// # Panics
 /// When no composition root registered them: a process that reads hub settings without
 /// `ferryx_hub_engine::install` would otherwise silently have no messenger.
 pub fn adapters() -> &'static [&'static dyn ChannelAdapter] {
-    ADAPTERS
-        .get()
-        .expect("ferryx_hub_engine::install registers the messenger adapters first")
+    let registered = ADAPTERS.get().copied();
+    #[cfg(any(test, feature = "test-support"))]
+    let registered = registered.or(Some(super::test_messengers::MESSENGERS));
+    registered.expect("ferryx_hub_engine::install registers the messenger adapters first")
 }
 
 /// The adapter of the messenger named `platform`.

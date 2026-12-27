@@ -1,5 +1,5 @@
-use crate::lanes::dispatch::BATCH_WINDOW_SECS;
 use super::*;
+use crate::lanes::dispatch::BATCH_WINDOW_SECS;
 
 pub type WakeRow = (
     i64,

@@ -126,7 +126,7 @@ pub struct OpenRequest {
 }
 
 impl OpenRequest {
-    pub(super) fn hold(pool: &SqlitePool, adapter: &str, source_message_id: &str) -> Self {
+    pub fn hold(pool: &SqlitePool, adapter: &str, source_message_id: &str) -> Self {
         Self {
             pool: pool.clone(),
             running: Running::hold((adapter.to_owned(), source_message_id.to_owned())),

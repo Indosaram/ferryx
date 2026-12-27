@@ -661,9 +661,7 @@ pub async fn handle_owner_message(
         return Ok(None);
     }
     // The owner's direct commands need no judge and no model.
-    if let Some(reply) = crate::ports::ports()
-        .owner_command(pool, text)
-        .await {
+    if let Some(reply) = crate::ports::ports().owner_command(pool, text).await {
         return Ok(Some(reply));
     }
     let alerts = match thread_ts {

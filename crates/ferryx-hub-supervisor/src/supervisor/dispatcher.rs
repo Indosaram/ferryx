@@ -49,10 +49,10 @@
 //! ([`SupervisorRuntime::poke_dispatcher`]). Admissions committed by another
 //! process reach it through the durable ready intent and the bounded [`DISPATCH_RESCAN`].
 //! That rescan is a database query, never a model call.
+pub use super::TURN_LIMIT;
 pub use super::{
     DISPATCH_RESCAN, LAUNCH_FAILED, LAUNCH_FAILED_CONFIG, LEGACY_WORKSPACE_LAUNCH_FAILURE,
 };
-pub use super::TURN_LIMIT;
 use std::sync::Arc;
 use std::time::Duration;
 

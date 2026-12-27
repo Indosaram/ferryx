@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use std::sync::Mutex;
+
 use super::*;
 use crate::error::Result as HubResult;
+use crate::supervisor::admission::OwnerChoices;
 use crate::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionControl, SessionRef};
 use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::{bind_project_host, create_project, ensure_identity};

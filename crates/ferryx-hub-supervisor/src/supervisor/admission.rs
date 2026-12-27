@@ -24,9 +24,7 @@
 //! [`super::dispatcher::poke`]. One made in another process (`ferryx-cli mcp`) is picked up
 //! from the durable ready intent by the dispatcher's rescan.
 pub use super::goal_grant;
-pub use super::turns::{
-    admitted_goals, ActorContext, AdmittedWork, OwnerChoices, SubmitOutcome,
-};
+pub use super::turns::{admitted_goals, ActorContext, AdmittedWork, OwnerChoices, SubmitOutcome};
 use std::collections::BTreeSet;
 
 use sqlx::SqlitePool;

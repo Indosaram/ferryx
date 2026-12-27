@@ -26,9 +26,9 @@
 //! reaches the hub over its owner-only control socket. No approval secret is ever minted into a
 //! chat message: owner notices go to the Slack home channel, which other people can read.
 pub use crate::lanes::dispatch::sibling_claim_busy as is_busy_error;
-pub use crate::supervisor::lane_origin::CRON_LANE_KEY_PREFIX as LANE_KEY_PREFIX;
 pub use crate::outbound_redact::redact_token;
 use crate::storage::WriteTx;
+pub use crate::supervisor::lane_origin::CRON_LANE_KEY_PREFIX as LANE_KEY_PREFIX;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 

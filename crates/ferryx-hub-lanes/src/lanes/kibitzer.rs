@@ -512,6 +512,8 @@ fn owner_items_section(rows: &[OwnerItemRow]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::*;
 
     #[test]

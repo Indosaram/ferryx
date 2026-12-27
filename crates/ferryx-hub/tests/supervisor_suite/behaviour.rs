@@ -972,8 +972,7 @@ mod slack {
                         panic!("a Slack request");
                     };
                     let admitted = serde_json::from_value(admitted).unwrap();
-                    ferryx_hub::chat::slack_turn::run_admitted_turn(&config, &pool, admitted)
-                        .await;
+                    ferryx_hub::chat::slack_turn::run_admitted_turn(&config, &pool, admitted).await;
                     assert_eq!(open(&pool).await, [], "answered");
                 })
                 .await;

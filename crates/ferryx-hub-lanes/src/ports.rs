@@ -59,11 +59,65 @@ pub fn install(ports: &'static dyn LanePorts) {
 /// # Panics
 /// When no composition root installed the ports.
 pub fn ports() -> &'static dyn LanePorts {
-    *PORTS
-        .get()
-        .expect("ferryx_hub_engine::install provides the lane ports first")
+    let installed = PORTS.get().copied();
+    #[cfg(any(test, feature = "test-support"))]
+    let installed = installed.or(Some(&test_ports::NoUpperLayers));
+    installed.expect("ferryx_hub_engine::install provides the lane ports first")
 }
 
 pub(crate) fn installed_model() -> std::sync::Arc<dyn crate::supervisor::model_turn::ModelTurn> {
     ferryx_hub_policy::ports::ports().installed_model()
+}
+
+/// The lane layer alone, for the tests of the crates below the composition root: no lane belongs
+/// to a goal or to a cron remediation.
+#[cfg(any(test, feature = "test-support"))]
+mod test_ports {
+    use super::*;
+
+    pub struct NoUpperLayers;
+
+    #[async_trait]
+    impl LanePorts for NoUpperLayers {
+        async fn complete_claim(
+            &self,
+            _: &SqlitePool,
+            _: &SupervisorRuntime,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> crate::error::Result<ClaimClose> {
+            Ok(ClaimClose::NotGoal)
+        }
+
+        async fn reject_claim(
+            &self,
+            _: &SqlitePool,
+            _: &SupervisorRuntime,
+            _: &str,
+            _: &[String],
+        ) -> Result<Option<Verification>, SupervisorError> {
+            Ok(None)
+        }
+
+        async fn report_settled(
+            &self,
+            _: &SqlitePool,
+            _: &SupervisorRuntime,
+            _: &str,
+        ) -> Result<(), SupervisorError> {
+            Ok(())
+        }
+
+        async fn cron_event(&self, _: &str, _: &str) -> crate::error::Result<bool> {
+            Ok(false)
+        }
+
+        async fn cron_lane_checks(
+            &self,
+            _: &SqlitePool,
+            _: &str,
+        ) -> crate::error::Result<Option<Vec<SignalResult>>> {
+            Ok(None)
+        }
+    }
 }

@@ -41,6 +41,7 @@ uuid = { version = "1", features = ["v4"] }
 ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor" }
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["json", "ws"] }
 ferryx-hub-chat = { path = "../ferryx-hub-chat", features = ["test-support"] }
 ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

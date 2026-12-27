@@ -74,7 +74,8 @@ pub enum Change {
 
 /// Mutations that still hold the parent: any claim, and an unknown card update (awaiting
 /// read-back). An unknown attachment completion is final and no longer holds later edits.
-pub const OPEN: &str = "(status='claimed' AND json_extract(request_json,'$.change.kind')='attachment')";
+pub const OPEN: &str =
+    "(status='claimed' AND json_extract(request_json,'$.change.kind')='attachment')";
 
 /// How long a claim is expected to run (each Slack call times out within 60 seconds). Past it
 /// status reports the claim as stalled. Expiry never proves the request finished and never

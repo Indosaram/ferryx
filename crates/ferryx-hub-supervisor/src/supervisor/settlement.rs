@@ -14,14 +14,13 @@
 //! 4. **Reject.** Any failure, or an objection, is an automatic rejection ([`reject_claim`]): the
 //!    goal goes back to the worker with the reasons as a corrective run within its turn budget,
 //!    and the reasons are posted to the conversation the goal came from.
-pub use ferryx_hub_lanes::supervisor::settlement::*;
 use chrono::{DateTime, Utc};
+pub use ferryx_hub_lanes::supervisor::settlement::*;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::completion::{
-    correct_goal, RunEvidence, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED,
-    VERIFIED,
+    correct_goal, RunEvidence, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED, VERIFIED,
 };
 use super::dispatcher::LANE_PAUSED;
 use super::goal_delivery::{self, Mode};

@@ -189,7 +189,10 @@ async fn an_awaiting_owner_goal_is_queued_into_its_slack_thread() {
         .await
         .unwrap();
     let goal_id = fx
-        .goal(fx.request(ferryx_hub_engine::chat::slack::PROVIDER, Some(binding.binding_id.clone())))
+        .goal(fx.request(
+            ferryx_hub_engine::chat::slack::PROVIDER,
+            Some(binding.binding_id.clone()),
+        ))
         .await;
     let goal = ferryx_hub_engine::supervisor::goal_of(&fx.pool, &goal_id)
         .await
@@ -207,7 +210,13 @@ async fn an_awaiting_owner_goal_is_queued_into_its_slack_thread() {
     )
     .await
     .unwrap();
-    let session = session_of(ferryx_hub_engine::chat::slack::PROVIDER, "C1", "111.222", OWNER).storage_key();
+    let session = session_of(
+        ferryx_hub_engine::chat::slack::PROVIDER,
+        "C1",
+        "111.222",
+        OWNER,
+    )
+    .storage_key();
     let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = ?")
         .bind(&session)
         .fetch_one(&fx.pool)
@@ -261,7 +270,10 @@ async fn a_telegram_goal_is_reported_in_its_private_chat_at_once() {
         .await
         .unwrap();
     let goal_id = fx
-        .goal(fx.request(ferryx_hub_engine::chat::telegram::PROVIDER, Some(binding.binding_id)))
+        .goal(fx.request(
+            ferryx_hub_engine::chat::telegram::PROVIDER,
+            Some(binding.binding_id),
+        ))
         .await;
     settle(
         &fx.pool,
@@ -278,7 +290,12 @@ async fn a_telegram_goal_is_reported_in_its_private_chat_at_once() {
     .await
     .unwrap();
     assert!(reported);
-    let session = session_of(ferryx_hub_engine::chat::telegram::PROVIDER, "4242", "", OWNER);
+    let session = session_of(
+        ferryx_hub_engine::chat::telegram::PROVIDER,
+        "4242",
+        "",
+        OWNER,
+    );
     assert_eq!(
         (
             session.platform.as_str(),
@@ -348,9 +365,18 @@ async fn slack_goal(fx: &Fixture) -> (String, String) {
         .await
         .unwrap();
     let goal_id = fx
-        .goal(fx.request(ferryx_hub_engine::chat::slack::PROVIDER, Some(binding.binding_id)))
+        .goal(fx.request(
+            ferryx_hub_engine::chat::slack::PROVIDER,
+            Some(binding.binding_id),
+        ))
         .await;
-    let session = session_of(ferryx_hub_engine::chat::slack::PROVIDER, "C1", "111.222", OWNER).storage_key();
+    let session = session_of(
+        ferryx_hub_engine::chat::slack::PROVIDER,
+        "C1",
+        "111.222",
+        OWNER,
+    )
+    .storage_key();
     (goal_id, session)
 }
 

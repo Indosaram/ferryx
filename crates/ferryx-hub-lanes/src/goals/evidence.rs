@@ -358,7 +358,7 @@ fn script_index(argv: &[String]) -> Option<usize> {
 /// was created at, before any worker turn. A delivery repair works in the repaired goal's
 /// worktree and keeps the revision admitted for that one.
 async fn admitted_revision(pool: &SqlitePool, lane_key: &str) -> Result<Option<String>, GoalError> {
-    let lane_key = crate::supervisor::delivery_driver::tree_lane(pool, lane_key).await?;
+    let lane_key = crate::supervisor::lane_origin::tree_lane(pool, lane_key).await?;
     Ok(sqlx::query_scalar(
         "SELECT start_commit FROM lane_owned_worktrees
           WHERE lane_key = ? AND start_commit IS NOT NULL ORDER BY rowid LIMIT 1",

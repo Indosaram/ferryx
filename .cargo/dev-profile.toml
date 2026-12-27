@@ -175,6 +175,42 @@ debug = "line-tables-only"
 [profile.dev.package.ferryx-hub]
 debug = "line-tables-only"
 
+[profile.dev.package.ferryx-hub-core]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-voice]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-sync]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-policy]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-lanes]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-supervisor]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-chat]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-ops]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-engine]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-checkpoint]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-agent]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-http]
+debug = "line-tables-only"
+
 [profile.dev.package.ferryx-hub-proto]
 debug = "line-tables-only"
 

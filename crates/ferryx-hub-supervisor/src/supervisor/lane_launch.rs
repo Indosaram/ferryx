@@ -52,7 +52,7 @@ pub async fn context(
     cwd: &str,
 ) -> Result<LaneLaunch, SupervisorError> {
     // A delivery repair opens in the repaired goal's worktree.
-    let tree_lane = super::delivery_driver::tree_lane(pool, &goal.lane_key).await?;
+    let tree_lane = super::lane_origin::tree_lane(pool, &goal.lane_key).await?;
     let owned: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT path, repo, host_id FROM lane_owned_worktrees
          WHERE lane_key = ? AND path = ? AND state = 'registered' AND branch IS NOT NULL

@@ -39,7 +39,53 @@ pub fn install(ports: &'static dyn PolicyPorts) {
 /// # Panics
 /// When no composition root installed the ports.
 pub fn ports() -> &'static dyn PolicyPorts {
-    *PORTS
-        .get()
-        .expect("ferryx_hub_engine::install provides the policy ports first")
+    let installed = PORTS.get().copied();
+    #[cfg(any(test, feature = "test-support"))]
+    let installed = installed.or(Some(&test_ports::NoUpperLayers));
+    installed.expect("ferryx_hub_engine::install provides the policy ports first")
+}
+
+/// The policy layer alone, for the tests of the crates below the composition root.
+#[cfg(any(test, feature = "test-support"))]
+mod test_ports {
+    use super::*;
+    use crate::error::HubError;
+
+    pub struct NoUpperLayers;
+
+    struct NoModel;
+
+    #[async_trait]
+    impl ModelTurn for NoModel {
+        async fn complete(&self, _: &str) -> Result<String> {
+            Err(HubError::message("no supervisor core runs in this test"))
+        }
+    }
+
+    #[async_trait]
+    impl PolicyPorts for NoUpperLayers {
+        fn configured_model(&self) -> Option<Arc<dyn ModelTurn>> {
+            None
+        }
+
+        fn installed_model(&self) -> Arc<dyn ModelTurn> {
+            Arc::new(NoModel)
+        }
+
+        async fn owner_command(&self, _: &SqlitePool, _: &str) -> Option<String> {
+            None
+        }
+
+        async fn reconcile_uncertain_reports(&self, _: &SqlitePool) -> Result<()> {
+            Ok(())
+        }
+
+        async fn drain_deferred_attachments(&self, _: &SqlitePool) -> Result<()> {
+            Ok(())
+        }
+
+        async fn reconcile_report_cards(&self, _: &SqlitePool) -> Result<()> {
+            Ok(())
+        }
+    }
 }

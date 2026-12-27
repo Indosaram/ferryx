@@ -100,8 +100,7 @@ impl ferryx_hub_lanes::ports::LanePorts for Wiring {
     }
 
     async fn cron_event(&self, body: &str, lead: &str) -> Result<bool, HubError> {
-        cron_remediate::handle_event(body, lead)
-            .await
+        cron_remediate::handle_event(body, lead).await
     }
 
     async fn cron_lane_checks(
@@ -115,7 +114,11 @@ impl ferryx_hub_lanes::ports::LanePorts for Wiring {
 
 #[async_trait]
 impl ferryx_hub_supervisor::ports::SupervisorPorts for Wiring {
-    async fn cron_publish_hold(&self, pool: &SqlitePool, lane: &str) -> Result<Option<String>, HubError> {
+    async fn cron_publish_hold(
+        &self,
+        pool: &SqlitePool,
+        lane: &str,
+    ) -> Result<Option<String>, HubError> {
         cron_remediate::publish_hold(pool, lane).await
     }
 }

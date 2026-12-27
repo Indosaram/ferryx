@@ -503,7 +503,9 @@ impl DecisionGate {
 
     /// Whether the owner paused the supervisor. A pause flag that cannot be read counts as set.
     pub async fn paused(&self) -> bool {
-        crate::control_state::is_paused(&self.pool).await.unwrap_or(true)
+        crate::control_state::is_paused(&self.pool)
+            .await
+            .unwrap_or(true)
     }
 
     pub async fn session_paused(&self, session: &SessionRef) -> bool {

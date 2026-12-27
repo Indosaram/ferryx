@@ -49,6 +49,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "work named by a Slack thread",
     ),
     ("supervisor/setup.rs", "the Slack owner principal"),
+    (
+        "supervisor/store/identity.rs",
+        "the Slack owner principal `slack:<team>:<user>`",
+    ),
     ("voice_session.rs", "Discord voice"),
 ];
 
@@ -67,6 +71,7 @@ fn exempt(path: &str) -> bool {
         || path.contains("/tests/")
         || path == "supervisor/fake_core_host.rs"
         || path == "chat/memory_adapter.rs"
+        || path == "chat/test_messengers.rs"
         || messengers().any(|id| path.starts_with(&format!("chat/{id}")))
 }
 

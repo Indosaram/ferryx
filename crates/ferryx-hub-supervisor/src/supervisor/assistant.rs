@@ -2286,7 +2286,9 @@ mod loop_tests {
     #[tokio::test]
     async fn a_paused_supervisor_never_wakes_for_projects() {
         let rig = rig().await;
-        crate::control_state::set_paused(&rig.pool, true).await.unwrap();
+        crate::control_state::set_paused(&rig.pool, true)
+            .await
+            .unwrap();
         for minute in 0..5 {
             let state = if minute % 2 == 0 {
                 "blocked"
@@ -2296,7 +2298,9 @@ mod loop_tests {
             rig.fleet.set(vec![session(state, "task", None)]);
             assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
         }
-        crate::control_state::set_paused(&rig.pool, false).await.unwrap();
+        crate::control_state::set_paused(&rig.pool, false)
+            .await
+            .unwrap();
         // The assistant's own switch, and the supervisor's, stop it as well.
         settings::set_assistant(
             &rig.pool,

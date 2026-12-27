@@ -291,6 +291,21 @@ debug = "line-tables-only"
 [profile.dev.package.ferryx-hub-sync]
 debug = "line-tables-only"
 
+[profile.dev.package.ferryx-hub-policy]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-lanes]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-supervisor]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-chat]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-ops]
+debug = "line-tables-only"
+
 [profile.dev.package.ferryx-hub-engine]
 debug = "line-tables-only"
 
