@@ -532,10 +532,13 @@ async fn a_held_delivery_review_is_told_while_it_waits() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let goal = pinned_goal(&pool, "provider/large").await;
     goal_waits(&pool, Some("over the limit")).await;
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'completed'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE lanes SET status = 'verified_done';
+         UPDATE supervisor_goals SET run_state = 'completed'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO supervisor_deliveries(goal_id, mode, state, head, created_at, updated_at)
          VALUES(?, 'local', 'reviewing', 'abc', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
