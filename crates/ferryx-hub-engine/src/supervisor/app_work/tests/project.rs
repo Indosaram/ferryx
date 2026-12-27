@@ -1714,6 +1714,39 @@ async fn a_question_answer_cut_off_before_admission_is_finished_without_a_submit
     assert_eq!(goal_target(&pool).await.0, answered.selected);
 }
 
+/// The next run of a cut-off answer wants to queue work and is refused: the question opens again
+/// and its work does not start in place of what was refused.
+#[tokio::test]
+async fn a_refused_backlog_item_starts_no_work_of_the_answered_question() {
+    let pool = many_project_pool().await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-refused1", "고쳐줘").await;
+    let (question_id, _) = newest_question(&pool, "project").await;
+    let actor = APP_TURNS.actor(OWNER, "req-refused2", "1");
+    crate::supervisor::questions::answer_question(&pool, &actor, &question_id, "1")
+        .await
+        .unwrap()
+        .expect("option 1 answers the question");
+
+    let turn = t21_turn("req-refused2", "1");
+    let add = WorkToolCall::BacklogAdd {
+        title: "readme fix".into(),
+        requirements: vec![r#"Tests pass | check: command ["cargo","test"]"#.into()],
+        project: Some("no such project".into()),
+        cwd: None,
+        checks: Vec::new(),
+        priority: 2,
+    };
+    let refused = tools.handle(app(Some(turn.token()), add)).await;
+    refused.unwrap_err();
+    tools.finish_turn(&app_scope(), turn.token()).await;
+
+    assert!(turn.outcomes().is_empty());
+    assert_eq!(goals(&pool).await, 0);
+    let open = (question_id, "open".to_owned());
+    assert_eq!(newest_question(&pool, "project").await, open);
+}
+
 /// The next run of a cut-off answer sends the owner's words to a running goal instead: the work
 /// the question held is not admitted on top of it, at the end of the turn or by a later run.
 #[tokio::test]

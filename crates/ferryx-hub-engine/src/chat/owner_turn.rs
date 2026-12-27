@@ -200,14 +200,22 @@ pub async fn started_anyway(
             SubmitOutcome::Admitted(_) | SubmitOutcome::AwaitingOwner(_)
         )
     });
-    if !started && record.corrected.is_empty() {
+    let shown = started || !record.corrected.is_empty();
+    if !shown && !record.queued {
         return None;
     }
     let failure = super::turn_outcome::owner_failure_text(error);
-    let kept = crate::locale::text(
-        "그래도 이 메시지로 아래 작업은 이미 등록됐으니 다시 보내지 마세요.",
-        "What this message had already set going is below, so do not send it again.",
-    );
+    let kept = if shown {
+        crate::locale::text(
+            "그래도 이 메시지로 아래 작업은 이미 등록됐으니 다시 보내지 마세요.",
+            "What this message had already set going is below, so do not send it again.",
+        )
+    } else {
+        crate::locale::text(
+            "그래도 이 메시지의 작업은 이미 백로그에 있으니 다시 보내지 마세요.",
+            "What this message asked for is already in the backlog, so do not send it again.",
+        )
+    };
     let text = finish_reply(
         pool,
         place.owner,

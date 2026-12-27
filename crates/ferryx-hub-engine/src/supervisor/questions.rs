@@ -860,6 +860,13 @@ pub async fn withdraw(
     }
 }
 
+/// Opens the question `actor`'s message answered again while its turn goes on ([`reopen_answer`]).
+pub async fn reopen(pool: &SqlitePool, actor: &ActorContext) -> Result<(), AdmissionError> {
+    let mut conn = pool.acquire().await?;
+    reopen_answer(&mut conn, &source_of(actor), TurnEnded::Completed).await?;
+    Ok(())
+}
+
 /// `actor`'s message went to work that already runs, so neither a question it answered without
 /// admitting that question's work nor one an earlier run of it asked asks anything any more.
 pub async fn supersede_unfinished(

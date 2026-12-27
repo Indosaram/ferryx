@@ -854,13 +854,13 @@ async fn a_run_signs_in_as_the_account_it_names_and_waits_when_there_is_none() {
     crate::spend_guard::send_notices(&f.pool, "slack:C:U")
         .await
         .unwrap();
-    let told = told(&f.pool).await;
+    let told = told_of_gone(&f.pool).await;
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("no account gone"), "{told:?}");
 }
 
 /// The messages for the owner about `gone` that were not taken back.
-async fn told(pool: &SqlitePool) -> Vec<String> {
+async fn told_of_gone(pool: &SqlitePool) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT text FROM chat_outbox WHERE cancelled_at IS NULL AND instr(text, 'gone') > 0",
     )
@@ -887,7 +887,7 @@ async fn the_owner_is_told_when_the_agent_he_named_cannot_start() {
             .await
             .unwrap();
     }
-    let told = told(&f.pool).await;
+    let told = told_of_gone(&f.pool).await;
     assert_eq!(told.len(), 1, "{told:?}");
 }
 

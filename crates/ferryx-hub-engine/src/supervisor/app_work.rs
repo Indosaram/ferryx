@@ -621,8 +621,27 @@ impl AppWorkTools {
         Ok(())
     }
 
-    /// The message went to work that already runs: a question an earlier run of it answered or
-    /// asked asks nothing more. One this turn itself asked or answered stands: its reply shows it.
+    /// The message was to queue work and that was refused: a question it is recorded as the answer
+    /// of opens again, so the end of the turn does not start that question's work instead.
+    async fn reopen_answered(&self, turn: Option<u64>) -> Result<(), WorkToolRejection> {
+        let turns = self.runtime.turns();
+        let owner = match turns.origin(turn).principal {
+            Some(principal) => principal,
+            None => admission::installation_owner(&self.pool)
+                .await
+                .map_err(|error| refused(&error))?,
+        };
+        if let Some(actor) = turn_actor(turns, &self.channel, &owner, turn) {
+            questions::reopen(&self.pool, &actor)
+                .await
+                .map_err(|error| refused(&error))?;
+        }
+        Ok(())
+    }
+
+    /// The message went to work that already runs or to the backlog: a question an earlier run of it
+    /// answered or asked asks nothing more. One this turn itself asked or answered through a submit
+    /// stands: its reply shows it.
     async fn supersede_unanswered(
         &self,
         actor: &ActorContext,
@@ -762,8 +781,14 @@ impl WorkToolHandler for AppWorkTools {
         // A refused or failed piece of work is part of the turn: the reply must say that
         // nothing was registered by it.
         let changes_work = changes_work(&request.call);
+        let queues = matches!(request.call, WorkToolCall::BacklogAdd { .. });
         let answer = self.dispatch(request).await;
         if let Err(rejection) = &answer {
+            if queues {
+                if let Err(error) = self.reopen_answered(turn).await {
+                    tracing::warn!(code = %error.code, message = %error.message, "the question of a refused backlog item was not opened again");
+                }
+            }
             if changes_work {
                 let code = rejection.code.clone();
                 self.runtime

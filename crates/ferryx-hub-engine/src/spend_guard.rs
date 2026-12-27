@@ -1193,7 +1193,10 @@ async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)
     let goals: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT g.goal_id, l.title, substr(l.queued_reason, length(?1) + 1)
            FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
-          WHERE instr(l.queued_reason, ?1) = 1 AND g.run_state IN ('ready', 'verifying')
+          WHERE instr(l.queued_reason, ?1) = 1
+            AND (g.run_state IN ('ready', 'verifying')
+                 OR EXISTS (SELECT 1 FROM supervisor_deliveries d
+                             WHERE d.goal_id = g.goal_id AND d.state = 'reviewing'))
             AND NOT EXISTS (SELECT 1 FROM lane_pauses p
                              WHERE p.lane_key = l.key AND p.resumed_at IS NULL)",
     )
@@ -2518,6 +2521,32 @@ mod tests {
             assert!(unposted(&pool).await.is_empty(), "{over}");
             assert_eq!(send_notices(&pool, "slack:C:U").await.unwrap(), 0, "{over}");
         }
+    }
+
+    /// The goal of a delivery is completed already; its held review is told all the same.
+    #[tokio::test]
+    async fn a_held_delivery_review_is_told_while_it_waits() {
+        let pool = crate::storage::memory().await.unwrap();
+        let goal = pinned_goal(&pool, "provider/large").await;
+        goal_waits(&pool, Some("over the limit")).await;
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_deliveries(goal_id, mode, state, head, created_at, updated_at)
+             VALUES(?, 'local', 'reviewing', 'abc', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(waiting_here(&pool).await.len(), 1);
+        sqlx::query("UPDATE supervisor_deliveries SET state = 'landing'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(waiting_here(&pool).await.is_empty());
     }
 
     /// Only a delivered line counts as told: a wait whose message was taken back is told when it
