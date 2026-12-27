@@ -35,9 +35,9 @@ impl<R: Runtime> NotificationWindowRouter<R> for TauriNotificationWindowRouter {
         window_registry::dispatch_attention_navigation(app, target, pane_session_id)
     }
 
-    fn owned_sessions(&self, app: &AppHandle<R>) -> Vec<String> {
+    fn list_session_ids(&self, app: &AppHandle<R>) -> Vec<String> {
         app.try_state::<window_registry::WindowRegistry>()
-            .map(|registry| registry.owned_sessions())
+            .map(|registry| registry.list_session_ids())
             .unwrap_or_default()
     }
 }

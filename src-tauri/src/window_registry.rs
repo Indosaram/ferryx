@@ -119,11 +119,12 @@ impl WindowRegistry {
         self.inner.lock().owners.get(session_id).cloned()
     }
 
-    /// Every session some window owns, sorted for a stable order.
-    pub fn owned_sessions(&self) -> Vec<String> {
-        let mut sessions: Vec<String> = self.inner.lock().owners.keys().cloned().collect();
-        sessions.sort();
-        sessions
+    /// All session ids currently known to the registry (owned or viewed), sorted.
+    pub fn list_session_ids(&self) -> Vec<String> {
+        let inner = self.inner.lock();
+        let mut ids: BTreeSet<String> = inner.owners.keys().cloned().collect();
+        ids.extend(inner.viewers.keys().cloned());
+        ids.into_iter().collect()
     }
 
     /// Sessions owned by `window_label`, sorted for a stable order.

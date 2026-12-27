@@ -52,8 +52,8 @@ pub trait NotificationWindowRouter<R: Runtime>: Send + Sync + 'static {
         pane_session_id: Option<&str>,
     ) -> Option<String>;
 
-    /// Every session some window owns.
-    fn owned_sessions(&self, app: &AppHandle<R>) -> Vec<String>;
+    /// Every pane session id some desktop window owns or views.
+    fn list_session_ids(&self, app: &AppHandle<R>) -> Vec<String>;
 }
 
 /// No-op window router used when no desktop window registry is wired.
@@ -70,7 +70,7 @@ impl<R: Runtime> NotificationWindowRouter<R> for NoopNotificationWindowRouter {
         None
     }
 
-    fn owned_sessions(&self, _app: &AppHandle<R>) -> Vec<String> {
+    fn list_session_ids(&self, _app: &AppHandle<R>) -> Vec<String> {
         Vec::new()
     }
 }
@@ -201,7 +201,9 @@ impl PairedOwners {
             return RoutedEvent::File(event, Some(owner.clone()));
         }
         if let Some(held) = self.held.get_mut(&proxy_id) {
-            held.push(event);
+            if held.len() < MAX_PENDING_PAIRED_EVENTS {
+                held.push(event);
+            }
             return RoutedEvent::Held(None);
         }
         if !can_look_up || self.retrying.contains(&proxy_id) {
@@ -278,7 +280,7 @@ impl PairedOwners {
             return Vec::new();
         };
         if host_id == "local"
-            || has_window(session_id)
+            || has_window(&session_id)
             || self.proxy_id_of(target, has_window).is_some()
         {
             return Vec::new();
@@ -292,14 +294,20 @@ impl PairedOwners {
 }
 
 /// The host and session a click on `target` opens.
-fn session_of_target(target: &NavigationTarget) -> Option<(&str, &str)> {
+fn session_of_target(target: &NavigationTarget) -> Option<(String, String)> {
     match target {
         NavigationTarget::Session {
             host_id,
             backend_session_id,
             ..
-        } => Some((host_id.as_str(), backend_session_id.as_str())),
-        NavigationTarget::SupervisorDecision { session_ref, .. } => session_ref.split_once(':'),
+        } => Some((normalize_host_id(host_id), backend_session_id.clone())),
+        NavigationTarget::SupervisorDecision { session_ref, .. } => {
+            let parsed = SessionRef::parse(session_ref).ok()?;
+            Some((
+                normalize_host_id(parsed.host_id()),
+                parsed.backend_session_id().to_string(),
+            ))
+        }
         NavigationTarget::Mail { .. }
         | NavigationTarget::BrowserApproval { .. }
         | NavigationTarget::SupervisorChat { .. } => None,
@@ -344,14 +352,10 @@ enum ActorCmd {
         reply: oneshot::Sender<bool>,
     },
     SyncBrowserApprovals(Vec<BrowserApprovalAlert>),
-    HandleOsClick(NavigationTarget),
+    HandleOsClick(NotificationActivation),
     /// A window shows this paired pane; its owner, when the caller knows it.
     PairedPaneShown(String, Option<PairedOwner>),
     IngestRemoteEvent(DaemonRemoteEvent),
-    PairedOwnerResolved {
-        proxy_id: String,
-        owner: Option<PairedOwner>,
-    },
     IngestPanelFallback(serde_json::Value),
     ResyncPresence {
         reply: Option<oneshot::Sender<bool>>,
@@ -856,7 +860,7 @@ async fn run_actor_loop<R, W, P>(
     let mut clock = MonotonicWallClock::new();
 
     let mut kernel = ferryx_notify::AttentionKernel::new(initial_settings);
-    let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
+    let mut session_meta: HashMap<(String, String), CachedSessionMeta> = HashMap::new();
     let mut paired_owners = PairedOwners::default();
     let (owner_tx, mut owner_rx) = mpsc::unbounded_channel::<PairedAnswer>();
     // Counts banner clicks: one that waited for an owner gives way to a later one.
@@ -1093,7 +1097,7 @@ async fn run_actor_loop<R, W, P>(
         tokio::select! {
             biased;
             Some(answer) = owner_rx.recv() => {
-                let t = monotonic_wall_now_ms(&mut last_now_ms);
+                let t = clock.now_ms();
                 match answer {
                     PairedAnswer::Owner(proxy_id, lookup) => {
                         let retry = ingest_paired_owner(
@@ -1318,16 +1322,20 @@ async fn run_actor_loop<R, W, P>(
                         }
                         active_browser_approvals = current_ids;
                     }
-                    ActorCmd::HandleOsClick(target) => {
+                    ActorCmd::HandleOsClick(activation) => {
                         last_click += 1;
-                        if let Some(key) = attention_key_for_navigation(&target, &kernel) {
+                        let ack_key = activation
+                            .attention_key
+                            .or_else(|| attention_key_for_navigation(&activation.target, &kernel));
+                        if let Some(key) = ack_key {
                             effects_to_run = kernel.apply(
                                 AttentionInput::Action(AttentionAction::Acknowledge { key }),
                                 t,
                             );
                         }
+                        let target = activation.target;
                         let unknown = paired_owners
-                            .unknown_panes_for(&target, window_router.owned_sessions(&app));
+                            .unknown_panes_for(&target, window_router.list_session_ids(&app));
                         match daemon_client.clone().filter(|_| !unknown.is_empty()) {
                             // The daemon has not said yet whose these panes are: ask first.
                             Some(client) => {
@@ -2114,7 +2122,7 @@ fn navigate_to_target<R: Runtime>(
     paired_owners: &PairedOwners,
     target: NavigationTarget,
 ) {
-    let owned = window_router.owned_sessions(app);
+    let owned = window_router.list_session_ids(app);
     let pane_session_id =
         paired_owners.proxy_id_of(&target, |proxy_id| owned.iter().any(|id| id == proxy_id));
     window_router.dispatch_attention_navigation(app, target, pane_session_id);
@@ -2124,7 +2132,7 @@ fn navigate_to_target<R: Runtime>(
 /// the held events follow. Returns whether the lookup has to be retried.
 fn ingest_paired_owner(
     kernel: &mut ferryx_notify::AttentionKernel,
-    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
     paired_owners: &mut PairedOwners,
     proxy_id: &str,
     lookup: OwnerLookup,
@@ -2133,9 +2141,10 @@ fn ingest_paired_owner(
 ) -> bool {
     let settled = paired_owners.settle(proxy_id, lookup);
     if let Some(owner) = &settled.owner {
-        let proxy_meta = session_meta.remove(proxy_id);
-        let meta = session_meta.entry(owner.session_id.clone()).or_default();
-        meta.host_id.clone_from(&owner.host_id);
+        let proxy_meta = session_meta.remove(&("local".to_string(), proxy_id.to_string()));
+        let meta = session_meta
+            .entry((owner.host_id.clone(), owner.session_id.clone()))
+            .or_default();
         if meta.agent.is_none() {
             meta.agent = proxy_meta.and_then(|meta| meta.agent);
         }
@@ -2181,14 +2190,14 @@ fn ingest_paired_owner(
 /// Files a daemon event, under the session of `owner` when a paired pane's proxy raised it.
 fn ingest_routed_event(
     kernel: &mut ferryx_notify::AttentionKernel,
-    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
     event: DaemonRemoteEvent,
     owner: Option<&PairedOwner>,
     now_ms: u64,
 ) -> Vec<KernelEffect> {
     match owner {
         Some(owner) => ingest_paired_pane_event(kernel, session_meta, event, owner, now_ms),
-        None => ingest_daemon_event(kernel, session_meta, event, now_ms),
+        None => ingest_daemon_event(kernel, session_meta, "local", event, now_ms),
     }
 }
 
@@ -2791,7 +2800,7 @@ mod tests {
             Some(label)
         }
 
-        fn owned_sessions(&self, app: &AppHandle<tauri::test::MockRuntime>) -> Vec<String> {
+        fn list_session_ids(&self, app: &AppHandle<tauri::test::MockRuntime>) -> Vec<String> {
             app.try_state::<TestOwners>()
                 .map(|owners| owners.0.lock().keys().cloned().collect())
                 .unwrap_or_default()
@@ -3599,6 +3608,20 @@ mod tests {
         );
         assert_eq!(owners.proxy_id_of(&omarchy, |_| false), None);
         assert_eq!(owners.proxy_id_of(&click("local"), |_| true), None);
+        let relay_host = "https://relay.ferryx.dev/host/abc-123";
+        let relay_owner = PairedOwner {
+            host_id: relay_host.into(),
+            session_id: "sess-1".into(),
+        };
+        owners.settle("daemon-session:relay", OwnerLookup::Found(relay_owner));
+        let relay_decision = NavigationTarget::SupervisorDecision {
+            session_ref: format!("{relay_host}:sess-1"),
+            prompt_id: "prompt-2".into(),
+        };
+        assert_eq!(
+            owners.proxy_id_of(&relay_decision, |_| true),
+            Some("daemon-session:relay")
+        );
         let decision = NavigationTarget::SupervisorDecision {
             session_ref: "omarchy:owner-1".into(),
             prompt_id: "prompt-1".into(),
@@ -3644,6 +3667,275 @@ mod tests {
             backend_session_id: "local-1".into(),
         };
         assert_eq!(keys, [&local_key]);
+    }
+
+    #[test]
+    fn relay_url_session_refs_parse_cleanly_across_panel_click_and_removal() {
+        let relay_host = "https://relay.ferryx.dev/host/abc-123";
+        let relay_ref = format!("{relay_host}:sess-1");
+        let mut kernel = ferryx_notify::AttentionKernel::default();
+        let mut session_meta = HashMap::new();
+
+        let session_json = serde_json::json!({
+            "sessionRef": relay_ref,
+            "state": "blocked",
+            "agent": "Claude",
+            "workspaceId": "ws-relay",
+            "episodeId": "ep-r1",
+            "attention": {
+                "axes": {
+                    "demand": "approval",
+                    "activity": "stopped",
+                    "completion": "none",
+                    "read": "unread",
+                    "ownership": "owner"
+                }
+            }
+        });
+        assert_eq!(
+            parse_session_ref_key(&session_json),
+            Some((relay_host.to_string(), "sess-1".to_string()))
+        );
+
+        ingest_fleet_session(&mut kernel, &mut session_meta, &session_json, 1_000);
+        let expected_key = AttentionKey::Session {
+            host_id: relay_host.into(),
+            backend_session_id: "sess-1".into(),
+        };
+        assert!(kernel.items.contains_key(&expected_key));
+        assert_eq!(
+            attention_key_for_navigation(
+                &NavigationTarget::SupervisorDecision {
+                    session_ref: relay_ref.clone(),
+                    prompt_id: "p1".into(),
+                },
+                &kernel,
+            ),
+            Some(expected_key.clone())
+        );
+
+        ingest_supervisor_panel_frame(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "type": "panel.sessionRemoved",
+                "sessionRef": relay_ref,
+            }),
+            1_100,
+        );
+        assert!(!kernel.items.contains_key(&expected_key));
+        assert!(!session_meta.contains_key(&(relay_host.to_string(), "sess-1".to_string())));
+    }
+
+    #[test]
+    fn session_meta_is_host_scoped_and_preserves_reported_by_owner_on_paired_bell_close() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        let mut kernel = ferryx_notify::AttentionKernel::new(settings);
+        let mut session_meta = HashMap::new();
+
+        // 1. Remote fleet session sharing bare session_id `"shared-1"` must NEVER hijack local events.
+        ingest_fleet_session(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "sessionRef": "omarchy:shared-1",
+                "state": "idle",
+                "agent": "Codex",
+                "workspaceId": "ws-remote"
+            }),
+            1_000,
+        );
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
+                    .to_string(),
+                payload: serde_json::json!({ "sessionId": "shared-1" }),
+            },
+            1_100,
+        );
+        let local_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "shared-1".into(),
+        };
+        assert!(
+            kernel.items.contains_key(&local_key),
+            "local bell must be filed under local:shared-1, not hijacked to omarchy"
+        );
+
+        // 2. Paired pane Bell removed when local tab closes removes ONLY the Bell item while
+        // preserving `reported_by_owner` on `session_meta[(omarchy, owner-1)]`.
+        ingest_fleet_session(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "sessionRef": "omarchy:owner-1",
+                "state": "idle",
+                "agent": "Claude"
+            }),
+            1_200,
+        );
+        let owner_key = AttentionKey::Session {
+            host_id: "omarchy".into(),
+            backend_session_id: "owner-1".into(),
+        };
+        ingest_paired_pane_event(
+            &mut kernel,
+            &mut session_meta,
+            paired_event(
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
+                serde_json::json!({}),
+            ),
+            &paired_owner(),
+            1_300,
+        );
+        assert_eq!(
+            kernel.items.get(&owner_key).unwrap().kind,
+            AttentionKind::Bell
+        );
+
+        ingest_paired_pane_event(
+            &mut kernel,
+            &mut session_meta,
+            paired_event(
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED,
+                serde_json::json!({}),
+            ),
+            &paired_owner(),
+            1_400,
+        );
+        assert!(!kernel.items.contains_key(&owner_key));
+        assert!(
+            session_meta
+                .get(&("omarchy".to_string(), "owner-1".to_string()))
+                .is_some_and(|m| m.reported_by_owner),
+            "paired Bell close must preserve reported_by_owner in session_meta"
+        );
+
+        // Because reported_by_owner was preserved, a subsequent proxy delta must stay ignored.
+        ingest_paired_pane_event(
+            &mut kernel,
+            &mut session_meta,
+            paired_event(
+                ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA,
+                serde_json::json!({
+                    "sequence": 1,
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "episodeId": "ep-proxy",
+                    "kind": "approval",
+                    "read": false
+                }),
+            ),
+            &paired_owner(),
+            1_500,
+        );
+        assert!(!kernel.items.contains_key(&owner_key));
+    }
+
+    #[test]
+    fn supervisor_owned_local_deltas_never_flash_banner_and_forward_turn_duration() {
+        let mut kernel = ferryx_notify::AttentionKernel::default();
+        let mut session_meta = HashMap::new();
+
+        // 1. Direct `supervisorOwned: true` on local delta suppresses immediately.
+        let eff1 = ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
+                payload: serde_json::json!({
+                    "sequence": 1,
+                    "sessionId": "bk-sup-flag",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-sup-1",
+                    "kind": "approval",
+                    "read": false,
+                    "supervisorOwned": true
+                }),
+            },
+            1_000,
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(!eff1
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+
+        // 2. Cached `supervisor_owned: true` from `panel.session` suppresses subsequent delta
+        // even when delta omits `supervisorOwned`.
+        ingest_fleet_session(
+            &mut kernel,
+            &mut session_meta,
+            &serde_json::json!({
+                "sessionRef": "local:bk-sup-cached",
+                "state": "working",
+                "agent": "Claude",
+                "attention": { "axes": { "ownership": "supervisor" } }
+            }),
+            1_100,
+        );
+        let eff2 = ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
+                payload: serde_json::json!({
+                    "sequence": 2,
+                    "sessionId": "bk-sup-cached",
+                    "state": "blocked",
+                    "stateSource": "provider",
+                    "agent": "Claude",
+                    "episodeId": "ep-sup-2",
+                    "kind": "approval",
+                    "read": false
+                }),
+            },
+            1_200,
+        );
+        assert_eq!(kernel.compute_counts().dock_badge, 0);
+        assert!(!eff2
+            .iter()
+            .any(|e| matches!(e, KernelEffect::ShowDesktopBanner { .. })));
+
+        // 3. Explicit `turnDurationMs` on delta populates `item.turn_duration_ms`.
+        ingest_daemon_event(
+            &mut kernel,
+            &mut session_meta,
+            "local",
+            DaemonRemoteEvent {
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
+                payload: serde_json::json!({
+                    "sequence": 3,
+                    "sessionId": "bk-dur",
+                    "state": "idle",
+                    "stateSource": "provider",
+                    "agent": "Codex",
+                    "episodeId": "done:9000",
+                    "outcome": "done",
+                    "turnDurationMs": 75_000,
+                    "read": false
+                }),
+            },
+            2_000,
+        );
+        let dur_key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-dur".into(),
+        };
+        assert_eq!(
+            kernel.items.get(&dur_key).unwrap().turn_duration_ms,
+            Some(75_000)
+        );
     }
 
     #[tokio::test]
@@ -4053,7 +4345,7 @@ mod tests {
         assert_eq!(actor.get_snapshot().await.counts.dock_badge, 1);
 
         // Seed a transient fallback item under `local:daemon-session:p-cold` AFTER the panel
-        // snapshot so `PairedOwnerResolved` (not panel pruning) must be what removes it.
+        // snapshot so the owner's answer (not panel pruning) must be what removes it.
         actor
             .submit_input(AttentionInput::SessionState {
                 key: AttentionKey::Session {

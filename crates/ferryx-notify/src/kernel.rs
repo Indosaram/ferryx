@@ -1384,7 +1384,8 @@ impl AttentionKernel {
                 self.mutes.set_muted(&new_ref, true);
             }
         }
-        let is_osc = self.osc_keys.remove(from);
+        let is_osc = self.osc_keys.contains(from);
+        self.prune_key_state(from);
         let Some(mut item) = self.items.remove(from) else {
             return;
         };
@@ -2073,6 +2074,7 @@ mod tests {
             prompt_action: None,
             turn_duration_ms: None,
             suppressed: false,
+            initial_triage: None,
         };
         let bell = |key: AttentionKey| AttentionInput::TerminalBell {
             key,
