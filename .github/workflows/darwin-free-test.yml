@@ -19,12 +19,13 @@ env:
 
 jobs:
   build:
-    name: Cross-compile tests (Linux ARM)
+    name: Cross-compile ${{ matrix.part }} tests (Linux ARM)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
-    outputs:
-      count: ${{ steps.shards.outputs.count }}
-      list: ${{ steps.shards.outputs.list }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [app, crates]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -93,7 +94,8 @@ jobs:
 
       - name: Setup macOS cross-compilation toolchain
         id: cross
-        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        # Pinned: a new release changes the compiler flags and empties the caches.
+        uses: ShintoKosei/macos-cross-action/actions/setup@844e9b93c504ba4a7ecd7503fd897f5031bb69e5
         with:
           accept-apple-sdk-license: "true"
           sdk-major-version: "15"
@@ -109,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
-          export RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
+          RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
           MESON_CROSS="${{ steps.cross.outputs.meson-cross-arm64 }}"
           mkdir -p "$RUNNER_TEMP/meson-wrap"
           cat > "$RUNNER_TEMP/meson-wrap/meson" <<EOF
@@ -128,7 +130,16 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/meson-wrap" >> "$GITHUB_PATH"
 
+      # A dependency that is already in target/ costs nothing; an sccache hit still costs a download
+      # and a rustc start. After the toolchain setup, whose environment is part of the key.
+      - name: Cache compiled dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: darwin-cross-tests-v1
+          save-if: ${{ matrix.part == 'app' }}
+
       - name: Compile app tests (lib + integration)
+        if: matrix.part == 'app'
         run: |
           set -euo pipefail
           unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
@@ -139,6 +150,7 @@ jobs:
 
       # ferryx-browser-host and ferryx-browser-desktop do not compile their tests on macOS today.
       - name: Compile split crate tests
+        if: matrix.part == 'crates'
         run: |
           set -euo pipefail
           unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
@@ -164,14 +176,23 @@ jobs:
           "$RUSTC_WRAPPER" --show-stats | grep -E 'Compile requests|Cache (hits|misses|errors)|Non-cacheable|Cache location'
 
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: darwin-tests
+          name: darwin-tests-${{ matrix.part }}
+          if-no-files-found: error
           path: ${{ runner.temp }}/bundle
           compression-level: 0
           retention-days: 1
 
-      # Last, so that the count is fresh when the macOS jobs start.
+  # After the builds, so that the count is fresh when the macOS jobs start.
+  plan:
+    name: Choose the number of macOS shards
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      count: ${{ steps.shards.outputs.count }}
+      list: ${{ steps.shards.outputs.list }}
+    steps:
       - name: Choose the number of macOS shards
         id: shards
         env:
@@ -193,14 +214,14 @@ jobs:
           echo "list=$(seq "$n" | jq -sc .)" >> "$GITHUB_OUTPUT"
 
   test:
-    name: macos-26 shard ${{ matrix.shard }}/${{ needs.build.outputs.count }}
-    needs: build
+    name: macos-26 shard ${{ matrix.shard }}/${{ needs.plan.outputs.count }}
+    needs: plan
     runs-on: macos-26
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.build.outputs.list) }}
+        shard: ${{ fromJSON(needs.plan.outputs.list) }}
     steps:
       # Fixture suites resolve HEAD~1, so they need history.
       - uses: actions/checkout@v4
@@ -219,7 +240,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: darwin-tests
+          pattern: darwin-tests-*
+          merge-multiple: true
           path: ${{ runner.temp }}/bundle
 
       - name: Prepare fixtures
@@ -256,7 +278,7 @@ jobs:
             DYLD_FALLBACK_LIBRARY_PATH="$PWD/src-tauri/resources/ffmpeg/sdk/lib" \
             cargo-nextest nextest run --profile ci --archive-file "$RUNNER_TEMP/bundle/$bundle.tar.zst" \
               --extract-to "$PWD" --extract-overwrite --workspace-remap "$PWD" \
-              --partition "slice:${{ matrix.shard }}/${{ needs.build.outputs.count }}" --no-tests=pass \
+              --partition "slice:${{ matrix.shard }}/${{ needs.plan.outputs.count }}" --no-tests=pass \
               -E "not (test(/^native_terminal::renderer::/) or test(=terminal::tests::test_spawn_startup_command_omo)) and (not binary(integration) or test(/^($suites)::/))" || rc=1
             echo "${bundle}_RUN_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
           done
