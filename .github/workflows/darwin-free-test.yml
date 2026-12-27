@@ -161,7 +161,7 @@ jobs:
           retention-days: 1
 
   test:
-    name: macos-26 shard ${{ matrix.shard }}/5
+    name: macos-26 shard ${{ matrix.shard }}/2
     needs: build
     if: ${{ !cancelled() }}
     runs-on: macos-26
@@ -169,7 +169,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2]
     steps:
       # Fixture suites resolve HEAD~1, so they need history.
       - uses: actions/checkout@v4
@@ -211,7 +211,7 @@ jobs:
             [ -f "$archive" ] || { echo "::error::$bundle tests were not built"; rc=1; continue; }
             SECONDS=0
             cargo-nextest nextest run --profile ci --archive-file "$archive" --workspace-remap "$PWD" \
-              --partition "slice:${{ matrix.shard }}/5" --no-tests=pass \
+              --partition "slice:${{ matrix.shard }}/2" --no-tests=pass \
               -E 'not (test(/^native_terminal::renderer::/) or test(=terminal::tests::test_spawn_startup_command_omo) or test(/^relay_node_processes::/) or binary(relay_node_processes))' || rc=1
             echo "${bundle}_RUN_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
           done
