@@ -1977,3 +1977,189 @@ async fn daemon_without_browser_sync_v1_triggers_upgrade_required_and_app_loop_f
 
     mock_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_now_wakes_background_loop_from_30s_backoff_and_idle_for_long_poll() {
+    use std::sync::atomic::AtomicBool;
+
+    let server = TestAccountServer::start().await;
+    let token = server.session("alice-wakeup");
+    let vault = Arc::new(TestVault::default());
+
+    let timings = LoopTimings {
+        long_poll_wait_ms: 5_000,
+        local_push_debounce: Duration::from_millis(40),
+        poll_fallback_interval: Duration::from_secs(30),
+        first_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(60),
+        lock_retry_interval: Duration::from_millis(50),
+    };
+
+    let signed_in_a = Arc::new(AtomicBool::new(false));
+    let signed_in_b = Arc::new(AtomicBool::new(false));
+    let fail_once_b = Arc::new(AtomicBool::new(false));
+
+    let make_node = |signed_in: Arc<AtomicBool>, fail_once: Arc<AtomicBool>| {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let identity = Arc::new(load_for_broker(&MemoryStore::default(), DeviceId::new()).unwrap());
+        vault.members.lock().unwrap().push(Arc::clone(&identity));
+        let key_slot = Arc::new(MemoryKeySlot::default());
+        let (events_tx, _) = broadcast::channel::<DaemonRemoteEvent>(128);
+        let registry = Arc::new(BrowserRegistryService::with_broadcast(
+            data_dir.clone(),
+            Some(identity.device_id().to_string()),
+            events_tx.clone(),
+        ));
+        let server_url = server.url.clone();
+        let tok = token.clone();
+        let signed_for_factory = Arc::clone(&signed_in);
+        let signed_for_probe = Arc::clone(&signed_in);
+        let fail_flag = Arc::clone(&fail_once);
+        let vault_ref = Arc::clone(&vault);
+        let id_ref = Arc::clone(&identity);
+        let slot_ref = Arc::clone(&key_slot);
+        let sync = Arc::new(DaemonBrowserSyncService::with_providers(
+            data_dir.clone(),
+            Arc::clone(&registry),
+            events_tx.clone(),
+            SyncProviders {
+                server_factory: Arc::new(move || {
+                    if !signed_for_factory.load(Ordering::Acquire) {
+                        return Err(SyncError::NotSignedIn);
+                    }
+                    if fail_flag.swap(false, Ordering::AcqRel) {
+                        return Err(SyncError::Network("injected startup transient".into()));
+                    }
+                    let http: Arc<dyn SyncServer> =
+                        Arc::new(HttpSyncServer::new(&server_url, &tok)?);
+                    Ok((http, server_url.clone()))
+                }),
+                broker_factory: Arc::new(move || {
+                    Arc::new(TestBroker {
+                        identity: Arc::clone(&id_ref),
+                        vault: Arc::clone(&vault_ref),
+                    }) as Arc<dyn KeyBroker>
+                }),
+                key_slot_factory: Arc::new(move |_| Arc::clone(&slot_ref) as Arc<dyn KeySlot>),
+                signed_in_probe: Arc::new(move || signed_for_probe.load(Ordering::Acquire)),
+                old_app_running_probe: Arc::new(|| false),
+                shared_override: None,
+                timings,
+            },
+        ));
+        DaemonSyncNode {
+            _dir: dir,
+            data_dir,
+            registry,
+            sync,
+            events_tx,
+            key_slot,
+            identity,
+        }
+    };
+
+    let daemon_a = make_node(Arc::clone(&signed_in_a), Arc::new(AtomicBool::new(false)));
+    let daemon_b = make_node(Arc::clone(&signed_in_b), Arc::clone(&fail_once_b));
+
+    // Start both loops while signed out so both immediately enter `IdleWait(30s)`.
+    let mut events_a = daemon_a.subscribe();
+    let mut events_b = daemon_b.subscribe();
+    daemon_a.sync.start_background_loop();
+    daemon_b.sync.start_background_loop();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let st_a = daemon_a.sync.status().await.unwrap();
+            let st_b = daemon_b.sync.status().await.unwrap();
+            if st_a.lock_held
+                && st_a.state == BrowserSyncLifecycleState::SignedOut
+                && st_b.lock_held
+                && st_b.state == BrowserSyncLifecycleState::SignedOut
+            {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(20), events_a.recv()).await;
+        }
+    })
+    .await
+    .expect("both daemons should acquire sync.lock and settle in SignedOut IdleWait(30s)");
+
+    // Sign in both nodes, enable A, and recover B.
+    signed_in_a.store(true, Ordering::Release);
+    signed_in_b.store(true, Ordering::Release);
+    let enable_a = daemon_a
+        .sync
+        .handle_sync_op(BrowserSyncOp::Enable {
+            device_name: "A".into(),
+            show_secret: true,
+            adopt_different_account: false,
+        })
+        .await
+        .unwrap();
+    let secret = enable_a["recoverySecret"].as_str().unwrap().to_string();
+    daemon_b
+        .sync
+        .handle_sync_op(BrowserSyncOp::Recover { secret })
+        .await
+        .unwrap();
+    daemon_a.sync.sync_now().await.unwrap();
+    daemon_b.sync.sync_now().await.unwrap();
+
+    // Force B's background loop to hit a transient error and enter `Backoff(30s)`.
+    fail_once_b.store(true, Ordering::Release);
+    daemon_b.sync.notify_account_changed();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if daemon_b.sync.status().await.unwrap().state == BrowserSyncLifecycleState::Offline {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(25), events_b.recv()).await;
+        }
+    })
+    .await
+    .expect("daemon B should enter Offline Backoff(30s) on transient error");
+
+    // Calling ONLY `sync_now()` on B must succeed AND wake B's background loop out of
+    // `Backoff(30s)` so it immediately parks its long-poll rather than sleeping 30s!
+    daemon_b.sync.sync_now().await.unwrap();
+
+    daemon_a
+        .registry
+        .apply(
+            vec![BrowserRegistryOp::OpenTab {
+                tab_id: Some("tab-wakeup-fast".into()),
+                space_id: None,
+                profile_id: None,
+                section: BrowserRegistryTabSection::Pinned,
+                folder_id: None,
+                rank: None,
+                url: "https://wakeup.example/fast".into(),
+                title: "Fast Wakeup".into(),
+                favicon_url: None,
+                engine_hint: None,
+                origin_machine_id: None,
+                origin_workspace_key: None,
+                page_state: None,
+                is_private: false,
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Must converge on B well under 2 s (not 30 s!).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let proj = daemon_b.projected().await;
+            if proj.tabs.iter().any(|t| t.tab_id == "tab-wakeup-fast") {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(40), events_b.recv()).await;
+        }
+    })
+    .await
+    .expect("tab opened on A must converge on B via long-poll within 2s after sync_now()");
+
+    daemon_a.sync.shutdown().await;
+    daemon_b.sync.shutdown().await;
+}
