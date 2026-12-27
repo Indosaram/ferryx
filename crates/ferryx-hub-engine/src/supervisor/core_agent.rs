@@ -694,6 +694,18 @@ impl AgentCore {
         })
     }
 
+    /// Notes that a run for the current goal succeeded, which ends the quota block of its lane;
+    /// `met_limit` when another harness met a limit first.
+    pub async fn observe_succeeded(&self, met_limit: bool) {
+        let Some(goal) = current_goal() else {
+            return;
+        };
+        let observed = crate::spend_guard::observe_success(&self.pool, &goal, met_limit);
+        if let Err(error) = observed.await {
+            tracing::warn!(%error, "the quota block of a lane was not lifted");
+        }
+    }
+
     /// The harness the core runs on and its program, for what calls an agent outside a turn.
     pub async fn program(&self) -> Option<(String, String)> {
         let settings = match self.settings().await {
@@ -1236,6 +1248,8 @@ impl AgentCore {
                 message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
             });
         };
+        let met_limit = failures.iter().any(|(_, failed)| failed.limited);
+        self.observe_succeeded(met_limit).await;
         let note = failures.first().map(|first| {
             format!(
                 "Core {} did not answer; {}{} answered.",
@@ -1345,6 +1359,7 @@ impl SupervisorCore for AgentCore {
                     self.close(&reply.thread).await;
                     if reply.question.is_none() {
                         self.note_check(None).await;
+                        self.observe_succeeded(refused).await;
                         return Ok(reply.text);
                     }
                     reasons.push(format!(

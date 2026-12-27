@@ -386,6 +386,27 @@ async fn a_full_harness_queues_the_goal_until_a_run_ends() {
 }
 
 #[tokio::test]
+async fn a_run_that_succeeds_lifts_the_quota_block_of_its_lane() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    let lane = crate::spend_guard::lane_of_goal(&f.pool, &goal)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::spend_guard::mark_quota_blocked(&f.pool, &lane, "429", 1)
+        .await
+        .unwrap();
+    assert!(crate::spend_guard::lane_quota_blocked(&f.pool, &lane).await);
+    let done = RunEnd::Succeeded {
+        response: "done".into(),
+    };
+    end(&events, "thread-1", done).await;
+    next(&mut f.ended).await;
+    assert!(!crate::spend_guard::lane_quota_blocked(&f.pool, &lane).await);
+}
+
+#[tokio::test]
 async fn a_failed_goal_is_retried_twice_then_held_for_the_owner() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;

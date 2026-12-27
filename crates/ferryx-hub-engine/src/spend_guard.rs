@@ -2921,6 +2921,30 @@ mod tests {
         }
     }
 
+    /// A later check of the task that succeeds lifts the block of its lane; one of no task does
+    /// not.
+    #[tokio::test]
+    async fn a_later_check_that_succeeds_lifts_the_quota_block_of_its_lane() {
+        use crate::supervisor::core_agent::SupervisorCore;
+        use crate::usage::CallCause;
+        let pool = crate::storage::memory().await.unwrap();
+        let goal = pinned_goal(&pool, "provider/large").await;
+        set_pinned_model(&pool, "ledger", None).await.unwrap();
+        let (core, _, _data) = crate::supervisor::fake_core_host::core(&pool).await;
+        let check = async |cause: CallCause, prompt: &str| {
+            let asked = core.decide(prompt, std::time::Duration::from_secs(30));
+            crate::usage::with_cause(cause, asked).await.is_ok()
+        };
+        let graded = || CallCause::new("wake:turn_settled").goal(&goal, None);
+        assert!(!check(graded(), "OVER_QUOTA").await);
+        assert!(lane_quota_blocked(&pool, "ledger").await);
+        assert!(check(CallCause::new("judge:inbox_class"), "sort").await);
+        assert!(lane_quota_blocked(&pool, "ledger").await);
+        assert!(check(graded(), "grade").await);
+        assert!(!lane_quota_blocked(&pool, "ledger").await);
+        assert!(!session_quota_blocked(&pool, "lead").await);
+    }
+
     /// A lane whose checks the fallback does after the core met its limit is not blocked, and its
     /// lead is told of the limit once, until a check meets none.
     #[tokio::test]

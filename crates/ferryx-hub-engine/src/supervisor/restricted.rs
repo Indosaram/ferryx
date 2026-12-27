@@ -324,6 +324,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
                 }
             }
             RunEvent::Ended(RunEnd::Succeeded { response: all }) => {
+                core.observe_succeeded(false).await;
                 response = if said.trim().is_empty() && delivered == 0 {
                     all
                 } else {

@@ -803,6 +803,14 @@ impl RunQueue {
                     }
                     Some(RunEvent::Text(_) | RunEvent::Tool { .. }) => {}
                     Some(RunEvent::Ended(RunEnd::Succeeded { response })) if thread.is_some() => {
+                        let observed = crate::spend_guard::observe_success(
+                            &self.pool,
+                            &run.goal.goal_id,
+                            false,
+                        );
+                        if let Err(error) = observed.await {
+                            tracing::warn!(%error, run_id = %run.run_id, "the quota block of a lane was not lifted");
+                        }
                         return Some(Outcome::Succeeded(response))
                     }
                     Some(RunEvent::Ended(RunEnd::Succeeded { .. })) => {
