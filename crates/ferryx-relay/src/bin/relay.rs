@@ -959,6 +959,27 @@ async fn main() {
         }
     };
 
+    // Integration tests opt in to stdin-EOF teardown so child relays exit immediately when the
+    // test runner dies (even on SIGKILL/OOM where Drop guards cannot run), across all OSes.
+    if std::env::var("FERRYX_RELAY_EXIT_ON_STDIN_EOF")
+        .ok()
+        .is_some_and(|value| parse_flag(&value))
+    {
+        std::thread::spawn(|| {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => std::process::exit(0),
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => std::process::exit(0),
+                }
+            }
+        });
+    }
+
     let router = match config.node.clone() {
         None => control_router(&config),
         Some(settings) => match node_router(settings) {
