@@ -121,7 +121,7 @@ pub async fn decline(
 }
 
 /// Owner retry (`retry delivery <goal>` or panel): from the start, with fresh checks and a
-/// fresh review round.
+/// new review round. A diff a review already passed is not reviewed again.
 pub async fn retry(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -186,6 +186,47 @@ pub(super) async fn run_tree(
     .bind(lane)
     .fetch_optional(pool)
     .await
+}
+
+/// What `git diff <base>...<head>` compares, as commit ids.
+async fn diff_of(tree: &Path, base: &str, head: &str) -> Result<String, SupervisorError> {
+    let from = git(tree, &["merge-base", base, head])
+        .await
+        .map_err(storage)?;
+    Ok(format!("{} {head}", from.trim()))
+}
+
+/// What a delivery review is told of Ferryx's own part, from the row and the delivery mode: a
+/// push is named from the mode, as a crash can lose the record of one.
+fn delivery_actions(row: &DeliveryRecord, merges: &[String]) -> String {
+    let mut text = "Delivering this change (merging it into the target branch, pushing, opening or \
+        updating a pull request) is Ferryx's job under the owner's delivery settings, never the \
+        worker's action. \"Do not merge\" or \"do not push\" in the owner's words is an \
+        instruction to the worker. Judge the content of the change, not where the branch or its \
+        refs are."
+        .to_owned();
+    match row.mode {
+        Mode::Local => {}
+        Mode::LocalPush => text.push_str(
+            " Ferryx pushes the target branch to origin for this delivery and may already have \
+             done so; do not report that push.",
+        ),
+        Mode::Pr => text.push_str(
+            " Ferryx pushes this branch to origin and opens or updates its pull request for this \
+             delivery, and may already have done so; do not report that push or pull request.",
+        ),
+    }
+    if !merges.is_empty() {
+        text.push_str(&format!(
+            " Ferryx itself merged the target branch into this branch while delivering it, in \
+             merge commit {}, and had any conflict of that merge resolved. That merge is not the \
+             worker's action and breaks no request not to merge: judge the change against the \
+             target and the combined result. A conflict resolved wrongly, or content lost in the \
+             merge, is still a defect, and so is any other merge the worker made.",
+            merges.join(", ")
+        ));
+    }
+    text
 }
 
 /// Why a repair may commit a merge although its goal's request says not to merge.
@@ -965,29 +1006,51 @@ impl Driver {
         if row.checked_head.as_deref() != Some(head.as_str()) {
             return self.move_to(row, State::Checking, None).await;
         }
-        if parts_finish::passed_review(&self.pool, goal, &head, row.review_round).await? {
-            return self.move_to(row, State::Landing, None).await;
-        }
-        let Some(finisher) = &self.finisher else {
-            return self
-                .needs_owner(row, "review_unavailable", "no agent harness can review")
-                .await;
-        };
         let target = row.target.as_deref().unwrap_or_default();
         let Some(base) = review_base(tree, target, row.mode).await? else {
             return self
                 .needs_owner(row, "no_target", "the target branch is gone")
                 .await;
         };
+        let diff = diff_of(tree, &base, &head).await?;
+        let (asked, passed) = self.review_diffs(&row.goal_id).await?;
+        if passed.as_deref() == Some(diff.as_str()) {
+            return self.move_to(row, State::Landing, None).await;
+        }
+        if parts_finish::passed_review(&self.pool, goal, &head, row.review_round).await? {
+            if asked.is_none_or(|asked| asked == diff) {
+                return self.review_passed(row, &diff).await;
+            }
+            // The base moved under the same head: that pass judged another diff.
+            sqlx::query(
+                "UPDATE supervisor_deliveries SET review_round = review_round + 1
+                  WHERE goal_id = ? AND state = 'reviewing'",
+            )
+            .bind(&row.goal_id)
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
+        }
+        let Some(finisher) = &self.finisher else {
+            return self
+                .needs_owner(row, "review_unavailable", "no agent harness can review")
+                .await;
+        };
+        sqlx::query("UPDATE supervisor_deliveries SET review_asked = ? WHERE goal_id = ?")
+            .bind(&diff)
+            .bind(&row.goal_id)
+            .execute(&self.pool)
+            .await?;
         let merges = self
             .hub_merges_under_review(&row.goal_id, tree, &base, &head)
             .await?;
+        let actions = delivery_actions(row, &merges);
         match finisher
-            .review_for_delivery(goal, &base, row.review_round, &merges)
+            .review_for_delivery(goal, &base, row.review_round, &actions)
             .await?
         {
             Review::Pending => Ok(()),
-            Review::Passed => self.move_to(row, State::Landing, None).await,
+            Review::Passed => self.review_passed(row, &diff).await,
             Review::Defects { defects, .. } => {
                 let body = format!(
                     "Address the review defects and commit:\n{}",
@@ -997,6 +1060,28 @@ impl Driver {
             }
             Review::Unavailable(why) => self.needs_owner(row, "review_unavailable", &why).await,
         }
+    }
+
+    /// The diffs a review was last asked for and last passed.
+    async fn review_diffs(
+        &self,
+        goal_id: &str,
+    ) -> Result<(Option<String>, Option<String>), SupervisorError> {
+        Ok(sqlx::query_as(
+            "SELECT review_asked, review_passed FROM supervisor_deliveries WHERE goal_id = ?",
+        )
+        .bind(goal_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn review_passed(&self, row: &DeliveryRecord, diff: &str) -> Result<(), SupervisorError> {
+        sqlx::query("UPDATE supervisor_deliveries SET review_passed = ? WHERE goal_id = ?")
+            .bind(diff)
+            .bind(&row.goal_id)
+            .execute(&self.pool)
+            .await?;
+        self.move_to(row, State::Landing, None).await
     }
 
     /// The head that may land: the tree's, checked and passed by a review of exactly it.
@@ -1014,7 +1099,15 @@ impl Driver {
             self.move_to(row, State::Checking, None).await?;
             return Ok(None);
         }
-        if !parts_finish::passed_review(&self.pool, goal, &head, row.review_round).await? {
+        let target = row.target.as_deref().unwrap_or_default();
+        let passed = match self.review_diffs(&row.goal_id).await?.1 {
+            Some(passed) => match review_base(tree, target, row.mode).await? {
+                Some(base) => passed == diff_of(tree, &base, &head).await?,
+                None => false,
+            },
+            None => parts_finish::passed_review(&self.pool, goal, &head, row.review_round).await?,
+        };
+        if !passed {
             self.move_to(row, State::Reviewing, None).await?;
             return Ok(None);
         }

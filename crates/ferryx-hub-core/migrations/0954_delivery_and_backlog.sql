@@ -43,6 +43,9 @@ CREATE TABLE supervisor_deliveries (
     -- (space separated) in which Ferryx brought the target into the branch.
     sync_from TEXT,
     hub_merges TEXT NOT NULL DEFAULT '',
+    -- The diff ('<merge base> <head>') a review was last asked for, and the one it last passed.
+    review_asked TEXT,
+    review_passed TEXT,
     reason_code TEXT,
     reason TEXT,
     -- The end ('<state>:<review_round>') the owner was last told about.

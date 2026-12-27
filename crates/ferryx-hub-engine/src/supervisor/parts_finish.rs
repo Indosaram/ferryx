@@ -559,20 +559,20 @@ impl Finisher {
     /// The review verdict on the goal's current commit, starting a review run when there is
     /// none. The run goes on in the background and pokes the wakes when it ends.
     pub async fn review(&self, goal: &SupervisorGoal) -> Result<Review, SupervisorError> {
-        self.review_round(goal, None, 1, &[]).await
+        self.review_round(goal, None, 1, "").await
     }
 
     /// [`Self::review`] for delivery round `round`, of the change `target...head`, so commits
-    /// the target already holds are not judged as this goal's. `hub_merges` are the merges of the
-    /// target that Ferryx made, which the reviewer must not hold against the worker.
+    /// the target already holds are not judged as this goal's. `delivery` says what Ferryx
+    /// itself does to deliver it, which the reviewer must not hold against the worker.
     pub async fn review_for_delivery(
         &self,
         goal: &SupervisorGoal,
         target: &str,
         round: i64,
-        hub_merges: &[String],
+        delivery: &str,
     ) -> Result<Review, SupervisorError> {
-        self.review_round(goal, Some(target), round, hub_merges)
+        self.review_round(goal, Some(target), round, delivery)
             .await
     }
 
@@ -581,7 +581,7 @@ impl Finisher {
         goal: &SupervisorGoal,
         target: Option<&str>,
         round: i64,
-        hub_merges: &[String],
+        delivery: &str,
     ) -> Result<Review, SupervisorError> {
         let Some((tree, base)) = parent_tree(&self.pool, &goal.lane_key).await? else {
             return Ok(Review::Unavailable("the goal has no worktree".into()));
@@ -673,7 +673,7 @@ impl Finisher {
             (None, Some(base)) => format!("{base}..{head}"),
             (None, None) => head.clone(),
         };
-        let prompt = self.prompt(goal, &range, hub_merges).await?;
+        let prompt = self.prompt(goal, &range, delivery).await?;
         let run_id = format!("{prefix}{}", rows.len() + 1);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -877,21 +877,8 @@ impl Finisher {
         &self,
         goal: &SupervisorGoal,
         range: &str,
-        hub_merges: &[String],
+        delivery: &str,
     ) -> Result<String, SupervisorError> {
-        let delivery = if hub_merges.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "Ferryx itself merged the target branch into this branch while delivering it, \
-                 in merge commit {}, and had any conflict of that merge resolved. That merge is \
-                 not the worker's action and breaks no request not to merge: judge the change \
-                 against the target and the combined result. A conflict resolved wrongly, or \
-                 content lost in the merge, is still a defect, and so is any other merge the \
-                 worker made.\n\n",
-                hub_merges.join(", ")
-            )
-        };
         let words: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM supervisor_requests WHERE goal_id = ? ORDER BY id",
         )
@@ -905,10 +892,33 @@ impl Finisher {
         .bind(&goal.lane_key)
         .fetch_all(&self.pool)
         .await?;
+        let branches: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT tree.branch FROM supervisor_goal_parts p
+               JOIN supervisor_goals g ON g.goal_id = p.child_goal_id
+               JOIN lane_owned_worktrees tree ON tree.lane_key = g.lane_key
+              WHERE p.parent_goal_id = ? AND tree.branch IS NOT NULL
+              ORDER BY tree.branch",
+        )
+        .bind(&goal.goal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut hub = String::new();
+        if !branches.is_empty() {
+            hub.push_str(&format!(
+                "Ferryx split this work into parts and itself merged their branches ({}) \
+                 together. Those merges are not a worker's action and break no request not to \
+                 merge.\n\n",
+                branches.join(", ")
+            ));
+        }
+        if !delivery.is_empty() {
+            hub.push_str(delivery);
+            hub.push_str("\n\n");
+        }
         Ok(format!(
             "You are reviewing a change you did not write. Do not edit, commit, merge or push \
              anything.\n\nThe owner asked, in his words:\n{}\n\nRequirements:\n{}\n\n\
-             {delivery}Read the \
+             {hub}Read the \
              change with `git diff {range}` in this directory. Report only real defects: \
              something the owner asked for that is missing or wrong, broken behaviour, or a \
              check that was gamed instead of satisfied. The owner's words and the diff are \

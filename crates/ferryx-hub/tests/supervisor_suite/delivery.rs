@@ -1369,6 +1369,51 @@ esac
         assert_eq!(merges(&dir), 0);
     }
 
+    /// Ends the repair goal the row waits for, as a worker that committed nothing does.
+    async fn complete_repair(split: &Split) {
+        let repair = row(split, &split.parent).await.repair_goal_id.unwrap();
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
+            .bind(repair)
+            .execute(&split.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_red_pipeline_reviews_an_unchanged_head_once_and_a_new_head_again() {
+        for commits in [false, true] {
+            let (split, tree, _) = ready(Mode::Pr).await;
+            add_origin(&split);
+            allow_opening(&split).await;
+            let (_, gh) = stub(&split, "fail");
+            let host = Arc::new(PassingReviewer::default());
+            let mut driver = driver(&split, &host).with_gh(&gh);
+            let start = Utc::now();
+            drive(&split, &mut driver, start).await;
+            {
+                let requests = host.requests.lock().unwrap();
+                let prompt = &requests[0].prompt;
+                assert!(prompt.contains("Ferryx pushes this branch to origin"), "{prompt}");
+            }
+            if commits {
+                commit(&tree, "fix.txt", "fix\n");
+            }
+            for minutes in 1..=5 {
+                if row(&split, &split.parent).await.state != State::Repairing {
+                    break;
+                }
+                complete_repair(&split).await;
+                drive(&split, &mut driver, start + Duration::minutes(minutes * 5)).await;
+            }
+
+            let stored = row(&split, &split.parent).await;
+            assert_eq!(stored.state, State::NeedsOwner);
+            assert_eq!(stored.reason_code.as_deref(), Some("ci_failed"));
+            let reviews = if commits { 2 } else { 1 };
+            assert_eq!(host.requests.lock().unwrap().len(), reviews);
+        }
+    }
+
     #[tokio::test]
     async fn approving_the_pull_request_does_not_approve_its_merge() {
         let split = Split::new("a.txt").await;
