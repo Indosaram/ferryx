@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ferryx_hub_proto::agent_control::LANE_OVERSIGHT_REQUEST_PREFIX;
 use sqlx::SqlitePool;
 
 use super::held::{held_by_us, recovering};
@@ -519,11 +518,7 @@ impl OversightEffects for PaneEffects {
         let Some(pane) = lane.pane.as_deref() else {
             return false;
         };
-        let request = format!(
-            "{LANE_OVERSIGHT_REQUEST_PREFIX}{}-{}",
-            lane.key,
-            self.clock.now_ms()
-        );
+        let request = format!("lane-oversight-{}-{}", lane.key, self.clock.now_ms());
         matches!(
             self.control
                 .send_confirmed(lane.host.as_deref(), pane, text, &request)
@@ -556,7 +551,7 @@ impl OversightEffects for PaneEffects {
         };
         let op = AgentOp::Stop {
             session_id: pane,
-            request_id: format!("{LANE_OVERSIGHT_REQUEST_PREFIX}hold-{}", lane.key),
+            request_id: format!("lane-oversight-hold-{}", lane.key),
         };
         if let Err(error) = self.control.execute(lane.host.as_deref(), op).await {
             // The hold fence stays installed even when the interrupt fails.
