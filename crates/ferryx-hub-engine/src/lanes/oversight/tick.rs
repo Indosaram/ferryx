@@ -210,11 +210,21 @@ impl Oversight {
         if row.ended {
             return Ok(None);
         }
-        let quota_blocked = crate::spend_guard::lane_quota_blocked(&self.pool, &lane.key).await;
-        if quota_blocked {
-            // The one lead notice is emitted by the guard when the block is first recorded.
-            // Nothing else is due while quota is exhausted: no reminder, nudge or ceiling hold.
-            return Ok(None);
+        if crate::spend_guard::lane_quota_blocked(&self.pool, &lane.key).await {
+            // A goal that runs in its pane is watched all the same: the block comes from the
+            // hub's own checks of it, not from the agent in the pane.
+            let running: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM supervisor_goals
+                  WHERE lane_key = ? AND run_state = 'running')",
+            )
+            .bind(&lane.key)
+            .fetch_one(&self.pool)
+            .await?;
+            if !running {
+                // The one lead notice is emitted by the guard when the block is first recorded.
+                // Nothing else is due until the goal runs: no reminder, nudge or ceiling hold.
+                return Ok(None);
+            }
         }
         // Typed usage feeds the ceilings. A backend whose usage the hub cannot read records an
         // unknown figure, so its total is unknown and never read as under a ceiling.

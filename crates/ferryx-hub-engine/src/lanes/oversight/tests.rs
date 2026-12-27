@@ -400,6 +400,51 @@ async fn a_lane_is_overseen_again_after_the_owners_resume() {
     assert!(!rig.events(STALL_EVENT).await.is_empty());
 }
 
+/// The block comes from the hub's own checks, so an agent that works on the goal in its pane is
+/// watched; a goal that waits is not nagged.
+#[tokio::test]
+async fn a_quota_blocked_lane_is_watched_while_its_goal_runs() {
+    for (run_state, watched) in [
+        ("running", true),
+        ("verifying", false),
+        ("waiting_event", false),
+    ] {
+        let rig = rig(Backend::Claude, AgentState::Idle).await;
+        let identity = crate::supervisor::ensure_identity(&rig.pool, "owner")
+            .await
+            .unwrap();
+        crate::supervisor::create_project(&rig.pool, &identity.supervisor_id, "repo", "git:repo")
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES('ledger', 'now')")
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
+                    owner_principal, run_state, created_at, updated_at)
+             SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, ?, 'now', 'now'
+               FROM supervisor_identity i
+               JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(run_state)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+        crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "Credit balance is too low", 1)
+            .await
+            .unwrap();
+        rig.minutes(0, 40).await;
+        assert_eq!(!rig.reminders().is_empty(), watched, "{run_state}");
+        assert_eq!(
+            !rig.events(STALL_EVENT).await.is_empty(),
+            watched,
+            "{run_state}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_observe_only_backend_gets_no_reminders() {
     for backend in [Backend::MhcEngine, Backend::Unknown] {
