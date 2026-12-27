@@ -99,7 +99,7 @@ impl DaemonServer {
 
     /// Why this connection's peer may not change the supervisor, or `None`. The process-table
     /// reads run on a blocking thread, never on a Tokio worker.
-    pub(super) async fn supervisor_peer_refusal(
+    pub async fn supervisor_peer_refusal(
         &self,
         origin: crate::daemon::supervisor_peer::PeerOrigin,
     ) -> Option<String> {

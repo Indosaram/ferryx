@@ -956,7 +956,7 @@ fn copy_bundle(source: &Path, destination: &Path) -> Result<(), RuntimeStageErro
 /// check.
 #[cfg(target_os = "macos")]
 #[cfg_attr(not(test), allow(dead_code))]
-fn verify_signature(bundle: &Path, source_bundle: &Path) -> Result<(), RuntimeStageError> {
+pub fn verify_signature(bundle: &Path, source_bundle: &Path) -> Result<(), RuntimeStageError> {
     verify_signature_with_signer(bundle, source_bundle, None)
 }
 
@@ -1068,7 +1068,7 @@ pub fn shipping_app_bundle(source_bundle: &Path) -> Option<&Path> {
 
 /// `codesign -dvv` output (it writes to stderr), or `None` when `path` is not signed code.
 #[cfg(target_os = "macos")]
-fn codesign_display(path: &Path) -> Result<Option<String>, RuntimeStageError> {
+pub fn codesign_display(path: &Path) -> Result<Option<String>, RuntimeStageError> {
     let output = std::process::Command::new("/usr/bin/codesign")
         .arg("-dvv")
         .arg(path)

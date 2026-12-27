@@ -13,6 +13,7 @@ pub mod handover_socket;
 pub mod handover_wire;
 #[cfg(unix)]
 pub mod keeper_adopt;
+#[cfg(unix)]
 pub mod keeper_client;
 #[cfg(target_os = "macos")]
 pub mod keeper_launchd;
