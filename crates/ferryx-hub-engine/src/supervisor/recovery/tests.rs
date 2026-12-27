@@ -337,6 +337,7 @@ fn session(
         fault_id: None,
         fault_at_ms: None,
         agent_reported_at_ms: None,
+        agent_released: Some(false),
         output_at_ms: Some(changed),
         screen_working: Some(state == "working"),
         state_since_ms: Some(changed),

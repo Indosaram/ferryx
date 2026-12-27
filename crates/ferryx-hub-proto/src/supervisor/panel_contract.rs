@@ -151,6 +151,11 @@ pub struct FleetSession {
     /// the agent has reported nothing, and from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_reported_at_ms: Option<i64>,
+    /// Whether the session's host saw the agent leave the pane, which keeps the agent's name:
+    /// what is typed there now goes to a shell or another program. Always `false` for a pane
+    /// whose processes that host cannot see (SSH). Absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_released: Option<bool>,
     /// When the session's terminal last printed anything (epoch ms on the session's host), a
     /// title or a redrawn spinner included. Absent from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -121,6 +121,7 @@ fn fleet_session() -> FleetSession {
         fault_id: None,
         fault_at_ms: None,
         agent_reported_at_ms: None,
+        agent_released: None,
         output_at_ms: None,
         screen_working: None,
         state_since_ms: None,
