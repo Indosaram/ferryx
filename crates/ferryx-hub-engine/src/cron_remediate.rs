@@ -3373,8 +3373,6 @@ pub mod tests {
         use super::super::*;
         use super::{clean_run, goal_hub, job_checkout, quiet_hub, seeded};
 
-        include!("cron_remediate/tests.rs");
-
         #[tokio::test]
         async fn a_nonrecording_runtime_cannot_commit_a_bare_pending_obligation() {
             let (pool, id) = seeded(

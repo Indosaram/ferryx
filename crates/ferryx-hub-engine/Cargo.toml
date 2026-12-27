@@ -51,3 +51,28 @@ uuid = { version = "1", features = ["v4"] }
 axum = { version = "0.8", features = ["json", "ws"] }
 ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
+
+[[test]]
+name = "policy_delivery"
+path = "tests/policy_delivery.rs"
+required-features = ["test-support", "test-env-isolation"]
+
+[[test]]
+name = "lanes_goals"
+path = "tests/lanes_goals.rs"
+required-features = ["test-support", "test-env-isolation"]
+
+[[test]]
+name = "supervisor_runtime"
+path = "tests/supervisor_runtime.rs"
+required-features = ["test-support", "test-env-isolation"]
+
+[[test]]
+name = "chat_adapters"
+path = "tests/chat_adapters.rs"
+required-features = ["test-support", "test-env-isolation"]
+
+[[test]]
+name = "ops_cron_inbox"
+path = "tests/ops_cron_inbox.rs"
+required-features = ["test-support", "test-env-isolation"]

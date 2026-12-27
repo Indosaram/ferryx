@@ -17,9 +17,6 @@ use super::panel_contract::{
 };
 use crate::supervisor::session_tools::FleetSource;
 
-#[cfg(test)]
-mod tests;
-
 /// Incident-key prefix of a legacy goal-loop pass that an earlier version deferred until the
 /// supervisor's own usage limit reset. The legacy goal loop is gone, so nothing retries such a
 /// lane: a row still live from before is closed when the scheduler restores its rows.

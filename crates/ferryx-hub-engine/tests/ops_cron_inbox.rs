@@ -1,0 +1,30 @@
+#![allow(dead_code, unused_imports)]
+
+mod common;
+
+#[path = "ops_cron_inbox/cron_remediate_tests.rs"]
+mod cron_remediate_tests;
+#[path = "ops_cron_inbox/control_tests.rs"]
+mod control_tests;
+#[path = "ops_cron_inbox/cron_tests.rs"]
+mod cron_tests;
+#[path = "ops_cron_inbox/cron_pin_tests.rs"]
+mod cron_pin_tests;
+#[path = "ops_cron_inbox/cron_presets_tests.rs"]
+mod cron_presets_tests;
+#[path = "ops_cron_inbox/inbox_cards_approval_tests.rs"]
+mod inbox_cards_approval_tests;
+#[path = "ops_cron_inbox/inbox_mail_tests.rs"]
+mod inbox_mail_tests;
+#[path = "ops_cron_inbox/secretary_brief_tests.rs"]
+mod secretary_brief_tests;
+#[path = "ops_cron_inbox/secretary_cli_tests.rs"]
+mod secretary_cli_tests;
+#[path = "ops_cron_inbox/secretary_deliver_tests.rs"]
+mod secretary_deliver_tests;
+#[path = "ops_cron_inbox/secretary_store_tests.rs"]
+mod secretary_store_tests;
+#[path = "ops_cron_inbox/secretary_tools_tests.rs"]
+mod secretary_tools_tests;
+#[path = "ops_cron_inbox/secretary_tests.rs"]
+mod secretary_tests;

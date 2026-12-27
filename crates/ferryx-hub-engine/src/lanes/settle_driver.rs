@@ -191,6 +191,3 @@ pub async fn resume_recorded_close_intents(
     Ok(resumed)
 }
 
-#[cfg(test)]
-#[path = "settle_driver_tests.rs"]
-mod tests;
