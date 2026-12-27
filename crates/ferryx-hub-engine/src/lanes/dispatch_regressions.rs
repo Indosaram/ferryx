@@ -39,7 +39,7 @@ impl Fixture {
 
     async fn replay_fixture(&self) -> usize {
         let fixture: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/lane_events_20261127.json"
+            "../../../ferryx-hub/tests/fixtures/lane_events_20261127.json"
         ))
         .unwrap();
         let mut pr_turns = 0;

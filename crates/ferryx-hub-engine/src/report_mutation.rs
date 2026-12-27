@@ -1203,7 +1203,7 @@ mod tests {
                 .bind(serde_json::to_string(request).unwrap()).execute(&pool).await.unwrap();
         }
         sqlx::raw_sql(include_str!(
-            "../migrations/0043_report_card_generations.sql"
+            "../../ferryx-hub-core/migrations/0043_report_card_generations.sql"
         ))
         .execute(&pool)
         .await

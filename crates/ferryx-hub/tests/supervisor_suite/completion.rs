@@ -1984,7 +1984,7 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
 const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     (
         "claude/done",
-        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/done.screen"),
+        include_str!("../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/done.screen"),
         "It doesn't affect this ls command.",
         "⏺ ",
         "  ",
@@ -1992,7 +1992,7 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     (
         "claude/after-turn-idle",
         include_str!(
-            "../../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/after-turn-idle.screen"
+            "../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/after-turn-idle.screen"
         ),
         "plain ls.",
         "⏺ ",
@@ -2000,28 +2000,28 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     ),
     (
         "codex/done",
-        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/codex/done.screen"),
+        include_str!("../../../../crates/ferryx-agent-detect/src/fixtures/screens/codex/done.screen"),
         "Command completed successfully.",
         "• ",
         "  ",
     ),
     (
         "pi/done",
-        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/pi/done.screen"),
+        include_str!("../../../../crates/ferryx-agent-detect/src/fixtures/screens/pi/done.screen"),
         "now exists as an empty file",
         " ",
         " ",
     ),
     (
         "claude/resumed",
-        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/resumed.screen"),
+        include_str!("../../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/resumed.screen"),
         "contains the current date",
         "⏺ ",
         "  ",
     ),
     (
         "pi/resumed",
-        include_str!("../../../../../crates/ferryx-agent-detect/src/fixtures/screens/pi/resumed.screen"),
+        include_str!("../../../../crates/ferryx-agent-detect/src/fixtures/screens/pi/resumed.screen"),
         "now exists as an empty file",
         " ",
         " ",
@@ -2029,7 +2029,7 @@ const AGENT_SCREENS: [(&str, &str, &str, &str, &str); 7] = [
     (
         "omp/idle-after-turn",
         include_str!(
-            "../../../../../crates/ferryx-agent-detect/src/fixtures/screens/omp/idle-after-turn.screen"
+            "../../../../crates/ferryx-agent-detect/src/fixtures/screens/omp/idle-after-turn.screen"
         ),
         "Done. The command ran.",
         " ",

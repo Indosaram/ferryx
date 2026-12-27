@@ -10,6 +10,7 @@ pub(crate) use ferryx_hub_core::{
     Result,
 };
 #[cfg(any(test, feature = "test-support"))]
+#[allow(unused_imports)]
 pub(crate) use ferryx_hub_core::test_dirs;
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};

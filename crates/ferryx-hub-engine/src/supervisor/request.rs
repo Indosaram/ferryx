@@ -25,7 +25,7 @@
 //! 409 writes nothing); `depend` checks the revision inside the wait's transaction.
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 

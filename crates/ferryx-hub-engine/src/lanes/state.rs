@@ -1,6 +1,4 @@
 // allow: SIZE_OK — indivisible lane state machine table and transitions
-use std::str::FromStr;
-
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::storage::{now_rfc3339, WriteTx};

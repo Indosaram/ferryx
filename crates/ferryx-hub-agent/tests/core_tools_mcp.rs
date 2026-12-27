@@ -1,17 +1,18 @@
-use ferryx_hub_engine::supervisor::core_tools::*;
-use ferryx_hub_engine::supervisor::scope::ConversationScope;
-use ferryx_hub_core::request_failure::RequestFailure;
-use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-    use async_trait::async_trait;
+use async_trait::async_trait;
+use ferryx_hub_agent::mcp::{dispatch_core, OwnerRoute};
+use ferryx_hub_core::request_failure::RequestFailure;
+use ferryx_hub_engine::supervisor::core_tools::*;
+use ferryx_hub_engine::supervisor::scope::ConversationScope;
+use ferryx_hub_engine::supervisor::work_call::{
+    WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
+};
+use ferryx_hub_engine::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
+use serde_json::{json, Value};
 
-        use ferryx_hub_agent::mcp::{dispatch_core, OwnerRoute};
-    use ferryx_hub_engine::supervisor::work_call::WorkToolCall;
-    use ferryx_hub_engine::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
-
-    #[derive(Default)]
-    struct Recording(Mutex<Vec<WorkToolRequest>>);
+#[derive(Default)]
+struct Recording(Mutex<Vec<WorkToolRequest>>);
 
     #[async_trait]
     impl WorkToolHandler for Recording {

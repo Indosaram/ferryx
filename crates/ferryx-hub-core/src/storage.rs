@@ -244,6 +244,7 @@ async fn reconcile_line_ending_checksums(
 /// `busy_timeout` never retries that. `BEGIN IMMEDIATE` takes the write lock up front, so a
 /// second writer waits on `BUSY_TIMEOUT` instead (2026-10-27: Slack transcript rows and the
 /// owner-inbox reconciliation were dropped this way).
+#[allow(async_fn_in_trait)]
 pub trait WriteTx {
     async fn begin_write(&self) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>>;
 }

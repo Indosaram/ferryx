@@ -3679,7 +3679,7 @@ pub mod stub_tests {
             .await
             .unwrap()
             .last_insert_rowid();
-        let deliver = || super::super::reply::deliver_stored_posted(&pool, id, &session, "");
+        let deliver = || crate::chat::reply::deliver_stored_posted(&pool, id, &session, "");
         let (first, second) = with_test_api(base, TOKEN.into(), async {
             let first = deliver().await;
             let progress: (i64, Option<String>) = sqlx::query_as(

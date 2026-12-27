@@ -354,7 +354,7 @@ async fn migration_0067_repairs_disagreeing_rows_in_favour_of_the_lane() {
     let goal_f = insert_goal(&pool, &supervisor_id, &project_id, "lane-f", "running").await;
 
     sqlx::raw_sql(include_str!(
-        "../../../migrations/0067_lane_lifecycle_authority.sql"
+        "../../../ferryx-hub-core/migrations/0067_lane_lifecycle_authority.sql"
     ))
     .execute(&pool)
     .await

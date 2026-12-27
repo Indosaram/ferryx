@@ -980,7 +980,7 @@ async fn leaked_tokens_are_redacted_from_stored_chat_and_their_hashes_revoked() 
         .await
         .unwrap();
     sqlx::raw_sql(include_str!(
-        "../../migrations/0021_revoke_leaked_owner_tokens.sql"
+        "../../../ferryx-hub-core/migrations/0021_revoke_leaked_owner_tokens.sql"
     ))
     .execute(&pool)
     .await

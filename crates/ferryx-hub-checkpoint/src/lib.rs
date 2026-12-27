@@ -7,6 +7,7 @@ pub(crate) use ferryx_hub_core::{
     supervisor_home, text_guard, HubError, Result,
 };
 #[cfg(any(test, feature = "test-support"))]
+#[allow(unused_imports)]
 pub(crate) use ferryx_hub_core::test_dirs;
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_engine::{cron_pin, goals, lanes, schedule, supervisor};
