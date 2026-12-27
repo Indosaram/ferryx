@@ -1,6 +1,6 @@
 //! The supervisor runtime. The durable model and its states are `ferryx_hub_core::supervisor`.
 use crate::archive::sha256_hex;
-pub use ferryx_hub_core::supervisor::*;
+pub use ferryx_hub_policy::supervisor::*;
 
 mod store;
 pub use store::*;
@@ -34,7 +34,6 @@ pub mod hold;
 pub mod instructions;
 pub mod lane_launch;
 pub mod legacy_profile;
-pub mod lessons;
 pub mod memory;
 pub mod memory_import;
 pub mod obligations;
@@ -57,7 +56,6 @@ pub mod recovery;
 pub mod reference_docs;
 pub mod request;
 pub mod restricted;
-pub mod role_health;
 pub mod rules;
 pub mod run_queue;
 pub mod session_control;
@@ -67,7 +65,6 @@ pub mod setup;
 pub mod system_work;
 pub mod transcript;
 pub mod undo;
-pub mod usage_limits;
 pub mod wakes;
 pub mod work_call;
 pub mod work_list;

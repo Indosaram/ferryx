@@ -5,6 +5,7 @@
 //! delivery of that row is what closes it (the triggers of migration 0940), whoever posts the
 //! row and however much later. A failed turn tells the owner once and runs again by itself; a
 //! turn cut off by a crash, a restart or a dropped connection runs again the same way.
+pub use crate::supervisor::obligation_status::REFUSED;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -22,8 +23,6 @@ use crate::storage::WriteTx as _;
 const ANSWERING: &str = "answering";
 /// Status of a request whose turn failed; `retry_at` says when it runs again, if it does.
 pub const FAILED: &str = "failed";
-/// Status of a request the owner was told to send another way: nobody continues it.
-pub const REFUSED: &str = "refused";
 
 /// Waits before a failed turn runs again. After the last one the owner is asked to resend.
 const RETRY_MINUTES: [i64; 5] = [1, 5, 15, 30, 60];

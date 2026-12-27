@@ -1880,12 +1880,12 @@ pub async fn apply_work_directive(
     pool: &SqlitePool,
     owner_words: &str,
     effect: Option<DirectiveEffect>,
-) -> std::result::Result<serde_json::Value, crate::supervisor::work_call::WorkToolRejection> {
+) -> std::result::Result<serde_json::Value, crate::supervisor::turns::WorkToolRejection> {
     apply_directive(pool, owner_words, effect)
         .await
         .map(|outcome| outcome.to_json())
         .map_err(|error| {
-            crate::supervisor::work_call::WorkToolRejection::new(
+            crate::supervisor::turns::WorkToolRejection::new(
                 "DIRECTIVE_NOT_APPLIED",
                 &error.to_string(),
             )
@@ -1971,7 +1971,7 @@ pub async fn apply_directive_with(
             record_source_rules(pool, &[*source], *effect, owner_words).await?
         }
         DirectiveEffect::JobConfig { job_id, patch } => {
-            let keys = crate::schedule::patch_job_payload(pool, job_id, patch)
+            let keys = crate::cron_payload::patch_job_payload(pool, job_id, patch)
                 .await?
                 .ok_or_else(|| HubError::message(format!("cron job {job_id} not found")))?
                 .join(", ");

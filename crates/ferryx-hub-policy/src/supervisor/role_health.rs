@@ -33,7 +33,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 
 use crate::report_gate::Salience;
-use crate::supervisor::obligations::{REFUSED, REMINDER_WINDOW_SECS, STOPPED};
+use crate::supervisor::obligation_status::{REFUSED, REMINDER_WINDOW_SECS, STOPPED};
 
 /// Roles reported, in this order.
 pub const ROLES: [&str; 4] = ["conversation", "decision", "convergence", "owner_ingest"];

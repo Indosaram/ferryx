@@ -1,5 +1,6 @@
 //! Event-armed inbox. A message older than 24 hours is filed as fyi without a model call.
 //! The production path has no model fallback: a missing classification is an error.
+pub use crate::autonomy::TRIAGE_OPTIONS;
 pub use crate::mirror::DIGEST_JOB_ID;
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
 use serde_json::Value;
@@ -310,7 +311,6 @@ pub async fn decide(
     Ok(())
 }
 
-pub const TRIAGE_OPTIONS: &[&str] = &["owner_must_act", "bot_can_handle", "fyi", "ignore"];
 pub const TRIAGE_INSTRUCTIONS: &str = "owner_must_act = a specific person is waiting for the owner's own reply, return phone call, decision, signature or payment, OR an account security/billing notice (new sign-in or suspicious login, password or 2FA change, failed or overdue payment, suspended or expiring account, domain or subscription expiry). A personal request to call or contact the sender remains owner_must_act even when politely phrased as 'when you have time', with no deadline, or after an earlier missed call; an agent cannot make that personal reply for the owner. Surveys, automated reminders, newsletters, receipts, routine notices, verification/one-time codes, unsolicited recruiter/headhunter/job-board scout pitches and other automated mail without a security/billing issue or concrete personal action are not owner_must_act; bot_can_handle = a coding/ops task an agent can do alone without speaking as the owner; fyi = information only; ignore = ads/promotions. Classify only the message marked as the message to classify, using the earlier conversation for context; small talk, reactions and group-chat chatter are fyi.";
 
 /// Owner-labelled example alerts appended to the triage instructions.

@@ -197,7 +197,7 @@ fn covers(newer: &Scope, older: &Scope) -> bool {
 /// Owner text that is a one-time exception (`once:`, `이번만:` and the other task-only
 /// prefixes). Such an objection affects only the alert it was attached to.
 pub fn is_task_only(text: &str) -> bool {
-    let (learnable, once) = crate::supervisor::memory::split_task_only(text);
+    let (learnable, once) = crate::supervisor::owner_text::split_task_only(text);
     learnable.is_empty() && !once.is_empty()
 }
 

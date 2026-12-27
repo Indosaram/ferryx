@@ -43,6 +43,7 @@ pub mod tracker;
 pub mod vault_pass;
 pub mod webhooks;
 
+pub use config::{secret_from_env, HubConfig};
 pub use error::{HubError, Result};
 
 /// Short-lived directories for tests that bind unix sockets.

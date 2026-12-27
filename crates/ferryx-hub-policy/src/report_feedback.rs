@@ -297,7 +297,7 @@ pub async fn bind_notice(
     platform: &str,
     report: &crate::report_gate::Report,
     outbox_id: i64,
-    notice: &crate::sessions::watch::Notice,
+    notice: &crate::chat::notice::Notice,
 ) -> Result<()> {
     let (machine, session_id) = match notice.target.split_once(':') {
         Some((machine, session_id)) => (Some(machine.to_owned()), Some(session_id.to_owned())),
@@ -661,7 +661,9 @@ pub async fn handle_owner_message(
         return Ok(None);
     }
     // The owner's direct commands need no judge and no model.
-    if let Some(reply) = crate::supervisor::owner_commands::handle(pool, text).await {
+    if let Some(reply) = crate::ports::ports()
+        .owner_command(pool, text)
+        .await {
         return Ok(Some(reply));
     }
     let alerts = match thread_ts {
@@ -679,7 +681,7 @@ pub async fn handle_owner_message(
         }
     }
     let judged = if task_only {
-        crate::supervisor::memory::split_task_only(text)
+        crate::supervisor::owner_text::split_task_only(text)
             .1
             .join("\n")
     } else {

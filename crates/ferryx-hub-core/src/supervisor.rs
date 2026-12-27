@@ -923,6 +923,7 @@ pub mod runtime;
 pub mod scope;
 pub mod settings;
 pub mod model_turn;
+pub mod obligation_status;
 pub mod owner_text;
 pub mod pr_feed;
 pub mod turns;

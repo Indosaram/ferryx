@@ -139,7 +139,7 @@ pub fn dedupe_job_id(preset_id: &str, session_key: Option<&str>) -> String {
 }
 
 /// Resolves a preset's default or custom-overridden schedule into a concrete expression
-/// accepted by [`crate::schedule::next_run_tz`].
+/// accepted by [`crate::cron_payload::next_run_tz`].
 ///
 /// Relative one-shot templates (`once:+<N>s`, `once:+<N>m`, `once:+<N>h`, `once:+<N>d`) are
 /// materialized against `now` so a built-in one-shot preset never goes stale.

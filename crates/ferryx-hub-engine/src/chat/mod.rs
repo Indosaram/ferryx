@@ -1,4 +1,4 @@
-pub use ferryx_hub_core::chat::*;
+pub use ferryx_hub_policy::chat::*;
 
 pub mod approval;
 pub mod buttons;
@@ -13,7 +13,6 @@ pub mod memory_adapter;
 pub mod notice_reply;
 pub mod owner_reply;
 pub mod owner_turn;
-pub mod reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;
 pub mod slack;

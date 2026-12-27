@@ -126,7 +126,7 @@ async fn used_by_command(pool: &SqlitePool, root: &str) -> Result<i64> {
 
 /// Why no new run may start for `goal_id` now, or `None` when one may.
 pub async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String>> {
-    if super::owner_commands::is_stopped(pool).await? {
+    if crate::control_state::supervisor_stopped(pool).await? {
         return Ok(Some(
             "everything is stopped until the owner says resume".to_owned(),
         ));

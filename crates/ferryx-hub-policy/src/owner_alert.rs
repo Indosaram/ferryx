@@ -1172,8 +1172,9 @@ pub async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
     if let Err(error) = reconcile(pool).await {
         tracing::warn!(%error, "owner alert reconcile failed");
     }
+    let ports = crate::ports::ports();
     // A goal report whose Slack post has no recorded receipt is settled by reading its thread.
-    if let Err(error) = crate::supervisor::goal_report::reconcile_uncertain(pool).await {
+    if let Err(error) = ports.reconcile_uncertain_reports(pool).await {
         tracing::warn!(%error, "uncertain goal reports were not reconciled");
     }
     // After the flush and reconcile: only notices still pending once delivery settled are
@@ -1204,10 +1205,10 @@ pub async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
         }
         Err(error) => tracing::warn!(%error, "owner alerts to reissue unavailable"),
     }
-    if let Err(error) = crate::report_mutation::drain_deferred(pool).await {
+    if let Err(error) = ports.drain_deferred_attachments(pool).await {
         tracing::warn!(%error, "deferred attachments could not be drained");
     }
-    if let Err(error) = crate::report_mutation::reconcile_cards(pool).await {
+    if let Err(error) = ports.reconcile_report_cards(pool).await {
         tracing::warn!(%error, "report cards could not be reconciled");
     }
 }

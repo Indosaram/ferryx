@@ -479,7 +479,7 @@ async fn post_parts(
     claim: &str,
     adapter: &dyn super::adapter::ChannelAdapter,
 ) -> Result<Option<PostedMessage>> {
-    use super::slack::SlackSend;
+    use crate::chat::adapter::SlackSend;
     let (_, stored, done, blocks, channel, ts): ChunkRow = sqlx::query_as(
         "SELECT text, send_chunks_json, send_chunks_done, blocks_json, posted_channel, posted_ts
            FROM chat_outbox WHERE id = ?",

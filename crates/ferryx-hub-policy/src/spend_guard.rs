@@ -778,7 +778,7 @@ pub async fn observe_question(
         "type": "dialog",
         "title": prompt["title"],
         "message": prompt["message"],
-        "text": crate::supervisor::core_agent::question_text(prompt),
+        "text": crate::supervisor::owner_text::question_text(prompt),
     });
     let Some(refusal) = classify(&asked) else {
         return Ok(None);
@@ -853,7 +853,7 @@ pub async fn tell_held(
     goal_id: Option<&str>,
     why: &str,
 ) -> Result<()> {
-    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+    if crate::control_state::supervisor_stopped(pool).await? {
         return Ok(());
     }
     let day = chrono::Utc::now().date_naive();
@@ -880,7 +880,7 @@ pub async fn tell_held(
 /// Tells the owner why scheduled job `job_id` did not run, once a day however often it is due. A
 /// stop the owner asked for is not reported back.
 pub async fn tell_job_held(pool: &SqlitePool, job_id: &str, why: &str) -> Result<()> {
-    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+    if crate::control_state::supervisor_stopped(pool).await? {
         return Ok(());
     }
     let day = chrono::Utc::now().date_naive();

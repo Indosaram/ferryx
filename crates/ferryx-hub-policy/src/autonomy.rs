@@ -109,7 +109,7 @@ fn item_text(author: &str, title: &str, snippet: &str) -> String {
 fn readable_reason(reason: &str) -> Option<String> {
     let reason = reason.trim();
     let raw = reason.is_empty()
-        || crate::inbox::TRIAGE_OPTIONS.contains(&reason)
+        || crate::autonomy::TRIAGE_OPTIONS.contains(&reason)
         || matches!(reason, "bot" | "owner" | "bot can reply");
     (!raw).then(|| one_line(reason, 80))
 }
@@ -868,6 +868,8 @@ pub async fn record_outcome(
     }
     Ok(())
 }
+
+pub const TRIAGE_OPTIONS: &[&str] = &["owner_must_act", "bot_can_handle", "fyi", "ignore"];
 
 #[cfg(test)]
 mod tests {

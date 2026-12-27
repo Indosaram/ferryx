@@ -1061,7 +1061,7 @@ pub async fn queue_card_in(
 }
 
 /// A watcher notice keeps its external prompt as a quote, separate from bot narration.
-pub fn notice_report(notice: &crate::sessions::watch::Notice) -> Report {
+pub fn notice_report(notice: &crate::chat::notice::Notice) -> Report {
     let locale = crate::locale::current();
     let (salience, body) = match notice.kind.as_str() {
         "question" | "blocked" | "approval" => (

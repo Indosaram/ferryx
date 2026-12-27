@@ -472,11 +472,11 @@ pub async fn purpose_breaker_states(pool: &SqlitePool) -> Result<Vec<PurposeBrea
 
 /// The supervisor core. Tests get none, so a failed jev call there
 /// answers conservatively without reaching for a harness.
-fn default_fallback() -> Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>> {
+fn default_fallback() -> Option<Arc<dyn crate::supervisor::model_turn::ModelTurn>> {
     if cfg!(any(test, feature = "test-support")) {
         return None;
     }
-    Some(Arc::new(crate::supervisor::core_model::InstalledModel))
+    Some(crate::ports::ports().installed_model())
 }
 
 /// Today in the owner's time zone: daily caps and the breaker log reset at the owner's midnight.
@@ -560,11 +560,11 @@ pub type ScriptedAnswer = Arc<dyn Fn(Purpose, &str, &[&str]) -> String + Send + 
 #[derive(Clone)]
 enum FallbackModel {
     /// Given explicitly ([`Judge::with_fallback`]), or none.
-    Set(Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>>),
+    Set(Option<Arc<dyn crate::supervisor::model_turn::ModelTurn>>),
     /// The hub's configured model: the supervisor core of this process when one runs
-    /// ([`crate::supervisor::core_model::configured_model`]), else [`default_fallback`], which
+    /// ([`crate::ports::PolicyPorts::configured_model`]), else [`default_fallback`], which
     /// is resolved on first use because it reads the hub env file.
-    Configured(Arc<tokio::sync::OnceCell<Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>>>>),
+    Configured(Arc<tokio::sync::OnceCell<Option<Arc<dyn crate::supervisor::model_turn::ModelTurn>>>>),
 }
 
 #[derive(Clone)]
@@ -687,7 +687,7 @@ impl Judge {
         self
     }
 
-    pub fn with_fallback(mut self, fallback: Arc<dyn crate::lanes::kibitzer::ModelTurn>) -> Self {
+    pub fn with_fallback(mut self, fallback: Arc<dyn crate::supervisor::model_turn::ModelTurn>) -> Self {
         self.fallback = FallbackModel::Set(Some(fallback));
         self
     }
@@ -744,11 +744,11 @@ impl Judge {
     }
 
     /// The fallback model. A core that started after this judge was built is used from then on.
-    async fn fallback_model(&self) -> Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>> {
+    async fn fallback_model(&self) -> Option<Arc<dyn crate::supervisor::model_turn::ModelTurn>> {
         match &self.fallback {
             FallbackModel::Set(model) => model.clone(),
             FallbackModel::Configured(cell) => {
-                match crate::supervisor::core_model::configured_model() {
+                match crate::ports::ports().configured_model() {
                     Some(core) => Some(core),
                     None => cell
                         .get_or_init(|| async { default_fallback() })
@@ -1773,7 +1773,7 @@ mod tests {
     );
 
     #[async_trait::async_trait]
-    impl crate::lanes::kibitzer::ModelTurn for ScriptedTurn {
+    impl crate::supervisor::model_turn::ModelTurn for ScriptedTurn {
         async fn complete(&self, prompt: &str) -> Result<String> {
             self.complete_with(prompt, None, &[]).await
         }
@@ -2003,7 +2003,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
     );
 
     #[async_trait::async_trait]
-    impl crate::lanes::kibitzer::ModelTurn for EngineTurn {
+    impl crate::supervisor::model_turn::ModelTurn for EngineTurn {
         async fn complete(&self, _prompt: &str) -> Result<String> {
             Err(HubError::message("the untyped path must not be used"))
         }

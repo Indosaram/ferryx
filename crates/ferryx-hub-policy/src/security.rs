@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::effect::{
     classify_command, classify_frame, split_shell_segments, tokenize_shell, Effect,
 };
-use crate::supervisor::answer_history::irreversible_or_external;
+use crate::irreversible::irreversible_or_external;
 use crate::supervisor::panel_contract::{AnswerDecision, PendingPrompt};
 
 /// The provenance of a prompt, used only for supervisor decisions.

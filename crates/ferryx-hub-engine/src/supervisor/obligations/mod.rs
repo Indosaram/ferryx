@@ -19,6 +19,7 @@
 //!   most five of them (and how many more). A request causes at most three continuations,
 //!   requests older than 30 minutes are dropped from the notice, and only the 200 newest
 //!   obligations count.
+pub use crate::supervisor::obligation_status::{REMINDER_WINDOW_SECS, STOPPED};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,9 +35,6 @@ pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd,
 
 const HOLDING_AFTER_SECS: i64 = 60;
 const REMINDER_LIMIT: i64 = 3;
-/// The holding window: a request still unanswered after it is past its SLA
-/// (`role_health::owner_turns` alerts the owner about it).
-pub const REMINDER_WINDOW_SECS: i64 = 30 * 60;
 /// Dori: while work runs, its thread gets a progress line every 15 minutes.
 const PROGRESS_EVERY_SECS: i64 = 15 * 60;
 /// A progress phase is re-armed after a restart only for requests this recent.
@@ -399,8 +397,6 @@ pub async fn note_status(pool: &SqlitePool, adapter: &str, source_message_id: &s
 /// Status of a request whose turn settled without a publishable answer: the lead's next
 /// continuation lists it.
 pub const UNANSWERED: &str = "unanswered";
-/// Status of a request whose turn the owner stopped: nobody continues it.
-pub const STOPPED: &str = "stopped";
 
 async fn load(pool: &SqlitePool, id: i64) -> crate::error::Result<Option<Obligation>> {
     Ok(
