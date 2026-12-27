@@ -5,12 +5,16 @@
 use std::ffi::{c_char, c_int, c_uint, c_ulong, CStr, CString};
 use std::io;
 use std::ops::RangeInclusive;
+use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ferryx_rd_proto::{InputEvent as WireInputEvent, InputEventType};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 
 use crate::inject_linux::{
     clipboard_paste_fallback, decode_utf16_unit, flushes_pending_text, inject_unicode_text_with,
@@ -193,8 +197,98 @@ impl XTestLib {
 
 struct ManagedXvfb {
     display_name: CString,
-    child: Child,
-    _session_children: Vec<Child>,
+    /// Xvfb first, then the programs started on it.
+    children: Vec<Child>,
+    /// Ends the thread that started them, which has to outlive them (`end_with_owner`).
+    _keeper: mpsc::Sender<()>,
+}
+
+impl ManagedXvfb {
+    fn start(lib: &'static X11Lib, numbers: RangeInclusive<u32>) -> Result<Self, String> {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (keeper, released) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("ferryx-rd-xvfb".into())
+            .spawn(move || {
+                let started = start_managed_xvfb(lib, numbers).map(|(display_name, server)| {
+                    let mut children = vec![server];
+                    children.extend(spawn_optional_desktop_apps(&display_name.to_string_lossy()));
+                    (display_name, children)
+                });
+                let _ = started_tx.send(started);
+                let _ = released.recv();
+            })
+            .map_err(|e| format!("failed to start the Xvfb thread: {e}"))?;
+        let (display_name, children) = started_rx
+            .recv()
+            .map_err(|_| "the Xvfb thread ended early".to_owned())??;
+        Ok(Self {
+            display_name,
+            children,
+            _keeper: keeper,
+        })
+    }
+
+    fn is_running(&mut self) -> bool {
+        matches!(self.children[0].try_wait(), Ok(None))
+    }
+}
+
+impl Drop for ManagedXvfb {
+    fn drop(&mut self) {
+        for child in self.children.iter_mut().rev() {
+            end_child(child);
+        }
+    }
+}
+
+/// Has the kernel end the child when the thread that starts it ends, which a daemon that exits,
+/// crashes or is killed cannot avoid. The signal follows the thread, not the process.
+fn end_with_owner(command: &mut Command) {
+    let owner = rustix::process::getpid();
+    // SAFETY: the closure makes two system calls and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            rustix::process::set_parent_process_death_signal(Some(Signal::TERM))?;
+            if rustix::process::getppid() != Some(owner) {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+fn exits_within(process: &OwnedFd, seconds: i64) -> bool {
+    let timeout = Timespec {
+        tv_sec: seconds,
+        tv_nsec: 0,
+    };
+    let mut fds = [PollFd::new(process, PollFlags::IN)];
+    rustix::io::retry_on_intr(|| poll(&mut fds, Some(&timeout))).is_ok_and(|ready| ready > 0)
+}
+
+/// SIGTERM first: an X server removes its lock and socket on it.
+fn end_process(process: &OwnedFd) {
+    for signal in [Signal::TERM, Signal::KILL] {
+        if pidfd_send_signal(process, signal).is_err() || exits_within(process, 2) {
+            return;
+        }
+    }
+}
+
+fn end_child(child: &mut Child) {
+    // A reaped child's pid may already name another process.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    match pidfd_open(Pid::from_child(child), PidfdFlags::empty()) {
+        Ok(process) => end_process(&process),
+        // Linux before 5.3 has no pidfd.
+        Err(_) => {
+            let _ = child.kill();
+        }
+    }
+    let _ = child.wait();
 }
 
 /// `-noreset`: the host opens short-lived probe connections, and without it Xvfb resets when the
@@ -209,7 +303,177 @@ const MANAGED_XVFB_ARGS: [&str; 7] = [
     "-ac",
 ];
 
-static MANAGED_XVFB: OnceLock<Mutex<Option<ManagedXvfb>>> = OnceLock::new();
+/// In the environment of every Xvfb this host starts, to recognise one left behind.
+const MANAGED_XVFB_MARKER: (&str, &str) = ("FERRYX_RD_XVFB", "1");
+
+/// This process's Xvfb, started on first use and stopped with the last lease. Host servers hold
+/// one so the desktop outlives a guest's reconnect. X connections hold one because Xlib exits
+/// the whole process when a server goes away under an open connection.
+struct ManagedDisplay {
+    numbers: RangeInclusive<u32>,
+    state: Mutex<ManagedState>,
+}
+
+struct ManagedState {
+    leases: usize,
+    server: Option<ManagedXvfb>,
+}
+
+static MANAGED_DISPLAY: ManagedDisplay = ManagedDisplay::new(MANAGED_DISPLAY_NUMBERS);
+
+impl ManagedDisplay {
+    const fn new(numbers: RangeInclusive<u32>) -> Self {
+        Self {
+            numbers,
+            state: Mutex::new(ManagedState {
+                leases: 0,
+                server: None,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, ManagedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lease(&'static self) -> DisplayLease {
+        self.state().leases += 1;
+        DisplayLease(self)
+    }
+
+    fn ensure(&'static self, lib: &'static X11Lib) -> Result<(CString, DisplayLease), String> {
+        let mut state = self.state();
+        if let Some(server) = state.server.as_mut() {
+            if server.is_running() && can_open_display(lib, &server.display_name) {
+                let display_name = server.display_name.clone();
+                state.leases += 1;
+                return Ok((display_name, DisplayLease(self)));
+            }
+            state.server = None;
+        }
+        end_leftover_servers(self.numbers.clone());
+        let server = ManagedXvfb::start(lib, self.numbers.clone())?;
+        let display_name = server.display_name.clone();
+        state.server = Some(server);
+        state.leases += 1;
+        Ok((display_name, DisplayLease(self)))
+    }
+}
+
+/// Keeps the managed Xvfb running. Never drop one while holding `xlib_lock`.
+pub(crate) struct DisplayLease(&'static ManagedDisplay);
+
+impl DisplayLease {
+    /// Gives the lease up without stopping the server, for the host that is about to start.
+    fn hand_over(self) {
+        self.0.state().leases -= 1;
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for DisplayLease {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.leases -= 1;
+        if state.leases == 0 {
+            state.server = None;
+        }
+    }
+}
+
+pub(crate) fn lease_managed_display() -> DisplayLease {
+    MANAGED_DISPLAY.lease()
+}
+
+/// What /proc tells about the process that holds a display number.
+struct ServerFacts {
+    uid: u32,
+    orphaned: bool,
+    marked: bool,
+    stderr_is_null: bool,
+    cmdline: Vec<u8>,
+}
+
+impl ServerFacts {
+    fn read(pid: Pid) -> Option<Self> {
+        let proc = format!("/proc/{}", pid.as_raw_nonzero());
+        let status = std::fs::read_to_string(format!("{proc}/status")).ok()?;
+        let id = |field: &str| -> Option<u32> {
+            let line = status.lines().find_map(|line| line.strip_prefix(field))?;
+            line.split_whitespace().next()?.parse().ok()
+        };
+        let parent = id("PPid:")?;
+        // Builds before the marker: the daemon's own systemd unit still holds what it started.
+        let in_daemon_unit = || {
+            std::fs::read_to_string(format!("{proc}/cgroup")).is_ok_and(|cgroup| {
+                cgroup.lines().any(|line| {
+                    let unit = line.rsplit('/').next().unwrap_or_default();
+                    unit.starts_with("ferryx") && unit.ends_with(".service")
+                })
+            })
+        };
+        let (name, value) = MANAGED_XVFB_MARKER;
+        let marker = format!("{name}={value}");
+        let environment = std::fs::read(format!("{proc}/environ")).ok()?;
+        Some(Self {
+            uid: id("Uid:")?,
+            orphaned: parent == 1
+                || std::fs::read_to_string(format!("/proc/{parent}/comm"))
+                    .is_ok_and(|name| name.trim_end() == "systemd"),
+            marked: environment
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == marker.as_bytes())
+                || in_daemon_unit(),
+            stderr_is_null: std::fs::read_link(format!("{proc}/fd/2"))
+                .is_ok_and(|target| target == Path::new("/dev/null")),
+            cmdline: std::fs::read(format!("{proc}/cmdline")).ok()?,
+        })
+    }
+
+    /// Whether this is a managed Xvfb whose daemon is gone. Every fact has to agree: a server of
+    /// another user, of a running daemon or started by anyone else stays.
+    fn is_leftover(&self, number: u32, uid: u32) -> bool {
+        let command = |args: &[&str]| {
+            let mut command = format!("Xvfb\0:{number}\0").into_bytes();
+            for arg in args {
+                command.extend_from_slice(arg.as_bytes());
+                command.push(0);
+            }
+            command
+        };
+        self.uid == uid
+            && self.orphaned
+            && self.marked
+            && self.stderr_is_null
+            // The first builds started it without `-noreset`.
+            && (self.cmdline == command(&MANAGED_XVFB_ARGS)
+                || self.cmdline == command(&MANAGED_XVFB_ARGS[1..]))
+    }
+}
+
+/// Ends the servers earlier daemons of this user left running. Their window manager and terminal
+/// are X clients and end with them.
+fn end_leftover_servers(numbers: RangeInclusive<u32>) {
+    let uid = rustix::process::getuid().as_raw();
+    for number in numbers {
+        let Some(pid) = display_owner(number)
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(Pid::from_raw)
+        else {
+            continue;
+        };
+        // Opened before the facts are read, so a reused pid is never signalled.
+        let Ok(process) = pidfd_open(pid, PidfdFlags::empty()) else {
+            continue;
+        };
+        if ServerFacts::read(pid).is_some_and(|facts| facts.is_leftover(number, uid)) {
+            tracing::info!(number, "ending an Xvfb an earlier daemon left running");
+            end_process(&process);
+        }
+    }
+}
 
 /// Serializes every Xlib and XTest call in the process. XInitThreads is not enough on
 /// libX11 < 1.8: concurrent XOpenDisplay/XCloseDisplay and XTest calls on separate
@@ -217,8 +481,8 @@ static MANAGED_XVFB: OnceLock<Mutex<Option<ManagedXvfb>>> = OnceLock::new();
 /// XextFindDisplay under XextAddDisplay, glibc heap aborts on thread exit). This module
 /// is the only in-process Xlib user, so one lock around each call removes the race on
 /// every libX11 version. Never hold it across `ensure_display`, which takes
-/// `MANAGED_XVFB` first.
-fn xlib_lock() -> std::sync::MutexGuard<'static, ()> {
+/// the `MANAGED_DISPLAY` lock first.
+fn xlib_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -249,7 +513,8 @@ fn display_owner(number: u32) -> Option<u32> {
 
 /// Starts Xvfb on the first of `numbers` it can claim. Another process can take a number between
 /// the socket check and our server's lock, so losing one moves on to the next, and a display
-/// counts as ready only when its lock names our child, not the server that won it.
+/// counts as ready only when its lock names our child, not the server that won it. The server ends
+/// with the calling thread.
 fn start_managed_xvfb(
     lib: &X11Lib,
     numbers: RangeInclusive<u32>,
@@ -260,12 +525,16 @@ fn start_managed_xvfb(
         }
         let display_str = format!(":{number}");
         let display_name = CString::new(display_str.as_str()).map_err(|e| e.to_string())?;
-        let mut child = Command::new("Xvfb")
+        let mut command = Command::new("Xvfb");
+        command
             .arg(&display_str)
             .args(MANAGED_XVFB_ARGS)
+            .env(MANAGED_XVFB_MARKER.0, MANAGED_XVFB_MARKER.1)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        end_with_owner(&mut command);
+        let mut child = command
             .spawn()
             .map_err(|e| format!("failed to launch Xvfb on {display_str}: {e}"))?;
         let pid = child.id();
@@ -285,8 +554,7 @@ fn start_managed_xvfb(
             std::thread::sleep(Duration::from_millis(40));
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        end_child(&mut child);
         return Err(format!("timed out waiting for Xvfb on {display_str}"));
     }
     Err(format!(
@@ -302,52 +570,35 @@ fn spawn_optional_desktop_apps(display_str: &str) -> Vec<Child> {
         ("openbox", &[][..]),
         ("xterm", &["-fa", "Monospace", "-fs", "12"][..]),
     ] {
-        if let Ok(child) = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .args(args)
             .env("DISPLAY", display_str)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        end_with_owner(&mut command);
+        if let Ok(child) = command.spawn() {
             children.push(child);
         }
     }
     children
 }
 
-pub fn ensure_display() -> Result<CString, String> {
+fn ensure_display() -> Result<(CString, DisplayLease), String> {
     let lib = X11Lib::load()?;
     if let Some(raw) = std::env::var_os("DISPLAY") {
         let s = raw.to_string_lossy();
         if !s.trim().is_empty() {
             if let Ok(c) = CString::new(s.as_ref()) {
                 if can_open_display(lib, &c) {
-                    return Ok(c);
+                    return Ok((c, MANAGED_DISPLAY.lease()));
                 }
             }
         }
     }
 
-    let slot = MANAGED_XVFB.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().map_err(|_| "xvfb lock poisoned".to_owned())?;
-    if let Some(existing) = guard.as_mut() {
-        if existing.child.try_wait().ok().flatten().is_none()
-            && can_open_display(lib, &existing.display_name)
-        {
-            return Ok(existing.display_name.clone());
-        }
-        *guard = None;
-    }
-
-    let (display_name, child) = start_managed_xvfb(lib, MANAGED_DISPLAY_NUMBERS)?;
-    let apps = spawn_optional_desktop_apps(&display_name.to_string_lossy());
-    *guard = Some(ManagedXvfb {
-        display_name: display_name.clone(),
-        child,
-        _session_children: apps,
-    });
-    Ok(display_name)
+    MANAGED_DISPLAY.ensure(lib)
 }
 
 pub fn is_x11_or_xvfb_capable() -> bool {
@@ -378,8 +629,8 @@ pub fn is_x11_or_xvfb_capable() -> bool {
 
 pub fn probe_display() -> Result<(u32, u32), String> {
     let lib = X11Lib::load()?;
-    let display_name = ensure_display()?;
-    let _xlib = xlib_lock();
+    let (display_name, lease) = ensure_display()?;
+    let xlib = xlib_lock();
     let display = unsafe { (lib.open_display)(display_name.as_ptr()) };
     if display.is_null() {
         return Err("XOpenDisplay returned null".into());
@@ -390,6 +641,8 @@ pub fn probe_display() -> Result<(u32, u32), String> {
     unsafe {
         (lib.close_display)(display);
     }
+    drop(xlib);
+    lease.hand_over();
     if width <= 0 || height <= 0 {
         return Err(format!("invalid X11 screen dimensions {width}x{height}"));
     }
@@ -402,7 +655,7 @@ pub(crate) fn run_x11(
     scale_permille: u16,
 ) -> Result<(), String> {
     let lib = X11Lib::load()?;
-    let display_name = ensure_display()?;
+    let (display_name, _lease) = ensure_display()?;
     let display = {
         let _xlib = xlib_lock();
         unsafe { (lib.open_display)(display_name.as_ptr()) }
@@ -527,6 +780,7 @@ pub struct X11InputInjector {
     unicode_worker: UnicodeWorker,
     /// Sub-notch wheel pixels carried to the next event, per axis.
     wheel_remainder: (f32, f32),
+    _lease: DisplayLease,
 }
 
 unsafe impl Send for X11InputInjector {}
@@ -593,7 +847,7 @@ impl X11InputInjector {
     pub fn new(geometry: OutputGeometry) -> io::Result<Self> {
         let x11 = X11Lib::load().map_err(io::Error::other)?;
         let xtest = XTestLib::load().map_err(io::Error::other)?;
-        let display_name = ensure_display().map_err(io::Error::other)?;
+        let (display_name, lease) = ensure_display().map_err(io::Error::other)?;
         let display = {
             let _xlib = xlib_lock();
             unsafe { (x11.open_display)(display_name.as_ptr()) }
@@ -618,6 +872,7 @@ impl X11InputInjector {
                 inject_x11_unicode_for_display(Some(worker_display.as_os_str()), text)
             }),
             wheel_remainder: (0.0, 0.0),
+            _lease: lease,
         })
     }
 
@@ -970,15 +1225,111 @@ mod managed_xvfb_tests {
         }
     }
 
-    #[test]
-    fn a_number_another_server_took_first_moves_the_managed_server_to_the_next() {
+    fn xvfb_is_installed() -> bool {
         let installed = Command::new("Xvfb")
             .arg("-help")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        if installed.is_err() {
+            .status()
+            .is_ok();
+        if !installed {
             eprintln!("Xvfb is not installed; no managed server to test");
+        }
+        installed
+    }
+
+    fn number_of(display: &CStr) -> u32 {
+        display.to_string_lossy()[1..].parse().expect("a number")
+    }
+
+    fn owner_of(number: u32) -> Pid {
+        let pid = display_owner(number).expect("the server holds its lock");
+        Pid::from_raw(pid.try_into().expect("a pid")).expect("a pid")
+    }
+
+    fn pidfd(pid: Pid) -> OwnedFd {
+        pidfd_open(pid, PidfdFlags::empty()).expect("pidfd_open")
+    }
+
+    #[test]
+    fn the_managed_server_outlives_a_session_and_ends_with_its_host() {
+        if !xvfb_is_installed() {
+            return;
+        }
+        static DISPLAY: ManagedDisplay = ManagedDisplay::new(300..=319);
+        let lib = X11Lib::load().expect("libX11 ships with Xvfb");
+        let host = DISPLAY.lease();
+        let (display, session) = DISPLAY.ensure(lib).expect("a managed server");
+        let number = number_of(&display);
+        let server = pidfd(owner_of(number));
+
+        drop(session);
+        assert!(!exits_within(&server, 0));
+        let (reconnected, session) = DISPLAY.ensure(lib).expect("the same server");
+        assert_eq!(reconnected, display);
+
+        drop(host);
+        assert!(!exits_within(&server, 0));
+        drop(session);
+        assert!(exits_within(&server, 0));
+        assert_eq!(display_owner(number), None);
+    }
+
+    /// Killing the process ends its threads the same way.
+    #[test]
+    fn the_managed_server_ends_when_its_owner_dies_without_stopping_it() {
+        if !xvfb_is_installed() {
+            return;
+        }
+        let lib = X11Lib::load().expect("libX11 ships with Xvfb");
+        let (_, child) = std::thread::spawn(move || start_managed_xvfb(lib, 320..=339))
+            .join()
+            .expect("the owner thread")
+            .expect("a managed server");
+        let server = Server(child);
+        assert!(exits_within(&pidfd(Pid::from_child(&server.0)), 10));
+    }
+
+    #[test]
+    fn only_an_orphaned_server_of_ours_is_a_leftover() {
+        if !xvfb_is_installed() {
+            return;
+        }
+        let lib = X11Lib::load().expect("libX11 ships with Xvfb");
+        let (display, child) = start_managed_xvfb(lib, 340..=359).expect("a managed server");
+        let server = Server(child);
+        let number = number_of(&display);
+        let uid = rustix::process::getuid().as_raw();
+        let facts = || ServerFacts::read(Pid::from_child(&server.0)).expect("facts");
+
+        assert!(!facts().is_leftover(number, uid), "its daemon still runs");
+        let orphan = || ServerFacts {
+            orphaned: true,
+            ..facts()
+        };
+        assert!(orphan().is_leftover(number, uid));
+        assert!(!orphan().is_leftover(number, uid + 1));
+        assert!(!orphan().is_leftover(number + 1, uid));
+        let foreign = [
+            ServerFacts {
+                marked: false,
+                ..orphan()
+            },
+            ServerFacts {
+                stderr_is_null: false,
+                ..orphan()
+            },
+            ServerFacts {
+                cmdline: format!("Xvfb\0:{number}\0-ac\0").into_bytes(),
+                ..orphan()
+            },
+        ];
+        assert!(foreign.iter().all(|facts| !facts.is_leftover(number, uid)));
+    }
+
+    #[test]
+    fn a_number_another_server_took_first_moves_the_managed_server_to_the_next() {
+        if !xvfb_is_installed() {
             return;
         }
         let lib = X11Lib::load().expect("libX11 ships with Xvfb");
@@ -988,7 +1339,7 @@ mod managed_xvfb_tests {
         let (display, child) = start_managed_xvfb(lib, held.0..=299).expect("a later number");
 
         let server = Server(child);
-        let number: u32 = display.to_string_lossy()[1..].parse().expect("a number");
+        let number = number_of(&display);
         assert!(number > held.0);
         assert_eq!(display_owner(number), Some(server.0.id()));
         assert_eq!(display_owner(held.0), Some(std::process::id()));
