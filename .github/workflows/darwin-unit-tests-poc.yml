@@ -17,7 +17,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
-      - name: Checkout repository (submodules: recursive)
+      - name: 'Checkout repository (submodules: recursive)'
         uses: actions/checkout@v4
         with:
           submodules: recursive
