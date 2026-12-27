@@ -2525,12 +2525,20 @@ async fn a_group_on_one_phone_does_not_hold_another_phones_group() {
     let mut mock = MockApns::start(StatusCode::OK, None).await;
     mock.install(&state);
     let (first, second) = ("a".repeat(64), "b".repeat(64));
-    register(
-        &state,
-        &paired_device(&state),
-        &first,
-        FinishedMode::LongTurns,
-    );
+    // Only a phone with a seal key is sent a clear.
+    let sealed_phone = |token: &str| {
+        let device = paired_device(&state);
+        register(&state, &device, token, FinishedMode::LongTurns);
+        state
+            .push
+            .store
+            .set_device_seal_key(
+                &device,
+                Some("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_string()),
+            )
+            .unwrap();
+    };
+    sealed_phone(&first);
 
     let t0 = Instant::now();
     for (offset, session) in ["mac:s0", "mac:s1", "mac:s2"].into_iter().enumerate() {
@@ -2540,12 +2548,7 @@ async fn a_group_on_one_phone_does_not_hold_another_phones_group() {
     }
     state.flush_decision_batch(t0 + DECISION_BATCH_WINDOW).await;
 
-    register(
-        &state,
-        &paired_device(&state),
-        &second,
-        FinishedMode::LongTurns,
-    );
+    sealed_phone(&second);
     let t1 = t0 + DECISION_BATCH_WINDOW * 3;
     for (offset, session) in ["mac:s5", "mac:s3", "mac:s4"].into_iter().enumerate() {
         state
