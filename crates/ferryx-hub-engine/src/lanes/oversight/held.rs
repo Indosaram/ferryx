@@ -2,9 +2,12 @@
 use sqlx::SqlitePool;
 
 use super::store::Row;
-use super::{AgentState, Backend};
+use super::{AgentState, Backend, LaneRef};
+use crate::agent_control::LOCAL_HOST_ID;
 use crate::error::Result;
 use crate::supervisor::ownership::PAUSE_KEY_PREFIX;
+use crate::supervisor::panel_contract::SessionRef;
+use crate::supervisor::recovery::CARD_PREFIX;
 use crate::supervisor::run_queue::RUN_HELD;
 
 /// Whether `lane`'s run is held by something other than its agent: a run's clocks go on only
@@ -19,7 +22,8 @@ use crate::supervisor::run_queue::RUN_HELD;
 ///   pin or a missing agent ([`crate::spend_guard::hold`]); a held review ([`RUN_HELD`]); parts
 ///   that are not finished; the quota block of the lane.
 ///
-/// The usage limit of the agent itself is in its reading ([`super::LaneReading::at_usage_limit`]).
+/// The usage limit or outage of the agent itself is in its reading
+/// ([`super::LaneReading::waits_for_provider`]) and in the open incident of [`recovering`].
 ///
 /// `seen` is the run and its agent's state; `None`, before any pane was read, answers only what
 /// holds the lane whatever its agent does.
@@ -74,4 +78,26 @@ pub(super) async fn held_by_us(
         Some((run_state, held)) if run_state != "verifying" || held => Ok(true),
         _ => Ok(crate::spend_guard::lane_quota_blocked(pool, lane).await),
     }
+}
+
+/// Whether recovery has an open usage limit or outage of `lane`'s pane. Its retry clears the
+/// pane's fault for as long as the new turn runs, and a ceiling hold in that time would stop
+/// recovery from resuming an agent that was only waiting.
+pub(super) async fn recovering(pool: &SqlitePool, lane: &LaneRef) -> Result<bool> {
+    let Some(pane) = lane.pane.as_deref() else {
+        return Ok(false);
+    };
+    let session = SessionRef::new(lane.host.as_deref().unwrap_or(LOCAL_HOST_ID), pane);
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_actions a, json_each(a.evidence_json) e
+          WHERE a.live = 1
+            AND (instr(a.incident_key, ? || 'quota:') = 1
+                 OR instr(a.incident_key, ? || 'upstream:') = 1)
+            AND json_extract(e.value, '$.id') = ?)",
+    )
+    .bind(CARD_PREFIX)
+    .bind(CARD_PREFIX)
+    .bind(session.as_str())
+    .fetch_one(pool)
+    .await?)
 }

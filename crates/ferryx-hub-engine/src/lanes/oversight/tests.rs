@@ -570,6 +570,10 @@ enum Held {
     /// Its agent ended its turn at its own usage limit, as this source tells, which resets at this
     /// minute when the agent named one.
     AgentLimit(StateSource, Option<i64>),
+    /// Codex ended its turn at its usage limit; it reports no failed turn and stays `working`.
+    CodexLimit,
+    /// Its agent ended its turn in an outage of its provider.
+    Outage,
     /// Its pane cannot be read.
     Unreadable,
     /// No hub runs: the daemon is off, or the hub moves to another computer.
@@ -660,6 +664,22 @@ impl Held {
                     health: Some(HealthKind::Quota {
                         reset_at_ms: reset_minute.map(|minute| T0 + minute * MINUTE_MS),
                     }),
+                    since_ms: Some(T0 + minute * MINUTE_MS),
+                    ..(Backend::Claude, AgentState::Idle).into()
+                };
+            }
+            Self::CodexLimit => {
+                *rig.states.0.lock().unwrap() = LaneReading {
+                    health: Some(HealthKind::Quota { reset_at_ms: None }),
+                    since_ms: Some(T0),
+                    fault_at_ms: Some(T0 + minute * MINUTE_MS),
+                    ..(Backend::Codex, AgentState::Working).into()
+                };
+            }
+            Self::Outage => {
+                *rig.states.0.lock().unwrap() = LaneReading {
+                    health: Some(HealthKind::UpstreamError { status: Some(529) }),
+                    fault_at_ms: Some(T0 + minute * MINUTE_MS),
                     ..(Backend::Claude, AgentState::Idle).into()
                 };
             }
@@ -705,7 +725,11 @@ impl Held {
             Self::Goal(_) => set_goal(rig, "running").await,
             // The reset alone lets the clocks go on.
             Self::AgentLimit(_, Some(_)) => {}
-            Self::Question(_) | Self::AgentLimit(_, None) | Self::Unreadable => {
+            Self::Question(_)
+            | Self::AgentLimit(_, None)
+            | Self::CodexLimit
+            | Self::Outage
+            | Self::Unreadable => {
                 *rig.states.0.lock().unwrap() = (Backend::Claude, AgentState::Idle).into();
             }
             Self::HubOff => {}
@@ -754,6 +778,8 @@ async fn the_clocks_stand_still_under_every_hold() {
         Held::AgentLimit(StateSource::TypedEvent, Some(306)),
         Held::AgentLimit(StateSource::TypedEvent, None),
         Held::AgentLimit(StateSource::Screen, None),
+        Held::CodexLimit,
+        Held::Outage,
         Held::Unreadable,
         Held::HubOff,
     ] {
@@ -1132,25 +1158,81 @@ fn a_paired_host_pane_is_typed_only_from_provider_events() {
     );
 }
 
-/// A pane's own usage limit is read from its fleet entry; it holds an idle agent until the reset,
-/// and never one that works again.
+/// A limit that names no reset and that nobody resumes ends in one alert to the lead.
+#[tokio::test]
+async fn a_limit_nobody_resumes_is_told_in_the_end() {
+    let rig = rig(Backend::MhcPane, AgentState::Idle).await;
+    *rig.states.0.lock().unwrap() = LaneReading {
+        health: Some(HealthKind::Quota { reset_at_ms: None }),
+        fault_at_ms: Some(T0),
+        ..(Backend::MhcPane, AgentState::Idle).into()
+    };
+    rig.minutes(0, 360).await;
+    assert!(rig.reminders().is_empty());
+    assert!(rig.events(STALL_EVENT).await.is_empty());
+    rig.minutes(361, 460).await;
+    assert_eq!(rig.events(STALL_EVENT).await.len(), 1);
+    assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
+}
+
+/// A turn that recovery started in an outage runs without a fault. It does not end at the ceiling
+/// while recovery has the pane; an incident of another pane, or a closed one, holds nothing.
+#[tokio::test]
+async fn the_ceiling_does_not_end_a_run_that_recovery_is_retrying() {
+    for (session, retried) in [("local:pane-1", true), ("local:pane-2", false)] {
+        let rig = rig(Backend::Claude, AgentState::Working).await;
+        rig.minutes(0, 230).await;
+        sqlx::query(
+            "INSERT INTO supervisor_actions(incident_key, session_ref, kind, summary, basis,
+                    evidence_json, live, created_at, updated_at)
+             VALUES('recovery:upstream:local:g0', ?1, 'retried', '', '',
+                    json_array(json_object('kind', 'session', 'id', ?1)), 1, 1, 1)",
+        )
+        .bind(session)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+        rig.minutes(231, 280).await;
+        let lane_held = || crate::supervisor::hold::lane_held(&rig.pool, "ledger");
+        assert_eq!(!lane_held().await.unwrap(), retried, "{session}");
+        sqlx::query("UPDATE supervisor_actions SET live = 0")
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        rig.minutes(281, 288).await;
+        assert_eq!(!lane_held().await.unwrap(), retried, "{session}");
+        // The minutes it worked still count.
+        rig.minutes(289, 292).await;
+        assert!(lane_held().await.unwrap(), "{session}");
+        assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1, "{session}");
+    }
+}
+
+/// A pane's own usage limit or outage is read from its fleet entry. It holds the pane whatever
+/// state is listed, until the reset or for a bounded time when none is named.
 #[test]
-fn a_pane_reading_carries_its_usage_limit() {
+fn a_pane_reading_carries_its_provider_fault() {
     let read = |state: &str, health: serde_json::Value| {
         let pane = serde_json::json!({
-            "agent": "claude", "state": state, "stateSource": "provider", "eventSequence": 4,
-            "health": health,
+            "agent": "codex", "state": state, "stateSource": "provider", "eventSequence": 4,
+            "health": health, "faultAtMs": T0,
         });
         super::tick::reading_of(&pane, "local", "pane-9")
     };
     let limit = serde_json::json!({"type": "quota", "resetAtMs": T0});
-    assert!(read("idle", limit.clone()).at_usage_limit(T0 - 1));
-    assert!(!read("idle", limit.clone()).at_usage_limit(T0));
-    assert!(!read("working", limit).at_usage_limit(T0 - 1));
     let unnamed = serde_json::json!({"type": "quota", "resetAtMs": null});
-    assert!(read("idle", unnamed).at_usage_limit(T0));
+    let outage = serde_json::json!({"type": "upstreamError", "status": 529});
     let healthy = serde_json::json!({"type": "healthy"});
-    assert!(!read("idle", healthy).at_usage_limit(T0));
+    let bound = T0 + 360 * MINUTE_MS;
+    for state in ["idle", "working"] {
+        assert!(read(state, limit.clone()).waits_for_provider(T0 - 1));
+        assert!(!read(state, limit.clone()).waits_for_provider(T0));
+        for fault in [&unnamed, &outage] {
+            assert!(read(state, fault.clone()).waits_for_provider(bound - 1));
+            assert!(!read(state, fault.clone()).waits_for_provider(bound));
+        }
+        assert!(!read(state, healthy.clone()).waits_for_provider(T0));
+    }
 }
 
 /// The stuck rule's fingerprint of a paired-host worktree is read with git on that host; an

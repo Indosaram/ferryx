@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
-use super::held::held_by_us;
+use super::held::{held_by_us, recovering};
 use super::store::{
     ensure_run_in, load, load_in, note_fingerprint, note_pass, record_usage_total, restart_clocks,
     stop_clocks_except, stop_clocks_in, store_deadline_in, totals,
@@ -23,6 +23,9 @@ use crate::supervisor::recovery::Clock;
 /// Longest wait between passes when no deadline is armed: agent state changes are polled.
 const POLL: Duration = Duration::from_secs(60);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a fault without a reset time stops the clocks: longer than the five-hour window of a
+/// usage limit. A wait that recovery still follows is not bounded by it.
+const PROVIDER_WAIT_MS: i64 = 6 * 3_600_000;
 
 /// One overseen lane row: key, lead, pane, host and worktree.
 type OverseenRow = (String, String, Option<String>, Option<String>, String);
@@ -54,6 +57,8 @@ pub struct LaneReading {
     pub since_ms: Option<i64>,
     /// The fault its last turn ended with, as the daemon lists it.
     pub health: Option<HealthKind>,
+    /// When that fault happened, as the agent stamped it.
+    pub fault_at_ms: Option<i64>,
     /// The worker's cumulative token usage from its own typed usage records, when known.
     pub usage_tokens: Option<i64>,
     /// The source the usage figure came from (`pane:<host>:<session>`).
@@ -70,6 +75,7 @@ impl From<(Backend, AgentState)> for LaneReading {
             sequence: Some(1),
             since_ms: None,
             health: None,
+            fault_at_ms: None,
             usage_tokens: None,
             usage_source: None,
         }
@@ -77,12 +83,20 @@ impl From<(Backend, AgentState)> for LaneReading {
 }
 
 impl LaneReading {
-    /// Whether the agent sits at its own usage limit at `now`: its last turn ended there, and the
-    /// limit has not reset yet. Without a reset time it does until a next turn clears the fault.
-    pub(super) fn at_usage_limit(&self, now: i64) -> bool {
-        self.state == AgentState::Idle
-            && matches!(&self.health, Some(HealthKind::Quota { reset_at_ms })
-                if reset_at_ms.is_none_or(|at| now < at))
+    /// Whether the agent waits for its provider at `now`: its last turn ended at its own usage
+    /// limit, which has not reset yet, or in an outage. The fault decides, not the listed state: a
+    /// Codex pane stays `working`, as Codex reports no failed turn. Without a reset time the wait
+    /// counts for [`PROVIDER_WAIT_MS`], so a pane nobody resumes is told of after all.
+    pub(super) fn waits_for_provider(&self, now: i64) -> bool {
+        let reset_at_ms = match &self.health {
+            Some(HealthKind::Quota { reset_at_ms }) => *reset_at_ms,
+            Some(HealthKind::UpstreamError { .. }) => None,
+            _ => return false,
+        };
+        let failed_at_ms = self.fault_at_ms.or(self.since_ms);
+        reset_at_ms
+            .or_else(|| failed_at_ms.map(|at| at.saturating_add(PROVIDER_WAIT_MS)))
+            .is_some_and(|until| now < until)
     }
 }
 
@@ -230,7 +244,8 @@ impl Oversight {
         if row.ended {
             return Ok(None);
         }
-        if reading.at_usage_limit(now)
+        if reading.waits_for_provider(now)
+            || (typed && recovering(&self.pool, lane).await?)
             || held_by_us(&self.pool, &lane.key, Some((&row, state))).await?
         {
             // Nothing is due meanwhile: no reminder, alert or ceiling hold.
@@ -485,6 +500,7 @@ pub(super) fn reading_of(pane: &serde_json::Value, host: &str, pane_id: &str) ->
         health: pane
             .get("health")
             .and_then(|health| serde_json::from_value(health.clone()).ok()),
+        fault_at_ms: pane.get("faultAtMs").and_then(serde_json::Value::as_i64),
         usage_tokens,
         usage_source: Some(format!("pane:{host}:{pane_id}")),
     }
