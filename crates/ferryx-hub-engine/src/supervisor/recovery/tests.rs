@@ -1391,6 +1391,116 @@ async fn a_limit_without_a_reset_is_resumed_once_after_a_restart() {
     assert!(last.world.ops().is_empty(), "{:?}", last.world.ops());
 }
 
+/// The first run's panes as a daemon that replaced its own lists them: the screen, no report of
+/// the agent, and the failure its transcript ends in, if `line` names one.
+fn after_update(first: &Rig, panes: Vec<FleetSession>, line: &str) -> Rig {
+    let panes = panes
+        .into_iter()
+        .map(|pane| FleetSession {
+            state_source: "screen".into(),
+            ..pane
+        })
+        .collect();
+    let rig = rig_with(panes, line, first.log.clone(), first.clock.clone());
+    for r in &rig.refs {
+        rig.world.unreadable.lock().unwrap().insert(r.clone());
+        if !line.is_empty() {
+            rig.world.name_fault(r, Some("turn-1"), None);
+        }
+    }
+    rig
+}
+
+/// A run that waits with two idle panes for the fault `line` names.
+async fn waiting_run(line: &str) -> Rig {
+    let first = rig(two_idle_panes(), "");
+    first.sched.tick().await;
+    first.outbreak(line);
+    first.sched.tick().await;
+    assert!(first.rows().iter().any(|r| r.live));
+    first
+}
+
+/// An update during the wait does not end it: each pane is resumed once, when it is due.
+#[tokio::test]
+async fn a_wait_goes_on_after_an_update_and_ends_in_one_resume() {
+    for (line, wait) in [
+        (LIMIT_WITHOUT_RESET, 10),
+        ("API Error: 429. Try again in 5 minutes", 5),
+        (BAD_GATEWAY, 1),
+    ] {
+        let first = waiting_run(line).await;
+        let next = after_update(&first, two_idle_panes(), line);
+        next.world.up.store(true, Ordering::SeqCst);
+        next.sched.tick().await;
+        next.step((wait - 1) * MIN).await;
+        assert!(next.world.ops().is_empty(), "{line}: too early");
+        assert!(next.rows().iter().any(|r| r.live), "{line}: still waited");
+        for _ in 0..15 {
+            next.step(MIN).await;
+        }
+        for r in &next.refs {
+            assert_eq!(next.world.sends_to(r), 1, "{line}: {r}");
+        }
+        assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+        assert!(next.opened().is_empty(), "{line}");
+
+        let last = after_update(&first, two_idle_panes(), line);
+        for _ in 0..15 {
+            last.step(MIN).await;
+        }
+        assert!(last.world.ops().is_empty(), "{line}");
+        assert!(last.opened().is_empty(), "{line}");
+    }
+}
+
+/// A pane a new daemon cannot resume, as nothing says what it waits for or nothing can be sent,
+/// is brought to the owner once, and no row claims it any more.
+#[tokio::test]
+async fn a_pane_that_cannot_be_resumed_after_an_update_is_told_once() {
+    for line in ["", BAD_GATEWAY] {
+        let first = waiting_run(BAD_GATEWAY).await;
+        let next = after_update(&first, two_idle_panes(), line);
+        next.world.fail_send.store(true, Ordering::SeqCst);
+        next.sched.tick().await;
+        assert!(next.opened().is_empty(), "not at first sight");
+        for _ in 0..20 {
+            next.step(MIN).await;
+        }
+        assert_eq!(next.opened().len(), 2, "{line}: one card for each pane");
+        assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+
+        let last = after_update(&first, two_idle_panes(), line);
+        for _ in 0..20 {
+            last.step(MIN).await;
+        }
+        assert!(last.opened().is_empty(), "{line}: told already");
+        assert!(last.world.ops().is_empty(), "{line}");
+    }
+}
+
+/// After an update nothing is typed into a pane that works or asks something, whatever failure
+/// is still listed for it, and neither is claimed any longer.
+#[tokio::test]
+async fn an_update_never_resumes_a_pane_that_works_or_asks() {
+    let first = waiting_run(BAD_GATEWAY).await;
+    let mut panes = two_idle_panes();
+    panes[0].state = "working".into();
+    panes[0].screen_working = Some(true);
+    panes[1].state = "blocked".into();
+    let next = after_update(&first, panes, BAD_GATEWAY);
+    next.sched.tick().await;
+    let row = next.rows().remove(0);
+    assert_eq!(named(&row), [next.refs[1].to_string()]);
+    assert_eq!(row.session_ref.as_ref(), Some(&next.refs[1]));
+    for _ in 0..15 {
+        next.step(MIN).await;
+    }
+    assert!(next.world.ops().is_empty(), "{:?}", next.world.ops());
+    assert!(next.opened().is_empty(), "the pane shows its question");
+    assert!(next.rows().iter().all(|r| !r.live), "{:?}", next.rows());
+}
+
 /// A limit met while no hub ran is taken up for the pane of an open lane, unless an earlier run
 /// closed an incident of the session after the fault, as when the owner said to leave it.
 #[tokio::test]

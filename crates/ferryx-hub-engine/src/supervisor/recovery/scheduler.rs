@@ -6,8 +6,9 @@
 //!
 //! Every fault comes from typed agent events (the agent's own error/quota report, its typed
 //! event sequence for stalls and progress); screen text is never read. A session without typed
-//! provenance is observe-only: no incident, no stop, no resume text. Every listing is the
-//! session's whole state, so a missed event leaves nothing behind to resync.
+//! provenance is observe-only: no incident, no stop, no resume text. The one exception is a pane
+//! that a live row of an earlier run still names (see [`Carried`]). Every listing is the session's
+//! whole state, so a missed event leaves nothing behind to resync.
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -142,6 +143,20 @@ struct Interrupted {
     waiting: HashSet<SessionRef>,
 }
 
+/// A pane a live row of an earlier run names and of which this run has no report of its agent:
+/// after an update the new daemon only has the screen of an idle agent. That row and the failure
+/// in the agent's own transcript are enough to resume it once; without them the owner is told,
+/// once.
+struct Carried {
+    /// The pane's own row and card. `attempts` counts sends that failed.
+    inc: Incident,
+    /// When it is resumed, known since its failure was first read.
+    due_ms: Option<i64>,
+    sent: bool,
+    /// Since when nothing says what the pane waits for.
+    unclear_since: Option<i64>,
+}
+
 /// What moves while a running turn is alive: the agent's own reports and its terminal's output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Activity {
@@ -194,6 +209,8 @@ struct State {
     /// Rows an earlier run left live. A fault that still stands in one of their sessions is
     /// taken up again when the session is first seen.
     interrupted: Vec<Interrupted>,
+    /// Those of their panes that have no typed report in this run.
+    carried: HashMap<SessionRef, Carried>,
     /// When the newest closed row of an earlier run that names a session was written: a fault
     /// from before it was dealt with.
     settled: HashMap<SessionRef, i64>,

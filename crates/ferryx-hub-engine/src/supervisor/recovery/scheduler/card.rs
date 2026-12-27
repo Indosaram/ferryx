@@ -5,8 +5,8 @@ impl RecoveryScheduler {
     /// The owner tapped option `option_index` of the recovery card `prompt_id`.
     ///
     /// - keep going: the card closes, the incident gets a fresh retry budget and restart count;
-    /// - stop: every member that still waits in the fleet is interrupted once (a failure keeps the card
-    ///   open and a delivered Ctrl-C is never repeated), the incident closes with a `Stopped`
+    /// - stop: every member that still waits in the fleet is interrupted once (a failure keeps the
+    ///   card open and a delivered Ctrl-C is never repeated), the incident closes with a `Stopped`
     ///   row and the sessions are left alone from then on;
     /// - leave: the incident closes and the sessions are left alone.
     ///

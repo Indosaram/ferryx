@@ -25,7 +25,7 @@ fn faulted(kind: &HealthKind) -> bool {
     )
 }
 
-fn new_incident(
+pub(super) fn new_incident(
     key: String,
     scope: String,
     fault: Fault,
@@ -64,7 +64,7 @@ fn new_incident(
 }
 
 /// Whether the session's current typed report is an agent fault (error, quota, rate limit).
-fn typed_fault(session: &FleetSession) -> bool {
+pub(super) fn typed_fault(session: &FleetSession) -> bool {
     matches!(
         session.health,
         Some(HealthKind::Quota { .. } | HealthKind::UpstreamError { .. })
@@ -155,6 +155,7 @@ impl RecoveryScheduler {
         st.watching_since.get_or_insert(now);
         st.present = fleet.iter().map(|s| s.session_ref.clone()).collect();
         let mut obs: HashMap<SessionRef, Obs> = HashMap::new();
+        let mut carried = Vec::new();
         for session in fleet {
             if self.deps.pause.observe_held(&session).await {
                 continue;
@@ -163,8 +164,15 @@ impl RecoveryScheduler {
                 continue;
             }
             // Observe-only: without typed provenance nothing about the session is trusted, so
-            // it is never observed, never faulted and never sent anything.
-            let Some(seq) = typed_sequence(&session) else {
+            // it is never observed, never faulted and, unless an earlier run was on it, never
+            // sent anything.
+            let typed = typed_sequence(&session);
+            if (typed.is_none() || session.pending_prompt.is_some())
+                && st.left_waiting(&session.session_ref)
+            {
+                carried.push(session.clone());
+            }
+            let Some(seq) = typed else {
                 continue;
             };
             let r = session.session_ref.clone();
@@ -277,6 +285,7 @@ impl RecoveryScheduler {
                 None => {}
             }
         }
+        let settled = self.resume_carried(&mut st, carried, &rules, now).await;
         self.refusals(&mut st, &obs, &rules, now).await;
         self.open_incidents(&mut st, &obs, &rules, now);
         let mut incidents = std::mem::take(&mut st.incidents);
@@ -304,7 +313,8 @@ impl RecoveryScheduler {
         }
         incidents.retain(|inc| !inc.closed);
         st.incidents = incidents;
-        self.close_interrupted(&mut st, &obs, now, grace).await;
+        self.close_interrupted(&mut st, &obs, &settled, now, grace)
+            .await;
         drop(st);
     }
 
@@ -551,10 +561,7 @@ impl RecoveryScheduler {
                 st.bump(&inc);
                 continue;
             }
-            let summary = format!(
-                "{} moved on after the owner was asked; nothing was sent",
-                inc.title
-            );
+            let summary = format!("{} moved on after the owner was asked", inc.title);
             self.row(&mut inc, ActionKind::Finished, summary, false, now)
                 .await;
             self.finish(&mut inc);
