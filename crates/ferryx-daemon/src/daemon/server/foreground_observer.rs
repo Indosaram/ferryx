@@ -521,17 +521,15 @@ impl DaemonServer {
                                         }
                                         None => {}
                                     }
-                                        let agent = if server
-                                            .session_service
-                                            .session_agent_released(&id)
-                                        {
-                                            Some(PaneAgent::Left)
-                                        } else {
-                                            transitions
-                                                .get(&id)
-                                                .filter(|transition| transition.holds_agent())
-                                                .map(|_| PaneAgent::Listed)
-                                        };
+                                        let agent =
+                                            if server.session_service.session_agent_released(&id) {
+                                                Some(PaneAgent::Left)
+                                            } else {
+                                                transitions
+                                                    .get(&id)
+                                                    .filter(|transition| transition.holds_agent())
+                                                    .map(|_| PaneAgent::Listed)
+                                            };
                                         server.remote_state.note_pane_agent(&id, agent);
                                     }
                                 }

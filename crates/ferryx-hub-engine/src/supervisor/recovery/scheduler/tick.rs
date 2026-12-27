@@ -509,8 +509,16 @@ impl RecoveryScheduler {
             evidence: refs
                 .into_iter()
                 .map(|r| evidence("session", r.to_string()))
-                .chain(awaiting.iter().map(|r| evidence(RESUME_SENT, r.to_string())))
-                .chain(conversations.into_iter().map(|id| evidence(CONVERSATION, id)))
+                .chain(
+                    awaiting
+                        .iter()
+                        .map(|r| evidence(RESUME_SENT, r.to_string())),
+                )
+                .chain(
+                    conversations
+                        .into_iter()
+                        .map(|id| evidence(CONVERSATION, id)),
+                )
                 .collect(),
             undo: None,
             live,
@@ -533,8 +541,7 @@ impl RecoveryScheduler {
             .open_members()
             .into_iter()
             .filter(|r| {
-                st.sent.contains_key(*r)
-                    || st.carried.get(*r).is_some_and(|p| p.sent_ms.is_some())
+                st.sent.contains_key(*r) || st.carried.get(*r).is_some_and(|p| p.sent_ms.is_some())
             })
             .cloned()
             .collect();

@@ -489,7 +489,11 @@ impl RecoveryScheduler {
                         .any(|r| r.as_str() == e.id || conversation_of(e, r).is_some())
                 });
                 // The panel shows the row at this pane: never at one that is done with.
-                if !row.session_ref.as_ref().is_some_and(|r| waiting.contains(r)) {
+                if !row
+                    .session_ref
+                    .as_ref()
+                    .is_some_and(|r| waiting.contains(r))
+                {
                     row.session_ref = waiting
                         .iter()
                         .min_by(|a, b| a.as_str().cmp(b.as_str()))
