@@ -388,7 +388,7 @@ pub async fn reviewable(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool
 
 /// The uncommitted entries of the goal's own local worktree, untracked files that are not
 /// ignored included: checks would pass on them although the commit does not hold them. The
-/// agent program's own cache is not the work and is left out.
+/// agent program's own caches are not the work and are left out.
 pub(super) async fn uncommitted_files(
     pool: &SqlitePool,
     lane_key: &str,

@@ -416,27 +416,32 @@ async fn registered(repo: &Path, path: &str) -> Result<bool> {
         .any(|line| line.strip_prefix("worktree ") == Some(path)))
 }
 
-/// The agent program's own cache in its working folder (mhc clones repositories there). Its
-/// `.gitignore` excludes everything but itself, so it is always untracked and never the work.
-const AGENT_CACHE: &str = ".omo/git/";
+/// The agent program's own caches in its working folder (mhc clones repositories and installs
+/// packages there). Each has a `.gitignore` that excludes everything but itself, so it is always
+/// untracked and never the work. Anything else under `.omo/` is the owner's.
+const AGENT_CACHES: [&str; 2] = [".omo/git/", ".omo/npm/"];
 
-/// The path of a `git status --porcelain` entry that is untracked or ignored and in that cache.
+/// The path of a `git status --porcelain` entry that is untracked or ignored and in such a cache.
 /// Git writes forward slashes on every system and may quote the path.
 fn agent_cache_path(entry: &str) -> Option<&str> {
     entry
         .strip_prefix("?? ")
         .or_else(|| entry.strip_prefix("!! "))
-        .filter(|path| path.trim_start_matches('"').starts_with(AGENT_CACHE))
+        .filter(|path| {
+            let path = path.trim_start_matches('"');
+            AGENT_CACHES.iter().any(|cache| path.starts_with(cache))
+        })
 }
 
-/// Whether a `git status --porcelain` line only names that cache, so it leaves the tree clean.
+/// Whether a `git status --porcelain` line only names such a cache, so it leaves the tree clean.
 pub(crate) fn is_agent_cache(line: &str) -> bool {
     agent_cache_path(line).is_some()
 }
 
 /// `git worktree remove` without `--force`: a dirty tree refuses, and the owner's work stays
-/// put. The agent cache goes first, because its untracked file would refuse too. All of it goes,
-/// not only that file: without its `.gitignore` the rest would count as untracked.
+/// put. The agent caches go first, because their untracked files would refuse too. All of them go,
+/// not only those files: without their `.gitignore` the rest would count as untracked. A link is
+/// removed, never followed.
 async fn remove_worktree(repo: &Path, path: &str) -> Result<()> {
     let tree = Path::new(path);
     if tokio::fs::try_exists(tree).await.unwrap_or(false) {

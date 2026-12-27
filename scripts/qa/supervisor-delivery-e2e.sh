@@ -351,6 +351,9 @@ new_machine() {
   done
   isolated git -C "$REPO" add -A
   isolated git -C "$REPO" commit -qm 'fixture'
+  FIXTURE="$(isolated git -C "$REPO" rev-parse HEAD)"
+  # What this scenario's work may change; `backlog` asks for other files.
+  EXPECTED=(greeting.txt)
   isolated git -C "$REPO" remote add origin "$S/origin.git"
   isolated git -C "$REPO" push -q -u origin main
   isolated git -C "$REPO" remote set-head origin main
@@ -471,6 +474,23 @@ landed_locally() {
   reviewed_at "$head"
 }
 
+
+# No branch, a goal's or main, here or on origin, may change a file the scenario did not ask for.
+# Against the fixture, a repair's commits and a merge of main bring only files that were asked for.
+only_expected_files() {
+  local git_dir ref refs names name extra=()
+  for git_dir in "$REPO/.git" "$S/origin.git"; do
+    refs="$(isolated git --git-dir="$git_dir" for-each-ref --format='%(refname)' refs/heads)"
+    for ref in $refs; do
+      names="$(isolated git --git-dir="$git_dir" diff --name-only --no-renames "$FIXTURE" "$ref")"
+      while IFS= read -r name; do
+        [ -z "$name" ] || [[ " ${EXPECTED[*]} " == *" $name "* ]] ||
+          extra+=("$name (${ref#refs/heads/} in ${git_dir#"$S/"})")
+      done <<<"$names"
+    done
+  done
+  [ "${#extra[@]}" -eq 0 ] || fail "files nobody asked for were committed: ${extra[*]}"
+}
 
 # Local merge with no rule: asked first; an unrelated uncommitted file survives.
 scenario_local() {
@@ -594,6 +614,7 @@ open_within_limit() {
 # Three queued items: they start by themselves, at most two at once, and all reach main.
 scenario_backlog() {
   local word deadline
+  EXPECTED=(alpha.txt beta.txt gamma.txt)
   command_owner "allow merge" "Rule saved"
   command_owner "pause backlog" "paused"
   for word in alpha beta gamma; do
@@ -651,6 +672,7 @@ for NAME in "${SCENARIOS[@]}"; do
     set -e
     new_machine
     "scenario_${NAME//-/_}"
+    only_expected_files
     keep_git_evidence
   )
   status=$?

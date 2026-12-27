@@ -1415,7 +1415,11 @@ pub(in crate::supervisor) async fn for_send(
     let mut rest = instruction;
     while let Some(end) = rest.find(SCOPE_END) {
         let after = end + SCOPE_END.len();
-        match rest[..end].rfind("Scope: ") {
+        // Only the hub's one-line sentence: a "Scope:" the owner wrote paragraphs earlier stays.
+        let scope = rest[..end]
+            .rfind("Scope: ")
+            .filter(|start| !rest[*start..end].contains('\n'));
+        match scope {
             Some(start) => {
                 sent.push_str(&rest[..start]);
                 sent.push_str(&folder);

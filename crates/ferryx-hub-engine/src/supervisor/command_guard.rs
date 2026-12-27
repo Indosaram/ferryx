@@ -10,11 +10,12 @@
 //! that asked its own permission for the same command makes the owner answer twice.
 //!
 //! A run of a goal that works in its own worktree is also refused, without asking, a command
-//! that writes the target branch of that repository ([`branch_write`]): `commit`, `cherry-pick`,
-//! `revert`, `am` and a moving `reset` while `HEAD` of the folder it acts on is the target
-//! branch, and `update-ref`, `branch -f/-M/-C`, `checkout -B` and `switch -C` naming it. The
+//! that writes what is not its own in that repository ([`branch_write`]): `commit`,
+//! `cherry-pick`, `revert`, `am` and a moving `reset` in the owner's main checkout on any branch,
+//! or anywhere `HEAD` is the target branch; `update-ref`, `branch -f/-M/-C`, `checkout -B` and
+//! `switch -C` naming the target; and `update-ref --stdin`, whose refs cannot be read. The
 //! shim of a goal's run, known by its token ([`GOAL_TOKEN_PREFIX`]), asks the hub about these
-//! unless a `lane/` branch is checked out where a commit would go; other runs do not ask.
+//! unless a commit would go to a `lane/` branch of a linked worktree; other runs do not ask.
 //!
 //! For a run that belongs to a goal, merges into the target branch (`gh pr merge`, pushes to the
 //! target branch, and `git merge`/`git pull`/`git rebase` when `HEAD` is the target branch,
@@ -154,8 +155,26 @@ async fn common_dir(cwd: &str, scope: &[String]) -> Result<Option<PathBuf>> {
     Ok(path.canonicalize().ok())
 }
 
-/// The refusal of a write to the target branch of the repository `goal_id`'s worktree was made
-/// from. A goal without a worktree of its own works in the checkout and keeps committing there.
+/// Whether `cwd` is in a repository's main checkout: a linked worktree has a git folder of its own.
+async fn in_main_checkout(cwd: &str, scope: &[String], common: &Path) -> Result<bool> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-dir"];
+    let output = git_in(cwd, scope, &args).await?;
+    if !output.status.success() {
+        return Err(HubError::message(format!(
+            "git rev-parse --git-dir failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let path = path
+        .canonicalize()
+        .map_err(|error| HubError::message(format!("the git folder was not read: {error}")))?;
+    Ok(path == common)
+}
+
+/// The refusal of a write by the run of `goal_id` to the owner's checkout, or to the target branch
+/// of the repository its worktree was made from. A goal without a worktree of its own works in
+/// the checkout and keeps committing there.
 async fn target_write_refusal(
     pool: &SqlitePool,
     goal_id: &str,
@@ -179,13 +198,24 @@ async fn target_write_refusal(
     if common_dir(&checkout, &[]).await? != Some(acted.clone()) {
         return Ok(None);
     }
+    if write == BranchWrite::Unlisted {
+        return Ok(Some(format!(
+            "Ferryx must see which refs a command moves: pass them to `git update-ref` as \
+             arguments instead of --stdin, in your own worktree {tree}"
+        )));
+    }
+    if write == BranchWrite::Head && in_main_checkout(cwd, &scope, &acted).await? {
+        return Ok(Some(format!(
+            "this is the owner's checkout; do not commit or reset in it, whatever branch it is \
+             on. Edit and commit in your own worktree {tree}"
+        )));
+    }
     let Some(target) = super::delivery_git::target_branch(&acted).await? else {
         return Ok(None);
     };
     let writes = match write {
-        BranchWrite::Head => head_branch(cwd, &scope).await?.as_deref() == Some(target.as_str()),
         BranchWrite::Named(name) => name == target,
-        BranchWrite::Unlisted => true,
+        _ => head_branch(cwd, &scope).await?.as_deref() == Some(target.as_str()),
     };
     Ok(writes.then(|| {
         format!(
@@ -466,16 +496,31 @@ fn asks_hub(
             && branch_write(program, argv).is_some_and(|write| !on_lane(&write)))
 }
 
-/// Whether `write` goes to a checked-out lane branch, which is never the target: such a commit,
-/// the common case, runs without asking the hub.
+/// Whether `write` goes to a lane branch checked out in a linked worktree: such a commit, the
+/// common case, is neither on the target nor in the owner's checkout and runs without asking.
 #[cfg(unix)]
 fn on_lane_branch(git: &Path, argv: &[String], write: &BranchWrite) -> bool {
     *write == BranchWrite::Head
         && std::process::Command::new(git)
             .args(git_scope_args(argv))
-            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+                "--symbolic-full-name",
+                "HEAD",
+            ])
             .output()
-            .is_ok_and(|head| head.status.success() && head.stdout.starts_with(b"lane/"))
+            .is_ok_and(|output| {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut lines = text.lines();
+                output.status.success()
+                    && lines.next() != lines.next()
+                    && lines
+                        .next()
+                        .is_some_and(|head| head.starts_with("refs/heads/lane/"))
+            })
 }
 
 /// Asks the hub about a governed command. Anything but its allow refuses.
@@ -1119,6 +1164,32 @@ mod tests {
             let verdict = verdict_in(&token, command, Some(cwd)).await.0;
             assert_eq!(verdict, "allow", "{command}");
         }
+        let stdin = verdict_in(&token, "git update-ref --stdin", Some(wt)).await;
+        let why = stdin.1.unwrap();
+        assert!(why.contains("instead of --stdin"), "{why}");
+        assert!(!why.contains("do not commit"), "{why}");
+        // The owner's checkout is not the worker's, whatever it has checked out.
+        for switch in [["switch", "-c", "feature-x"], ["switch", "--detach", "HEAD"]] {
+            git_sync(&main_repo, &switch);
+            for command in [commit, "git reset --hard HEAD"] {
+                let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
+                assert_eq!(verdict, "deny", "{switch:?} {command}");
+                let reason = reason.unwrap();
+                assert!(reason.contains("owner's checkout"), "{reason}");
+                assert!(reason.contains(wt), "{reason}");
+            }
+            assert_eq!(verdict_in(&token, commit, Some(wt)).await.0, "allow");
+        }
+        #[cfg(unix)]
+        {
+            git_sync(&main_repo, &["switch", "-c", "lane/owners"]);
+            let fast = |folder: &str| {
+                let argv = ["-C", folder, "commit"].map(str::to_owned);
+                on_lane_branch(Path::new("git"), &argv, &BranchWrite::Head)
+            };
+            assert!(fast(wt));
+            assert!(!fast(main));
+        }
 
         let stored = crate::supervisor::admission::worker_instruction(
             "Do it",
@@ -1134,6 +1205,12 @@ mod tests {
             .unwrap();
         assert!(sent.contains(&format!("Work folder: {wt}.")), "{sent}");
         assert!(!sent.contains(&format!("Scope: {main}")), "{sent}");
+        let owners = "Scope: the login page.\nThen work only inside your starting directory. \
+                      Allowed operations: edit.";
+        let sent = crate::supervisor::admission::for_send(&pool, "own", owners)
+            .await
+            .unwrap();
+        assert_eq!(sent, owners);
     }
 
     #[tokio::test]

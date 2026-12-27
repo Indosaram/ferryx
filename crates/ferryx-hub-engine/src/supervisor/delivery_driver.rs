@@ -188,6 +188,10 @@ pub(super) async fn run_tree(
     .await
 }
 
+/// Why a repair may commit a merge although its goal's request says not to merge.
+const OWN_MERGE: &str = "Ferryx started this merge; committing it is part of this task, even \
+                         where the request says not to merge.";
+
 /// The commit that reached the target, stored before the row is moved to `delivered`.
 async fn record_merged(
     pool: &SqlitePool,
@@ -798,12 +802,12 @@ impl Driver {
             }
             SyncOutcome::Conflict { files } => {
                 let body = if files.is_empty() {
-                    "Commit the resolved merge left unfinished in this worktree.".to_owned()
+                    format!(
+                        "Commit the resolved merge left unfinished in this worktree. {OWN_MERGE}"
+                    )
                 } else {
                     format!(
-                        "Resolve the merge conflicts with {target} in {} and commit. Ferryx \
-                         started this merge; committing it is part of this task, even where the \
-                         request says not to merge.",
+                        "Resolve the merge conflicts with {target} in {} and commit. {OWN_MERGE}",
                         files.join(", ")
                     )
                 };

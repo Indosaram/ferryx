@@ -187,11 +187,31 @@ async fn completing_a_goal_through_the_completion_path_stores_the_row_and_lands(
 }
 
 /// What the agent program leaves in its working folder: a clone cache that ignores itself.
+/// A file beside the worktree that a link in its `node_modules` points at.
+#[cfg(unix)]
+fn linked_target(tree: &Path) -> PathBuf {
+    tree.parent().unwrap().join("linked-target")
+}
+
 fn agent_cache(tree: &Path) {
     let cache = tree.join(".omo").join("git");
     std::fs::create_dir_all(cache.join("clone")).unwrap();
     std::fs::write(cache.join(".gitignore"), "*\n!.gitignore\n").unwrap();
     std::fs::write(cache.join("clone").join("HEAD"), "ref\n").unwrap();
+    let npm = tree.join(".omo").join("npm");
+    let modules = npm.join("node_modules");
+    std::fs::create_dir_all(modules.join("pkg")).unwrap();
+    std::fs::create_dir_all(modules.join(".bin")).unwrap();
+    std::fs::write(npm.join(".gitignore"), "*\n!.gitignore\n").unwrap();
+    std::fs::write(npm.join("package.json"), "{}\n").unwrap();
+    std::fs::write(modules.join("pkg").join("cli.js"), "\n").unwrap();
+    // Points out of the tree: removing the link must leave its target.
+    #[cfg(unix)]
+    {
+        let outside = linked_target(tree);
+        std::fs::write(&outside, "kept\n").unwrap();
+        std::os::unix::fs::symlink(&outside, modules.join(".bin").join("pkg")).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -217,6 +237,8 @@ async fn the_agent_cache_neither_holds_a_goal_nor_keeps_its_delivered_tree() {
     assert_eq!(stored.state, State::Delivered);
     assert_eq!(stored.reason_code, None);
     assert!(!tree.exists(), "the delivered worktree is removed");
+    #[cfg(unix)]
+    assert!(linked_target(&tree).exists(), "the link was followed");
 }
 
 #[tokio::test]
@@ -250,6 +272,7 @@ async fn files_beside_the_agent_cache_still_hold_the_goal_and_are_the_ones_named
     assert!(instruction.contains(".omo/plan.md"), "{instruction}");
     assert!(instruction.contains("notes.txt"), "{instruction}");
     assert!(!instruction.contains(".omo/git"), "{instruction}");
+    assert!(!instruction.contains(".omo/npm"), "{instruction}");
 }
 
 #[tokio::test]
@@ -506,6 +529,19 @@ async fn a_conflict_starts_one_repair_goal_even_after_a_crash_in_submission() {
         .await,
         1
     );
+}
+
+#[tokio::test]
+async fn an_unfinished_resolved_merge_is_a_repair_that_may_commit_it() {
+    let (split, tree, _) = ready(Mode::Local).await;
+    commit(&split.repo, "c.txt", "other goal\n");
+    git(&tree, &["merge", "--no-commit", "--no-ff", "main"]);
+    let host = Arc::new(PassingReviewer::default());
+    drive(&split, &mut driver(&split, &host), Utc::now()).await;
+
+    let body = row(&split, &split.parent).await.repair_body.unwrap();
+    assert!(body.contains("left unfinished"), "{body}");
+    assert!(body.contains("Ferryx started this merge"), "{body}");
 }
 
 /// A harness whose every run fails.
