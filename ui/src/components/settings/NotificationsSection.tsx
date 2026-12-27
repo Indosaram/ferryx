@@ -186,6 +186,7 @@ export function PhoneAlertsSettings({
   const hostIdRef = useRef(hostId);
   hostIdRef.current = hostId;
   const prefSeqRef = useRef(0);
+  const committedSeqRef = useRef(0);
   const [state, setState] = useState<PhoneAlertState | null>(null);
   const [busy, setBusy] = useState(false);
   const [prefError, setPrefError] = useState<string | null>(null);
@@ -261,16 +262,19 @@ export function PhoneAlertsSettings({
       phoneLoudness: next.phoneLoudness,
       ...wirePatch,
     });
-    if (prefSeqRef.current !== seq || hostIdRef.current !== targetHostId) return;
-    if (!ok) {
+    if (hostIdRef.current !== targetHostId) return;
+    // A superseded change the gateway accepted is still what a later failure rolls back to.
+    if (ok && seq > committedSeqRef.current) {
+      committedSeqRef.current = seq;
+      committedPrefsRef.current = next;
+      writeHostPhoneAlertPreferences(targetHostId, next);
+    }
+    if (!ok && prefSeqRef.current === seq) {
       const rollback = committedPrefsRef.current;
       hostPrefsRef.current = rollback;
       setHostPrefs(rollback);
       setPrefError("Could not update phone alert preferences. Try again.");
-      return;
     }
-    committedPrefsRef.current = next;
-    writeHostPhoneAlertPreferences(targetHostId, next);
   };
 
   const changeLoudness = (kind: "decision" | "finished" | "error", value: "default" | AlertLoudness) => {

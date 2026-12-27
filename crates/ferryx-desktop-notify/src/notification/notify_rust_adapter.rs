@@ -38,14 +38,17 @@ const WINDOWS_TOAST_GROUP: &str = "ferryx";
 const POWERSHELL_FALLBACK_APP_ID: &str =
     r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
 
-#[cfg(any(target_os = "linux", test))]
-const LINUX_WAITER_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+/// How long a banner left in the notification list stays clickable. A day bounds waiters whose
+/// server never reports a close.
+#[cfg(target_os = "linux")]
+const LINUX_WAITER_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 #[cfg(target_os = "windows")]
 const WINDOWS_WAITER_QUEUE_CAP: usize = 256;
 
+/// How long a toast left in Action Center stays clickable.
 #[cfg(target_os = "windows")]
-const WINDOWS_WAITER_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+const WINDOWS_WAITER_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Matches `<Application Id="Ferryx" ...>` in `src-tauri/windows/msix/AppxManifest.xml`.
 pub const MSIX_APPLICATION_ID: &str = "Ferryx";
@@ -172,13 +175,17 @@ fn linux_waiter_sender(
                                 let close_handle = &job.handle;
                                 let wait_fut = async move {
                                     let mut captured = None;
-                                    let _ = tokio::time::timeout(
+                                    let waited = tokio::time::timeout(
                                         LINUX_WAITER_TTL,
                                         wait_handle.wait_for_action_async(|response| {
                                             captured = Some(classify_action(response));
                                         }),
                                     )
                                     .await;
+                                    if waited.is_err() {
+                                        // Nothing listens or can withdraw it from here on.
+                                        wait_handle.close_async().await;
+                                    }
                                     captured
                                 };
                                 let close_fut = move || async move {
@@ -930,8 +937,7 @@ mod tests {
             waiter_registration(&content).expect("targetless tagged banner registers waiter");
         assert_eq!(key, tag_waiter_key(&mic_key.stable_id()));
         assert!(payload.is_none());
-        assert_eq!(LINUX_WAITER_TTL, std::time::Duration::from_secs(900));
-    }
+            }
 
     #[test]
     fn default_named_action_routes_the_target() {

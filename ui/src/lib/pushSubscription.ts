@@ -99,11 +99,7 @@ export async function resetMobilePushSeqLedger(grant: string): Promise<void> {
   if (!isTauri() || !isMobileCompanion()) return;
   const trimmedGrant = grant.trim();
   if (!trimmedGrant) return;
-  try {
-    await invoke<void>("cmd_mobile_reset_push_seq_ledger", { grant: trimmedGrant });
-  } catch {
-    // Best-effort: older native builds may not expose this command yet.
-  }
+  await invoke<void>("cmd_mobile_reset_push_seq_ledger", { grant: trimmedGrant });
 }
 
 /** The "Phone alerts" tap: asks for permission (only here) and registers the APNs token. */
@@ -171,13 +167,15 @@ export async function enablePhoneAlerts(
           await rollbackApns();
           return "error";
         }
+        // The gateway restarts its sequence as soon as it takes the new key, so the ledger is
+        // reset first: a push sealed in between would otherwise be refused as a replay.
+        await resetMobilePushSeqLedger(grant);
         const sealRes = await request("/api/v1/push/seal-key", jsonPost({ sealKeyB64 }));
         if (!sealRes.ok) {
           await rollbackApns();
           return "error";
         }
         writeCachedPushGrant(hostId, grant);
-        await resetMobilePushSeqLedger(grant);
       } else {
         writeCachedPushGrant(hostId, grant);
       }

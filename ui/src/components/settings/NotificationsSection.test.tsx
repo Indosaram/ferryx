@@ -554,6 +554,25 @@ describe("PhoneAlertsSettings", () => {
     expect(readHostPhoneAlertPreferences("host-a").phoneNeedsInput).toBe(true);
   });
 
+  it("rolls back to a superseded change the gateway accepted, not to the state before it", async () => {
+    const answers: ((response: Response) => void)[] = [];
+    const request = vi.fn(async (path: string) =>
+      path === "/api/v1/push/preferences"
+        ? new Promise<Response>((resolve) => { answers.push(resolve); })
+        : new Response(null, { status: 204 }));
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-a" request={request} />); });
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
+
+    const needsInputSwitch = screen.getByRole("switch", { name: "Phone alert when an agent needs input" });
+    await act(async () => { fireEvent.click(needsInputSwitch); });
+    await act(async () => { fireEvent.click(needsInputSwitch); });
+    await act(async () => { answers[0](new Response(null, { status: 204 })); });
+    await act(async () => { answers[1](new Response(null, { status: 500 })); });
+
+    expect(needsInputSwitch).toHaveAttribute("data-state", "unchecked");
+    expect(readHostPhoneAlertPreferences("host-a").phoneNeedsInput).toBe(false);
+  });
+
   it("scopes phone alert preferences per hostId so editing Host A never overwrites Host B", async () => {
     const request = gateway();
     const { rerender } = await act(async () => render(<PhoneAlertsSettings hostId="host-a" request={request} />));

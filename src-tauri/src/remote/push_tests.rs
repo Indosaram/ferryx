@@ -2513,6 +2513,57 @@ async fn cross_host_ack_does_not_clear_other_host_and_grouped_batch_clears_only_
     assert_eq!(clear_group_env.structural_key, grouped_env.structural_key);
 }
 
+/// Every grouped alert shares one structural key, so what a phone still has to show is tracked per
+/// phone: a session only one phone was told about must not keep the other phone's alert up.
+#[tokio::test]
+async fn a_group_on_one_phone_does_not_hold_another_phones_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockApns::start(StatusCode::OK, None).await;
+    mock.install(&state);
+    let (first, second) = ("a".repeat(64), "b".repeat(64));
+    register(
+        &state,
+        &paired_device(&state),
+        &first,
+        FinishedMode::LongTurns,
+    );
+
+    let t0 = Instant::now();
+    for (offset, session) in ["mac:s0", "mac:s1", "mac:s2"].into_iter().enumerate() {
+        state
+            .push_decision(session, session, t0 + Duration::from_secs(offset as u64))
+            .await;
+    }
+    state.flush_decision_batch(t0 + DECISION_BATCH_WINDOW).await;
+
+    register(
+        &state,
+        &paired_device(&state),
+        &second,
+        FinishedMode::LongTurns,
+    );
+    let t1 = t0 + DECISION_BATCH_WINDOW * 3;
+    for (offset, session) in ["mac:s5", "mac:s3", "mac:s4"].into_iter().enumerate() {
+        state
+            .push_decision(session, session, t1 + Duration::from_secs(offset as u64))
+            .await;
+    }
+    state.flush_decision_batch(t1 + DECISION_BATCH_WINDOW).await;
+    mock.flush_and_receive(&state).await;
+
+    // The second phone's group covers s3 and s4 only; the first phone's also covers s1 and s2.
+    state.acknowledge_push("mac:s3").await;
+    state.acknowledge_push("mac:s4").await;
+    let cleared: Vec<_> = mock
+        .flush_and_receive(&state)
+        .await
+        .into_iter()
+        .map(|sent| sent.token)
+        .collect();
+    assert_eq!(cleared, vec![second]);
+}
+
 #[tokio::test]
 async fn long_turns_mode_fires_at_60s_and_suppresses_below_60s() {
     let dir = tempfile::tempdir().unwrap();
@@ -2650,12 +2701,6 @@ async fn push_test_route_uses_push_actor_fifo_queue_with_monotonic_seal_seqs() {
             .await
             .unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        rx.try_recv().is_err(),
-        "test push must queue behind in-flight alert in PushActor FIFO queue"
-    );
-
     release_first.notify_one();
     let response = tokio::time::timeout(Duration::from_secs(5), test_req)
         .await

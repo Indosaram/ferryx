@@ -741,30 +741,24 @@ pub async fn cmd_session_mute<R: tauri::Runtime>(
     session_ref: String,
     muted: bool,
 ) -> Result<(), IpcError> {
-    let has_actor = if let Some(actor) =
+    // The daemon write comes first so a refused mute reaches the caller and leaves the desktop
+    // state alone.
+    match &manager.inner {
+        RemoteGatewayManagerInner::Daemon(client) => {
+            client.session_mute(&session_ref, muted).await?;
+        }
+        RemoteGatewayManagerInner::State { state, .. } => {
+            state.set_session_push_muted(&session_ref, muted).await?;
+        }
+    }
+    if let Some(actor) =
         tauri::Manager::try_state::<crate::notification::DesktopNotificationActor>(&app)
     {
         actor
-            .dispatch_action(ferryx_notify::AttentionAction::MuteSession {
-                session_ref: session_ref.clone(),
-                muted,
-            })
+            .dispatch_action(ferryx_notify::AttentionAction::MuteSession { session_ref, muted })
             .await;
-        true
-    } else {
-        false
-    };
-    match &manager.inner {
-        RemoteGatewayManagerInner::Daemon(client) => {
-            if !has_actor {
-                client.session_mute(&session_ref, muted).await?;
-            }
-            Ok(())
-        }
-        RemoteGatewayManagerInner::State { state, .. } => {
-            state.set_session_push_muted(&session_ref, muted).await
-        }
     }
+    Ok(())
 }
 
 fn get_local_ip() -> Option<String> {

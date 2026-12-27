@@ -228,7 +228,8 @@ struct PushActorInner {
     delivered_by_structural_key: BTreeMap<String, Vec<String>>,
     delivered_structural_key_order: VecDeque<String>,
     structural_keys_by_session: HashMap<String, BTreeSet<String>>,
-    members_by_structural_key: HashMap<String, BTreeSet<String>>,
+    /// Sessions each device's notification for a structural key stands for: key -> device -> sessions.
+    members_by_structural_key: HashMap<String, BTreeMap<String, BTreeSet<String>>>,
     alert_last_sent: HashMap<String, Instant>,
     alert_held: HashMap<String, Vec<HeldBatchAlert>>,
     outbound_queues: HashMap<String, mpsc::UnboundedSender<OutboundApnsJob>>,
@@ -372,6 +373,8 @@ impl PushActorInner {
         let members = self
             .members_by_structural_key
             .entry(structural_key.to_string())
+            .or_default()
+            .entry(device_id.to_string())
             .or_default();
         for session_key in session_keys {
             members.insert(session_key.clone());
@@ -472,38 +475,36 @@ impl PushActorInner {
                 }
             }
         }
-        let mut skeys_to_clear = BTreeSet::new();
+        let mut out = Vec::new();
         for skey in candidate_skeys {
-            let should_clear = if let Some(members) = self.members_by_structural_key.get_mut(&skey)
-            {
-                members.retain(|member| !session_matches(member, session_ref_or_id));
-                if members.is_empty() {
-                    self.members_by_structural_key.remove(&skey);
-                    true
-                } else {
-                    false
+            let mut cleared_devices = Vec::new();
+            let mut others_remain = false;
+            if let Some(devices) = self.members_by_structural_key.get_mut(&skey) {
+                devices.retain(|device_id, members| {
+                    members.retain(|member| !session_matches(member, session_ref_or_id));
+                    if members.is_empty() {
+                        cleared_devices.push(device_id.clone());
+                    }
+                    !members.is_empty()
+                });
+                others_remain = !devices.is_empty();
+            }
+            if others_remain {
+                if let Some(delivered) = self.delivered_by_structural_key.get_mut(&skey) {
+                    delivered.retain(|device_id| !cleared_devices.contains(device_id));
                 }
             } else {
-                true
-            };
-            if should_clear {
-                skeys_to_clear.insert(skey);
-            }
-        }
-        for skey in &skeys_to_clear {
-            self.structural_keys_by_session.retain(|_, set| {
-                set.remove(skey);
-                !set.is_empty()
-            });
-        }
-        let mut out = Vec::new();
-        for skey in skeys_to_clear {
-            let devices = select_clear_withdrawals(&mut self.delivered_by_structural_key, &skey);
-            if !self.delivered_by_structural_key.contains_key(&skey) {
+                self.members_by_structural_key.remove(&skey);
+                self.structural_keys_by_session.retain(|_, set| {
+                    set.remove(&skey);
+                    !set.is_empty()
+                });
+                cleared_devices =
+                    select_clear_withdrawals(&mut self.delivered_by_structural_key, &skey);
                 self.delivered_structural_key_order.retain(|k| k != &skey);
             }
-            if !devices.is_empty() {
-                out.push((skey, devices));
+            if !cleared_devices.is_empty() {
+                out.push((skey, cleared_devices));
             }
         }
         out

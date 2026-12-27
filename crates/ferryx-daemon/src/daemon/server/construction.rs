@@ -496,9 +496,6 @@ impl DaemonServer {
                                 let turn_duration_ms = state
                                     .agent_events
                                     .turn_duration_ms(&observation.session_id);
-                                let supervisor_owned =
-                                    session_is_supervisor_owned(&state, &observation.session_id)
-                                        .await;
                                 let prompt_action = state
                                     .agent_events
                                     .prompt_action(&observation.session_id)
@@ -526,9 +523,9 @@ impl DaemonServer {
                                     triage_revision: triage.triage_revision,
                                     prompt_action,
                                 };
-                                let changed = last_deltas
-                                    .get(&observation.session_id)
-                                    .is_none_or(|(prev, prev_turn, prev_sup)| {
+                                let previous = last_deltas.get(&observation.session_id);
+                                let moved = previous
+                                    .is_none_or(|(prev, prev_turn, _)| {
                                         prev.state != delta.state
                                             || prev.state_source != delta.state_source
                                             || prev.agent != delta.agent
@@ -542,9 +539,24 @@ impl DaemonServer {
                                             || prev.triage_revision != delta.triage_revision
                                             || prev.prompt_action != delta.prompt_action
                                             || *prev_turn != turn_duration_ms
-                                            || *prev_sup != supervisor_owned
                                     });
-                                if changed {
+                                // Repaints of a working pane arrive constantly; the ownership
+                                // lookup reads the hub store, so they keep the last answer.
+                                let previous_owned = previous.map(|(_, _, owned)| *owned);
+                                let supervisor_owned = match previous_owned {
+                                    Some(owned)
+                                        if !moved
+                                            && observation.state
+                                                == crate::agent_control::AgentControlState::Working =>
+                                    {
+                                        owned
+                                    }
+                                    _ => {
+                                        session_is_supervisor_owned(&state, &observation.session_id)
+                                            .await
+                                    }
+                                };
+                                if moved || previous_owned != Some(supervisor_owned) {
                                     if let Ok(mut payload) = serde_json::to_value(&delta) {
                                         if let Some(obj) = payload.as_object_mut() {
                                             if let Some(turn_ms) = turn_duration_ms {

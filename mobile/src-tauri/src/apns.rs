@@ -224,19 +224,6 @@ impl PendingTapUrl {
             *slot = Some(url);
         }
     }
-
-    /// Clears the queued cold-launch link if it still equals `url` (used after an early
-    /// `eval_in_main_webview` already queued and dispatched the link on `window`, preventing
-    /// `take_pending_notification_url` from delivering the same tap a second time).
-    fn clear_if_matches(&self, url: &str) {
-        let mut slot = self
-            .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_deref() == Some(url) {
-            *slot = None;
-        }
-    }
 }
 
 static PENDING_TAP: PendingTapUrl = PendingTapUrl::new();
@@ -281,9 +268,9 @@ pub fn deliver_notification_tap(raw: &str) -> TapDelivery {
     match &delivery {
         TapDelivery::Dropped => {}
         TapDelivery::Queued(url) => {
-            if eval_in_main_webview(&native_open_url_script(url, true)) {
-                PENDING_TAP.clear_if_matches(url);
-            }
+            // The slot keeps the link: the script may run in the document a page load is about to
+            // replace. The page ignores the copy it already followed.
+            eval_in_main_webview(&native_open_url_script(url, true));
         }
         TapDelivery::Dispatch(url) => {
             if !eval_in_main_webview(&native_open_url_script(url, false)) {
@@ -1725,27 +1712,6 @@ mod tests {
             pending.take().as_deref(),
             Some(first),
             "an undeliverable tap is kept"
-        );
-    }
-
-    #[test]
-    fn cold_launch_clear_if_matches_dedupes_without_clobbering_newer_tap() {
-        let pending = PendingTapUrl::new();
-        let first = "/?panel=decision&session=mac%3As1";
-        let newer = "/?panel=session&session=mac%3As2";
-
-        assert_eq!(pending.offer(first), TapDelivery::Queued(first.into()));
-        pending.clear_if_matches(newer);
-        assert_eq!(
-            pending.slot.lock().unwrap().as_deref(),
-            Some(first),
-            "non-matching url must not clear a newer queued tap"
-        );
-        pending.clear_if_matches(first);
-        assert_eq!(
-            pending.take(),
-            None,
-            "matching early-dispatched cold-launch tap is not returned a second time"
         );
     }
 

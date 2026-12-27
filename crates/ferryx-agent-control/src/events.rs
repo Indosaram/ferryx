@@ -1729,7 +1729,11 @@ impl AgentEventBus {
             let read = next_read(&log, &draft, state_since_ms, ack, now);
             if ack.is_none() {
                 if draft.state == AgentControlState::Working {
-                    if previous_state != Some(AgentControlState::Working) {
+                    // Working again after an answered prompt is still the same turn.
+                    if !matches!(
+                        previous_state,
+                        Some(AgentControlState::Working | AgentControlState::Blocked)
+                    ) {
                         log.working_since_ms
                             .insert(draft.session_id.clone(), state_since_ms.unwrap_or(now));
                         log.last_turn_duration_ms.remove(&draft.session_id);
@@ -3812,6 +3816,19 @@ mod tests {
         bus.publish(long_done);
         let long_ms = bus.turn_duration_ms("s").expect("long turn duration");
         assert_eq!(long_ms, 65_000);
+
+        // A turn that waits on a prompt halfway is measured from its start, not from the answer.
+        clock.store(100_000, Ordering::SeqCst);
+        bus.publish(draft("asked", AgentControlState::Working));
+        clock.store(160_000, Ordering::SeqCst);
+        bus.publish(draft("asked", AgentControlState::Blocked));
+        clock.store(165_000, Ordering::SeqCst);
+        bus.publish(draft("asked", AgentControlState::Working));
+        clock.store(170_000, Ordering::SeqCst);
+        let mut asked_done = draft("asked", AgentControlState::Idle);
+        asked_done.outcome = Some(ferryx_daemon_client::daemon::protocol::AgentOutcome::Done);
+        bus.publish(asked_done);
+        assert_eq!(bus.turn_duration_ms("asked"), Some(70_000));
 
         // Acknowledging the completion preserves turn_duration_ms; removing the session clears it.
         let (acked, matched) = bus.acknowledge_episode_matched("s", Some("done:95000"));

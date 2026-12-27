@@ -291,10 +291,14 @@ describe("pushSubscription on the native iOS shell", () => {
     expect(calls.map((c) => c.path)).toEqual(["/api/v1/push/apns", "/api/v1/push/seal-key"]);
     expect(calls[1].body).toEqual({ sealKeyB64: "new-seal-key-b64" });
     expect(nativeShellState.resetSeqLedger).toHaveBeenCalledWith("new-grant-02");
+    // The ledger is reset before the gateway takes the new key and restarts its sequence.
+    expect(nativeShellState.resetSeqLedger.mock.invocationCallOrder[0]).toBeLessThan(
+      request.mock.invocationCallOrder[1],
+    );
     expect(localStorage.getItem(remotePushGrantStorageKey("host-a"))).toBe("new-grant-02");
   });
 
-  it("resetMobilePushSeqLedger invokes cmd_mobile_reset_push_seq_ledger best-effort in mobile Tauri runtime", async () => {
+  it("resetMobilePushSeqLedger invokes cmd_mobile_reset_push_seq_ledger in the mobile Tauri runtime", async () => {
     await resetMobilePushSeqLedger("dev-grant-01");
     expect(nativeShellState.resetSeqLedger).not.toHaveBeenCalled();
 
@@ -302,8 +306,8 @@ describe("pushSubscription on the native iOS shell", () => {
     await resetMobilePushSeqLedger("  dev-grant-01  ");
     expect(nativeShellState.resetSeqLedger).toHaveBeenCalledWith("dev-grant-01");
 
-    nativeShellState.resetSeqLedger.mockRejectedValueOnce(new Error("unknown command"));
-    await expect(resetMobilePushSeqLedger("dev-grant-01")).resolves.toBeUndefined();
+    nativeShellState.resetSeqLedger.mockRejectedValueOnce(new Error("ledger locked"));
+    await expect(resetMobilePushSeqLedger("dev-grant-01")).rejects.toThrow("ledger locked");
   });
 });
 

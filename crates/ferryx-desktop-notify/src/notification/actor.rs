@@ -1899,20 +1899,6 @@ async fn forward_prompt_response(
                         supervisor_id: None,
                     })
                     .await;
-            } else if !choice.trim().is_empty() {
-                let _ = client
-                    .send_request(DaemonRequest::AgentControl {
-                        request: AgentControlOp::Send {
-                            session_id: session_id.clone(),
-                            text: choice.to_string(),
-                            request_id: Some(uuid::Uuid::new_v4().to_string()),
-                        },
-                        host_id: remote_host.clone(),
-                        supervisor_fence: None,
-                        supervisor_account: None,
-                        supervisor_id: None,
-                    })
-                    .await;
             }
         }
         let _ = client
@@ -3768,10 +3754,11 @@ mod tests {
             forward_prompt_response(&client, relay_ref, "ep-9", "Allow").await;
 
             let recorded = ops.lock().clone();
+            // A settled prompt is only acknowledged: its label must never reach the agent as text.
             assert_eq!(
                 recorded.len(),
-                3,
-                "expected Read + Answer/Send + Ack: {recorded:?}"
+                if has_prompt { 3 } else { 2 },
+                "expected Read, Answer only for a pending prompt, Ack: {recorded:?}"
             );
             assert_eq!(
                 recorded[0].0.as_deref(),
@@ -3797,19 +3784,9 @@ mod tests {
                     }
                     other => panic!("expected Answer, got {other:?}"),
                 }
-            } else {
-                match &recorded[1].1 {
-                    AgentControlOp::Send {
-                        session_id, text, ..
-                    } => {
-                        assert_eq!(session_id, "sess-1");
-                        assert_eq!(text, "Allow");
-                    }
-                    other => panic!("expected Send fallback, got {other:?}"),
-                }
             }
             assert!(matches!(
-                recorded[2].1,
+                recorded.last().unwrap().1,
                 AgentControlOp::Acknowledge {
                     ref session_id,
                     ref expected_episode,

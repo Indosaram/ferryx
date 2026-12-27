@@ -65,7 +65,6 @@ function nextMorning0900Ms(nowMs: number): number {
 
 function toPromptActionRespondError(
   error: unknown,
-  choice: string,
 ): Extract<PromptActionRespondResult, { readonly ok: false }> {
   const message =
     error instanceof Error
@@ -76,12 +75,6 @@ function toPromptActionRespondError(
           typeof (error as { message?: unknown }).message === "string"
         ? (error as { message: string }).message
         : String(error);
-  if (/episode.?settled|already.?settled/i.test(message)) {
-    return { ok: false, error: { reason: "episodeSettled" } };
-  }
-  if (/invalid.?choice/i.test(message)) {
-    return { ok: false, error: { reason: "invalidChoice", choice } };
-  }
   return {
     ok: false,
     error: { reason: "ipcError", message: message || "Could not submit action." },
@@ -410,7 +403,7 @@ export function InboxPopover({
                             return { ok: true as const };
                           } catch (error) {
                             console.warn("respond prompt action failed", error);
-                            return toPromptActionRespondError(error, request.actionChoice);
+                            return toPromptActionRespondError(error);
                           }
                         }
                       : undefined
