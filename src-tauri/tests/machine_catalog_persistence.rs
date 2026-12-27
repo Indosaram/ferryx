@@ -117,7 +117,7 @@ fn isolated_owner_restart_and_failure_cleanup() {
             let owner = full_test_name(module_path!(), "catalog_owner_process");
             for command in ["register", "restore", "inject"] {
                 let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", owner.as_str(), "--nocapture"])
+                    .args(["--exact", "machine_catalog_persistence::catalog_owner_process", "--nocapture"])
                     .env("A05_OWNER_ROOT", &root).env("HOME", &root).env("FERRYX_DATA_DIR", root.join("data"))
                     .env("FERRYX_RUNTIME_DIR", root.join("runtime"))
                     .env("XDG_RUNTIME_DIR", &root).env("TMPDIR", &root)

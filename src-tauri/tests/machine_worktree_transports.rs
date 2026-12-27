@@ -37,8 +37,11 @@ async fn a08_transports_owned_process_lifecycle() {
     let test_name = full_test_name(module_path!(), "a08_transports_private_child");
     let stdout_path = path.join("child-stdout");
     command
-        .args(["--exact", test_name.as_str(), "--nocapture"])
-        .stdout(std::fs::File::create(&stdout_path).unwrap())
+        .args([
+            "--exact",
+            "machine_worktree_transports::a08_transports_private_child",
+            "--nocapture",
+        ])
         .env("A08_TRANSPORT_ROOT", &path)
         .env("FERRYX_RUNTIME_DIR", path.join("runtime"))
         .env("FERRYX_DATA_DIR", path.join("data"))
@@ -58,9 +61,8 @@ async fn a08_transports_owned_process_lifecycle() {
             child.wait().await.unwrap()
         }
     };
-    let stdout = std::fs::read(&stdout_path).unwrap();
-    let stdout = String::from_utf8_lossy(&stdout);
-    print!("{stdout}");
+    // A child that matched no test exits 0 as well.
+    let ran = path.join("repo").is_dir();
     root.close().unwrap();
     eprintln!(
         "A08_TRANSPORT_CLEANUP child_pid={pid} reaped=true exit={status} private_root={} absent={}",
@@ -68,6 +70,7 @@ async fn a08_transports_owned_process_lifecycle() {
         !path.exists()
     );
     assert!(!path.exists());
+    assert!(ran, "the child process did not run the transport scenario");
     assert!(
         status.success(),
         "owned transport scenario failed after cleanup"
