@@ -1095,7 +1095,9 @@ async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)
         .await?;
     if let Some((day, why)) = check.as_deref().and_then(|check| check.split_once(' ')) {
         let line = crate::locale::text(
-            &format!("확인 작업을 끝내지 못했습니다: {why}\n나중에 자동으로 다시 실행하지 않습니다."),
+            &format!(
+                "확인 작업을 끝내지 못했습니다: {why}\n나중에 자동으로 다시 실행하지 않습니다."
+            ),
             &format!("A check was not completed: {why}\nIt is not queued to run later."),
         );
         waiting.push(("check".to_owned(), day.to_owned(), why.to_owned(), line));
@@ -1110,11 +1112,10 @@ async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)
 
 /// Takes the messages that no longer say what waits here now out of the outbox, before it posts.
 pub(crate) async fn drop_ended_waits(pool: &SqlitePool) -> Result<()> {
-    let queued: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key LIKE ?)")
-            .bind(format!("{NOTICE_POST_PREFIX}{WAIT_NOTICE}%"))
-            .fetch_one(pool)
-            .await?;
+    let queued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key LIKE ?)")
+        .bind(format!("{NOTICE_POST_PREFIX}{WAIT_NOTICE}%"))
+        .fetch_one(pool)
+        .await?;
     if queued {
         let mut tx = pool.begin_write().await?;
         let waiting = waits(&mut tx).await?;
