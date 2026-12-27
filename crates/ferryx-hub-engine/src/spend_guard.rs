@@ -3,7 +3,7 @@
 //! The hub never buys credit, resets a quota, enables overage or switches account, provider or
 //! model on a harness's offer. Every agent run the core or a queue starts asks [`hold`] and
 //! [`model_for`] first. A question offering to spend ends the run; three offers on a harness
-//! inside ten minutes fence it. A run that fails with a provider overage fences the harness, and
+//! inside ten minutes, or one in a review, fence it. A run that fails with a provider overage fences the harness, and
 //! an exhausted quota blocks the lane (or, without one, fences the harness). The owner's
 //! `resume` lifts the harness fences known where he says it, on whichever computer they stand
 //! ([`crate::supervisor::owner_decision`]); a take-over keeps the others ([`carry_fences`]). The
@@ -865,12 +865,12 @@ pub async fn observe_failure(
     message: &str,
 ) -> Result<bool> {
     let signal = serde_json::json!({"type": "provider_overage", "message": message});
-    let now = chrono::Utc::now().timestamp_millis();
     let reason = if is_overage_signal(&signal) {
         "overage"
     } else if is_quota_exhausted(&signal) {
         if let Some(goal_id) = goal_id {
             if let Some(lane) = lane_of_goal(pool, goal_id).await? {
+                let now = chrono::Utc::now().timestamp_millis();
                 mark_quota_blocked(pool, &lane, message, now).await?;
                 return Ok(true);
             }
@@ -879,11 +879,18 @@ pub async fn observe_failure(
     } else {
         return Ok(false);
     };
+    fence_harness(pool, harness, reason).await?;
+    Ok(true)
+}
+
+/// Fences `harness` for `reason` until the owner says "resume", unless it is fenced already.
+pub async fn fence_harness(pool: &SqlitePool, harness: &str, reason: &str) -> Result<()> {
     let session = harness_session(harness);
     if guard_request(pool, &session).await.allow() {
+        let now = chrono::Utc::now().timestamp_millis();
         fence_overage(pool, &session, reason, now).await?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Names the fence just raised on `session`, when it is a harness's, and keeps its line for the
