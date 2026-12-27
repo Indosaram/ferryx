@@ -93,8 +93,6 @@ workflows:
           . "$HOME/.cargo/env"
           cd src-tauri
           cargo test --lib --test cli_help_version --no-fail-fast -- --test-threads=1 \
-            --skip native_terminal::renderer:: \
-            --skip terminal::tests::test_spawn_startup_command_omo \
             2>&1 | tee "$CM_BUILD_DIR/test_lib.log"
           cd ..
           source scripts/lib/split-crates.sh

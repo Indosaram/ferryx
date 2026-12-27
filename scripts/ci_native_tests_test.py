@@ -47,7 +47,7 @@ class NativeSuiteTests(unittest.TestCase):
             return subprocess.run(['bash', str(SCRIPT), mode], cwd=ROOT, env=env,
                                   capture_output=True, text=True)
 
-    def test_compile_and_run_use_the_original_suite_and_skips(self):
+    def test_compile_and_run_use_the_same_suite(self):
         for suite in ('full', 'integration'):
             with self.subTest(suite=suite):
                 runs = []
@@ -55,8 +55,7 @@ class NativeSuiteTests(unittest.TestCase):
                     runs.append([
                         'test', '--manifest-path', 'src-tauri/Cargo.toml', '--target',
                         'aarch64-apple-darwin', '--no-fail-fast', '--lib',
-                        '--', '--test-threads=1', '--skip', 'native_terminal::renderer::',
-                        '--skip', 'terminal::tests::test_spawn_startup_command_omo',
+                        '--', '--test-threads=1',
                     ])
                 runs.append([
                     'test', '--manifest-path', 'src-tauri/Cargo.toml', '--target',
