@@ -50,12 +50,38 @@ fn slack_health(
     health
 }
 
+/// A turn the owner's request stored for this adapter.
+#[cfg(feature = "hub-slack")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SlackTurn {
+    Slack(Box<super::slack_turn::Admitted>),
+    Dashboard(super::slack_supervisor::DashboardTurn),
+}
+
 pub struct SlackChannel;
 
 #[async_trait]
 impl ChannelAdapter for SlackChannel {
     fn provider(&self) -> ChannelProvider {
         crate::chat::slack::PROVIDER
+    }
+
+    #[cfg(feature = "hub-slack")]
+    async fn resume(&self, pool: &SqlitePool, _: Arc<dyn AgentControl>, data: Value) {
+        match serde_json::from_value::<SlackTurn>(data) {
+            Ok(SlackTurn::Slack(admitted)) => super::slack_turn::resume(pool, *admitted).await,
+            Ok(SlackTurn::Dashboard(turn)) => {
+                super::slack_supervisor::run_dashboard(
+                    pool,
+                    &turn.key,
+                    &turn.request_id,
+                    &turn.text,
+                )
+                .await;
+            }
+            Err(error) => tracing::error!(%error, "a stored Slack turn is unreadable"),
+        }
     }
 
     fn available(&self) -> bool {

@@ -948,7 +948,7 @@ impl Telegram {
     async fn open(&self, turn: &OwnerMessage<'_>, message: &OwnerText) -> OpenRequest {
         let request = turn
             .exchange
-            .open(Some(&Resume::Telegram(message.clone())))
+            .open(Some(&Resume::Telegram(Resume::stored(message))))
             .await;
         if request.recorded() {
             super::intake::keep(&self.pool, PLATFORM, &message.chat, turn.message_id).await;
@@ -1527,7 +1527,14 @@ pub struct TelegramAdapter;
 #[async_trait]
 impl ChannelAdapter for TelegramAdapter {
     fn provider(&self) -> ChannelProvider {
-        crate::chat::telegram::PROVIDER
+        PROVIDER
+    }
+
+    async fn resume(&self, pool: &SqlitePool, control: Arc<dyn AgentControl>, data: Value) {
+        match serde_json::from_value::<OwnerText>(data) {
+            Ok(message) => resume(pool, control, &message).await,
+            Err(error) => tracing::error!(%error, "a stored Telegram turn is unreadable"),
+        }
     }
 
     /// A binding is the owner's private chat, whose id is the owner's user id; it has no

@@ -936,3 +936,14 @@ pub mod turns;
 pub const SUPERVISOR_OWNED: &str = "SUPERVISOR_OWNED";
 
 pub const TURN_LIMIT: &str = "TURN_LIMIT";
+
+/// Hold code: the run is on another host, where Ferryx cannot run the requirement checks from
+/// this hub (its checkout at the same path is not that host's), so only the owner can accept it.
+pub const REMOTE_CHECK_UNAVAILABLE: &str = "REMOTE_CHECK_UNAVAILABLE";
+
+/// How often the dispatcher rereads durable ready intents when nothing wakes it: the path by
+/// which an admission committed in another process is picked up.
+pub const DISPATCH_RESCAN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The `hub_meta` key whose presence pauses an owned goal ("잠깐 멈춰").
+pub const PAUSE_KEY_PREFIX: &str = "supervisor_owned_pause:";

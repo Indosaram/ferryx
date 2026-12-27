@@ -285,7 +285,7 @@ fn exchange<'a>(
 /// Acknowledges the owner's message and opens its request, which can run its turn again.
 async fn open_request(admitted: &Admitted, exchange: &Exchange<'_>) -> OpenRequest {
     super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", true).await;
-    let resume = Resume::Slack(Box::new(admitted.clone()));
+    let resume = Resume::Slack(Resume::stored(admitted));
     let request = exchange.open(Some(&resume)).await;
     // The request is durable: a restart runs it again instead of the backfill.
     crate::chat::intake::keep(
@@ -416,6 +416,14 @@ pub async fn try_dashboard(
     run_dashboard(pool, key, &request_id, text).await
 }
 
+/// A dashboard message as its request stores it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DashboardTurn {
+    pub key: crate::chat::session::SessionKey,
+    pub request_id: String,
+    pub text: String,
+}
+
 /// One turn of the dashboard message `request_id`.
 pub async fn run_dashboard(
     pool: &SqlitePool,
@@ -441,11 +449,11 @@ pub async fn run_dashboard(
         });
     let request = message
         .exchange
-        .open(Some(&Resume::Dashboard {
+        .open(Some(&Resume::Dashboard(Resume::stored(&DashboardTurn {
             key: key.clone(),
             request_id: request_id.to_owned(),
             text: text.to_owned(),
-        }))
+        }))))
         .await;
     let engine = owner_turn::engine();
     // An owner command waits for no turn and needs no engine.

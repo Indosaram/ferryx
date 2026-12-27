@@ -108,3 +108,12 @@ pub fn default_database_path() -> PathBuf {
         None => PathBuf::from("ferryx-hub.sqlite"),
     }
 }
+
+/// The process-wide wake of [`AssistantLoop::serve`]; a nudge with no tick waiting is kept for
+/// the next one.
+pub static NUDGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Asks the project assistant for a tick now: something a digest reads may have changed.
+pub fn nudge() {
+    NUDGED.notify_one();
+}

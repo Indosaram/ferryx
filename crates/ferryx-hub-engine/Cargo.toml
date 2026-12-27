@@ -9,14 +9,14 @@ publish = false
 
 [features]
 default = []
-hub-slack = ["ferryx-hub-policy/hub-slack", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
-hub-discord = ["ferryx-hub-policy/hub-discord", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:songbird"]
-hub-voice = ["ferryx-hub-policy/hub-voice", "ferryx-hub-voice/hub-voice", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
-hub-telegram = ["ferryx-hub-policy/hub-telegram", "dep:reqwest"]
-hub-mcp-client = ["ferryx-hub-policy/hub-mcp-client", "dep:reqwest"]
+hub-slack = ["ferryx-hub-supervisor/hub-slack", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
+hub-discord = ["ferryx-hub-supervisor/hub-discord", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:songbird"]
+hub-voice = ["ferryx-hub-supervisor/hub-voice", "ferryx-hub-voice/hub-voice", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
+hub-telegram = ["ferryx-hub-supervisor/hub-telegram", "dep:reqwest"]
+hub-mcp-client = ["ferryx-hub-supervisor/hub-mcp-client", "dep:reqwest"]
 telegram-stub-api = []
-test-env-isolation = ["ferryx-hub-policy/test-env-isolation"]
-test-support = ["ferryx-hub-policy/test-support", "telegram-stub-api", "dep:axum"]
+test-env-isolation = ["ferryx-hub-supervisor/test-env-isolation"]
+test-support = ["ferryx-hub-supervisor/test-support", "telegram-stub-api", "dep:axum"]
 
 [dependencies]
 async-trait = "0.1"
@@ -27,7 +27,7 @@ chrono-tz = "0.10"
 cron = "0.15"
 ferryx-calendar = { path = "../ferryx-calendar" }
 ferryx-hub-core = { path = "../ferryx-hub-core" }
-ferryx-hub-policy = { path = "../ferryx-hub-policy" }
+ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-hub-voice = { path = "../ferryx-hub-voice" }
 futures-util = { version = "0.3", optional = true }
@@ -49,7 +49,7 @@ url = "2.5.8"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-ferryx-hub-policy = { path = "../ferryx-hub-policy", features = ["test-support"] }
+ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor", features = ["test-support"] }
 axum = { version = "0.8", features = ["json", "ws"] }
 ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

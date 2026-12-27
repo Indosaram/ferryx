@@ -971,7 +971,8 @@ mod slack {
                     let Resume::Slack(admitted) = due.resume.clone() else {
                         panic!("a Slack request");
                     };
-                    ferryx_hub::chat::slack_turn::run_admitted_turn(&config, &pool, *admitted)
+                    let admitted = serde_json::from_value(admitted).unwrap();
+                    ferryx_hub::chat::slack_turn::run_admitted_turn(&config, &pool, admitted)
                         .await;
                     assert_eq!(open(&pool).await, [], "answered");
                 })

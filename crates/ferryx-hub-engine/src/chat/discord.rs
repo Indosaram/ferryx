@@ -1129,7 +1129,15 @@ pub struct DiscordAdapter;
 #[async_trait::async_trait]
 impl ChannelAdapter for DiscordAdapter {
     fn provider(&self) -> ChannelProvider {
-        crate::chat::discord::PROVIDER
+        PROVIDER
+    }
+
+    async fn resume(&self, pool: &SqlitePool, _: Arc<dyn AgentControl>, data: Value) {
+        use super::discord_supervisor::{resume, DiscordTurn};
+        match serde_json::from_value::<DiscordTurn>(data) {
+            Ok(turn) => resume(pool, &turn.inbound, turn.facts, &turn.files).await,
+            Err(error) => tracing::error!(%error, "a stored Discord turn is unreadable"),
+        }
     }
 
     fn bound_session(&self, channel: &str, thread: Option<String>, _: &str) -> SessionKey {

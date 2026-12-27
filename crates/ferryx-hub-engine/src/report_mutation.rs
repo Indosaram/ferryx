@@ -1,5 +1,5 @@
 //! Owner-socket follow-ups bound to an actual gated Slack receipt.
-pub use ferryx_hub_policy::report_mutation::*;
+pub use ferryx_hub_supervisor::report_mutation::*;
 use crate::storage::WriteTx;
 use crate::{HubError, Result};
 use serde_json::{json, Value};

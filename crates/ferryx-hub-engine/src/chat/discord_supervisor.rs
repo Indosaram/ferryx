@@ -368,12 +368,21 @@ async fn open(
         true,
     )
     .await;
-    let resume = resumable.then(|| Resume::Discord {
-        inbound: Box::new(inbound.clone()),
+    let resume = resumable.then(|| Resume::Discord(Resume::stored(&DiscordTurn {
+        inbound: inbound.clone(),
         facts,
         files: files.to_vec(),
-    });
+    })));
     turn.exchange.open(resume.as_ref()).await
+}
+
+/// An owner message as its request stores it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DiscordTurn {
+    pub inbound: Inbound,
+    pub facts: MessageFacts,
+    #[serde(default)]
+    pub files: Vec<Attachment>,
 }
 
 /// Runs the owner's message again: its earlier turn failed or was cut off.

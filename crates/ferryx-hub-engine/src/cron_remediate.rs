@@ -25,6 +25,8 @@
 //! The owner approves a rerun on this machine with `ferryx hub cron approve-rerun <id>`, which
 //! reaches the hub over its owner-only control socket. No approval secret is ever minted into a
 //! chat message: owner notices go to the Slack home channel, which other people can read.
+pub use crate::lanes::dispatch::sibling_claim_busy as is_busy_error;
+pub use crate::supervisor::lane_origin::CRON_LANE_KEY_PREFIX as LANE_KEY_PREFIX;
 pub use crate::outbound_redact::redact_token;
 use crate::storage::WriteTx;
 use std::path::{Path, PathBuf};
@@ -1240,9 +1242,6 @@ async fn job_payload(pool: &SqlitePool, job: &str) -> Result<Value> {
     Ok(job_row(pool, job).await?.1)
 }
 
-/// Every remediation lane key starts with this, so the one-live-lane reservation can find them.
-pub const LANE_KEY_PREFIX: &str = "cron-fix-";
-
 /// omo's lane key: `cron-fix-<slug>-<4 hex>`, within the 48-character lane key limit.
 pub fn lane_key(job: &str) -> String {
     let slug: String = job
@@ -1308,16 +1307,6 @@ async fn claim_problem(
     }
     tx.commit().await?;
     Ok(claimed.rows_affected())
-}
-
-fn sibling_claim_busy(error: &HubError) -> bool {
-    matches!(error, HubError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock)
-}
-
-/// True when a cron problem could not be handled now because another problem or remediation
-/// lane holds the active slot and the event should retry after backoff.
-pub fn is_busy_error(error: &HubError) -> bool {
-    sibling_claim_busy(error)
 }
 
 /// Hands a claimed problem back so a later tick retries it, fenced on the detail this attempt

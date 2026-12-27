@@ -2,7 +2,7 @@
 //! message back with its own token, checks the bot posted it, and records it in one write
 //! transaction as an already-delivered gated report, so owner rules, feedback and card
 //! mutations apply to it. Producer content is never accepted and nothing is posted or updated.
-pub use ferryx_hub_policy::report_adoption::*;
+pub use ferryx_hub_supervisor::report_adoption::*;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
