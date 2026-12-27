@@ -398,10 +398,13 @@ async fn a_run_that_succeeds_lifts_the_quota_block_of_its_lane() {
         .await
         .unwrap();
     assert!(crate::spend_guard::lane_quota_blocked(&f.pool, &lane).await);
-    let done = RunEnd::Succeeded {
-        response: "done".into(),
-    };
-    end(&events, "thread-1", done).await;
+    // The start is reported already, and a run starts once.
+    events
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: "done".into(),
+        }))
+        .await
+        .unwrap();
     next(&mut f.ended).await;
     assert!(!crate::spend_guard::lane_quota_blocked(&f.pool, &lane).await);
 }
