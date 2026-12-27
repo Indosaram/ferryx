@@ -16,7 +16,7 @@ use ferryx_mail_core::mailbox::{
 
 use super::autodiscover::{discover_for_test, server_url, DiscoverRequest, Discovery};
 use super::http::{channel_binding, EwsResponse, EwsTransport, Session, TransportError};
-use super::{soap, EwsBackend};
+use super::{read_response, soap, EwsBackend};
 
 const USER: &str = "CORP\\ann";
 const PASSWORD: &str = "secret";
@@ -715,4 +715,21 @@ fn an_exchange_account_is_stored_with_its_service_address() {
         )
         .unwrap();
     assert_eq!(protocol, "ews");
+}
+
+#[test]
+fn only_a_busy_server_counts_as_unreachable() {
+    let error = |status| {
+        read_response(&EwsResponse {
+            status,
+            ..EwsResponse::default()
+        })
+        .unwrap_err()
+    };
+    for status in [429, 503, 504] {
+        assert!(matches!(error(status), AppError::Network(_)), "{status}");
+    }
+    for status in [400, 500, 502] {
+        assert!(matches!(error(status), AppError::Server(_)), "{status}");
+    }
 }

@@ -9,7 +9,9 @@ use ferryx_mail_core::folder_normalize::{
     classify_folder, folder_type_to_string, is_visible_folder,
 };
 use ferryx_mail_core::imap_client::ImapEnvelope;
-use ferryx_mail_core::mailbox::{store, ListRange, ListRequest, MailboxBackend};
+use ferryx_mail_core::mailbox::{
+    store, ListRange, ListRequest, MailboxBackend, MessageList, MessageRef,
+};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use futures::FutureExt as _;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -63,6 +65,9 @@ struct CursorUpdate {
     from: Option<String>,
     to: Option<String>,
     removed: Vec<String>,
+    /// When the listing began, or the first part of an unfinished first listing, in Unix ms.
+    /// `i64::MAX` when its messages carry no arrival time to compare with.
+    started_ms: i64,
 }
 
 /// One listing of what changed since the stored cursor. The backend has no UID pages,
@@ -72,6 +77,14 @@ fn fetch_by_cursor(
     folder: FolderSyncTarget,
     cursor: store::SyncCursor,
 ) -> Result<FolderFetchResult> {
+    let started_ms = cursor
+        .state
+        .as_deref()
+        .and_then(store::partial_listing)
+        .map_or_else(
+            || chrono::Utc::now().timestamp_millis(),
+            |partial| partial.started_ms,
+        );
     let range = ListRange::After(folder.last_synced_uid);
     let mut list = client.list_messages(
         &folder.path,
@@ -87,6 +100,10 @@ fn fetch_by_cursor(
         list = client.list_messages(&folder.path, ListRequest::range(range))?;
         from = None;
     }
+    // Without server flags the mail is local (POP3) and no server can have refused a change.
+    if client.capabilities().flags {
+        reread(client, &folder.path, cursor.reread, &mut list);
+    }
     Ok(FolderFetchResult {
         folder,
         envelopes: list.messages,
@@ -96,10 +113,42 @@ fn fetch_by_cursor(
         flag_snapshot: None,
         cursor: Some(CursorUpdate {
             from,
+            // A backend without a cursor (POP3) dates mail by what its sender wrote.
+            started_ms: list.sync_state.as_ref().map_or(i64::MAX, |_| started_ms),
             to: list.sync_state,
             removed: list.removed,
         }),
     })
+}
+
+/// Adds to `list` what the server holds for messages whose local change it refused. One that
+/// cannot be read stays marked for the next listing and does not hold this one up.
+fn reread(
+    client: &mut dyn MailboxBackend,
+    folder_path: &str,
+    remote_ids: Vec<String>,
+    list: &mut MessageList,
+) {
+    for remote_id in remote_ids {
+        let listed = |envelope: &ImapEnvelope| envelope.remote_id.as_ref() == Some(&remote_id);
+        if list.removed.contains(&remote_id) || list.messages.iter().any(listed) {
+            continue;
+        }
+        let message = MessageRef {
+            uid: 0,
+            remote_id: Some(remote_id.clone()),
+        };
+        match client.fetch_envelopes(folder_path, &[message]) {
+            Ok(found) if found.is_empty() => list.removed.push(remote_id),
+            Ok(found) => list.messages.extend(found),
+            Err(error) => {
+                log::warn!("[mail-ffi] a message could not be read again: {error}");
+                if matches!(error, ferryx_mail_core::error::AppError::Network(_)) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// The newest-page size of the reconciliation window.
@@ -433,6 +482,9 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
         let (folder, folder_inserted, arrivals) = result?;
         inserted += folder_inserted;
         emit_arrivals(&ctx, &account_id, &folder, folder_inserted, arrivals).await;
+        if let Some(next) = unfinished_listing(Arc::clone(&ctx), folder).await? {
+            pending.push(sync_folder(Arc::clone(&ctx), resolved.clone(), next));
+        }
     }
     Ok(inserted)
 }
@@ -887,27 +939,45 @@ async fn sync_account_receive_only_pass(
 
     for folder in folders {
         let connect_ctx = Arc::clone(&ctx);
-        let fetched = before(
-            deadline,
-            fetch_folder(Arc::clone(&ctx), resolved.clone(), folder, move |auth| {
-                let mut auth_copy = auth.clone();
-                ferryx_mail_core::imap_client::with_socket_deadline(Some(deadline), || {
-                    connect_mailbox_with_retry_pooled(
-                        &connect_ctx.pool,
-                        &connect_ctx.credential_key,
-                        &mut auth_copy,
-                    )
-                })
-            }),
-        )
-        .await?;
-        let (folder, inserted, arrivals) = store_folder(Arc::clone(&ctx), fetched).await?;
+        let connect = move |auth: &AccountAuth| {
+            let mut auth_copy = auth.clone();
+            ferryx_mail_core::imap_client::with_socket_deadline(Some(deadline), || {
+                connect_mailbox_with_retry_pooled(
+                    &connect_ctx.pool,
+                    &connect_ctx.credential_key,
+                    &mut auth_copy,
+                )
+            })
+        };
+        sync_folder_until(&ctx, deadline, &resolved, folder, connect, outcome).await?;
+    }
+    Ok(())
+}
+
+/// Syncs a folder to the end while `deadline` has time left. A first listing arrives in parts,
+/// each stored and announced before the next is asked for; the folder counts as synced only
+/// after the last one.
+async fn sync_folder_until<B, F>(
+    ctx: &Arc<AppCtx>,
+    deadline: std::time::Instant,
+    resolved: &AccountAuth,
+    folder: FolderSyncTarget,
+    connect: F,
+    outcome: &mut AccountRunOutcome,
+) -> Result<()>
+where
+    B: Into<Box<dyn MailboxBackend>>,
+    F: Fn(&AccountAuth) -> Result<B> + Clone + Send + 'static,
+{
+    let mut unfinished = Some(folder);
+    while let Some(folder) = unfinished {
+        let fetch = fetch_folder(Arc::clone(ctx), resolved.clone(), folder, connect.clone());
+        let fetched = before(deadline, fetch).await?;
+        let (folder, inserted, arrivals) = store_folder(Arc::clone(ctx), fetched).await?;
         outcome.inserted += inserted;
-        outcome.folders_synced += 1;
-        outcome.folders_remaining -= 1;
         if should_emit_new_mail(&folder.folder_type, inserted) {
-            let mute_ctx = Arc::clone(&ctx);
-            let mute_account = account_id.clone();
+            let mute_ctx = Arc::clone(ctx);
+            let mute_account = outcome.account_id.clone();
             let candidates = arrivals.clone();
             let audible = spawn_blocking_result("mute filter", move || {
                 let conn = mute_ctx
@@ -919,36 +989,30 @@ async fn sync_account_receive_only_pass(
             .await?;
             outcome.arrivals.extend(audible);
         }
-        emit_arrivals(&ctx, &account_id, &folder, inserted, arrivals).await;
+        emit_arrivals(ctx, &outcome.account_id, &folder, inserted, arrivals).await;
+        unfinished = unfinished_listing(Arc::clone(ctx), folder).await?;
     }
+    outcome.folders_synced += 1;
+    outcome.folders_remaining -= 1;
     Ok(())
 }
 
+/// Syncs a folder once, or one part of its first listing.
 async fn sync_folder(
     ctx: Arc<AppCtx>,
     resolved: AccountAuth,
-    mut folder: FolderSyncTarget,
+    folder: FolderSyncTarget,
 ) -> Result<(FolderSyncTarget, usize, Vec<NewMailArrival>)> {
-    let mut inserted = 0;
-    // A first listing arrives in parts, each stored before the next is asked for.
-    loop {
-        let connect_ctx = Arc::clone(&ctx);
-        let (synced, added, arrivals) =
-            sync_folder_with_connector(Arc::clone(&ctx), resolved.clone(), folder, move |auth| {
-                let mut auth_copy = auth.clone();
-                connect_mailbox_with_retry_pooled(
-                    &connect_ctx.pool,
-                    &connect_ctx.credential_key,
-                    &mut auth_copy,
-                )
-            })
-            .await?;
-        inserted += added;
-        match unfinished_listing(Arc::clone(&ctx), synced.clone()).await? {
-            Some(next) => folder = next,
-            None => return Ok((synced, inserted, arrivals)),
-        }
-    }
+    let connect_ctx = Arc::clone(&ctx);
+    sync_folder_with_connector(ctx, resolved, folder, move |auth| {
+        let mut auth_copy = auth.clone();
+        connect_mailbox_with_retry_pooled(
+            &connect_ctx.pool,
+            &connect_ctx.credential_key,
+            &mut auth_copy,
+        )
+    })
+    .await
 }
 
 /// The folder to list again when only a part of its first listing is stored.
@@ -961,8 +1025,8 @@ async fn unfinished_listing(
             .pool
             .get()
             .map_err(|error| MailFfiError::Pool(error.to_string()))?;
-        let state = store::load_cursor(&conn, &folder.id)?.state;
-        if state.as_deref().and_then(store::partial_link).is_none() {
+        let state = store::sync_state(&conn, &folder.id)?;
+        if state.as_deref().and_then(store::partial_listing).is_none() {
             return Ok(None);
         }
         let (uid_validity, last_synced_uid) = conn.query_row(
@@ -1261,10 +1325,12 @@ fn sync_envelopes_with_cursor(
 ) -> Result<(usize, Vec<NewMailArrival>)> {
     let rebuilding_baseline = folder.uid_validity == 0
         || (server_uid_validity != 0 && server_uid_validity != folder.uid_validity)
-        // A later part of the first listing is still history.
+        // A later part of the first listing is still the baseline.
         || cursor
             .and_then(|cursor| cursor.from.as_deref())
-            .is_some_and(|from| store::partial_link(from).is_some());
+            .is_some_and(|from| store::partial_listing(from).is_some());
+    let baseline_end =
+        rebuilding_baseline.then(|| cursor.map_or(i64::MAX, |cursor| cursor.started_ms));
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A fetch owns the epoch it started from, not whichever epoch is current
     // when its blocking network operation eventually finishes.
@@ -1317,7 +1383,7 @@ fn sync_envelopes_with_cursor(
         &current_folder,
         &merged,
         server_uid_validity,
-        rebuilding_baseline,
+        baseline_end,
     )?;
     if let Some(snapshot) = reconciliation {
         // The newest page covers the entire mailbox only when the mailbox's
@@ -1381,17 +1447,11 @@ fn sync_envelopes_with_cursor(
             );
         }
     }
-    Ok((
-        inserted,
-        if rebuilding_baseline {
-            Vec::new()
-        } else {
-            arrivals
-                .into_iter()
-                .filter(|arrival| arrival.cursor > u64::from(current_cursor))
-                .collect()
-        },
-    ))
+    let arrivals = arrivals
+        .into_iter()
+        .filter(|arrival| arrival.cursor > u64::from(current_cursor))
+        .collect();
+    Ok((inserted, arrivals))
 }
 
 fn covers_whole_mailbox(page_len: usize, mailbox_exists: Option<u32>) -> bool {
@@ -1438,19 +1498,33 @@ fn insert_envelopes_with_arrivals(
         folder,
         envelopes,
         server_uid_validity,
-        rebuilding_baseline,
+        // Reports the rebuild's mail too.
+        rebuilding_baseline.then_some(0),
     )?;
     Ok((inserted, arrivals))
 }
 
+/// Whether the server received the message before `end_ms`. Its date has whole seconds, so one
+/// from that very second counts as received later.
+fn received_before(envelope: &ImapEnvelope, end_ms: i64) -> bool {
+    chrono::DateTime::parse_from_rfc2822(&envelope.date)
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(&envelope.date))
+        .map_or(true, |date| {
+            date.timestamp_millis().saturating_add(999) < end_ms
+        })
+}
+
+/// `baseline_end` is set while the folder's first listing or a rebuild is stored: mail received
+/// before it is history, which no rule acts on and nothing announces.
 fn insert_envelopes_with_arrivals_inner(
     conn: &rusqlite::Connection,
     account_id: &str,
     folder: &FolderSyncTarget,
     envelopes: &[ImapEnvelope],
     server_uid_validity: u32,
-    rebuilding_baseline: bool,
+    baseline_end: Option<i64>,
 ) -> Result<(usize, Vec<NewMailArrival>, Vec<GatekeeperPendingArrival>)> {
+    let rebuilding_baseline = baseline_end.is_some();
     let reset_required = folder.uid_validity != 0
         && server_uid_validity != 0
         && server_uid_validity != folder.uid_validity;
@@ -1494,6 +1568,8 @@ fn insert_envelopes_with_arrivals_inner(
             &folder.path,
             env.uid,
         )? {
+            // What the server holds now is read again once the change is settled.
+            store::request_reread(conn, account_id, &folder.path, env.uid.into(), None)?;
             continue;
         }
         if existing_uids.contains(&env.uid) {
@@ -1593,9 +1669,10 @@ fn insert_envelopes_with_arrivals_inner(
         }
 
         if is_new_incoming {
+            let is_history = baseline_end.is_some_and(|end_ms| received_before(env, end_ms));
             // Explicit user mail rules always evaluate before Gatekeeper screening.
             // They act on arriving mail, not on the history a first listing brings.
-            let rule_trashed = !(rebuilding_baseline || reset_required)
+            let rule_trashed = !(is_history || reset_required)
                 && crate::ffi::organize_api::evaluate_rules_for_email_in_tx(
                     conn, account_id, &email_id,
                 )?;
@@ -1643,7 +1720,7 @@ fn insert_envelopes_with_arrivals_inner(
                         continue;
                     }
 
-                    if !is_read {
+                    if !is_read && !is_history {
                         arrivals.push(NewMailArrival {
                             email_id: email_id.clone(),
                             message_id: if env.message_id.is_empty() {

@@ -1172,19 +1172,20 @@ fn rules_skip_every_part_of_a_first_listing_and_run_on_later_mail() {
         envelope.remote_id = Some(id.to_string());
         envelope
     };
-    let partial = store::partial_state("next");
-    // Names a message of the first part again.
+    let partial = store::partial_state(7, "next");
+    // The listing starts over after its first part and names that message again.
     let second = vec![mail("a"), mail("b")];
     let passes = [
-        (None, partial.as_str(), vec![mail("a")], 1, 0),
-        (Some(partial.as_str()), "delta", second, 2, 0),
-        (Some("delta"), "later", vec![mail("c")], 3, 1),
+        (partial.as_str(), vec![mail("a")], 1, 0),
+        ("delta", second, 2, 0),
+        ("later", vec![mail("c")], 3, 1),
     ];
-    for (from, to, envelopes, stored, queued) in passes {
+    for (to, envelopes, stored, queued) in passes {
         let cursor = CursorUpdate {
-            from: from.map(str::to_string),
+            from: store::sync_state(&conn, "inbox-1").unwrap(),
             to: Some(to.to_string()),
             removed: Vec::new(),
+            started_ms: i64::MAX,
         };
         let folder = inbox(&conn);
         let (_, arrivals) = sync_envelopes_with_cursor(
@@ -1206,5 +1207,8 @@ fn rules_skip_every_part_of_a_first_listing_and_run_on_later_mail() {
         assert_eq!(count, stored);
         let pending = offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
         assert_eq!(pending.len(), queued);
+        if to == partial {
+            store::require_full_listing(&conn, "acc1", "INBOX").unwrap();
+        }
     }
 }

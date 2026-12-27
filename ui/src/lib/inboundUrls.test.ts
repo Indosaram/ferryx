@@ -12,7 +12,12 @@ function harness(initial: string[] = []) {
   const unlisten = vi.fn(() => {
     state.listener = null;
   });
-  const take = vi.fn(async () => queue.splice(0, queue.length));
+  const take = vi.fn(async (mailtoOnly: boolean) => {
+    const taken = queue.splice(0, queue.length);
+    if (!mailtoOnly) return taken;
+    queue.push(...taken.filter((url) => !url.startsWith("mailto:")));
+    return taken.filter((url) => url.startsWith("mailto:"));
+  });
   const on = vi.fn(async (registered: () => void) => {
     state.listener = registered;
     return unlisten;
@@ -84,14 +89,13 @@ describe("startInboundUrlDelivery", () => {
     delivery.dispose();
   });
 
-  it("opens mail links at once and each held web link once, in order, after the remote host closes", async () => {
+  it("leaves web links in the shared queue while a remote host is open, so closing that window loses none", async () => {
     const test = harness([INBOUND, "mailto:a@example.test"]);
     const mailed: string[] = [];
-    let remoteHostOpen = true;
-    const delivery = startInboundUrlDelivery({
+    const remote = startInboundUrlDelivery({
       take: test.take,
       on: test.on,
-      canOpenWeb: () => !remoteHostOpen,
+      canOpenWeb: () => false,
       open: (url) => test.opened.push(url),
       openMailto: (url) => mailed.push(url),
     });
@@ -100,15 +104,35 @@ describe("startInboundUrlDelivery", () => {
     await test.take.mock.results[1].value;
     expect(mailed).toEqual(["mailto:a@example.test"]);
     expect(test.opened).toEqual([]);
+    expect(test.queue).toEqual([INBOUND, "https://example.test/remote"]);
+    remote.dispose();
+
+    const other = test.start();
+    await test.take.mock.results[2].value;
+    expect(test.opened).toEqual([INBOUND, "https://example.test/remote"]);
+    expect(test.queue).toEqual([]);
+    other.dispose();
+  });
+
+  it("opens each waiting web link once, in order, after the remote host closes", async () => {
+    const test = harness([INBOUND, "https://example.test/two"]);
+    let remoteHostOpen = true;
+    const delivery = startInboundUrlDelivery({
+      take: test.take,
+      on: test.on,
+      canOpenWeb: () => !remoteHostOpen,
+      open: (url) => test.opened.push(url),
+    });
+    await test.take.mock.results[0].value;
+    expect(test.opened).toEqual([]);
 
     remoteHostOpen = false;
     delivery.trigger();
-    await test.take.mock.results[2].value;
+    await test.take.mock.results[1].value;
     delivery.trigger();
-    await test.take.mock.results[3].value;
+    await test.take.mock.results[2].value;
 
-    expect(test.opened).toEqual([INBOUND, "https://example.test/remote"]);
-    expect(mailed).toEqual(["mailto:a@example.test"]);
+    expect(test.opened).toEqual([INBOUND, "https://example.test/two"]);
     delivery.dispose();
   });
 

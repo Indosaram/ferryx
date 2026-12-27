@@ -169,13 +169,13 @@ async fn deliver(ctx: &crate::state::AppCtx, id: &str) -> Result<()> {
 }
 
 /// Errors that happen before the server could have accepted the message and that may clear
-/// up on their own (connectivity, a 4xx, an expired login or token). Permanent refusals
-/// (`Validation`), a broken stored secret and post-DATA uncertainty are not retried.
+/// up on their own (connectivity, a 4xx, a failing server, an expired login or token).
+/// Permanent refusals (`Validation`), a broken stored secret and post-DATA uncertainty are
+/// not retried.
 pub(super) fn is_presend_transient(error: &MailFfiError) -> bool {
     matches!(
         error,
-        MailFfiError::Core(AppError::Network(_))
-            | MailFfiError::Core(AppError::Auth(_))
+        MailFfiError::Core(AppError::Network(_) | AppError::Server(_) | AppError::Auth(_))
             | MailFfiError::OAuth2Refresh(_)
             | MailFfiError::MissingCredentials(_)
             | MailFfiError::Pool(_)

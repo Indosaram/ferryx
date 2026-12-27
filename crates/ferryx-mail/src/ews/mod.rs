@@ -278,7 +278,7 @@ fn read_response(response: &EwsResponse) -> Result<String, AppError> {
             let text = soap::text_of(&response.body)?;
             {
                 let document = soap::parse(&text).map_err(|error| match response.status {
-                    500 => AppError::Network("Exchange failed (500)".into()),
+                    500 => status_error(500),
                     _ => error,
                 })?;
                 if let Some(code) = soap::fault_code(&document) {
@@ -300,8 +300,16 @@ fn read_response(response: &EwsResponse) -> Result<String, AppError> {
         413 => Err(AppError::Validation(
             "The message is larger than this Exchange server accepts".into(),
         )),
-        429 | 503 => Err(soap::response_error("ErrorServerBusy")),
-        status => Err(AppError::Network(format!("Exchange answered {status}"))),
+        status => Err(status_error(status)),
+    }
+}
+
+/// A status that says nothing about the request itself. Only a busy server keeps every other
+/// request waiting too.
+fn status_error(status: u16) -> AppError {
+    match status {
+        429 | 503 | 504 => soap::response_error("ErrorServerBusy"),
+        _ => AppError::Server(format!("Exchange answered {status}")),
     }
 }
 

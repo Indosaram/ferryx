@@ -69,6 +69,24 @@ pub fn take_inbound_urls() -> Vec<String> {
     )
 }
 
+/// Takes only the queued `mailto:` URLs, oldest first. Web URLs stay queued in their order, for
+/// the first window that can open a browser tab.
+pub fn take_inbound_mailto_urls() -> Vec<String> {
+    let mut queued = INBOUND_URLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mailtos, web): (Vec<String>, Vec<String>) = std::mem::take(&mut *queued)
+        .into_iter()
+        .partition(|url| is_mailto(url));
+    *queued = web;
+    mailtos
+}
+
+fn is_mailto(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+}
+
 /// What Settings > Browser shows in the "Default browser" row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -114,11 +132,8 @@ pub fn inbound_url_from_args<T: AsRef<str>>(args: &[T]) -> Option<String> {
 /// Accepts a URL the OS asked Ferryx to open: http or https with a host, or a bounded mailto: URL.
 pub fn classify_inbound_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let is_mailto = trimmed
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"));
     // Measured before parsing, so an oversized link is never processed.
-    if is_mailto && trimmed.len() > MAILTO_MAX_BYTES {
+    if is_mailto(trimmed) && trimmed.len() > MAILTO_MAX_BYTES {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;

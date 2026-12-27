@@ -297,7 +297,8 @@ struct Adoption {
 }
 
 /// Whether nothing more can be delivered now. A backend that makes one request per operation
-/// has no session that could break: a network error, throttling included, says the same.
+/// has no session that could break: a network error, throttling included, says the same. A
+/// server that failed one request may still accept the next, so that is counted.
 fn is_unreachable(mailbox: &dyn MailboxBackend, error: &AppError) -> bool {
     mailbox.is_connection_broken()
         || (!mailbox.lists_by_uid() && matches!(error, AppError::Network(_)))
@@ -867,19 +868,18 @@ fn discard(pool: &SqlitePool, mutation: &PendingMutation, error: &str, drop: boo
         if drop {
             offline_queue::remove_mutation(&conn, &mutation.id)?;
         }
-        let is_move = mutation.mutation_type == "move";
-        if !(is_move && restore_to_source(&conn, mutation)?) {
+        // A listing of changes alone would not name the unchanged message again.
+        if mutation.mutation_type != "move" {
+            reread(&conn, mutation)?;
+        } else if !restore_to_source(&conn, mutation)? {
             // The local row sits in the target under a placeholder UID that no
             // sync will ever adopt. Removing it lets the next sync show the
             // message wherever the server actually holds it.
-            if let (true, Some(target), Some(message_id)) = (
-                is_move,
-                mutation.target_folder.as_deref(),
-                message_id.as_deref(),
-            ) {
+            if let (Some(target), Some(message_id)) =
+                (mutation.target_folder.as_deref(), message_id.as_deref())
+            {
                 remove_move_placeholder(&conn, &mutation.account_id, target, message_id)?;
             }
-            // A listing of changes alone would not name the unchanged message again.
             if let Some(source) = mutation.folder_path.as_deref() {
                 store::require_full_listing(&conn, &mutation.account_id, source)?;
             }
@@ -898,6 +898,18 @@ fn discard(pool: &SqlitePool, mutation: &PendingMutation, error: &str, drop: boo
         &email_ids,
         error,
     );
+    Ok(())
+}
+
+/// Has the next listing read the message of a refused flag change or delete again, which puts
+/// back what the server holds. IMAP reconciles flags by itself.
+fn reread(conn: &rusqlite::Connection, mutation: &PendingMutation) -> Result<()> {
+    let (Some(folder), Some(uid)) = (mutation.folder_path.as_deref(), mutation.email_uid) else {
+        return Ok(());
+    };
+    let fields = payload(mutation);
+    let remote_id = fields.get("remote_id").and_then(|v| v.as_str());
+    store::request_reread(conn, &mutation.account_id, folder, uid, remote_id)?;
     Ok(())
 }
 

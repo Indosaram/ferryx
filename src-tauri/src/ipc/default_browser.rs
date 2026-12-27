@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Runtime, State};
 
-use crate::browser::default_browser::{DefaultBrowserStatus, MakeDefaultOutcome};
+use crate::browser::default_browser::{self, DefaultBrowserStatus, MakeDefaultOutcome};
 use crate::browser::sign_in_handoff::{AuthCallback, HandoffPlan, SignInBlock};
 use crate::browser::BrowserManager;
 use crate::ipc::error::IpcError;
@@ -31,8 +31,15 @@ pub async fn cmd_default_browser_make_default() -> Result<MakeDefaultOutcome, Ip
     ferryx_browser_desktop::ipc_default_browser::cmd_default_browser_make_default().await
 }
 
+/// Drains the inbound URLs. `mailto_only` leaves web URLs queued: the asking window cannot open
+/// them now, and another window, or this one later, still can.
 #[tauri::command]
-pub async fn cmd_default_browser_take_inbound_urls() -> Result<Vec<String>, IpcError> {
+pub async fn cmd_default_browser_take_inbound_urls(
+    mailto_only: bool,
+) -> Result<Vec<String>, IpcError> {
+    if mailto_only {
+        return Ok(default_browser::take_inbound_mailto_urls());
+    }
     ferryx_browser_desktop::ipc_default_browser::cmd_default_browser_take_inbound_urls().await
 }
 

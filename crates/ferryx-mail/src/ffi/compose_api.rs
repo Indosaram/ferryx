@@ -447,10 +447,12 @@ fn queue_uncertain_delivery(
     Ok(serde_json::json!({"status": "uncertain", "id": item.id}).to_string())
 }
 
-fn is_network_error(err: &MailFfiError) -> bool {
+/// Nothing was sent and a later attempt may succeed, so the message goes to the outbox.
+fn is_presend_failure(err: &MailFfiError) -> bool {
+    use ferryx_mail_core::error::AppError;
     matches!(
         err,
-        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))
+        MailFfiError::Core(AppError::Network(_) | AppError::Server(_))
     )
 }
 
@@ -746,7 +748,7 @@ pub(crate) async fn send_now(
                         })
                         .await
                     }
-                    Err(retry_err) if is_network_error(&retry_err) => {
+                    Err(retry_err) if is_presend_failure(&retry_err) => {
                         let account_id = request.account_id.clone();
                         with_db_blocking(&ctx, move |conn| queue_to_outbox(conn, &request)).await?;
                         crate::ffi::emit_outbox_event(&account_id, "queued", 1, None);
@@ -764,7 +766,7 @@ pub(crate) async fn send_now(
             })
             .await
         }
-        Err(err) if is_network_error(&err) => {
+        Err(err) if is_presend_failure(&err) => {
             let account_id = request.account_id.clone();
             with_db_blocking(&ctx, move |conn| queue_to_outbox(conn, &request)).await?;
             crate::ffi::emit_outbox_event(&account_id, "queued", 1, None);

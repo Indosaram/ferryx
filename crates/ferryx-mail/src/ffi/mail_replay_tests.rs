@@ -120,7 +120,7 @@ fn pop3_copies_moved_by_a_rule_are_delivered_and_keep_their_bytes() {
 }
 
 #[test]
-fn a_refused_change_restores_the_moved_row_or_asks_for_a_full_listing() {
+fn a_refused_change_restores_only_its_own_message_unless_its_place_is_lost() {
     let ctx = seeded("graph");
     let queued = {
         let conn = ctx.pool.get().unwrap();
@@ -129,30 +129,45 @@ fn a_refused_change_restores_the_moved_row_or_asks_for_a_full_listing() {
             [],
         )
         .unwrap();
+        for (kind, uid) in [("star", 1), ("delete", 2)] {
+            conn.execute(
+                "INSERT INTO remote_uids (folder_id, remote_id, uid) VALUES ('fold1', ?1, ?2)",
+                rusqlite::params![kind, uid],
+            )
+            .unwrap();
+            offline_queue::queue_mutation(&conn, "acc1", uid, "INBOX", kind, None).unwrap();
+        }
         moved(&conn, "one", 7, json!({"message_id": "<same@x.test>"}));
-        offline_queue::queue_mutation(&conn, "acc1", 1, "INBOX", "star", None).unwrap();
+        moved(&conn, "lost", 8, json!({"message_id": "<same@x.test>"}));
+        store::remove_messages(&conn, "fold1", &["lost".to_string()]).unwrap();
         offline_queue::list_deliverable_mail_mutations(&conn, "acc1").unwrap()
     };
-    let refuse = |kind: &str| {
-        let mutation = queued.iter().find(|row| row.mutation_type == kind).unwrap();
+    let refuse = |uid: i64| {
+        let mutation = queued.iter().find(|row| row.email_uid == Some(uid));
         let denied = Failure::Permanent("denied".into());
-        settle_failure(&ctx.pool, mutation, denied).unwrap();
+        settle_failure(&ctx.pool, mutation.unwrap(), denied).unwrap();
         let conn = ctx.pool.get().unwrap();
-        store::load_cursor(&conn, "fold1").unwrap().state
+        let cursor = store::load_cursor(&conn, "fold1").unwrap();
+        (cursor.state, cursor.reread)
     };
+    let link = Some("link".to_string());
 
-    assert_eq!(refuse("move").as_deref(), Some("link"));
+    assert_eq!(refuse(7), (link.clone(), vec![]));
     assert_eq!(
         place(&ctx.pool.get().unwrap(), "one"),
         ("fold1".to_string(), 7)
     );
-    assert_eq!(refuse("star"), None);
+    assert_eq!(refuse(1), (link.clone(), vec!["star".to_string()]));
+    let both = vec!["delete".to_string(), "star".to_string()];
+    assert_eq!(refuse(2), (link, both.clone()));
+    assert_eq!(refuse(8), (None, both));
 }
 
 #[test]
 fn a_network_error_without_a_session_is_unreachable() {
     let network = AppError::Network("throttled".into());
     let refused = AppError::Validation("denied".into());
+    let failed = AppError::Server("failed (500)".into());
     for (protocol, unreachable) in [("pop3", true), ("imap", false)] {
         let ctx = seeded(protocol);
         let resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, "acc1").unwrap();
@@ -160,5 +175,7 @@ fn a_network_error_without_a_session_is_unreachable() {
             crate::account::open_backend(crate::account::mailbox_config(&resolved)).unwrap();
         assert_eq!(is_unreachable(backend.as_ref(), &network), unreachable);
         assert!(!is_unreachable(backend.as_ref(), &refused));
+        assert!(!is_unreachable(backend.as_ref(), &failed));
     }
+    assert!(matches!(classify(failed), Failure::Counted(_)));
 }

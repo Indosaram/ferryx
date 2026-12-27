@@ -426,7 +426,10 @@ fn a_first_listing_stops_after_some_pages_and_resumes_there() {
         .collect();
     let resume = delta_link(&format!("page{FIRST_LISTING_PAGES}"));
     assert_eq!(known.len(), FIRST_LISTING_PAGES);
-    assert_eq!(store::partial_link(&state), Some(resume.as_str()));
+    assert_eq!(
+        store::partial_listing(&state).map(|partial| partial.link),
+        Some(resume.as_str())
+    );
 
     let rest = backend
         .list_messages(
@@ -442,4 +445,52 @@ fn a_first_listing_stops_after_some_pages_and_resumes_there() {
     assert_eq!(rest.sync_state, Some(delta_link("done")));
     assert!(rest.removed.is_empty(), "earlier parts are not gone");
     assert_eq!(requests(&backend).last().unwrap().url, resume);
+}
+
+#[test]
+fn a_first_listing_that_starts_over_names_everything_again() {
+    let known = vec!["kept".to_string(), "deleted".to_string()];
+    let mut backend = backend(
+        "restart",
+        vec![ok(json!({
+            "value": [
+                entry("kept", "2026-01-01T00:00:00Z"),
+                entry("next", "2026-01-02T00:00:00Z"),
+            ],
+            "@odata.deltaLink": delta_link("done"),
+        }))],
+    );
+
+    let list = backend
+        .list_messages(
+            "INBOX",
+            ListRequest {
+                range: ListRange::After(0),
+                sync_state: Some(&store::partial_state(7, "")),
+                known_remote_ids: &known,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(list.messages.len(), 2);
+    assert_eq!(list.removed, ["deleted"]);
+    assert_eq!(list.sync_state, Some(delta_link("done")));
+    assert!(!requests(&backend)[0].url.contains("deltatoken"));
+}
+
+#[test]
+fn only_a_busy_service_counts_as_unreachable() {
+    let error = |status| {
+        status_error(&GraphResponse {
+            status,
+            retry_after: None,
+            body: Vec::new(),
+        })
+    };
+    for status in [429, 503, 504] {
+        assert!(matches!(error(status), AppError::Network(_)), "{status}");
+    }
+    for status in [500, 501, 502, 507] {
+        assert!(matches!(error(status), AppError::Server(_)), "{status}");
+    }
 }

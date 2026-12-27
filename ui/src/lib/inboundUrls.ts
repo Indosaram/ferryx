@@ -24,11 +24,11 @@ export function webUrls(urls: readonly string[]): string[] {
 }
 
 export type InboundUrlDelivery = {
-  /** Takes every queued URL, oldest first. Defaults to the Tauri command. */
-  take?: () => Promise<string[]>;
+  /** Takes every queued URL, or only the `mailto:` ones, oldest first. Defaults to the Tauri command. */
+  take?: (mailtoOnly: boolean) => Promise<string[]>;
   /** Subscribes to the "URLs are queued" event; resolves to its unlisten. Defaults to Tauri. */
   on?: (listener: () => void) => Promise<() => void>;
-  /** Holds web links while this window cannot open local browser tabs; mail links never wait. */
+  /** While false, web links stay in the shared backend queue, where any window can still take them. */
   canOpenWeb?: () => boolean;
   /** Opens one URL in a new browser tab. */
   open: (url: string) => void;
@@ -55,12 +55,6 @@ export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInbound
   let draining = false;
   let queuedWhileDraining = false;
   let unlisten: (() => void) | undefined;
-  /** Web links already taken from the backend queue, oldest first, until this window can open them. */
-  const held: string[] = [];
-
-  const openHeld = (): void => {
-    while (held.length > 0 && (!canOpenWeb || canOpenWeb())) open(held.shift()!);
-  };
 
   const drain = async (): Promise<void> => {
     if (disposed) return;
@@ -72,14 +66,13 @@ export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInbound
     try {
       do {
         queuedWhileDraining = false;
-        const raw = await take();
+        const raw = await take(canOpenWeb !== undefined && !canOpenWeb());
         const urls = webUrls(raw);
         const mailtos = openMailto ? mailtoUrls(raw) : [];
         // Unmounted while the take was in flight: those URLs were drained, and opening tabs for a
         // window that is gone would put them nowhere the user can see.
         if (disposed) return;
-        held.push(...urls);
-        openHeld();
+        for (const url of urls) open(url);
         for (const url of mailtos) openMailto?.(url);
       } while (queuedWhileDraining && !disposed);
     } catch {
@@ -107,9 +100,7 @@ export function startInboundUrlDelivery({ take = takeInboundUrls, on = onInbound
       unlisten = undefined;
     },
     trigger: () => {
-      if (disposed) return;
-      openHeld();
-      void drain();
+      if (!disposed) void drain();
     },
   };
 }

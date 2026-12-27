@@ -23,6 +23,10 @@ pub enum AppError {
     #[error("Network error: {0}")]
     Network(String),
 
+    /// The server was reached and failed to carry out this request.
+    #[error("Server error: {0}")]
+    Server(String),
+
     #[error("Delivery uncertain: {0}")]
     DeliveryUncertain(String),
 

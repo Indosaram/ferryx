@@ -427,6 +427,7 @@ fn presend_errors_retry_and_everything_else_does_not() {
     assert!(retry(MailFfiError::Core(AppError::Network(
         "refused".into()
     ))));
+    assert!(retry(MailFfiError::Core(AppError::Server("500".into()))));
     assert!(retry(MailFfiError::Core(AppError::Auth("535".into()))));
     assert!(retry(MailFfiError::OAuth2Refresh(
         "request: timeout".into()

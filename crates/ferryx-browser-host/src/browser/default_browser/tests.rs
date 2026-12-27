@@ -245,11 +245,26 @@ fn unknown_handlers_never_surface_their_raw_id() {
 }
 
 #[test]
-fn inbound_queue_drains_once() {
-    queue_inbound_url("https://queued.example/".into());
-    let drained = take_inbound_urls();
-    assert!(drained.contains(&"https://queued.example/".to_string()));
-    assert!(!take_inbound_urls().contains(&"https://queued.example/".to_string()));
+fn inbound_queue_drains_once_and_a_mailto_take_leaves_web_urls_in_order() {
+    // One test for both takes: the queue is process-wide, so a second test would race this one.
+    for url in [
+        "https://one.example/",
+        "MAILTO:a@example.com",
+        "https://two.example/",
+        "mailto:b@example.com",
+    ] {
+        queue_inbound_url(url.into());
+    }
+    assert_eq!(
+        take_inbound_mailto_urls(),
+        ["MAILTO:a@example.com", "mailto:b@example.com"]
+    );
+    assert!(take_inbound_mailto_urls().is_empty());
+    assert_eq!(
+        take_inbound_urls(),
+        ["https://one.example/", "https://two.example/"]
+    );
+    assert!(take_inbound_urls().is_empty());
 }
 
 #[test]

@@ -329,8 +329,14 @@ impl<T: GraphTransport> GraphBackend<T> {
             .ok_or_else(|| AppError::NotFound(format!("mail folder {path}")))
     }
 
-    /// Follows the pages from `first` to the delta link, or at most `max_pages` of them.
-    fn delta_round(&self, first: String, max_pages: usize) -> Result<DeltaRound, AppError> {
+    /// Follows the pages from `first` to the delta link, or at most `max_pages` of them of a
+    /// first listing that began at `started_ms`.
+    fn delta_round(
+        &self,
+        first: String,
+        max_pages: usize,
+        started_ms: i64,
+    ) -> Result<DeltaRound, AppError> {
         let mut order = Vec::new();
         let mut entries: HashMap<String, Option<Value>> = HashMap::new();
         let mut link = first;
@@ -368,7 +374,7 @@ impl<T: GraphTransport> GraphBackend<T> {
                     link = next;
                     continue;
                 }
-                (Some(next), _) => store::partial_state(&next),
+                (Some(next), _) => store::partial_state(started_ms, &next),
                 (None, Some(delta)) => delta,
                 (None, None) => {
                     return Err(AppError::Validation(
@@ -387,9 +393,10 @@ impl<T: GraphTransport> GraphBackend<T> {
         }
     }
 
-    fn message(&self, id: &str) -> Result<Option<Value>, AppError> {
+    /// `None` when the folder no longer holds the message.
+    fn message(&self, folder_id: &str, id: &str) -> Result<Option<Value>, AppError> {
         let address = url(
-            &["me", "messages", id],
+            &["me", "mailFolders", folder_id, "messages", id],
             &[("$select", SELECT), ("$expand", EXPAND)],
         )?;
         self.get_optional(address)?
@@ -501,22 +508,33 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
             &["me", "mailFolders", &folder_id, "messages", "delta"],
             &[("$select", SELECT), ("$expand", EXPAND)],
         )?;
-        let mut full = request.sync_state.is_none();
-        let resumed = request.sync_state.and_then(store::partial_link);
+        let partial = request.sync_state.and_then(store::partial_listing);
+        let started_ms = partial.map_or_else(
+            || chrono::Utc::now().timestamp_millis(),
+            |partial| partial.started_ms,
+        );
+        let link = partial
+            .map(|partial| partial.link)
+            .or(request.sync_state)
+            .filter(|link| !link.is_empty());
+        let mut full = link.is_none();
         // Only a folder with nothing stored is listed in parts: a full listing of known
         // messages has to name them all before it can tell which are gone.
-        let max_pages = if resumed.is_some() || (full && request.known_remote_ids.is_empty()) {
+        let in_parts = if full {
+            request.known_remote_ids.is_empty()
+        } else {
+            partial.is_some()
+        };
+        let max_pages = if in_parts {
             FIRST_LISTING_PAGES
         } else {
             usize::MAX
         };
-        let start = resumed
-            .or(request.sync_state)
-            .map_or_else(|| initial.clone(), str::to_string);
-        let mut round = self.delta_round(start, max_pages)?;
+        let start = link.map_or_else(|| initial.clone(), str::to_string);
+        let mut round = self.delta_round(start, max_pages, started_ms)?;
         if matches!(round, DeltaRound::Expired) && !full {
             full = true;
-            round = self.delta_round(initial, usize::MAX)?;
+            round = self.delta_round(initial, usize::MAX, started_ms)?;
         }
         let DeltaRound::Done { changes, link } = round else {
             return Err(AppError::Network(
@@ -529,7 +547,7 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         for (id, entry) in changes {
             let value = match entry {
                 Some(value) if is_complete(&value) => Some(value),
-                Some(_) => self.message(&id)?,
+                Some(_) => self.message(&folder_id, &id)?,
                 None => None,
             };
             match value {
@@ -766,13 +784,14 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
 
     fn fetch_envelopes(
         &mut self,
-        _folder: &str,
+        folder: &str,
         messages: &[MessageRef],
     ) -> Result<Vec<ImapEnvelope>, AppError> {
+        let folder_id = self.folder_id(folder)?;
         let mut envelopes = Vec::new();
         for message in messages {
             let id = remote_id(message)?;
-            if let Some(value) = self.message(id)? {
+            if let Some(value) = self.message(&folder_id, id)? {
                 envelopes.push(self.envelope(id, &value)?);
             }
         }

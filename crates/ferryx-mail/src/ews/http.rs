@@ -432,10 +432,7 @@ impl<T: EwsTransport> Session<T> {
             return Err(if challenge.status == 401 {
                 ntlm_error("the server sent no challenge")
             } else {
-                PostError::Refused(AppError::Network(format!(
-                    "Exchange answered {} during sign-in",
-                    challenge.status
-                )))
+                PostError::Refused(super::status_error(challenge.status))
             });
         };
         let token = BASE64_STANDARD.decode(token).map_err(ntlm_error)?;

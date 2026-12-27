@@ -205,10 +205,11 @@ pub(crate) fn status_error(response: &GraphResponse) -> AppError {
             "Microsoft Graph is throttling this mailbox; retry after {} seconds",
             response.retry_after.unwrap_or(60)
         )),
-        500..=599 => AppError::Network(format!(
-            "Microsoft Graph is unavailable ({})",
-            response.status
-        )),
+        status @ (503 | 504) => {
+            AppError::Network(format!("Microsoft Graph is unavailable ({status})"))
+        }
+        // Any other failure can be this one request's: the next one may well succeed.
+        status @ 500..=599 => AppError::Server(format!("Microsoft Graph failed ({status})")),
         status => AppError::Validation(format!("Microsoft Graph {status} {code}: {message}")),
     }
 }
