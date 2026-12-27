@@ -345,13 +345,14 @@ the Chromium engine's private in-process CDP pipe (no remote debug port):
   real user gesture. Read the link's `href` and `ferryx-cli browser open --url <url>` instead,
   or ask the user to click it.
 
-## Use secrets without seeing them: `ferryx-cli vault`
+## Use the owner's secrets without seeing them: `ferryx-cli vault`
 
 **RULE: Never ask the user for a secret, password, API key, token, or recovery secret in chat.**
-Do not ask the user to paste credentials into the conversation or a file. Use the Ferryx vault
-(`ferryx-cli vault` or the `ferryx-vault` MCP server) instead: the daemon's vault broker checks
-policy, asks the owner for OS presence confirmation, and injects the secret inside its own
-process so you receive a scoped lease or redacted output, never the plaintext secret.
+Do not ask the user to paste credentials into the conversation, and do not look for secrets in
+files or environment variables. Use the Ferryx vault (`ferryx-cli vault` or the `ferryx-vault`
+MCP server) instead: the daemon's vault broker checks policy, asks the owner for OS presence
+confirmation (locally or on a paired desktop machine), and performs the operation inside its own
+process so you receive only a scoped lease or redacted result, never the plaintext secret.
 
 Each Ferryx terminal pane receives its own broker session (`KEYFERRYX_SOCKET` and
 `KEYFERRYX_SESSION_TOKEN`); closing the pane revokes its capability and leases automatically.
@@ -359,25 +360,31 @@ Each Ferryx terminal pane receives its own broker session (`KEYFERRYX_SOCKET` an
 ```
 ferryx-cli vault status [--json]
 ferryx-cli vault whoami
-ferryx-cli vault list [--json]
-ferryx-cli vault request --item <id> --purpose <purpose> [--reason <text>] [--json]
-ferryx-cli vault exec --item <id> --env <VAR> --lease <token> --program <path> [--json]
-ferryx-cli vault http --item <id> --lease <token> --method <METHOD> --url <url> [--header <k:v>] [--body <text>] [--json]
+ferryx-cli vault list [--agent] [--json]
+ferryx-cli vault request --item <id> --purpose <purpose> --reason <text> [--json]
+ferryx-cli vault http --item <id> --method GET --url https://api.example.com/v1/me --reason <text> [--lease <token>] [--header <k:v>] [--body <text>] [--json]
+ferryx-cli vault exec --item <id> --env <VAR> --program /abs/path/tool --reason <text> [--lease <token>] [--json]
+ferryx-cli vault fill --item <id> --tab <browser-id> --reason <text>
+ferryx-cli vault need <title> --reason <text> --host api.example.com --header Authorization --prefix 'Bearer '
 ferryx-cli vault leases
 ferryx-cli vault devices
 ```
 
-- `list` returns item metadata (ids, titles, kinds, origins, tags) and never returns secret
-  values.
-- `request` asks for a scoped lease (`ferryx-cli vault request --help` lists `--purpose` shapes,
-  for example `browser:https://example.com`). Always pass a clear `--reason` explaining what you
-  need to do.
-- `exec` runs one lease-pinned binary with the secret injected into `--env <VAR>`. The broker
-  verifies the binary path and SHA-256 before spawning (`PROGRAM_MISMATCH` / `PROGRAM_CHANGED`)
-  and refuses unapproved shells/interpreters (`INTERPRETER_REFUSED`).
-- `http` sends a broker-mediated HTTP request that injects the secret header only on allowed
-  hosts, drops it on cross-origin redirects, redacts any echoed secret in the response, and
-  refuses attempts to override the leased header (`FORBIDDEN_HEADER_OVERRIDE`).
+- `list` / `list --agent` returns item metadata (ids, titles, kinds, origins, tags) and never
+  returns secret values. `--item` accepts an item id or exact title; if ambiguous
+  (`ITEM_AMBIGUOUS`), pass the exact id from `list`.
+- Prefer `http` over `exec`: the secret header is injected inside the broker and never reaches a
+  child process. `http` adds the secret header itself (do not pass that header;
+  `FORBIDDEN_HEADER_OVERRIDE`), drops it on cross-origin redirects, and redacts any echoed secret
+  from the response body.
+- `request` asks for an explicit scoped lease (`ferryx-cli vault request --help` lists `--purpose`
+  shapes, e.g. `browser:https://example.com`); `--reason` is required.
+- `exec` runs one pinned binary with the secret injected into `--env <VAR>`. The broker verifies
+  the binary path and SHA-256 (`PROGRAM_MISMATCH` / `PROGRAM_CHANGED`) and refuses unapproved
+  shells/interpreters (`INTERPRETER_REFUSED`).
+- `need` asks the owner to register a missing secret and prints its new item id.
+- Commands are identical on every machine: when this machine uses another machine's vault, the
+  request routes there while `exec` still runs the target program locally.
 - Over MCP (`ferryx-cli vault mcp`, server name `ferryx-vault`), use `list_items`,
   `request_access`, `exec_with_secret`, `http_request`, `browser_fill_login`, `lease_status`,
   and `revoke_my_leases`.
@@ -385,8 +392,8 @@ ferryx-cli vault devices
 ### Browser password fill
 
 Direct DOM reads or fills on `input[type="password"]` are blocked (`BROWSER_CREDENTIAL_BLOCKED`).
-Use either the `ferryx-vault` MCP tool `browser_fill_login` or the browser vault commands on a
-desktop tab:
+Use `ferryx-cli vault fill`, the `ferryx-vault` MCP tool `browser_fill_login`, or the browser
+vault commands on a desktop tab:
 
 ```
 ferryx-cli browser vault list-for-page --browser-id <id>
@@ -397,12 +404,13 @@ ferryx-cli browser vault totp --browser-id <id> --handle <handle> --grant <grant
 
 ### Approvals on another machine
 
-When you run `ferryx-cli vault request` (or MCP `request_access`) on a headless machine with no
-desktop app open, the target broker offers the pending approval (`remoteApprovalV1`, 120 s TTL,
-bound to a single-use 32-byte nonce and request digest) to online paired machines on the same
-account that have the Ferryx desktop app open. The owner confirms OS presence on that desktop
-card (or denies without presence) and the approving machine sends a signed Ed25519 attestation
-back so the lease completes without moving the secret off the target machine.
+When you run `ferryx-cli vault request` / `http` / `exec` / `fill` (or MCP `request_access`) on a
+headless machine with no desktop app open, the target broker offers the pending approval
+(`remoteApprovalV1`, 120 s TTL, bound to a single-use 32-byte nonce and request digest) to online
+paired machines on the same account that have the Ferryx desktop app open. The owner confirms OS
+presence on that desktop card (or denies without presence) and the approving machine sends a
+signed Ed25519 attestation back so the lease completes without moving the secret off the target
+machine.
 
 Local-only sensitive actions (`reveal`, export, device approval, policy changes, and removing a
 device) never accept remote attestation and are refused with `APPROVAL_ACTION_LOCAL_ONLY`.
@@ -435,6 +443,9 @@ Match on the JSON `code`, never on human message text:
 | `POLICY_UNTRUSTED_SIGNER` / `POLICY_BAD_SIGNATURE` | Synced vault policy signed by a removed/unknown device or bad signature was refused | Ask the owner to check Settings > Vault > Policy and Devices |
 | `PROGRAM_MISMATCH` / `PROGRAM_CHANGED` / `INTERPRETER_REFUSED` | `vault exec` pinned binary check failed or interpreter was not approved | Request a lease pinned to the real target binary, not a shell wrapper |
 | `FORBIDDEN_HEADER_OVERRIDE` | `vault http` caller tried to set the broker-injected secret header | Remove that `--header` flag and let the broker inject it |
+| `ITEM_NOT_FOUND` / `ITEM_AMBIGUOUS` | Vault item does not exist or title matched multiple items | Run `ferryx-cli vault need ...` for missing items, or pass the exact id from `ferryx-cli vault list --agent` |
+| `DELIVERY_NOT_CONFIGURED` | Item has no allowed delivery hosts/header configured | Ask the owner to configure the item's allowed hosts and header in Settings > Vault |
+| `HOLDER_OFFLINE` | Machine holding the vault is unreachable | Inform the user and wait until the holder machine is online |
 | `BROKER_UNAVAILABLE` / `BROKER_BUSY` / `KEYCHAIN_UNAVAILABLE` | Daemon vault broker is degraded or keystore locked | Run `ferryx-cli vault status --json` and ask the owner to check the daemon/keystore |
 
 ## Read and send the owner's mail: `ferryx-cli mail`
@@ -474,36 +485,6 @@ ferryx-cli mail cancel <queued-send-id>
 | 3 | not found: no daemon or no such message |
 | 4 | refused (`ASSISTANT_EXCLUDED`, `MAIL_OWNER_ONLY`, `UNSUPPORTED`) |
 | 5 | anything else (`MAIL_FAILED`, `TIMEOUT`, `INTERNAL`) |
-
-## Use the owner's secrets: `ferryx-cli vault`
-
-When a task needs an API key, token or password, use it through the vault. The command performs the
-operation and returns only the result; it never prints a value. Do not ask the user to paste a
-secret, and do not look for one in files or environment variables. The owner approves in Ferryx or
-on their phone, and the command waits up to two minutes for that.
-
-```
-ferryx-cli vault list --agent                       # names and ids only
-ferryx-cli vault http --item <name> --method GET --url https://api.example.com/v1/me --reason 'why'
-ferryx-cli vault exec --item <name> --env API_KEY --program /abs/path/tool --reason 'why' -- arg1 arg2
-ferryx-cli vault fill --item <login> --tab <browser id> --reason 'why'
-ferryx-cli vault need 'Example API key' --reason 'why' --host api.example.com --header Authorization --prefix 'Bearer '
-```
-
-- `--item` is an item id or its exact title. Prefer `http`: the value then never reaches a program.
-- `http` adds the secret header itself, so do not pass that header. The owner sets the allowed hosts.
-- `need` asks the owner to register a missing secret and prints its item id.
-- The commands are the same on every machine. When this machine uses another machine's vault, the
-  request goes there, and `exec` still runs the program here.
-- MCP clients have the same operations in the `ferryx-vault` server.
-
-| Code | What to do |
-| --- | --- |
-| `ITEM_NOT_FOUND` | `need` it |
-| `ITEM_AMBIGUOUS` | use the id from `list --agent` |
-| `DELIVERY_NOT_CONFIGURED` | ask the owner to set the item's hosts and header |
-| `REJECTED` | stop; do not ask again for the same thing |
-| `HOLDER_OFFLINE` | the machine with the vault is unreachable; tell the user |
 
 ## Report your own status: OSC 7501
 

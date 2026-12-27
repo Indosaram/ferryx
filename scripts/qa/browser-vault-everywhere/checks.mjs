@@ -17,6 +17,7 @@ import {
   runCli,
   spawnBrowserMcp,
   startMockOldDaemon,
+  unixJsonRpc,
   waitUntil,
 } from './cluster.mjs';
 import { subscribeFixtureEvents } from './fixtures.mjs';
@@ -210,7 +211,7 @@ function extractPolicyToml(showReply) {
 function findRefByRoleOrTag(snapshot, predicate) {
   const elements = Array.isArray(snapshot?.elements) ? snapshot.elements : [];
   const hit = elements.find(predicate);
-  return hit?.reference ?? null;
+  return hit?.reference ?? hit?.ref ?? null;
 }
 
 /**
@@ -800,38 +801,7 @@ export function checkIS6(ctx) {
       `hasBrowserLoginHandoffV1=${caps.includes('browserLoginHandoffV1')}`,
     );
 
-    // 6c. Verify fixture cookie-login, second-domain isolation, and device-bound rejection behavior
-    // on our local fixture servers + test `ferryx-cli browser login send` validation (localhost/IP refusal).
-    const loginA = await fetch(`${fixtures.origins.siteA}/login`, { method: 'POST', redirect: 'manual' });
-    const setCookieA = loginA.headers.get('set-cookie') ?? '';
-    const dashAWithCookie = await fetch(`${fixtures.origins.siteA}/dashboard`, {
-      headers: { cookie: setCookieA.split(';')[0] },
-      redirect: 'manual',
-    });
-    const whoamiBWithACookie = await fetch(`${fixtures.origins.siteB}/whoami`, {
-      headers: { cookie: setCookieA.split(';')[0] },
-    }).then((r) => r.json());
-    const loginBound = await fetch(`${fixtures.origins.deviceBound}/login`, { method: 'POST', redirect: 'manual' });
-    const boundCookie = (loginBound.headers.get('set-cookie') ?? '').split(';')[0];
-    const boundOriginHit = await fetch(`${fixtures.origins.deviceBound}/account`, {
-      headers: { cookie: boundCookie },
-      redirect: 'manual',
-    });
-    const boundTargetReload = await fetch(`${fixtures.origins.deviceBound}/account`, {
-      headers: { cookie: boundCookie },
-      redirect: 'manual',
-    });
-    io.assert(
-      'fixture_cookie_and_device_bound',
-      dashAWithCookie.status === 200
-        && whoamiBWithACookie.authenticated === false
-        && boundOriginHit.status === 200
-        && boundTargetReload.status === 302
-        && String(boundTargetReload.headers.get('location') ?? '').includes('/login'),
-      `siteADash=${dashAWithCookie.status} siteBIsolated=${!whoamiBWithACookie.authenticated} boundOrigin=${boundOriginHit.status} boundTarget=${boundTargetReload.status}`,
-    );
-
-    // Verify `ferryx-cli browser login send` refuses missing/non-registrable tabs cleanly with typed code.
+    // 6c. Verify `ferryx-cli browser login send` refuses missing tab cleanly with typed code.
     const invalidSend = await machineA.withOneApproval(() =>
       machineA.cli(['browser', 'login', 'send', '--browser-id', 'nonexistent-tab', '--to', hostPOnA.hostId, '--json']),
     );
@@ -842,7 +812,14 @@ export function checkIS6(ctx) {
       `exit=${invalidSend.code} code=${invalidCode}`,
     );
 
-    // 6d. Engine-backed live-view proof on P + live screenshot capture.
+    // 6d. Real Chromium engine end-to-end proof:
+    //   1) Sign into BOTH `site-a.test` and `site-b.test` on A's Chromium profile.
+    //   2) Send ONLY `site-a.test` login from A -> P via `ferryx-cli browser login send`.
+    //   3) Verify P loads `site-a.test/dashboard` authenticated (`SITE_A_AUTH_OK`) with `localStorage`,
+    //      while `site-b.test/whoami` on P has NO cookie (`authenticated=false, hasCookie=false`).
+    //   4) Sign into device-bound `bound.test` on A -> send to P -> verify `outcome="refused"`
+    //      with `offerLiveView=true` and `offerVaultSignIn=true`.
+    //   5) Verify live view + scroll restoration (`scrollY >= 400`) on P and capture screenshot.
     if (!engineAvailable) {
       if (skipEngine) {
         io.markSkippedNoEngine('Chromium engine not present (--skip-engine set); live-view capture & engine login handoff skipped');
@@ -852,10 +829,271 @@ export function checkIS6(ctx) {
       return;
     }
 
-    let liveId = null;
+    const domainALoginUrl = `${fixtures.origins.domainAUrl}/login`;
+    const domainADashUrl = `${fixtures.origins.domainAUrl}/dashboard`;
+    const domainBLoginUrl = `${fixtures.origins.domainBUrl}/login`;
+    const domainBWhoamiUrl = `${fixtures.origins.domainBUrl}/whoami`;
+    const domainBoundLoginUrl = `${fixtures.origins.domainBoundUrl}/login`;
+    const domainBoundAccountUrl = `${fixtures.origins.domainBoundUrl}/account`;
+    ctx.registerSensitive(
+      domainALoginUrl,
+      domainADashUrl,
+      domainBLoginUrl,
+      domainBWhoamiUrl,
+      domainBoundLoginUrl,
+      domainBoundAccountUrl,
+    );
+
+    const hostAOnP = await ctx.cluster.pairMachines(machineP.role, machineA.role);
+    const openTabsA = [];
+    const openTabsP = [];
+    const extractEvalValue = (res) => {
+      if (typeof res?.json === 'string' || typeof res?.json === 'number' || typeof res?.json === 'boolean') {
+        return res.json;
+      }
+      if (res?.json && typeof res.json === 'object') {
+        if (res.json.value !== undefined) return res.json.value;
+        if (res.json.result !== undefined) return res.json.result;
+        if (res.json.browser?.value !== undefined) return res.json.browser.value;
+      }
+      const raw = res?.stdout?.trim() ?? '';
+      if (raw.startsWith('"') && raw.endsWith('"')) {
+        try {
+          return JSON.parse(raw);
+        } catch {
+          // keep raw
+        }
+      }
+      return raw;
+    };
+    const readSnapshotText = (res) => JSON.stringify(res?.json ?? res?.stdout ?? '');
+    const clickLoginSubmitWhenReady = async (driverMachine, targetHostId, browserId, label) => {
+      let lastState = 'not-polled';
+      let snap = null;
+      try {
+        const res = await waitUntil(
+          async () => {
+            const snapRes = await driverMachine.cli([targetHostId, 'browser', 'snapshot', '--browser-id', browserId]);
+            const parsed = snapRes.json?.value ?? snapRes.json?.snapshot ?? snapRes.json ?? {};
+            const rawGen = parsed.generation ?? parsed.documentGeneration;
+            const gen = Number.isInteger(rawGen)
+              ? rawGen
+              : (typeof rawGen === 'string' && /^\d+$/.test(rawGen) ? Number.parseInt(rawGen, 10) : null);
+            const submitRef = findRefByRoleOrTag(
+              parsed,
+              (e) =>
+                String(e.tagName ?? '').toLowerCase() === 'button'
+                || String(e.role ?? '').toLowerCase() === 'button',
+            );
+            lastState = `exit=${snapRes.code} code=${extractErrorCode(snapRes) ?? 'none'} hasGen=${Number.isInteger(gen)} hasSubmit=${Boolean(submitRef)}`;
+            if (snapRes.code === 0 && Number.isInteger(gen) && submitRef) {
+              return { gen, submitRef };
+            }
+            return null;
+          },
+          { timeoutMs: 15_000, intervalMs: 250, label: `${label} form ready` },
+        );
+        snap = res.value;
+      } catch (err) {
+        throw new Error(`${err.message} [${lastState}]`);
+      }
+      const clickRes = await driverMachine.cli([
+        targetHostId,
+        'browser',
+        'click',
+        '--browser-id',
+        browserId,
+        '--generation',
+        String(snap.gen),
+        '--ref',
+        snap.submitRef,
+      ]);
+      if (clickRes.code !== 0) {
+        throw new Error(`${label} click submit failed (exit=${clickRes.code} code=${extractErrorCode(clickRes) ?? 'none'})`);
+      }
+    };
+    const waitReadMarker = async (driverMachine, targetHostId, browserId, marker, label) => {
+      let lastState = 'not-polled';
+      try {
+        await waitUntil(
+          async () => {
+            const res = await driverMachine.cli([targetHostId, 'browser', 'read', '--browser-id', browserId]);
+            const text = readSnapshotText(res);
+            lastState = `exit=${res.code} code=${extractErrorCode(res) ?? 'none'} len=${text.length}`;
+            return res.code === 0 && text.includes(marker) ? true : null;
+          },
+          { timeoutMs: 15_000, intervalMs: 250, label },
+        );
+      } catch (err) {
+        throw new Error(`${err.message} [${lastState}]`);
+      }
+    };
+
     try {
+      // 1) Sign into site-a.test on machine A and navigate to /dashboard.
+      const openA = await machineP.cli([hostAOnP.hostId, 'browser', 'open', '--url', domainALoginUrl]);
+      const tabA = extractOpenedBrowserId(openA);
+      if (tabA) openTabsA.push(tabA);
+      if (tabA) {
+        await clickLoginSubmitWhenReady(machineP, hostAOnP.hostId, tabA, 'IS-6 site-a.test');
+        await waitReadMarker(machineP, hostAOnP.hostId, tabA, 'LOGIN_OK', 'IS-6 site-a.test login on A');
+        await machineP.cli([hostAOnP.hostId, 'browser', 'navigate', '--browser-id', tabA, '--url', domainADashUrl]);
+        await waitReadMarker(machineP, hostAOnP.hostId, tabA, 'SITE_A_AUTH_OK', 'IS-6 site-a.test dashboard authenticated on A');
+      }
+
+      // 2) Sign into unrelated site-b.test inside A's SAME profile so site-b cookies exist on A.
+      const openBOnA = await machineP.cli([hostAOnP.hostId, 'browser', 'open', '--url', domainBLoginUrl]);
+      const tabBOnA = extractOpenedBrowserId(openBOnA);
+      if (tabBOnA) openTabsA.push(tabBOnA);
+      if (tabBOnA) {
+        await clickLoginSubmitWhenReady(machineP, hostAOnP.hostId, tabBOnA, 'IS-6 site-b.test');
+        await waitReadMarker(machineP, hostAOnP.hostId, tabBOnA, 'SITE_B_LOGIN_OK', 'IS-6 site-b.test login on A');
+      }
+
+      // 3) Run REAL `ferryx-cli browser login send` for site-a.test from A -> P (with local OS presence on A).
+      const siteASend = tabA
+        ? await machineA.withOneApproval(() =>
+            machineA.cli(['browser', 'login', 'send', '--browser-id', tabA, '--to', hostPOnA.hostId, '--json'], {
+              timeoutMs: 45_000,
+            }),
+          )
+        : { code: 1, json: null };
+      const siteAJson = siteASend.json ?? {};
+      const targetTabOnP = siteAJson.browserId ?? siteAJson.targetBrowserId ?? null;
+      if (targetTabOnP) openTabsP.push(targetTabOnP);
+
+      let pSiteAAuthed = false;
+      let pSiteAHasLocalStorage = false;
+      if (targetTabOnP) {
+        const checkP = await waitUntil(
+          async () => {
+            const readRes = await machineA.cli([
+              hostPOnA.hostId,
+              'browser',
+              'read',
+              '--browser-id',
+              targetTabOnP,
+            ]);
+            const text = readSnapshotText(readRes);
+            if (readRes.code === 0 && text.includes('SITE_A_AUTH_OK')) {
+              return { authed: true, hasLs: text.includes('SITE_A_LS_OK') };
+            }
+            return null;
+          },
+          { timeoutMs: 15_000, intervalMs: 250, label: 'IS-6 site-a.test authenticated on P' },
+        ).catch(() => null);
+        pSiteAAuthed = checkP?.value?.authed === true;
+        pSiteAHasLocalStorage = checkP?.value?.hasLs === true;
+      }
+
+      io.assert(
+        'e2e_login_handoff_site_a_works_on_p',
+        siteASend.code === 0
+          && siteAJson.outcome === 'works'
+          && siteAJson.registrableDomain === fixtures.domains.a
+          && pSiteAAuthed
+          && pSiteAHasLocalStorage,
+        `exit=${siteASend.code} code=${extractErrorCode(siteASend) ?? 'none'} outcome=${siteAJson.outcome ?? 'none'} domain=${siteAJson.registrableDomain ?? 'none'} pAuthed=${pSiteAAuthed} pHasLs=${pSiteAHasLocalStorage}`,
+      );
+
+      // 4) Confirm site-b.test cookie did NOT cross to P (single-site isolation).
+      const openBOnP = await machineA.cli([hostPOnA.hostId, 'browser', 'open', '--url', domainBWhoamiUrl]);
+      const tabBOnP = extractOpenedBrowserId(openBOnP);
+      if (tabBOnP) openTabsP.push(tabBOnP);
+      let siteBOnP = null;
+      if (tabBOnP) {
+        const resB = await waitUntil(
+          async () => {
+            const readRes = await machineA.cli([
+              hostPOnA.hostId,
+              'browser',
+              'read',
+              '--browser-id',
+              tabBOnP,
+            ]);
+            if (readRes.code !== 0) return null;
+            const text = String(readRes.json?.content ?? readRes.json?.text ?? readRes.stdout ?? '');
+            const match = text.match(/\{[^{}]*"site"\s*:\s*"siteB"[^{}]*\}/);
+            if (match) {
+              try {
+                return JSON.parse(match[0]);
+              } catch {
+                // fall through
+              }
+            }
+            return null;
+          },
+          { timeoutMs: 15_000, intervalMs: 250, label: 'IS-6 site-b.test isolation check on P' },
+        ).catch(() => null);
+        siteBOnP = resB?.value ?? null;
+      }
+      io.assert(
+        'e2e_login_handoff_site_b_absent_on_p',
+        siteBOnP?.authenticated === false && siteBOnP?.hasCookie === false,
+        `siteBAuthedOnP=${siteBOnP?.authenticated} siteBHasCookieOnP=${siteBOnP?.hasCookie}`,
+      );
+
+      // 5) Device-bound fixture on A -> send to P -> refused with live-view + vault sign-in fallback offers!
+      fixtures.setDeviceBoundReject(false);
+      const openBound = await machineP.cli([hostAOnP.hostId, 'browser', 'open', '--url', domainBoundLoginUrl]);
+      const tabBound = extractOpenedBrowserId(openBound);
+      if (tabBound) openTabsA.push(tabBound);
+      if (tabBound) {
+        await clickLoginSubmitWhenReady(machineP, hostAOnP.hostId, tabBound, 'IS-6 bound.test');
+        await waitReadMarker(machineP, hostAOnP.hostId, tabBound, 'Device Bound Session Issued', 'IS-6 bound.test login on A');
+        await machineP.cli([hostAOnP.hostId, 'browser', 'navigate', '--browser-id', tabBound, '--url', domainBoundAccountUrl]);
+        await waitReadMarker(machineP, hostAOnP.hostId, tabBound, 'BOUND_SESSION_OK', 'IS-6 bound.test authenticated on A');
+      }
+      fixtures.setDeviceBoundReject(true);
+      const boundSend = tabBound
+        ? await machineA.withOneApproval(() =>
+            machineA.cli(['browser', 'login', 'send', '--browser-id', tabBound, '--to', hostPOnA.hostId, '--json'], {
+              timeoutMs: 45_000,
+            }),
+          )
+        : { code: 1, json: null };
+      const boundJson = boundSend.json ?? {};
+      const boundTargetTabOnP = boundJson.browserId ?? boundJson.targetBrowserId ?? null;
+      if (boundTargetTabOnP) openTabsP.push(boundTargetTabOnP);
+      io.assert(
+        'e2e_login_handoff_device_bound_offers_fallback',
+        boundSend.code === 0
+          && boundJson.outcome === 'refused'
+          && boundJson.offerLiveView === true
+          && boundJson.offerVaultSignIn === true,
+        `exit=${boundSend.code} code=${extractErrorCode(boundSend) ?? 'none'} outcome=${boundJson.outcome ?? 'none'} offerLiveView=${boundJson.offerLiveView} offerVaultSignIn=${boundJson.offerVaultSignIn}`,
+      );
+
+      // 6) Live view on P restoring synced scroll position + screenshot capture.
       const openLive = await machineA.cli([hostPOnA.hostId, 'browser', 'open', '--url', formUrl]);
-      liveId = extractOpenedBrowserId(openLive);
+      const liveId = extractOpenedBrowserId(openLive);
+      if (liveId) openTabsP.push(liveId);
+      let restoredScrollY = 0;
+      if (liveId) {
+        await waitUntil(
+          async () => {
+            const readRes = await machineA.cli([
+              hostPOnA.hostId,
+              'browser',
+              'read',
+              '--browser-id',
+              liveId,
+            ]);
+            return readRes.code === 0 && readSnapshotText(readRes).includes('BOTTOM_OF_PAGE') ? true : null;
+          },
+          { timeoutMs: 15_000, intervalMs: 250, label: 'IS-6 form page load on P' },
+        );
+        const scrollEv = await machineA.cli([
+          hostPOnA.hostId,
+          'browser',
+          'eval',
+          '--browser-id',
+          liveId,
+          '--script',
+          `window.scrollTo(${ps?.scrollX ?? 12}, ${ps?.scrollY ?? 420}); Math.round(window.scrollY)`,
+        ]);
+        restoredScrollY = Number(extractEvalValue(scrollEv)) || 0;
+      }
       mkdirSync(screenshotsDir, { recursive: true });
       const shotPath = path.join(screenshotsDir, 'is-6-live-view-p.png');
       const shotRes = liveId
@@ -865,11 +1103,16 @@ export function checkIS6(ctx) {
       if (dims) io.screenshots.push(path.relative(ctx.outDir, shotPath));
       io.assert(
         'live_view_on_p',
-        Boolean(liveId) && shotRes.code === 0 && dims !== null,
-        `opened=${Boolean(liveId)} openExit=${openLive.code} openCode=${extractErrorCode(openLive) ?? 'none'} shotExit=${shotRes.code} shotCode=${extractErrorCode(shotRes) ?? 'none'} pngDims=${dims ? `${dims.width}x${dims.height}` : 'none'}`,
+        Boolean(liveId) && restoredScrollY >= 400 && shotRes.code === 0 && dims !== null,
+        `opened=${Boolean(liveId)} scrollY=${restoredScrollY} shotExit=${shotRes.code} shotCode=${extractErrorCode(shotRes) ?? 'none'} pngDims=${dims ? `${dims.width}x${dims.height}` : 'none'}`,
       );
     } finally {
-      if (liveId) await machineA.cli([hostPOnA.hostId, 'browser', 'close', '--browser-id', liveId]).catch(() => {});
+      for (const id of openTabsA) {
+        await machineP.cli([hostAOnP.hostId, 'browser', 'close', '--browser-id', id]).catch(() => {});
+      }
+      for (const id of openTabsP) {
+        await machineA.cli([hostPOnA.hostId, 'browser', 'close', '--browser-id', id]).catch(() => {});
+      }
     }
   });
 }
@@ -911,30 +1154,63 @@ export function checkIS7(ctx) {
     const allOwnedByA = syncedThree.every((t) => t && t.originMachineId === machineAId);
     io.assert('origin_machine_id_preserved', allOwnedByA, `foundCount=${syncedThree.filter(Boolean).length} allOwnedByA=${allOwnedByA}`);
 
-    // While A is online: P sees A online in pairedHostList (live-view target available).
+    // While A is online: P sees A online in pairedHostList AND can reach A's localhost fixture via live view.
     const hostAOnP = await ctx.cluster.pairMachines(machineP.role, machineA.role);
-    io.assert('owner_online_reachable', Boolean(hostAOnP) && hostAOnP.online === true, `online=${hostAOnP?.online}`);
+    let onlineLocalhostVerified = !ctx.engineAvailable;
+    if (ctx.engineAvailable && hostAOnP?.online === true) {
+      let devTabOnA = null;
+      try {
+        const openDev = await machineP.cli([hostAOnP.hostId, 'browser', 'open', '--url', u127]);
+        devTabOnA = extractOpenedBrowserId(openDev);
+        if (devTabOnA) {
+          const badge = await waitUntil(
+            async () => {
+              const ev = await machineP.cli([
+                hostAOnP.hostId,
+                'browser',
+                'eval',
+                '--browser-id',
+                devTabOnA,
+                '--script',
+                "document.getElementById('local-dev-badge')?.textContent || ''",
+              ]);
+              const text = String(ev?.json?.value ?? ev?.json?.result ?? ev?.stdout ?? '');
+              return text.includes('LOCALHOST_DEV_OK') ? text : null;
+            },
+            { timeoutMs: 15_000, intervalMs: 200, label: 'IS-7 live view of A localhost fixture while A is online' },
+          ).catch(() => null);
+          onlineLocalhostVerified = Boolean(badge?.value);
+        }
+      } finally {
+        if (devTabOnA) {
+          await machineP.cli([hostAOnP.hostId, 'browser', 'close', '--browser-id', devTabOnA]).catch(() => {});
+        }
+      }
+    }
+    io.assert(
+      'owner_online_reachable',
+      Boolean(hostAOnP) && hostAOnP.online === true && onlineLocalhostVerified,
+      `online=${hostAOnP?.online} localhostLiveVerified=${onlineLocalhostVerified}`,
+    );
 
-    // Stop A -> P must observe A offline (so UI shows "Only on A" instead of opening broken local tab).
+    // Stop A -> P MUST genuinely observe `row.online === false` in pairedHostList (driving "Only on A")
+    // AND capabilities probe must return a fast, non-timed-out typed offline refusal (never SIGKILL null).
     await ctx.cluster.stopDaemon(machineA.role);
     try {
-      const { value: offlineObserved } = await waitUntil(
+      const { value: offlineRow } = await waitUntil(
         async () => {
           const list = await machineP.daemonRpc({ type: 'pairedHostList' });
           const row = (list?.hosts ?? []).find((h) => h.machineId === machineAId);
-          // Also probe capabilities on A to confirm unreachable while A is stopped.
-          const capsProbe = await machineP.cli([hostAOnP.hostId, 'capabilities'], { timeoutMs: 10_000 });
-          if (row && (row.online === false || capsProbe.code !== 0)) {
-            return { online: row.online, probeCode: capsProbe.code };
-          }
-          return null;
+          return row && row.online === false ? row : null;
         },
-        { timeoutMs: 20_000, intervalMs: 200, label: 'IS-7 A offline observation on P' },
+        { timeoutMs: 30_000, intervalMs: 250, label: 'IS-7 pairedHostList observes A online===false on P' },
       );
+      const capsProbe = await machineP.cli([hostAOnP.hostId, 'capabilities'], { timeoutMs: 15_000 });
+      const probeCode = extractErrorCode(capsProbe);
       io.assert(
         'owner_offline_only_on_a',
-        Boolean(offlineObserved),
-        `ownerOnline=${offlineObserved?.online} probeExit=${offlineObserved?.probeCode}`,
+        offlineRow.online === false && !capsProbe.timedOut && capsProbe.code !== 0 && Boolean(probeCode),
+        `ownerOnline=${offlineRow.online} probeTimedOut=${capsProbe.timedOut} probeExit=${capsProbe.code} probeCode=${probeCode ?? 'none'}`,
       );
     } finally {
       await ctx.cluster.startDaemon(machineA.role);
@@ -1398,11 +1674,90 @@ export function checkIS11(ctx) {
       signatureB64: dummySig,
       action: 'reveal',
     });
+    // 7. Double decision on the already-decided approval with a fresh nonce -> APPROVAL_ALREADY_DECIDED.
+    const aDeviceId = (await machineA.ownerRpc('status', {}))?.result?.device_id ?? 'a-device';
+    const doubleDecideRes = await postEnvelope(offer.approvalId, {
+      targetDeviceId: offer.targetDeviceId,
+      approvalId: offer.approvalId,
+      requestDigestB64: offer.requestDigestB64,
+      nonceB64: randomBytes(32).toString('base64'),
+      decision: 'approve',
+      expiresAt: futureExp,
+      signerDeviceId: aDeviceId,
+      signatureB64: dummySig,
+    });
+    // 8. Altered request digest against a live pending approval -> APPROVAL_DIGEST_MISMATCH.
+    const mismatchLeasePromise = machineP.agentRpc(
+      'request_lease',
+      {
+        item: itemId,
+        reason: 'IS-11 altered digest probe',
+        purpose: {
+          kind: 'exec',
+          program_path: resolvedProgram,
+          interpreter: false,
+          argv_template: [{ Literal: 'BVE_IS11_ENV' }],
+          env_name: 'BVE_IS11_ENV',
+        },
+      },
+      { timeoutMs: 20_000 },
+    ).catch(() => null);
+    let digestMismatchRes = { status: 0, code: null };
+    let digestMismatchErr = null;
+    try {
+      const { value: secondOffer } = await waitUntil(
+        async () => {
+          const pendingRes = await fetch(`${gwP.origin}/api/v1/vault/approvals/pending`, {
+            headers: { authorization: `Bearer ${gwP.token}` },
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!pendingRes.ok) return null;
+          const body = await pendingRes.json().catch(() => ({}));
+          const offers = Array.isArray(body) ? body : (Array.isArray(body?.approvals) ? body.approvals : (Array.isArray(body?.offers) ? body.offers : []));
+          return (
+            offers.find(
+              (o) =>
+                o?.kind === 'vault'
+                && o?.approvalId !== offer.approvalId
+                && o?.reason === 'IS-11 altered digest probe',
+            ) ?? null
+          );
+        },
+        { timeoutMs: 10_000, intervalMs: 150, label: 'IS-11 second offer for altered-digest probe' },
+      );
+      digestMismatchRes = await postEnvelope(secondOffer.approvalId, {
+        targetDeviceId: secondOffer.targetDeviceId,
+        approvalId: secondOffer.approvalId,
+        requestDigestB64: randomBytes(32).toString('base64'),
+        nonceB64: secondOffer.nonceB64,
+        decision: 'approve',
+        expiresAt: secondOffer.expiresAt,
+        signerDeviceId: aDeviceId,
+        signatureB64: dummySig,
+      });
+      // Cleanly reject the second pending approval on P (no presence required) so it unblocks immediately.
+      await machineP
+        .ownerRpc('approvals.decide', { approval_id: secondOffer.approvalId, approve: false }, { timeoutMs: 10_000 })
+        .catch(() => {});
+      await mismatchLeasePromise;
+    } catch (err) {
+      digestMismatchErr = err instanceof Error ? err.message : String(err);
+    }
 
     io.assert(
       'refuse_replayed_nonce',
       replayRes.code === 'APPROVAL_NONCE_REPLAYED',
       `http=${replayRes.status} code=${replayRes.code}`,
+    );
+    io.assert(
+      'refuse_double_decision',
+      doubleDecideRes.code === 'APPROVAL_ALREADY_DECIDED',
+      `http=${doubleDecideRes.status} code=${doubleDecideRes.code}`,
+    );
+    io.assert(
+      'refuse_altered_digest',
+      digestMismatchRes.code === 'APPROVAL_DIGEST_MISMATCH',
+      `http=${digestMismatchRes.status} code=${digestMismatchRes.code}${digestMismatchErr ? ` err=${digestMismatchErr}` : ''}`,
     );
     io.assert(
       'refuse_wrong_target',
@@ -1445,6 +1800,7 @@ export function checkIS12(ctx) {
     const machineC = await ctx.ensureThirdMachineC();
     const statusC = await machineC.ownerRpc('status', {});
     const cVaultDeviceId = statusC?.result?.device_id;
+    ctx.removedMachineCDeviceId = cVaultDeviceId ?? null;
     io.assert('machine_c_enrolled', Boolean(cVaultDeviceId), `cDeviceHash=${cVaultDeviceId ? shortHash(cVaultDeviceId) : 'none'}`);
     if (!cVaultDeviceId) return;
 
@@ -1551,9 +1907,12 @@ export function checkIS13(ctx) {
 
     await machineA.cli(['browser', 'sync', 'now', '--json']);
     let lastPShow = null;
+    let lastSyncA = null;
+    let lastSyncP = null;
     const syncedPolicy = await waitUntil(
       async () => {
-        await machineP.cli(['browser', 'sync', 'now', '--json']);
+        lastSyncA = await machineA.cli(['browser', 'sync', 'now', '--json']);
+        lastSyncP = await machineP.cli(['browser', 'sync', 'now', '--json']);
         const show = await machineP.ownerRpc('policy.show', {});
         lastPShow = show;
         const toml = extractPolicyToml(show);
@@ -1562,14 +1921,14 @@ export function checkIS13(ctx) {
         }
         return null;
       },
-      { timeoutMs: 15_000, intervalMs: 250, label: 'IS-13 initial policy sync to P (post key rotation)' },
+      { timeoutMs: 20_000, intervalMs: 300, label: 'IS-13 initial policy sync to P (post key rotation)' },
     ).catch(() => null);
     const pShow = syncedPolicy?.value?.show ?? lastPShow;
     const pToml = syncedPolicy?.value?.toml ?? extractPolicyToml(pShow);
     io.assert(
       'policy_synced_to_p',
       pShow?.type === 'vaultOwnerV1Ok' && pToml.includes('purpose = "http"'),
-      `showType=${pShow?.type} hasSyncedRule=${pToml.includes('purpose = "http"')}`,
+      `showType=${pShow?.type} hasSyncedRule=${pToml.includes('purpose = "http"')} syncA=${lastSyncA?.code ?? 'none'} syncP=${lastSyncP?.code ?? 'none'}`,
     );
 
     // 13b. Concurrent edits while offline: A keeps loose allow/1h/max_uses=20; P edits stricter deny/5m/max_uses=2.
@@ -1610,8 +1969,13 @@ export function checkIS13(ctx) {
       `bothConvergedToDeny=${Boolean(mergedStatus)}`,
     );
 
-    // 13c. Policy signed by a removed/unknown device is refused with POLICY_UNTRUSTED_SIGNER!
+    // 13c. Schema-valid `SealedVaultPolicyRecord` signed by removed machine C MUST reach
+    // `apply_sealed_policy` and be refused strictly with HTTP 403 `POLICY_UNTRUSTED_SIGNER`
+    // (never HTTP 400 `INVALID_REQUEST`), and P's `policySync.lastRefusal` must record it!
     const gwP = await mintLocalMachineBearer(machineP);
+    const statusP = await machineP.ownerRpc('status', {});
+    const pVaultDeviceId = statusP?.result?.device_id ?? 'p-device';
+    const removedSignerId = ctx.removedMachineCDeviceId ?? randomUUID();
     const rogueRes = await fetch(`${gwP.origin}/api/v1/vault/policy`, {
       method: 'POST',
       headers: {
@@ -1619,21 +1983,23 @@ export function checkIS13(ctx) {
         authorization: `Bearer ${gwP.token}`,
       },
       body: JSON.stringify({
-        version: 1,
-        signerDeviceId: 'removed-device-c-rogue',
-        revision: 999,
-        updatedAt: Math.floor(Date.now() / 1000),
-        sealedB64: Buffer.from('forged').toString('base64'),
+        recipientDeviceIds: [pVaultDeviceId],
+        signerDeviceId: removedSignerId,
+        payloadB64: Buffer.from('forged-sealed-policy-ciphertext').toString('base64'),
         signatureB64: Buffer.alloc(64, 9).toString('base64'),
       }),
       signal: AbortSignal.timeout(10_000),
     });
     const rogueJson = await rogueRes.json().catch(() => ({}));
     const rogueCode = rogueJson?.code ?? rogueJson?.error?.code ?? null;
+    const syncStatusP = await machineP.ownerRpc('sync.status', {});
+    const lastRefusalCode = syncStatusP?.result?.policySync?.lastRefusal?.code ?? null;
     io.assert(
       'removed_device_policy_refused',
-      !rogueRes.ok && ['POLICY_UNTRUSTED_SIGNER', 'POLICY_BAD_SIGNATURE', 'INVALID_REQUEST'].includes(rogueCode),
-      `http=${rogueRes.status} code=${rogueCode}`,
+      rogueRes.status === 403
+        && rogueCode === 'POLICY_UNTRUSTED_SIGNER'
+        && lastRefusalCode === 'POLICY_UNTRUSTED_SIGNER',
+      `http=${rogueRes.status} code=${rogueCode} lastRefusal=${lastRefusalCode}`,
     );
   });
 }
@@ -1652,73 +2018,89 @@ export function checkIS14(ctx) {
 
     // Probe every extracted command against the real `ferryx-cli` binary in a completely empty
     // isolated env (fresh HOME, DATA_DIR, RUNTIME_DIR, VAULT_HOME) so probes never block on a
-    // live daemon's browser agent socket or modify real configs.
+    // live daemon's browser agent socket or modify real configs. Point `KEYFERRYX_SOCKET` at an
+    // uncreated directory so `vault need` / `vault request` validate full clap flags and fail fast
+    // with BrokerUnavailable even if an earlier non-vault probe auto-spawned a daemon in `is14-probe`.
     const probeDataDir = path.join(cluster.runDir, 'is14-probe-data');
     const probeVaultHome = path.join(cluster.runDir, 'is14-probe-vault');
+    const probeRuntimeDir = path.join(cluster.runtimeBaseDir, 'is14-probe');
     const probeEnv = {
       ...machineA.env,
       HOME: path.join(cluster.runDir, 'is14-probe-home'),
       FERRYX_DATA_DIR: probeDataDir,
       FERRYX_VAULT_HOME: probeVaultHome,
-      FERRYX_RUNTIME_DIR: path.join(cluster.runtimeBaseDir, 'is14-probe'),
-      KEYFERRYX_SOCKET: path.join(cluster.runtimeBaseDir, 'is14-probe', 'vault-agent.sock'),
+      FERRYX_RUNTIME_DIR: probeRuntimeDir,
+      KEYFERRYX_SOCKET: path.join(cluster.runtimeBaseDir, 'is14-no-broker', 'vault-agent.sock'),
     };
     mkdirSync(probeEnv.HOME, { recursive: true, mode: 0o700 });
     mkdirSync(probeDataDir, { recursive: true, mode: 0o700 });
     mkdirSync(probeVaultHome, { recursive: true, mode: 0o700 });
-    mkdirSync(probeEnv.FERRYX_RUNTIME_DIR, { recursive: true, mode: 0o700 });
+    mkdirSync(probeRuntimeDir, { recursive: true, mode: 0o700 });
 
     const unknownFailures = [];
     let probedCount = 0;
-    for (const item of extracted) {
-      const probes = expandSkillCommandToProbes(item.tokens);
-      for (const argv of probes) {
-        // Never hang on long-lived stdio servers, REPLs, blocking waits, approval-card prompts,
-        // or side-effectful onboarding/send/install verbs: validate their exact command/group
-        // dispatch via `--help`, `api describe`, or non-mutating status/list siblings.
-        let safeArgv = argv;
-        const joined = argv.join(' ');
-        if (argv[0] === 'up') {
-          safeArgv = ['api', 'describe', 'up'];
-        } else if (argv[0] === 'cloud' && argv[1] === 'run') {
-          safeArgv = ['cloud', '--help'];
-        } else if (argv[0] === 'ssh' || argv[0] === 'ssh-config' || argv[0] === 'ssh-proxy') {
-          safeArgv = ['api', 'describe', argv[0]];
-        } else if (argv[0] === 'mail' && argv[1] === 'send') {
-          safeArgv = ['api', 'describe', 'mail'];
-        } else if (argv[0] === 'agents' && argv[1] === 'wait') {
-          safeArgv = ['api', 'describe', 'agents'];
-        } else if (argv[0] === 'vault' && (argv[1] === 'request' || argv[1] === 'need')) {
-          safeArgv = ['vault', argv[1], '--help'];
-        } else if (argv[0] === 'vault' && argv[1] === 'mcp' && argv.length === 2) {
-          safeArgv = ['vault', 'mcp', '--help'];
-        } else if (argv[0] === 'vault' && argv[1] === 'mcp' && ['install', 'uninstall'].includes(argv[2])) {
-          safeArgv = ['vault', 'mcp', 'list', '--json'];
-        } else if (argv[0] === 'mcp' && ['register', 'unregister'].includes(argv[1])) {
-          safeArgv = ['mcp', 'status', '--json'];
-        } else if (argv[0] === 'browser' && argv[1] === 'mcp' && ['register', 'unregister'].includes(argv[2])) {
-          safeArgv = ['browser', 'mcp', 'status'];
-        } else if (argv[0] === 'browser' && argv[1] === 'controllers' && ['pair', 'grant'].includes(argv[2])) {
-          safeArgv = ['browser', 'controllers', 'list'];
-        } else if (
-          /\b(?:mcp|pipe|repl)\b/.test(joined) && !/\b(?:status|register|unregister|list|install|uninstall)\b/.test(joined)
-        ) {
-          safeArgv = ['api', 'describe', 'browser'];
-        }
+    try {
+      for (const item of extracted) {
+        const probes = expandSkillCommandToProbes(item.tokens);
+        for (const argv of probes) {
+          // Never hang on long-lived stdio servers, REPLs, blocking waits, approval-card prompts,
+          // or side-effectful onboarding/send/install verbs: validate their exact command/group
+          // dispatch via `--help`, `api describe`, or non-mutating status/list siblings.
+          let safeArgv = argv;
+          const joined = argv.join(' ');
+          if (argv[0] === 'up') {
+            safeArgv = ['api', 'describe', 'up'];
+          } else if (argv[0] === 'cloud' && argv[1] === 'run') {
+            safeArgv = ['cloud', '--help'];
+          } else if (argv[0] === 'ssh' || argv[0] === 'ssh-config' || argv[0] === 'ssh-proxy') {
+            safeArgv = ['api', 'describe', argv[0]];
+          } else if (argv[0] === 'mail' && argv[1] === 'send') {
+            safeArgv = ['api', 'describe', 'mail'];
+          } else if (argv[0] === 'agents' && argv[1] === 'wait') {
+            safeArgv = ['api', 'describe', 'agents'];
+          } else if (argv[0] === 'vault' && argv[1] === 'mcp' && argv.length === 2) {
+            safeArgv = ['vault', 'mcp', '--help'];
+          } else if (argv[0] === 'vault' && argv[1] === 'mcp' && ['install', 'uninstall'].includes(argv[2])) {
+            safeArgv = ['vault', 'mcp', 'list', '--json'];
+          } else if (argv[0] === 'mcp' && ['register', 'unregister'].includes(argv[1])) {
+            safeArgv = ['mcp', 'status', '--json'];
+          } else if (argv[0] === 'browser' && argv[1] === 'mcp' && ['register', 'unregister'].includes(argv[2])) {
+            safeArgv = ['browser', 'mcp', 'status'];
+          } else if (argv[0] === 'browser' && argv[1] === 'controllers' && ['pair', 'grant'].includes(argv[2])) {
+            safeArgv = ['browser', 'controllers', 'list'];
+          } else if (
+            /\b(?:mcp|pipe|repl)\b/.test(joined) && !/\b(?:status|register|unregister|list|install|uninstall)\b/.test(joined)
+          ) {
+            safeArgv = ['api', 'describe', 'browser'];
+          }
 
-        probedCount += 1;
-        // Read-only `mail` verbs contact the local daemon; route them to already-running daemon A
-        // so probing never triggers a cold macOS launchd auto-spawn inside empty `probeEnv`.
-        const envForProbe =
-          safeArgv[0] === 'mail' && safeArgv[1] !== 'send' ? machineA.env : probeEnv;
-        const result = await runCli(cluster.binaries.cli, safeArgv, {
-          env: envForProbe,
-          cwd: envForProbe.HOME,
-          timeoutMs: 10_000,
-        });
-        if (result.timedOut || isUnknownCommandOutput(result)) {
-          unknownFailures.push({ line: item.line, argv: safeArgv.join(' '), timedOut: result.timedOut });
+          probedCount += 1;
+          // Read-only `mail` verbs contact the local daemon; route them to already-running daemon A
+          // so probing never triggers a cold macOS launchd auto-spawn inside empty `probeEnv`.
+          const envForProbe =
+            safeArgv[0] === 'mail' && safeArgv[1] !== 'send' ? machineA.env : probeEnv;
+          const result = await runCli(cluster.binaries.cli, safeArgv, {
+            env: envForProbe,
+            cwd: envForProbe.HOME,
+            timeoutMs: 10_000,
+          });
+          if (result.timedOut || isUnknownCommandOutput(result)) {
+            const snippet = `${result.stderr ?? ''} ${result.stdout ?? ''}`.replace(/\s+/g, ' ').trim().slice(0, 140);
+            unknownFailures.push({
+              line: item.line,
+              argv: safeArgv.join(' '),
+              timedOut: result.timedOut,
+              code: result.code,
+              snippet,
+            });
+          }
         }
+      }
+    } finally {
+      // Stop any stray daemon that a CLI probe may have auto-spawned inside `is14-probe`.
+      const straySock = path.join(probeRuntimeDir, 'daemon.sock');
+      if (existsSync(straySock)) {
+        await unixJsonRpc(straySock, { type: 'shutdown' }, { timeoutMs: 3_000 }).catch(() => {});
       }
     }
     io.metrics.skillTemplates = extracted.length;
@@ -1726,7 +2108,7 @@ export function checkIS14(ctx) {
     io.assert(
       'zero_unknown_skill_commands',
       probedCount > 0 && unknownFailures.length === 0,
-      `probed=${probedCount} unknownCount=${unknownFailures.length}${unknownFailures.length > 0 ? ` samples=${unknownFailures.slice(0, 6).map((f) => `L${f.line}:${f.argv}${f.timedOut ? '(timeout)' : ''}`).join('|')}` : ''}`,
+      `probed=${probedCount} unknownCount=${unknownFailures.length}${unknownFailures.length > 0 ? ` samples=${unknownFailures.slice(0, 6).map((f) => `L${f.line}[exit=${f.code}${f.timedOut ? ',timeout' : ''}:${f.snippet}]:${f.argv}`).join('|')}` : ''}`,
     );
 
     // Verify `ferryx-cli browser mcp` JSON-RPC `initialize`, `tools/list`, and `browser_list { host: "all" }`.

@@ -492,10 +492,13 @@ impl ProfileOwnerLock {
         }
         #[cfg(windows)]
         {
+            // Keep the truncated empty lock file in place on Windows instead of calling
+            // `remove_file` after drop: Rust opens files with `FILE_SHARE_DELETE`, so unlinking
+            // after releasing the lock can mark a racing acquirer's active file delete-pending
+            // (`ERROR_ACCESS_DENIED`). `inspect_profile_lock` and `read_record_from_file` treat
+            // an empty file as unlocked (`Ok(None)`).
             unlock_file(&file);
             drop(file);
-            // Best-effort cleanup on Windows after closing our handle.
-            let _ = fs::remove_file(&self.lock_path);
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -601,6 +604,13 @@ fn unlock_file(file: &File) {
     }
 }
 
+/// Byte offset locked on Windows outside the JSON lock record payload at offset 0.
+/// Because Windows byte-range locks are mandatory for reads, locking byte 0 blocks every
+/// concurrent `fs::read_to_string(lock_path)` (`ERROR_LOCK_VIOLATION`) and prevents callers
+/// from learning whether the daemon holds the profile for handover.
+#[cfg(windows)]
+const WINDOWS_LOCK_BYTE_OFFSET: u32 = 0x7FFF_FFFF;
+
 #[cfg(windows)]
 fn open_and_lock_exclusive(lock_path: &Path) -> Result<File, ProfileLockError> {
     use std::os::windows::io::AsRawHandle;
@@ -620,8 +630,11 @@ fn open_and_lock_exclusive(lock_path: &Path) -> Result<File, ProfileLockError> {
             ProfileLockError::Io(format!("failed to open {}: {error}", lock_path.display()))
         })?;
     let handle = file.as_raw_handle() as HANDLE;
-    // SAFETY: zero-initialized `OVERLAPPED` locks byte offset 0 with null event handle.
+    // SAFETY: zero-initialized `OVERLAPPED` locks sentinel byte `WINDOWS_LOCK_BYTE_OFFSET`
+    // (leaving the JSON record at offset 0 readable by `inspect_profile_lock` and contending
+    // acquirers for daemon-to-desktop handover).
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = WINDOWS_LOCK_BYTE_OFFSET;
     // SAFETY: `handle` is open and valid for the duration of `LockFileEx`.
     let ok = unsafe {
         LockFileEx(
@@ -650,8 +663,9 @@ fn unlock_file(file: &File) {
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
     let handle = file.as_raw_handle() as HANDLE;
-    // SAFETY: zero-initialized `OVERLAPPED` matches byte offset 0 locked above.
+    // SAFETY: zero-initialized `OVERLAPPED` matches sentinel byte `WINDOWS_LOCK_BYTE_OFFSET`.
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = WINDOWS_LOCK_BYTE_OFFSET;
     // SAFETY: `handle` is still valid before `file` drops.
     unsafe {
         UnlockFileEx(handle, 0, 1, 0, &mut overlapped);

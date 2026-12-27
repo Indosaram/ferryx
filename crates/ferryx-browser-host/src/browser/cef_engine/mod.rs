@@ -1019,24 +1019,53 @@ const DEBUG_PORT_SWITCH: &str = "--remote-debugging-port=";
 /// default profile's engine).
 static FIXED_DEBUG_PORT_HOLDER: Mutex<Option<EngineProcess>> = Mutex::new(None);
 
+/// Splits a debug [`DEBUG_ENGINE_ARGS_ENV`] string into shell-like tokens while honoring single
+/// and double quotes (so switches carrying spaces such as
+/// `--host-resolver-rules="MAP *.example.test 127.0.0.1"` stay intact as one Chromium argument).
+fn split_debug_arg_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// The Chromium switches in a [`DEBUG_ENGINE_ARGS_ENV`] value: its whitespace-separated
-/// tokens that start with `--`; anything else is dropped. A fixed DevTools port is passed on
-/// only when `fixed_port_free` (no running engine holds it); otherwise the engine gets port 0,
-/// a free port Chromium picks and writes to `DevToolsActivePort` in the engine's profile dir.
-/// The flag is whether the switches name the fixed port.
+/// (or shell-quoted) tokens that start with `--`; anything else is dropped. A fixed DevTools port
+/// is passed on only when `fixed_port_free` (no running engine holds it); otherwise the engine
+/// gets port 0, a free port Chromium picks and writes to `DevToolsActivePort` in the engine's
+/// profile dir. The flag is whether the switches name the fixed port.
 fn debug_engine_args(value: Option<&str>, fixed_port_free: bool) -> (Vec<String>, bool) {
     let mut takes_fixed_port = false;
-    let args = value
-        .unwrap_or_default()
-        .split_whitespace()
+    let args = split_debug_arg_tokens(value.unwrap_or_default())
+        .into_iter()
         .filter(|token| token.starts_with("--"))
         .map(|token| match token.strip_prefix(DEBUG_PORT_SWITCH) {
             Some(port) if port != "0" && !fixed_port_free => format!("{DEBUG_PORT_SWITCH}0"),
             Some(port) => {
                 takes_fixed_port |= port != "0";
-                token.to_owned()
+                token
             }
-            None => token.to_owned(),
+            None => token,
         })
         .collect();
     (args, takes_fixed_port)

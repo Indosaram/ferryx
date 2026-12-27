@@ -55,7 +55,7 @@ pub use ferryx_vault::account_mailbox_state::{
     REMOVE_MACHINE_CONFIRM_TEXT,
 };
 
-use crate::browser::sync::crypto::{open_record, SyncKey};
+use crate::browser::sync::crypto::{open_record, seal_record, SyncKey};
 use crate::browser::sync::engine;
 use crate::browser::sync::keys;
 use crate::browser::sync::model::{SharedBrowserState, SharedSyncBatch, KEYS};
@@ -75,7 +75,7 @@ use ferryx_vault::device_sync::{
     DeviceSyncError, SyncItemRecord, VaultDeviceIntroV1,
 };
 use ferryx_vault::owner_ipc::{self, BrokerAuditSink};
-use ferryx_vault::policy_sync::{self, PolicySyncStatus};
+use ferryx_vault::policy_sync;
 use ferryx_vault::store_lock::{self, VaultStoreLockGuard};
 
 /// Envelope schema version.
@@ -1471,6 +1471,154 @@ impl VaultAccountMailbox {
         })
     }
 
+    /// Pulls and applies all peer vault device introductions (including revocations) from `server`
+    /// under `key`, failing closed on server or vault errors. Also honors locally recorded pending
+    /// removals and rekeys the local vault store if any new revocations took effect.
+    pub fn pull_and_apply_revocations(
+        &self,
+        server: &dyn SyncServer,
+        key: &SyncKey,
+    ) -> Result<(), SyncError> {
+        let intros = pull_device_intros_from_server(server, key)?;
+        let mut peers_seen = BTreeSet::new();
+        let mut any_revoked = false;
+        self.store_access
+            .with_vault_locked(&mut |home, store, identity, sink, lock| {
+                let before_revoked: BTreeSet<String> = store
+                    .list_devices()
+                    .map_err(|error| SyncError::Vault(error.to_string()))?
+                    .into_iter()
+                    .filter(|d| d.revoked_at.is_some())
+                    .map(|d| d.device_id.to_string())
+                    .collect();
+
+                let _ = apply_device_intros_fixed_point(
+                    store,
+                    sink,
+                    home,
+                    identity,
+                    &intros,
+                    &mut peers_seen,
+                    lock,
+                )?;
+
+                let mut locally_removed_ids: BTreeSet<String> = BTreeSet::new();
+                if let Some(pending) = load_removal_state(home) {
+                    if pending.step != RemovalRotationStep::Done {
+                        locally_removed_ids.insert(pending.target_device_id);
+                    }
+                }
+                for removed_id in ferryx_vault::auto_sync::removed_device_ids_in_links(home) {
+                    locally_removed_ids.insert(removed_id);
+                }
+                let own_id = identity.device_id().to_string();
+                for target_id in &locally_removed_ids {
+                    if target_id == &own_id {
+                        continue;
+                    }
+                    match revoke_device_only_with_lock(
+                        store,
+                        sink,
+                        home,
+                        identity,
+                        target_id,
+                        "pre_seal_revocation_fence",
+                        lock,
+                    ) {
+                        Ok(_) | Err(DeviceSyncError::DeviceNotApproved) => {}
+                        Err(error) => return Err(SyncError::Vault(error.code().to_owned())),
+                    }
+                }
+
+                let after_revoked: BTreeSet<String> = store
+                    .list_devices()
+                    .map_err(|error| SyncError::Vault(error.to_string()))?
+                    .into_iter()
+                    .filter(|d| d.revoked_at.is_some())
+                    .map(|d| d.device_id.to_string())
+                    .collect();
+                if after_revoked != before_revoked {
+                    any_revoked = true;
+                }
+                Ok(())
+            })?;
+
+        if any_revoked {
+            self.store_access
+                .with_vault_locked(&mut |_home, store, identity, _sink, lock| {
+                    let _ = rekey_store_to_active_devices_with_lock(store, identity, lock)
+                        .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
+                    let _ = clear_all_recorded_recipients(store);
+                    Ok(())
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Uploads this device's signed `VaultMailboxEnvelope::Device` introduction (including all
+    /// known revocations) under `key` so any peer adopting `key` immediately observes revocations
+    /// even before a full `ReuploadAll` cycle completes.
+    pub fn upload_own_device_intro(
+        &self,
+        server: &dyn SyncServer,
+        key: &SyncKey,
+    ) -> Result<(), SyncError> {
+        let mut record_id = String::new();
+        let mut device_bytes = Vec::new();
+        self.store_access
+            .with_vault_locked(&mut |_home, store, identity, _sink, _lock| {
+                let own_id = identity.device_id().to_string();
+                let intro = build_device_introduction_for_peer(store, identity, true)
+                    .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
+                record_id = vault_device_record_id(key, &own_id);
+                let device_env = VaultMailboxEnvelope::Device {
+                    version: VAULT_MAILBOX_ENVELOPE_VERSION,
+                    intro,
+                };
+                device_bytes = serde_json::to_vec(&device_env).map_err(SyncError::local)?;
+                Ok(())
+            })?;
+
+        let mut expected_version = match server.record(VAULT_COLLECTION, &record_id)? {
+            Some(existing) => existing.version,
+            None => 0,
+        };
+        for attempt in 0..3 {
+            let next_version = expected_version + 1;
+            let ciphertext = seal_record(
+                key,
+                VAULT_COLLECTION,
+                &record_id,
+                next_version,
+                &device_bytes,
+            );
+            let batch = SyncWriteBatch {
+                records: vec![SyncWrite {
+                    collection: VAULT_COLLECTION.to_string(),
+                    id: record_id.clone(),
+                    expected_version,
+                    ciphertext: BASE64.encode(ciphertext),
+                }],
+            };
+            match server.write(&key.key_id(), &batch) {
+                Ok(_) => return Ok(()),
+                Err(WriteFailure::Conflict(conflicts)) if attempt < 2 => {
+                    if let Some((_, _, ver)) = conflicts
+                        .into_iter()
+                        .find(|(c, id, _)| c == VAULT_COLLECTION && id == &record_id)
+                    {
+                        expected_version = ver;
+                    } else {
+                        return Err(SyncError::Conflict);
+                    }
+                }
+                Err(WriteFailure::Conflict(_)) => return Err(SyncError::Conflict),
+                Err(WriteFailure::Other(err)) => return Err(err),
+            }
+        }
+        Err(SyncError::Conflict)
+    }
+
     /// Pre-seal revocation fence: pulls and applies all known revocations (from the account
     /// mailbox under `pull_key` when reachable, from `known_intros`, and from any locally recorded
     /// removal/link state) BEFORE sealing `key_to_seal` strictly to active, unrevoked vault
@@ -1487,11 +1635,10 @@ impl VaultAccountMailbox {
     ) -> Result<Vec<SealedSyncKey>, SyncError> {
         let mut all_intros = known_intros.to_vec();
         if let (Some(server), Some(pull_key)) = (server, pull_key) {
-            // Best-effort full scan of vault device introductions under the current key before
-            // sealing the replacement key so any revocation written by another peer is applied.
-            if let Ok(pulled_intros) = pull_device_intros_from_server(server, pull_key) {
-                all_intros.extend(pulled_intros);
-            }
+            // Fail-closed scan of vault device introductions under the current key before
+            // sealing so any revocation written by another peer is always applied first.
+            let pulled_intros = pull_device_intros_from_server(server, pull_key)?;
+            all_intros.extend(pulled_intros);
         }
 
         let mut sealed_copies: Vec<SealedSyncKey> = Vec::new();
@@ -1871,43 +2018,20 @@ impl VaultAccountMailbox {
                             .filter(|k| meta.key_id.as_deref() == Some(k.key_id().as_str()));
 
                         // Pre-seal revocation fence: pull any peer revocations under the old key
-                        // BEFORE rotating, so any device another peer revoked is also revoked here.
+                        // BEFORE rotating, failing closed on error so any device another peer
+                        // revoked is always revoked here before `put_key` wipes server records.
                         if let Some(ref old_key) = old_key {
-                            if let Ok(intros) =
-                                pull_device_intros_from_server(ctx.server.as_ref(), old_key)
+                            if let Err(err) =
+                                self.pull_and_apply_revocations(ctx.server.as_ref(), old_key)
                             {
-                                let mut peers_seen = BTreeSet::new();
-                                let mut extra_revoked = false;
-                                self.store_access.with_vault_locked(
-                                    &mut |vault_home, store, identity, sink, lock| {
-                                        if apply_device_intros_fixed_point(
-                                            store,
-                                            sink,
-                                            vault_home,
-                                            identity,
-                                            &intros,
-                                            &mut peers_seen,
-                                            lock,
-                                        )? {
-                                            extra_revoked = true;
-                                        }
-                                        Ok(())
-                                    },
-                                )?;
-                                if extra_revoked {
-                                    self.store_access.with_vault_locked(
-                                        &mut |_vault_home, store, identity, _sink, lock| {
-                                            let _ = rekey_store_to_active_devices_with_lock(
-                                                store, identity, lock,
-                                            )
-                                            .map_err(|error| {
-                                                SyncError::Vault(error.code().to_owned())
-                                            })?;
-                                            let _ = clear_all_recorded_recipients(store);
-                                            Ok(())
-                                        },
-                                    )?;
+                                if err.is_transient() {
+                                    state.rotation_pending = true;
+                                    state.last_error = Some(err.to_string());
+                                    state.updated_at_ms = now_ms_u64();
+                                    save_removal_state(&home, &state).map_err(SyncError::local)?;
+                                    return Ok(outcome_from_state(&state, None));
                                 }
+                                return Err(err);
                             }
                         }
 
@@ -1970,6 +2094,23 @@ impl VaultAccountMailbox {
                         }
                         fresh
                     };
+
+                    // Publish our signed device introduction (carrying the target revocation) under
+                    // `new_key` BEFORE uploading sealed `keys/{peer}` copies, so any peer adopting
+                    // `new_key` in the window before `ReuploadAll` immediately sees the revocation
+                    // and can never seal `new_key` to the removed device.
+                    if let Err(err) = self.upload_own_device_intro(ctx.server.as_ref(), &new_key) {
+                        if err.is_transient() {
+                            state.new_key_id = Some(new_key.key_id());
+                            state.recovery_secret_changed = true;
+                            state.rotation_pending = true;
+                            state.last_error = Some(err.to_string());
+                            state.updated_at_ms = now_ms_u64();
+                            save_removal_state(&home, &state).map_err(SyncError::local)?;
+                            return Ok(outcome_from_state(&state, None));
+                        }
+                        return Err(err);
+                    }
 
                     // Seal the new sync key ONLY to active, unrevoked vault devices after applying
                     // all known revocations, and upload the sealed copies to `keys`.
@@ -2446,6 +2587,41 @@ impl SharedSyncBackend for VaultAwareSharedBackend {
 
     fn clear_collection_mirror(&self, collection: &str) -> Result<usize, SyncError> {
         self.inner.clear_collection_mirror(collection)
+    }
+
+    fn pull_and_apply_revocations(
+        &self,
+        server: &dyn SyncServer,
+        key: &SyncKey,
+    ) -> Result<(), SyncError> {
+        if !self.mailbox.is_vault_ready() {
+            return Ok(());
+        }
+        self.mailbox.pull_and_apply_revocations(server, key)
+    }
+
+    fn seal_sync_key_fenced(
+        &self,
+        account_id: &str,
+        key: &SyncKey,
+        server: &dyn SyncServer,
+    ) -> Result<Option<Vec<SealedSyncKey>>, SyncError> {
+        if !self.mailbox.is_vault_ready() {
+            return Ok(None);
+        }
+        // Always pull and apply peer revocations under `key` before sealing — even when
+        // `vault.accountSync` is disabled on this machine — so a peer can never seal a sync key
+        // to a device another machine revoked.
+        self.mailbox
+            .seal_sync_key_with_revocation_fence(account_id, key, Some(server), Some(key), &[])
+            .map(Some)
+    }
+
+    fn upload_device_intro(&self, server: &dyn SyncServer, key: &SyncKey) -> Result<(), SyncError> {
+        if !self.mailbox.is_vault_ready() {
+            return Ok(());
+        }
+        self.mailbox.upload_own_device_intro(server, key)
     }
 
     fn record_unseen_collection_for_replay(

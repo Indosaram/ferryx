@@ -1331,92 +1331,93 @@ impl LoginHandoffService {
 
         // 1. Resolve target paired host + enrolled target vault device BEFORE prompting user.
         let custom_transport = self.custom_transport.read().clone();
-        let (target_label, resolved_host_id, target_device) = if let Some(transport) =
-            custom_transport.as_ref()
-        {
-            let (label, device) = transport.resolve_target_device(target_host).await?;
-            (label, target_host.to_owned(), device)
-        } else {
-            let service =
-                self.paired_hosts.read().clone().ok_or_else(|| {
+        let (target_label, resolved_host_id, target_device) =
+            if let Some(transport) = custom_transport.as_ref() {
+                let (label, device) = transport.resolve_target_device(target_host).await?;
+                (label, target_host.to_owned(), device)
+            } else {
+                let service = self.paired_hosts.read().clone().ok_or_else(|| {
                     LoginHandoffError::Transport("paired hosts unavailable".into())
                 })?;
-            let known = service
-                .list()
-                .await
-                .map_err(|e| LoginHandoffError::Transport(e.code))?;
-            let host = ferryx_paired_host_runtime::host_ref::resolve_host(&known, target_host)
-                .map_err(|miss| LoginHandoffError::NotFound(miss.message))?;
-            if host.grant_scope != GrantScope::Machine {
-                return Err(LoginHandoffError::ForbiddenTransport);
-            }
-            if !host.online || host.unavailable_reason.is_some() {
-                return Err(LoginHandoffError::Transport(format!(
-                    "target host '{}' is offline",
-                    host.display_label
-                )));
-            }
-
-            // Confirm target advertises `browserLoginHandoffV1`.
-            let caps_reply = paired_host_client::host_secure_request(
-                &service,
-                &host.host_id,
-                "GET",
-                "/api/v1/capabilities",
-                None,
-                64 * 1024,
-            )
-            .await
-            .map_err(|e| LoginHandoffError::Transport(e.code))?;
-            if !(200..300).contains(&caps_reply.status) {
-                return Err(LoginHandoffError::Transport(format!(
-                    "capabilities HTTP {}",
-                    caps_reply.status
-                )));
-            }
-            let caps_doc: serde_json::Value = serde_json::from_slice(&caps_reply.body)
-                .map_err(|_| LoginHandoffError::TargetUnsupported)?;
-            let supports_handoff = caps_doc
-                .get("capabilities")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|list| {
-                    list.iter()
-                        .any(|cap| cap.as_str() == Some(BROWSER_LOGIN_HANDOFF_CAPABILITY))
-                });
-            if !supports_handoff {
-                return Err(LoginHandoffError::TargetUnsupported);
-            }
-
-            // Resolve target host's vault device id from paired-sync link or live introduction,
-            // then look up the trusted enrolled X25519 recipient in our own local vault store.
-            let linked_device_id =
-                ferryx_vault::auto_sync::host_vault_device_id(&vault_home(), &host.host_id).await;
-            let target_device_id = match linked_device_id {
-                Some(id) => id,
-                None => {
-                    let intro_reply = paired_host_client::host_secure_request(
-                        &service,
-                        &host.host_id,
-                        "GET",
-                        "/api/v1/vault/devices/introduction",
-                        None,
-                        (64 * 1024),
-                    )
+                let known = service
+                    .list()
                     .await
                     .map_err(|e| LoginHandoffError::Transport(e.code))?;
-                    if !(200..300).contains(&intro_reply.status) {
-                        return Err(LoginHandoffError::UntrustedSigner);
-                    }
-                    let intro: VaultDeviceIntroV1 = serde_json::from_slice(&intro_reply.body)
-                        .map_err(|_| LoginHandoffError::UntrustedSigner)?;
-                    intro.sender_device_id
+                let host = ferryx_paired_host_runtime::host_ref::resolve_host(&known, target_host)
+                    .map_err(|miss| LoginHandoffError::NotFound(miss.message))?;
+                if host.grant_scope != GrantScope::Machine {
+                    return Err(LoginHandoffError::ForbiddenTransport);
                 }
+                if !host.online || host.unavailable_reason.is_some() {
+                    return Err(LoginHandoffError::Transport(format!(
+                        "target host '{}' is offline",
+                        host.display_label
+                    )));
+                }
+
+                // Confirm target advertises `browserLoginHandoffV1`.
+                let caps_reply = paired_host_client::host_secure_request(
+                    &service,
+                    &host.host_id,
+                    "GET",
+                    "/api/v1/capabilities",
+                    None,
+                    64 * 1024,
+                )
+                .await
+                .map_err(|e| LoginHandoffError::Transport(e.code))?;
+                if !(200..300).contains(&caps_reply.status) {
+                    return Err(LoginHandoffError::Transport(format!(
+                        "capabilities HTTP {}",
+                        caps_reply.status
+                    )));
+                }
+                let caps_doc: serde_json::Value = serde_json::from_slice(&caps_reply.body)
+                    .map_err(|_| LoginHandoffError::TargetUnsupported)?;
+                let supports_handoff = caps_doc
+                    .get("capabilities")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|list| {
+                        list.iter()
+                            .any(|cap| cap.as_str() == Some(BROWSER_LOGIN_HANDOFF_CAPABILITY))
+                    });
+                if !supports_handoff {
+                    return Err(LoginHandoffError::TargetUnsupported);
+                }
+
+                // Resolve target host's vault device id from paired-sync link or live introduction,
+                // then look up the trusted enrolled X25519 recipient in our own local vault store.
+                let slot_vault_home = vault.home().unwrap_or_else(vault_home);
+                let linked_device_id =
+                    ferryx_vault::auto_sync::host_vault_device_id(&slot_vault_home, &host.host_id)
+                        .await;
+                let target_device_id = match linked_device_id {
+                    Some(id) => id,
+                    None => {
+                        let intro_reply = paired_host_client::host_secure_request(
+                            &service,
+                            &host.host_id,
+                            "GET",
+                            "/api/v1/vault/devices/introduction",
+                            None,
+                            64 * 1024,
+                        )
+                        .await
+                        .map_err(|e| LoginHandoffError::Transport(e.code))?;
+                        if !(200..300).contains(&intro_reply.status) {
+                            return Err(LoginHandoffError::UntrustedSigner);
+                        }
+                        let intro: VaultDeviceIntroV1 =
+                            serde_json::from_slice(&intro_reply.body)
+                                .map_err(|_| LoginHandoffError::UntrustedSigner)?;
+                        intro.sender_device_id
+                    }
+                };
+                let device = self
+                    .lookup_enrolled_target_device(&vault, &target_device_id)
+                    .await?;
+                (host.display_label, host.host_id, device)
             };
-            let device = self
-                .lookup_enrolled_target_device(&vault, &target_device_id)
-                .await?;
-            (host.display_label, host.host_id, device)
-        };
 
         if target_device.device_id == sender_identity.device_id() {
             return Err(LoginHandoffError::SelfSigned);
@@ -1738,42 +1739,88 @@ impl DaemonLoginHandoffBrowserAdapter {
         }
 
         // Ensure the tab is on the target origin before writing localStorage in memory.
-        if !payload.local_storage.is_empty() && !same_web_origin(&state.url, &payload.tab_url) {
-            let _ = headless
-                .navigate_tab(&browser_id, &payload.tab_url, BrowserSecurityContext::Local)
-                .await;
-        }
-        let current_url = headless
-            .manager()
-            .get_state(&browser_id)
-            .map(|s| s.url)
-            .unwrap_or_else(|_| payload.tab_url.clone());
-        if let Some(script) =
-            build_local_storage_import_script(&payload.local_storage, &current_url)
-        {
-            let _ = if cef_engine::is_cef_tab(&tab) {
-                cef_backend::eval(&tab, script.as_str()).await.ok()
-            } else {
-                headless.engine().evaluate(&tab, script.as_str()).await.ok()
-            };
+        if !payload.local_storage.is_empty() {
+            let mut current_url = headless
+                .manager()
+                .get_state(&browser_id)
+                .map(|s| s.url)
+                .unwrap_or_default();
+            if !same_web_origin(&current_url, &payload.tab_url) {
+                let _ = headless
+                    .navigate_tab(&browser_id, &payload.tab_url, BrowserSecurityContext::Local)
+                    .await;
+            }
+            let origin_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let live_origin = if cef_engine::is_cef_tab(&tab) {
+                    cef_backend::eval(&tab, "String(window.location.origin || '')")
+                        .await
+                        .ok()
+                } else {
+                    headless
+                        .engine()
+                        .evaluate(&tab, "String(window.location.origin || '')")
+                        .await
+                        .ok()
+                };
+                if live_origin.as_deref().is_some_and(|raw| {
+                    same_web_origin(raw.trim().trim_matches('"'), &payload.tab_url)
+                }) {
+                    break;
+                }
+                if tokio::time::Instant::now() >= origin_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            current_url = headless
+                .manager()
+                .get_state(&browser_id)
+                .map(|s| s.url)
+                .unwrap_or_else(|_| payload.tab_url.clone());
+            if let Some(script) =
+                build_local_storage_import_script(&payload.local_storage, &current_url)
+            {
+                let _ = if cef_engine::is_cef_tab(&tab) {
+                    cef_backend::eval(&tab, script.as_str()).await.ok()
+                } else {
+                    headless.engine().evaluate(&tab, script.as_str()).await.ok()
+                };
+            }
         }
 
-        // Clear network ring and reload the tab.
+        // Clear network ring and load `payload.tab_url` with the newly injected cookies/storage.
+        // If opening a brand-new tab before cookie injection already triggered an unauthenticated
+        // redirect (e.g. `/dashboard` -> `/login`), navigate back to `payload.tab_url` instead of
+        // reloading `/login`.
         if cef_engine::is_cef_tab(&tab) {
             let _ = cdp_automation::network_list(&tab, Some(1), true).await;
         }
-        headless
-            .reload_tab(&browser_id)
-            .await
-            .map_err(|e| LoginHandoffError::BrowserUnavailable(e.to_string()))?;
-
-        // Inspect post-reload state without reading page content or secrets.
-        let status_code = if cef_engine::is_cef_tab(&tab) {
-            cdp_automation::network_list(&tab, Some(32), false)
+        let url_before_reload = headless
+            .manager()
+            .get_state(&browser_id)
+            .map(|s| s.url)
+            .unwrap_or_default();
+        if url_before_reload == payload.tab_url {
+            headless
+                .reload_tab(&browser_id)
                 .await
-                .ok()
-                .and_then(|listing| {
-                    listing
+                .map_err(|e| LoginHandoffError::BrowserUnavailable(e.to_string()))?;
+        } else {
+            headless
+                .navigate_tab(&browser_id, &payload.tab_url, BrowserSecurityContext::Local)
+                .await
+                .map_err(|e| LoginHandoffError::BrowserUnavailable(e.to_string()))?;
+        }
+
+        // Wait briefly for the reloaded Document response and readyState to settle so slow
+        // local or remote pages are not prematurely classified as `Unknown`.
+        let reload_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut status_code: Option<u16> = None;
+        loop {
+            if cef_engine::is_cef_tab(&tab) {
+                if let Ok(listing) = cdp_automation::network_list(&tab, Some(32), false).await {
+                    status_code = listing
                         .entries
                         .into_iter()
                         .rev()
@@ -1781,11 +1828,22 @@ impl DaemonLoginHandoffBrowserAdapter {
                             entry.resource_type.as_deref() == Some("Document")
                                 && entry.status.is_some()
                         })
-                        .and_then(|entry| entry.status)
-                })
-        } else {
-            None
-        };
+                        .and_then(|entry| entry.status);
+                }
+            }
+            let still_loading = headless
+                .manager()
+                .get_state(&browser_id)
+                .map(|s| s.loading)
+                .unwrap_or(false);
+            if status_code.is_some() && !still_loading {
+                break;
+            }
+            if tokio::time::Instant::now() >= reload_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let inspect_raw = if cef_engine::is_cef_tab(&tab) {
             cef_backend::eval(&tab, POST_RELOAD_INSPECT_SCRIPT)
                 .await

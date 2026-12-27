@@ -2025,6 +2025,22 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                     crate::ipc::browser_sync::set_daemon_browser_sync_active(
                         !crate::ipc::browser_sync::should_run_app_sync_loop(&daemon_capabilities),
                     );
+                    // Acquire single-writer authority lock and reload any daemon-side edits to
+                    // `<data>/browser/agent-authority.json` now that the desktop app is attached.
+                    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+                        let data_dir = crate::browser::agent::runtime::production_data_dir();
+                        if let Err(error) = crate::browser::agent::runtime::reacquire_authority(
+                            data_dir.as_deref(),
+                            crate::browser::agent::runtime::AUTHORITY_HANDOVER_TIMEOUT,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                "desktop browser agent authority reacquire on daemon attach failed"
+                            );
+                        }
+                    }));
                     let _ = app.emit("desktop_local_projects_resync", ());
                     if daemon_capabilities
                         .iter()

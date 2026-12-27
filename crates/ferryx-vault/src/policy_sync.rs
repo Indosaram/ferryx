@@ -34,7 +34,7 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use keyferryx_core::identity::{DeviceId, Identity};
 use keyferryx_core::policy::{
     load_policy, Policy, RuleAction, DEFAULT_MAX_USES, DEFAULT_TTL, MAX_TTL,
@@ -1104,7 +1104,10 @@ pub fn apply_sealed_policy_with_broker(
         &sealed.recipient_device_ids,
         &ciphertext,
     );
-    if signer_verifying_key.verify(&preimage, &signature).is_err() {
+    if signer_verifying_key
+        .verify_strict(&preimage, &signature)
+        .is_err()
+    {
         let err = PolicySyncError::InvalidSignature {
             signer_device_id: sealed.signer_device_id.clone(),
         };

@@ -12,16 +12,16 @@ private tabs, cookies, site data, and extensions never sync.
 | Record encryption, recovery secret | `crates/ferryx-browser/src/browser/sync/crypto.rs` |
 | Hybrid logical clock, fractional index | `crates/ferryx-browser/src/browser/sync/hlc.rs`, `rank.rs` |
 | Record shapes, merge rules, shared CRDT merge | `crates/ferryx-browser/src/browser/sync/model.rs`, `merge.rs`, `shared_merge.rs` |
-| One sync cycle | `src-tauri/src/browser/sync/engine.rs` |
-| Turning sync on, key sharing, recovery, reset | `src-tauri/src/browser/sync/keys.rs` |
+| One sync cycle | `crates/ferryx-browser-host/src/browser/sync/engine.rs` |
+| Turning sync on, key sharing, recovery, reset | `crates/ferryx-browser-host/src/browser/sync/keys.rs` |
 | Per-device state (cursor, mirror, settings, clocks) | `crates/ferryx-browser/src/browser/sync/state.rs` |
-| Daemon-owned shared browser registry (`registry.sqlite`) | `src-tauri/src/daemon/browser_registry.rs` (`browserRegistryV1`) |
-| Daemon-owned sync loop and `BrowserLibrary` (`browserSyncV1`) | `src-tauri/src/daemon/browser_sync.rs` |
-| CLI for daemon-owned sync | `src-tauri/src/cli/browser_sync.rs` (`ferryx-cli browser sync`) |
-| Account service client, vault broker, key slot | `src-tauri/src/browser/sync/transport.rs` |
+| Daemon-owned shared browser registry (`registry.sqlite`) | `crates/ferryx-remote-gateway/src/daemon/browser_registry.rs` (`browserRegistryV1`) |
+| Daemon-owned sync loop and `BrowserLibrary` (`browserSyncV1`) | `crates/ferryx-daemon/src/daemon/browser_sync.rs` |
+| CLI for daemon-owned sync | `crates/ferryx-cli/src/cli/browser_sync.rs` (`ferryx-cli browser sync`) |
+| Account service client, vault broker, key slot | `crates/ferryx-browser-host/src/browser/sync/transport.rs` |
 | Sealed key copies between vault devices | `crates/ferryx-vault/src/browser_sync_keys.rs` (owner methods `browser_sync.seal_key` / `browser_sync.unseal_key`) |
 | Server routes, long-poll, and storage | `crates/ferryx-account/src/browser_sync.rs`, schema v5 in `crates/ferryx-account/src/store_sqlite/schema.rs` |
-| Desktop Tauri bridge | `src-tauri/src/ipc/browser_registry.rs`, `src-tauri/src/ipc/browser_sync.rs` |
+| Desktop Tauri bridge | `crates/ferryx-browser-desktop/src/ipc_browser_registry.rs`, `crates/ferryx-browser-desktop/src/ipc_browser_sync.rs` |
 | UI registry model, sync bridge, Settings > Browser > Sync | `ui/src/lib/browserRegistryModel.ts`, `ui/src/lib/browserRegistry.ts`, `ui/src/lib/browserSync.ts`, `ui/src/components/settings/BrowserSyncGroup.tsx` |
 
 ## What syncs
@@ -116,7 +116,7 @@ state regardless of delivery order (`crates/ferryx-browser/src/browser/sync/shar
   `browserRegistryV1` daemon, the desktop exports pre-sync `localStorage`
   (`ferryx.browser.store:v1` + `ferryx.settings.browser`) into one deterministic, idempotent
   `ImportSnapshot` recorded under `meta["import_done:<seed>"]`. Private tabs and archive entries
-  are stripped before saving the sanitized backup (`ferryx.browser.store:pre-sync-v1`), and
+  are stripped before saving the sanitized backup (`ferryx.browser.store:v1.pre-sync`), and
   existing Chromium profile folder names are preserved in `profile_dirs(profile_id, dir_id)`
   without moving or deleting any directory.
 - **First-sync reconciliation (`reconcile_first_sync`).** When a device merges with an existing
@@ -141,7 +141,7 @@ state stays current even when no desktop window is open:
 - **Change notifications.** Every committed `registry.sqlite` transaction increments `revision` and
   emits `browserRegistryChanged { revision }`; sync cycles emit `browserSyncChanged` (and
   `browserLibraryChanged` when bookmarks or history changed).
-- **Long-poll loop (`src-tauri/src/daemon/browser_sync.rs`).** The daemon long-polls
+- **Long-poll loop (`crates/ferryx-daemon/src/daemon/browser_sync.rs`).** The daemon long-polls
   `GET /api/account/v1/sync/changes?since=<cursor>&limit=500&waitMs=25000` (25 s server wait, below
   30 s proxy idle timeouts), debounces local edits by 300 ms before pushing, falls back to 30 s
   polling when a server omits `"longPoll"` from `SyncMeta.features`, and backs off exponentially
@@ -211,6 +211,7 @@ bearer token. Errors are structured `{ code, message, details }`.
 | `GET /api/account/v1/sync/meta` | Account id, key id, feed cursor, usage and quotas, devices, and `features` (`["longPoll", "sharedTabs", "vault"]`) |
 | `PUT /api/account/v1/sync/key` | Compare-and-set of the key id `{ expectedKeyId, keyId }`; `409 SYNC_KEY_CONFLICT` when another device won. Replacing a key deletes every record |
 | `DELETE /api/account/v1/sync` | Turn sync off for the whole account: key id, records, and devices |
+| `DELETE /api/account/v1/sync/collections/{name}` | Delete every record in one collection (used to clear `vault` mailbox records when `vault.accountSync` is turned off) |
 | `PUT/DELETE /api/account/v1/sync/devices/{deviceId}` | Register or refresh a device (name, last seen); remove one and its sealed key |
 | `GET /api/account/v1/sync/changes?since=&limit=&waitMs=` | Change feed after a cursor, oldest first, at most 500 per page. Optional `waitMs` (up to `25000`) parks until a write arrives (40 parked waiters max per account, `429` beyond; read-only standbys recheck every 5 s) |
 | `GET /api/account/v1/sync/records/{collection}/{id}` | Read one record (used to fetch sealed keys and chunked vault blobs) |
@@ -233,8 +234,10 @@ usage past them.
   `sharedTabs` use the bounded-drift HLC (24 h cap).
 - A device that changed a setting before turning sync on publishes that value as a new edit, so it
   wins over the account's value.
-- Removing a device only from the browser sync device list does not revoke its vault key; use
-  unified machine removal in Settings > Vault > Devices to revoke both and rotate the sync key.
+- Removing a synced machine from either Settings > Browser > Sync or Settings > Vault > Devices
+  runs the same unified removal workflow: it confirms that un-uploaded edits on that machine will
+  be lost, revokes both vault and browser sync access, rotates the account sync key, and informs
+  the owner that the recovery secret changed (or that rotation is pending if offline).
 
 ## Deploying the server
 

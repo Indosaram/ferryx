@@ -17,9 +17,19 @@ const sync = vi.hoisted(() => ({
   onBrowserSyncChanged: vi.fn(),
 }));
 
+const vault = vi.hoisted(() => ({
+  getRemoveMachineConfirmText: vi.fn(),
+  removeSyncedMachine: vi.fn(),
+}));
+
 vi.mock("../../lib/browserSync", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/browserSync")>()),
   ...sync,
+}));
+
+vi.mock("../../lib/vault", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/vault")>()),
+  ...vault,
 }));
 
 const openUrl = vi.hoisted(() => vi.fn());
@@ -57,6 +67,9 @@ describe("BrowserSyncGroup", () => {
     sync.onBrowserSyncChanged.mockResolvedValue(() => {});
     sync.getBrowserSyncDevices.mockResolvedValue(meta);
     sync.getSyncedDeviceTabs.mockResolvedValue([]);
+    vault.getRemoveMachineConfirmText.mockResolvedValue(
+      "Removing this machine revokes its vault and browser sync access, rotates your account sync key, and changes your recovery secret. Any edits the removed machine has not uploaded will be lost.",
+    );
   });
   afterEach(cleanup);
 
@@ -79,7 +92,7 @@ describe("BrowserSyncGroup", () => {
     expect(screen.queryByTestId("sync-recovery-secret")).toBeNull();
   });
 
-  it("lists devices with their open tabs, opens a tab and removes another device", async () => {
+  it("lists devices with their open tabs, opens a tab, confirms unified removal, and reports recovery secret change", async () => {
     sync.getBrowserSyncStatus.mockResolvedValue(enabled);
     sync.getSyncedDeviceTabs.mockResolvedValue([
       {
@@ -89,14 +102,46 @@ describe("BrowserSyncGroup", () => {
         spaces: [{ id: "s", name: "Work", color: "#fff", tabs: [{ url: "https://tab.example/", title: "Tab", section: "today" }] }],
       },
     ]);
-    sync.removeBrowserSyncDevice.mockResolvedValue(undefined);
+    vault.removeSyncedMachine.mockResolvedValue({
+      targetDeviceId: "dev-b",
+      step: "done",
+      rotationPending: false,
+      recoverySecretChanged: true,
+      rotatedItems: [],
+      revokedPrincipals: [],
+      confirmText: "confirm",
+    });
     render(<BrowserSyncGroup />);
     expect(await screen.findAllByTestId("sync-device")).toHaveLength(2);
     expect(screen.getAllByTestId("sync-device-remove")).toHaveLength(1);
     fireEvent.click(screen.getByTestId("sync-remote-tab"));
     expect(openUrl).toHaveBeenCalledWith("https://tab.example/");
     fireEvent.click(screen.getByTestId("sync-device-remove"));
-    await vi.waitFor(() => expect(sync.removeBrowserSyncDevice).toHaveBeenCalledWith("dev-b"));
+    expect(vault.removeSyncedMachine).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("sync-device-remove-confirm-text")).toHaveTextContent(
+      /not uploaded will be lost/i,
+    );
+    fireEvent.click(screen.getByTestId("sync-device-remove-confirm"));
+    await vi.waitFor(() => expect(vault.removeSyncedMachine).toHaveBeenCalledWith("dev-b"));
+    expect(await screen.findByTestId("sync-removal-notice")).toHaveTextContent(/recovery secret changed/i);
+  });
+
+  it("shows pending key rotation notice when unified removal finishes offline", async () => {
+    sync.getBrowserSyncStatus.mockResolvedValue(enabled);
+    vault.removeSyncedMachine.mockResolvedValue({
+      targetDeviceId: "dev-b",
+      step: "rotateSyncKey",
+      rotationPending: true,
+      recoverySecretChanged: false,
+      rotatedItems: [],
+      revokedPrincipals: [],
+      confirmText: "confirm",
+    });
+    render(<BrowserSyncGroup />);
+    fireEvent.click(await screen.findByTestId("sync-device-remove"));
+    fireEvent.click(await screen.findByTestId("sync-device-remove-confirm"));
+    await vi.waitFor(() => expect(vault.removeSyncedMachine).toHaveBeenCalledWith("dev-b"));
+    expect(await screen.findByTestId("sync-removal-notice")).toHaveTextContent(/rotation is still pending/i);
   });
 
   it("offers the recovery secret when this device has no key and explains a bad secret", async () => {

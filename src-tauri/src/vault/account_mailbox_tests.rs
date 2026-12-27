@@ -1712,3 +1712,186 @@ async fn policy_hook_syncs_sealed_policy_without_plaintext_leak() {
     assert_eq!(received[0].payload_b64, sealed_policy.payload_b64);
     assert_eq!(received[0].signer_device_id, node_a.device_id());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_between_rotate_sync_key_and_reupload_all_never_seals_to_revoked_device() {
+    let server = TestAccountServer::start().await;
+    let token = server.session("crash-window-user");
+
+    let node_a = MachineNode::new("cw-a", &server.url, &token);
+    let node_b = MachineNode::new("cw-b", &server.url, &token);
+    let node_c = MachineNode::new("cw-c", &server.url, &token);
+    enroll_mutual(&[&node_a, &node_b, &node_c]);
+
+    node_a.enable_sync().await;
+    node_a.sync_now().await.expect("A sync");
+    node_b.sync_now().await.expect("B sync");
+    node_c.sync_now().await.expect("C sync");
+
+    // A removes C, pausing right BEFORE `ReuploadAll` (simulating a crash right after
+    // `RotateSyncKey` uploaded `keys/{B}`).
+    let paused = {
+        let mailbox_a = Arc::clone(&node_a.mailbox);
+        let ctx_a = node_a.sync_context();
+        let c_id = node_c.device_id();
+        tokio::task::spawn_blocking(move || {
+            mailbox_a.remove_machine_with_stop_before(
+                &ctx_a,
+                &c_id,
+                false,
+                Some(RemovalRotationStep::ReuploadAll),
+            )
+        })
+        .await
+        .unwrap()
+        .expect("pause before ReuploadAll")
+    };
+    assert!(paused.rotation_pending);
+    assert_eq!(paused.step, RemovalRotationStep::ReuploadAll);
+
+    // Before A finishes `ReuploadAll`, B runs a full real `sync_once` (adopting K2 and calling
+    // `engine::share_key`). Because A published its signed `Device` revocation intro under K2
+    // BEFORE uploading `keys/{B}`, B MUST apply C's revocation and MUST NEVER upload `keys/{C}`.
+    node_b
+        .sync_now()
+        .await
+        .expect("B syncs during crash window");
+    assert!(
+        node_b.is_device_revoked(&node_c.device_id()),
+        "B must learn C is revoked from A's intro published under K2 before keys/{{B}}"
+    );
+    let server_check = Arc::clone(&node_b.server);
+    let c_id = node_c.device_id();
+    let sealed_for_c = tokio::task::spawn_blocking(move || server_check.record("keys", &c_id))
+        .await
+        .unwrap()
+        .expect("server record lookup");
+    assert!(
+        sealed_for_c.is_none(),
+        "B must NEVER seal or upload K2 to revoked device C during RotateSyncKey->ReuploadAll window"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_with_vault_account_sync_disabled_never_seals_new_key_to_revoked_device() {
+    let server = TestAccountServer::start().await;
+    let token = server.session("vault-off-user");
+
+    let node_a = MachineNode::new("vo-a", &server.url, &token);
+    let node_b = MachineNode::new("vo-b", &server.url, &token);
+    let node_c = MachineNode::new("vo-c", &server.url, &token);
+    enroll_mutual(&[&node_a, &node_b, &node_c]);
+
+    // Turn vault.accountSync OFF on B while browser sync stays enabled on B.
+    node_b
+        .mailbox
+        .set_account_sync_enabled(None, None, false)
+        .expect("B disables vault account sync");
+
+    node_a.enable_sync().await;
+    node_a.sync_now().await.expect("A sync");
+    node_b.sync_now().await.expect("B sync");
+    node_c.sync_now().await.expect("C sync");
+
+    // A removes C and completes unified rotation.
+    node_a
+        .sync
+        .remove_machine(&node_c.device_id(), false)
+        .await
+        .expect("A removes C");
+
+    // B (with vault.accountSync = false!) adopts K2 and runs real `sync_once` -> `share_key`.
+    // The revocation fence inside `share_key` MUST still pull & apply A's revocation intro and
+    // NEVER upload `keys/{C}`.
+    node_b
+        .sync_now()
+        .await
+        .expect("B syncs with vault.accountSync=false");
+    assert!(
+        node_b.is_device_revoked(&node_c.device_id()),
+        "B must apply revocation even when vault.accountSync is disabled"
+    );
+    let server_check = Arc::clone(&node_b.server);
+    let c_id = node_c.device_id();
+    let sealed_for_c = tokio::task::spawn_blocking(move || server_check.record("keys", &c_id))
+        .await
+        .unwrap()
+        .expect("server record lookup");
+    assert!(
+        sealed_for_c.is_none(),
+        "peer with vault.accountSync=false must NEVER seal K2 to revoked device C"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_key_pulls_revocations_before_rotating_and_never_seals_to_revoked_device() {
+    let server = TestAccountServer::start().await;
+    let token = server.session("reset-fence-user");
+
+    let node_a = MachineNode::new("rf-a", &server.url, &token);
+    let node_b = MachineNode::new("rf-b", &server.url, &token);
+    let node_c = MachineNode::new("rf-c", &server.url, &token);
+    enroll_mutual(&[&node_a, &node_b, &node_c]);
+
+    node_a.enable_sync().await;
+    node_a.sync_now().await.expect("A sync");
+    node_b.sync_now().await.expect("B sync");
+    node_c.sync_now().await.expect("C sync");
+
+    // A revokes C locally and pushes its revocation intro under K1; B has NOT pulled yet.
+    {
+        let mut store = open_authorized_store(&node_a.vault_home, &node_a.identity).unwrap();
+        let guard = WriterLock::acquire(&node_a.vault_home).unwrap();
+        let audit = Audit::open(
+            &node_a.vault_home,
+            &node_a.identity,
+            NonZeroU64::new(1_048_576).unwrap(),
+        )
+        .unwrap();
+        let presence = ScriptedPresence::new([Ok(PresenceMethod::Scripted)]);
+        let vctx = VaultSyncContext {
+            home: &node_a.vault_home,
+            identity: &node_a.identity,
+            presence: &presence,
+            presence_timeout: Duration::from_secs(1),
+        };
+        crate::vault::device_sync::remove_device(
+            &mut store,
+            &audit,
+            &guard,
+            &vctx,
+            &node_c.device_id(),
+        )
+        .expect("A revokes C locally");
+    }
+    node_a
+        .sync_now()
+        .await
+        .expect("A pushes revocation under K1");
+    assert!(!node_b.is_device_revoked(&node_c.device_id()));
+
+    // B triggers `BrowserSyncOp::ResetKey` (`keys::reset_key`) followed by `sync_now`.
+    // `reset_key` MUST pull and apply A's revocation BEFORE `put_key` wipes K1 records,
+    // and `sync_now` MUST NEVER upload `keys/{C}` under the new key!
+    node_b
+        .sync
+        .handle_sync_op(BrowserSyncOp::ResetKey)
+        .await
+        .expect("B resets sync key");
+    assert!(
+        node_b.is_device_revoked(&node_c.device_id()),
+        "reset_key must pull & apply peer revocations BEFORE put_key wipes the server"
+    );
+
+    node_b.sync_now().await.expect("B syncs after reset_key");
+    let server_check = Arc::clone(&node_b.server);
+    let c_id = node_c.device_id();
+    let sealed_for_c = tokio::task::spawn_blocking(move || server_check.record("keys", &c_id))
+        .await
+        .unwrap()
+        .expect("server record lookup");
+    assert!(
+        sealed_for_c.is_none(),
+        "reset_key + sync_once must NEVER seal the replacement key to revoked device C"
+    );
+}

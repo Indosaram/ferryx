@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{watch, Notify};
 
 use crate::browser::library::BrowserLibrary;
@@ -192,6 +192,28 @@ fn cycle(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     }
 }
 
+/// Tracks whether THIS process's legacy fallback loop currently holds `<data>/browser/sync.lock`.
+/// `cmd_browser_sync_now` runs inside the in-process `SYNC_LOCK` mutex, so when the legacy loop
+/// already holds the OS file lock for this process it must NOT open a second handle and fail
+/// `SyncLockFile::try_acquire` against itself.
+static LEGACY_LOOP_HOLDS_SYNC_LOCK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct LegacyLoopSyncLockGuard(SyncLockFile);
+
+impl LegacyLoopSyncLockGuard {
+    fn new(lock: SyncLockFile) -> Self {
+        LEGACY_LOOP_HOLDS_SYNC_LOCK.store(true, std::sync::atomic::Ordering::Release);
+        Self(lock)
+    }
+}
+
+impl Drop for LegacyLoopSyncLockGuard {
+    fn drop(&mut self) {
+        LEGACY_LOOP_HOLDS_SYNC_LOCK.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Runs a cycle when sync is on and records its failure. `Ok(None)`: sync is off, another
 /// process holds `<data>/browser/sync.lock`, or this machine is not signed in.
 fn run_cycle(local: &Local) -> Result<Option<SyncReport>, SyncError> {
@@ -199,8 +221,13 @@ fn run_cycle(local: &Local) -> Result<Option<SyncReport>, SyncError> {
     if !state.config()?.enabled {
         return Ok(None);
     }
-    let Some(_sync_lock) = SyncLockFile::try_acquire(&local.data_dir)? else {
-        return Ok(None);
+    let _sync_lock = if LEGACY_LOOP_HOLDS_SYNC_LOCK.load(std::sync::atomic::Ordering::Acquire) {
+        None
+    } else {
+        match SyncLockFile::try_acquire(&local.data_dir)? {
+            Some(lock) => Some(lock),
+            None => return Ok(None),
+        }
     };
     let ctx = match local.context() {
         Ok((ctx, _)) => ctx,
@@ -289,7 +316,7 @@ pub fn start_sync_loop<R: tauri::Runtime, L: DaemonLifecycle + 'static>(
                 SyncLockFile::try_acquire(&lock_dir).map_err(IpcError::from)
             })
             .await;
-            let Ok(Some(_loop_lock)) = lock else {
+            let Ok(Some(raw_loop_lock)) = lock else {
                 tokio::select! {
                     changed = daemon_owned_rx.changed() => {
                         if changed.is_err() {
@@ -300,6 +327,7 @@ pub fn start_sync_loop<R: tauri::Runtime, L: DaemonLifecycle + 'static>(
                 }
                 continue;
             };
+            let _loop_lock = LegacyLoopSyncLockGuard::new(raw_loop_lock);
 
             // Inner legacy loop while holding `sync.lock`; breaks immediately if daemon acquires
             // `browserSyncV1`, dropping `_loop_lock` before the daemon takes over.

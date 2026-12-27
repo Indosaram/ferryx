@@ -318,6 +318,10 @@ export async function runHarness(options) {
           await cluster.connectRelayGateway(role).catch(() => {});
         }
       }
+      if (cluster.machines.get('a')?.proc && cluster.machines.get('p')?.proc) {
+        const refreshed = await cluster.pairMachines('a', 'p').catch(() => null);
+        if (refreshed) hostPOnA = refreshed;
+      }
     };
 
     const refreshRecoverySecret = async () => {
