@@ -62,7 +62,12 @@ fn relay(home: &Path, env: &[(&str, &str)]) -> Command {
 
 /// Starts a server and returns once it says that it listens.
 async fn serve(mut command: Command) -> Child {
-    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = command
+        .env("FERRYX_RELAY_EXIT_ON_STDIN_EOF", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     timeout(WAIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {

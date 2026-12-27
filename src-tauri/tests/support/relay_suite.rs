@@ -83,9 +83,20 @@ pub struct Process {
 
 impl Process {
     /// Starts `command` and returns once it wrote a line that contains `ready`.
-    pub async fn start(name: &str, mut command: Command, ready: &str) -> Self {
+    pub async fn start(name: &str, command: Command, ready: &str) -> Self {
+        Self::start_with_stdin(name, command, ready, Stdio::null()).await
+    }
+
+    /// Starts a child relay with a live stdin pipe so kernel FD teardown stops it even if the test
+    /// runner is SIGKILL'd.
+    pub async fn start_stdin_guarded(name: &str, mut command: Command, ready: &str) -> Self {
+        command.env("FERRYX_RELAY_EXIT_ON_STDIN_EOF", "1");
+        Self::start_with_stdin(name, command, ready, Stdio::piped()).await
+    }
+
+    async fn start_with_stdin(name: &str, mut command: Command, ready: &str, stdin: Stdio) -> Self {
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -199,7 +210,7 @@ impl Control {
         command
             .env("FERRYX_RELAY_ROLE", "control")
             .env("FERRYX_RELAY_AUDIENCE", "127.0.0.1");
-        let process = Process::start("control", command, "listening on");
+        let process = Process::start_stdin_guarded("control", command, "listening on");
         self.process = Some(process.await);
     }
 
@@ -238,7 +249,7 @@ impl Control {
             ("FERRYX_RELAY_AUDIENCE", "127.0.0.1"),
             ("FERRYX_RELAY_ACCOUNT_PUBLIC_KEY", key.as_str()),
         ];
-        Process::start(id, command(&self.relay, &home, &env), "listening on").await
+        Process::start_stdin_guarded(id, command(&self.relay, &home, &env), "listening on").await
     }
 
     /// The account's machine list.
