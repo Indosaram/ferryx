@@ -113,7 +113,7 @@ jobs:
           unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
           RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
           MESON_CROSS="${{ steps.cross.outputs.meson-cross-arm64 }}"
-          mkdir -p "$RUNNER_TEMP/meson-wrap"
+          mkdir -p "$RUNNER_TEMP/meson-wrap" "$RUNNER_TEMP/bundle"
           cat > "$RUNNER_TEMP/meson-wrap/meson" <<EOF
           #!/usr/bin/env bash
           if [ "\${1:-}" = "setup" ]; then
@@ -143,7 +143,7 @@ jobs:
         run: |
           set -euo pipefail
           unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
-          cd "$MAC_ROOT"; mkdir -p "$RUNNER_TEMP/bundle"; SECONDS=0
+          cd "$MAC_ROOT"; SECONDS=0
           cargo nextest archive --locked --target aarch64-apple-darwin -p ferryx --lib --test integration \
             --archive-file "$RUNNER_TEMP/bundle/app.tar.zst"
           echo "APP_COMPILE_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
