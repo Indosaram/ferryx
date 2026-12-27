@@ -7,8 +7,8 @@
 //! fences the harness, and an exhausted quota blocks the lane (or, without one, fences the
 //! harness). The owner's `resume` lifts the harness fences known where he says it, on whichever
 //! computer they stand ([`crate::supervisor::owner_decision`]); a take-over keeps the others
-//! ([`carry_fences`]). The owner is told of what never happens, a skipped run or a message without an answer,
-//! as an event, kept until it is delivered; those a standby keeps go to the holder
+//! ([`carry_fences`]). The owner is told of what never happens, a skipped run or a message
+//! without an answer, as an event, kept until it is delivered; those a standby keeps go to the holder
 //! ([`take_notice`]). What merely waits the holder tells as long as it does ([`waits`]); a standby
 //! hands over the jobs it holds as events ([`tell_job_held`]).
 //!
