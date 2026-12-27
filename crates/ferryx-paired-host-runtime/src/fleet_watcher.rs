@@ -43,7 +43,7 @@ use ferryx_hub_proto::fleet::{merge_sessions, InventoryEntry};
 use ferryx_hub_proto::sessions::PairedHost;
 use ferryx_hub_proto::supervisor::panel_contract::{
     attention_group, AttentionActivity, AttentionCompletion, AttentionDemand, AttentionRead,
-    FleetSession, SessionRef,
+    FleetSession, HealthKind, SessionRef,
 };
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -660,6 +660,7 @@ fn apply_slim(row: &mut FleetSession, frame: &Value) {
     }
     // What a stall is judged on. A host too old to send them leaves nothing to judge.
     row.agent_reported_at_ms = millis("agentReportedAtMs").flatten();
+    row.agent_released = frame.get("agentReleased").and_then(Value::as_bool);
     row.output_at_ms = millis("outputAtMs").flatten();
     row.screen_working = frame.get("screenWorking").and_then(Value::as_bool);
     if let Some(value) = millis("completedAtMs") {
@@ -679,7 +680,14 @@ fn apply_slim(row: &mut FleetSession, frame: &Value) {
         .get("sequence")
         .and_then(Value::as_u64)
         .filter(|_| row.state_source == "provider");
-    if row.state != "idle" {
+    // The failed turn of an agent that left its pane is not listed any more either. That it died in
+    // the middle of one is.
+    let left = row.agent_released == Some(true)
+        && matches!(
+            row.health,
+            Some(HealthKind::Quota { .. } | HealthKind::UpstreamError { .. })
+        );
+    if row.state != "idle" || left {
         row.health = None;
         row.fault_id = None;
         row.fault_at_ms = None;
