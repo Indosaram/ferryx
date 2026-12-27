@@ -25,6 +25,7 @@ ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-notify = { path = "../ferryx-notify" }
+ferryx-remote-chat = { path = "../ferryx-remote-chat" }
 ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime" }
 parking_lot = "0.12"
 rodio = { version = "0.22", default-features = false, features = [

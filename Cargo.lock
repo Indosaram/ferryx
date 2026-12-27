@@ -4086,6 +4086,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub-proto",
  "ferryx-notify",
+ "ferryx-remote-chat",
  "ferryx-terminal-runtime",
  "libc",
  "notify-rust",
