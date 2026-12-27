@@ -4,6 +4,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_ulong, CStr, CString};
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -234,8 +235,65 @@ fn can_open_display(lib: &X11Lib, display: &CStr) -> bool {
     true
 }
 
-fn find_free_display_number() -> Option<u32> {
-    (99..=199).find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists())
+const MANAGED_DISPLAY_NUMBERS: RangeInclusive<u32> = 99..=199;
+
+fn display_socket_exists(number: u32) -> bool {
+    Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+}
+
+/// The process that holds an X display number, from the lock file every X server takes.
+fn display_owner(number: u32) -> Option<u32> {
+    let lock = std::fs::read_to_string(format!("/tmp/.X{number}-lock")).ok()?;
+    lock.trim().parse().ok()
+}
+
+/// Starts Xvfb on the first of `numbers` it can claim. Another process can take a number between
+/// the socket check and our server's lock, so losing one moves on to the next, and a display
+/// counts as ready only when its lock names our child, not the server that won it.
+fn start_managed_xvfb(
+    lib: &X11Lib,
+    numbers: RangeInclusive<u32>,
+) -> Result<(CString, Child), String> {
+    'numbers: for number in numbers.clone() {
+        if display_socket_exists(number) {
+            continue;
+        }
+        let display_str = format!(":{number}");
+        let display_name = CString::new(display_str.as_str()).map_err(|e| e.to_string())?;
+        let mut child = Command::new("Xvfb")
+            .arg(&display_str)
+            .args(MANAGED_XVFB_ARGS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to launch Xvfb on {display_str}: {e}"))?;
+        let pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                let owner = display_owner(number);
+                if owner.map_or(display_socket_exists(number), |owner| owner != pid) {
+                    continue 'numbers;
+                }
+                return Err(format!("Xvfb exited early with status {status}"));
+            }
+            if display_owner(number) == Some(pid) && can_open_display(lib, &display_name) {
+                return Ok((display_name, child));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("timed out waiting for Xvfb on {display_str}"));
+    }
+    Err(format!(
+        "no free X11 display number (:{}..:{})",
+        numbers.start(),
+        numbers.end()
+    ))
 }
 
 fn spawn_optional_desktop_apps(display_str: &str) -> Vec<Child> {
@@ -282,38 +340,14 @@ pub fn ensure_display() -> Result<CString, String> {
         *guard = None;
     }
 
-    let num = find_free_display_number().ok_or("no free X11 display number (:99..:199)")?;
-    let display_str = format!(":{num}");
-    let display_name = CString::new(display_str.as_str()).map_err(|e| e.to_string())?;
-    let mut child = Command::new("Xvfb")
-        .arg(&display_str)
-        .args(MANAGED_XVFB_ARGS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to launch Xvfb on {display_str}: {e}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("Xvfb exited early with status {status}"));
-        }
-        if can_open_display(lib, &display_name) {
-            let apps = spawn_optional_desktop_apps(&display_str);
-            *guard = Some(ManagedXvfb {
-                display_name: display_name.clone(),
-                child,
-                _session_children: apps,
-            });
-            return Ok(display_name);
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(format!("timed out waiting for Xvfb on {display_str}"))
+    let (display_name, child) = start_managed_xvfb(lib, MANAGED_DISPLAY_NUMBERS)?;
+    let apps = spawn_optional_desktop_apps(&display_name.to_string_lossy());
+    *guard = Some(ManagedXvfb {
+        display_name: display_name.clone(),
+        child,
+        _session_children: apps,
+    });
+    Ok(display_name)
 }
 
 pub fn is_x11_or_xvfb_capable() -> bool {
@@ -896,7 +930,7 @@ mod thread_tests {
 #[cfg(test)]
 mod managed_xvfb_tests {
     use super::*;
-    use std::io::BufRead;
+    use std::io::{BufRead, Write};
 
     struct Server(Child);
 
@@ -905,6 +939,59 @@ mod managed_xvfb_tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    struct HeldNumber(u32);
+
+    impl HeldNumber {
+        /// Holds a number the way a server does before its socket exists: by the lock alone.
+        fn claim(numbers: RangeInclusive<u32>) -> Self {
+            for number in numbers {
+                if display_socket_exists(number) {
+                    continue;
+                }
+                let lock = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(format!("/tmp/.X{number}-lock"));
+                if let Ok(mut lock) = lock {
+                    let held = Self(number);
+                    writeln!(lock, "{:>10}", std::process::id()).expect("write the lock");
+                    return held;
+                }
+            }
+            panic!("no display number to hold");
+        }
+    }
+
+    impl Drop for HeldNumber {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(format!("/tmp/.X{}-lock", self.0));
+        }
+    }
+
+    #[test]
+    fn a_number_another_server_took_first_moves_the_managed_server_to_the_next() {
+        let installed = Command::new("Xvfb")
+            .arg("-help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if installed.is_err() {
+            eprintln!("Xvfb is not installed; no managed server to test");
+            return;
+        }
+        let lib = X11Lib::load().expect("libX11 ships with Xvfb");
+        // Clear of the numbers the sessions of parallel tests use.
+        let held = HeldNumber::claim(200..=290);
+
+        let (display, child) = start_managed_xvfb(lib, held.0..=299).expect("a later number");
+
+        let server = Server(child);
+        let number: u32 = display.to_string_lossy()[1..].parse().expect("a number");
+        assert!(number > held.0);
+        assert_eq!(display_owner(number), Some(server.0.id()));
+        assert_eq!(display_owner(held.0), Some(std::process::id()));
     }
 
     /// Atoms live until the server resets, so one that survives a disconnect proves it did not.
