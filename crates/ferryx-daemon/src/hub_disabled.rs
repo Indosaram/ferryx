@@ -93,7 +93,7 @@ pub fn publish_panel_session(session: &ferryx_hub_proto::supervisor::panel_contr
     }));
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub fn publish_panel_decision(
     session_ref: &ferryx_hub_proto::supervisor::panel_contract::SessionRef,
     decision: Option<&ferryx_hub_proto::supervisor::panel_contract::Escalation>,
@@ -105,12 +105,12 @@ pub fn publish_panel_decision(
     }));
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub fn publish_panel_action(action: &ferryx_hub_proto::supervisor::panel_contract::ActionEntry) {
     let _ = PANEL_EVENTS.send(json!({ "type": "panel.action", "action": action }));
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub fn publish_panel_rules(rules: &[ferryx_hub_proto::supervisor::panel_contract::StandingRule]) {
     let _ = PANEL_EVENTS.send(json!({ "type": "panel.rules", "rules": rules }));
 }

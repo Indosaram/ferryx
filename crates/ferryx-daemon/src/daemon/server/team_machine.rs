@@ -26,7 +26,7 @@ fn data_dir() -> Result<PathBuf, IpcError> {
         .ok_or_else(|| IpcError::internal("Ferryx data directory unavailable"))
 }
 
-fn wire_rule(rule: &GuardRule) -> AgentGuardRule {
+pub fn wire_rule(rule: &GuardRule) -> AgentGuardRule {
     AgentGuardRule {
         id: rule.id.clone(),
         pattern: rule.match_pattern.clone(),
@@ -41,7 +41,7 @@ fn wire_rule(rule: &GuardRule) -> AgentGuardRule {
 
 /// A wire rule as the guard evaluates it. The snapshot has no per-provider scope, so a rule
 /// limited to one provider is refused rather than applied to every provider.
-fn guard_rule(rule: AgentGuardRule) -> Result<GuardRule, IpcError> {
+pub fn guard_rule(rule: AgentGuardRule) -> Result<GuardRule, IpcError> {
     if rule.provider.is_some() {
         return Err(IpcError::new(
             IpcErrorCode::InvalidArgument,
@@ -249,7 +249,7 @@ pub(super) async fn history_search(request: HistorySearchCrossProviderReq) -> Da
     }
 }
 
-fn account_provider(name: &str) -> Result<crate::agent_accounts::AccountProvider, IpcError> {
+pub fn account_provider(name: &str) -> Result<crate::agent_accounts::AccountProvider, IpcError> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).map_err(|_| {
         IpcError::new(
             IpcErrorCode::InvalidArgument,
@@ -346,42 +346,5 @@ pub(super) fn input_ack_snapshot(key: &crate::remote::input_ack::InputStreamKey)
                 accepted_seq: stream.accepted_seq,
                 committed_seq: stream.committed_seq,
             }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wire_rules_round_trip_through_the_guard_snapshot_shape() {
-        for action in [
-            AgentGuardAction::Allow,
-            AgentGuardAction::Ask,
-            AgentGuardAction::Deny,
-        ] {
-            let wire = AgentGuardRule {
-                id: "r".into(),
-                pattern: "rm *".into(),
-                action,
-                provider: None,
-            };
-            assert_eq!(wire_rule(&guard_rule(wire.clone()).unwrap()), wire);
-        }
-        let scoped = AgentGuardRule {
-            id: "r".into(),
-            pattern: "*".into(),
-            action: AgentGuardAction::Deny,
-            provider: Some("claude".into()),
-        };
-        assert_eq!(
-            guard_rule(scoped).unwrap_err().code,
-            IpcErrorCode::InvalidArgument
-        );
-        assert!(account_provider("claude").is_ok());
-        assert_eq!(
-            account_provider("nope").unwrap_err().code,
-            IpcErrorCode::InvalidArgument
-        );
     }
 }

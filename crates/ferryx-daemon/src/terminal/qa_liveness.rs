@@ -59,17 +59,17 @@ pub(crate) const MARKER_OUTPUT_RECEIPT: &str = "marker-output";
 /// Receipt the runner awaits for the suspension ownership classification.
 pub(crate) const SUSPENSION_RECEIPT: &str = "suspension-receipt";
 /// Runner->product control that triggers the suspension ownership check.
-const SUSPENSION_CHECK_COMMAND: &str = "trigger-suspension-check";
+pub const SUSPENSION_CHECK_COMMAND: &str = "trigger-suspension-check";
 /// Receipt the runner awaits for the real EOF handling of an owned stream.
-pub(crate) const EOF_HANDLED_RECEIPT: &str = "eof-handled";
+pub const EOF_HANDLED_RECEIPT: &str = "eof-handled";
 /// Runner->product control that ends one QA-owned output stream. The runner
 /// issues it after the classifier stages and asserts two things about the
 /// settlement: the product really observed the EOF (`eofObserved`) and the EOF
 /// handling created no replacement PTY (`newPtyCreated`).
-const EXERCISE_EOF_COMMAND: &str = "exercise-eof";
+pub const EXERCISE_EOF_COMMAND: &str = "exercise-eof";
 /// The only action this consumer implements. Anything else is reported as
 /// unsettled instead of being half-honored.
-const EOF_ACTION_END_OUTPUT_STREAM: &str = "end-output-stream";
+pub const EOF_ACTION_END_OUTPUT_STREAM: &str = "end-output-stream";
 /// The terminal's own end-of-stream gesture: an interactive shell exits on
 /// `exit`, which ends the PTY's output stream at its real end of file.
 ///
@@ -110,13 +110,13 @@ const EOF_HUB_CLOSE_WINDOW_MS: u64 = 250;
 const EOF_REGISTRY_SETTLE_WINDOW_MS: u64 = 250;
 /// Registry settle cadence: the private channel's own control cadence.
 const EOF_REGISTRY_TICK_MS: u64 = 25;
-const EOF_PRODUCER: &str = "terminal-qa-eof";
+pub const EOF_PRODUCER: &str = "terminal-qa-eof";
 /// Shared sidecar of the cross-lane frame-evidence contract: the native lane is
 /// its only writer, one correlated JSON object per real frame submission.
-pub(crate) const FRAME_SUBMITTED_FILE: &str = "frame-submitted.jsonl";
+pub const FRAME_SUBMITTED_FILE: &str = "frame-submitted.jsonl";
 /// Matches `QA_MARKER_SENTINEL` in `native_terminal/surface_host.rs` and
 /// `MARKER_TEXT` in `scripts/lib/qa-scenarios/native-driver.mjs`.
-const MARKER_TEXT: &str = "FERRYX_SPLIT_READY";
+pub const MARKER_TEXT: &str = "FERRYX_SPLIT_READY";
 const OUTPUT_TAIL_LIMIT: usize = 8 * 1024;
 /// The runner's presentation stage budget: a frame not submitted within it is
 /// not presentation evidence, so the marker receipt settles with the truthful
@@ -134,23 +134,23 @@ const SUSPENSION_CHECK_WINDOW_MS: u64 = 60_000;
 const QA_EVENT_QUEUE: usize = 1024;
 const MARKER_PRODUCER: &str = "terminal-qa-liveness";
 const SUSPENSION_PRODUCER: &str = "terminal-qa-suspension";
-const LOCAL_OWNER_COMPONENT: &str = "terminal-local-pty";
+pub const LOCAL_OWNER_COMPONENT: &str = "terminal-local-pty";
 const LOCAL_OWNER_PACKET_FILE: &str = "local-pty-owner-audit.json";
 
 #[derive(Clone)]
-struct LocalOwnerAudit {
-    audit_id: String,
-    owner_id: String,
-    owner: Value,
-    baseline_seq: u64,
-    next_seq: u64,
-    requests: Vec<Value>,
-    deliveries: Vec<Value>,
-    pending: BTreeMap<String, OwnedProcessIdentity>,
-    closed: bool,
-    consumed_controls: HashSet<String>,
-    control_acks: HashMap<String, String>,
-    next_command_seq: u64,
+pub struct LocalOwnerAudit {
+    pub audit_id: String,
+    pub owner_id: String,
+    pub owner: Value,
+    pub baseline_seq: u64,
+    pub next_seq: u64,
+    pub requests: Vec<Value>,
+    pub deliveries: Vec<Value>,
+    pub pending: BTreeMap<String, OwnedProcessIdentity>,
+    pub closed: bool,
+    pub consumed_controls: HashSet<String>,
+    pub control_acks: HashMap<String, String>,
+    pub next_command_seq: u64,
 }
 
 static LOCAL_OWNER_AUDIT: OnceLock<Mutex<Option<LocalOwnerAudit>>> = OnceLock::new();
@@ -187,7 +187,7 @@ fn write_control_ack_values(
     .map_err(|error| error.to_string())
 }
 
-fn valid_local_owner_command_id(value: &str) -> bool {
+pub fn valid_local_owner_command_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 96
         && value
@@ -195,7 +195,7 @@ fn valid_local_owner_command_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn local_owner_identity_ack(request: &Value, owner: Option<LocalOwnerIdentity>) -> Value {
+pub fn local_owner_identity_ack(request: &Value, owner: Option<LocalOwnerIdentity>) -> Value {
     json!({"commandId":request["commandId"], "commandSeq":request["commandSeq"],
         "runId":request["runId"], "operationId":request["operationId"],
         "accepted":owner.is_some(), "owner":owner})
@@ -637,19 +637,6 @@ pub(crate) fn ensure_local_owner_control() {
     start_local_owner_control(channel);
 }
 
-#[cfg(test)]
-mod local_owner_command_tests {
-    use super::valid_local_owner_command_id;
-
-    #[test]
-    fn command_id_rejects_path_components_and_unbounded_values() {
-        assert!(valid_local_owner_command_id("cmd-01_A"));
-        assert!(!valid_local_owner_command_id("../cmd"));
-        assert!(!valid_local_owner_command_id(""));
-        assert!(!valid_local_owner_command_id(&"a".repeat(97)));
-    }
-}
-
 pub(crate) fn record_local_pty_event(
     session: &PtySession,
     operation: &str,
@@ -680,7 +667,7 @@ pub(crate) fn record_local_pty_event(
 }
 
 impl LocalOwnerAudit {
-    fn record_lifecycle(
+    pub fn record_lifecycle(
         &mut self,
         session_id: &str,
         incarnation: &str,
@@ -806,7 +793,7 @@ pub(crate) fn record_local_pty_create_request(
 }
 
 impl LocalOwnerAudit {
-    fn record_create_request(&mut self, session_id: &str, incarnation: &str) -> Option<String> {
+    pub fn record_create_request(&mut self, session_id: &str, incarnation: &str) -> Option<String> {
         let audit = self;
         if audit.closed {
             return None;
@@ -837,12 +824,12 @@ fn audit_operation_id() -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LocalOwnerIdentity {
-    pub(crate) owner_id: String,
-    pub(crate) pid: u32,
-    pub(crate) executable: String,
-    pub(crate) process_start: String,
-    pub(crate) component: String,
+pub struct LocalOwnerIdentity {
+    pub owner_id: String,
+    pub pid: u32,
+    pub executable: String,
+    pub process_start: String,
+    pub component: String,
 }
 
 pub(crate) fn local_owner_audit_identity(run_id: &str) -> Option<LocalOwnerIdentity> {
@@ -861,7 +848,7 @@ pub(crate) fn local_owner_audit_identity(run_id: &str) -> Option<LocalOwnerIdent
 }
 
 impl LocalOwnerAudit {
-    fn accept_control(&mut self, command_id: &str, command_seq: u64) -> bool {
+    pub fn accept_control(&mut self, command_id: &str, command_seq: u64) -> bool {
         if self.control_acks.contains_key(command_id)
             || self.closed
             || command_seq != self.next_command_seq
@@ -874,7 +861,13 @@ impl LocalOwnerAudit {
         self.consumed_controls.insert(command_id.to_string())
     }
 
-    fn record(&mut self, kind: &str, operation: &str, mutation_id: Option<Value>, payload: Value) {
+    pub fn record(
+        &mut self,
+        kind: &str,
+        operation: &str,
+        mutation_id: Option<Value>,
+        payload: Value,
+    ) {
         self.next_seq += 1;
         let mut row = json!({"kind": kind, "ownerId": self.owner_id, "pid": self.owner["pid"],
             "executable": self.owner["executable"], "processStart": self.owner["processStart"],
@@ -906,7 +899,7 @@ impl LocalOwnerAudit {
         }
     }
 
-    fn packet(&self, complete: bool, run_id: &str, operation_id: &str) -> Value {
+    pub fn packet(&self, complete: bool, run_id: &str, operation_id: &str) -> Value {
         let complete = complete
             && self.requests.iter().all(|request| {
                 request.get("mutationId").is_some_and(|token| {
@@ -920,8 +913,8 @@ impl LocalOwnerAudit {
             "operationId": operation_id, "requests": self.requests, "deliveries": self.deliveries})
     }
 
-    #[cfg(test)]
-    fn pending_mutation_for(
+    #[cfg(feature = "test-support")]
+    pub fn pending_mutation_for(
         &self,
         session_id: &str,
         incarnation: &str,
@@ -934,361 +927,14 @@ impl LocalOwnerAudit {
     }
 }
 
-#[cfg(test)]
-mod local_owner_audit_tests {
-    use super::*;
-
-    fn audit() -> LocalOwnerAudit {
-        LocalOwnerAudit {
-            audit_id: "audit-1".into(),
-            owner_id: "terminal-local-pty:run-1:41".into(),
-            owner: json!({"ownerId":"terminal-local-pty:run-1:41", "pid":41,
-                "executable":"/ferryx", "processStart":"41:000001", "component":LOCAL_OWNER_COMPONENT}),
-            baseline_seq: 0,
-            next_seq: 0,
-            requests: Vec::new(),
-            deliveries: Vec::new(),
-            pending: BTreeMap::new(),
-            closed: false,
-            consumed_controls: HashSet::new(),
-            control_acks: HashMap::new(),
-            next_command_seq: 1,
-        }
-    }
-
-    #[test]
-    fn packet_preserves_owner_identity_bounds_and_ordered_requests_deliveries() {
-        let mut audit = audit();
-        audit.record(
-            "request",
-            "write",
-            Some(json!("mutation-1")),
-            json!({"bytes":[65]}),
-        );
-        audit.record(
-            "delivery",
-            "write",
-            Some(json!("mutation-1")),
-            json!({"accepted":true}),
-        );
-        let packet = audit.packet(true, "run-1", "operation-1");
-        assert_eq!(packet["auditId"], "audit-1");
-        assert_eq!(packet["owner"]["ownerId"], "terminal-local-pty:run-1:41");
-        assert_eq!(packet["owner"]["processStart"], "41:000001");
-        assert_eq!(packet["baselineSeq"], 0);
-        assert_eq!(packet["endSeq"], 2);
-        assert_eq!(packet["requests"][0]["seq"], 1);
-        assert_eq!(packet["requests"][0]["mutationId"], "mutation-1");
-        assert_eq!(packet["requests"][0]["payload"]["bytes"], json!([65]));
-        assert_eq!(packet["deliveries"][0]["seq"], 2);
-        assert_eq!(packet["runId"], "run-1");
-        assert_eq!(packet["operationId"], "operation-1");
-    }
-
-    #[test]
-    fn open_baseline_excludes_open_handshake_from_owner_interval() {
-        let mut audit = audit();
-        audit.record("request", "close", None, json!({}));
-        let packet = audit.packet(true, "run-1", "operation-1");
-        assert_eq!(packet["baselineSeq"], 0);
-        assert_eq!(packet["endSeq"], 1);
-        assert_eq!(packet["requests"][0]["seq"], 1);
-    }
-
-    #[test]
-    fn consumed_control_id_is_idempotent_and_does_not_reset_sequence() {
-        let mut audit = audit();
-        assert!(audit.accept_control("open-1", 1));
-        audit.record(
-            "request",
-            "write",
-            Some(json!("mutation-1")),
-            json!({"bytes":[65]}),
-        );
-        let end = audit.next_seq;
-        assert!(!audit.accept_control("open-1", 1));
-        assert!(!audit.accept_control("stale-0", 1));
-        assert!(audit.accept_control("read-2", 2));
-        assert_eq!(audit.next_seq, end);
-        assert_eq!(audit.audit_id, "audit-1");
-    }
-
-    #[test]
-    fn control_sequence_rejects_out_of_order_command() {
-        let mut audit = audit();
-        assert!(audit.accept_control("open-1", 1));
-        assert!(!audit.accept_control("close-3", 3));
-        assert!(audit.accept_control("read-2", 2));
-        assert!(audit.accept_control("close-3", 3));
-    }
-
-    #[test]
-    fn completed_close_is_immutable_and_repeated_close_cannot_advance_sequence() {
-        let mut audit = audit();
-        assert!(audit.accept_control("open", 1));
-        audit.record("request", "write", Some(json!("m1")), json!({}));
-        audit.record("delivery", "write", Some(json!("m1")), json!({}));
-        audit.closed = true;
-        let completed = audit.packet(true, "run-1", "operation-1");
-        assert!(!audit.accept_control("close-retry", 2));
-        assert_eq!(audit.packet(true, "run-1", "operation-1"), completed);
-    }
-
-    #[test]
-    fn close_is_incomplete_until_every_request_has_successful_delivery() {
-        let mut audit = audit();
-        audit.pending.insert(
-            "session:inc:write".into(),
-            OwnedProcessIdentity {
-                pid: 41,
-                incarnation: "inc".into(),
-                executable: "/shell".into(),
-                process_start: "41:1".into(),
-            },
-        );
-        let close = audit.packet(audit.pending.is_empty(), "run-1", "operation-1");
-        assert_eq!(close["complete"], false);
-        audit.pending.clear();
-        assert_eq!(
-            audit.packet(audit.pending.is_empty(), "run-1", "operation-1")["complete"],
-            true
-        );
-    }
-
-    #[test]
-    fn lifecycle_record_retains_child_process_identity_fields() {
-        let identity = OwnedProcessIdentity {
-            pid: 41,
-            incarnation: "inc-2".into(),
-            executable: "/bin/sh".into(),
-            process_start: "41:000002".into(),
-        };
-        assert_eq!(identity.pid, 41);
-        assert_eq!(identity.executable, "/bin/sh");
-        assert_eq!(identity.process_start, "41:000002");
-        assert_eq!(identity.incarnation, "inc-2");
-    }
-
-    #[test]
-    fn concurrent_same_session_mutations_have_distinct_owner_sequences() {
-        let mut audit = audit();
-        let identity = OwnedProcessIdentity {
-            pid: 41,
-            incarnation: "inc".into(),
-            executable: "/shell".into(),
-            process_start: "41:1".into(),
-        };
-        let id1 = format!("session:inc:write:{:020}", audit.next_seq + 1);
-        audit.pending.insert(id1.clone(), identity.clone());
-        audit.record(
-            "request",
-            "write",
-            Some(json!(id1)),
-            json!({"sessionId":"session","incarnation":"inc"}),
-        );
-        let id2 = format!("session:inc:write:{:020}", audit.next_seq + 1);
-        audit.pending.insert(id2.clone(), identity);
-        audit.record(
-            "request",
-            "write",
-            Some(json!(id2)),
-            json!({"sessionId":"session","incarnation":"inc"}),
-        );
-        assert_eq!(audit.pending.len(), 2);
-        assert_eq!(audit.requests[0]["seq"], 1);
-        assert_eq!(audit.requests[1]["seq"], 2);
-    }
-
-    #[test]
-    fn delivery_correlation_is_not_guessed_when_multiple_mutations_are_pending() {
-        let mut audit = audit();
-        for seq in [1, 2] {
-            audit.pending.insert(
-                format!("session:inc:write:{seq:020}"),
-                OwnedProcessIdentity {
-                    pid: 41,
-                    incarnation: "inc".into(),
-                    executable: "/shell".into(),
-                    process_start: "41:1".into(),
-                },
-            );
-        }
-        assert_eq!(audit.pending_mutation_for("session", "inc", "write"), None);
-        audit
-            .pending
-            .remove("session:inc:write:00000000000000000001");
-        assert_eq!(
-            audit
-                .pending_mutation_for("session", "inc", "write")
-                .as_deref(),
-            Some("session:inc:write:00000000000000000002")
-        );
-    }
-
-    #[test]
-    fn operation_event_carries_exact_identity_at_top_level() {
-        let mut audit = audit();
-        audit.record("request", "signal", None, json!({"sessionId":"s-1", "incarnation":"inc-1",
-            "pid":41, "executable":"/bin/sh", "processStart":"41:1", "runId":"run-1", "operationId":"op-1"}));
-        let row = &audit.requests[0];
-        assert_eq!(row["sessionId"], "s-1");
-        assert_eq!(row["incarnation"], "inc-1");
-        assert_eq!(row["pid"], 41);
-        assert_eq!(row["runId"], "run-1");
-        assert_eq!(row["operationId"], "op-1");
-    }
-
-    #[test]
-    fn lifecycle_tokens_pair_out_of_order_success_and_retain_failed_request() {
-        let mut audit = audit();
-        let identity = OwnedProcessIdentity {
-            pid: 41,
-            incarnation: "inc".into(),
-            executable: "/shell".into(),
-            process_start: "41:1".into(),
-        };
-        let first = audit
-            .record_lifecycle(
-                "s",
-                "inc",
-                "write",
-                "request",
-                json!({"bytes":[1]}),
-                Some(identity.clone()),
-                Ok(()),
-            )
-            .unwrap();
-        let second = audit
-            .record_lifecycle(
-                "s",
-                "inc",
-                "write",
-                "request",
-                json!({"bytes":[2]}),
-                Some(identity.clone()),
-                Ok(()),
-            )
-            .unwrap();
-        audit.record_lifecycle(
-            "s",
-            "inc",
-            "write",
-            "delivery",
-            json!({"mutationId":second}),
-            Some(identity.clone()),
-            Ok(()),
-        );
-        assert_eq!(audit.deliveries[0]["mutationId"], second);
-        assert_eq!(audit.deliveries[0]["payload"]["pid"], 41);
-        assert!(audit.pending.contains_key(&first));
-        audit.record_lifecycle(
-            "s",
-            "inc",
-            "write",
-            "delivery",
-            json!({"mutationId":first}),
-            Some(identity),
-            Err("write failed".into()),
-        );
-        assert_eq!(audit.deliveries.len(), 1);
-        assert_eq!(audit.packet(true, "run-1", "op")["complete"], false);
-    }
-
-    #[test]
-    fn owner_serialization_matches_roster_and_packet_keys() {
-        let owner = LocalOwnerIdentity {
-            owner_id: "terminal-local-pty:run-1:41".into(),
-            pid: 41,
-            executable: "/ferryx".into(),
-            process_start: "41:1".into(),
-            component: LOCAL_OWNER_COMPONENT.into(),
-        };
-        let value = serde_json::to_value(owner).unwrap();
-        assert_eq!(value["ownerId"], "terminal-local-pty:run-1:41");
-        assert_eq!(value["processStart"], "41:1");
-        assert!(value.get("owner_id").is_none());
-    }
-
-    #[test]
-    fn pre_open_identity_reply_preserves_control_correlation_and_owner() {
-        let request = json!({"runId":"run-1", "operationId":"op-1", "commandId":"identity-1", "commandSeq":1});
-        let owner = LocalOwnerIdentity {
-            owner_id: "terminal-local-pty:run-1:41".into(),
-            pid: 41,
-            executable: "/ferryx".into(),
-            process_start: "41:1".into(),
-            component: LOCAL_OWNER_COMPONENT.into(),
-        };
-        let ack = local_owner_identity_ack(&request, Some(owner));
-        for key in ["runId", "operationId", "commandId", "commandSeq"] {
-            assert_eq!(ack[key], request[key]);
-        }
-        assert_eq!(ack["accepted"], true);
-        assert_eq!(ack["owner"]["pid"], 41);
-        assert_eq!(ack["owner"]["processStart"], "41:1");
-        assert_eq!(local_owner_identity_ack(&request, None)["accepted"], false);
-    }
-
-    #[test]
-    fn create_then_signal_and_close_preserve_captured_child_identity() {
-        let mut audit = audit();
-        let identity = OwnedProcessIdentity {
-            pid: 42,
-            incarnation: "inc".into(),
-            executable: "/shell".into(),
-            process_start: "42:2".into(),
-        };
-        let create = audit.record_create_request("s", "inc").unwrap();
-        assert!(audit.requests[0]["payload"]["pid"].is_null());
-        assert_eq!(audit.packet(true, "run-1", "op")["complete"], false);
-        audit.record_lifecycle(
-            "s",
-            "inc",
-            "create",
-            "delivery",
-            json!({"mutationId":create}),
-            Some(identity.clone()),
-            Ok(()),
-        );
-        for operation in ["signal", "kill", "close"] {
-            let token = audit
-                .record_lifecycle(
-                    "s",
-                    "inc",
-                    operation,
-                    "request",
-                    json!({}),
-                    Some(identity.clone()),
-                    Ok(()),
-                )
-                .unwrap();
-            audit.record_lifecycle(
-                "s",
-                "inc",
-                operation,
-                "delivery",
-                json!({"mutationId":token}),
-                None,
-                Ok(()),
-            );
-            let delivery = audit.deliveries.last().unwrap();
-            assert_eq!(delivery["pid"], 41);
-            assert_eq!(delivery["payload"]["pid"], 42);
-            assert_eq!(delivery["payload"]["processStart"], "42:2");
-            assert_eq!(delivery["incarnation"], "inc");
-        }
-        assert_eq!(audit.packet(true, "run-1", "op")["complete"], true);
-    }
-}
-
 #[derive(Default)]
-struct OwnedPtyAccounting {
+pub struct OwnedPtyAccounting {
     created_total: AtomicU64,
     per_session: Mutex<HashMap<String, u64>>,
 }
 
 impl OwnedPtyAccounting {
-    fn record_creation(&self, session_id: &str) -> u64 {
+    pub fn record_creation(&self, session_id: &str) -> u64 {
         self.created_total.fetch_add(1, Ordering::AcqRel);
         let mut counts = self
             .per_session
@@ -1299,7 +945,7 @@ impl OwnedPtyAccounting {
         *entry
     }
 
-    fn creations_for(&self, session_id: &str) -> u64 {
+    pub fn creations_for(&self, session_id: &str) -> u64 {
         self.per_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1308,7 +954,7 @@ impl OwnedPtyAccounting {
             .unwrap_or(0)
     }
 
-    fn created_total(&self) -> u64 {
+    pub fn created_total(&self) -> u64 {
         self.created_total.load(Ordering::Acquire)
     }
 }
@@ -1407,7 +1053,7 @@ pub fn run_exact_pid_probe(pid: u32) -> i32 {
     }
 }
 
-fn owned_pty_creation_payload(
+pub fn owned_pty_creation_payload(
     session_id: &str,
     pid: Option<u32>,
     incarnation: Option<&str>,
@@ -1428,17 +1074,17 @@ fn owned_pty_creation_payload(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MarkerObservation {
-    pub(crate) session_id: String,
+pub struct MarkerObservation {
+    pub session_id: String,
     /// Hub sequence of the chunk whose bytes completed the occurrence.
-    pub(crate) sequence: u64,
+    pub sequence: u64,
     /// The real observed output up to the end of the occurrence.
-    pub(crate) output: String,
-    pub(crate) output_byte_count: usize,
+    pub output: String,
+    pub output_byte_count: usize,
 }
 
 #[derive(Default)]
-pub(crate) struct MarkerTracker {
+pub struct MarkerTracker {
     tails: HashMap<String, Vec<u8>>,
     submitted: HashMap<String, u64>,
 }
@@ -1447,7 +1093,7 @@ impl MarkerTracker {
     /// Feeds one really published output chunk. Returns a new occurrence when
     /// the marker completed inside this chunk (or its chunk-boundary overlap);
     /// an occurrence already reported is never reported twice.
-    pub(crate) fn observe_output(
+    pub fn observe_output(
         &mut self,
         session_id: &str,
         sequence: u64,
@@ -1476,18 +1122,18 @@ impl MarkerTracker {
         })
     }
 
-    pub(crate) fn note_frame(&mut self, session_id: &str, covered_sequence: u64) {
+    pub fn note_frame(&mut self, session_id: &str, covered_sequence: u64) {
         let entry = self.submitted.entry(session_id.to_string()).or_insert(0);
         *entry = (*entry).max(covered_sequence);
     }
 
-    pub(crate) fn submitted_covering(&self, session_id: &str, sequence: u64) -> bool {
+    pub fn submitted_covering(&self, session_id: &str, sequence: u64) -> bool {
         self.submitted
             .get(session_id)
             .is_some_and(|covered| *covered >= sequence)
     }
 
-    pub(crate) fn submitted_sequence(&self, session_id: &str) -> Option<u64> {
+    pub fn submitted_sequence(&self, session_id: &str) -> Option<u64> {
         self.submitted.get(session_id).copied()
     }
 }
@@ -1495,7 +1141,7 @@ impl MarkerTracker {
 /// Runner field mapping for the marker receipt: `output`, `frameSubmitted` and
 /// `ptyCreatedCount` are the fields the frozen runner asserts on, and
 /// `frameSubmitted` is true only for real frame evidence covering this output.
-pub(crate) fn marker_output_payload(
+pub fn marker_output_payload(
     observation: &MarkerObservation,
     frame_evidence: Option<u64>,
     pty_created_count: u64,
@@ -1617,7 +1263,7 @@ fn read_frame_submission(channel: &QaBarrierChannel, session_id: &str) -> Option
     read_frame_submission_in(&barrier_dir()?, session_id, channel.run_id(), &operation_id)
 }
 
-fn read_frame_submission_in(
+pub fn read_frame_submission_in(
     dir: &Path,
     session_id: &str,
     run_id: &str,
@@ -1753,31 +1399,31 @@ async fn await_frame_evidence(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct OwnedStopOutcome {
-    pub(crate) session_id: String,
-    pub(crate) suspend_pid: u32,
-    pub(crate) resume_pid: u32,
-    pub(crate) incarnation: String,
-    pub(crate) actuated_at_unix_ms: u64,
-    pub(crate) resumed: bool,
-    pub(crate) resume_probe_state: &'static str,
-    pub(crate) resume_identity_matches: bool,
-    pub(crate) verified_actuation_receipt: bool,
+pub struct OwnedStopOutcome {
+    pub session_id: String,
+    pub suspend_pid: u32,
+    pub resume_pid: u32,
+    pub incarnation: String,
+    pub actuated_at_unix_ms: u64,
+    pub resumed: bool,
+    pub resume_probe_state: &'static str,
+    pub resume_identity_matches: bool,
+    pub verified_actuation_receipt: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ExternalStopOutcome {
-    pub(crate) session_id: Option<String>,
-    pub(crate) pid: Option<u32>,
-    pub(crate) incarnation: Option<String>,
-    pub(crate) source: &'static str,
-    pub(crate) probe_state: &'static str,
-    pub(crate) auto_resumed: bool,
-    pub(crate) reason: Option<&'static str>,
+pub struct ExternalStopOutcome {
+    pub session_id: Option<String>,
+    pub pid: Option<u32>,
+    pub incarnation: Option<String>,
+    pub source: &'static str,
+    pub probe_state: &'static str,
+    pub auto_resumed: bool,
+    pub reason: Option<&'static str>,
 }
 
 /// `None` means the ownership classification could not be observed at all.
-pub(crate) fn probe_state_for(classification: Option<SuspensionSource>) -> &'static str {
+pub fn probe_state_for(classification: Option<SuspensionSource>) -> &'static str {
     match classification {
         Some(SuspensionSource::FerryxOwned) => "owned",
         Some(SuspensionSource::External) => "stopped",
@@ -1790,7 +1436,7 @@ pub(crate) fn probe_state_for(classification: Option<SuspensionSource>) -> &'sta
 /// `externallyStoppedProbeState`, `externallyStoppedAutoResumed`,
 /// `ownedSuspendPid`/`ownedResumePid`, `ownedResumed` and
 /// `verifiedActuationReceipt` on this single line.
-pub(crate) fn suspension_receipt_payload(
+pub fn suspension_receipt_payload(
     owned: &OwnedStopOutcome,
     external: &ExternalStopOutcome,
 ) -> Value {
@@ -2035,24 +1681,24 @@ async fn blocking_auto_resume(target: &SuspensionTarget) -> Result<(), String> {
 /// One real observation of the QA-owned output stream's end. Every field is a
 /// value this process measured; nothing is inferred from the request.
 #[derive(Debug, Clone)]
-pub(crate) struct EofObservation {
-    pub(crate) session_id: String,
+pub struct EofObservation {
+    pub session_id: String,
     /// The hub's EOF path: the QA-owned subscription really reached `Closed`.
-    pub(crate) stream_closed: bool,
+    pub stream_closed: bool,
     /// The PTY reader really reached the end of the stream. This is the
     /// session's own `reader_finished` flag, set only when its read loop ends,
     /// so a reader that is merely idle can never satisfy it.
-    pub(crate) reader_finished: bool,
-    pub(crate) hub_session_removed: bool,
+    pub reader_finished: bool,
+    pub hub_session_removed: bool,
     /// The lifecycle watcher's own settlement: the session left the registry.
-    pub(crate) session_removed_from_registry: bool,
-    pub(crate) pty_created_for_session_before: u64,
-    pub(crate) pty_created_for_session_after: u64,
-    pub(crate) pty_created_total_before: u64,
-    pub(crate) pty_created_total_after: u64,
-    pub(crate) live_sessions_before: usize,
-    pub(crate) live_sessions_after: usize,
-    pub(crate) eof_latency_ms: u64,
+    pub session_removed_from_registry: bool,
+    pub pty_created_for_session_before: u64,
+    pub pty_created_for_session_after: u64,
+    pub pty_created_total_before: u64,
+    pub pty_created_total_after: u64,
+    pub live_sessions_before: usize,
+    pub live_sessions_after: usize,
+    pub eof_latency_ms: u64,
 }
 
 impl EofObservation {
@@ -2076,7 +1722,7 @@ impl EofObservation {
 /// Runner field mapping for the `eof-handled` receipt: `eofObserved` and
 /// `newPtyCreated` are the fields the frozen runner asserts on, and every other
 /// field is the evidence those two rest on.
-pub(crate) fn eof_handled_payload(observation: &EofObservation) -> Value {
+pub fn eof_handled_payload(observation: &EofObservation) -> Value {
     let stream_closed_reason = if observation.stream_closed {
         json!("hub-subscription-closed")
     } else {
@@ -2109,7 +1755,11 @@ pub(crate) fn eof_handled_payload(observation: &EofObservation) -> Value {
 
 /// A control that does not echo this run's and operation's nonces, or that is
 /// addressed to another command, is never honored.
-fn read_correlated_command(dir: &Path, name: &str, channel: &QaBarrierChannel) -> Option<Value> {
+pub fn read_correlated_command(
+    dir: &Path,
+    name: &str,
+    channel: &QaBarrierChannel,
+) -> Option<Value> {
     let text = std::fs::read_to_string(dir.join(format!("{name}.request.json"))).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     if value.get("name").and_then(Value::as_str) != Some(name) {
@@ -2154,7 +1804,7 @@ async fn exercise_eof_watch(service: TerminalService, channel: Arc<QaBarrierChan
 /// decision and the consumer are testable without mutating the process env.
 /// Only a correlated `end-output-stream` control is honored; a second issue of
 /// the same control (same `issuedAt`) is not replayed.
-async fn exercise_eof_watch_in(
+pub async fn exercise_eof_watch_in(
     dir: PathBuf,
     service: TerminalService,
     channel: Arc<QaBarrierChannel>,
@@ -2360,460 +2010,4 @@ async fn end_owned_output_stream(
         return Err("no operation nonce to correlate the eof-handled receipt".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owned_pty_receipt_requires_exact_spawn_identity() {
-        let incomplete = owned_pty_creation_payload("pty-a", Some(42), Some("inc-a"), None);
-        assert_eq!(incomplete["pid"], json!(42));
-        assert_eq!(incomplete["incarnation"], json!("inc-a"));
-        assert_eq!(incomplete["ownershipComplete"], json!(false));
-        assert_eq!(incomplete["executable"], Value::Null);
-        assert_eq!(incomplete["processStart"], Value::Null);
-        let complete = owned_pty_creation_payload(
-            "pty-a",
-            Some(42),
-            Some("inc-a"),
-            Some(("/owned/shell", "start-42")),
-        );
-        assert_eq!(complete["ownershipComplete"], json!(true));
-        for (pid, incarnation, identity) in [
-            (None, Some("inc-a"), Some(("/owned/shell", "start-42"))),
-            (Some(0), Some("inc-a"), Some(("/owned/shell", "start-42"))),
-            (Some(42), None, Some(("/owned/shell", "start-42"))),
-            (Some(42), Some("inc-a"), Some(("", "start-42"))),
-            (Some(42), Some("inc-a"), Some(("/owned/shell", ""))),
-        ] {
-            assert_eq!(
-                owned_pty_creation_payload("pty-a", pid, incarnation, identity)
-                    ["ownershipComplete"],
-                json!(false)
-            );
-        }
-    }
-
-    fn observation(session_id: &str, sequence: u64) -> MarkerObservation {
-        MarkerObservation {
-            session_id: session_id.to_string(),
-            sequence,
-            output: format!("prompt$ printf '{MARKER_TEXT}\\n'\r\n{MARKER_TEXT}\r\n"),
-            output_byte_count: 64,
-        }
-    }
-
-    #[test]
-    fn marker_is_detected_across_chunk_boundaries_exactly_once() {
-        let mut tracker = MarkerTracker::default();
-        assert!(tracker
-            .observe_output("pty-a", 7, b"prompt$ printf 'FERRYX_SPLIT_")
-            .is_none());
-        let occurrence = tracker
-            .observe_output("pty-a", 8, b"READY\\n'\r\n")
-            .expect("occurrence completes in the second chunk");
-        assert_eq!(occurrence.session_id, "pty-a");
-        assert_eq!(occurrence.sequence, 8);
-        assert!(occurrence.output.contains(MARKER_TEXT));
-        assert!(tracker
-            .observe_output("pty-a", 9, b"more output\r\n")
-            .is_none());
-        let second = tracker
-            .observe_output("pty-a", 10, format!("{MARKER_TEXT}\r\n").as_bytes())
-            .expect("second occurrence");
-        assert_eq!(second.sequence, 10);
-    }
-
-    #[test]
-    fn marker_is_tracked_per_session() {
-        let mut tracker = MarkerTracker::default();
-        assert!(tracker
-            .observe_output("pty-a", 1, b"nothing here")
-            .is_none());
-        assert!(tracker
-            .observe_output("pty-b", 2, format!("{MARKER_TEXT}\n").as_bytes())
-            .is_some());
-        assert!(tracker
-            .observe_output("pty-a", 3, b"still nothing")
-            .is_none());
-    }
-
-    #[test]
-    fn frame_evidence_must_cover_the_occurrence() {
-        let mut tracker = MarkerTracker::default();
-        tracker.note_frame("pty-a", 5);
-        assert!(!tracker.submitted_covering("pty-a", 6));
-        assert!(tracker.submitted_covering("pty-a", 5));
-        assert!(!tracker.submitted_covering("pty-b", 5));
-        tracker.note_frame("pty-a", 9);
-        assert_eq!(tracker.submitted_sequence("pty-a"), Some(9));
-        assert_eq!(tracker.submitted_sequence("pty-b"), None);
-    }
-
-    #[test]
-    fn frame_sidecar_reader_honors_only_correlated_records() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("barriers");
-        std::fs::create_dir_all(&dir).unwrap();
-        let record = |run_id: &str, operation_id: &str, session_id: &str, covered: u64| {
-            format!(
-                "{}\n",
-                json!({
-                    "runId": run_id,
-                    "operationId": operation_id,
-                    "sessionId": session_id,
-                    "coveredSequence": covered,
-                    "producerComponent": "surface-host-gpu-render",
-                })
-            )
-        };
-        std::fs::write(
-            dir.join(FRAME_SUBMITTED_FILE),
-            [
-                record("run-a", "op-a", "pty-a", 12),
-                record("run-OTHER", "op-a", "pty-a", 99),
-                record("run-a", "op-OTHER", "pty-a", 98),
-                record("run-a", "op-a", "pty-b", 97),
-                record("run-a", "op-a", "pty-a", 13),
-                "not json".to_string(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        assert_eq!(
-            read_frame_submission_in(&dir, "pty-a", "run-a", "op-a"),
-            Some(13)
-        );
-        assert_eq!(
-            read_frame_submission_in(&dir, "pty-b", "run-a", "op-a"),
-            Some(97)
-        );
-        assert_eq!(
-            read_frame_submission_in(&dir, "pty-c", "run-a", "op-a"),
-            None
-        );
-        assert_eq!(
-            read_frame_submission_in(&dir, "pty-a", "run-b", "op-a"),
-            None
-        );
-        assert_eq!(
-            read_frame_submission_in(&dir, "pty-a", "run-a", "op-b"),
-            None
-        );
-    }
-
-    #[test]
-    fn marker_payload_carries_runner_required_fields() {
-        let observation = observation("pty-a", 12);
-        let submitted = marker_output_payload(&observation, Some(12), 1, 3);
-        assert_eq!(submitted["ptyCreatedCount"], json!(1));
-        assert_eq!(submitted["ptyCreatedTotal"], json!(3));
-        assert_eq!(submitted["frameSubmitted"], json!(true));
-        assert_eq!(submitted["outputSequence"], json!(12));
-        assert!(submitted["output"]
-            .as_str()
-            .is_some_and(|output| output.contains(MARKER_TEXT)));
-
-        let unproven = marker_output_payload(&observation, None, 1, 3);
-        assert_eq!(unproven["frameSubmitted"], json!(false));
-        assert_eq!(unproven["frameCoveredSequence"], Value::Null);
-    }
-
-    #[test]
-    fn owned_pty_accounting_counts_creations_per_session() {
-        let accounting = OwnedPtyAccounting::default();
-        assert_eq!(accounting.creations_for("pty-a"), 0);
-        assert_eq!(accounting.record_creation("pty-a"), 1);
-        assert_eq!(accounting.record_creation("pty-a"), 2);
-        assert_eq!(accounting.record_creation("pty-b"), 1);
-        assert_eq!(accounting.created_total(), 3);
-        assert_eq!(accounting.creations_for("pty-a"), 2);
-    }
-
-    #[test]
-    fn suspension_payload_carries_runner_invariants() {
-        let owned = OwnedStopOutcome {
-            session_id: "pty-owned".into(),
-            suspend_pid: 4242,
-            resume_pid: 4242,
-            incarnation: "inc-1".into(),
-            actuated_at_unix_ms: 1_000,
-            resumed: true,
-            resume_probe_state: "running",
-            resume_identity_matches: true,
-            verified_actuation_receipt: true,
-        };
-        let external = ExternalStopOutcome {
-            session_id: Some("pty-external".into()),
-            pid: Some(777),
-            incarnation: Some("inc-ext".into()),
-            source: "external",
-            probe_state: "stopped",
-            auto_resumed: false,
-            reason: None,
-        };
-        let payload = suspension_receipt_payload(&owned, &external);
-        assert_eq!(payload["ownedSuspendPid"], payload["ownedResumePid"]);
-        assert_eq!(payload["ownedResumed"], json!(true));
-        assert_eq!(payload["verifiedActuationReceipt"], json!(true));
-        assert_eq!(payload["externallyStoppedProbeState"], json!("stopped"));
-        assert_eq!(payload["externallyStoppedAutoResumed"], json!(false));
-        assert_eq!(payload["externallyStoppedSource"], json!("external"));
-        assert_eq!(
-            payload["ownershipClassification"]["owned"],
-            json!("ferryx-owned")
-        );
-        assert_eq!(
-            payload["ownershipClassification"]["external"],
-            json!("external")
-        );
-    }
-
-    #[test]
-    fn probe_states_map_real_classifications() {
-        assert_eq!(
-            probe_state_for(Some(SuspensionSource::FerryxOwned)),
-            "owned"
-        );
-        assert_eq!(probe_state_for(Some(SuspensionSource::External)), "stopped");
-        assert_eq!(probe_state_for(Some(SuspensionSource::Unknown)), "running");
-        assert_eq!(probe_state_for(None), "unobserved");
-    }
-
-    const EOF_TEST_RUN_ID: &str = "qa-run-eof";
-    const EOF_TEST_OPERATION_ID: &str = "qa-op-eof";
-
-    /// The channel's operation nonce comes from an armed barrier, exactly as it
-    /// does in the runner's own pre-arm/ack sequence.
-    fn armed_channel(dir: &Path) -> QaBarrierChannel {
-        std::fs::write(
-            dir.join(format!(
-                "{}.arm.json",
-                ferryx_foundation::qa_barrier::WRITE_BARRIER
-            )),
-            serde_json::to_string_pretty(&json!({
-                "name": ferryx_foundation::qa_barrier::WRITE_BARRIER,
-                "runId": EOF_TEST_RUN_ID,
-                "operationId": EOF_TEST_OPERATION_ID,
-                "deadlineMs": 5_000,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let channel = QaBarrierChannel::new(dir.to_path_buf(), EOF_TEST_RUN_ID.to_string());
-        channel.scan_and_ack_arms();
-        channel
-    }
-
-    fn eof_observation(session_id: &str) -> EofObservation {
-        EofObservation {
-            session_id: session_id.to_string(),
-            stream_closed: true,
-            reader_finished: true,
-            hub_session_removed: true,
-            session_removed_from_registry: true,
-            pty_created_for_session_before: 1,
-            pty_created_for_session_after: 1,
-            pty_created_total_before: 7,
-            pty_created_total_after: 7,
-            live_sessions_before: 2,
-            live_sessions_after: 1,
-            eof_latency_ms: 42,
-        }
-    }
-
-    // The runner's own field names, verbatim, each carrying the real
-    // observation it rests on.
-    #[test]
-    fn eof_handled_payload_carries_the_runner_fields() {
-        let payload = eof_handled_payload(&eof_observation("pty-eof"));
-        assert_eq!(payload["eofObserved"], json!(true));
-        assert_eq!(payload["newPtyCreated"], json!(false));
-        assert_eq!(payload["streamClosed"], json!(true));
-        assert_eq!(
-            payload["streamClosedReason"],
-            json!("hub-subscription-closed")
-        );
-        assert_eq!(payload["readerFinished"], json!(true));
-        assert_eq!(payload["hubSessionRemoved"], json!(true));
-        assert_eq!(payload["sessionRemovedFromRegistry"], json!(true));
-        assert_eq!(payload["sessionId"], json!("pty-eof"));
-        assert_eq!(payload["backendSessionId"], json!("pty-eof"));
-        assert_eq!(payload["action"], json!(EOF_ACTION_END_OUTPUT_STREAM));
-        assert_eq!(payload["ptyCreatedCount"], json!(1));
-        assert_eq!(payload["ptyCreatedTotalBefore"], json!(7));
-        assert_eq!(payload["ptyCreatedTotalAfter"], json!(7));
-        assert_eq!(payload["liveSessionsBefore"], json!(2));
-        assert_eq!(payload["liveSessionsAfter"], json!(1));
-        assert_eq!(payload["eofLatencyMs"], json!(42));
-        assert_eq!(payload["stage"], json!(EOF_HANDLED_RECEIPT));
-        assert_eq!(payload["producerComponent"], json!(EOF_PRODUCER));
-        assert!(payload["ptyCreationBaseline"]
-            .as_str()
-            .is_some_and(|basis| !basis.is_empty()));
-    }
-
-    // An unobserved EOF is never claimed, in either direction.
-    #[test]
-    fn eof_handled_payload_never_claims_an_unobserved_eof() {
-        let mut stream_open = eof_observation("pty-eof");
-        stream_open.stream_closed = false;
-        let payload = eof_handled_payload(&stream_open);
-        assert_eq!(payload["eofObserved"], json!(false));
-        assert_eq!(payload["streamClosedReason"], Value::Null);
-
-        let mut reader_open = eof_observation("pty-eof");
-        reader_open.reader_finished = false;
-        assert_eq!(
-            eof_handled_payload(&reader_open)["eofObserved"],
-            json!(false)
-        );
-    }
-
-    // `newPtyCreated` is a measurement, not a constant: a replacement under the
-    // ended session's own id and any other new local PTY both report the truth.
-    #[test]
-    fn eof_handled_payload_reports_a_measured_new_pty() {
-        let mut replacement = eof_observation("pty-eof");
-        replacement.pty_created_for_session_after = 2;
-        replacement.pty_created_total_after = 8;
-        assert_eq!(
-            eof_handled_payload(&replacement)["newPtyCreated"],
-            json!(true)
-        );
-
-        let mut new_pty = eof_observation("pty-eof");
-        new_pty.live_sessions_after = 3;
-        assert_eq!(eof_handled_payload(&new_pty)["newPtyCreated"], json!(true));
-
-        let unchanged = eof_handled_payload(&eof_observation("pty-eof"));
-        assert_eq!(unchanged["newPtyCreated"], json!(false));
-    }
-
-    // The consumer's whole path against the REAL product: a QA-owned local PTY
-    // spawned through the production service, a real hub subscription opened
-    // before the stream ends, the stream really ending, and the receipt the
-    // runner awaits settled from those observations. The control directory is
-    // injected, so this mutates no process env and cannot race a neighbour.
-    #[test]
-    fn exercise_eof_consumer_settles_from_the_real_stream_end() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("barriers");
-        std::fs::create_dir_all(&dir).unwrap();
-        let channel = Arc::new(armed_channel(&dir));
-        let mut receipts = channel.subscribe_receipts();
-        let service = TerminalService::default();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let command = json!({
-            "name": EXERCISE_EOF_COMMAND,
-            "runId": EOF_TEST_RUN_ID,
-            "operationId": EOF_TEST_OPERATION_ID,
-            "issuedAt": "2026-10-04T00:00:00.000Z",
-            "action": EOF_ACTION_END_OUTPUT_STREAM,
-        });
-
-        let settled = runtime.block_on(async {
-            let watcher = tokio::spawn(exercise_eof_watch_in(
-                dir.clone(),
-                service.clone(),
-                Arc::clone(&channel),
-            ));
-            std::fs::write(
-                dir.join(format!("{EXERCISE_EOF_COMMAND}.request.json")),
-                serde_json::to_vec(&command).unwrap(),
-            )
-            .unwrap();
-            let settled = tokio::time::timeout(
-                Duration::from_secs(30),
-                QaBarrierChannel::await_receipt_event(&mut receipts, EOF_HANDLED_RECEIPT, 1),
-            )
-            .await;
-            watcher.abort();
-            settled
-        });
-
-        let payload = settled.expect("the consumer must settle from the real stream end");
-        // The runner's correlation gate (`correlateReceipt`) and its two
-        // assertions.
-        assert_eq!(payload["runId"], json!(EOF_TEST_RUN_ID));
-        assert_eq!(payload["operationId"], json!(EOF_TEST_OPERATION_ID));
-        assert_eq!(
-            payload["producer"],
-            json!(ferryx_foundation::qa_barrier::PRODUCER_ID)
-        );
-        assert_eq!(payload["eofObserved"], json!(true), "{payload}");
-        assert_eq!(payload["newPtyCreated"], json!(false), "{payload}");
-        // ... and the observations they rest on, all of them real.
-        assert_eq!(payload["streamClosed"], json!(true), "{payload}");
-        assert_eq!(payload["readerFinished"], json!(true), "{payload}");
-        assert_eq!(payload["hubSessionRemoved"], json!(true), "{payload}");
-        assert_eq!(
-            payload["sessionRemovedFromRegistry"],
-            json!(true),
-            "{payload}"
-        );
-        assert_eq!(payload["ptyCreatedCount"], json!(1), "{payload}");
-        assert_eq!(payload["liveSessionsBefore"], json!(1), "{payload}");
-        assert_eq!(payload["liveSessionsAfter"], json!(0), "{payload}");
-        assert!(payload["eofLatencyMs"].as_u64().is_some(), "{payload}");
-
-        // The ended stream belonged to this lane's own session, and that
-        // session is really gone from the daemon afterwards.
-        let session_id = payload["sessionId"]
-            .as_str()
-            .expect("the receipt names the session whose stream it ended");
-        assert!(!session_id.is_empty());
-        assert!(service.get_session(session_id).is_none());
-        assert!(!service.output_hub().has_session(session_id));
-    }
-
-    // A control that does not echo this run's nonces, this operation's nonce or
-    // this command's own name is never honored.
-    #[test]
-    fn eof_control_must_echo_this_run_and_operation() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("barriers");
-        std::fs::create_dir_all(&dir).unwrap();
-        let channel = armed_channel(&dir);
-        let path = dir.join(format!("{EXERCISE_EOF_COMMAND}.request.json"));
-        let write = |run_id: &str, operation_id: &str| {
-            std::fs::write(
-                &path,
-                serde_json::to_vec(&json!({
-                    "name": EXERCISE_EOF_COMMAND,
-                    "runId": run_id,
-                    "operationId": operation_id,
-                    "action": EOF_ACTION_END_OUTPUT_STREAM,
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        };
-
-        write("qa-run-OTHER", EOF_TEST_OPERATION_ID);
-        assert!(read_correlated_command(&dir, EXERCISE_EOF_COMMAND, &channel).is_none());
-        write(EOF_TEST_RUN_ID, "qa-op-OTHER");
-        assert!(read_correlated_command(&dir, EXERCISE_EOF_COMMAND, &channel).is_none());
-        std::fs::write(
-            dir.join(format!("{SUSPENSION_CHECK_COMMAND}.request.json")),
-            serde_json::to_vec(&json!({
-                "name": SUSPENSION_CHECK_COMMAND,
-                "runId": EOF_TEST_RUN_ID,
-                "operationId": EOF_TEST_OPERATION_ID,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(read_correlated_command(&dir, EXERCISE_EOF_COMMAND, &channel).is_none());
-        write(EOF_TEST_RUN_ID, EOF_TEST_OPERATION_ID);
-        let correlated = read_correlated_command(&dir, EXERCISE_EOF_COMMAND, &channel)
-            .expect("a fully correlated control is honored");
-        assert_eq!(correlated["action"], json!(EOF_ACTION_END_OUTPUT_STREAM));
-    }
 }

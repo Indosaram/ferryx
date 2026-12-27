@@ -7,10 +7,6 @@ use crate::daemon::control::{
     ShutdownDecision, CODE_UPGRADE_UNSUPPORTED,
 };
 
-#[cfg(test)]
-#[path = "control_wire_tests.rs"]
-mod control_wire_tests;
-
 /// Under local-split-qa only: skip binding the control endpoint (todo 12, Q09).
 #[cfg(feature = "local-split-qa")]
 pub(crate) fn control_disabled_for_qa() -> bool {
@@ -183,7 +179,7 @@ impl DaemonServer {
     /// already flushed, and nothing live unless a Shutdown confirmed those sessions), then writes
     /// the marker into runtime_dir, shuts down gracefully and exits 0. The retiring_signalled
     /// swap in handover.rs makes the signal one-shot, so this runs at most once.
-    pub(crate) fn spawn_control_retirement_task_in(self: &Arc<Self>, runtime_dir: PathBuf) {
+    pub fn spawn_control_retirement_task_in(self: &Arc<Self>, runtime_dir: PathBuf) {
         let server = Arc::clone(self);
         let ready = self.handover_manager.retiring_ready();
         ferryx_foundation::task::spawn(async move {
@@ -221,8 +217,11 @@ impl DaemonServer {
         self.handover_manager.run_retirement_action();
     }
 
-    async fn handle_control_connection<S>(self: Arc<Self>, stream: S, expected_token: Option<&str>)
-    where
+    pub async fn handle_control_connection<S>(
+        self: Arc<Self>,
+        stream: S,
+        expected_token: Option<&str>,
+    ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let (read_half, mut write_half) = tokio::io::split(stream);
@@ -451,7 +450,7 @@ impl DaemonServer {
         let runtime_dir = get_runtime_dir();
         let outcome = {
             let (runtime_dir, request) = (runtime_dir.clone(), request.clone());
-            #[cfg(test)]
+            #[cfg(feature = "test-support")]
             let test_starter = self.handover_manager.candidate_starter();
             ferryx_foundation::blocking::run_blocking(move || {
                 let start = || -> Result<CandidateStart, String> {
@@ -463,7 +462,7 @@ impl DaemonServer {
                         tracing::warn!(%error, "Could not write the pre-handover session snapshot; continuing the upgrade");
                     }
                     request_file::write_request(&runtime_dir, &request)?;
-                    #[cfg(test)]
+                    #[cfg(feature = "test-support")]
                     if let Some(starter) = test_starter {
                         return request_file::start_handover_candidate_with(
                             &runtime_dir,
@@ -598,7 +597,7 @@ impl DaemonServer {
     /// abort decision, returns to Active and hands every exported session back to this daemon.
     /// Only valid while still Prepared.
     #[cfg(unix)]
-    pub(crate) async fn abandon_prepared_handover(&self, runtime_dir: PathBuf) {
+    pub async fn abandon_prepared_handover(&self, runtime_dir: PathBuf) {
         let manager = Arc::clone(&self.handover_manager);
         let result = ferryx_foundation::blocking::run_blocking(move || {
             // The snapshot of a handover that will not happen is removed with its request.
@@ -643,7 +642,7 @@ impl DaemonServer {
     /// Prepared forever and refuses every later upgrade. `abort_handover` is Prepared-guarded, and
     /// the rollback above returns the exported sessions to this daemon.
     #[cfg(unix)]
-    pub(crate) async fn maybe_abandon_stale_handover(
+    pub async fn maybe_abandon_stale_handover(
         &self,
         runtime_dir: PathBuf,
         attempt_counter: &std::sync::atomic::AtomicU64,

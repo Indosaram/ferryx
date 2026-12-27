@@ -28,7 +28,7 @@ use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 pub use ferryx_remote_gateway::mail_service::MAIL_OWNER_ONLY;
 
 #[cfg(feature = "mail")]
-mod enabled {
+pub mod enabled {
     use super::*;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ mod enabled {
     use crate::browser::vault::keystore::{self, KeyStore};
 
     /// The keystore account of the mail store key.
-    const KEY_ACCOUNT: &str = "ferryx-mail-store-key";
+    pub const KEY_ACCOUNT: &str = "ferryx-mail-store-key";
 
     /// Set once the backend opened; never set by a failure, so a later call retries.
     static OPENED: OnceLock<ferryx_mail::host::EventSender> = OnceLock::new();
@@ -56,7 +56,7 @@ mod enabled {
     }
 
     /// First retry 2 s after a failure, doubling to at most a minute.
-    fn open_backoff(attempts: u32) -> Duration {
+    pub fn open_backoff(attempts: u32) -> Duration {
         let shift = attempts.saturating_sub(1).min(5);
         Duration::from_secs(2u64 << shift).min(Duration::from_secs(60))
     }
@@ -99,7 +99,7 @@ mod enabled {
 
     /// The store key from the OS keystore, created on first use. Blocking. Callers hold
     /// [`open_gate`], so the create path never runs twice at once.
-    fn store_key(keystore: &dyn KeyStore) -> Result<[u8; 32], IpcError> {
+    pub fn store_key(keystore: &dyn KeyStore) -> Result<[u8; 32], IpcError> {
         let unavailable = |error: keystore::KeystoreError| {
             IpcError::new(
                 IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()),
@@ -274,7 +274,7 @@ mod enabled {
     /// `plain_copy` if it is the CLI's decrypted copy: a regular file named [`IMPORT_COPY_NAME`]
     /// directly inside a real (not linked) `ferryx-maho-import-*` directory. The import deletes the
     /// copy afterwards, so any other path a client names is refused before it is read or removed.
-    fn import_copy_path(plain_copy: &Path) -> Result<PathBuf, String> {
+    pub fn import_copy_path(plain_copy: &Path) -> Result<PathBuf, String> {
         let refuse = || {
             format!(
             "the decrypted copy must be {IMPORT_DIR_PREFIX}*/{IMPORT_COPY_NAME} in a temporary directory, not {}",
@@ -376,14 +376,14 @@ mod enabled {
     const SENT_REPLAY_WINDOW: Duration = Duration::from_secs(10 * 60);
 
     /// One send that is running or recently delivered, keyed by [`send_dedupe_key`].
-    enum SendSlot {
+    pub enum SendSlot {
         Running(tokio::sync::watch::Receiver<Option<Result<serde_json::Value, IpcError>>>),
         Delivered(Instant, serde_json::Value),
     }
 
     static SENDS: OnceLock<Mutex<HashMap<[u8; 32], SendSlot>>> = OnceLock::new();
 
-    fn sends() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], SendSlot>> {
+    pub fn sends() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], SendSlot>> {
         SENDS
             .get_or_init(Default::default)
             .lock()
@@ -393,7 +393,7 @@ mod enabled {
     /// Runs `send` at most once per key while it runs and for [`SENT_REPLAY_WINDOW`] after it
     /// succeeded. The send runs on its own task, so a client that hangs up cannot cancel it
     /// half-way. A failed send is forgotten: retrying it sends again.
-    async fn deduplicated<F>(key: [u8; 32], send: F) -> Result<serde_json::Value, IpcError>
+    pub async fn deduplicated<F>(key: [u8; 32], send: F) -> Result<serde_json::Value, IpcError>
     where
         F: std::future::Future<Output = Result<serde_json::Value, IpcError>> + Send + 'static,
     {
@@ -480,177 +480,6 @@ mod enabled {
         match send_dedupe_key(method, &args) {
             Some(key) => deduplicated(key, run(method.to_owned(), args)).await,
             None => run(method.to_owned(), args).await,
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::collections::HashMap;
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct MemoryKeystore(Mutex<HashMap<String, Vec<u8>>>);
-
-        impl KeyStore for MemoryKeystore {
-            fn backend(&self) -> &'static str {
-                "memory"
-            }
-            fn load(&self, account: &str) -> Result<Option<Vec<u8>>, keystore::KeystoreError> {
-                Ok(self.0.lock().unwrap().get(account).cloned())
-            }
-            fn store(&self, account: &str, secret: &[u8]) -> Result<(), keystore::KeystoreError> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .insert(account.into(), secret.to_vec());
-                Ok(())
-            }
-            fn delete(&self, account: &str) -> Result<(), keystore::KeystoreError> {
-                self.0.lock().unwrap().remove(account);
-                Ok(())
-            }
-        }
-
-        #[test]
-        fn the_store_key_is_created_once_and_then_reused() {
-            let keystore = MemoryKeystore::default();
-            let first = store_key(&keystore).unwrap();
-            let second = store_key(&keystore).unwrap();
-            assert_eq!(first, second);
-            assert_ne!(first, [0u8; 32]);
-        }
-
-        #[test]
-        fn a_malformed_key_is_reported_and_never_replaced() {
-            let keystore = MemoryKeystore::default();
-            keystore.store(KEY_ACCOUNT, b"short").unwrap();
-            let error = store_key(&keystore).unwrap_err();
-            assert_eq!(error.code.to_string(), "MAIL_CORRUPTED");
-            assert_eq!(keystore.load(KEY_ACCOUNT).unwrap().unwrap(), b"short");
-        }
-
-        #[test]
-        fn open_failures_back_off_from_two_seconds_to_a_minute() {
-            assert_eq!(open_backoff(1), Duration::from_secs(2));
-            assert_eq!(open_backoff(2), Duration::from_secs(4));
-            assert_eq!(open_backoff(5), Duration::from_secs(32));
-            assert_eq!(open_backoff(6), Duration::from_secs(60));
-            assert_eq!(open_backoff(u32::MAX), Duration::from_secs(60));
-        }
-
-        #[test]
-        fn the_import_only_takes_the_clis_private_copy() {
-            let root = std::env::temp_dir().join(format!(
-                "ferryx-mail-import-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            let staging = root.join("ferryx-maho-import-abc123");
-            std::fs::create_dir_all(&staging).unwrap();
-            let copy = staging.join("plain.db");
-            std::fs::write(&copy, b"db").unwrap();
-            assert_eq!(import_copy_path(&copy).unwrap(), copy);
-
-            let elsewhere = root.join("notes.db");
-            std::fs::write(&elsewhere, b"x").unwrap();
-            assert!(
-                import_copy_path(&elsewhere).is_err(),
-                "any other file is refused"
-            );
-            let wrong_dir = root.join("plain.db");
-            std::fs::write(&wrong_dir, b"x").unwrap();
-            assert!(
-                import_copy_path(&wrong_dir).is_err(),
-                "the private staging directory is required"
-            );
-            assert!(
-                import_copy_path(Path::new("ferryx-maho-import-x/plain.db")).is_err(),
-                "relative paths are refused"
-            );
-            assert!(import_copy_path(&staging.join("missing").join("plain.db")).is_err());
-            #[cfg(unix)]
-            {
-                let linked = root.join("ferryx-maho-import-link");
-                std::fs::create_dir_all(&linked).unwrap();
-                std::os::unix::fs::symlink(&elsewhere, linked.join("plain.db")).unwrap();
-                assert!(
-                    import_copy_path(&linked.join("plain.db")).is_err(),
-                    "a link to another file is refused"
-                );
-            }
-            let _ = std::fs::remove_dir_all(&root);
-        }
-
-        #[test]
-        fn only_sending_methods_get_an_idempotency_key() {
-            let send = serde_json::json!(["SendEmail", "{\"to\":[\"a@b\"]}"]);
-            assert!(send_dedupe_key("CallBackend", &send).is_some());
-            assert!(
-                send_dedupe_key("CallBackend", &serde_json::json!(["AgentSendEmail", "{}"]))
-                    .is_some()
-            );
-            assert!(send_dedupe_key("SendEmail", &serde_json::json!(["{}"])).is_some());
-            assert!(
-                send_dedupe_key("CallBackend", &serde_json::json!(["ListOutbox", "{}"])).is_none()
-            );
-            assert!(send_dedupe_key("ListEmails", &serde_json::json!(["a", "f", 50, 0])).is_none());
-            assert_eq!(
-                send_dedupe_key("CallBackend", &send),
-                send_dedupe_key("CallBackend", &send.clone())
-            );
-            let other = serde_json::json!(["SendEmail", "{\"to\":[\"c@d\"]}"]);
-            assert_ne!(
-                send_dedupe_key("CallBackend", &send),
-                send_dedupe_key("CallBackend", &other)
-            );
-        }
-
-        #[tokio::test]
-        async fn an_identical_retry_joins_the_running_send_and_then_replays_it() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static RUNS: AtomicUsize = AtomicUsize::new(0);
-            let key = [42u8; 32];
-            let (release, released) = tokio::sync::oneshot::channel::<()>();
-            let first = tokio::spawn(deduplicated(key, async move {
-                RUNS.fetch_add(1, Ordering::SeqCst);
-                let _ = released.await;
-                Ok(serde_json::json!({"status": "sent"}))
-            }));
-            tokio::task::yield_now().await;
-            while !matches!(sends().get(&key), Some(SendSlot::Running(_))) {
-                tokio::task::yield_now().await;
-            }
-            let joined = tokio::spawn(deduplicated(key, async {
-                RUNS.fetch_add(1, Ordering::SeqCst);
-                Ok(serde_json::json!({"status": "second"}))
-            }));
-            tokio::task::yield_now().await;
-            release.send(()).unwrap();
-            assert_eq!(first.await.unwrap().unwrap()["status"], "sent");
-            assert_eq!(joined.await.unwrap().unwrap()["status"], "sent");
-            let replayed = deduplicated(key, async {
-                RUNS.fetch_add(1, Ordering::SeqCst);
-                Ok(serde_json::json!({"status": "third"}))
-            })
-            .await
-            .unwrap();
-            assert_eq!(replayed["status"], "sent");
-            assert_eq!(RUNS.load(Ordering::SeqCst), 1, "the message was sent once");
-        }
-
-        #[tokio::test]
-        async fn a_failed_send_is_forgotten_so_a_retry_sends_again() {
-            let key = [7u8; 32];
-            let failed = deduplicated(key, async { Err(IpcError::internal("smtp down")) }).await;
-            assert!(failed.is_err());
-            let retried = deduplicated(key, async { Ok(serde_json::json!({"status": "sent"})) })
-                .await
-                .unwrap();
-            assert_eq!(retried["status"], "sent");
         }
     }
 } // mod enabled

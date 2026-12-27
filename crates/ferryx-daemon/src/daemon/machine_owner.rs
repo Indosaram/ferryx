@@ -263,7 +263,7 @@ impl DaemonSessionService {
         added
     }
 
-    pub(crate) async fn machine_sessions_routed(
+    pub async fn machine_sessions_routed(
         self: &Arc<Self>,
         epoch: Epoch,
     ) -> Result<Sessions, String> {

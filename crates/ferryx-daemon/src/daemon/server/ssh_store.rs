@@ -2,8 +2,6 @@
 
 use super::*;
 
-pub(crate) use ferryx_foundation::runtime_paths::daemon_ssh_store_path;
-
 /// Tunnels are defined in their own file. `daemon_ssh_store_path` is the host
 /// store, which the daemon never writes and must never carry tunnel rows.
 pub(super) fn daemon_ssh_tunnels_store_path() -> PathBuf {

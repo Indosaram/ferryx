@@ -2,8 +2,8 @@
 
 use super::*;
 
-#[cfg(any(unix, test, feature = "test-support"))]
-pub(super) async fn rollback_transferred_readers<R, A, D>(
+#[cfg(any(unix, feature = "test-support"))]
+pub async fn rollback_transferred_readers<R, A, D>(
     relinquish: R,
     abort: impl FnOnce() -> A,
     decision: impl FnOnce() -> D,
@@ -35,8 +35,8 @@ where
 /// client-request ownership a transferred session keeps, and installing it is what makes this
 /// daemon an authoritative owner *before* it takes the PTY master. A record that disagrees with the
 /// predecessor's declaration, or is missing, refuses the session so the predecessor keeps it.
-#[cfg(any(unix, test, feature = "test-support"))]
-pub(super) fn adopt_transferred_ownership(
+#[cfg(any(unix, feature = "test-support"))]
+pub fn adopt_transferred_ownership(
     metadata: &RwLock<SessionMetaTable>,
     session_id: &str,
     declared: &DaemonSessionDetails,
@@ -78,7 +78,7 @@ const DESCRIBE_CONVERSATIONS_WAIT: Duration = Duration::from_secs(3);
 /// an id from the agent's launch arguments ([`DaemonServer::adopt_described_conversations`]
 /// decides that). All sessions are asked at once; one it does not answer for in time is left out.
 #[cfg(unix)]
-pub(super) async fn described_conversations(
+pub async fn described_conversations(
     predecessor: &crate::daemon::proxy::LegacyPeer,
     sessions: &[String],
 ) -> Vec<crate::daemon::agent_state::LearnedConversation> {
@@ -110,7 +110,7 @@ impl DaemonServer {
     /// the sessions this daemon now owns, after those its commit record named. Taken only while
     /// the agent runs without that id in its launch arguments: then the predecessor learned it
     /// from the agent, where an id the arguments do name may be one the agent has left.
-    pub(super) async fn adopt_described_conversations(
+    pub async fn adopt_described_conversations(
         &self,
         described: Vec<crate::daemon::agent_state::LearnedConversation>,
     ) {
@@ -152,7 +152,7 @@ impl DaemonServer {
 
     /// Takes over the conversations the committed predecessor learned from the agents of the
     /// sessions this daemon now owns. The predecessor still reports those it retained.
-    pub(super) fn adopt_learned_conversations(
+    pub fn adopt_learned_conversations(
         &self,
         conversations: Vec<crate::daemon::agent_state::LearnedConversation>,
     ) {
@@ -203,8 +203,8 @@ pub(super) async fn await_commit_decision(
 /// retirement): the adopted sessions are relinquished first, then the predecessor is told to
 /// abort. The abort is what resumes the readers it paused for the export; without it the
 /// predecessor keeps serving every session with its output frozen.
-#[cfg(any(unix, test, feature = "test-support"))]
-pub(super) async fn release_after_unconfirmed_commit<R, A>(
+#[cfg(any(unix, feature = "test-support"))]
+pub async fn release_after_unconfirmed_commit<R, A>(
     relinquish: R,
     abort: impl FnOnce() -> A,
 ) -> Result<(), String>
@@ -225,11 +225,8 @@ where
 
 /// Drops the ownership records a successor installed for sessions it handed back to the
 /// predecessor: a relinquished session must not leave this daemon claiming its workspace.
-#[cfg(any(unix, test, feature = "test-support"))]
-pub(super) fn release_adopted_ownership(
-    metadata: &RwLock<SessionMetaTable>,
-    session_ids: &[String],
-) {
+#[cfg(any(unix, feature = "test-support"))]
+pub fn release_adopted_ownership(metadata: &RwLock<SessionMetaTable>, session_ids: &[String]) {
     let mut records = metadata.write();
     for session_id in session_ids {
         records.remove(session_id);

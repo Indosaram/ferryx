@@ -24,10 +24,7 @@ pub fn effective_gateway_port() -> Result<u16, String> {
     .unwrap_or(REMOTE_GATEWAY_PORT))
 }
 
-pub(crate) fn qa_gateway_port(
-    run_id: Option<&str>,
-    value: Option<&str>,
-) -> Result<Option<u16>, String> {
+pub fn qa_gateway_port(run_id: Option<&str>, value: Option<&str>) -> Result<Option<u16>, String> {
     if !cfg!(feature = "local-split-qa") || !matches!(run_id, Some(id) if !id.trim().is_empty()) {
         return Ok(None);
     }
@@ -205,7 +202,7 @@ impl DaemonServer {
     ///
     /// The check and the start run under `remote_configure_lock` with the saved mode read inside
     /// it, so a configure (e.g. `Off`) racing a boot retry is never followed by a stale start.
-    pub(super) async fn restore_remote_gateway_once(&self, port: u16) -> Option<String> {
+    pub async fn restore_remote_gateway_once(&self, port: u16) -> Option<String> {
         let configure = self.remote_configure_lock.lock().await;
         let mut config = self.remote_state.config.read().clone();
         if self.remote_server_handle.lock().is_some() {
@@ -251,7 +248,7 @@ impl DaemonServer {
     /// successor.
     ///
     /// [`gateway_restore::MAX_DELAY`]: crate::daemon::gateway_restore::MAX_DELAY
-    pub(super) async fn retry_remote_gateway_restore(
+    pub async fn retry_remote_gateway_restore(
         self: Arc<Self>,
         port: u16,
         mut error: String,
@@ -349,7 +346,7 @@ impl DaemonServer {
 
     /// The listening gateway's port, starting the loopback-only listener when the saved mode is
     /// `Off` (see [`Self::issue_ssh_login_grant`]).
-    pub(super) async fn ensure_grant_gateway(
+    pub async fn ensure_grant_gateway(
         &self,
         loopback_port: u16,
     ) -> Result<u16, (&'static str, String)> {

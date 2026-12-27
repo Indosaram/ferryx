@@ -217,7 +217,7 @@ impl DaemonServer {
         }
     }
 
-    pub(super) async fn serve_dag_stream<R, W>(
+    pub async fn serve_dag_stream<R, W>(
         &self,
         reader: &mut R,
         write_half: &mut W,

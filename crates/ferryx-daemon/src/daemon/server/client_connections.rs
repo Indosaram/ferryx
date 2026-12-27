@@ -5,7 +5,7 @@ use super::*;
 /// Resolves once the connection's reader reaches EOF or an error, i.e. the client is gone. The
 /// probe only fills the buffer and never consumes bytes: when a pipelined request arrives
 /// instead it stays buffered for the next `read_line` and this future never resolves.
-pub(super) async fn wait_for_disconnect<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+pub async fn wait_for_disconnect<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
     let eof = std::future::poll_fn(|cx| {
         std::pin::Pin::new(&mut *reader)
             .poll_fill_buf(cx)
@@ -24,7 +24,7 @@ pub(super) async fn wait_for_disconnect<R: tokio::io::AsyncBufRead + Unpin>(read
 /// never leaves the connection task parked. The EOF probe only fills the buffer and never
 /// consumes bytes; a pipelined request keeps the park waiting on release alone.
 #[cfg(feature = "local-split-qa")]
-pub(super) async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(
+pub async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(
     session_id: &str,
     reader: &mut R,
 ) -> bool {
@@ -38,7 +38,7 @@ pub(super) async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 #[cfg(not(feature = "local-split-qa"))]
-pub(super) async fn qa_hold_write_ack<R>(_session_id: &str, _reader: &mut R) -> bool {
+pub async fn qa_hold_write_ack<R>(_session_id: &str, _reader: &mut R) -> bool {
     true
 }
 
@@ -117,7 +117,7 @@ impl DaemonServer {
             .into_iter()
             .filter_map(|id| self.terminal_service.get_session(&id)?.pid())
             .collect();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let pane_pids: Vec<u32> = pane_pids
             .into_iter()
             .chain(self.test_pane_pids.lock().iter().copied())

@@ -203,7 +203,7 @@ impl DaemonServer {
         }
     }
 
-    pub(super) fn rearm_paired_proxy(
+    pub fn rearm_paired_proxy(
         &self,
         session_id: &str,
         descriptor: crate::terminal::paired_daemon::Descriptor,

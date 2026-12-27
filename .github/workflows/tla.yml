@@ -134,7 +134,7 @@ jobs:
             f=$(bun scripts/lib/crate-features.mjs crates/ferryx-daemon-client/Cargo.toml) &&
             cargo test --manifest-path crates/ferryx-daemon-client/Cargo.toml $f --lib -- trace_export_agent_state --test-threads=1 &&
             f=$(bun scripts/lib/crate-features.mjs crates/ferryx-daemon/Cargo.toml) &&
-            cargo test --manifest-path crates/ferryx-daemon/Cargo.toml $f --lib -- trace_export_agent_state --test-threads=1
+            cargo test --manifest-path crates/ferryx-daemon/Cargo.toml $f --test server_internals -- trace_export_agent_state --test-threads=1
         run: bash scripts/farm-test/ferryx-test.sh
 
       - name: Validate positive NDJSON traces against TLA+ trace specs

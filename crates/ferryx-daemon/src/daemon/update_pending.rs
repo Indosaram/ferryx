@@ -80,7 +80,7 @@ fn mark_retire_sent(runtime_dir: &Path) {
 }
 
 /// The info line logged when the old owner accepts RetireWhenIdle (QA Q09 counts it).
-const RETIRE_SENT_LOG: &str =
+pub const RETIRE_SENT_LOG: &str =
     "Sent RetireWhenIdle; the running daemon exits once its terminals close";
 
 /// Enters the pending state for the owner whose control endpoint lives in runtime_dir: reads
@@ -96,7 +96,7 @@ pub async fn enter(runtime_dir: &Path, running_version: Option<String>) -> Updat
 
 /// enter without the RetireWhenIdle info line; returns the line enter must log, which is Some
 /// only when RetireWhenIdle was accepted on this call, so once per runtime dir per GUI run.
-async fn enter_and_decide_log(
+pub async fn enter_and_decide_log(
     runtime_dir: &Path,
     running_version: Option<String>,
 ) -> (UpdatePending, Option<&'static str>) {
@@ -212,7 +212,7 @@ fn upgrade_already_accepted(runtime_dir: &Path) -> bool {
 
 /// How a protocol mismatch with the running owner was resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MismatchResolution {
+pub enum MismatchResolution {
     /// The owner accepted RequestUpgrade (now or earlier this run) and hands over to the newest
     /// generation; nothing else is sent, and the owner is not asked to retire.
     UpgradeAccepted,
@@ -221,7 +221,7 @@ pub(crate) enum MismatchResolution {
 }
 
 impl MismatchResolution {
-    pub(crate) fn into_error(self) -> IpcError {
+    pub fn into_error(self) -> IpcError {
         match self {
             MismatchResolution::UpgradeAccepted => IpcError::new(
                 IpcErrorCode::DaemonRetiring,
@@ -239,7 +239,7 @@ impl MismatchResolution {
 /// fails. When upgrade is None (Windows), the pending state is entered directly. An accepted
 /// upgrade is remembered for UPGRADE_HANDOVER_WINDOW, so mismatches during the handover neither
 /// request it again nor send RetireWhenIdle. Never sends Shutdown.
-pub(crate) async fn resolve_mismatch<Fut>(
+pub async fn resolve_mismatch<Fut>(
     runtime_dir: &Path,
     running_version: Option<String>,
     upgrade: Option<Fut>,
@@ -274,7 +274,3 @@ where
     tracing::warn!(code = "DAEMON_UPDATE_PENDING", "{}", pending.log_line());
     MismatchResolution::Pending(pending)
 }
-
-#[cfg(test)]
-#[path = "update_pending_tests.rs"]
-mod tests;

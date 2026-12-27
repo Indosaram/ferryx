@@ -156,7 +156,7 @@ impl DaemonSessionService {
         Ok(())
     }
 
-    pub(crate) async fn recover_retained_session(
+    pub async fn recover_retained_session(
         &self,
         id: &str,
         paired_hosts: &crate::paired_host::service::PairedHostService,
@@ -303,7 +303,7 @@ impl DaemonSessionService {
     }
 
     /// Cooperatively drains all retained SSH/paired sessions across all adopted legacy peers.
-    pub(crate) async fn drain_retained_sessions(
+    pub async fn drain_retained_sessions(
         &self,
         paired_hosts: &crate::paired_host::service::PairedHostService,
     ) -> usize {

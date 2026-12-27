@@ -308,9 +308,10 @@ async fn test_serve_dag_stream_inventory_and_unsubscribe() {
     std::fs::create_dir_all(&runs_dir).expect("create runs dir");
 
     let run_file = runs_dir.join("run-1.json");
-    let run_content = include_str!(
-        "../../../../../crates/ferryx-dag/src/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json"
-    );
+    let run_content = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ferryx-dag/src/testdata/dag_081e597f-0aa8-4a20-a826-4e3d045aacef.json"
+    ));
     std::fs::write(&run_file, run_content).expect("write run");
 
     let (mut client_duplex, server_duplex) = tokio::io::duplex(4096);
@@ -4282,9 +4283,10 @@ async fn subscribe_grid_folds_queued_output_into_one_frame() {
 #[tokio::test]
 async fn attach_stream_carries_the_daemons_screen_readings() {
     use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
-    const APPROVAL_SCREEN: &str = include_str!(
-        "../../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
-    );
+    const APPROVAL_SCREEN: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    ));
     let (directory, script) = ferryx_foundation::blocking::run_blocking(|| {
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("fake-agent");

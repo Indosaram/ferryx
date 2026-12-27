@@ -7,9 +7,6 @@ use std::sync::Arc;
 
 use axum::Router;
 
-#[cfg(test)]
-#[path = "../../../../src-tauri/tests/support/machine_input_fixture.rs"]
-pub(crate) mod machine_input_fixture;
 #[path = "machine_owner_socket.rs"]
 pub mod machine_owner_socket;
 #[cfg(feature = "hub")]

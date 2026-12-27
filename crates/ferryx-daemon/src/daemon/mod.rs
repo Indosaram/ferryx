@@ -12,14 +12,14 @@ pub use ferryx_daemon_protocol::control;
 // (`crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
 pub use ferryx_remote_gateway::daemon::dag_service;
-pub(crate) mod gateway_restore;
+pub mod gateway_restore;
 pub mod git_hook_install;
 pub mod git_shim_install;
 pub mod handover;
-pub(crate) mod instance_lock;
+pub mod instance_lock;
 pub mod pid1_init;
 // Predecessor-authored handover request that authorizes one HandoverCandidate start (todo 8).
-pub(crate) mod handover_request;
+pub mod handover_request;
 #[cfg(unix)]
 pub mod handover_socket;
 pub mod handover_transaction;
@@ -43,7 +43,7 @@ pub use ferryx_daemon_protocol::manifest;
 #[cfg(feature = "mail")]
 pub use ferryx_remote_gateway::daemon::mail_watcher_host;
 pub mod owner_admission;
-pub(crate) mod paired_ssh_panes;
+pub mod paired_ssh_panes;
 pub mod parent_notice;
 pub use ferryx_daemon_client::daemon::protocol;
 pub use ferryx_foundation::perf_counters;
@@ -62,7 +62,7 @@ pub use ferryx_remote_gateway::daemon::resource_usage;
 // Heavy/quiet workload windows: the daemon semaphore behind `ferryx-cli run --window`.
 pub use ferryx_remote_gateway::daemon::workload_window;
 pub mod rollback;
-pub(crate) mod runtime_fs;
+pub mod runtime_fs;
 pub mod runtime_stage;
 pub mod server;
 pub use ferryx_terminal::session_lifecycle;
@@ -71,8 +71,6 @@ pub mod sidebar_snapshot;
 pub mod split_journal;
 pub mod supervisor;
 pub mod tunnel_dispatch;
-#[cfg(all(test, unix))]
-mod tunnel_dispatch_tests;
 #[cfg(feature = "hub")]
 pub use ferryx_hub_runtime::daemon::supervisor_lease_role;
 #[cfg(feature = "hub")]
@@ -82,12 +80,8 @@ pub mod supervisor_linux;
 pub mod supervisor_windows;
 pub mod update_pending;
 pub use ferryx_remote_gateway::daemon::workspace_service;
-#[cfg(test)]
-pub mod recovery_consistency_tests;
 pub mod supervisor_peer;
 pub mod supervisor_peer_win;
-#[cfg(all(test, unix))]
-pub mod tunnel_forwarding;
 
 pub use ferryx_remote_gateway::machine_backend::MachineServices;
 

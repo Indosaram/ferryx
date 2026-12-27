@@ -5,7 +5,7 @@ use super::*;
 /// Whether `observation` shows another prompt occurrence (or none) than the last one seen for its
 /// session. Bounded by forgetting everything past [PROMPT_MOVED_SESSIONS] sessions: a forgotten
 /// session only costs one spare push.
-pub(super) fn prompt_moved(
+pub fn prompt_moved(
     shown: &mut HashMap<String, Option<String>>,
     observation: &crate::agent_control::events::AgentObservation,
 ) -> bool {
@@ -71,7 +71,7 @@ pub(super) async fn relay_panel_session(
     let _ = state.handle_panel_frame(&payload).await;
 }
 
-pub(super) fn emit_panel_resync(desktop: &broadcast::Sender<DaemonRemoteEvent>, reason: &str) {
+pub fn emit_panel_resync(desktop: &broadcast::Sender<DaemonRemoteEvent>, reason: &str) {
     let _ = desktop.send(panel_resync_event(reason));
 }
 
@@ -88,7 +88,7 @@ pub const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
 
 /// The desktop event for one `agentPromptChanged` frame. A frame that is not a JSON object is
 /// logged and skipped: relaying it as a null payload would tell no row anything.
-pub(super) fn prompt_changed_event(frame: &str) -> Option<DaemonRemoteEvent> {
+pub fn prompt_changed_event(frame: &str) -> Option<DaemonRemoteEvent> {
     match serde_json::from_str::<serde_json::Value>(frame) {
         Ok(payload) if payload.is_object() => Some(DaemonRemoteEvent {
             event: crate::agent_control::events::AGENT_PROMPT_CHANGED_FRAME.to_string(),

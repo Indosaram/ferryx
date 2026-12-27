@@ -20,7 +20,7 @@ pub(super) const TRASH_SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 
 pub(super) async fn refresh_ssh_config(
     paired_hosts: crate::paired_host::service::PairedHostService,
 ) {
-    if cfg!(any(test, feature = "test-support")) {
+    if cfg!(feature = "test-support") {
         return;
     }
     let (Ok(hosts), Some(home)) = (paired_hosts.list().await, dirs::home_dir()) else {
@@ -66,7 +66,7 @@ impl Drop for PairedInventoryWatch {
 impl DaemonServer {
     /// Pairs the signed-in account's machines, then opens agent control. Signing in is the whole
     /// consent: an account whose machines are all paired should not also require a switch.
-    pub(super) async fn reconcile_and_open_account_machines<F>(
+    pub async fn reconcile_and_open_account_machines<F>(
         &self,
         reconcile: F,
     ) -> crate::paired_host::account_reconcile::ReconcileReport
@@ -83,7 +83,7 @@ impl DaemonServer {
 
     /// [`RemoteGatewayState::open_agent_control_for_account`] off the runtime. True when this call
     /// opened agent control.
-    pub(super) async fn open_agent_control_for_account(&self) -> bool {
+    pub async fn open_agent_control_for_account(&self) -> bool {
         let state = std::sync::Arc::clone(self.remote_state());
         let opened = ferryx_foundation::blocking::run_blocking(move || {
             state.open_agent_control_for_account().map_err(|error| {
@@ -155,7 +155,7 @@ impl DaemonServer {
     /// this daemon Draining or Retired: the successor owns paired-hosts.v1.json from then on, and
     /// a probe here could revoke a host and rewrite that file under the successor (which then
     /// adopts that write as an external change).
-    pub(super) fn spawn_paired_host_probe(
+    pub fn spawn_paired_host_probe(
         self: &Arc<Self>,
         cadence: crate::paired_host::client::ProbeCadence,
     ) -> tokio::task::JoinHandle<()> {
@@ -210,7 +210,7 @@ impl DaemonServer {
     /// is skipped. The first device the account admits here opens agent control at once and starts
     /// a pass: the machine that enrolled first had nothing to pair at its own start. Stops with
     /// the daemon and once a handover leaves it Draining or Retired.
-    pub(super) fn spawn_account_reconcile(
+    pub fn spawn_account_reconcile(
         self: &Arc<Self>,
         interval: Duration,
     ) -> tokio::task::JoinHandle<()> {
@@ -394,7 +394,7 @@ impl DaemonServer {
 
     /// Starts this daemon's watcher over its paired hosts' agent sessions and the forwarder of
     /// its changes to the desktop, whatever the hub or the supervisor lease does.
-    pub(super) fn start_paired_fleet(self: &Arc<Self>) {
+    pub fn start_paired_fleet(self: &Arc<Self>) {
         let fleet_owner = Arc::downgrade(self);
         let watcher =
             crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
@@ -412,7 +412,7 @@ impl DaemonServer {
     }
 
     /// True while the server is alive and has not handed its authority to a successor.
-    pub(super) fn owns_paired_host_inventory(server: &std::sync::Weak<Self>) -> bool {
+    pub fn owns_paired_host_inventory(server: &std::sync::Weak<Self>) -> bool {
         server.upgrade().is_some_and(|server| {
             !matches!(
                 server.handover_manager.status(),
@@ -425,9 +425,7 @@ impl DaemonServer {
     /// Forwards direct/relay route transitions to the GUI under `paired_host_route_changed`.
     /// The subscription is taken here, synchronously, before the accept loop can serve a
     /// `PairedHostRouteList`, so a transition never falls between a list and its events.
-    pub(super) fn spawn_paired_host_route_forwarder(
-        self: &Arc<Self>,
-    ) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_paired_host_route_forwarder(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let routes = crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.clone();
         let events = routes.subscribe();
         let server = Arc::downgrade(self);
