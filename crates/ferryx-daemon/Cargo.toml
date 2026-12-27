@@ -181,3 +181,23 @@ regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1.53", features = ["test-util"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[[test]]
+name = "daemon_client_transport"
+path = "tests/daemon_client_transport/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_handover_control"
+path = "tests/daemon_handover_control/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_paired_supervisor"
+path = "tests/daemon_paired_supervisor/main.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "daemon_server_session"
+path = "tests/daemon_server_session/main.rs"
+required-features = ["test-support"]
