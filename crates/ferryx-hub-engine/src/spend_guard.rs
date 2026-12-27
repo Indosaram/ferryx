@@ -3,7 +3,7 @@
 //! The hub never buys credit, resets a quota, enables overage or switches account, provider or
 //! model on a harness's offer. Every agent run the core or a queue starts asks [`hold`] and
 //! [`model_for`] first. A question offering to spend ends the run; three offers on a harness
-//! inside ten minutes, or one in a review, fence it. A run that fails with a provider overage
+//! inside ten minutes fence it. A run that fails with a provider overage
 //! fences the harness, and an exhausted quota blocks the lane (or, without one, fences the
 //! harness). The owner's `resume` lifts the harness fences known where he says it, on whichever
 //! computer they stand ([`crate::supervisor::owner_decision`]); a take-over keeps the others
@@ -841,13 +841,19 @@ pub async fn hub_model_for(
 }
 
 /// Records a harness question that offers to spend; the run that asked it must end with the
-/// returned refusal.
+/// returned refusal. A request to run something offers nothing, whatever words it holds.
 pub async fn observe_question(
     pool: &SqlitePool,
     harness: &str,
     request_id: &str,
     prompt: &serde_json::Value,
 ) -> Result<Option<Refusal>> {
+    if matches!(
+        prompt["request_kind"].as_str(),
+        Some("permission" | "approval")
+    ) {
+        return Ok(None);
+    }
     let asked = serde_json::json!({
         "type": "dialog",
         "title": prompt["title"],
@@ -892,7 +898,7 @@ pub async fn observe_failure(
 }
 
 /// Fences `harness` for `reason` until the owner says "resume", unless it is fenced already.
-pub async fn fence_harness(pool: &SqlitePool, harness: &str, reason: &str) -> Result<()> {
+async fn fence_harness(pool: &SqlitePool, harness: &str, reason: &str) -> Result<()> {
     let session = harness_session(harness);
     if guard_request(pool, &session).await.allow() {
         let now = chrono::Utc::now().timestamp_millis();
@@ -2090,6 +2096,35 @@ mod tests {
             let fenced = !guard_request(&pool, &harness_session("h")).await.allow();
             assert_eq!(fenced, limit && goal.is_none(), "{goal:?} {message}");
             resume(&pool).await.unwrap();
+        }
+    }
+
+    /// Only repeated offers fence a harness: neither one question with such words nor any number
+    /// of requests to run something does.
+    #[tokio::test]
+    async fn a_harness_is_fenced_by_repeated_offers_and_not_by_permission_requests() {
+        let pool = crate::storage::memory().await.unwrap();
+        for (id, kind) in [
+            ("p1", "permission"),
+            ("p2", "approval"),
+            ("p3", "permission"),
+        ] {
+            let prompt = serde_json::json!({
+                "request_kind": kind,
+                "title": "Run: rg \"switch account\"",
+            });
+            let refusal = observe_question(&pool, "h", id, &prompt).await.unwrap();
+            assert_eq!(refusal, None, "{kind}");
+        }
+        let prompt = serde_json::json!({
+            "request_kind": "question",
+            "title": "Buy credits to continue?",
+        });
+        for (id, fenced) in [("q1", false), ("q2", false), ("q3", true)] {
+            let refusal = observe_question(&pool, "h", id, &prompt).await.unwrap();
+            assert_eq!(refusal, Some(Refusal::CreditPurchase));
+            let held = hold(&pool, "h", None).await.unwrap();
+            assert_eq!(held.is_some(), fenced, "{id}");
         }
     }
 

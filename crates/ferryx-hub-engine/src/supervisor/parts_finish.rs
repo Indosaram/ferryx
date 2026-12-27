@@ -778,20 +778,14 @@ impl Finisher {
         }
     }
 
-    /// The failure to store for a review that asked `prompt`. One that offers to spend is how some
-    /// harnesses say that the plan is used up. It fences the harness at once: a review is asked for
-    /// again by itself, and may take longer than the time in which repeated offers are counted.
+    /// The failure to store for a review that asked `prompt`. An offer to spend is recorded as for
+    /// any other run and uses up an attempt, so a harness that keeps offering is not asked forever.
     async fn asked(&self, harness: &str, request_id: &str, prompt: &serde_json::Value) -> String {
         let offered = crate::spend_guard::observe_question(&self.pool, harness, request_id, prompt);
-        let refusal = match offered.await {
-            Ok(Some(refusal)) => refusal,
-            Ok(None) => return "the reviewer asked a question instead of answering".to_owned(),
-            Err(error) => return format!("a question was not checked for a spend offer: {error}"),
-        };
-        let fenced = crate::spend_guard::fence_harness(&self.pool, harness, refusal.as_str());
-        match fenced.await {
-            Ok(()) => format!("{LIMITED}{}", refusal.message()),
-            Err(error) => format!("{} (not fenced: {error})", refusal.message()),
+        match offered.await {
+            Ok(Some(refusal)) => refusal.message().to_owned(),
+            Ok(None) => "the reviewer asked a question instead of answering".to_owned(),
+            Err(error) => format!("a question was not checked for a spend offer: {error}"),
         }
     }
 
