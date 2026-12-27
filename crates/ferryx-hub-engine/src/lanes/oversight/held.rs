@@ -80,9 +80,11 @@ pub(super) async fn held_by_us(
     }
 }
 
-/// Whether recovery has an open usage limit or outage of `lane`'s pane. Its retry clears the
-/// pane's fault for as long as the new turn runs, and a ceiling hold in that time would stop
-/// recovery from resuming an agent that was only waiting.
+/// Whether `lane`'s own pane still waits to be resumed in a usage limit or outage recovery has
+/// open. One incident can cover several panes of a computer; each is named only until it works
+/// again, so the others never hold it. A retry clears the pane's fault for as long as the new turn
+/// runs, and a ceiling hold in that time would stop recovery from resuming an agent that was only
+/// waiting.
 pub(super) async fn recovering(pool: &SqlitePool, lane: &LaneRef) -> Result<bool> {
     let Some(pane) = lane.pane.as_deref() else {
         return Ok(false);

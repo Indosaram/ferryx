@@ -9,6 +9,18 @@ fn asked_after_outage(n: usize) -> String {
     )
 }
 
+/// The session to try after `tried`: the next failing one, in turn, so that one whose retries
+/// always fail never keeps the others waiting.
+fn next_probe(faulted: &[SessionRef], tried: &SessionRef) -> Option<SessionRef> {
+    let first = |a: &&SessionRef, b: &&SessionRef| a.as_str().cmp(b.as_str());
+    faulted
+        .iter()
+        .filter(|r| r.as_str() > tried.as_str())
+        .min_by(first)
+        .or_else(|| faulted.iter().min_by(first))
+        .cloned()
+}
+
 impl RecoveryScheduler {
     pub(in super::super) async fn upstream(
         &self,
@@ -35,6 +47,7 @@ impl RecoveryScheduler {
         // A confirmed member that faults again is no longer confirmed: it leaves `done` and
         // is retried on the backoff, in this same incident.
         for r in &faulted {
+            inc.left.remove(r);
             if !st.sent.contains_key(r) && inc.done.remove(r) {
                 inc.attempts += 1;
                 inc.hold
@@ -61,12 +74,21 @@ impl RecoveryScheduler {
             }
         }
         faulted.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        // Whether a member still waits is read from that member alone: one that works again
+        // without a pending resume leaves at once, whatever the others do.
+        let left: Vec<SessionRef> = inc
+            .open_members()
+            .into_iter()
+            .filter(|r| obs.contains_key(*r) && !faulted.contains(*r) && !st.sent.contains_key(*r))
+            .cloned()
+            .collect();
+        inc.left.extend(left);
         // A member that is in the fleet but not observed this pass (unreadable, or showing a
         // prompt) is neither gone nor recovered: nothing closes while one is held (L2).
         let held = inc
-            .ever
-            .iter()
-            .any(|r| !inc.done.contains(r) && !obs.contains_key(r) && !st.gone(r, now, confirm));
+            .open_members()
+            .into_iter()
+            .any(|r| !obs.contains_key(r) && !st.gone(r, now, confirm));
         let mut pending: Vec<SessionRef> = st
             .sent
             .keys()
@@ -89,7 +111,7 @@ impl RecoveryScheduler {
                 inc.failed_try_ms = Some(sent_at);
                 inc.succeeded = false;
                 inc.done.remove(&r);
-                inc.primary = r.clone();
+                inc.primary = next_probe(&faulted, &r).unwrap_or(r);
                 inc.attempts += 1;
                 inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
             } else if o.progress {
@@ -105,24 +127,25 @@ impl RecoveryScheduler {
                 inc.attempts += 1;
                 inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
                 if !inc.succeeded {
-                    inc.primary = r;
+                    inc.primary = next_probe(&faulted, &r).unwrap_or(r);
                 }
             }
         }
-        let (kind, summary) = if inc.escalated.is_none() {
-            let summary = format!(
-                "Retrying {} after upstream errors",
-                sessions(inc.ever.len())
-            );
-            (ActionKind::Retried, summary)
-        } else {
-            (ActionKind::Escalated, asked_after_outage(inc.ever.len()))
-        };
-        self.row(inc, kind, summary, true, now).await;
+        // With nobody left to retry the incident closes below.
+        let open = inc.open_members().len();
+        if open > 0 {
+            let (kind, summary) = if inc.escalated.is_none() {
+                let summary = format!("Retrying {} after upstream errors", sessions(open));
+                (ActionKind::Retried, summary)
+            } else {
+                (ActionKind::Escalated, asked_after_outage(open))
+            };
+            self.row(inc, kind, summary, true, now).await;
+        }
         if !inc.succeeded && !st.sent.contains_key(&inc.primary) {
             if !faulted.contains(&inc.primary) {
-                match faulted.first() {
-                    Some(next) => inc.primary = next.clone(),
+                match next_probe(&faulted, &inc.primary) {
+                    Some(next) => inc.primary = next,
                     None if !held => inc.succeeded = true,
                     None => {}
                 }
@@ -133,6 +156,9 @@ impl RecoveryScheduler {
                         inc.failed_try_ms = Some(now);
                         inc.attempts += 1;
                         inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
+                        if let Some(next) = next_probe(&faulted, &inc.primary) {
+                            inc.primary = next;
+                        }
                     }
                 }
             }
@@ -153,6 +179,9 @@ impl RecoveryScheduler {
             inc.failed_try_ms = Some(now);
             inc.attempts += 1;
             inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
+            if let Some(next) = next_probe(&faulted, &inc.primary) {
+                inc.primary = next;
+            }
         }
         if inc.succeeded {
             for r in &faulted {
@@ -224,7 +253,7 @@ impl RecoveryScheduler {
             && inc.escalated.is_none()
             && inc.failed_try_ms.is_some_and(|at| at >= deadline)
         {
-            let n = inc.ever.len();
+            let n = inc.open_members().len();
             let mins = minutes(budget);
             let every = minutes(every_secs(rules) * 1000);
             self.escalate(

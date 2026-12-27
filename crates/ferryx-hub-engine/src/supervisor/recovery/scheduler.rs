@@ -102,6 +102,9 @@ struct Incident {
     escalated: Option<SessionRef>,
     ever: HashSet<SessionRef>,
     done: HashSet<SessionRef>,
+    /// Members that work again without a resume from here, by themselves or because the owner
+    /// continued them. One that faults again is a member anew.
+    left: HashSet<SessionRef>,
     last_row: String,
     /// Sessions sent the resume text that then showed no output at all: neither confirmed nor
     /// failed, so never counted as resumed (H3). Retried on the backoff like a failed probe.
@@ -118,6 +121,19 @@ struct Incident {
     stopped: HashSet<SessionRef>,
     /// What each option of the open card does, by index.
     choices: Vec<Choice>,
+}
+
+impl Incident {
+    /// The sessions the incident still has: neither resumed nor working again by themselves.
+    fn open_members(&self) -> Vec<&SessionRef> {
+        let mut refs: Vec<&SessionRef> = self
+            .ever
+            .iter()
+            .filter(|r| !self.done.contains(*r) && !self.left.contains(*r))
+            .collect();
+        refs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        refs
+    }
 }
 
 /// A row an earlier run left live, with its sessions this run has not seen yet.

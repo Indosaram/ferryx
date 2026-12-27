@@ -5,7 +5,7 @@ impl RecoveryScheduler {
     /// The owner tapped option `option_index` of the recovery card `prompt_id`.
     ///
     /// - keep going: the card closes, the incident gets a fresh retry budget and restart count;
-    /// - stop: every member still in the fleet is interrupted once (a failure keeps the card
+    /// - stop: every member that still waits in the fleet is interrupted once (a failure keeps the card
     ///   open and a delivered Ctrl-C is never repeated), the incident closes with a `Stopped`
     ///   row and the sessions are left alone from then on;
     /// - leave: the incident closes and the sessions are left alone.
@@ -55,13 +55,12 @@ impl RecoveryScheduler {
                 st.incidents.push(inc);
             }
             Choice::Stop => {
-                let mut members: Vec<SessionRef> = inc
-                    .ever
-                    .iter()
+                let members: Vec<SessionRef> = inc
+                    .open_members()
+                    .into_iter()
                     .filter(|r| st.present.contains(*r) && !inc.stopped.contains(*r))
                     .cloned()
                     .collect();
-                members.sort_by(|a, b| a.as_str().cmp(b.as_str()));
                 for r in members {
                     if let Err(error) = self.deps.control.stop(&r).await {
                         self.put_back(&mut st, inc, refused);

@@ -184,6 +184,10 @@ struct World {
     unreadable: Mutex<HashSet<SessionRef>>,
     /// While set, `send` fails (nothing typed).
     fail_send: AtomicBool,
+    /// Sessions nothing can be sent to.
+    refuses: Mutex<HashSet<SessionRef>>,
+    /// Sessions whose provider stays down although `up` is set.
+    down: Mutex<HashSet<SessionRef>>,
     up: AtomicBool,
     /// While set, a send produces no typed event at all.
     mute: AtomicBool,
@@ -268,7 +272,7 @@ impl SessionControl for World {
         Ok(())
     }
     async fn send(&self, session: &SessionRef, text: &str) -> Result<()> {
-        if self.fail_send.load(Ordering::SeqCst) {
+        if self.fail_send.load(Ordering::SeqCst) || self.refuses.lock().unwrap().contains(session) {
             return Err(HubError::message("send failed"));
         }
         let n = {
@@ -279,7 +283,8 @@ impl SessionControl for World {
         if self.mute.load(Ordering::SeqCst) || self.spinner.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let report = if self.up.load(Ordering::SeqCst) {
+        let down = self.down.lock().unwrap().contains(session);
+        let report = if self.up.load(Ordering::SeqCst) && !down {
             format!("continuing the work ({n})")
         } else {
             format!("{} ({n})", self.error.lock().unwrap())
@@ -1499,6 +1504,96 @@ async fn an_open_outage_does_not_name_a_session_that_works_again() {
     assert!(rows[0].live);
     assert_eq!(rows[0].evidence.len(), 3);
     assert!(rows[0].evidence.iter().all(|e| e.id != sent[0].as_str()));
+}
+
+/// Two idle panes of one computer, as after a turn that ended in an error.
+fn two_idle_panes() -> Vec<FleetSession> {
+    ["s1", "s2"]
+        .into_iter()
+        .map(|id| session("mac-2", id, "claude", "idle", "provider", T0))
+        .collect()
+}
+
+fn named(row: &ActionEntry) -> Vec<String> {
+    row.evidence.iter().map(|e| e.id.clone()).collect()
+}
+
+/// A pane that works again without a resume from recovery leaves the open outage at once, also
+/// when the incident was opened for it. It is a member again when it fails again, and the
+/// owner's "stop" does not reach it while it works.
+#[tokio::test]
+async fn a_pane_continued_by_the_owner_leaves_an_open_outage_at_once() {
+    let rig = rig(two_idle_panes(), BAD_GATEWAY);
+    rig.sched.tick().await;
+    rig.outbreak(BAD_GATEWAY);
+    rig.sched.tick().await;
+    let (s1, s2) = (rig.refs[0].clone(), rig.refs[1].clone());
+    assert_eq!(named(&rig.rows()[0]), [s1.to_string(), s2.to_string()]);
+    assert_eq!(rig.rows()[0].session_ref.as_ref(), Some(&s1));
+
+    rig.world.push(&s1, "carrying on with the task");
+    rig.step(1_000).await;
+    let row = rig.rows().remove(0);
+    assert!(row.live);
+    assert_eq!(named(&row), [s2.to_string()]);
+    assert_eq!(row.session_ref.as_ref(), Some(&s2));
+
+    // It stays out while it asks a question.
+    rig.world.unreadable.lock().unwrap().insert(s1.clone());
+    rig.step(1_000).await;
+    assert_eq!(named(&rig.rows()[0]), [s2.to_string()]);
+    rig.world.unreadable.lock().unwrap().clear();
+
+    rig.world.push(&s1, BAD_GATEWAY);
+    rig.step(1_000).await;
+    assert_eq!(rig.rows().len(), 1);
+    assert_eq!(named(&rig.rows()[0]), [s1.to_string(), s2.to_string()]);
+
+    rig.world.push(&s1, "carrying on with the task");
+    for _ in 0..120 {
+        if !rig.opened().is_empty() {
+            break;
+        }
+        rig.step(30_000).await;
+    }
+    let card = rig.opened().remove(0);
+    rig.sched
+        .answer_card(&card.prompt.prompt_id, 1)
+        .await
+        .unwrap();
+    let ops = rig.world.ops();
+    let stops: Vec<&String> = ops.iter().filter(|op| op.starts_with("stop ")).collect();
+    assert_eq!(stops, [&format!("stop {s2}")]);
+}
+
+/// A pane that cannot be resumed, because nothing can be sent to it or its provider stays down,
+/// keeps no other pane of the outage waiting.
+#[tokio::test]
+async fn a_probe_that_always_fails_does_not_block_the_other_panes() {
+    for sendable in [false, true] {
+        let rig = rig(two_idle_panes(), BAD_GATEWAY);
+        rig.sched.tick().await;
+        rig.outbreak(BAD_GATEWAY);
+        rig.sched.tick().await;
+        let (s1, s2) = (rig.refs[0].clone(), rig.refs[1].clone());
+        let failing = if sendable {
+            &rig.world.down
+        } else {
+            &rig.world.refuses
+        };
+        failing.lock().unwrap().insert(s1.clone());
+        rig.world.up.store(true, Ordering::SeqCst);
+        rig.step(MIN).await;
+        assert_eq!(rig.world.sends_to(&s1), usize::from(sendable));
+        assert_eq!(rig.world.sends_to(&s2), 0, "one probe at a time");
+        rig.step(1_000).await;
+        rig.step(2 * MIN).await;
+        assert_eq!(rig.world.sends_to(&s2), 1, "sendable: {sendable}");
+        rig.step(MIN).await;
+        let row = rig.rows().remove(0);
+        assert!(row.live, "sendable: {sendable}");
+        assert_eq!(named(&row), [s1.to_string()], "sendable: {sendable}");
+    }
 }
 
 /// A legacy goal lane an earlier version deferred until the supervisor's usage limit reset is

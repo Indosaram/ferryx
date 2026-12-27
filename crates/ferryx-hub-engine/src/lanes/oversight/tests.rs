@@ -1176,7 +1176,8 @@ async fn a_limit_nobody_resumes_is_told_in_the_end() {
 }
 
 /// A turn that recovery started in an outage runs without a fault. It does not end at the ceiling
-/// while recovery has the pane; an incident of another pane, or a closed one, holds nothing.
+/// while recovery has the pane. An open incident of the same computer that names only another pane,
+/// or does not name this one any more, holds nothing.
 #[tokio::test]
 async fn the_ceiling_does_not_end_a_run_that_recovery_is_retrying() {
     for (session, retried) in [("local:pane-1", true), ("local:pane-2", false)] {
@@ -1195,10 +1196,15 @@ async fn the_ceiling_does_not_end_a_run_that_recovery_is_retrying() {
         rig.minutes(231, 280).await;
         let lane_held = || crate::supervisor::hold::lane_held(&rig.pool, "ledger");
         assert_eq!(!lane_held().await.unwrap(), retried, "{session}");
-        sqlx::query("UPDATE supervisor_actions SET live = 0")
-            .execute(&rig.pool)
-            .await
-            .unwrap();
+        // The pane works again; the incident stays open for another one.
+        sqlx::query(
+            "UPDATE supervisor_actions
+                SET evidence_json =
+                    json_array(json_object('kind', 'session', 'id', 'local:pane-2'))",
+        )
+        .execute(&rig.pool)
+        .await
+        .unwrap();
         rig.minutes(281, 288).await;
         assert_eq!(!lane_held().await.unwrap(), retried, "{session}");
         // The minutes it worked still count.

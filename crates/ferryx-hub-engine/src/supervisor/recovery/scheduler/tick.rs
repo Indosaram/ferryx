@@ -51,6 +51,7 @@ fn new_incident(
         escalated: None,
         ever: HashSet::from([primary]),
         done: HashSet::new(),
+        left: HashSet::new(),
         last_row: String::new(),
         silent: HashSet::new(),
         restarts: 0,
@@ -389,13 +390,22 @@ impl RecoveryScheduler {
         live: bool,
         now: i64,
     ) {
-        // An open incident names only the sessions it still has: a resumed one works again.
-        let mut refs: Vec<&SessionRef> = inc
-            .ever
+        // An open incident names only the sessions it still has, its own pane included: one
+        // that works again is overseen and shown like any other.
+        let refs = if live {
+            inc.open_members()
+        } else {
+            let mut refs: Vec<&SessionRef> = inc.ever.iter().collect();
+            refs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            refs
+        };
+        let named = refs
             .iter()
-            .filter(|r| !live || !inc.done.contains(*r))
-            .collect();
-        refs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            .copied()
+            .find(|r| **r == inc.primary)
+            .or(refs.first().copied())
+            .unwrap_or(&inc.primary)
+            .clone();
         let marker = format!("{kind:?}|{summary}|{live}|{refs:?}");
         if inc.last_row == marker {
             return;
@@ -403,7 +413,7 @@ impl RecoveryScheduler {
         let entry = ActionEntry {
             id: 0,
             incident_key: inc.key.clone(),
-            session_ref: Some(inc.primary.clone()),
+            session_ref: Some(named),
             kind,
             summary,
             basis: "default recovery policy (D2): act first, ask only after the retry budget"
