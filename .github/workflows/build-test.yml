@@ -333,7 +333,7 @@ jobs:
         run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
 
       - name: Test hub MCP declaration and dispatch contracts
-        run: cargo test -p ferryx-hub-http -p ferryx-hub --lib 'mcp::'
+        run: cargo test -p ferryx-hub-agent --lib 'mcp::'
 
       - name: Test remote-desktop MCP dispatch contracts
         # Report both suites even when the hub contract fails; either failure keeps the job red.
