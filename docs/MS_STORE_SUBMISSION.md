@@ -55,7 +55,7 @@ bun run --cwd ui build
 cargo build --release --manifest-path src-tauri/Cargo.toml
 
 # 2. Package into MSIX
-powershell -ExecutionPolicy Bypass -File scripts/build-msix.ps1 -ExePath "src-tauri/target/release/ferryx.exe" -Version "<release-version>" -OutputDir "dist/msix" -SkipSigning
+powershell -ExecutionPolicy Bypass -File scripts/build-msix.ps1 -ExePath "target/release/ferryx.exe" -Version "<release-version>" -OutputDir "dist/msix" -SkipSigning
 ```
 
 ---

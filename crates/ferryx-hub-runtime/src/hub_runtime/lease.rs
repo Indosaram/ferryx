@@ -880,7 +880,38 @@ pub async fn live_lease(
             .map(|(host, reason)| ferryx_hub::control::UnreachableHost { host, reason })
             .collect();
     }
+    if let Some(pool) = pool {
+        lease.jobs_stopped = stop_out_of_reach(pool, &lease).await;
+    }
     lease
+}
+
+/// Why this standby's scheduled jobs stay stopped whatever the owner says to the holder: the stop
+/// was said here, and the holder's release ([`OLDER_HOLDER`]) neither takes it nor passes a
+/// "resume" on.
+async fn stop_out_of_reach(
+    pool: &ferryx_hub::goals::SqlitePool,
+    lease: &ferryx_hub::control::LiveLease,
+) -> Option<String> {
+    let older = slot_get(&OLDER_HOLDER)?;
+    if lease.role != ferryx_hub::control::LeaseRole::Standby
+        || lease.holder_machine_id != older.machine_id
+    {
+        return None;
+    }
+    match ferryx_hub::cron_pin::held_by_stop(pool, &ferryx_hub::cron_pin::current()).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "the owner's stop was not read for the lease status");
+            return None;
+        }
+    }
+    let holder = lease.known_holder()?;
+    Some(format!(
+        "you said \"stop everything\" while it ran the supervisor, and the Ferryx on {holder} is \
+         too old to pass a \"resume\" on to it. Update Ferryx on {holder}, then say \"resume\"."
+    ))
 }
 
 /// Account machines the relay has not seen speak `supervisorLeaseV1` (they run a daemon that
@@ -1301,12 +1332,23 @@ pub fn current_holder() -> Option<holder_link::Holder> {
     standby_holder().map(|(machine_id, label)| holder_link::Holder { machine_id, label })
 }
 
+/// The machine behind the device an observation came from.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Observer<'a> {
+    /// The machine the account vouched for.
+    pub account_machine: Option<&'a str>,
+    /// The device's own installation id, which names the machine without the account.
+    pub installation: Option<&'a str>,
+}
+
 /// The holder applies a standby's observation of its own panes as if local, with `host_id`
 /// the sender machine's paired host key on this holder (the key its remote panes are bound
-/// under): a keystroke burst, a relayed input, or a worker report. `machine_id` is the sending
-/// device's machine; a machine this holder has not paired supervises nothing here.
+/// under): a keystroke burst, a relayed input, or a worker report. A machine this holder has not
+/// paired supervises nothing here, but its lines for the owner and the owner's stop or resume said
+/// to it are taken when the account vouches for it: a standby pairs itself to the holder, not the
+/// holder to it.
 pub async fn apply_observation(
-    machine_id: Option<&str>,
+    sender: Observer<'_>,
     hosts: &[crate::paired_host::inventory::HostView],
     observation: Value,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
@@ -1321,19 +1363,78 @@ pub async fn apply_observation(
             "the supervisor hub is not open in this daemon",
         ));
     };
-    let Some(machine_id) = machine_id else {
+    let Some(machine_id) = sender.account_machine.or(sender.installation) else {
         return Err(RequestFailure::new(
             "FORBIDDEN",
             "the observing device names no machine",
         ));
     };
-    let Some(host_id) = observer_host(hosts, machine_id) else {
+    let host_id = observer_host(hosts, machine_id);
+    if sender.account_machine.is_some() || host_id.is_some() {
+        match observation["kind"].as_str() {
+            Some("ownerNotice") => {
+                return take_owner_notice(&hub, &observation).await;
+            }
+            Some(super::holder_events::OWNER_DECISION) => {
+                return take_owner_decision(&hub.pool, &observation).await;
+            }
+            _ => {}
+        }
+    }
+    let Some(host_id) = host_id else {
         return Err(RequestFailure::new(
             "NOT_FOUND",
             format!("machine {machine_id} is not a paired host of the supervisor holder"),
         ));
     };
     apply_observation_to(&hub.pool, &host_id, observation).await
+}
+
+/// How long the answer to a standby waits for the outcome of posting its line; the standby asks
+/// again later.
+const NOTICE_DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Keeps a line a standby has for the owner and posts it from this holder's own outbox, once. The
+/// answer says whether it is delivered.
+async fn take_owner_notice(
+    hub: &ferryx_hub::Hub,
+    observation: &Value,
+) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
+    use ferryx_hub::supervisor::request::RequestFailure;
+    let field = |name: &str| observation[name].as_str();
+    let (Some(key), Some(line)) = (field("key"), field("text")) else {
+        return Err(RequestFailure::new(
+            "INVALID_REQUEST",
+            "observation: an owner notice needs key and text",
+        ));
+    };
+    let owner = hub.owner_session().storage_key();
+    let storage = |error: HubError| RequestFailure::new("STORAGE", error.to_string());
+    let mut delivered = ferryx_hub::spend_guard::take_notice(&hub.pool, key, line)
+        .await
+        .map_err(storage)?;
+    if !delivered {
+        let within = NOTICE_DELIVERY_WAIT;
+        delivered = ferryx_hub::spend_guard::deliver_notice(&hub.pool, &owner, key, within)
+            .await
+            .map_err(storage)?;
+    }
+    Ok(json!({ "ok": true, "delivered": delivered }))
+}
+
+/// Takes the stop or resume a standby has for this holder.
+async fn take_owner_decision(
+    pool: &ferryx_hub::goals::SqlitePool,
+    observation: &Value,
+) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
+    use ferryx_hub::supervisor::request::RequestFailure;
+    use serde::Deserialize;
+    let said = ferryx_hub::supervisor::owner_decision::OwnerDecision::deserialize(observation)
+        .map_err(|error| RequestFailure::new("INVALID_REQUEST", format!("observation: {error}")))?;
+    ferryx_hub::supervisor::owner_commands::take_standby_stop(pool, &said)
+        .await
+        .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
+    Ok(json!({ "ok": true }))
 }
 
 /// The paired host key this holder binds `machine_id`'s panes under

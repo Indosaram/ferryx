@@ -33,9 +33,12 @@ impl TerminalWindowRouter for TauriWindowRouter {
     }
 
     fn record_viewer(&self, app_any: &dyn Any, session_id: &str, window_label: &str) {
-        let _ = Self::with_registry(app_any, |registry| {
-            registry.add_viewer(session_id, window_label);
-        });
+        use crate::window_registry::record_viewer;
+        if let Some(app) = app_any.downcast_ref::<AppHandle<tauri::Wry>>() {
+            record_viewer(app, session_id, window_label);
+        } else if let Some(app) = app_any.downcast_ref::<AppHandle<tauri::test::MockRuntime>>() {
+            record_viewer(app, session_id, window_label);
+        }
     }
 }
 

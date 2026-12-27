@@ -369,6 +369,23 @@ pub trait ChannelAdapter: Send + Sync {
         None
     }
 
+    /// Whether `chat` is a direct message whose messages can have threads below them.
+    fn is_direct(&self, chat: &str) -> bool {
+        let _ = chat;
+        false
+    }
+
+    /// Whether [`Self::resume`] can run now; until then a stored request waits without using up an
+    /// attempt.
+    fn can_resume(&self) -> bool {
+        true
+    }
+
+    /// Whether a dashboard session of this messenger is also read in its thread there.
+    fn shows_dashboard_sessions(&self) -> bool {
+        false
+    }
+
     /// Runs again an owner turn that failed or was cut off, from the `data` it stored as
     /// [`crate::supervisor::obligations::Resume::Messenger`].
     async fn resume(&self, pool: &SqlitePool, control: Arc<dyn AgentControl>, data: Value) {

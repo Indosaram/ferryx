@@ -184,6 +184,10 @@ pub enum SupervisorError {
         session_id: String,
         goal_id: String,
     },
+    /// An admission that finishes the owner's answer to a question that his message no longer
+    /// answers: its turn was stopped, which opened the question again. Nothing was written.
+    #[error("question {question_id} is no longer answered by this message; its turn ended")]
+    AnswerReopened { question_id: String },
     /// This machine does not hold the supervisor lease now: the goal write is held, nothing
     /// was written.
     #[error("SUPERVISOR_STANDBY: goal {goal_id} is held; this machine does not hold the supervisor lease")]
@@ -227,6 +231,7 @@ impl SupervisorError {
             }
             SupervisorError::SetupConflict(_) => SETUP_CONFLICT,
             SupervisorError::SessionAlreadyBound { .. } => SESSION_ALREADY_BOUND,
+            SupervisorError::AnswerReopened { .. } => "SUPERVISOR_WORK_STALE",
             SupervisorError::Standby { .. } => crate::holder::SUPERVISOR_STANDBY,
             SupervisorError::Invalid(_)
             | SupervisorError::Unknown { .. }
@@ -768,6 +773,10 @@ pub struct AdmitTerms {
     /// goal's verifier records `verifier:<goal_id>`). `None` draws a fresh one. A replay keeps
     /// the goal it already admitted.
     pub goal_id: Option<Uuid>,
+    /// The question whose recorded answer this admission turns into work. Unless the request's
+    /// source message still answers it inside the transaction, the admission is refused
+    /// ([`SupervisorError::AnswerReopened`]): a stop that opened the question again starts no goal.
+    pub answers: Option<String>,
     /// The digest of one work item of the source message. With it, the message may admit
     /// several distinct items, each once; without it the message admits one goal.
     pub work_item: Option<String>,
@@ -953,3 +962,12 @@ pub const DISPATCH_RESCAN: std::time::Duration = std::time::Duration::from_secs(
 
 /// The `hub_meta` key whose presence pauses an owned goal ("잠깐 멈춰").
 pub const PAUSE_KEY_PREFIX: &str = "supervisor_owned_pause:";
+
+/// Leads the lane's queued reason while a limit, a fence, a pin or a missing agent holds the goal's
+/// run or review: the owner is told of it as long as it stands
+/// ([`crate::spend_guard::send_notices`]).
+pub const RUN_HELD: &str = "RUN_HELD: ";
+
+/// Leads the error of a job that a stop, a limit or a fence kept from running this time: it did
+/// nothing, so it is tried again.
+pub const JOB_HELD: &str = "job held: ";

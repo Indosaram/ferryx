@@ -6,7 +6,7 @@
 // receipt is the preferred one, but its producer requires the seven-field
 // `attachTuple` and `pane_liveness_presentation_receipt` returns `None` - so it
 // emits NOTHING AT ALL - when there is no attach tuple
-// (`src-tauri/src/native_terminal/surface_host.rs`, read in pass 13). If a
+// (`crates/ferryx-native-terminal-host/src/surface_host.rs`, read in pass 13). If a
 // UI-created pane's native surface never attaches, the receipt stream stays
 // empty, and three of the seven tuple fields (`frontendSessionId`,
 // `paneIdentity`, `bindingKey`) are frontend-owned identities the daemon has no
@@ -23,12 +23,12 @@
 // FRAMING IS READ FROM THE PRODUCT, NOT GUESSED:
 //   * Newline-delimited JSON: one request object per line, one response object
 //     per line. The client serialises the handshake and appends `'\n'` before
-//     writing (`src-tauri/src/daemon/client.rs:2117-2139`, `json.push('\n')`
+//     writing (`crates/ferryx-daemon-client/src/daemon/client.rs`, `json.push('\n')`
 //     then `write_all` + `flush`) and reads exactly one line back
-//     (`client.rs:2141-2152`, `reader.read_line`). The server side reads the
-//     connection with `reader.read_line` too (`src-tauri/src/daemon/server.rs:3253`).
+//     (`reader.read_line`). The server side reads the
+//     connection with `reader.read_line` too (`crates/ferryx-daemon/src/daemon/server/request_dispatch.rs`).
 //   * Tag spelling: both enums are `#[serde(tag = "type", rename_all =
-//     "camelCase")]` (`protocol.rs:412` on `DaemonRequest`, `:691` on
+//     "camelCase")]` (`protocol.rs`, on `DaemonRequest` and on
 //     `DaemonResponse`), so the request tags are `handshake` / `listSessions`
 //     and the response tags are `handshakeOk` / `listSessionsOk` / `error` /
 //     `protocolMismatch`. The product's own tests pin this shape:
@@ -69,7 +69,7 @@ import { connect as connectTransport } from 'node:net';
 import { join } from 'node:path';
 import { BUDGETS } from './common-harness.mjs';
 
-// Mirrors `DAEMON_PROTOCOL_VERSION` (`src-tauri/src/daemon/protocol.rs:14`).
+// Mirrors `DAEMON_PROTOCOL_VERSION` (`crates/ferryx-daemon-client/src/daemon/protocol.rs`).
 export const DAEMON_PROTOCOL_VERSION = 5;
 
 // The complete request vocabulary this client may put on the wire. Read-only:

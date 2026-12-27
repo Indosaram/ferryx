@@ -6,8 +6,6 @@
 //   decision  draws a Claude approval prompt for a migration against a non-local database (D1a:
 //             the supervisor never answers it, it is always a decision card), records every key
 //             the pane receives, and after an answer draws a fresh prompt (next nonce).
-//   held      a decision session that draws nothing until the pane receives a line F3-DRAW, so
-//             the runner decides when its card (and its push) appears.
 //   upstream  draws a provider 502 retry screen and reports `working`, so the recovery
 //             scheduler lists it under Handling with Stop.
 //   focus     draws one idle line naming its title and reports `idle`, so the panel lists it
@@ -20,22 +18,21 @@
 // (a `supervisorReport` line on the agent-state socket, as fixture-worker.mjs does) whose body
 // carries <token> in its heading and in its last line, so the Viewer check can prove the whole
 // report was opened.
-//   argv: <logDir> <decision|held|upstream|focus> <title>
+//   argv: <logDir> <decision|upstream|focus> <title>
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { classifyFixtureInput } from './seams.mjs';
 
 const [logDir, mode, title] = process.argv.slice(2);
-if (!logDir || !['decision', 'held', 'upstream', 'focus'].includes(mode) || !/^[a-z0-9]+$/.test(title ?? '')) {
-  process.stderr.write('usage: fixture-agent.mjs <logDir> <decision|held|upstream|focus> <title [a-z0-9]+>\n');
+if (!logDir || !['decision', 'upstream', 'focus'].includes(mode) || !/^[a-z0-9]+$/.test(title ?? '')) {
+  process.stderr.write('usage: fixture-agent.mjs <logDir> <decision|upstream|focus> <title [a-z0-9]+>\n');
   process.exit(5);
 }
 mkdirSync(logDir, { recursive: true });
 const logFile = join(logDir, `agent-${title}.jsonl`);
 const record = (entry) => appendFileSync(logFile, `${JSON.stringify({ at: new Date().toISOString(), pid: process.pid, mode, title, ...entry })}\n`);
 let nonce = 1;
-let drawn = mode !== 'held';
 let controlInput = '';
 
 function report(state) {
@@ -105,12 +102,11 @@ function drawFocus() {
 
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 process.stdin.on('data', (chunk) => {
-  const classified = classifyFixtureInput({ bytes: chunk, controlInput, drawn, mode });
+  const classified = classifyFixtureInput({ bytes: chunk, controlInput, mode });
   controlInput = classified.controlInput;
   const kind = classified.kind;
   record({ kind: 'received', classified: kind, hex: chunk.toString('hex'), nonce });
   if (kind === 'stop') { record({ kind: 'stopped' }); process.exit(130); }
-  if (kind === 'draw') { drawn = true; drawDecision(); return; }
   if (kind.startsWith('report:')) { sendReport(kind.slice('report:'.length)); return; }
   // The focus pane echoes printable input, so the typed token is visible in its terminal.
   if (mode === 'focus') { process.stdout.write(chunk.toString('utf8').replace(/[^\x20-\x7e]/g, '')); return; }

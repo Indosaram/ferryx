@@ -16,8 +16,8 @@
 //!   fails or the channel could not be bound, and one continuation of the lead when the turn
 //!   settled with requests still unanswered.
 //! - **Questions.** A project or host question the turn asks is this channel's. The owner's
-//!   reply to the message that carried it (Discord's `message_reference`), a message naming
-//!   its id, or a bare option number right after it answers it.
+//!   reply to the message that carried it (Discord's `message_reference`), a message naming its
+//!   id, or an option of the newest open one answers it ([`questions::bind`]).
 //! - **Forwarded messages** (`message_snapshots`) are someone else's words: the turn is quoted
 //!   and only reads and reports status, as on Telegram.
 use std::borrow::Cow;
@@ -404,7 +404,11 @@ pub async fn resume(
     let prompt = prompt(inbound, facts);
     let turn = owner_message(pool, inbound, facts, message_id, &prompt, files);
     let request = open(&turn, inbound, facts, files, true).await;
-    let Some(conversation) = Engine::Installed.resolve() else {
+    let engine = Engine::Installed.resolve();
+    if turn.command(&request, engine.as_deref()).await.is_some() {
+        return;
+    }
+    let Some(conversation) = engine else {
         turn.unavailable(&request).await;
         return;
     };

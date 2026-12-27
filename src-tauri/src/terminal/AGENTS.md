@@ -65,5 +65,5 @@ the QA hooks, all connected here.
 ## COMMANDS
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml --lib terminal::
-cargo test --manifest-path src-tauri/Cargo.toml --test terminal_throughput_regression
+cargo test --manifest-path src-tauri/Cargo.toml --test integration terminal_throughput_regression::
 ```

@@ -324,6 +324,175 @@ async fn output_until(
     .expect("pane marker");
 }
 
+/// A bash pane at its prompt.
+async fn pane_at_its_prompt(server: &DaemonServer, root: &Path) -> String {
+    let mut command = portable_pty::CommandBuilder::new("/bin/bash");
+    command.args(["--noprofile", "--norc", "-i"]);
+    let (id, _lifecycle) = server
+        .terminal_service
+        .spawn_resolved_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            command,
+            80,
+            24,
+            crate::terminal::pty::ResolvedSpawnContext {
+                root: root.to_owned(),
+                cwd: root.to_owned(),
+                managed_workspace_id: None,
+            },
+        )
+        .unwrap();
+    let (_history, mut output) = server
+        .terminal_service
+        .output_hub()
+        .observe_for_test(&id)
+        .unwrap();
+    server
+        .terminal_service
+        .write_input(&id, b"stty -echo; PS1='SHELL_''READY>'\n")
+        .unwrap();
+    output_until(&mut output, "SHELL_READY>").await;
+    id
+}
+
+/// Puts a program that is no agent in front of the pane until it reads a line, as ssh or tmux.
+async fn start_other_program(server: &DaemonServer, id: &str) {
+    let (_history, mut output) = server
+        .terminal_service
+        .output_hub()
+        .observe_for_test(id)
+        .unwrap();
+    server
+        .terminal_service
+        .write_input(id, b"/bin/sh -c 'printf IN_\"\"FRONT; read line; exit 0'\n")
+        .unwrap();
+    output_until(&mut output, "IN_FRONT").await;
+}
+
+/// The previous daemon hands over the conversation of a claude it knew in the pane.
+fn hand_over_claude(server: &DaemonServer, id: &str) {
+    server.adopt_learned_conversations(vec![crate::daemon::agent_state::LearnedConversation {
+        session_id: id.to_owned(),
+        agent: Some("claude".into()),
+        provider_session: crate::daemon::protocol::AgentProviderSession {
+            launcher: None,
+            key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+            id: "handed-over".into(),
+            transcript_path: None,
+        },
+        released: false,
+    }]);
+}
+
+/// Waits until a listing shows that the agent left the pane.
+async fn listed_released(server: &DaemonServer, id: &str) {
+    use crate::remote::state::PaneAgent;
+
+    let mut panes = server.remote_state.pane_agents.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        panes.wait_for(|panes| panes.get(id) == Some(&PaneAgent::Left)),
+    )
+    .await
+    .expect("a listing shows that the agent left")
+    .unwrap();
+    assert_eq!(server.remote_state.agent_released(id), Some(true));
+}
+
+/// Starts the observer and tells of each process listing it takes.
+fn observe_listings(server: &Arc<DaemonServer>) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+    let (listed_tx, listed_rx) = tokio::sync::mpsc::unbounded_channel();
+    server.spawn_foreground_observer_with(Arc::new(move || {
+        let _ = listed_tx.send(());
+        crate::terminal::foreground::capture_process_snapshot()
+    }));
+    listed_rx
+}
+
+/// Waits until at least two listings that started after this call were classified: one is taken
+/// only after the one before it was.
+async fn two_more_listings(
+    server: &DaemonServer,
+    id: &str,
+    listed: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    while listed.try_recv().is_ok() {}
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for _ in 0..4 {
+            server.terminal_service.output_hub().touch_activity(id);
+            listed.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("the observer lists processes four times");
+}
+
+/// What the pane's entry says of its agent: whether it was released and whether it is present.
+async fn listed_agent(server: &DaemonServer, id: &str) -> (Option<bool>, Option<bool>) {
+    use crate::agent_control::AgentControlOp;
+    use crate::remote::server::agent_control_service::handle;
+
+    let op = AgentControlOp::Read {
+        session_id: id.to_owned(),
+    };
+    let read = handle(&server.remote_state, op).await.unwrap();
+    let session = &read["session"];
+    (
+        session["agentReleased"].as_bool(),
+        session["agentPresent"].as_bool(),
+    )
+}
+
+/// An agent whose conversation the previous daemon handed over left before this daemon listed its
+/// pane: the first listing releases it, and it stays released whatever is started there then.
+#[tokio::test]
+async fn an_agent_that_left_during_a_handover_is_released_whatever_is_started_there() {
+    let directory = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let server = Arc::new(DaemonServer::new());
+    let id = pane_at_its_prompt(&server, directory.path()).await;
+    hand_over_claude(&server, &id);
+    assert_eq!(server.remote_state.agent_released(&id), Some(false));
+    let mut listed = observe_listings(&server);
+    listed_released(&server, &id).await;
+
+    start_other_program(&server, &id).await;
+    two_more_listings(&server, &id, &mut listed).await;
+    let agent = listed_agent(&server, &id).await;
+    assert_eq!(agent, (Some(true), Some(false)));
+
+    server.terminal_service.close_session(&id).await.unwrap();
+}
+
+/// An agent inside tmux is no process of the pane's shell, so after a handover this daemon's
+/// listings show only the program in front. That is no evidence the agent left, nor that it is
+/// there; its shell shows that it left.
+#[tokio::test]
+async fn an_agent_inside_another_program_survives_a_handover() {
+    let directory = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let server = Arc::new(DaemonServer::new());
+    let id = pane_at_its_prompt(&server, directory.path()).await;
+    start_other_program(&server, &id).await;
+    hand_over_claude(&server, &id);
+
+    let mut listed = observe_listings(&server);
+    two_more_listings(&server, &id, &mut listed).await;
+    assert_eq!(
+        server.agent_states.retained_state(&id).unwrap().origin,
+        AgentStateOrigin::ProcessObserved
+    );
+    let agent = listed_agent(&server, &id).await;
+    assert_eq!(agent, (Some(false), Some(false)));
+
+    server.terminal_service.write_input(&id, b"\n").unwrap();
+    listed_released(&server, &id).await;
+
+    server.terminal_service.close_session(&id).await.unwrap();
+}
+
 /// Live E2E `release` (plan rex-learnings-20261030, R12): a program reports `working` over
 /// OSC 7501 and exits without the observer ever sampling it as an agent. The shell taking
 /// the foreground back must still drop the report instead of pinning the pane to working.

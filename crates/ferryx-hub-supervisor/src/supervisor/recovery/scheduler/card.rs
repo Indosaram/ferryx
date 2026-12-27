@@ -5,8 +5,8 @@ impl RecoveryScheduler {
     /// The owner tapped option `option_index` of the recovery card `prompt_id`.
     ///
     /// - keep going: the card closes, the incident gets a fresh retry budget and restart count;
-    /// - stop: every member still in the fleet is interrupted once (a failure keeps the card
-    ///   open and a delivered Ctrl-C is never repeated), the incident closes with a `Stopped`
+    /// - stop: every member that still waits in the fleet is interrupted once (a failure keeps the
+    ///   card open and a delivered Ctrl-C is never repeated), the incident closes with a `Stopped`
     ///   row and the sessions are left alone from then on;
     /// - leave: the incident closes and the sessions are left alone.
     ///
@@ -49,19 +49,25 @@ impl RecoveryScheduler {
                 if inc.fault != Fault::Quota {
                     inc.next_at_ms = now;
                 }
+                // Members without a typed report count their own failed resumes.
+                for r in inc.open_members() {
+                    if let Some(pane) = st.carried.get_mut(r) {
+                        pane.inc.attempts = 0;
+                        pane.due_ms = None;
+                    }
+                }
                 let summary = format!("Keeping on with {} at the owner's request", inc.title);
                 self.row(&mut inc, ActionKind::Retried, summary, true, now)
                     .await;
                 st.incidents.push(inc);
             }
             Choice::Stop => {
-                let mut members: Vec<SessionRef> = inc
-                    .ever
-                    .iter()
+                let members: Vec<SessionRef> = inc
+                    .open_members()
+                    .into_iter()
                     .filter(|r| st.present.contains(*r) && !inc.stopped.contains(*r))
                     .cloned()
                     .collect();
-                members.sort_by(|a, b| a.as_str().cmp(b.as_str()));
                 for r in members {
                     if let Err(error) = self.deps.control.stop(&r).await {
                         self.put_back(&mut st, inc, refused);

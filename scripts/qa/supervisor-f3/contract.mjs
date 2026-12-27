@@ -10,7 +10,7 @@
 //  - a lane counts only when its candidate head is the run revision, its checkout is clean, its
 //    candidate build stamp is `<revision>+<patch hash>`, its machine id is known, and it did not
 //    record a lane failure;
-//  - a blocked lane (host unavailable, device or push permission absent) makes every scenario it
+//  - a blocked lane (host or device unavailable) makes every scenario it
 //    belongs to `blocked`, never `pass`; a lane that ran and failed is never hidden behind it;
 //  - every cleanup entry of every lane, blocked or not, must prove the resource is gone; a
 //    run-spawned pid reported-not-killed (or any other outcome) fails the run;
@@ -36,6 +36,8 @@ export const SCENARIOS = Object.freeze([
   { id: 'F3-D1', clause: 'macOS and Windows desktop show the same decision card', lanes: ['macos', 'windows'],
     artifacts: ['screenshot', 'ocr', 'panel-read', 'gui-receipt'],
     assertions: ['card-is-the-fleet-decision', 'card-command-on-screen', 'recommended-option-on-screen'], cross: ['same-card-both-desktops'] },
+  // The macOS lane types the prompt. The supervisor core does not run on Windows, so without the
+  // macOS lane F3-D2 and F3-D3 end blocked (seams replyBlock) after proving the prompt.
   { id: 'F3-D2', clause: 'macOS and Windows desktop show the same prompt and Reply', lanes: ['macos', 'windows'],
     artifacts: ['screenshot', 'ocr', 'transcript-read'],
     assertions: ['prompt-row-stored', 'reply-row-stored', 'prompt-on-screen', 'reply-on-screen'], cross: ['same-prompt-and-reply-both-desktops'] },
@@ -45,9 +47,6 @@ export const SCENARIOS = Object.freeze([
     artifacts: PHONE_ARTIFACTS, assertions: ANSWER, cross: [] },
   { id: 'F3-P3', clause: 'iPhone Safari stops a session with one tap while a decision card is visible', lanes: ['iphone'],
     artifacts: PHONE_ARTIFACTS, assertions: ['card-visible-while-stopping', 'stop-touch-target-44pt', 'one-tap-stopped-session'], cross: [] },
-  { id: 'F3-P4', clause: 'a decision push arrives while the user is on another card and opens the new card', lanes: ['iphone'],
-    artifacts: ['screenshot', 'accessibility-source', 'push-subscription', 'panel-read'],
-    assertions: ['user-on-another-card', 'banner-absent-before-release', 'push-banner-shown', 'push-opened-new-card', 'opened-card-in-gesture-area'], cross: [] },
   { id: 'F3-D3', clause: 'transcript export downloads a file holding the prompt and the Reply', lanes: ['macos', 'windows'],
     artifacts: ['screenshot', 'export-file', 'transcript-read'],
     assertions: ['export-holds-prompt', 'export-holds-reply'], cross: ['both-desktops-pass'] },

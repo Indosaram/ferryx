@@ -327,14 +327,18 @@ fn sqlcipher_available(conn: &Connection) -> bool {
 }
 
 /// Sets the SQLCipher passphrase on a fresh connection, before its first page read.
-fn apply_key(conn: &Connection, key: &str, db_path: &Path) -> Result<(), AppError> {
+///
+/// Left to SQLCipher, the first use of OpenSSL registers an exit handler that frees its state
+/// while worker threads may still be reading a store, which crashes the exiting process.
+/// `openssl_sys::init` initializes it without that handler.
+pub(crate) fn set_store_key(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    openssl_sys::init();
     conn.pragma_update(None, "key", key)
-        .map_err(|e| db_step_error("key", db_path, &e))
 }
 
 fn open_keyed_database(db_path: &Path, key: &str) -> Result<Connection, AppError> {
     let conn = open_mail_database(db_path)?;
-    apply_key(&conn, key, db_path)?;
+    set_store_key(&conn, key).map_err(|e| db_step_error("key", db_path, &e))?;
     Ok(conn)
 }
 
@@ -577,6 +581,54 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         crate::db::migrations::run_migrations(&conn).unwrap();
         conn
+    }
+
+    #[cfg(unix)]
+    static EXIT_STORE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    #[cfg(unix)]
+    extern "C" fn read_store_at_exit() {
+        let store = EXIT_STORE.get().unwrap();
+        let conn = super::open_keyed_database(store, "key").unwrap();
+        super::probe_readable(&conn).unwrap();
+        std::fs::write(super::sibling(store, ".read"), "").unwrap();
+    }
+
+    /// Exit handlers run last registered first, so one registered before the first store runs
+    /// after any that OpenSSL added: what a worker thread still running at exit would see.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_stays_readable_while_the_process_exits() {
+        const CHILD: &str = "FERRYX_MAIL_EXIT_STORE";
+        extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        if let Some(store) = std::env::var_os(CHILD) {
+            let store = EXIT_STORE.get_or_init(|| store.into());
+            // SAFETY: the callback takes nothing and aborts instead of unwinding.
+            assert_eq!(unsafe { atexit(read_store_at_exit) }, 0);
+            super::init_encrypted_database_pool(store, "key").unwrap();
+            std::process::exit(0);
+        }
+        let dir = std::env::temp_dir().join(format!("fx-mail-exit-{}", uuid::Uuid::new_v4()));
+        let store = dir.join("mail.db");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "db::tests::a_store_stays_readable_while_the_process_exits",
+                "--nocapture",
+            ])
+            .env(CHILD, &store)
+            .output()
+            .unwrap();
+        let read = super::sibling(&store, ".read").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success() && read,
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

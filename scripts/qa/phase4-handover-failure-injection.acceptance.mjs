@@ -17,10 +17,10 @@
  *
  *   daemon    NDJSON on `<FERRYX_RUNTIME_DIR>/daemon.sock`: `handshake` (v6), `spawn`,
  *             `describeLiveSessions`, `attach`, `write`, `prepareHandover`, `abortHandover`
- *             (`src-tauri/src/daemon/protocol.rs`).
+ *             (`crates/ferryx-daemon-client/src/daemon/protocol.rs`).
  *   handover  the successor is a real daemon started with `--handover-from`, so it runs the production
  *             candidate path: `ListSessions` -> `DescribeSession` -> `TransferSessions` -> authority
- *             handoff -> `CommitHandover` (`src-tauri/src/daemon/server.rs`).
+ *             handoff -> `CommitHandover` (`crates/ferryx-daemon/src/daemon/server.rs`).
  *
  * Fault injection is a relay in front of the predecessor's legacy socket, the same shape as
  * `run_delivery_shortfall_case` in `src-tauri/tests/daemon_handover_transfer_contract.rs`. The
@@ -53,7 +53,7 @@
  * Usage:
  *   node scripts/qa/phase4-handover-failure-injection.acceptance.mjs --list
  *   node scripts/qa/phase4-handover-failure-injection.acceptance.mjs \
- *     --daemon-binary src-tauri/target/release/ferryx \
+ *     --daemon-binary target/release/ferryx \
  *     [--case <id>]... [--root <dir>] [--keep] [--json] [--allow-partial]
  *
  * Exit codes: 0 exactly the gate's three cases ran and all passed; 1 at least one failed or was

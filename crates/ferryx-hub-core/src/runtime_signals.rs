@@ -1,7 +1,7 @@
 //! Process-wide wake notifiers, log bus, disk sampling, and database path helpers shared
 //! between engine, cron, dashboard, readiness, and HTTP modules.
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -41,6 +41,22 @@ pub fn scheduler_wake() -> &'static tokio::sync::Notify {
 
 pub fn poke_scheduler() {
     scheduler_wake().notify_one();
+}
+
+/// Raised after each change of what the computers of a bot settle between them, of whichever hub in
+/// this process: a stop or a resume, a harness fence, a line for the owner that is delivered. The
+/// holder publishes a checkpoint on it, so a computer that takes over knows it too.
+static STOP_CHANGES: LazyLock<tokio::sync::watch::Sender<()>> = LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+/// Hears each change of the stop. Subscribe before reading [`crate::control_state::supervisor_stopped`], so a stop said after
+/// the read is not missed.
+pub fn stop_changes() -> tokio::sync::watch::Receiver<()> {
+    STOP_CHANGES.subscribe()
+}
+
+/// Tells everything that listens on [`stop_changes`] to read the stop again.
+pub fn announce_stop_change() {
+    STOP_CHANGES.send_replace(());
 }
 
 pub fn log_bus() -> &'static tokio::sync::broadcast::Sender<String> {

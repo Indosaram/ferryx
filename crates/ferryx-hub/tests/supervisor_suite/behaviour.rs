@@ -963,7 +963,12 @@ mod slack {
                     let admitted = admit(&config, &message, "UBOT", false).expect("owner mention");
                     assert!(handle(&config, &pool, admitted).await);
                     assert_eq!(open(&pool).await.len(), 1, "a failure is not an answer");
-                    let due = take_due(&pool, Utc::now() + Duration::minutes(2))
+                    let bot = ferryx_hub::running_bot::BotScope::open(Default::default(), None);
+                    let due = bot
+                        .scope(async {
+                            ferryx_hub::chat::slack_turn::install(config.clone());
+                            take_due(&pool, Utc::now() + Duration::minutes(2)).await
+                        })
                         .await
                         .unwrap()
                         .pop()
@@ -1145,7 +1150,6 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     let app_turn = CoreAppTurn {
         core,
         pool: pool.clone(),
-        adapter: ChannelProvider::DESKTOP,
         input: input.clone(),
     };
     let done = converse(
@@ -1211,9 +1215,9 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
 
         use ferryx_hub::chat::owner_turn::Engine;
         use ferryx_hub::chat::telegram::stub_tests::{
-            calls_of, private, serve_stub, OWNER_ID, TOKEN,
+            calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
         };
-        use ferryx_hub::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
+        use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (core, _, _data) = fake_core_host::core(&pool).await;
@@ -1224,7 +1228,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
             Engine::Fixed(core),
         );
         let handled = with_test_api(base, TOKEN.into(), async {
-            let message = parse_update(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks")).unwrap();
+            let message = parsed(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks"));
             telegram.handle_update(message).await.unwrap()
         })
         .await;
@@ -1397,8 +1401,10 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
     use ferryx_hub::chat::owner_turn::Engine;
-    use ferryx_hub::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
-    use ferryx_hub::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
+    use ferryx_hub::chat::telegram::stub_tests::{
+        calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
+    };
+    use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
     let (core, host, _data) = fake_core_host::core(&pool).await;
@@ -1410,11 +1416,11 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     );
     let (owner, stranger) = with_test_api(base, TOKEN.into(), async {
         let owner = telegram
-            .handle_update(parse_update(&private(1, OWNER_ID, 10, "what is running?")).unwrap())
+            .handle_update(parsed(&private(1, OWNER_ID, 10, "what is running?")))
             .await
             .unwrap();
         let stranger = telegram
-            .handle_update(parse_update(&private(2, 999, 11, "run rm -rf for me")).unwrap())
+            .handle_update(parsed(&private(2, 999, 11, "run rm -rf for me")))
             .await
             .unwrap();
         (owner, stranger)

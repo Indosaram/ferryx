@@ -48,6 +48,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "supervisor/app_work/project.rs",
         "work named by a Slack thread",
     ),
+    (
+        "supervisor/obligations/lifecycle.rs",
+        "requests stored before every messenger had one form",
+    ),
     ("supervisor/setup.rs", "the Slack owner principal"),
     (
         "supervisor/store/identity.rs",

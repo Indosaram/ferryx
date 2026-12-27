@@ -43,8 +43,7 @@ fn require_real_launchd() -> PathBuf {
         "these cases are asked for with {ASK_ENV}=1; unasked they must stay ignored"
     );
     let explicit = std::env::var_os("FERRYX_PTY_KEEPER_BIN").map(PathBuf::from);
-    let built = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../crates/ferryx-ptykeeper/target/debug/ferryx-ptykeeper");
+    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/ferryx-ptykeeper");
     let keeper = explicit.unwrap_or(built);
     assert!(
         keeper.is_file(),

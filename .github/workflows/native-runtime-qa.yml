@@ -105,7 +105,7 @@ jobs:
                 PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=C.UTF-8 \
                 HOME="$4/home" XDG_RUNTIME_DIR="$4/runtime" \
                 python3 "$2/scripts/qa/pr24-native-smoke.py" \
-                --binary "$2/src-tauri/target/debug/ferryx" \
+                --binary "$2/target/debug/ferryx" \
                 --ui-dist "$2/ui/dist" --evidence-dir "$3" --isolation-root "$4"
             ' bash "$(id -un)" "$GITHUB_WORKSPACE" "$evidence" "$isolation"
       - name: Preserve bounded QA evidence

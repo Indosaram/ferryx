@@ -17,6 +17,19 @@ async fn a_held_slack_message_is_abandoned_only_by_a_process_that_is_gone() {
 }
 
 #[tokio::test]
+async fn a_message_given_back_is_taken_once_more() {
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    assert!(take(&pool, "slack", "C-back", "1.000001").await);
+    release(&pool, "slack", "C-back", "1.000001");
+    // Another hub in this process read the same chat and still handles its own.
+    let other = ferryx_hub_core::storage::memory().await.unwrap();
+    assert!(take(&other, "slack", "C-back", "1.000001").await);
+    assert!(!take(&other, "slack", "C-back", "1.000001").await);
+    assert!(take(&pool, "slack", "C-back", "1.000001").await);
+    assert!(!take(&pool, "slack", "C-back", "1.000001").await);
+}
+
+#[tokio::test]
 async fn a_message_is_taken_once_until_the_process_that_never_kept_it_is_gone() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     assert!(take(&pool, "slack", "C1", "1.000001").await);

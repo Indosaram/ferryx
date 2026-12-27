@@ -43,7 +43,8 @@ impl Hub {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // A checkpoint import staged `hub.sqlite.incoming`: swap it in before the pool exists.
+        // A checkpoint import staged `hub.sqlite.incoming`: swap it in, with this machine's own
+        // rows, before the pool exists.
         let pool =
             crate::checkpoint_import::open_with_staged_swap(&path, Utc::now().timestamp()).await?;
         // Engines a crashed or killed previous hub left running are terminated in the background.

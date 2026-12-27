@@ -40,6 +40,10 @@ pub trait PauseGate: Send + Sync {
     async fn observe_held(&self, _session: &FleetSession) -> bool {
         false
     }
+    /// Whether `session` is the pane of an open lane, so that somebody waits for its work.
+    async fn overseen(&self, _session: &SessionRef) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -60,6 +64,14 @@ impl PauseGate for DecisionGate {
         super::hold::observe(self.pool(), session)
             .await
             .unwrap_or(false)
+    }
+    async fn overseen(&self, session: &SessionRef) -> bool {
+        super::hold::session_overseen(self.pool(), session)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, %session, "the lane of a failed session was not read");
+                false
+            })
     }
 }
 

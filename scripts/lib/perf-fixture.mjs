@@ -309,7 +309,7 @@ export function identityMatches(recorded, current) {
 /** Frames the daemon pushes to an attached connection; they never answer a call. */
 const PUSH_TYPES = new Set(['output', 'replayChunk', 'replayGap', 'gap', 'agentState', 'event', 'exit']);
 
-/** Binary attach-stream frames (src-tauri/src/daemon/protocol.rs, BINARY_STREAM_*). */
+/** Binary attach-stream frames (crates/ferryx-daemon-client/src/daemon/protocol.rs, BINARY_STREAM_*). */
 const BINARY_HEADER_BYTES = 20;
 const BINARY_KIND_OUTPUT = 1;
 const BINARY_KIND_JSON = 2;
@@ -350,7 +350,8 @@ export function takeBinaryFrames(buffer) {
  * has no unix sockets: the daemon binds 127.0.0.1:0 and publishes the port (`daemon.port`,
  * `control.port`, as found in a maho-win run dir) next to a per-boot token (`daemon.token`,
  * `control.token`) that the first frame of every connection must carry
- * (src-tauri/src/daemon/server.rs publish_transport_rendezvous; ferryx-daemon-protocol control.rs connect).
+ * (crates/ferryx-daemon/src/daemon/server/transport_endpoints.rs
+ * publish_transport_rendezvous; ferryx-daemon-protocol control.rs connect).
  * Returns `{ path }` or `{ host, port, token }`, or null while the Windows files are not all there.
  */
 export function daemonEndpoint(layout, which, platform = process.platform) {

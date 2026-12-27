@@ -17,6 +17,8 @@ pub fn assert_ran_one_test(stdout: &str, test_name: &str) {
     );
 }
 
+/// Runs test `name` of `module` (its `module_path!()`) again in a child process with private
+/// directories. Returns false in that child, which then runs the test body.
 pub async fn run(module: &str, name: &str) -> bool {
     let test_name = &full_test_name(module, name);
     if std::env::var("FERRYX_PRIVATE_TEST").as_deref() == Ok(test_name.as_str()) {

@@ -6,8 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
+use super::held::{held_by_us, recovering};
 use super::store::{
-    ensure_run_in, load, load_in, note_fingerprint, record_usage_total, store_deadline_in, totals,
+    ensure_run_in, load, load_in, note_fingerprint, note_pass, record_usage_total, restart_clocks,
+    stop_clocks_except, store_deadline_in, totals,
 };
 use super::{
     deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
@@ -15,11 +17,16 @@ use super::{
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::clock::Clock;
 use crate::error::Result;
+use crate::lane_state::stop_clocks_in;
 use crate::storage::WriteTx;
+use crate::supervisor::panel_contract::HealthKind;
 
 /// Longest wait between passes when no deadline is armed: agent state changes are polled.
 const POLL: Duration = Duration::from_secs(60);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a fault without a reset time stops the clocks: longer than the five-hour window of a
+/// usage limit. A wait that recovery still follows is not bounded by it.
+const PROVIDER_WAIT_MS: i64 = 6 * 3_600_000;
 
 /// One overseen lane row: key, lead, pane, host and worktree.
 type OverseenRow = (String, String, Option<String>, Option<String>, String);
@@ -42,12 +49,17 @@ pub struct LaneRef {
 pub struct LaneReading {
     pub backend: Backend,
     pub state: AgentState,
-    /// Where the state came from: only [`StateSource::TypedEvent`] is acted on.
+    /// Where the state came from: only [`StateSource::TypedEvent`] is acted on. A question from
+    /// any source stops the clocks.
     pub source: StateSource,
     /// The newest typed event sequence.
     pub sequence: Option<u64>,
     /// Since when the agent has been in `state` (typed provider time).
     pub since_ms: Option<i64>,
+    /// The fault its last turn ended with, as the daemon lists it.
+    pub health: Option<HealthKind>,
+    /// When that fault happened, as the agent stamped it.
+    pub fault_at_ms: Option<i64>,
     /// The worker's cumulative token usage from its own typed usage records, when known.
     pub usage_tokens: Option<i64>,
     /// The source the usage figure came from (`pane:<host>:<session>`).
@@ -63,9 +75,29 @@ impl From<(Backend, AgentState)> for LaneReading {
             source: StateSource::TypedEvent,
             sequence: Some(1),
             since_ms: None,
+            health: None,
+            fault_at_ms: None,
             usage_tokens: None,
             usage_source: None,
         }
+    }
+}
+
+impl LaneReading {
+    /// Whether the agent waits for its provider at `now`: its last turn ended at its own usage
+    /// limit, which has not reset yet, or in an outage. The fault decides, not the listed state: a
+    /// Codex pane stays `working`, as Codex reports no failed turn. Without a reset time the wait
+    /// counts for [`PROVIDER_WAIT_MS`], so a pane nobody resumes is told of after all.
+    pub(super) fn waits_for_provider(&self, now: i64) -> bool {
+        let reset_at_ms = match &self.health {
+            Some(HealthKind::Quota { reset_at_ms }) => *reset_at_ms,
+            Some(HealthKind::UpstreamError { .. }) => None,
+            _ => return false,
+        };
+        let failed_at_ms = self.fault_at_ms.or(self.since_ms);
+        reset_at_ms
+            .or_else(|| failed_at_ms.map(|at| at.saturating_add(PROVIDER_WAIT_MS)))
+            .is_some_and(|until| now < until)
     }
 }
 
@@ -118,15 +150,13 @@ impl Oversight {
 impl Oversight {
     /// One pass over every live, unheld lane. Returns the earliest armed deadline.
     pub async fn tick(&self) -> Result<Option<i64>> {
-        if crate::control_state::is_paused(&self.pool)
-            .await
-            .unwrap_or(true)
-        {
-            return Ok(None);
-        }
         let now = self.clock.now_ms();
+        if note_pass(&self.pool, now).await? {
+            self.runtime.poke_wakes();
+            self.runtime.poke_dispatcher();
+        }
         // A supervisor goal's lane is overseen through its execution binding's pane: the session
-        // the dispatcher started or the owner handed over. A goal the owner paused is skipped.
+        // the dispatcher started or the owner handed over.
         let rows: Vec<OverseenRow> = sqlx::query_as(
             "SELECT l.key, l.lead_session_key,
                     COALESCE(b.provider_session_id, l.omo_thread_id),
@@ -141,16 +171,14 @@ impl Oversight {
                 AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
                      WHERE r.goal_id = g.goal_id
                        AND (r.state = 'running' OR r.fap_thread = b.provider_session_id))
-                AND NOT EXISTS(SELECT 1 FROM hub_meta m WHERE m.key = ? || g.goal_id)
               ORDER BY l.key",
         )
-        .bind(crate::supervisor::PAUSE_KEY_PREFIX)
         .fetch_all(&self.pool)
         .await?;
         let mut lanes = Vec::with_capacity(rows.len());
         for (key, lead, pane, host, cwd) in rows {
-            // A held lane is never reminded, alerted or held again; it waits for an explicit continue.
-            if crate::supervisor::hold::lane_held(&self.pool, &key).await? {
+            // A held lane is never reminded, alerted or held again, and its pane is not read.
+            if held_by_us(&self.pool, &key, None).await? {
                 continue;
             }
             lanes.push(LaneRef {
@@ -161,6 +189,8 @@ impl Oversight {
                 cwd,
             });
         }
+        // Whatever this pass does not watch spends none of its time.
+        stop_clocks_except(&self.pool, &lanes, now).await?;
         if lanes.is_empty() {
             return Ok(None);
         }
@@ -184,13 +214,15 @@ impl Oversight {
 
     async fn pass(&self, lane: &LaneRef, reading: &LaneReading, now: i64) -> Result<Option<i64>> {
         let backend = reading.backend;
-        // Only a typed reading of an agent that reports its own events is acted on.
-        let state = if reading.source == StateSource::TypedEvent && reading.backend.typed_events() {
-            reading.state
-        } else {
-            AgentState::Unknown
+        let typed = reading.source == StateSource::TypedEvent && backend.typed_events();
+        let state = match reading.state {
+            // Whoever saw the question, the run waits for the owner: that only stops its clocks.
+            AgentState::AwaitingOwner => AgentState::AwaitingOwner,
+            // Only a typed reading of an agent that reports its own events is acted on.
+            state if typed => state,
+            _ => AgentState::Unknown,
         };
-        let row = match load(&self.pool, &lane.key).await? {
+        let mut row = match load(&self.pool, &lane.key).await? {
             Some(row) if row.backend == backend => row,
             _ => {
                 let mut tx = self.pool.begin_write().await?;
@@ -213,11 +245,20 @@ impl Oversight {
         if row.ended {
             return Ok(None);
         }
-        let quota_blocked = crate::spend_guard::lane_quota_blocked(&self.pool, &lane.key).await;
-        if quota_blocked {
-            // The one lead notice is emitted by the guard when the block is first recorded.
-            // Nothing else is due while quota is exhausted: no reminder, nudge or ceiling hold.
+        if reading.waits_for_provider(now)
+            || (typed && recovering(&self.pool, lane).await?)
+            || held_by_us(&self.pool, &lane.key, Some((&row, state))).await?
+        {
+            // Nothing is due meanwhile: no reminder, alert or ceiling hold.
+            if row.stopped_at_ms.is_none() {
+                let mut tx = self.pool.begin_write().await?;
+                stop_clocks_in(&mut tx, &lane.key, now).await?;
+                tx.commit().await?;
+            }
             return Ok(None);
+        }
+        if row.stopped_at_ms.is_some() {
+            row = restart_clocks(&self.pool, &lane.key, now).await?;
         }
         // Typed usage feeds the ceilings. A backend whose usage the hub cannot read records an
         // unknown figure, so its total is unknown and never read as under a ceiling.
@@ -233,7 +274,6 @@ impl Oversight {
             .await?;
         }
         // The stuck rule's worktree fingerprint, read only while the agent is busy.
-        let mut row = row;
         if backend.active() && state == AgentState::Working {
             let fingerprint = self.effects.fingerprint(lane).await;
             note_fingerprint(&self.pool, &lane.key, row.run, fingerprint.as_deref(), now).await?;
@@ -326,7 +366,7 @@ impl Oversight {
                     &self.pool,
                     &self.runtime,
                     &lane.key,
-                    "oversight:ceiling",
+                    super::CEILING_HOLD,
                 )
                 .await;
                 let body = match &held {
@@ -458,6 +498,10 @@ pub(super) fn reading_of(pane: &serde_json::Value, host: &str, pane_id: &str) ->
         source,
         sequence,
         since_ms: pane.get("stateSince").and_then(serde_json::Value::as_i64),
+        health: pane
+            .get("health")
+            .and_then(|health| serde_json::from_value(health.clone()).ok()),
+        fault_at_ms: pane.get("faultAtMs").and_then(serde_json::Value::as_i64),
         usage_tokens,
         usage_source: Some(format!("pane:{host}:{pane_id}")),
     }

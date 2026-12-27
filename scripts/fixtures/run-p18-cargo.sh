@@ -6,5 +6,5 @@ if [[ "${P18_CARGO_SLOT:-}" != "lead-authorized" ]]; then
   exit 2
 fi
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-cargo test --offline --manifest-path src-tauri/Cargo.toml --test windows_edge_probe_contract --no-run
-cargo test --offline --manifest-path src-tauri/Cargo.toml --test windows_edge_probe_contract -- --exact edge_wrapper_stages_and_cleans_its_protocol_driver --nocapture --test-threads=1
+cargo test --offline --manifest-path src-tauri/Cargo.toml --test integration --no-run
+cargo test --offline --manifest-path src-tauri/Cargo.toml --test integration -- --exact windows_edge_probe_contract::edge_wrapper_stages_and_cleans_its_protocol_driver --nocapture --test-threads=1

@@ -486,7 +486,7 @@ async fn fake_api() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
     feature = "hub-discord",
     feature = "hub-slack"
 ))]
-async fn edits_and_files(adapter: &dyn ChannelAdapter, file_url: Option<String>) {
+async fn edits_and_files(adapter: &dyn ChannelAdapter, message: &str, file_url: Option<String>) {
     let file = Attachment {
         id: "F1".into(),
         name: "a.txt".into(),
@@ -494,7 +494,7 @@ async fn edits_and_files(adapter: &dyn ChannelAdapter, file_url: Option<String>)
     };
     assert!(adapter.capabilities().edit && adapter.capabilities().download);
     assert!(
-        adapter.edit("4242", "9", "new").await.unwrap(),
+        adapter.edit("4242", message, "new").await.unwrap(),
         "{}",
         adapter.id()
     );
@@ -516,7 +516,7 @@ async fn the_real_messengers_edit_and_read_files_over_their_apis() {
     let (base, calls) = fake_api().await;
     ferryx_hub_engine::chat::telegram::with_test_api(base.clone(), "123456:stub".into(), async {
         let adapter = adapter_for("telegram").unwrap();
-        edits_and_files(adapter, None).await;
+        edits_and_files(adapter, "123456:9", None).await;
         assert!(adapter
             .upload("4242", None, "a.txt", b"abc".to_vec())
             .await
@@ -526,7 +526,7 @@ async fn the_real_messengers_edit_and_read_files_over_their_apis() {
     .await;
     ferryx_hub_engine::chat::discord::with_test_api(base.clone(), "token".into(), async {
         let adapter = adapter_for("discord").unwrap();
-        edits_and_files(adapter, Some(format!("{base}/cdn/a.txt"))).await;
+        edits_and_files(adapter, "9", Some(format!("{base}/cdn/a.txt"))).await;
         assert!(adapter
             .upload("4242", None, "a.txt", b"abc".to_vec())
             .await
@@ -536,7 +536,7 @@ async fn the_real_messengers_edit_and_read_files_over_their_apis() {
     .await;
     ferryx_hub_engine::chat::slack::with_test_api(base.clone(), "xoxb-test".into(), async {
         let adapter = adapter_for("slack").unwrap();
-        edits_and_files(adapter, Some(format!("{base}/files/a.txt"))).await;
+        edits_and_files(adapter, "9", Some(format!("{base}/files/a.txt"))).await;
     })
     .await;
     let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);

@@ -1,6 +1,7 @@
 //! A split goal's finish: a real merge conflict between two parts, a whole check that fails
 //! although every part succeeded, a review that rejects the change, and one report after a
 //! crash. No test sleeps: a review's end is awaited on the goal-change channel.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,12 +18,14 @@ use ferryx_hub::error::Result;
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::GoalMode;
 use ferryx_hub::lanes::state::{self as lane, LaneStatus, GOAL_CONVERGED_REASON};
+use ferryx_hub::spend_guard::hold;
 use ferryx_hub::supervisor::admission::OperationClass;
 use ferryx_hub::supervisor::completion::{
     CompletionDriver, Verification, REVIEW_DEFECTS, REVIEW_PENDING,
 };
 use ferryx_hub::supervisor::goal_report::report_settled;
 use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use ferryx_hub::supervisor::owner_commands::resume;
 use ferryx_hub::supervisor::parts_finish::{committed_files, integrate, Integration};
 use ferryx_hub::supervisor::{
     admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
@@ -34,10 +37,19 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const CONVERGED: &str =
     r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#;
 
+/// How a harness ends every run instead of reviewing.
+#[derive(Clone, Copy)]
+enum UsedUp {
+    Fails(&'static str),
+    Asks(&'static str),
+}
+
 /// Answers every review with a rejection.
 #[derive(Default)]
 struct Reviewer {
     requests: Mutex<Vec<RunRequest>>,
+    /// The harnesses that do not review.
+    used_up: Mutex<HashMap<&'static str, UsedUp>>,
     /// The first run ends because nobody is signed in.
     first_signed_out: bool,
 }
@@ -45,7 +57,7 @@ struct Reviewer {
 #[async_trait]
 impl AgentHost for Reviewer {
     async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
-        Ok(["author", "other"]
+        Ok(["author", "other", "spare"]
             .into_iter()
             .map(|id| HarnessInfo {
                 id: id.into(),
@@ -55,16 +67,34 @@ impl AgentHost for Reviewer {
             .collect())
     }
     async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        let used_up = self
+            .used_up
+            .lock()
+            .unwrap()
+            .get(request.harness_id.as_str())
+            .copied();
         let first = {
             let mut requests = self.requests.lock().unwrap();
             requests.push(request);
             requests.len() == 1
         };
         let (events, receiver) = mpsc::channel(1);
-        if first && self.first_signed_out {
+        let failure = match used_up {
+            Some(UsedUp::Asks(title)) => {
+                let question = RunEvent::NeedsAnswer {
+                    request_id: "question".into(),
+                    prompt: serde_json::json!({ "title": title }),
+                };
+                events.try_send(question).unwrap();
+                return Ok(receiver);
+            }
+            Some(UsedUp::Fails(message)) => Some(message),
+            None => (first && self.first_signed_out).then_some("Internal error: api key revoked"),
+        };
+        if let Some(message) = failure {
             let end = RunEnd::Failed {
                 code: "error".into(),
-                message: "Internal error: api key revoked".into(),
+                message: message.into(),
             };
             events.try_send(RunEvent::Ended(end)).unwrap();
             return Ok(receiver);
@@ -439,6 +469,172 @@ async fn a_reviewer_that_is_not_signed_in_is_replaced_by_another() {
     .unwrap();
     assert_eq!(reviewers.len(), 2);
     assert_ne!(reviewers[0], reviewers[1]);
+}
+
+async fn queued_reason(split: &Split) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT l.queued_reason FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
+          WHERE g.goal_id = ?",
+    )
+    .bind(&split.parent)
+    .fetch_one(&split.pool)
+    .await
+    .unwrap()
+}
+
+/// Verifies again after each review run until the review is over; `Err` says why it waits.
+async fn review_to_its_end(
+    split: &Split,
+    driver: &CompletionDriver,
+) -> std::result::Result<Verification, String> {
+    let mut changes = split.rt.changes().subscribe();
+    timeout(DEADLINE, async {
+        loop {
+            let verification = driver.verify(&split.parent).await.unwrap();
+            let pending = Verification::Skipped {
+                code: REVIEW_PENDING.into(),
+            };
+            if verification != pending {
+                return Ok(verification);
+            }
+            if let Some(why) = queued_reason(split).await {
+                return Err(why);
+            }
+            loop {
+                changes.recv().await.unwrap();
+                let running: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'running'",
+                )
+                .fetch_one(&split.pool)
+                .await
+                .unwrap();
+                if running == 0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The harnesses asked for a review since the last call.
+fn take_reviewers(host: &Reviewer) -> Vec<String> {
+    let requests = std::mem::take(&mut *host.requests.lock().unwrap());
+    requests.into_iter().map(|run| run.harness_id).collect()
+}
+
+/// A review never waits for a used-up harness while another may start, on a new commit too.
+#[tokio::test]
+async fn a_review_goes_to_a_harness_that_is_not_held() {
+    let split = Split::new("a.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer::default());
+    let quota = UsedUp::Fails("429 quota exceeded");
+    host.used_up.lock().unwrap().insert("other", quota);
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
+    let driver = split.driver(&answers, host.clone());
+
+    let first = review_to_its_end(&split, &driver).await;
+    assert!(
+        matches!(first, Ok(Verification::Corrective { .. })),
+        "{first:?}"
+    );
+    assert_eq!(take_reviewers(&host), ["other", "spare"]);
+
+    commit(&split.parent_tree().await, "fix.txt", "fix\n");
+    split.settle_parent("run-2").await;
+    let second = review_to_its_end(&split, &driver).await;
+    assert!(
+        matches!(second, Ok(Verification::Held { .. })),
+        "{second:?}"
+    );
+    assert_eq!(take_reviewers(&host), ["spare"]);
+    assert_eq!(queued_reason(&split).await, None);
+}
+
+/// A review that finds every plan used up waits, however often that happens: it uses up no attempt,
+/// rules out no harness and asks the owner nothing. It goes on after his "resume".
+#[tokio::test]
+async fn a_review_that_meets_the_limit_waits_for_it() {
+    let split = Split::new("a.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer::default());
+    host.used_up.lock().unwrap().extend([
+        ("author", UsedUp::Fails("429 quota exceeded")),
+        ("other", UsedUp::Fails("401 extra usage is not enabled")),
+        ("spare", UsedUp::Fails("Credit balance is too low")),
+    ]);
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(20);
+    let driver = split.driver(&answers, host.clone());
+
+    for _ in 0..2 {
+        let why = review_to_its_end(&split, &driver).await.unwrap_err();
+        assert!(why.starts_with("RUN_HELD: "), "{why}");
+        assert_eq!(take_reviewers(&host), ["other", "spare", "author"]);
+        let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
+        assert_eq!(goal.run_state, RunState::Verifying);
+        assert!(resume(&split.pool).await.unwrap());
+    }
+
+    host.used_up.lock().unwrap().clear();
+    let reviewed = review_to_its_end(&split, &driver).await;
+    assert!(
+        matches!(reviewed, Ok(Verification::Corrective { .. })),
+        "{reviewed:?}"
+    );
+    assert_eq!(take_reviewers(&host), ["other"]);
+    assert_eq!(queued_reason(&split).await, None);
+}
+
+/// One question with the words of an offer sends the review to another harness and holds nothing.
+#[tokio::test]
+async fn a_question_of_a_reviewer_does_not_hold_its_harness() {
+    let split = Split::new("a.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer::default());
+    let question = UsedUp::Asks("Should \"Change model\" also reset the session?");
+    host.used_up.lock().unwrap().insert("other", question);
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
+    let driver = split.driver(&answers, host.clone());
+
+    let reviewed = review_to_its_end(&split, &driver).await;
+    assert!(
+        matches!(reviewed, Ok(Verification::Corrective { .. })),
+        "{reviewed:?}"
+    );
+    assert_eq!(take_reviewers(&host), ["other", "spare"]);
+    assert_eq!(hold(&split.pool, "other", None).await.unwrap(), None);
+}
+
+/// Reviews that only offer to spend end with the owner after three attempts.
+#[tokio::test]
+async fn a_review_that_keeps_offering_to_spend_goes_to_the_owner() {
+    let split = Split::new("a.txt").await;
+    split.part("part-a", 0, "a.txt").await;
+    split.settle_parent("run-1").await;
+    let host = Arc::new(Reviewer::default());
+    let offer = UsedUp::Asks("Buy credits to continue?");
+    let offers = ["author", "other", "spare"].map(|harness| (harness, offer));
+    host.used_up.lock().unwrap().extend(offers);
+    let answers = [ASSESS_COMPLETE, CONVERGED].repeat(10);
+    let driver = split.driver(&answers, host.clone());
+
+    let reviewed = review_to_its_end(&split, &driver).await;
+    assert!(
+        matches!(
+            reviewed,
+            Ok(Verification::Held {
+                state: RunState::AwaitingOwner,
+                ..
+            })
+        ),
+        "{reviewed:?}"
+    );
+    assert_eq!(take_reviewers(&host), ["other", "spare", "author"]);
 }
 
 #[tokio::test]

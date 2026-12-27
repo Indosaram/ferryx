@@ -89,6 +89,15 @@ impl ChannelAdapter for SlackChannel {
         }
     }
 
+    #[cfg(feature = "hub-slack")]
+    fn can_resume(&self) -> bool {
+        super::slack_turn::installed().is_some()
+    }
+
+    fn shows_dashboard_sessions(&self) -> bool {
+        true
+    }
+
     fn available(&self) -> bool {
         cfg!(feature = "hub-slack")
     }
@@ -195,6 +204,10 @@ impl ChannelAdapter for SlackChannel {
             .channel_key
             .starts_with("slack:")
             .then_some(ScopeOwner::LiveTurn)
+    }
+
+    fn is_direct(&self, chat: &str) -> bool {
+        chat.starts_with('D')
     }
 
     fn attaches_tables(&self) -> bool {

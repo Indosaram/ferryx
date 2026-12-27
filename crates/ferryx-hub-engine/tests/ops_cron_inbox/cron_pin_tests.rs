@@ -207,6 +207,534 @@ async fn a_job_the_scheduler_turned_off_stays_off_across_merges() {
     ferryx_hub_core::storage::close_fully(&local).await;
 }
 
+/// Fences `harness` on `pool`'s computer as a run that failed at `at` does.
+async fn fence(pool: &SqlitePool, harness: &str, at: i64) -> bool {
+    ferryx_hub_engine::spend_guard::fence_overage(
+        pool,
+        &format!("harness:{harness}"),
+        "overage",
+        at,
+    )
+    .await
+    .unwrap()
+}
+
+async fn is_held(pool: &SqlitePool, harness: &str) -> bool {
+    ferryx_hub_engine::spend_guard::hold(pool, harness, None)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// Hands the lines `standby` keeps to `holder`, which has them delivered.
+async fn deliver_lines(standby: &SqlitePool, holder: &SqlitePool) {
+    for (key, text) in ferryx_hub_engine::spend_guard::waiting_notices(standby)
+        .await
+        .unwrap()
+    {
+        ferryx_hub_engine::spend_guard::take_notice(holder, &key, &text)
+            .await
+            .unwrap();
+        for pool in [standby, holder] {
+            ferryx_hub_engine::spend_guard::notice_sent(pool, &key)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// The owner says "resume" to the holder after he was told of a standby's fence: the next pull
+/// lifts it, whatever the two clocks say and whatever the fenced harness asked or failed with
+/// in between. A fence he was not told of yet stays.
+#[tokio::test]
+async fn the_owners_resume_lifts_the_fences_of_a_standby_it_knew() {
+    use ferryx_hub_engine::spend_guard::{record_offer, waiting_notices, Refusal};
+    let dir = ScratchDir::new();
+    let (holder, holder_path) = file_db(&dir.0, "holder.sqlite").await;
+    let (local, _) = file_db(&dir.0, "local.sqlite").await;
+    let ahead = chrono::Utc::now().timestamp_millis() + 60_000;
+    assert!(fence(&local, "omo", ahead).await);
+    deliver_lines(&local, &holder).await;
+    assert!(
+        ferryx_hub_engine::supervisor::owner_commands::resume(&holder)
+            .await
+            .unwrap()
+    );
+    ferryx_hub_core::storage::close_fully(&holder).await;
+
+    let credit = Refusal::CreditPurchase;
+    for at in 1..=4 {
+        let offer = record_offer(&local, "harness:omo", credit, None, "", ahead + at);
+        assert!(!offer.await.unwrap());
+    }
+    assert!(!fence(&local, "omo", ahead + 5).await);
+    assert!(fence(&local, "later", 1).await);
+    let here = Pinning::of(Some("m-s"));
+    let definitions = Authority::Definitions;
+    merge_database(&local, &holder_path, &here, definitions, Some("m-h"))
+        .await
+        .unwrap();
+    assert!(!is_held(&local, "omo").await);
+    assert!(is_held(&local, "later").await);
+    let waiting = waiting_notices(&local).await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].0.starts_with("fence:later:"));
+    ferryx_hub_core::storage::close_fully(&local).await;
+}
+
+/// A harness fenced here stays fenced when this machine takes over, also when that is done
+/// again, unless the checkpoint knows a "resume" said after the fence. A "resume" said there
+/// without knowing of the fence does not lift it, and the owner, who was told of the fence
+/// before, hears that once. His next "resume" lifts it for good.
+#[tokio::test]
+async fn a_take_over_keeps_a_harness_fenced_until_a_resume_that_knew_it() {
+    use ferryx_hub_engine::spend_guard::waiting_notices;
+    use ferryx_hub_engine::supervisor::owner_commands::resume;
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Resume {
+        None,
+        Unaware,
+        Aware,
+    }
+    for said in [Resume::None, Resume::Unaware, Resume::Aware] {
+        let dir = ScratchDir::new();
+        let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+        let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+        assert!(fence(&previous, "omo", 1).await);
+        let (elsewhere, _) = file_db(&dir.0, "elsewhere.sqlite").await;
+        let teller = if said == Resume::Aware {
+            &live
+        } else {
+            &elsewhere
+        };
+        deliver_lines(&previous, teller).await;
+        ferryx_hub_core::storage::close_fully(&elsewhere).await;
+        ferryx_hub_core::storage::close_fully(&previous).await;
+        if said != Resume::None {
+            assert_eq!(resume(&live).await.unwrap(), said == Resume::Aware);
+        }
+        let here = Pinning::of(Some("m-s"));
+        for _ in 0..2 {
+            settle_opened(&live, Some(&previous_path), &here)
+                .await
+                .unwrap();
+            assert_eq!(is_held(&live, "omo").await, said != Resume::Aware);
+            let waiting = waiting_notices(&live).await.unwrap();
+            let told = usize::from(said == Resume::Unaware);
+            assert_eq!(waiting.len(), told, "{said:?} {waiting:?}");
+        }
+        assert_eq!(resume(&live).await.unwrap(), said != Resume::Aware);
+        settle_opened(&live, Some(&previous_path), &here)
+            .await
+            .unwrap();
+        assert!(!is_held(&live, "omo").await);
+        assert!(waiting_notices(&live).await.unwrap().is_empty());
+        ferryx_hub_core::storage::close_fully(&live).await;
+    }
+}
+
+/// The fence of a computer that hands the bot on goes along with its database and stands on
+/// both; a "resume" said to the one that took over lifts it on both, also when the first takes
+/// the bot back.
+#[tokio::test]
+async fn a_resume_after_a_hand_over_lifts_the_fence_on_both_computers() {
+    use ferryx_hub_engine::supervisor::owner_commands::resume;
+    let dir = ScratchDir::new();
+    let (former, former_path) = file_db(&dir.0, "former.sqlite").await;
+    assert!(fence(&former, "omo", 1).await);
+    let checkpoint = copy(&former, &dir.0, "checkpoint.sqlite").await;
+    ferryx_hub_core::storage::close_fully(&former).await;
+    let holder = ferryx_hub_core::storage::connect(&checkpoint)
+        .await
+        .unwrap();
+    // A checkpoint leaves out whose it is.
+    sqlx::query("DELETE FROM supervisor_computer")
+        .execute(&holder)
+        .await
+        .unwrap();
+    assert!(is_held(&holder, "omo").await);
+    assert!(resume(&holder).await.unwrap());
+    let back = copy(&holder, &dir.0, "back.sqlite").await;
+    ferryx_hub_core::storage::close_fully(&holder).await;
+    let live = ferryx_hub_core::storage::connect(&back).await.unwrap();
+    settle_opened(&live, Some(&former_path), &Pinning::of(Some("m-h")))
+        .await
+        .unwrap();
+    assert!(!is_held(&live, "omo").await);
+    assert!(fence(&live, "omo", 1).await, "a new one is a new fence");
+    assert!(is_held(&live, "omo").await);
+    ferryx_hub_core::storage::close_fully(&live).await;
+}
+
+/// The database of a holder on a released build, which keeps the stop but no decision.
+async fn released_holder(dir: &Path, name: &str, stopped_at: Option<&str>) -> PathBuf {
+    let (holder, path) = file_db(dir, name).await;
+    sqlx::query("DROP TABLE supervisor_stop_decision")
+        .execute(&holder)
+        .await
+        .unwrap();
+    if let Some(at) = stopped_at {
+        sqlx::query("INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, ?)")
+            .bind(at)
+            .execute(&holder)
+            .await
+            .unwrap();
+    }
+    ferryx_hub_core::storage::close_fully(&holder).await;
+    path
+}
+
+/// A holder of a build without the decision record: a standby's jobs follow its stop and its
+/// resume. A resume said here lifts the stop it knew; against another stop of that holder it
+/// does not count, and the owner is told once.
+#[tokio::test]
+async fn a_standby_follows_the_owners_stop_and_resume_on_the_holder() {
+    use ferryx_hub_engine::supervisor::owner_commands::{is_stopped, resume};
+    let dir = ScratchDir::new();
+    let (local, _) = file_db(&dir.0, "local.sqlite").await;
+    let standby = Pinning::of(Some("m-s"));
+    let merge = async |holder: &Path| {
+        let definitions = Authority::Definitions;
+        merge_database(&local, holder, &standby, definitions, Some("m-h"))
+            .await
+            .unwrap()
+    };
+    let stop = released_holder(&dir.0, "stop.sqlite", Some(T0)).await;
+    let resumed = released_holder(&dir.0, "resume.sqlite", None).await;
+    // The same state again is no change, so the scheduler is not woken for it.
+    for (holder, stopped) in [(&stop, true), (&resumed, false)] {
+        for changed in [1, 0] {
+            assert_eq!(merge(holder).await, changed);
+            assert_eq!(is_stopped(&local).await.unwrap(), stopped);
+        }
+    }
+    assert!(!resume(&local).await.unwrap());
+    assert_eq!(merge(&stop).await, 0, "the resume knew that stop");
+    let another = released_holder(&dir.0, "another.sqlite", Some(T1)).await;
+    for changed in [1, 0] {
+        assert_eq!(merge(&another).await, changed);
+        assert!(is_stopped(&local).await.unwrap());
+        let told = ferryx_hub_engine::spend_guard::waiting_notices(&local)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1);
+    }
+    assert_eq!(merge(&resumed).await, 1);
+    assert!(!is_stopped(&local).await.unwrap());
+    ferryx_hub_core::storage::close_fully(&local).await;
+}
+
+async fn copy(pool: &SqlitePool, dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    sqlx::query("VACUUM INTO ?")
+        .bind(path.to_string_lossy().into_owned())
+        .execute(pool)
+        .await
+        .unwrap();
+    path
+}
+
+/// A checkpoint made before the owner's last "stop" or "resume" does not undo what the standby
+/// already heard over the holder's link; one made after it brings it.
+#[tokio::test]
+async fn an_older_checkpoint_does_not_undo_a_stop_taken_over_the_link() {
+    use ferryx_hub_engine::supervisor::owner_commands::{
+        is_stopped, resume, stop_all, stop_state, take_holder_stop,
+    };
+    let dir = ScratchDir::new();
+    let (local, _) = file_db(&dir.0, "local.sqlite").await;
+    let (holder, _) = file_db(&dir.0, "holder.sqlite").await;
+    let merge = async |checkpoint: &Path| {
+        let here = Pinning::of(Some("m-s"));
+        let definitions = Authority::Definitions;
+        merge_database(&local, checkpoint, &here, definitions, Some("m-h"))
+            .await
+            .unwrap();
+        is_stopped(&local).await.unwrap()
+    };
+    let before = copy(&holder, &dir.0, "before.sqlite").await;
+    stop_all(&holder).await.unwrap();
+    let stopped = stop_state(&holder).await.unwrap();
+    let stop = copy(&holder, &dir.0, "stop.sqlite").await;
+    assert!(resume(&holder).await.unwrap());
+    let resumed = stop_state(&holder).await.unwrap();
+    let resume = copy(&holder, &dir.0, "resume.sqlite").await;
+
+    let newer = take_holder_stop(&local, &stopped).await.unwrap();
+    assert_eq!(newer, None);
+    assert!(merge(&before).await, "the checkpoint is older than it");
+    assert!(!merge(&resume).await);
+    assert!(!merge(&stop).await, "the checkpoint is older than it");
+    let newer = take_holder_stop(&local, &stopped).await.unwrap();
+    assert_eq!(newer, Some(resumed), "an older answer changes nothing");
+    assert!(!is_stopped(&local).await.unwrap());
+    ferryx_hub_core::storage::close_fully(&holder).await;
+    ferryx_hub_core::storage::close_fully(&local).await;
+}
+
+/// A take-over replaces this machine's database with the last checkpoint the relay knows: the
+/// owner's last decision of the two stays, whichever has it.
+#[tokio::test]
+async fn a_take_over_keeps_the_owners_last_decision() {
+    use ferryx_hub_engine::supervisor::owner_commands::{is_stopped, resume, stop_all};
+    let dir = ScratchDir::new();
+    let (holder, _) = file_db(&dir.0, "holder.sqlite").await;
+    let mut said = vec![copy(&holder, &dir.0, "never.sqlite").await];
+    stop_all(&holder).await.unwrap();
+    said.push(copy(&holder, &dir.0, "stop.sqlite").await);
+    resume(&holder).await.unwrap();
+    said.push(copy(&holder, &dir.0, "resume.sqlite").await);
+    ferryx_hub_core::storage::close_fully(&holder).await;
+    for (checkpoint, imported) in said.iter().enumerate() {
+        for (heard, previous) in said.iter().enumerate() {
+            let live = dir.0.join(format!("hub-{checkpoint}-{heard}.sqlite"));
+            std::fs::copy(imported, &live).unwrap();
+            let pool = ferryx_hub_core::storage::connect(&live).await.unwrap();
+            settle_opened(&pool, Some(previous), &Pinning::of(Some("m-s")))
+                .await
+                .unwrap();
+            let last_is_stop = checkpoint.max(heard) == 1;
+            assert_eq!(
+                is_stopped(&pool).await.unwrap(),
+                last_is_stop,
+                "checkpoint {checkpoint}, heard {heard}"
+            );
+            ferryx_hub_core::storage::close_fully(&pool).await;
+        }
+    }
+}
+
+/// The imported checkpoint and this machine's database each have a decision that did not know
+/// the other's: the stop stays whichever has it, and a resume it wins over is told once. The
+/// times on their stops, each by its own clock, say nothing.
+#[tokio::test]
+async fn a_take_over_keeps_a_stop_said_apart_from_a_resume() {
+    use ferryx_hub_engine::supervisor::owner_commands::{is_stopped, resume, stop_all};
+    let dir = ScratchDir::new();
+    for (nth, (stop_at, stop_is_here)) in [(T0, true), (T0, false), (T2, true), (T2, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let (one, _) = file_db(&dir.0, &format!("stopped-{nth}.sqlite")).await;
+        stop_all(&one).await.unwrap();
+        sqlx::query("UPDATE supervisor_stop SET stopped_at = ?")
+            .bind(stop_at)
+            .execute(&one)
+            .await
+            .unwrap();
+        let stopped = copy(&one, &dir.0, &format!("stop-{nth}.sqlite")).await;
+        ferryx_hub_core::storage::close_fully(&one).await;
+        let (other, _) = file_db(&dir.0, &format!("resumed-{nth}.sqlite")).await;
+        stop_all(&other).await.unwrap();
+        resume(&other).await.unwrap();
+        let resumed = copy(&other, &dir.0, &format!("resume-{nth}.sqlite")).await;
+        ferryx_hub_core::storage::close_fully(&other).await;
+        let (previous, live) = if stop_is_here {
+            (stopped, resumed)
+        } else {
+            (resumed, stopped)
+        };
+        let pool = ferryx_hub_core::storage::connect(&live).await.unwrap();
+        for _ in 0..2 {
+            settle_opened(&pool, Some(&previous), &Pinning::of(Some("m-s")))
+                .await
+                .unwrap();
+            assert!(is_stopped(&pool).await.unwrap(), "{stop_at} {stop_is_here}");
+            let told = ferryx_hub_engine::spend_guard::waiting_notices(&pool)
+                .await
+                .unwrap();
+            assert_eq!(told.len(), 1);
+        }
+        ferryx_hub_core::storage::close_fully(&pool).await;
+    }
+}
+
+/// The lines this machine still has for the owner are taken along by its take-over and sent
+/// once, also when it is done again; one sent before stays sent.
+#[tokio::test]
+async fn a_take_over_keeps_the_unsent_lines_for_the_owner() {
+    use ferryx_hub_engine::spend_guard::{notice_sent, send_notices, take_notice, waiting_notices};
+    use ferryx_hub_engine::supervisor::owner_commands::{resume, stop_all};
+    let dir = ScratchDir::new();
+    let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+    stop_all(&previous).await.unwrap();
+    for key in ["cut-job:r1", "sent-here", "sent-there", "fence:omo:m-s:1"] {
+        take_notice(&previous, key, key).await.unwrap();
+    }
+    notice_sent(&previous, "sent-here").await.unwrap();
+    ferryx_hub_core::storage::close_fully(&previous).await;
+    let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+    resume(&live).await.unwrap();
+    take_notice(&live, "sent-there", "sent-there")
+        .await
+        .unwrap();
+    notice_sent(&live, "sent-there").await.unwrap();
+
+    let here = Pinning::of(Some("m-s"));
+    for _ in 0..2 {
+        settle_opened(&live, Some(&previous_path), &here)
+            .await
+            .unwrap();
+        let mut waiting = waiting_notices(&live).await.unwrap();
+        waiting.sort_unstable();
+        assert_eq!(waiting.len(), 3, "{waiting:?}");
+        assert_eq!(waiting[0].0, "cut-job:r1");
+        assert_eq!(waiting[1].0, "fence:omo:m-s:1");
+        assert!(waiting[2].0.starts_with("resume-overruled:"));
+    }
+    assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 3);
+    settle_opened(&live, Some(&previous_path), &here)
+        .await
+        .unwrap();
+    assert!(waiting_notices(&live).await.unwrap().is_empty());
+    ferryx_hub_core::storage::close_fully(&live).await;
+}
+
+/// A line in the outbox of the replaced database is sent by the take-over unless its message
+/// was delivered or may have been.
+#[tokio::test]
+async fn a_take_over_sends_the_queued_lines_that_were_not_delivered() {
+    use ferryx_hub_engine::spend_guard::{send_notices, tell_job_cut_short, waiting_notices};
+    let dir = ScratchDir::new();
+    let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+    for job in ["queued", "delivered", "uncertain"] {
+        tell_job_cut_short(&previous, job, "r", "out of quota")
+            .await
+            .unwrap();
+    }
+    assert_eq!(send_notices(&previous, "slack:C:U").await.unwrap(), 3);
+    for (column, job) in [
+        ("delivered_at", "delivered"),
+        ("send_uncertain_at", "uncertain"),
+    ] {
+        let sql = format!("UPDATE chat_outbox SET {column} = 'x' WHERE instr(text, ?) > 0");
+        let ended = sqlx::query(&sql).bind(job).execute(&previous).await;
+        assert_eq!(ended.unwrap().rows_affected(), 1);
+    }
+    ferryx_hub_core::storage::close_fully(&previous).await;
+    let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+    let here = Pinning::of(Some("m-s"));
+    settle_opened(&live, Some(&previous_path), &here)
+        .await
+        .unwrap();
+    let waiting = waiting_notices(&live).await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].0, "cut-job:queued:r");
+    assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 1);
+    settle_opened(&live, Some(&previous_path), &here)
+        .await
+        .unwrap();
+    assert!(waiting_notices(&live).await.unwrap().is_empty());
+    ferryx_hub_core::storage::close_fully(&live).await;
+}
+
+/// Marks every message queued in `pool` delivered.
+async fn deliver_all(pool: &SqlitePool) {
+    sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE cancelled_at IS NULL")
+        .bind(T2)
+        .execute(pool)
+        .await
+        .unwrap();
+    ferryx_hub_engine::spend_guard::send_notices(pool, "slack:C:U")
+        .await
+        .unwrap();
+}
+
+async fn queued(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE cancelled_at IS NULL")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The holder is lost after it took a standby's line and before it posted it. The standby takes
+/// over from an older checkpoint and sends the line; the lost holder, back as a standby, offers
+/// the same line and it is not sent again.
+#[tokio::test]
+async fn a_line_handed_to_a_lost_holder_is_sent_by_the_take_over_once() {
+    use ferryx_hub_engine::spend_guard::{
+        send_notices, take_notice, tell_job_cut_short, waiting_notices,
+    };
+    let dir = ScratchDir::new();
+    let (standby, standby_path) = file_db(&dir.0, "standby.sqlite").await;
+    let (lost, _) = file_db(&dir.0, "lost.sqlite").await;
+    tell_job_cut_short(&standby, "digest", "r", "out of quota")
+        .await
+        .unwrap();
+    for (key, text) in waiting_notices(&standby).await.unwrap() {
+        assert!(!take_notice(&lost, &key, &text).await.unwrap());
+    }
+    ferryx_hub_core::storage::close_fully(&standby).await;
+
+    let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+    settle_opened(&live, Some(&standby_path), &Pinning::of(Some("m-s")))
+        .await
+        .unwrap();
+    assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 1);
+    let offered = waiting_notices(&lost).await.unwrap();
+    assert_eq!(offered.len(), 1);
+    let (key, text) = &offered[0];
+    assert!(!take_notice(&live, key, text).await.unwrap());
+    deliver_all(&live).await;
+    // The answer that says so may be lost: the next one says it again.
+    for _ in 0..2 {
+        assert!(take_notice(&live, key, text).await.unwrap());
+        assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 0);
+    }
+    assert_eq!(queued(&live).await, 1);
+    ferryx_hub_core::storage::close_fully(&live).await;
+    ferryx_hub_core::storage::close_fully(&lost).await;
+}
+
+/// The holder said a line is delivered and is lost; its last checkpoint still has the line in
+/// the outbox. The standby that takes over from it does not send the line again.
+#[tokio::test]
+async fn a_line_known_to_be_delivered_is_not_sent_from_an_older_checkpoint() {
+    use ferryx_hub_engine::spend_guard::{notice_sent, send_notices, take_notice, waiting_notices};
+    let dir = ScratchDir::new();
+    let (standby, standby_path) = file_db(&dir.0, "standby.sqlite").await;
+    let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+    for key in ["cut-job:digest:r", "fence:omo:m-s:1"] {
+        take_notice(&standby, key, key).await.unwrap();
+        notice_sent(&standby, key).await.unwrap();
+        take_notice(&live, key, key).await.unwrap();
+    }
+    ferryx_hub_core::storage::close_fully(&standby).await;
+    assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 2);
+    settle_opened(&live, Some(&standby_path), &Pinning::of(Some("m-s")))
+        .await
+        .unwrap();
+    assert_eq!(queued(&live).await, 0);
+    assert!(waiting_notices(&live).await.unwrap().is_empty());
+    assert_eq!(send_notices(&live, "slack:C:U").await.unwrap(), 0);
+    ferryx_hub_core::storage::close_fully(&live).await;
+}
+
+/// After a take-over this machine counts its decisions under its own name still, not under the
+/// one of the holder whose database it runs on.
+#[tokio::test]
+async fn a_take_over_keeps_the_name_this_computer_counts_under() {
+    use ferryx_hub_engine::supervisor::owner_commands::{resume, stop_all, stop_state};
+    let dir = ScratchDir::new();
+    let (previous, previous_path) = file_db(&dir.0, "previous.sqlite").await;
+    stop_all(&previous).await.unwrap();
+    let mut expected = stop_state(&previous).await.unwrap().known;
+    ferryx_hub_core::storage::close_fully(&previous).await;
+    let (live, _) = file_db(&dir.0, "hub.sqlite").await;
+    stop_all(&live).await.unwrap();
+    for count in expected.values_mut() {
+        *count += 1;
+    }
+    expected.extend(stop_state(&live).await.unwrap().known);
+    settle_opened(&live, Some(&previous_path), &Pinning::of(Some("m-s")))
+        .await
+        .unwrap();
+    assert!(resume(&live).await.unwrap());
+    let last = stop_state(&live).await.unwrap();
+    assert_eq!((last.stopped(), last.known), (false, expected));
+    ferryx_hub_core::storage::close_fully(&live).await;
+}
+
 /// The relay's lease answer survives a restart of the daemon (it is in the database).
 #[tokio::test]
 async fn the_relay_lease_answer_is_kept_for_the_next_boot() {

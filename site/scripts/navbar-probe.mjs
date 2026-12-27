@@ -21,6 +21,24 @@ export async function loadPlaywright() {
   return null;
 }
 
+/**
+ * Why the navbar cannot be measured on this machine, or null when Playwright and Chrome are both
+ * installed. A Chrome that is installed but fails to start throws.
+ */
+export async function missingNavbarBrowser() {
+  const playwright = await loadPlaywright();
+  if (!playwright) return "needs Playwright: install it and set PLAYWRIGHT_MODULE";
+  try {
+    await (await playwright.chromium.launch({ channel: "chrome" })).close();
+    return null;
+  } catch (error) {
+    if (/distribution 'chrome' is not found|Executable doesn't exist/.test(String(error))) {
+      return "needs Google Chrome: run `playwright install chrome`";
+    }
+    throw error;
+  }
+}
+
 /** Serves a built dist directory on an ephemeral port. */
 export function serveDist(dist) {
   if (!existsSync(path.join(dist, "index.html"))) throw new Error(`no index.html in ${dist}`);

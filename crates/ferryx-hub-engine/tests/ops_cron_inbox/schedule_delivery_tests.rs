@@ -43,7 +43,8 @@ async fn a_due_job_failure_opens_an_incident() {
         .execute(&pool)
         .await
         .unwrap();
-    let claimed = claim_due(&pool, Utc::now(), 9).await.unwrap();
+    let pid = std::process::id();
+    let claimed = claim_due(&pool, Utc::now(), pid).await.unwrap();
     assert_eq!(
         claimed
             .iter()
@@ -53,7 +54,7 @@ async fn a_due_job_failure_opens_an_incident() {
     );
     let occurrence = claimed[0].occurrence.clone();
     assert_eq!(occurrence.as_deref(), Some(due.as_str()));
-    assert!(claim_due(&pool, Utc::now(), 9).await.unwrap().is_empty());
+    assert!(claim_due(&pool, Utc::now(), pid).await.unwrap().is_empty());
     finish_run(
         &pool,
         "job",

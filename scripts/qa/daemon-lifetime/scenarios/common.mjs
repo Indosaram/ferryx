@@ -49,10 +49,10 @@ export function counterCommand(platform, tag) {
 
 /**
  * Shell named in the harness's local Spawn. With shell null the daemon picks pwsh.exe when it is on
- * PATH, else powershell.exe (src-tauri/src/terminal/shell.rs:315-319); cmd.exe only on an explicit
- * "cmd" preference (shell.rs:302-305). The request's shell field (daemon/protocol.rs:535) goes
- * straight to resolve_startup_command (daemon/session_service.rs:2442-2443), so naming powershell
- * pins powershell.exe (shell.rs:298-301) and the Windows commands above never depend on PATH.
+ * PATH, else powershell.exe (crates/ferryx-terminal/src/shell.rs); cmd.exe only on an explicit
+ * "cmd" preference (shell.rs). The request's shell field (daemon/protocol.rs) goes
+ * straight to resolve_startup_command (daemon/session_service.rs), so naming powershell
+ * pins powershell.exe (shell.rs) and the Windows commands above never depend on PATH.
  */
 export function seedShell(platform) {
   return platform === 'windows' ? 'powershell' : null;

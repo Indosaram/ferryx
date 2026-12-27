@@ -33,7 +33,7 @@ export const CLASSIFIER_BARRIERS = Object.freeze(['backend-write', 'presentation
  * resolved through the Windows known-folder API). A host user whose stored
  * `ferryx.terminal.settings` names a shell therefore pushes that shell into the QA app through
  * `syncNativeOverrides` -> `cmd_terminal_set_preferences` -> `cached_terminal_preferences()`,
- * and `src-tauri/src/ipc/terminal.rs:4829` substitutes it for the frontend's null. Measured on
+ * and `src-tauri/src/ipc/terminal.rs` substitutes it for the frontend's null. Measured on
  * maho-win: the host profile held `{"shell":"wsl"}` while WSL was not installed, so every pane
  * and split spawned a shell that could never start, produced no PTY output, and the marker step
  * could not observe its echo (the daemon-side fixture spawn, which does not read frontend
@@ -50,8 +50,8 @@ export function buildIsolatedEnv(context) {
   const homeDir = join(context.isolationRoot, 'home');
   // Pass-11 leak (controlled A/B, measured): the product resolves its persisted
   // `session_state.json` through `session_dir_override()` = FERRYX_SESSION_DIR
-  // BEFORE any host-profile fallback (`src-tauri/src/daemon/server.rs:361`,
-  // consumed at `src-tauri/src/ipc/session.rs:10`). Without this override the app
+  // BEFORE any host-profile fallback (`crates/ferryx-foundation/src/runtime_paths.rs`,
+  // consumed at `src-tauri/src/ipc/session.rs`). Without this override the app
   // reads AND rewrites the HOST's real profile
   // (`%APPDATA%\com.ferryx.app\dev\session_state.json`), boots into the host's
   // restored layout instead of the empty state, and the pane step's `New

@@ -480,7 +480,7 @@ fn a_launch_hold_reads_as_waiting_on_setup_or_failed_never_as_running() {
 }
 
 /// A goal the request admitted, with its lane title, in `run_state`.
-async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str) -> String {
+pub async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str) -> String {
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
     let identity = ensure_identity(pool, "desktop:owner").await.unwrap();
     let project = match create_project(

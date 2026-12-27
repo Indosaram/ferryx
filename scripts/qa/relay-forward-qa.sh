@@ -26,7 +26,7 @@ done
 mkdir -p "$EVIDENCE_DIR"
 
 cargo build --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay
-relay_target_dir=${CARGO_TARGET_DIR:-$ROOT/crates/ferryx-relay/target}
+relay_target_dir=${CARGO_TARGET_DIR:-$ROOT/target}
 case "$relay_target_dir" in
   /*) ;;
   *) relay_target_dir=$ROOT/$relay_target_dir ;;
@@ -40,10 +40,12 @@ scenario() {
   shift 3
   local cargo_args=(test --manifest-path "$manifest")
   if [[ "$manifest" == "src-tauri/Cargo.toml" ]]; then
-    cargo_args+=(--no-default-features)
+    cargo_args+=(--no-default-features --test integration)
+    test="relay_node_processes::$test"
+  else
+    cargo_args+=(--test relay_node_processes)
   fi
-  cargo "${cargo_args[@]}" \
-    --test relay_node_processes -- --exact "$test" --nocapture --test-threads=1 2>&1 | tee "$log"
+  cargo "${cargo_args[@]}" -- --exact "$test" --nocapture --test-threads=1 2>&1 | tee "$log"
   # A renamed test would pass by running nothing.
   for line in "1 passed; 0 failed" "$@"; do
     grep -qF -- "$line" "$log" || { echo "FAIL: $log has no line with: $line" >&2; exit 1; }

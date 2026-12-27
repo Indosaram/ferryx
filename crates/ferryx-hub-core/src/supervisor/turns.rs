@@ -163,8 +163,10 @@ pub struct AppTurn {
     pub binding_id: Option<String>,
     pub request_id: String,
     pub text: String,
-    pub question: Option<QuestionAnswer>,
+    /// The question its client or its reply points at.
+    pub reference: Option<Reference>,
     pub mentions: Vec<SessionRef>,
+    /// What the turn's work tools did so far.
     pub record: TurnRecord,
     pub origin: TurnOrigin,
 }
@@ -184,23 +186,13 @@ pub struct TurnRegistry {
     turns: Mutex<Registry>,
 }
 
-/// How a turn's message answers an open question.
+/// How an owner message points at one question besides its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QuestionAnswer {
-    /// The owner named the question (its id, or the app's answer to it): an answer that picks
-    /// none of its options is refused.
-    Named(String),
-    /// A bare option number, bound to the question the chat's last reply asked: one that picks
-    /// none of its options answers nothing, and the turn's submit is the model's own.
-    Bare(String),
-}
-
-impl QuestionAnswer {
-    pub fn id(&self) -> &str {
-        match self {
-            QuestionAnswer::Named(id) | QuestionAnswer::Bare(id) => id,
-        }
-    }
+pub enum Reference {
+    /// The client sent the question's id.
+    Question(String),
+    /// The message replies to this message, or is in the thread below it.
+    Message(String),
 }
 
 /// What one owner turn did through the typed work tools. The reply is rendered from this
@@ -225,6 +217,9 @@ pub struct TurnRecord {
     /// Choices this turn made for the owner from the model's recommendation, one line each, so
     /// the reply names them and the owner can redirect the work.
     pub picked: Vec<String>,
+    /// The turn's model acted on the message (a correction, an answer to a session), so the hub
+    /// does not read an answer to an open question into it afterwards.
+    pub acted: bool,
     /// The turn stored a backlog item.
     pub queued: bool,
 }
@@ -309,6 +304,11 @@ impl TurnRegistry {
         self.turns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The question the message of the live turn `turn` points at besides its words.
+    pub fn reference(&self, turn: Option<u64>) -> Option<Reference> {
+        self.lock().live.get(&turn?)?.reference.clone()
+    }
+
     /// The sessions the live turn `turn` addressed with @; none without such a turn.
     pub fn mentions(&self, turn: Option<u64>) -> Vec<SessionRef> {
         turn.and_then(|token| {
@@ -320,7 +320,6 @@ impl TurnRegistry {
         .unwrap_or_default()
     }
 
-    /// Records one submit's outcome on the live turn `turn`.
     /// The goals the turn registered so far.
     pub fn admitted(&self, turn: Option<u64>) -> Vec<String> {
         turn.and_then(|token| {
@@ -332,6 +331,31 @@ impl TurnRegistry {
         .unwrap_or_default()
     }
 
+    /// Whether a submit of the live turn `token` ended on a question to the owner.
+    pub fn asked(&self, token: u64) -> bool {
+        self.lock().live.get(&token).is_some_and(|live| {
+            let outcomes = &live.record.outcomes;
+            outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, SubmitOutcome::NeedsChoice { .. }))
+        })
+    }
+
+    /// The token of the one live turn, for a test whose turn is started by the code under test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn only_live(&self) -> u64 {
+        let turns = self.lock();
+        let tokens: Vec<u64> = turns.live.keys().copied().collect();
+        assert_eq!(tokens.len(), 1, "live turns");
+        tokens[0]
+    }
+
+    /// Records that the model acted on the live turn `turn`'s message.
+    pub fn mark_acted(&self, turn: Option<u64>) {
+        self.update(turn, |record| record.acted = true);
+    }
+
+    /// Records one submit's outcome on the live turn `turn`.
     pub fn push_outcome(&self, turn: Option<u64>, outcome: &SubmitOutcome) {
         self.update(turn, |record| record.outcomes.push(outcome.clone()));
     }

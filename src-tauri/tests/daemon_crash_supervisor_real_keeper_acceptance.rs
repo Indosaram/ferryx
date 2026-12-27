@@ -30,18 +30,17 @@
 //!
 //! ## The build seam this file depends on
 //!
-//! `crates/ferryx-ptykeeper` is a **separate cargo workspace** with its own `Cargo.lock` and its own
-//! `[workspace]` key, and `src-tauri` neither declares a workspace nor depends on it. Cargo
-//! therefore never builds a keeper alongside `ferryx-cli`, and `env!("CARGO_BIN_EXE_...")` cannot
+//! `crates/ferryx-ptykeeper` is a member of the root workspace, but `src-tauri` does not depend on it.
+//! Cargo therefore never builds a keeper alongside `ferryx-cli`, and `env!("CARGO_BIN_EXE_...")` cannot
 //! name one. Resolution order:
 //!
 //! 1. `FERRYX_PTY_KEEPER_BIN`; set but unusable is a hard failure, never a skip.
-//! 2. `<crates/ferryx-ptykeeper/target/{debug,release}/ferryx-ptykeeper`, a run-owned build.
+//! 2. `target/{debug,release}/ferryx-ptykeeper` of the root workspace, a run-owned build.
 //!
 //! ```text
 //! scripts/build-remote.sh p2-keeper -- \
 //!   'cd crates/ferryx-ptykeeper && cargo build --bin ferryx-ptykeeper && cd ../../src-tauri && \
-//!    cargo test --test daemon_crash_supervisor_real_keeper_acceptance'
+//!    cargo test --test integration daemon_crash_supervisor_real_keeper_acceptance::'
 //! ```
 //!
 //! A run with no keeper binary still tells the truth: the gate test below reports the absence and
@@ -135,15 +134,10 @@ fn keeper_binary() -> Result<PathBuf, String> {
     let explicit = std::env::var_os(KEEPER_BIN_ENV).map(PathBuf::from);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest.parent().unwrap_or(manifest);
-    let keeper_workspace = workspace.join("crates").join("ferryx-ptykeeper");
+    let target = workspace.join("target");
     let run_owned = ["debug", "release"]
         .iter()
-        .map(|profile| {
-            keeper_workspace
-                .join("target")
-                .join(profile)
-                .join(KEEPER_BINARY_NAME)
-        })
+        .map(|profile| target.join(profile).join(KEEPER_BINARY_NAME))
         .find(|candidate| candidate.is_file());
 
     match (explicit, run_owned) {
@@ -157,9 +151,9 @@ fn keeper_binary() -> Result<PathBuf, String> {
         (None, None) => Err(format!(
             "KEEPER_PAYLOAD_ABSENT: no real {KEEPER_BINARY_NAME} binary. Produce one with \
              `cd crates/ferryx-ptykeeper && cargo build --bin {KEEPER_BINARY_NAME}`, leaving it at \
-             {}/target/debug/{KEEPER_BINARY_NAME}, or set {KEEPER_BIN_ENV}. The keeper crate is its \
-             own cargo workspace, so a build here never produces it.",
-            keeper_workspace.display()
+             {}/debug/{KEEPER_BINARY_NAME}, or set {KEEPER_BIN_ENV}. `src-tauri` does not depend on \
+             the keeper crate, so a build here never produces it.",
+            target.display()
         )),
     }
 }

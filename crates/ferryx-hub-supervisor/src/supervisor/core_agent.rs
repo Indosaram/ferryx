@@ -253,6 +253,8 @@ struct Failure {
     code: &'static str,
     reason: String,
     acted: bool,
+    /// The run met a used-up quota or an offer to spend.
+    limited: bool,
 }
 
 impl Failure {
@@ -261,6 +263,7 @@ impl Failure {
             code: CORE_STOPPED,
             reason: reason.to_string(),
             acted: false,
+            limited: false,
         }
     }
 
@@ -269,6 +272,7 @@ impl Failure {
             code: TURN_TIMED_OUT,
             reason: "the turn ran past its deadline and was stopped".to_owned(),
             acted,
+            limited: false,
         }
     }
 }
@@ -673,13 +677,33 @@ impl AgentCore {
         crate::spend_guard::model_for(&self.pool, goal, harness, &listed).await
     }
 
-    /// Reads a failed run on `harness` for a spend signal.
-    pub async fn observe_failed(&self, harness: &str, message: &str) {
+    /// Keeps why no core could do a check, or with `None` that one ran for it.
+    async fn note_check(&self, missed: Option<&str>) {
+        if let Err(error) = crate::spend_guard::note_check(&self.pool, missed).await {
+            tracing::warn!(%error, "whether a check was done was not kept");
+        }
+    }
+
+    /// Reads a failed run on `harness` for a spend signal. Returns whether it was one.
+    pub async fn observe_failed(&self, harness: &str, message: &str) -> bool {
         let goal = current_goal();
         let observed =
             crate::spend_guard::observe_failure(&self.pool, harness, goal.as_deref(), message);
-        if let Err(error) = observed.await {
+        observed.await.unwrap_or_else(|error| {
             tracing::warn!(%error, "a failed run was not read for a spend signal");
+            false
+        })
+    }
+
+    /// Notes that a run for the current goal succeeded, which ends the quota block of its lane;
+    /// `met_limit` when another harness met a limit first.
+    pub async fn observe_succeeded(&self, met_limit: bool) {
+        let Some(goal) = current_goal() else {
+            return;
+        };
+        let observed = crate::spend_guard::observe_success(&self.pool, &goal, met_limit);
+        if let Err(error) = observed.await {
+            tracing::warn!(%error, "the quota block of a lane was not lifted");
         }
     }
 
@@ -876,6 +900,7 @@ impl AgentCore {
                                 info.label
                             ),
                             acted: false,
+                            limited: false,
                         });
                     };
                     choice.model = Some(model);
@@ -1014,7 +1039,10 @@ impl AgentCore {
                         // A spend offer is never put to the owner.
                         Ok(Some(refusal)) => {
                             acted = true;
-                            break Err(Failure::before(refusal.message()));
+                            break Err(Failure {
+                                limited: true,
+                                ..Failure::before(refusal.message())
+                            });
                         }
                         Err(error) => break Err(Failure::before(error)),
                     }
@@ -1024,8 +1052,10 @@ impl AgentCore {
                 }
                 RunEvent::Ended(RunEnd::Succeeded { response }) => break Ok(response),
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
-                    self.observe_failed(&log.harness, &message).await;
-                    break Err(Failure::before(format!("{code}: {message}")));
+                    break Err(Failure {
+                        limited: self.observe_failed(&log.harness, &message).await,
+                        ..Failure::before(format!("{code}: {message}"))
+                    });
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {
                     acted = true;
@@ -1090,9 +1120,8 @@ fn clipped(text: &str) -> String {
     text.chars().take(HISTORY_CHARS).collect()
 }
 
-#[async_trait]
-impl SupervisorCore for AgentCore {
-    async fn turn(
+impl AgentCore {
+    async fn run_turn(
         &self,
         scope: &ConversationScope,
         token: u64,
@@ -1200,6 +1229,8 @@ impl SupervisorCore for AgentCore {
                 message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
             });
         };
+        let met_limit = failures.iter().any(|(_, failed)| failed.limited);
+        self.observe_succeeded(met_limit).await;
         let note = failures.first().map(|first| {
             format!(
                 "Core {} did not answer; {}{} answered.",
@@ -1222,15 +1253,38 @@ impl SupervisorCore for AgentCore {
             .push((clipped(&request.message), clipped(&reply.text)));
         let excess = state.history.len().saturating_sub(HISTORY_TURNS);
         state.history.drain(..excess);
-        state.answered = request.request_id.clone().map(|id| (id, reply.clone()));
+        // The question a tool of the turn asked is taken back when the turn is cut off before its
+        // reply is out, so a repeat has to ask it again instead of getting this reply.
+        let asked = self.runtime.turns().asked(token);
+        let saved = request.request_id.clone().filter(|_| !asked);
+        state.answered = saved.map(|id| (id, reply.clone()));
         self.save_state(&scope_key, &state).await?;
         Ok(reply)
+    }
+}
+
+#[async_trait]
+impl SupervisorCore for AgentCore {
+    async fn turn(
+        &self,
+        scope: &ConversationScope,
+        token: u64,
+        request: TurnRequest,
+    ) -> Result<TurnReply> {
+        let streamed = request.events.is_some();
+        let reply = self.run_turn(scope, token, request).await;
+        // A failed streamed turn never runs again, so nothing of it is finished.
+        if reply.is_ok() || !streamed {
+            core_tools::finish_turn(scope, token).await;
+        }
+        reply
     }
 
     async fn decide(&self, prompt: &str, deadline: Duration) -> Result<String> {
         let settings = self.settings().await?;
         let deadline = tokio::time::Instant::now() + deadline;
         let mut reasons = Vec::new();
+        let mut refused = false;
         let mut code = CORE_STOPPED;
         for choice in std::iter::once(&settings.core).chain(settings.fallback.as_ref()) {
             let key = format!("decide:{}", uuid::Uuid::new_v4());
@@ -1261,21 +1315,17 @@ impl SupervisorCore for AgentCore {
                             self.collect(&key, &id, receiver, deadline, None, None, &mut log)
                                 .await
                         }
-                        Err(error) => Err(Failure::before(error)),
+                        Err(error) => {
+                            let failed = Failure::before(error);
+                            Err(Failure {
+                                limited: self.observe_failed(&log.harness, &failed.reason).await,
+                                ..failed
+                            })
+                        }
                     }
                 }
                 Err(failed) => {
-                    // A judgment has no reply to carry the reason to the owner.
-                    let goal = current_goal();
-                    let kept = crate::spend_guard::tell_held(
-                        &self.pool,
-                        &choice.harness,
-                        goal.as_deref(),
-                        &failed.reason,
-                    );
-                    if let Err(error) = kept.await {
-                        tracing::warn!(%error, "why a judgment did not start was not kept");
-                    }
+                    refused = true;
                     Err(failed)
                 }
             };
@@ -1289,6 +1339,8 @@ impl SupervisorCore for AgentCore {
                 Ok(reply) => {
                     self.close(&reply.thread).await;
                     if reply.question.is_none() {
+                        self.note_check(None).await;
+                        self.observe_succeeded(refused).await;
                         return Ok(reply.text);
                     }
                     reasons.push(format!(
@@ -1297,6 +1349,8 @@ impl SupervisorCore for AgentCore {
                     ));
                 }
                 Err(failed) => {
+                    // A limit its own run met leaves the check undone like one met before it.
+                    refused |= failed.limited;
                     reasons.push(format!("{}: {}", choice.harness, failed.reason));
                     if failed.code == TURN_TIMED_OUT {
                         code = TURN_TIMED_OUT;
@@ -1305,15 +1359,25 @@ impl SupervisorCore for AgentCore {
                 }
             }
         }
+        let why = reasons.join("; ");
+        // A judgment has no reply to carry the reason to the owner.
+        self.note_check(refused.then_some(why.as_str())).await;
         Err(HubError::Agent {
             code,
-            message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
+            message: format!("the supervisor core cannot run: {why}"),
         })
     }
 
     async fn stop(&self, scope: &ConversationScope) -> Result<()> {
         let thread = self.live_thread(scope)?;
-        self.host.stop(&thread).await
+        self.host.stop(&thread).await?;
+        // The caller may drop the stopped turn, which then never takes itself off.
+        let key = scope.key();
+        let mut live = self.live();
+        if live.get(&key) == Some(&thread) {
+            live.remove(&key);
+        }
+        Ok(())
     }
 
     async fn models(&self) -> Result<Vec<String>> {
@@ -1363,6 +1427,25 @@ pub fn install(core: Arc<AgentCore>) {
 
 pub fn installed() -> Option<Arc<AgentCore>> {
     CORE.get()
+}
+
+/// The core of this machine's scheduled agent jobs. It has no conversation, and it runs on a
+/// standby too: each machine runs the jobs pinned to it, whoever holds the supervisor.
+static JOB_CORE: BotSlot<Arc<AgentCore>> = BotSlot::new();
+
+/// The core a scheduled job's turn runs on: the hub's own, else this machine's job core.
+pub fn for_jobs() -> Option<Arc<AgentCore>> {
+    installed().or_else(|| JOB_CORE.get())
+}
+
+/// Makes `core` the one this machine's scheduled jobs run on.
+pub fn install_for_jobs(core: Arc<AgentCore>) {
+    JOB_CORE.set(core);
+}
+
+/// Removes the job core, when the scheduler it served ends.
+pub fn clear_for_jobs() {
+    JOB_CORE.clear();
 }
 
 /// [`SupervisorCore::readiness`] of this bot's core for the screens that show it: a core that
@@ -1440,18 +1523,35 @@ pub async fn start(
     runtime: Arc<SupervisorRuntime>,
     accounts: Option<Arc<dyn AgentAccounts>>,
 ) -> Result<Arc<dyn AgentHost>> {
+    let (core, host) = build(pool, data_dir, runtime, accounts).await?;
+    install(core);
+    Ok(host)
+}
+
+/// Starts the job core ([`for_jobs`]) in `data_dir`.
+pub async fn start_for_jobs(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    accounts: Option<Arc<dyn AgentAccounts>>,
+) -> Result<()> {
+    let (core, _) = build(pool, data_dir, SupervisorRuntime::new(), accounts).await?;
+    install_for_jobs(core);
+    Ok(())
+}
+
+async fn build(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    runtime: Arc<SupervisorRuntime>,
+    accounts: Option<Arc<dyn AgentAccounts>>,
+) -> Result<(Arc<AgentCore>, Arc<FapHost>)> {
     write_default(pool).await?;
     tokio::fs::create_dir_all(data_dir).await?;
     let config = FapHostConfig::bundled(pool, data_dir).await?;
     let host = Arc::new(FapHost::new(config).with_accounts(accounts));
     let cwd = data_dir.to_string_lossy().into_owned();
-    install(Arc::new(AgentCore::new(
-        pool.clone(),
-        host.clone(),
-        runtime,
-        cwd,
-    )));
-    Ok(host)
+    let core = AgentCore::new(pool.clone(), host.clone(), runtime, cwd);
+    Ok((Arc::new(core), host))
 }
 
 /// Removes the core of the generation whose runtime is `runtime_id` and stops its running turns.
@@ -1919,6 +2019,65 @@ mod tests {
         let old = core_tools::hub().dispatch(&submit(&held[0])).await;
         assert_eq!(old.expect_err("revoked").code, "UNAUTHORIZED");
         core_tools::end_turn(4);
+    }
+
+    /// A check that the fallback did was completed; the owner is told only of one that no core did,
+    /// also after a later one is done: nothing repeats the first.
+    #[tokio::test]
+    async fn a_check_is_missed_only_when_no_core_answered() {
+        let settings = CoreSettings {
+            core: choice("other"),
+            fallback: Some(choice("up")),
+        };
+        let (core, _, _data) = agent(settings).await;
+        let check = async || {
+            let learned = core.decide("learn", Duration::from_secs(5));
+            crate::usage::with_role("owner_ingest", learned)
+                .await
+                .is_ok()
+        };
+        let missed = async || {
+            let events = crate::spend_guard::waiting_notices(&core.pool).await;
+            let checks = events.unwrap().into_iter();
+            checks
+                .filter(|(key, _)| key.starts_with("held-check:"))
+                .count()
+        };
+        for (session, done) in [("harness:other", true), ("harness:up", false)] {
+            crate::spend_guard::fence_overage(&core.pool, session, "overage", 1)
+                .await
+                .unwrap();
+            assert_eq!(check().await, done);
+            assert_eq!(missed().await, usize::from(!done), "{session}");
+        }
+        crate::supervisor::owner_commands::resume(&core.pool)
+            .await
+            .unwrap();
+        assert!(check().await);
+        assert_eq!(missed().await, 1);
+    }
+
+    /// The run that finds the quota used up is as lost as one that is refused after it. A check
+    /// whose run fails for another reason is not one a limit held.
+    #[tokio::test]
+    async fn a_check_whose_own_run_meets_the_limit_is_missed() {
+        for (fails, held) in [(true, 0), (false, 1)] {
+            let pool = crate::storage::memory().await.unwrap();
+            let (core, host, _data) = super::super::fake_core_host::core(&pool).await;
+            if fails {
+                host.fail_runs();
+            }
+            let learned = core.decide("OVER_QUOTA", Duration::from_secs(5));
+            let answer = crate::usage::with_role("owner_ingest", learned).await;
+            assert!(answer.is_err());
+            let events = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+            let checks: Vec<_> = events
+                .iter()
+                .filter(|(key, _)| key.starts_with("held-check:"))
+                .collect();
+            assert_eq!(checks.len(), held, "{events:?}");
+            assert!(checks.iter().all(|(_, line)| line.contains("429")));
+        }
     }
 
     #[tokio::test]

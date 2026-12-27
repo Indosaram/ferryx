@@ -555,12 +555,13 @@ async fn posted_chunk_with_lost_bookkeeping_is_not_reposted() {
 #[tokio::test]
 async fn a_sender_that_died_mid_post_leaves_the_row_uncertain() {
     let pool = ferryx_hub_engine::storage::memory().await.unwrap();
-    let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+    let key =
+        SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
     let id = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, 'slack', 'notice', ?)")
         .bind(&key).bind(now_rfc3339()).execute(&pool).await.unwrap().last_insert_rowid();
     let expired = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
     sqlx::query("UPDATE chat_outbox SET send_claim = 'gone', send_claim_until = ?, send_inflight = 0 WHERE id = ?")
-        .bind(expired).bind(id).execute(&pool).await.unwrap();
+        .bind(&expired).bind(id).execute(&pool).await.unwrap();
     // The lease expired, but the chunk it was posting has no recorded outcome.
     assert!(deliver_stored_posted(&pool, id, &key, "notice")
         .await
@@ -570,4 +571,13 @@ async fn a_sender_that_died_mid_post_leaves_the_row_uncertain() {
         ferryx_hub_engine::control::report_status_reply(&pool, id).await["delivery"],
         "uncertain"
     );
+    let dated_by_the_attempt: bool = sqlx::query_scalar(
+        "SELECT julianday(send_uncertain_at) < julianday(?) FROM chat_outbox WHERE id = ?",
+    )
+    .bind(&expired)
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(dated_by_the_attempt);
 }

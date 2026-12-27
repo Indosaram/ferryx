@@ -48,8 +48,7 @@ pub const SOURCE_DIGEST: &str = "digest";
 pub const SOURCE_ENGINE_IMPORT: &str = "engine-import";
 /// `hub_meta` key prefix of a forgotten memory id.
 const FORGOTTEN_PREFIX: &str = "supervisor_owner_memory_forgotten:";
-/// Call cause of a digest turn, so its cost is attributable in `supervisor_model_calls`.
-pub const DIGEST_CAUSE: &str = "owner_memory_digest";
+pub use crate::usage::DIGEST_CAUSE;
 /// Longest stored text, in characters; longer text is cut.
 pub const MAX_TEXT_CHARS: usize = 2000;
 /// Longest injected line, in characters.

@@ -89,6 +89,7 @@ wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
 libloading = "0.8.9"
+rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 libloading = "0.8.9"

@@ -27,6 +27,7 @@ ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-notify = { path = "../ferryx-notify" }
 ferryx-remote-chat = { path = "../ferryx-remote-chat" }
 ferryx-terminal-runtime = { path = "../ferryx-terminal-runtime" }
+futures-util = "0.3"
 parking_lot = "0.12"
 rodio = { version = "0.22", default-features = false, features = [
     "playback",

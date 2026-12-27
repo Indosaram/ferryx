@@ -186,6 +186,11 @@ export function otherHostTargets(storage: Storage, target: SupervisorDraftTarget
   return [...hosts].map((hostId) => ({ ...target, hostId }));
 }
 
+const joinDrafts = (drafts: readonly StoredChatDraft[]): StoredChatDraft => ({
+  text: [...new Set(drafts.map((draft) => draft.text).filter(Boolean))].join("\n"),
+  attachments: drafts.flatMap((draft) => draft.attachments),
+});
+
 /** The draft of `target`, joined by what was being written while another computer served the bot. */
 export function adoptDraft(storage: Storage, target: SupervisorDraftTarget): StoredChatDraft {
   const own = loadDraft(storage, target);
@@ -193,11 +198,7 @@ export function adoptDraft(storage: Storage, target: SupervisorDraftTarget): Sto
     .map((from) => ({ from, draft: loadDraft(storage, from) }))
     .filter(({ draft }) => draft.text !== "" || draft.attachments.length > 0);
   if (moved.length === 0) return own;
-  const drafts = [own, ...moved.map(({ draft }) => draft)];
-  const adopted: StoredChatDraft = {
-    text: [...new Set(drafts.map((draft) => draft.text).filter(Boolean))].join("\n"),
-    attachments: drafts.flatMap((draft) => draft.attachments),
-  };
+  const adopted = joinDrafts([own, ...moved.map(({ draft }) => draft)]);
   if (saveDraft(storage, target, adopted).ok) {
     for (const { from } of moved) saveDraft(storage, from, EMPTY_DRAFT);
   }
@@ -248,4 +249,21 @@ export function keepUnconfirmed(storage: Storage, target: ChatDraftTarget, send:
 
 export function dropUnconfirmed(storage: Storage, target: ChatDraftTarget, requestIds: readonly string[]): void {
   writeUnconfirmed(storage, target, loadUnconfirmed(storage, target).filter((item) => !requestIds.includes(item.requestId)));
+}
+
+/** Files every draft and unconfirmed send stored under the bot id `from` under `to`. */
+export function moveBotDrafts(storage: Storage, from: string, to: string): void {
+  for (const key of storedKeys(storage)) {
+    const [hostId, scope, threadId] = targetOfKey(key) ?? [];
+    if (typeof hostId !== "string" || typeof threadId !== "string" || scope !== `supervisor:${from}`) continue;
+    const source: SupervisorDraftTarget = { hostId, supervisorId: from, threadId };
+    const target = { ...source, supervisorId: to };
+    const draft = loadDraft(storage, source);
+    const filled = draft.text !== "" || draft.attachments.length > 0;
+    if (filled && saveDraft(storage, target, joinDrafts([loadDraft(storage, target), draft])).ok) saveDraft(storage, source, EMPTY_DRAFT);
+    const sends = loadUnconfirmed(storage, source);
+    for (const send of sends) keepUnconfirmed(storage, target, send);
+    const kept = new Set(loadUnconfirmed(storage, target).map((send) => send.requestId));
+    dropUnconfirmed(storage, source, sends.map((send) => send.requestId).filter((id) => kept.has(id)));
+  }
 }

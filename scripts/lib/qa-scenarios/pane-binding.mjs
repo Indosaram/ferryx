@@ -23,7 +23,7 @@
 // always reachable. Its settlement requires `receipt.presented &&
 // tuple_is_current`, and `pane_liveness_presentation_receipt(frame_attach_tuple,
 // true)` returns `None` - emitting NOTHING AT ALL - when there is no attach
-// tuple (`src-tauri/src/native_terminal/surface_host.rs`, read in pass 13). The
+// tuple (`crates/ferryx-native-terminal-host/src/surface_host.rs`, read in pass 13). The
 // frontend only builds that tuple on the `!session.spawnIntent` branch, so if a
 // UI-created pane's native surface does not attach, the receipt stream stays
 // empty. And three of the seven tuple fields (`frontendSessionId`,
@@ -62,7 +62,7 @@
 // session id) was REJECTED, with reasons from the code rather than from taste:
 //   * The fixture sessions do not exist before the app boots: the product creates
 //     them AT boot (`create_gui_fixture_sessions` -> daemon `Spawn`/
-//     `create_local_split` in `src-tauri/src/ipc/qa_barrier.rs`) and only then
+//     `create_local_split` in `crates/ferryx-native-terminal-host/src/qa_barrier.rs`) and only then
 //     settles `fixture-setup`. So the runner cannot know a fixture session id to
 //     seed - route B would need a first boot to learn it and a SECOND launch to
 //     restore it.
@@ -86,7 +86,7 @@
 //     pane and the split pane both present frames, so the receipt is addressed by
 //     session - `awaitReceiptForSession` - instead of by line index).
 //   * `ptyCreatedCount === 1` is a PER-SESSION count
-//     (`pty_created_counts(session_id)` in `src-tauri/src/terminal/qa_liveness.rs`
+//     (`pty_created_counts(session_id)` in `crates/ferryx-daemon/src/terminal/qa_liveness.rs`
 //     returns `creations_for(session_id)`), so the extra UI pane cannot inflate
 //     the split session's count, and the marker assertion is bound to the session
 //     the runner actually typed into (`awaitMarkerReceiptForSession`).
@@ -120,7 +120,7 @@ export const PANE_PRESENTATION_RECEIPT = 'presentation';
 
 // The session a receipt is about: the presentation receipt carries the product's
 // own `attachTuple.backendSessionId`; the marker receipt carries `sessionId`
-// (`marker_output_payload` in `src-tauri/src/terminal/qa_liveness.rs`).
+// (`marker_output_payload` in `crates/ferryx-daemon/src/terminal/qa_liveness.rs`).
 //
 // A receipt that reports a FAILED binding is not a presentation, and must not be
 // read as one. When a scenario arms the `presentation` barrier before launch, the

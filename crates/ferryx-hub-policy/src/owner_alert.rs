@@ -774,15 +774,19 @@ pub async fn amend_alert(
 /// gate. The text is the topic, so the same line is said once. A line has no item behind it, so
 /// it opts in to the identical-text check. Returns true when it was sent and a transport took it.
 pub async fn notify_owner(pool: &SqlitePool, owner_session: &str, text: &str) -> Result<bool> {
-    let report = crate::report_gate::Report::new(
+    notify_report(pool, owner_session, &hub_report(text)).await
+}
+
+/// The report of [`notify_owner`].
+pub fn hub_report(text: &str) -> crate::report_gate::Report {
+    crate::report_gate::Report::new(
         uuid::Uuid::new_v4().to_string(),
         "hub",
         format!("hub:{}", crate::report_gate::state_hash(text)),
         crate::report_gate::Salience::Action,
         text,
     )
-    .repeat_by_text();
-    notify_report(pool, owner_session, &report).await
+    .repeat_by_text()
 }
 
 /// Submits a report to the gate and, only when it is `Sent`, posts its body to the owner's

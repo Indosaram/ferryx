@@ -151,6 +151,16 @@ pub struct FleetSession {
     /// the agent has reported nothing, and from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_reported_at_ms: Option<i64>,
+    /// Whether the agent was seen leaving the pane, which keeps the agent's name, and none was seen
+    /// there since: what is typed there goes to the shell or whatever program is in front now.
+    /// Absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_released: Option<bool>,
+    /// Whether the session's host sees the agent in the pane now: it lists its process, or the
+    /// text on the screen is that agent's. An agent whose exit nobody saw is neither released nor
+    /// present. Absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_present: Option<bool>,
     /// When the session's terminal last printed anything (epoch ms on the session's host), a
     /// title or a redrawn spinner included. Absent from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +186,10 @@ pub struct FleetSession {
     /// before the host's daemon started, and from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_at_ms: Option<i64>,
+    /// The agent's own id of the conversation open in the session. Absent while the session's host
+    /// does not know it, and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<Attention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

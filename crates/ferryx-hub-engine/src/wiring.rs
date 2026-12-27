@@ -64,6 +64,13 @@ impl ferryx_hub_policy::ports::PolicyPorts for Wiring {
     async fn reconcile_report_cards(&self, pool: &SqlitePool) -> Result<(), HubError> {
         report_mutation::reconcile_cards(pool).await
     }
+
+    async fn held_once_jobs(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<(String, String)>, HubError> {
+        schedule::held_once_jobs(conn).await
+    }
 }
 
 #[async_trait]

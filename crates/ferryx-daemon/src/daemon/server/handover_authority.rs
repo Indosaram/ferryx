@@ -505,6 +505,22 @@ impl DaemonServer {
         Ok(adopted.canonical_listener)
     }
 
+    /// After a committed decision the successor runs the cron jobs. Started before the other
+    /// releases, beside which it runs; the commit answer waits for the returned future.
+    pub(super) fn hand_over_cron(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        crate::hub_runtime::hand_over_cron(self.exits_after_commit())
+    }
+
+    /// Whether this committed daemon exits now: a draining one stays for its last session.
+    pub(super) fn exits_after_commit(&self) -> bool {
+        use crate::daemon::handover::HandoverStatus;
+
+        self.handover_manager.status() != HandoverStatus::Draining
+            || self.terminal_service.list_sessions().is_empty()
+    }
+
     /// After a committed decision the transferred local PTYs belong to the successor: drop this
     /// daemon's registry entries without touching the child (the reader stays parked and is
     /// released, the master fd copy is closed). Only the retained SSH/paired sessions remain, so

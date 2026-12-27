@@ -2,7 +2,7 @@
 // snapshot's `supervisor` part (identity, projects, goals), the wait/next-action
 // wording, request envelopes and typed results. No Tauri or transport imports.
 //
-// Wire shapes mirror the hub's request service (crates/ferryx-hub/src/supervisor/request.rs).
+// Wire shapes mirror the hub's request service (crates/ferryx-hub-engine/src/supervisor/request.rs).
 
 export type SupervisorRunState =
   | "ready"
@@ -394,6 +394,8 @@ export type OrchestrationView = {
   rules: { projectId: string; action: string; decision: RuleDecision }[];
   usage: { goalLimit: number | null; dayLimit: number | null; tokensToday: number };
   stoppedAt: string | null;
+  /** Enabled scheduled jobs on the owner's other computers; empty from an older hub. */
+  jobsElsewhere: string[];
 };
 
 /** The `orchestration` request operations (hub `OwnerChange` plus view, stop and resume). */
@@ -560,6 +562,7 @@ export function parseOrchestration(value: Record<string, unknown>): Orchestratio
       tokensToday: integer(usage?.tokensToday) ?? 0,
     },
     stoppedAt: text(raw.stoppedAt),
+    jobsElsewhere: strings(raw.jobsElsewhere),
   };
 }
 

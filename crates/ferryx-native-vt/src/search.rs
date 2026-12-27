@@ -7,6 +7,8 @@ use std::ptr::NonNull;
 mod matching;
 
 use super::error::NativeTerminalError;
+use super::queries::query_cols;
+use super::selection::{screen_ref, screen_row_wraps};
 use super::snapshot::CellWide;
 use super::sys::ffi::{
     ghostty_cell_get, ghostty_grid_ref_cell, ghostty_grid_ref_graphemes, ghostty_terminal_grid_ref,
@@ -110,6 +112,11 @@ pub fn screen_cell_text(
         .collect()
 }
 
+/// Find every match as `(screen row, first column, last column)`, both columns inclusive and
+/// covering both cells of a wide glyph.
+///
+/// Rows joined by a soft wrap are searched as one line. A match that continues on the next row
+/// is reported on the row it starts on and ends at the last glyph of that row.
 pub fn search_grid(
     handle: NonNull<GhosttyTerminalImpl>,
     cols: u16,
@@ -129,24 +136,47 @@ pub fn search_grid(
 
     let row_count = total_rows.min(usize::from(u16::MAX) + 1);
     let mut matches = Vec::new();
+    // Glyphs not yet searched from, and the `(row, first column, last column)` each one covers.
+    let mut cells = Vec::with_capacity(cols as usize);
+    let mut spans: Vec<(u16, u16, u16)> = Vec::with_capacity(cols as usize);
     for row in 0..row_count {
-        let mut cells = Vec::with_capacity(cols as usize);
         for col in 0..cols {
-            let mut text = screen_cell_text(handle, col, row as u32)?;
+            let text = screen_cell_text(handle, col, row as u32)?;
             if text.is_empty() {
-                // An empty cell would start a second match for the glyph after it.
-                text.push(' ');
+                // A spacer is no glyph of its own: a tail widens the glyph before it, and a
+                // head only fills the row before a wide glyph that wrapped.
+                if cell_wide(&screen_ref(handle, col, row as u32)?)? == CellWide::SpacerTail {
+                    if let Some(span) = spans.last_mut() {
+                        span.2 = col;
+                    }
+                }
+                continue;
             }
             cells.push(text);
+            spans.push((row as u16, col, col));
         }
 
-        matching::append_row_matches(
+        let starts = if row + 1 < row_count && screen_row_wraps(handle, row as u32)? {
+            // Every cell holds at least one byte, so a match never needs more cells than the
+            // query has bytes. Starts that may need the next row wait for it.
+            (cells.len() + 1).saturating_sub(normalized_query.len())
+        } else {
+            cells.len()
+        };
+        let report_match = |start: usize, end: usize| {
+            let (row, first, _) = spans[start];
+            let on_row = spans[start..=end].partition_point(|span| span.0 == row);
+            matches.push((row, first, spans[start + on_row - 1].2));
+        };
+        matching::for_each_match(
             &cells,
+            starts,
             &normalized_query,
             case_sensitive,
-            row as u16,
-            &mut matches,
+            report_match,
         );
+        cells.drain(..starts);
+        spans.drain(..starts);
     }
     Ok(matches)
 }
@@ -301,8 +331,8 @@ fn holds_one_codepoint(grid_ref: &GhosttyGridRef) -> Result<bool, NativeTerminal
 }
 
 /// Search with libghostty-vt's `ghostty_search` and report matches the way `search_grid` does:
-/// `(screen row, first column, last column)`, sorted, single-row only, rows capped at
-/// `u16::MAX`. Rejects any query for which `ghostty_search_eligible` is false.
+/// `(screen row, first column, last column)`, sorted, rows capped at `u16::MAX`. Rejects
+/// any query for which `ghostty_search_eligible` is false.
 pub fn search_with_ghostty(
     handle: NonNull<GhosttyTerminalImpl>,
     query: &str,
@@ -316,21 +346,20 @@ pub fn search_with_ghostty(
     let search = SearchHandle::new(handle)?;
     search.run(query)?;
     let selections = search.matches()?;
+    let last_col = query_cols(handle)?.saturating_sub(1);
     let mut matches = Vec::with_capacity(selections.len());
     for selection in &selections {
         let start = match_screen_point(handle, &selection.start)?;
         let end = match_screen_point(handle, &selection.end)?;
-        // A match across a soft wrap spans rows; search_grid scans one row at a time.
-        if start.y != end.y {
-            continue;
-        }
-        let Ok(row) = u16::try_from(start.y) else {
+        let (Ok(row), Ok(end_row)) = (u16::try_from(start.y), u16::try_from(end.y)) else {
             continue;
         };
         if !holds_one_codepoint(&selection.start)? || !holds_one_codepoint(&selection.end)? {
             continue;
         }
-        matches.push((row, start.x.min(end.x), start.x.max(end.x)));
+        // The needle is ASCII, so a match that wraps fills its first row to the last column.
+        let end_col = if end_row == row { end.x } else { last_col };
+        matches.push((row, start.x, end_col));
     }
     matches.sort_unstable();
     Ok(matches)

@@ -1,9 +1,9 @@
 // The broker_host.rs hunks the owner of that file (st_01a22ee6) has to apply, plus the presence
-// selection helper this module needs from `crate::vault`.
+// selection helper this module needs from `crates/ferryx-vault`.
 //
 // Why a helper and not an edit: `VaultBrokerHost::start` builds `Arc::new(OsPresence)` inline, and a
-// QA build must substitute the scripted boundary there. A three-line function in `vault/mod.rs`
-// keeps that decision in one place and keeps broker_host.rs a one-line change, which is the
+// QA build must substitute the scripted boundary there. A small function in ferryx-vault's
+// `lib.rs` keeps that decision in one place and keeps broker_host.rs a one-line change, which is the
 // smallest diff another worker has to review.
 //
 // Nothing here runs. It is documentation plus the exact text of each hunk.
@@ -13,11 +13,11 @@ import path from 'node:path';
 
 /** Where the hunks below apply. */
 export const TARGET_FILES = Object.freeze({
-  mod: 'src-tauri/src/vault/mod.rs',
-  brokerHost: 'src-tauri/src/vault/broker_host.rs',
+  mod: 'crates/ferryx-vault/src/lib.rs',
+  brokerHost: 'crates/ferryx-vault/src/broker_host.rs',
 });
 
-/** The helper `broker_host.rs` calls. Already added to `vault/mod.rs` by this change. */
+/** The helper `broker_host.rs` calls. Already in `crates/ferryx-vault/src/lib.rs`. */
 export const MOD_RS_HELPER = `/// The presence boundary a broker generation must use.
 ///
 /// Production builds get the OS boundary and cannot ask for anything else: the scripted branch is

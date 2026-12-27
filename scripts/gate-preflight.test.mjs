@@ -386,15 +386,17 @@ test("ci-native-tests runs full gate across split-crates.txt and fails naming mi
   writeFileSync(join(repo, "scripts", "lib", "split-crates.sh"), readFileSync(SPLIT_LIB));
   writeFeaturesHelper(repo);
 
-  // 1) Missing split-crates.txt -> only src-tauri/Cargo.toml runs.
+  // 1) Missing split-crates.txt -> only src-tauri/Cargo.toml runs: its library, then its integration binary.
   const r1 = await runBash(`"${join(repo, "scripts", "ci-native-tests.sh")}" run full`, repo, {
     PATH: `${bin}:${process.env.PATH}`,
     CARGO_CALL_LOG: log,
   });
   expect(r1.code).toBe(0);
   const c1 = readFileSync(log, "utf8").trim().split("\n");
-  expect(c1).toHaveLength(1);
-  expect(c1[0]).toContain("src-tauri/Cargo.toml");
+  expect(c1).toHaveLength(2);
+  expect(c1.every(call => call.includes("src-tauri/Cargo.toml"))).toBe(true);
+  expect(c1[0]).toContain("--lib");
+  expect(c1[1]).toContain("--test integration");
 
   // 2) Valid split-crates.txt -> runs src-tauri and every listed manifest.
   writeFileSync(log, "");
@@ -405,9 +407,9 @@ test("ci-native-tests runs full gate across split-crates.txt and fails naming mi
   });
   expect(r2.code).toBe(0);
   const c2 = readFileSync(log, "utf8").trim().split("\n");
-  expect(c2).toHaveLength(2);
-  expect(c2[1]).toContain("crates/split-a/Cargo.toml");
-  expect(c2[1]).toContain("--features qa-fixture");
+  expect(c2).toHaveLength(3);
+  expect(c2[2]).toContain("crates/split-a/Cargo.toml");
+  expect(c2[2]).toContain("--features qa-fixture");
 
   // 3) Listed manifest missing -> fails naming it.
   writeFileSync(join(repo, "crates", "split-crates.txt"), "crates/missing-crate/Cargo.toml\n");

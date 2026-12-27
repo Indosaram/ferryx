@@ -404,6 +404,30 @@ async fn a_full_harness_queues_the_goal_until_a_run_ends() {
 }
 
 #[tokio::test]
+async fn a_run_that_succeeds_lifts_the_quota_block_of_its_lane() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    let lane = ferryx_hub_engine::spend_guard::lane_of_goal(&f.pool, &goal)
+        .await
+        .unwrap()
+        .unwrap();
+    ferryx_hub_engine::spend_guard::mark_quota_blocked(&f.pool, &lane, "429", 1)
+        .await
+        .unwrap();
+    assert!(ferryx_hub_engine::spend_guard::lane_quota_blocked(&f.pool, &lane).await);
+    // The start is reported already, and a run starts once.
+    events
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: "done".into(),
+        }))
+        .await
+        .unwrap();
+    next(&mut f.ended).await;
+    assert!(!ferryx_hub_engine::spend_guard::lane_quota_blocked(&f.pool, &lane).await);
+}
+
+#[tokio::test]
 async fn a_failed_goal_is_retried_twice_then_held_for_the_owner() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
@@ -849,12 +873,22 @@ async fn a_run_signs_in_as_the_account_it_names_and_waits_when_there_is_none() {
         .env
         .contains(&("AGENT_HOME".into(), "/homes/work".into())));
     assert!(f.runs.try_recv().is_err(), "the other waits");
-    let notice: String =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'held:alpha:') > 0")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert!(notice.contains("no account gone"), "{notice}");
+    ferryx_hub_engine::spend_guard::send_notices(&f.pool, "slack:C:U")
+        .await
+        .unwrap();
+    let told = told_of_gone(&f.pool).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("no account gone"), "{told:?}");
+}
+
+/// The messages for the owner about `gone` that were not taken back.
+async fn told_of_gone(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT text FROM chat_outbox WHERE cancelled_at IS NULL AND instr(text, 'gone') > 0",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -869,15 +903,14 @@ async fn the_owner_is_told_when_the_agent_he_named_cannot_start() {
     .execute(&f.pool)
     .await
     .unwrap();
-    f.dispatcher.drain().await;
-    f.dispatcher.drain().await;
-    let notices: Vec<String> =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE instr(key, 'held:gone:') > 0")
-            .fetch_all(&f.pool)
+    for _ in 0..2 {
+        f.dispatcher.drain().await;
+        ferryx_hub_engine::spend_guard::send_notices(&f.pool, "slack:C:U")
             .await
             .unwrap();
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].contains("gone"), "{notices:?}");
+    }
+    let told = told_of_gone(&f.pool).await;
+    assert_eq!(told.len(), 1, "{told:?}");
 }
 
 #[tokio::test]

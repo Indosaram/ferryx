@@ -6,10 +6,13 @@ import {
   PRODUCTION_GATEWAY_PORT, acceptedReply, configProblems, configureGateway, decisionsNamingNonce, gatewayBound, gatewayPortFor,
   activationScript, globalRetryRule, guiBundleFiles, hubEnv, isolationProblems, namesNonce, newRunId, parseEnvBlock, untypeableShortNames, windowsEnvScript, pageToScreen, relayListenPort, remotePath, rowFocusVerdict, rpcCommand, rulesLineText,
   runLanes, sameServeConfig, serveAddedProblems, typedInto, uniqueSession, webContextFrom, webPageChannel, windowBoundsScript, windowRect,
-  ENGINE_MODEL, ENGINE_PROVIDER, engineFiles, ocrShows, inputSourceScript, reportGoalRequest, stubReply, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, qaProjectSeed, terminalTokenShown,
-  singleLineOcrShows, scrollDelta, startupDsrObserved, classifyFixtureInput,
+  ENGINE_MODEL, ENGINE_PROVIDER, engineFiles, engineReady, ownerRowOf, pairOf, replyBlock, turnOnSupervisor, typingLane, ocrShows, inputSourceScript, reportGoalRequest, stubReply, framePoint, panelReadRequest, compactOcrShows, workspaceProblem, qaProjectSeed, terminalTokenShown,
+  singleLineOcrShows, scrollDelta, startupDsrObserved, classifyFixtureInput, decisionOption, dragInto,
 } from './seams.mjs';
-import { LANE_SCHEMA, RUN_SCHEMA, SCENARIOS, validateRun } from './contract.mjs';
+import { LANE_SCHEMA, RUN_SCHEMA, SCENARIOS, scenariosForLane, validateRun } from './contract.mjs';
+import { runPromptStep } from './desktop-lane.mjs';
+import { laneGates } from './session.mjs';
+import { LaneBlocked, StepFailed, within } from './steps.mjs';
 import './provenance.test.mjs';
 import './native-seams.test.mjs';
 
@@ -73,7 +76,7 @@ describe('real surface input and reads', () => {
 });
 
 describe('fixture input buffering', () => {
-  const classify = (text, extra = {}) => classifyFixtureInput({ bytes: Buffer.from(text), controlInput: '', drawn: true, mode: 'upstream', ...extra });
+  const classify = (text, extra = {}) => classifyFixtureInput({ bytes: Buffer.from(text), controlInput: '', mode: 'upstream', ...extra });
 
   test.each(['\r', '\n'])('a report token is complete only after its %j terminator', (terminator) => {
     const prefix = classify('F3-REPORT:abc');
@@ -83,13 +86,6 @@ describe('fixture input buffering', () => {
     const completed = classify(terminator, { controlInput: suffix.controlInput });
     expect(completed.kind).toBe('report:abc123');
     expect(completed.controlInput).toBe('');
-  });
-
-  test('a held draw command survives chunk boundaries and clears the control buffer', () => {
-    const prefix = classify('F3-DR', { drawn: false, mode: 'held' });
-    expect(prefix.kind).toBe('input');
-    expect(classify('AW\r', { drawn: false, mode: 'held', controlInput: prefix.controlInput })).toEqual({ kind: 'draw', controlInput: '' });
-    expect(classify('F3-DRAW\r').kind).toBe('input');
   });
 
   test('control buffering is bounded and Ctrl-C takes precedence over commands', () => {
@@ -193,6 +189,33 @@ describe('iPhone page channel', () => {
     expect(code(() => pageToScreen({ x: 20, y: 900, w: 100, h: 44 }, web, { scale: 1 }))).toBe('TOUCH_OUTSIDE_WEBVIEW');
     expect(code(() => pageToScreen({ x: 20, y: 300, w: 100, h: 44 }, web, { scale: 1.5 }))).toBe('PAGE_ZOOMED');
     expect(code(() => pageToScreen({ x: 20, y: 300, w: 100, h: 44 }, null, { scale: 1 }))).toBe('WEBVIEW_FRAME_ABSENT');
+  });
+});
+
+describe('iPhone decision card', () => {
+  test('approve and reject are the plain Yes and No options, whichever one is recommended', () => {
+    const buttons = ['1\nYes', '2\nYes, and always allow access', '3\nYes, and switch to auto mode', '4\nNo'].map((text) => ({ text }));
+    expect(decisionOption(buttons, 'approve')).toBe(buttons[0]);
+    expect(decisionOption(buttons, 'reject')).toBe(buttons[3]);
+    expect(decisionOption(buttons.slice(1, 3), 'approve')).toBeUndefined();
+    expect(decisionOption(buttons.slice(0, 3), 'reject')).toBeUndefined();
+  });
+
+  test('a control outside its scrolling pane is dragged toward it, inside the pane', () => {
+    const pane = { y: 200, bottom: 500, h: 300 };
+    const at = (y) => ({ y, bottom: y + 48 });
+    expect(dragInto(at(300), pane)).toBe(0);
+    expect(dragInto(at(500), pane)).toBe(-48);
+    expect(dragInto(at(455), pane)).toBe(-24);
+    expect(dragInto(at(100), pane)).toBe(100);
+    expect(dragInto(at(2000), pane)).toBe(-240);
+    expect(dragInto(at(300), { y: 200, bottom: 200, h: 0 })).not.toBe(0);
+  });
+
+  test('the lane runs exactly the scenarios the contract asks of it', () => {
+    const source = readFileSync(new URL('./iphone-lane.mjs', import.meta.url), 'utf8');
+    const ran = [...source.matchAll(/runStep\(lane, '(F3-\w+)'/g)].map((match) => match[1]);
+    expect(ran.sort()).toEqual(scenariosForLane('iphone').sort());
   });
 });
 
@@ -540,6 +563,19 @@ describe('session host in the verdict', () => {
     expect(validateRun(run(null)).errors.join()).toContain('session host: lane receipt missing');
   });
 
+  test('a Windows-only run reports the Reply clauses as blocked, not failed', () => {
+    const out = { schema: LANE_SCHEMA, blocked: { code: 'LANE_NOT_IN_RUN' }, steps: [], cleanup: [] };
+    const { code: reason, detail } = replyBlock(['windows']);
+    const blocked = (scenarioId) => ({ scenarioId, status: 'blocked', code: reason, detail, assertions: [], artifacts: [] });
+    const windows = { ...session(), lane: 'windows', steps: [blocked('F3-D2'), blocked('F3-D3')] };
+    const { scenarios } = validateRun({ ...run(session()), lanes: { macos: out, windows, iphone: out } });
+    for (const id of ['F3-D2', 'F3-D3']) {
+      const verdict = scenarios.find((scenario) => scenario.id === id);
+      expect(verdict.status).toBe('blocked');
+      expect(verdict.reasons.join()).toContain(reason);
+    }
+  });
+
   test('a separate harness revision does not relax the candidate revision', () => {
     const harness = 'd'.repeat(40);
     const receipt = { ...run(session()), harnessRevision: harness };
@@ -557,6 +593,33 @@ describe('session host in the verdict', () => {
     const verdict = validateRun(run(session({ blocked: { code: 'HOST_UNAVAILABLE' } })));
     expect(verdict.errors).toEqual([]);
     expect(verdict.verdict).not.toBe('pass');
+  });
+});
+
+describe('lane gates', () => {
+  test.each([
+    ['blocked', () => { throw new LaneBlocked('CORE_UNSUPPORTED_ON_WINDOWS', 'no core'); }],
+    ['fail', () => { throw new StepFailed('DEADLINE', 'no Reply'); }],
+    ['pass', () => {}],
+  ])('a prompt step that ends as %s holds up neither the phone nor the other desktop', async (status, body) => {
+    const shared = laneGates();
+    const lane = (name) => ({ name, receipt: { steps: [] } });
+    expect((await runPromptStep(lane('macos'), { shared, typing: true }, body)).status).toBe(status);
+    expect(await within('the prompt', shared.promptTyped, { deadlineMs: 5_000 })).toBe(false);
+    await runPromptStep(lane('windows'), { shared, typing: false }, body);
+    await within('the desktops', shared.desktopsSawCard, { deadlineMs: 5_000 });
+  });
+
+  test('a prompt that was typed stays typed when its step ends', async () => {
+    const shared = laneGates();
+    await runPromptStep({ name: 'macos', receipt: { steps: [] } }, { shared, typing: true }, () => shared.promptSettled(true));
+    expect(await within('the prompt', shared.promptTyped, { deadlineMs: 5_000 })).toBe(true);
+  });
+
+  test('a gate nobody opens ends at its deadline, and at once when the run is interrupted', async () => {
+    const { desktopsSawCard } = laneGates();
+    expect(await codeAsync(() => within('the desktops', desktopsSawCard, { deadlineMs: 1 }))).toBe('DEADLINE');
+    expect(await codeAsync(() => within('the desktops', desktopsSawCard, { signal: AbortSignal.abort() }))).toBe('INTERRUPTED');
   });
 });
 
@@ -586,10 +649,56 @@ describe('frame OCR input', () => {
 describe('supervisor engine, owner and typing seams', () => {
   test('the engine runs on the loopback stub only, offline, with the remote MCP servers off', () => {
     const files = engineFiles({ baseUrl: 'http://127.0.0.1:5000/v1', mhcBin: '/u/.local/bin/mhc' });
-    expect(files.envFile.split('\n').filter(Boolean)).toEqual(['FERRYX_HUB_MHC_SUPERVISOR=1', 'FERRYX_HUB_MHC_BIN=/u/.local/bin/mhc', `FERRYX_HUB_MHC_PROVIDER=${ENGINE_PROVIDER}`, `FERRYX_HUB_MHC_MODEL=${ENGINE_MODEL}`]);
+    expect(files.envFile).toBe('FERRYX_HUB_MHC_BIN=/u/.local/bin/mhc\n');
+    // The core's model is a provider and model that models.json defines.
+    const { defaultProvider, defaultModel } = files.settings;
+    expect(files.models.providers[defaultProvider].models.map((model) => model.id)).toContain(defaultModel);
     expect(files.models.providers[ENGINE_PROVIDER].baseUrl).toBe('http://127.0.0.1:5000/v1');
     expect(files.mcp.mcpServers).toEqual({ context7: { enabled: false }, grep_app: { enabled: false } });
     expect(files.offline).toMatchObject({ MAHO_OFFLINE: '1', DO_NOT_TRACK: '1' });
+  });
+
+  test('the engine is ready once the daemon reports its core available', () => {
+    const status = (engine) => ({ type: 'supervisorEngineOk', snapshot: { engine } });
+    expect(engineReady(status({ harness: 'omo-compatible', available: true, reason: null, fallback: null }))).toBe(true);
+    expect(engineReady(status({ harness: 'omo-compatible', available: false, reason: 'not installed', fallback: 'claude' }))).toBe(false);
+    expect(engineReady({ type: 'error', message: 'the supervisor core is not running' })).toBe(false);
+    expect(engineReady(undefined)).toBe(false);
+  });
+
+  test('macOS types the prompt whenever it is in the run; a run without it blocks on the Reply', () => {
+    expect(typingLane(['macos', 'windows', 'iphone'])).toBe('macos');
+    expect(typingLane(['macos'])).toBe('macos');
+    expect(typingLane(['windows', 'iphone'])).toBe('windows');
+    expect(replyBlock(['macos', 'windows'])).toBeNull();
+    expect(replyBlock(['windows']).code).toBe('CORE_UNSUPPORTED_ON_WINDOWS');
+  });
+
+  test('a prompt without a Reply is a prompt row and no pair', () => {
+    const owner = { id: 1, role: 'owner', text: 'p', requestId: 'r1' };
+    const reply = { id: 2, role: 'supervisor', text: 'a', requestId: 'reply:r1' };
+    expect(ownerRowOf({ rows: [owner] }, 'p')).toEqual(owner);
+    expect(ownerRowOf({ rows: [reply] }, 'p')).toBeNull();
+    expect(pairOf({ rows: [owner] }, 'p')).toBeNull();
+    expect(pairOf({ rows: [owner, reply] }, 'p')).toEqual({ owner, reply });
+  });
+
+  test('turning on the supervisor waits for the core only where it runs, and stops on a refusal', async () => {
+    const replies = { 'supervisor-setup': { type: 'supervisorSetupOk' }, 'engine-status': { type: 'supervisorEngineOk', snapshot: { engine: { available: true } } } };
+    const turnOn = async (core, answers) => {
+      const asked = [];
+      await turnOnSupervisor({ exchange: async (label) => { asked.push(label); return [answers[label]]; }, write: () => {}, repo: '/w', core });
+      return asked;
+    };
+    expect(await turnOn(true, replies)).toEqual(['supervisor-setup', 'engine-status']);
+    expect(await turnOn(false, replies)).toEqual(['supervisor-setup']);
+    expect(await codeAsync(() => turnOn(true, { 'supervisor-setup': { type: 'error', message: 'no' } }))).toBe('DAEMON_REFUSED');
+  });
+
+  test('every host whose core answers names its mhc in the example config', () => {
+    const config = JSON.parse(readFileSync(new URL('./config.example.json', import.meta.url), 'utf8'));
+    expect(config.hosts.macos.mhcBin).toStartWith('/');
+    expect(config.sessionHost.mhcBin).toStartWith('/');
   });
 
   test('the stub replies to the owner prompt naming its token, and to nothing else', () => {

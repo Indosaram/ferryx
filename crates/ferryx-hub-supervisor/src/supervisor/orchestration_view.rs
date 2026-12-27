@@ -669,6 +669,8 @@ pub async fn view(
         sqlx::query_scalar("SELECT stopped_at FROM supervisor_stop WHERE id = 1")
             .fetch_optional(pool)
             .await?;
+    let elsewhere =
+        super::owner_commands::jobs_elsewhere(pool, &crate::cron_machine::current()).await?;
     let modes = goal_delivery::list_modes(pool).await?;
     let mut project_entries = Vec::with_capacity(projects.len());
     // The rule under "" is every project's; one with neither delivers locally.
@@ -727,6 +729,7 @@ pub async fn view(
             "tokensToday": tokens_today,
         },
         "stoppedAt": stopped_at,
+        "jobsElsewhere": elsewhere,
     }))
 }
 

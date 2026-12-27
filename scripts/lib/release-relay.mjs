@@ -22,7 +22,8 @@ import {
   settleProcess,
 } from "./release-hosts.mjs";
 
-// Per-request ceilings of the paired-host file protocol (src-tauri/src/remote/machine_protocol.rs:
+// Per-request ceilings of the paired-host file protocol
+// (crates/ferryx-daemon-client/src/remote/machine_protocol.rs:
 // FILE_WRITE_CHUNK_MAX_BYTES keeps a base64 write under the relay's 64 KiB body cap,
 // FILE_READ_CHUNK_MAX_BYTES bounds one read page). The host refuses anything larger.
 export const FILE_WRITE_CHUNK_BYTES = 32 * 1024;
@@ -34,7 +35,7 @@ export const FILE_READ_CHUNK_BYTES = 256 * 1024;
 // after retries, while 6-way uploads with 30 attempts went through.
 export const DEFAULT_TRANSFER_PARALLELISM = 6;
 // The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
-// src-tauri/src/daemon/protocol.rs. Change both together.
+// crates/ferryx-daemon-client/src/daemon/protocol.rs. Change both together.
 const DAEMON_PROTOCOL_VERSION = 6;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const LOST_AFTER_FAILURES = 10;
@@ -636,7 +637,7 @@ async function localDigest(path) {
 }
 
 /**
- * The host's staging file for one upload (src-tauri/src/paired_host/file_write.rs). Its
+ * The host's staging file for one upload (crates/ferryx-paired-host-runtime/src/file_write.rs). Its
  * completion receipt lives in the host daemon's runtime dir, which the daemon sweeps itself.
  */
 function stagingPaths(remotePath, uploadId) {

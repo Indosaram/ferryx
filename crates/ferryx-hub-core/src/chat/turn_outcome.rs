@@ -63,6 +63,8 @@ pub struct TurnOutcome {
     pub thread_id: String,
     pub resumed: bool,
     pub turn_id: String,
+    /// Why a guest turn did not run; its text only says that there is no answer.
+    pub held: Option<String>,
     pub text: String,
     pub approvals_allowed: u32,
     pub approvals_denied: u32,

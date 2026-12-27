@@ -22,6 +22,8 @@ mod report_adoption_status_tests;
 mod report_mutation_status_tests;
 #[path = "ops_cron_inbox/schedule_delivery_tests.rs"]
 mod schedule_delivery_tests;
+#[path = "ops_cron_inbox/schedule_held_notice_tests.rs"]
+mod schedule_held_notice_tests;
 #[path = "ops_cron_inbox/secretary_brief_tests.rs"]
 mod secretary_brief_tests;
 #[path = "ops_cron_inbox/secretary_cli_tests.rs"]

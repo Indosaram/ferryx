@@ -27,6 +27,12 @@ pub trait PolicyPorts: Send + Sync {
 
     /// Brings posted report cards to their desired content.
     async fn reconcile_report_cards(&self, pool: &SqlitePool) -> Result<()>;
+
+    /// The one-shot jobs whose run was skipped and is tried again, each with why.
+    async fn held_once_jobs(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<(String, String)>>;
 }
 
 static PORTS: OnceLock<&'static dyn PolicyPorts> = OnceLock::new();
@@ -86,6 +92,13 @@ mod test_ports {
 
         async fn reconcile_report_cards(&self, _: &SqlitePool) -> Result<()> {
             Ok(())
+        }
+
+        async fn held_once_jobs(
+            &self,
+            _: &mut sqlx::SqliteConnection,
+        ) -> Result<Vec<(String, String)>> {
+            Ok(Vec::new())
         }
     }
 }

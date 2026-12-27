@@ -848,7 +848,7 @@ only its preflight.
 When the compile was already done on the build host, skip it here:
 
 ```bash
-scp -r "$HOST:<clone>/src-tauri/target/release/bundle/macos/Ferryx.app" /tmp/Ferryx.app
+scp -r "$HOST:<clone>/target/release/bundle/macos/Ferryx.app" /tmp/Ferryx.app
 rsync -r "$HOST:<clone>/src-tauri/resources/ffmpeg/payload/aarch64-apple-darwin/" /tmp/ffmpeg-payload/
 bun scripts/build-notarized-local.mjs --finalize-only /tmp/Ferryx.app --ffmpeg-payload /tmp/ffmpeg-payload
 ```
@@ -1450,7 +1450,7 @@ the release profile from the repository root:
 
 ```bash
 cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay
-# output: $CARGO_TARGET_DIR/release/ferryx-relay (default crates/ferryx-relay/target/release/ferryx-relay)
+# output: $CARGO_TARGET_DIR/release/ferryx-relay (default target/release/ferryx-relay)
 ```
 
 `crates/ferryx-relay` is a standalone crate with no desktop GUI or remote desktop dependencies

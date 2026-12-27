@@ -36,3 +36,6 @@ mod id_literal_tests;
 mod slack_turn_inbox_tests;
 #[path = "chat_adapters/slash_schedule_tests.rs"]
 mod slash_schedule_tests;
+
+#[path = "chat_adapters/question_posts_tests.rs"]
+mod question_posts_tests;

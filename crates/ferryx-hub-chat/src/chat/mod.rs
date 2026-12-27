@@ -27,6 +27,8 @@ pub mod slack_turn;
 #[cfg(feature = "hub-slack")]
 pub mod slack_web;
 pub mod slash;
+#[cfg(any(test, feature = "test-support"))]
+pub mod submitting_engine;
 pub mod telegram;
 #[cfg(feature = "hub-slack")]
 pub mod turn_approval;

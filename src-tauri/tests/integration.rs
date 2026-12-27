@@ -17,6 +17,8 @@ pub(crate) mod support {
     #[allow(dead_code, unused_imports)]
     pub(crate) mod e2e_device;
     #[allow(dead_code, unused_imports)]
+    pub(crate) mod free_port;
+    #[allow(dead_code, unused_imports)]
     pub(crate) mod ghostty_header_abi;
     #[allow(dead_code, unused_imports)]
     pub(crate) mod hermetic_home;

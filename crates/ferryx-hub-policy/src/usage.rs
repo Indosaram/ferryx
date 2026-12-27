@@ -416,3 +416,9 @@ pub async fn supervisor_calls(
         "totals": {"input": field(0), "output": field(1), "cacheRead": field(2), "cacheWrite": field(3)},
     }))
 }
+
+/// Call cause of a digest turn, so its cost is attributable in `supervisor_model_calls`.
+pub const DIGEST_CAUSE: &str = "owner_memory_digest";
+
+/// The cause of a kibitzer turn.
+pub const KIBITZER_CAUSE: &str = "kibitzer";

@@ -36,7 +36,7 @@ Rust backend powering Ferryx: Tauri v2 desktop shell, headless background PTY da
 ```bash
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib
-cargo test --manifest-path src-tauri/Cargo.toml --test daemon_persistence_contract -- --test-threads=1
-cargo test --manifest-path src-tauri/Cargo.toml --test ipc_hardening_contract
+cargo test --manifest-path src-tauri/Cargo.toml --test integration daemon_persistence_contract:: -- --test-threads=1
+cargo test --manifest-path src-tauri/Cargo.toml --test integration ipc_hardening_contract::
 cargo tauri dev
 ```

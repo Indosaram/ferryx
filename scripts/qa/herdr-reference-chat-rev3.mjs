@@ -784,7 +784,7 @@ export function distinctResumeProviderId(existing, minted) {
 /**
  * Claude Code's project directory under ~/.claude/projects.
  * Measured: /private/tmp/parity-claude-59r7 -> -private-tmp-parity-claude-59r7
- * (src-tauri/src/cli/agent_hook.rs CLAUDE_TRANSCRIPT). Separators become '-'.
+ * (crates/ferryx-cli/src/cli/agent_hook.rs CLAUDE_TRANSCRIPT). Separators become '-'.
  */
 export function claudeProjectSlug(cwd) {
   if (typeof cwd !== "string" || !cwd.startsWith("/")) return null;

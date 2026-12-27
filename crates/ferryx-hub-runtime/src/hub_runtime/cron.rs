@@ -7,10 +7,12 @@
 //! An owner-stopped hub (`hub_stopped=1`) runs no cron.
 use super::*;
 
-/// Concurrency of one scheduler: fast `no_agent` jobs and long-running or agent-backed ones.
+/// Concurrency of the scheduler: fast `no_agent` jobs and long-running or agent-backed ones.
 pub struct CronLanes {
-    fast: Arc<tokio::sync::Semaphore>,
+    pub fast: Arc<tokio::sync::Semaphore>,
     slow: Arc<tokio::sync::Semaphore>,
+    /// Read by every claim until its job starts or is given back.
+    waiting: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Default for CronLanes {
@@ -18,14 +20,35 @@ impl Default for CronLanes {
         Self {
             fast: Arc::new(tokio::sync::Semaphore::new(8)),
             slow: Arc::new(tokio::sync::Semaphore::new(2)),
+            waiting: Arc::default(),
         }
     }
 }
 
-/// The pool the running scheduler uses: what a standby merges the holder's pulled job
-/// definitions into ([`merge_pulled_definitions`]). Cleared when the hub parks.
-static CRON_POOL: std::sync::RwLock<Option<ferryx_hub::goals::SqlitePool>> =
-    std::sync::RwLock::new(None);
+impl CronLanes {
+    /// Starts no further job: every claim still waiting for its lane is given back.
+    fn close(&self) {
+        self.fast.close();
+        self.slow.close();
+    }
+}
+
+/// The lanes of this daemon's scheduler, kept across its restarts: a job outlives the scheduler
+/// that started it. One set per thread under `cfg(test)`, as [`cron_runs`].
+pub fn cron_lanes() -> &'static CronLanes {
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        static LANES: std::sync::LazyLock<CronLanes> = std::sync::LazyLock::new(Default::default);
+        &LANES
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        thread_local! {
+            static LANES: &'static CronLanes = Box::leak(Box::default());
+        }
+        LANES.with(|lanes| *lanes)
+    }
+}
 
 /// The newest pulled checkpoint whose definitions were merged, and when the holder created it.
 static MERGED_CHECKPOINT: BotSlot<(String, Option<std::time::SystemTime>)> = BotSlot::new();
@@ -418,7 +441,7 @@ pub async fn settle_unpinned_for(
 /// After a standby stored the holder's checkpoint: merges its job definitions into this
 /// machine's database (`ferryx_hub::cron_pin::merge_checkpoint`), once per checkpoint.
 pub async fn merge_pulled_definitions() {
-    let Some(pool) = CRON_POOL.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+    let Some(pool) = slot_get(&CRON_POOL) else {
         return;
     };
     let Some(stored) = crate::supervisor_checkpoint::shared().local() else {
@@ -484,7 +507,7 @@ pub async fn cron_model_reply(
 
 /// Forgets the scheduler's pool when the hub parks.
 pub fn forget_cron_pool() {
-    *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = None;
+    slot_set(&CRON_POOL, None);
 }
 
 /// The runs of this daemon's hub, one set per thread under `cfg(test)`.
@@ -505,16 +528,30 @@ pub fn cron_runs() -> &'static ferryx_hub::lifecycle::Runs {
 }
 
 /// Held by a scheduler pass from its first claim until every claimed job has its run task, and by
-/// [`end_cron`] while it ends cron: a scheduler aborted in between would leave a claim that no
-/// task gives back.
-static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// [`end_cron`] and [`settle_cron`] while they end the scheduler: one aborted in between would
+/// leave a claim that no task gives back. One per thread under `cfg(test)`, as [`cron_runs`].
+fn claiming() -> &'static tokio::sync::Mutex<()> {
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        &CLAIMING
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        thread_local! {
+            static CLAIMING: &'static tokio::sync::Mutex<()> = Box::leak(Box::default());
+        }
+        CLAIMING.with(|claiming| *claiming)
+    }
+}
 
 /// Ends cron with a hub that parks or switches its bot: the scheduler, the sockets and every run
 /// still going, each told to its caller and recorded as interrupted. The caller closes the
 /// database after it, where no later step of a run could be recorded.
 pub async fn end_cron() {
-    let _claiming = CLAIMING.lock().await;
+    let _claiming = claiming().lock().await;
     CRON_TASKS.abort_all();
+    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().end().await;
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         if let Err(error) = ferryx_hub::schedule::settle_ended_runs(&hub.pool).await {
@@ -523,11 +560,99 @@ pub async fn end_cron() {
     }
 }
 
+/// How long a handover's commit answer waits for [`settle_cron`]. The successor's request ends
+/// after 10 s, and the vault may drain for 5 s of those at the same time.
+const HANDOVER_CRON_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a daemon that ends waits for [`settle_cron`]: longer than a write waits for a busy
+/// database (`ferryx_hub::storage::BUSY_TIMEOUT`, 10 s), and less than a successor waits for this
+/// daemon's locks (15 s).
+const EXIT_CRON_WAIT: std::time::Duration = std::time::Duration::from_secs(11);
+
+type CronSettled = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Handover commit, its synchronous half: no job starts here any more, so every claim that has
+/// not started is given back. A scheduler in the middle of a pass is left to
+/// [`hand_over_cron`], which waits for the pass. Returns how many tasks were aborted.
+pub fn retire_cron() -> usize {
+    cron_lanes().close();
+    match claiming().try_lock() {
+        Ok(_claiming) => CRON_TASKS.retire().unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Handover commit, its asynchronous half, which the commit answer waits for (at most
+/// [`HANDOVER_CRON_WAIT`], counted from this call): when the successor's scheduler starts, the
+/// occurrences this one claimed and did not start are due again. `exiting` is whether this daemon
+/// ends with the commit. Work that takes longer goes on, and [`settle_cron_before_exit`] waits
+/// for it.
+pub fn hand_over_cron(exiting: bool) -> CronSettled {
+    let pool = slot_get(&CRON_POOL).filter(|_| HUB_TASKS.is_retired());
+    settle_cron(pool, exiting, HANDOVER_CRON_WAIT)
+}
+
+/// The last step before this process exits, whichever way it ends: gives back the claims that have
+/// not started, then ends the started runs and records them as interrupted, so no row holds its
+/// job until its lease runs out. Starts at once; the caller waits for the returned future, at most
+/// [`EXIT_CRON_WAIT`] from this call.
+pub fn settle_cron_before_exit() -> CronSettled {
+    settle_cron(slot_get(&CRON_POOL), true, EXIT_CRON_WAIT)
+}
+
+/// Ends the scheduler on `pool` for good and runs [`settle_handed_over`]. A second call waits for
+/// the first one's work.
+fn settle_cron(
+    pool: Option<ferryx_hub::goals::SqlitePool>,
+    exiting: bool,
+    wait: std::time::Duration,
+) -> CronSettled {
+    let Some(pool) = pool else {
+        return Box::pin(std::future::ready(()));
+    };
+    let lanes = cron_lanes();
+    lanes.close();
+    let settling = ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
+        let _claiming = claiming().lock().await;
+        CRON_TASKS.retire();
+        settle_handed_over(&pool, lanes, exiting).await;
+    }));
+    let deadline = tokio::time::Instant::now() + wait;
+    Box::pin(async move {
+        match tokio::time::timeout_at(deadline, settling).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "cron was not settled"),
+            Err(_) => tracing::warn!(?wait, exiting, "cron did not settle in time"),
+        }
+    })
+}
+
+/// Waits until every claim that found its lane closed is given back. A started job goes on in a
+/// daemon that keeps serving retained sessions, until that one exits too; a daemon that exits ends
+/// it and records it as interrupted, where its row would hold the job until the lease runs out.
+async fn settle_handed_over(
+    pool: &ferryx_hub::goals::SqlitePool,
+    lanes: &CronLanes,
+    exiting: bool,
+) {
+    drop(lanes.waiting.write().await);
+    if !exiting {
+        return;
+    }
+    cron_runs().end().await;
+    if let Err(error) = ferryx_hub::schedule::settle_ended_runs(pool).await {
+        tracing::warn!(%error, "the cron runs of a retiring daemon were not recorded");
+    }
+}
+
 /// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running.
 pub fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     CRON_TASKS.abort_all();
+    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().open();
-    *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = Some(pool.clone());
+    slot_set(&CRON_POOL, Some(pool.clone()));
+    // Cron posts on every lease role, so also where no generation runs.
+    ferryx_hub::chat::posts::install_pool(pool.clone());
     #[cfg(unix)]
     for path in ferryx_hub::schedule::native_socket_paths(&home_dir()) {
         CRON_TASKS.track(&ferryx_foundation::task::spawn(
@@ -540,12 +665,108 @@ pub fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
         ));
     }
     CRON_TASKS.track(&ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(start_job_core(pool.clone())),
+    ));
+    CRON_TASKS.track(&ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(run_scheduler(pool)),
     ));
 }
 
+/// The pause between two tries of [`start_job_core`].
+const JOB_CORE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Starts the core this machine's agent jobs run on, on every lease role; until it is up those
+/// jobs stay due.
+async fn start_job_core(pool: ferryx_hub::goals::SqlitePool) {
+    let bot = hosted_bot_or_default();
+    let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
+    while let Err(error) = ferryx_hub::supervisor::core_agent::start_for_jobs(
+        &pool,
+        &data_dir,
+        Some(Arc::new(super::orchestration::StoredAccounts)),
+    )
+    .await
+    {
+        tracing::warn!(%error, "the core of scheduled agent jobs did not start; trying again");
+        tokio::time::sleep(JOB_CORE_RETRY).await;
+    }
+    ferryx_hub::schedule::poke_scheduler();
+}
+
+/// Tells the owner why an agent job did not run. The hub generation sends these lines too; those
+/// of a standby go to the holder ([`forward_notices`]).
+async fn send_held_notices(pool: &ferryx_hub::goals::SqlitePool) {
+    let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) else {
+        return;
+    };
+    let owner = hub.owner_session().storage_key();
+    if let Err(error) = ferryx_hub::spend_guard::send_notices(pool, &owner).await {
+        tracing::warn!(%error, "the reason a cron job did not run was not sent");
+    }
+}
+
+/// Hands the lines this standby keeps for the owner to `holder`, which posts each once however
+/// often it is offered; also those this computer queued while it held the bot and did not post.
+/// Each stays here until `holder` says it is delivered, for a holder that is lost before that.
+/// Returns whether some are left: not delivered yet, the holder is out of reach or does not say
+/// (an older build), or a post is still under way here.
+async fn forward_notices(
+    pool: &ferryx_hub::goals::SqlitePool,
+    link: &holder_link::HolderLink,
+    holder: &holder_link::Holder,
+    hosts: &dyn holder_link::PairedHosts,
+    account: &dyn holder_link::AccountGrants,
+) -> ferryx_hub::Result<bool> {
+    let mut left = ferryx_hub::spend_guard::withdraw_notices(pool).await?;
+    for (key, text) in ferryx_hub::spend_guard::waiting_notices(pool).await? {
+        let notice = json!({ "kind": "ownerNotice", "key": key, "text": text });
+        match link
+            .forward(holder, hosts, account, holder_observe(notice))
+            .await
+        {
+            Ok(answer) if answer["delivered"] == true => {
+                ferryx_hub::spend_guard::notice_sent(pool, &key).await?;
+            }
+            Ok(answer) if answer["ok"] == true => left = true,
+            Ok(_) => return Ok(true),
+            Err(error) => {
+                tracing::debug!(code = %error.code, "the holder did not take an owner notice");
+                return Ok(true);
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Forwards the lines of a standby until the holder delivered them all, then never returns.
+async fn keep_forwarding_notices(pool: &ferryx_hub::goals::SqlitePool) {
+    while let Some(holder) = current_holder() {
+        let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+        let left = forward_notices(
+            pool,
+            &holder_link::LINK,
+            &holder,
+            &hosts,
+            &holder_link::AccountService,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "the owner notices of this standby were not read");
+            true
+        });
+        if !left {
+            break;
+        }
+        tokio::time::sleep(UNSETTLED_RECHECK).await;
+    }
+    std::future::pending().await
+}
+
 async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
-    let lanes = CronLanes::default();
+    let lanes = cron_lanes();
+    if let Err(error) = ferryx_hub::schedule::restore_unstarted_claims(&pool).await {
+        tracing::warn!(%error, "unstarted cron claims of an earlier scheduler were not given back");
+    }
     // The relay's no-lease answer of an earlier boot holds until this boot's relay answers.
     if let Ok(stored) = ferryx_hub::cron_pin::relay_lease_answer(&pool).await {
         let current = RELAY_LEASE.load(std::sync::atomic::Ordering::SeqCst);
@@ -597,11 +818,11 @@ async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
             // A fresh merge, the relay's answer and a role change each wake the loop sooner.
             left.min(UNSETTLED_RECHECK)
         } else {
-            match run_pass(&pool, &pinning, &lanes).await {
+            match run_pass(&pool, &pinning, lanes).await {
                 Some(_started) => ferryx_hub::schedule::next_wait_now_as(&pool, &pinning)
                     .await
                     .unwrap_or(std::time::Duration::from_secs(60 * 60)),
-                // Stopped by the owner: `hub start` wakes the scheduler.
+                // Stopped by the owner (`hub start` wakes the scheduler) or handed over.
                 None => std::time::Duration::from_secs(60 * 60),
             }
         };
@@ -623,6 +844,7 @@ async fn run_scheduler(pool: ferryx_hub::goals::SqlitePool) {
             _ = tokio::time::sleep(wait) => {}
             _ = ferryx_hub::schedule::scheduler_wake().notified() => {}
             () = role_changed => {}
+            () = keep_forwarding_notices(&pool) => {}
         }
     }
 }
@@ -646,8 +868,43 @@ fn claimed_occurrence_time(
         .unwrap_or(fallback)
 }
 
+/// Records the end of a claim that did not start, again and again until the database takes it: one
+/// that stays busy must not keep the job from its next run while this process lives. Ends with
+/// the database; the claim's row then still says that it never started, and the next scheduler
+/// gives it back.
+async fn record_unstarted_claim<T, E, F>(
+    pool: &ferryx_hub::goals::SqlitePool,
+    job: &ferryx_hub::schedule::ClaimedJob,
+    record: impl Fn() -> F,
+) where
+    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let mut warned = false;
+    while let Err(error) = record().await {
+        if !warned {
+            tracing::warn!(
+                %error,
+                job_id = %job.id,
+                run_id = %job.run_id,
+                "an unstarted cron claim was not settled; trying again"
+            );
+            warned = true;
+        }
+        if pool.is_closed() {
+            return;
+        }
+        tokio::time::sleep(CLAIM_RECORD_RETRY).await;
+    }
+}
+
+/// The pause between two tries of [`record_unstarted_claim`]; each waits for a busy database
+/// itself.
+const CLAIM_RECORD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One scheduler pass: claims the due jobs `pinning` owns and starts each on its lane. Returns
-/// the started runs, `None` when the owner stopped the hub (nothing is claimed).
+/// the started runs, `None` when the owner stopped the hub or a handover gave it to the successor
+/// (nothing is claimed).
 pub async fn run_pass(
     pool: &ferryx_hub::goals::SqlitePool,
     pinning: &ferryx_hub::cron_pin::Pinning,
@@ -662,7 +919,10 @@ pub async fn run_pass_with_window(
     lanes: &CronLanes,
     busy_window: std::time::Duration,
 ) -> Option<Vec<tokio::task::JoinHandle<()>>> {
-    let _claiming = CLAIMING.lock().await;
+    let _claiming = claiming().lock().await;
+    if handed_over() {
+        return None;
+    }
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
     if !forced_on
         && ferryx_hub::control::stopped_by_owner(pool)
@@ -685,6 +945,7 @@ pub async fn run_pass_with_window(
         } else {
             Arc::clone(&lanes.fast)
         };
+        let waiting = Arc::clone(&lanes.waiting).read_owned().await;
         let pool = pool.clone();
         let claimed_at = tokio::time::Instant::now();
         let claimed_wall = std::time::SystemTime::now();
@@ -703,45 +964,52 @@ pub async fn run_pass_with_window(
                             "cron lane remained busy past {}s retry window",
                             busy_window.as_secs()
                         );
-                        if let Err(error) = ferryx_hub::schedule::settle_busy_skipped_run(
-                            &pool,
-                            &job.id,
-                            &job.run_id,
-                            &reason,
-                            std::time::SystemTime::now().into(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                %error,
-                                job_id = %job.id,
-                                run_id = %job.run_id,
-                                "failed to settle busy-skipped cron run"
-                            );
-                        }
+                        record_unstarted_claim(&pool, &job, || {
+                            ferryx_hub::schedule::settle_busy_skipped_run(
+                                &pool,
+                                &job.id,
+                                &job.run_id,
+                                &reason,
+                                std::time::SystemTime::now().into(),
+                            )
+                        })
+                        .await;
                         return;
                     }
                 };
-                // The hub ended the run, or closed the lane, before the job started: its
-                // occurrence is kept for the next start.
-                let Some(_permit) = permit else {
-                    if let Err(error) = ferryx_hub::schedule::rollback_unstarted_claim(
-                        &pool,
-                        &job.id,
-                        &job.run_id,
-                        original_occurrence.into(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            %error,
-                            job_id = %job.id,
-                            run_id = %job.run_id,
-                            "failed to roll back unstarted cron claim"
-                        );
-                    }
-                    return;
+                let starts = match &permit {
+                    None => false,
+                    Some(_) => match ferryx_hub::schedule::start_claim(&pool, &job.run_id).await {
+                        // The hub may have ended the run during that write.
+                        Ok(true) => tokio::select! {
+                            biased;
+                            () = &mut ended => false,
+                            () = std::future::ready(()) => true,
+                        },
+                        // Under the owner's stop. The claim may also have been given back
+                        // meanwhile; the rollback leaves such a row alone.
+                        Ok(false) => false,
+                        Err(error) => {
+                            tracing::warn!(%error, job_id = %job.id, "cron job was not started");
+                            false
+                        }
+                    },
                 };
+                // The hub ended the run, a handover closed the lane, the owner stopped everything
+                // or the start was not recorded: the occurrence is kept for the next start.
+                if !starts {
+                    record_unstarted_claim(&pool, &job, || {
+                        ferryx_hub::schedule::rollback_unstarted_claim(
+                            &pool,
+                            &job.id,
+                            &job.run_id,
+                            original_occurrence.into(),
+                        )
+                    })
+                    .await;
+                    return;
+                }
+                drop(waiting);
                 let job_id = job.id.clone();
                 let exec = async move {
                     match ferryx_hub::schedule::execute_claimed_now(&pool, job).await {
@@ -761,7 +1029,7 @@ pub async fn run_pass_with_window(
                                 );
                             }
                         }
-                        Ok(None) => {}
+                        Ok(None) => send_held_notices(&pool).await,
                         Err(error) => {
                             tracing::warn!(%error, job_id = %job_id, "cron job execution failed");
                         }
@@ -775,6 +1043,62 @@ pub async fn run_pass_with_window(
         }));
     }
     Some(started)
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::holder_link::tests::{holder, host, FakeAccount, FakeHosts};
+    use super::*;
+
+    /// A line stays until the holder delivered it, and is offered to it no more after that; also
+    /// one that waits in the outbox from when this computer held the bot.
+    #[tokio::test]
+    async fn a_standby_offers_its_lines_until_the_holder_delivered_them() {
+        for queued in [false, true] {
+            offers_its_line_until_the_holder_delivered_it(queued).await;
+        }
+    }
+
+    async fn offers_its_line_until_the_holder_delivered_it(queued: bool) {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        ferryx_hub::spend_guard::tell_job_held(&pool, "digest", "over the limit", true)
+            .await
+            .unwrap();
+        if queued {
+            let as_holder: ferryx_hub::holder::HolderGate = std::sync::Arc::new(|| true);
+            let sent = ferryx_hub::spend_guard::send_notices(&pool, "slack:C:U");
+            let sent = ferryx_hub::holder::scope(as_holder, sent).await;
+            assert_eq!(sent.unwrap(), 1);
+        }
+        let link = holder_link::HolderLink::new();
+        let hosts = FakeHosts::default();
+        hosts.hosts.lock().push(host(
+            "mach-b",
+            crate::paired_host::inventory::AuthStatus::Paired,
+        ));
+        hosts
+            .refuse_sends
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        // Refused, taken by an older build, taken, delivered.
+        hosts.replies.lock().extend([
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "ok": true, "delivered": false })),
+            Ok(json!({ "ok": true, "delivered": true })),
+        ]);
+        let account = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        for left in [true, true, true, false, false] {
+            let forwarded = forward_notices(&pool, &link, &holder(), &hosts, &account).await;
+            assert_eq!(forwarded.unwrap(), left);
+            let waiting = ferryx_hub::spend_guard::waiting_notices(&pool)
+                .await
+                .unwrap();
+            assert_eq!(!waiting.is_empty(), left);
+        }
+        assert_eq!(hosts.sent.lock().len(), 3);
+    }
 }
 
 #[cfg(test)]
@@ -819,6 +1143,112 @@ mod busy_retry_tests {
         .unwrap()
     }
 
+    /// The row of a run this process started for the job `started`.
+    fn insert_started_run(path: &std::path::Path) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO cron_runs(id, job_id, status, started_at, owner_pid) \
+                 VALUES('started', 'started', 'running', '2026-12-26T00:00:00Z', ?1)",
+                [std::process::id()],
+            )
+            .unwrap();
+    }
+
+    fn one_job_lanes() -> CronLanes {
+        CronLanes {
+            fast: Arc::new(tokio::sync::Semaphore::new(1)),
+            slow: Arc::new(tokio::sync::Semaphore::new(1)),
+            waiting: Arc::default(),
+        }
+    }
+
+    /// Cron starts before the supervisor core, on a standby too.
+    #[tokio::test]
+    async fn a_pass_leaves_an_agent_job_due_while_no_core_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "agent", "mach-a");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE scheduled_jobs SET payload_json = '{\"prompt\":\"report\"}'",
+                [],
+            )
+            .unwrap();
+        let due = next_run_of(&path, "agent");
+        cron_runs().open();
+        let pinning = Pinning::of(Some("mach-a"));
+        let bot = ferryx_hub::running_bot::BotScope::open(Default::default(), None);
+        let started = bot
+            .scope(run_pass(&pool, &pinning, &CronLanes::default()))
+            .await
+            .unwrap();
+        assert!(started.is_empty());
+        assert_eq!(next_run_of(&path, "agent"), due);
+    }
+
+    /// A started job is no longer an unstarted claim, so an interruption never runs it twice.
+    #[tokio::test]
+    async fn a_job_that_got_its_lane_is_recorded_as_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "started", "mach-a");
+        let unstarted = || -> Option<String> {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT unstarted_occurrence FROM cron_runs WHERE job_id = 'started'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let due = next_run_of(&path, "started");
+
+        let lanes = one_job_lanes();
+        let held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
+        cron_runs().open();
+        let pinning = Pinning::of(Some("mach-a"));
+        let started = run_pass(&pool, &pinning, &lanes).await.unwrap();
+        assert_eq!(unstarted(), due, "waiting for its lane");
+
+        drop(held);
+        for task in started {
+            task.await.unwrap();
+        }
+        assert_eq!(unstarted(), None);
+    }
+
+    /// A database that refuses the write at first does not leave the claim behind.
+    #[tokio::test]
+    async fn the_end_of_an_unstarted_claim_is_recorded_after_failed_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ferryx_hub::storage::connect(&dir.path().join("hub.sqlite"))
+            .await
+            .unwrap();
+        let job = ferryx_hub::schedule::ClaimedJob {
+            id: "job".to_owned(),
+            occurrence: None,
+            run_id: "run".to_owned(),
+        };
+        let tries = std::cell::Cell::new(0);
+        // Only the pause between two tries waits here, so the clock may jump over it.
+        tokio::time::pause();
+        record_unstarted_claim(&pool, &job, || {
+            tries.set(tries.get() + 1);
+            std::future::ready(if tries.get() < 3 {
+                Err("database is locked")
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(tries.get(), 3);
+    }
+
     #[tokio::test]
     async fn closed_lane_semaphore_rolls_back_unstarted_claim() {
         let dir = tempfile::tempdir().unwrap();
@@ -859,10 +1289,7 @@ mod busy_retry_tests {
         insert_due_job(&path, "wait-lane", "mach-a");
         let due = next_run_of(&path, "wait-lane");
 
-        let lanes = CronLanes {
-            fast: Arc::new(tokio::sync::Semaphore::new(1)),
-            slow: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
+        let lanes = one_job_lanes();
         let _held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
         cron_runs().open();
         let started = run_pass_with_window(
@@ -895,6 +1322,37 @@ mod busy_retry_tests {
         );
     }
 
+    /// A job that waits for its lane while the owner stops everything does not start when the lane
+    /// is free, and stays due.
+    #[tokio::test]
+    async fn a_claim_that_waited_for_its_lane_does_not_start_under_a_stop() {
+        use ferryx_hub::supervisor::owner_commands::{resume, stop_all};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "waits", "mach-a");
+        let lanes = one_job_lanes();
+        let held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
+        cron_runs().open();
+        let pinning = Pinning::of(Some("mach-a"));
+        let started = run_pass(&pool, &pinning, &lanes).await.unwrap();
+        assert_eq!(started.len(), 1);
+
+        stop_all(&pool).await.unwrap();
+        drop(held);
+        for run in started {
+            run.await.unwrap();
+        }
+        assert_eq!(run_status_of(&path, "waits"), "rolled_back");
+        assert!(next_run_of(&path, "waits").is_some(), "still due");
+
+        assert!(resume(&pool).await.unwrap());
+        for run in run_pass(&pool, &pinning, &lanes).await.unwrap() {
+            run.await.unwrap();
+        }
+        assert_eq!(run_status_of(&path, "waits"), "succeeded");
+    }
+
     /// A hub that ends in the middle of a pass lets it start its claims, so each is given back.
     #[tokio::test]
     async fn a_hub_that_ends_during_a_pass_rolls_back_its_claims() {
@@ -903,10 +1361,7 @@ mod busy_retry_tests {
         let pool = ferryx_hub::storage::connect(&path).await.unwrap();
         insert_due_job(&path, "mid-pass", "mach-a");
 
-        let lanes = CronLanes {
-            fast: Arc::new(tokio::sync::Semaphore::new(1)),
-            slow: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
+        let lanes = one_job_lanes();
         let _held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
         cron_runs().open();
         // The pass cannot claim while another connection writes.
@@ -936,6 +1391,100 @@ mod busy_retry_tests {
         );
     }
 
+    /// A handover gives back the claim that waits for its lane, for the successor to run, and
+    /// leaves a started run alone unless this daemon ends with it.
+    #[tokio::test]
+    async fn a_handover_gives_back_a_waiting_claim_and_ends_started_runs_only_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "handed-over", "mach-a");
+        let due = next_run_of(&path, "handed-over");
+
+        let lanes = one_job_lanes();
+        let _held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
+        cron_runs().open();
+        let pinning = Pinning::of(Some("mach-a"));
+        let started = run_pass(&pool, &pinning, &lanes).await.unwrap();
+        assert_eq!(started.len(), 1);
+        insert_started_run(&path);
+        let running = cron_runs().start(|ended| ended.wait());
+
+        lanes.close();
+        settle_handed_over(&pool, &lanes, false).await;
+        assert_eq!(run_status_of(&path, "handed-over"), "rolled_back");
+        let at = |raw: Option<String>| {
+            claimed_occurrence_time(raw.as_deref(), std::time::SystemTime::UNIX_EPOCH)
+        };
+        assert_eq!(at(next_run_of(&path, "handed-over")), at(due));
+        assert!(
+            !running.is_finished(),
+            "the daemon goes on, so does its run"
+        );
+        assert_eq!(run_status_of(&path, "started"), "running");
+
+        settle_handed_over(&pool, &lanes, true).await;
+        running.await.unwrap();
+        assert_eq!(run_status_of(&path, "started"), "failed");
+        assert_eq!(run_status_of(&path, "handed-over"), "rolled_back");
+
+        // The successor claims the occurrence once.
+        let claim = || ferryx_hub::schedule::claim_due_now_as(&pool, &pinning);
+        assert_eq!(claim().await.unwrap().len(), 1);
+        assert_eq!(claim().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_scheduler_claims_nothing_after_a_handover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "successors", "mach-a");
+        let due = next_run_of(&path, "successors");
+        let pinning = Pinning::of(Some("mach-a"));
+
+        cron_runs().open();
+        TEST_HANDED_OVER.with(|slot| slot.set(true));
+        let started = run_pass(&pool, &pinning, &CronLanes::default()).await;
+        TEST_HANDED_OVER.with(|slot| slot.set(false));
+
+        assert!(started.is_none());
+        assert_eq!(next_run_of(&path, "successors"), due);
+    }
+
+    /// A pass whose claims land after the commit starts none of them.
+    #[tokio::test]
+    async fn a_handover_during_a_pass_gives_back_its_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "mid-handover", "mach-a");
+
+        let lanes = CronLanes::default();
+        cron_runs().open();
+        // The pass cannot claim while another connection writes.
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let pinning = Pinning::of(Some("mach-a"));
+        let mut pass = Box::pin(run_pass(&pool, &pinning, &lanes));
+        let under_way = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(under_way);
+
+        lanes.close();
+        writer.execute_batch("COMMIT").unwrap();
+        assert_eq!(pass.await.unwrap().len(), 1);
+        settle_handed_over(&pool, &lanes, false).await;
+
+        assert_eq!(run_status_of(&path, "mid-handover"), "rolled_back");
+        assert!(
+            next_run_of(&path, "mid-handover").is_some(),
+            "the occurrence that never ran is due for the successor"
+        );
+    }
+
     #[tokio::test]
     async fn saturated_lane_settles_busy_skipped_after_claimed_at_window() {
         let dir = tempfile::tempdir().unwrap();
@@ -943,10 +1492,7 @@ mod busy_retry_tests {
         let pool = ferryx_hub::storage::connect(&path).await.unwrap();
         insert_due_job(&path, "busy-lane", "mach-a");
 
-        let lanes = CronLanes {
-            fast: Arc::new(tokio::sync::Semaphore::new(1)),
-            slow: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
+        let lanes = one_job_lanes();
         let _held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
         cron_runs().open();
         let started = run_pass_with_window(

@@ -143,7 +143,7 @@ export const SATURATION_DEADLINE_RATIO = 0.75;
  *  Read by the daemon at startup through `FERRYX_SCROLLBACK_BUDGET_BYTES` /
  *  `FERRYX_MIN_SESSION_HISTORY_BYTES` (crates/ferryx-terminal-types/src/preferences.rs:36-39, 69-73), which
  *  `DaemonServer::new()` picks up via `TerminalOutputHub::for_daemon()`
- *  (src-tauri/src/daemon/server.rs:4185, output_hub.rs:949-951). The keeper reads neither variable. */
+ *  (crates/ferryx-daemon/src/daemon/server/construction.rs, output_hub.rs). The keeper reads neither variable. */
 export const SOAK_RETAINED_CEILING_BYTES = 524288;
 
 /** The daemon's per-session minimum, set to the same 512 KiB.

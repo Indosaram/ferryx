@@ -395,6 +395,17 @@ pub async fn admit_in_tx(
             duplicate: true,
         });
     }
+    if let Some(question_id) = &terms.answers {
+        require_answered_by(
+            tx,
+            question_id,
+            &source_id(
+                request.source_adapter,
+                &request.source_message_id,
+            ),
+        )
+        .await?;
+    }
 
     let owner = owner_of_supervisor(tx, &request.supervisor_id).await?;
     if owner != request.owner_principal {
@@ -669,4 +680,32 @@ pub async fn insert_goal(
     .execute(&mut *conn)
     .await?;
     insert_dispatch(conn, goal_id, 1, 1, &request.instruction, now).await
+}
+
+/// Refuses, inside the transaction that moves an answer's work on (its admission, or the next
+/// question), when the message `source` no longer answers `question_id`: a stop in between opened
+/// the question again, so its owner answers it anew.
+pub async fn require_answered_by(
+    conn: &mut SqliteConnection,
+    question_id: &str,
+    source: &str,
+) -> Result<(), SupervisorError> {
+    let answered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_questions
+          WHERE question_id = ? AND answered_by = ? AND status = 'answered')",
+    )
+    .bind(question_id)
+    .bind(source)
+    .fetch_one(conn)
+    .await?;
+    if answered {
+        return Ok(());
+    }
+    Err(SupervisorError::AnswerReopened {
+        question_id: question_id.to_owned(),
+    })
+}
+
+pub fn source_id(adapter: ChannelProvider, source_message_id: &str) -> String {
+    format!("{}:{source_message_id}", adapter.as_str())
 }

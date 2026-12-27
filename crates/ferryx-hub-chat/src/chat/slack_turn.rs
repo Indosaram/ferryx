@@ -1333,10 +1333,7 @@ pub async fn run_session_turn(
         return None;
     };
     // A turn that was held never read the briefings; they wait for the next one.
-    if let Some(briefings) = briefings
-        .as_ref()
-        .filter(|_| outcome.turn_id != restricted::HELD_TURN)
-    {
+    if let Some(briefings) = briefings.as_ref().filter(|_| outcome.held.is_none()) {
         if let Err(error) =
             crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
         {
@@ -1353,6 +1350,11 @@ pub async fn run_session_turn(
             "guest_thread".into(),
             json!({"plan": plan_key, "thread": outcome.thread_id}),
         );
+    }
+    if let Some(why) = &outcome.held {
+        if let Err(error) = crate::spend_guard::tell_chat_unanswered(pool, &turn.key, why).await {
+            tracing::warn!(%error, "the owner is not told of an unanswered message");
+        }
     }
     if let Err(error) = save_state(pool, &turn.key, &state).await {
         tracing::warn!(%error, "session state was not saved");
@@ -2380,6 +2382,7 @@ async fn owner_report_feedback(
     }
     let thread = reply_thread_ts(&admitted.event);
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
+    let held = crate::supervisor::owner_commands::hold_questions(&admitted.text);
     match crate::report_feedback::handle_owner_message(
         pool,
         &judge,
@@ -2391,8 +2394,19 @@ async fn owner_report_feedback(
     .await
     {
         Ok(Some(reply)) => {
+            // At the top level the reply opens a thread of its own, which hides no question.
+            let reply = match thread {
+                Some(_) => {
+                    let text = &admitted.text;
+                    super::slack_supervisor::keep_question(pool, admitted, text, reply).await
+                }
+                None => reply,
+            };
             let thread = thread.unwrap_or(admitted.message_ts.as_str());
             say(pool, &admitted.channel, Some(thread), &reply).await;
+            drop(held);
+            // The reply to a stop may leave out a question that a stopped turn gave back.
+            Box::pin(crate::supervisor::obligations::show_reopened(pool)).await;
             true
         }
         Ok(None) => false,
@@ -3549,6 +3563,7 @@ mod tests {
             thread_id: "t".into(),
             resumed: false,
             turn_id: "u".into(),
+            held: None,
             text: "done".into(),
             approvals_allowed: 0,
             approvals_denied: 0,
@@ -4364,6 +4379,31 @@ mod tests {
         .await;
         let again = release_guest_resumes(&config, &pool, due).await.unwrap();
         assert!(again.is_empty());
+    }
+
+    /// Nothing answers a held message later, so the owner's line about it outlives the next answer.
+    #[tokio::test]
+    async fn an_unanswered_message_is_told_although_the_next_one_is_answered() {
+        use crate::supervisor::usage_limits::{set_limit, use_up_today, Scope};
+        let pool = crate::storage::memory().await.unwrap();
+        let core = guest_core(&pool).await;
+        core.1.reply("deploy it", "done");
+        let (base, _calls) =
+            super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        super::super::slack::with_test_api(base, "xoxb-test".into(), async {
+            use_up_today(&pool).await;
+            guest_turn(&core, &pool, ladder_turn("900.1")).await;
+            assert!(core.1.runs().is_empty());
+            set_limit(&pool, Scope::Day, None).await.unwrap();
+            guest_turn(&core, &pool, ladder_turn("900.2")).await;
+            assert_eq!(core.1.runs().len(), 1);
+        })
+        .await;
+        let lines = crate::spend_guard::waiting_notices(&pool).await.unwrap();
+        let chats = lines
+            .iter()
+            .filter(|(key, _)| key.starts_with("held-chat:"));
+        assert_eq!(chats.count(), 1, "{lines:?}");
     }
 
     #[tokio::test]

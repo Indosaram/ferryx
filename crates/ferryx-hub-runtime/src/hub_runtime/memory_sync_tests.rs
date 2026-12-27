@@ -649,24 +649,23 @@ async fn a_store_file_opens_owner_only_and_reopens_with_its_rows() {
 }
 
 /// Even sharing the hub directory, the staged checkpoint swap moves only `hub.sqlite*`.
-#[test]
-fn a_staged_checkpoint_swap_never_moves_the_store() {
+#[tokio::test]
+async fn a_staged_checkpoint_swap_never_moves_the_store() {
     let hub = tempfile::tempdir().unwrap();
-    std::fs::write(hub.path().join("hub.sqlite"), b"old hub").unwrap();
-    std::fs::write(
-        hub.path().join(ferryx_hub::checkpoint_import::INCOMING_DB),
-        b"imported hub",
-    )
-    .unwrap();
+    let live = hub.path().join("hub.sqlite");
+    let incoming = hub.path().join(ferryx_hub::checkpoint_import::INCOMING_DB);
+    for database in [&live, &incoming] {
+        let pool = ferryx_hub::storage::connect(database).await.unwrap();
+        ferryx_hub::storage::close_fully(&pool).await;
+    }
     std::fs::write(hub.path().join(STORE_FILE), b"memory store").unwrap();
 
-    let kept = ferryx_hub::checkpoint_import::apply_staged_swap(hub.path(), 1_800_000_000).unwrap();
+    let pool = ferryx_hub::checkpoint_import::open_with_staged_swap(&live, 1_800_000_000)
+        .await
+        .unwrap();
+    ferryx_hub::storage::close_fully(&pool).await;
 
-    assert!(kept.is_some(), "the swap ran");
-    assert_eq!(
-        std::fs::read(hub.path().join("hub.sqlite")).unwrap(),
-        b"imported hub"
-    );
+    assert!(!incoming.exists(), "the swap ran");
     assert_eq!(
         std::fs::read(hub.path().join(STORE_FILE)).unwrap(),
         b"memory store"

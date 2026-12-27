@@ -22,6 +22,8 @@ mod goals_types_tests;
 mod lanes_ask_tests;
 #[path = "lanes_goals/lanes_checks_tests.rs"]
 mod lanes_checks_tests;
+#[path = "lanes_goals/lanes_oversight_tests.rs"]
+mod lanes_oversight_tests;
 #[path = "lanes_goals/lanes_pause_tests.rs"]
 mod lanes_pause_tests;
 #[path = "lanes_goals/lanes_posts_tests.rs"]

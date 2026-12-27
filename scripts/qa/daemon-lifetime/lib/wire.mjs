@@ -20,12 +20,13 @@ export const DSR_REPLY = '\x1b[1;1R';
  * Answers each DSR query in a session's live output exactly once. Windows ConPTY is created with
  * PSUEDOCONSOLE_INHERIT_CURSOR (src-tauri/vendor/portable-pty/src/win/psuedocon.rs:87): it sends
  * ESC[6n and holds the child's console until the attached terminal answers (measured on maho-win,
- * q00-seed-diagnosis/seed-QA_A-counter.json; same note in src-tauri/src/terminal/qa_liveness.rs:80-87).
+ * q00-seed-diagnosis/seed-QA_A-counter.json; same note in crates/ferryx-daemon/src/terminal/qa_liveness.rs
+ * EOF_STARTUP_QUERY_WINDOW_MS).
  * In the app the native surface host answers; the harness is the only attached client, so it
  * must. ConPTY sends the query at spawn, before the harness attaches, so it usually arrives in the
  * attach history (measured: q00-dsr-reply-r2, dsrReplies 0 while only live frames were fed).
  * History is fed with its end sequence (AttachOk endSequence; live frames continue after it,
- * src-tauri/src/daemon/server.rs:7621-7622). Per session it keeps the unmatched tail of the last
+ * crates/ferryx-daemon/src/daemon/server/request_dispatch.rs). Per session it keeps the unmatched tail of the last
  * frame (a query split across frames) and the highest sequence fed: a frame or history seen again
  * (a re-attach from any connection) is never answered twice. One responder serves the whole agent.
  */

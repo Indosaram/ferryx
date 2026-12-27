@@ -207,6 +207,10 @@ codespace_stop() {
 }
 on_signal() {
   local sig_rc="${1:-1}"
+  # The fleet signals the whole process group until this process is gone (stopHost), so the cleanup
+  # ignores further signals and runs its commands in process groups of their own.
+  trap '' INT TERM HUP
+  set -m
   cloud_cleanup
   codespace_stop
   release_claim
@@ -990,7 +994,7 @@ rc=\$?
 # A command that filled the disk would leave no room for the rc file, and the poll below would
 # wait forever; the box is thrown away, so drop the cargo target and write it again.
 if ! { echo \$rc >"\$HOME/fxjob/rc.tmp"; } 2>/dev/null; then
-  rm -rf "\$HOME/code/ferryx/src-tauri/target" "\$HOME/fxjob/rc.tmp"
+  rm -rf "\$HOME/code/ferryx/target" "\$HOME/fxjob/rc.tmp"
   echo \$rc >"\$HOME/fxjob/rc.tmp"
 fi
 mv "\$HOME/fxjob/rc.tmp" "\$HOME/fxjob/rc"

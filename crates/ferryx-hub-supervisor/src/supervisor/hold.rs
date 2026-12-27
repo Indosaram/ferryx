@@ -8,8 +8,6 @@ use super::{execution_binding_of, ExecutionKind, RunState, SupervisorGoal};
 use crate::storage::WriteTx;
 
 pub const QUIET_KEY: &str = "supervisor_hold_released:";
-/// `hub_meta` prefix of a held session whose current working stretch was already surfaced.
-pub const ACTIVE_KEY: &str = "supervisor_hold_active:";
 /// `lane_events` kind of that surfacing: the lead's once-per-active-stretch notice.
 pub const HELD_LANE_ACTIVE: &str = "held_lane_active";
 
@@ -173,6 +171,26 @@ pub async fn session_held(pool: &SqlitePool, session: &SessionRef) -> crate::err
     Ok(lane_paused)
 }
 
+/// Whether `session` is the pane of an open lane: the one its goal is bound to, else its own.
+pub async fn session_overseen(
+    pool: &SqlitePool,
+    session: &SessionRef,
+) -> crate::error::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM lanes l
+           LEFT JOIN supervisor_goals g ON g.lane_key = l.key
+           LEFT JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id AND b.kind = 'pty'
+          WHERE l.status IN ('working', 'not_done')
+            AND COALESCE(b.provider_session_id, l.omo_thread_id) = ?
+            AND COALESCE(CASE WHEN b.provider_session_id IS NOT NULL
+                              THEN b.host_id ELSE l.host_id END, 'local') = ?)",
+    )
+    .bind(session.backend_session_id())
+    .bind(session.host_id())
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Release only explicitly held lanes in a Slack thread; each release resets its quiet clock
 /// and its active-stretch marker, so a lane held again alerts its lead again.
 pub async fn resume_slack_thread(
@@ -271,45 +289,3 @@ async fn held_lane_of(
     .await?)
 }
 
-/// Clears the active-stretch markers of every session of `lane_key` inside the caller's
-/// transaction: a lane held again starts a fresh stretch, and its lead hears it again.
-pub async fn clear_active_in(
-    conn: &mut sqlx::SqliteConnection,
-    lane_key: &str,
-) -> sqlx::Result<()> {
-    let bound: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT b.host_id, b.provider_session_id FROM supervisor_execution_bindings b
-           JOIN supervisor_goals g ON g.goal_id = b.goal_id
-          WHERE g.lane_key = ? AND b.provider_session_id IS NOT NULL",
-    )
-    .bind(lane_key)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut keys: Vec<String> = bound
-        .into_iter()
-        .filter_map(|(host, session)| {
-            session.map(|session| format!("{ACTIVE_KEY}{}", SessionRef::new(&host, &session)))
-        })
-        .collect();
-    let lane: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT lead_session_key, session_key, omo_thread_id FROM lanes WHERE key = ?",
-    )
-    .bind(lane_key)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some((lead, session_key, thread)) = lane {
-        for id in [Some(lead), Some(session_key), thread]
-            .into_iter()
-            .flatten()
-        {
-            keys.push(format!("{ACTIVE_KEY}{}", SessionRef::new("local", &id)));
-        }
-    }
-    for key in keys {
-        sqlx::query("DELETE FROM hub_meta WHERE key = ?")
-            .bind(key)
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(())
-}

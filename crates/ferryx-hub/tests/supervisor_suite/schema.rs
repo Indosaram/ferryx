@@ -3976,7 +3976,94 @@ async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing(
     );
 }
 
-/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0945+`) and
+/// The hub opens again a question an older build marked answered in a turn that was cut off before
+/// its goal: that turn runs again and answers it. An answer whose message is settled, that a goal
+/// of its platform followed or whose source is known stays given. The older hub may answer after
+/// the schema was upgraded under it, and the pass may run any number of times.
+#[tokio::test]
+async fn only_an_older_builds_answer_cut_off_before_its_goal_is_open_again() {
+    let fixture = fixture().await;
+    let pool = &fixture.pool;
+    // The goal of the first answer; the others came after it.
+    let mut goal = request(&fixture, "goal-of-c1", BODY);
+    goal.source_adapter = ChannelProvider::TELEGRAM;
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    admit_request(pool, &runtime, &goal).await.unwrap();
+    let now = Utc::now();
+    let before = now - chrono::Duration::hours(1);
+    let after = now + chrono::Duration::minutes(1);
+    let rows = [
+        ("C1", before, "running", None, None),
+        ("C2", after, "answered", Some(after.to_rfc3339()), None),
+        ("C3", after, "running", None, None),
+        ("C4", after, "running", None, Some("telegram:C4:5")),
+    ];
+    for (channel, answered_at, turn_status, settled_at, answered_by) in rows {
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal,
+                    adapter, conversation_id, channel_id, missing, options_json, draft_json,
+                    status, created_at, answered_at, answered_by)
+             VALUES(?, ?, ?, 'telegram', ?, ?, 'project', '[]', '{}', 'answered', ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&fixture.identity.supervisor_id)
+        .bind(OWNER)
+        .bind(channel)
+        .bind(channel)
+        .bind((before - chrono::Duration::minutes(2)).to_rfc3339())
+        .bind(answered_at.to_rfc3339())
+        .bind(answered_by)
+        .execute(pool)
+        .await
+        .unwrap();
+        let admitted_at = (before - chrono::Duration::minutes(1)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO owner_answer_obligations(adapter, conversation_id, source_message_id,
+                    channel_id, turn_status, admitted_at, answered_at, resume_json, retry_at)
+             VALUES('telegram', ?, ?, ?, ?, ?, ?, '{}', ?)",
+        )
+        .bind(channel)
+        .bind(format!("{channel}:5"))
+        .bind(channel)
+        .bind(turn_status)
+        .bind(&admitted_at)
+        .bind(settled_at)
+        .bind(&admitted_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Work the owner started on another platform since says nothing about these answers.
+    admit(&fixture, "later-on-slack").await;
+    sqlx::query("UPDATE supervisor_requests SET created_at = ? WHERE source_adapter = 'slack'")
+        .bind((after + chrono::Duration::minutes(1)).to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+
+    assert_eq!(questions::reopen_unsourced(pool).await.unwrap(), 1);
+    assert_eq!(questions::reopen_unsourced(pool).await.unwrap(), 0);
+
+    let questions: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT channel_id, status, answered_at IS NULL FROM supervisor_questions
+          ORDER BY channel_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        questions,
+        [
+            ("C1".to_owned(), "answered".to_owned(), false),
+            ("C2".to_owned(), "answered".to_owned(), false),
+            ("C3".to_owned(), "open".to_owned(), true),
+            ("C4".to_owned(), "answered".to_owned(), false),
+        ]
+    );
+}
+
+/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0951+`) and
 /// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
 /// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.
 #[tokio::test]
@@ -4027,10 +4114,12 @@ async fn all_migrations_preserve_critical_invariants() {
             .unwrap()
             .into_iter()
             .collect();
-    assert!(
-        cron_runs_cols.contains("delivered_at"),
-        "column `cron_runs.delivered_at` missing after full migration replay"
-    );
+    for col in ["delivered_at", "unstarted_occurrence"] {
+        assert!(
+            cron_runs_cols.contains(col),
+            "column `cron_runs.{col}` missing after full migration replay"
+        );
+    }
 
     let chat_turns_cols: HashSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT name FROM pragma_table_info('supervisor_chat_turns')",

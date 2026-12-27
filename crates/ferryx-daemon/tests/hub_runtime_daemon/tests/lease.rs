@@ -410,7 +410,11 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
         }
     };
 
-    let applied = apply_observation(Some("mach-a"), &hosts, observation.clone())
+    let machine = |id| Observer {
+        account_machine: Some(id),
+        ..Observer::default()
+    };
+    let applied = apply_observation(machine("mach-a"), &hosts, observation.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -425,11 +429,11 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
         "the holder's own pane-1 lane did not"
     );
 
-    let anonymous = apply_observation(None, &hosts, observation.clone())
+    let anonymous = apply_observation(Observer::default(), &hosts, observation.clone())
         .await
         .unwrap_err();
     assert_eq!(anonymous.code, "FORBIDDEN");
-    let unpaired = apply_observation(Some("mach-z"), &hosts, observation)
+    let unpaired = apply_observation(machine("mach-z"), &hosts, observation)
         .await
         .unwrap_err();
     assert_eq!(unpaired.code, "NOT_FOUND");
@@ -437,6 +441,150 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
     assert!(turn_rows(&pool).await.is_empty());
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
+}
+
+/// A standby pairs itself to the holder through their account, which need not have paired it:
+/// its line for the owner is taken all the same and posted before the answer, once when the answer
+/// was lost and it is offered again. A device the account does not vouch for is no standby.
+#[tokio::test]
+async fn an_owner_notice_is_taken_from_a_standby_this_holder_never_paired() {
+    set_lease_gate(None);
+    let pool = lane_pool().await;
+    let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &CountingEffects::new());
+    publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+    // The configuration names no owner: his chat is the one he last wrote from.
+    let owner = ferryx_hub::chat::session::SessionKey::new(
+        "slack",
+        None::<String>,
+        "U1",
+        None::<String>,
+        "U1",
+    );
+    ferryx_hub::chat::reply::note_owner_address(&pool, &owner.storage_key())
+        .await
+        .unwrap();
+    let notice = json!({"kind": "ownerNotice", "key": "fence:omo:m-z:1", "text": "omo is fenced"});
+
+    let device = Observer {
+        installation: Some("mach-z"),
+        ..Observer::default()
+    };
+    let refused = apply_observation(device, &[], notice.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "NOT_FOUND");
+    let standby = Observer {
+        account_machine: Some("mach-z"),
+        ..Observer::default()
+    };
+    let transport = Arc::new(CountingChat::default());
+    for _ in 0..2 {
+        let answer = apply_observation(standby, &[], notice.clone());
+        let answer = ferryx_hub::chat::reply::with_transport(transport.clone(), answer);
+        let as_holder: ferryx_hub::holder::HolderGate = Arc::new(|| true);
+        let answer = ferryx_hub::holder::scope(as_holder, answer).await.unwrap();
+        assert_eq!(answer, json!({"ok": true, "delivered": true}));
+    }
+    assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // So "resume" said here is taken as the owner's command.
+    assert!(ferryx_hub::spend_guard::harness_fenced(&pool)
+        .await
+        .unwrap());
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+}
+
+/// A stop said on the former holder is taken from it as a standby, and the snapshot a standby reads
+/// carries the holder's last decision.
+#[tokio::test]
+async fn the_owners_stop_is_taken_from_a_standby_and_shown_to_the_others() {
+    use ferryx_hub::supervisor::owner_commands::{is_stopped, stop_all, stop_state};
+    set_lease_gate(None);
+    let former = ferryx_hub::storage::memory().await.unwrap();
+    stop_all(&former).await.unwrap();
+    let said = stop_state(&former).await.unwrap();
+    let pool = lane_pool().await;
+    let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &CountingEffects::new());
+    publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+    let server = DaemonServer::new();
+    let before = supervisor_snapshot(server.remote_state()).await;
+    assert_eq!(before["ownerStop"]["stops"], json!({}));
+
+    let mut observation = json!(said);
+    observation["kind"] = json!(holder_events::OWNER_DECISION);
+    let standby = Observer {
+        account_machine: Some("mach-z"),
+        ..Observer::default()
+    };
+    let answer = apply_observation(standby, &[], observation).await.unwrap();
+    assert_eq!(answer, json!({"ok": true}));
+    assert!(is_stopped(&pool).await.unwrap());
+    let after = supervisor_snapshot(server.remote_state()).await;
+    assert_eq!(after["ownerStop"], json!(said));
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+}
+
+/// A holder on a release that says nothing of the owner's stop cannot lift the one said here: the
+/// lease status names the computer to update while that keeps this standby's jobs stopped.
+#[tokio::test]
+async fn a_stop_an_older_holder_cannot_lift_names_the_computer_to_update() {
+    use holder_link::tests::{holder, host, FakeAccount, FakeHosts};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.sqlite");
+    let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+    // Owned with and without a machine id, whichever this process has now.
+    for (id, machine) in [("unpinned", None), ("pinned", Some("mach-a"))] {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json, machine_id)
+                 VALUES(?1, 'every 1h', '{}', 1, '2026-11-01T10:00:00Z', '[]', ?2)",
+                rusqlite::params![id, machine],
+            )
+            .unwrap();
+    }
+    set_lease_gate(Some(
+        Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>
+    ));
+    let link = holder_link::HolderLink::new();
+    let hosts = FakeHosts::default();
+    hosts.hosts.lock().push(host(
+        "mach-b",
+        crate::paired_host::inventory::AuthStatus::Paired,
+    ));
+    let account = FakeAccount {
+        session: false,
+        grants: parking_lot::Mutex::new(Vec::new()),
+    };
+    let holder = holder();
+    let route = holder_forward::HolderRoute {
+        link: &link,
+        holder: &holder,
+        hosts: &hosts,
+        account: &account,
+    };
+    let reads = async |snapshot: Value| {
+        hosts.replies.lock().push_back(Ok(snapshot));
+        let agreed = holder_events::agree_on_owner_stop(&pool, &route, || true).await;
+        (agreed.is_ok(), live_lease(Some(&pool)).await.jobs_stopped)
+    };
+    let older = json!({ "hub": { "available": true } });
+    let nothing_stopped = reads(older.clone()).await;
+    assert_eq!(nothing_stopped, (true, None));
+    ferryx_hub::supervisor::owner_commands::stop_all(&pool)
+        .await
+        .unwrap();
+    // A holder whose hub is closed says nothing either, whatever its release: it is asked again.
+    let closed = json!({ "hub": { "available": false } });
+    assert_eq!(reads(closed).await, (false, None));
+    let told = reads(older).await.1.expect("the owner is told");
+    assert!(told.contains("Laptop B"), "{told}");
+    let updated = json!({"known": {}, "stops": {}});
+    assert_eq!(reads(json!({ "ownerStop": updated })).await, (true, None));
+    let handed = hosts.sent.lock().last().unwrap().1.clone();
+    assert_eq!(handed["kind"], holder_events::OWNER_DECISION);
+    set_lease_gate(None);
 }
 
 /// Pane ids are only unique per machine: a standby's keystrokes and relayed input land on
