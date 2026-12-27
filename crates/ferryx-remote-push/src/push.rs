@@ -976,7 +976,8 @@ impl PushService {
         if let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) {
             let key = ferryx_remote_core::push_seal::decode_key_b64(&seal_key_b64)
                 .map_err(|error| format!("invalid push seal key: {error}"))?;
-            let wire_skey = ferryx_remote_core::push_seal::opaque_structural_key(&key, structural_key);
+            let wire_skey =
+                ferryx_remote_core::push_seal::opaque_structural_key(&key, structural_key);
             let seq = self.allocate_seal_seq(&sub.device_id).await?;
             let inner = format_agent_push_payload_with_loudness(&notif, loudness)?;
             let id = uuid::Uuid::new_v4().to_string();

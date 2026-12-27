@@ -275,10 +275,10 @@ pub struct NotificationContent {
     /// Stable injective tag (`AttentionKey::stable_id()`) for OS banner replacement & withdrawal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_tag: Option<String>,
-    /// Originating [`ferryx_notify::AttentionKey`] carried through OS payloads so clicks
+    /// Originating [`crate::AttentionKey`] carried through OS payloads so clicks
     /// acknowledge the exact item that raised the banner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attention_key: Option<ferryx_notify::AttentionKey>,
+    pub attention_key: Option<crate::AttentionKey>,
     /// Whether the OS banner presents visibly when Ferryx is frontmost (Decision 1-A).
     #[serde(default)]
     pub present_in_foreground: bool,

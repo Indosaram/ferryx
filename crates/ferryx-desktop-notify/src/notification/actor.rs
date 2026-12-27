@@ -1918,7 +1918,10 @@ async fn forward_prompt_response(
 
 /// Queries the daemon (bounded by [`PAIRED_OWNER_TIMEOUT`]) for the remote owner session behind
 /// a paired pane's proxy id (`daemon-session:<hash>`). Runs off `run_actor_loop`.
-async fn lookup_paired_owner(daemon_client: &DaemonClient<RegisteredLifecycle>, proxy_id: &str) -> Option<PairedOwner> {
+async fn lookup_paired_owner(
+    daemon_client: &DaemonClient<RegisteredLifecycle>,
+    proxy_id: &str,
+) -> Option<PairedOwner> {
     let lookup = daemon_client.paired_terminal_descriptor(proxy_id.to_string());
     let descriptor = match tokio::time::timeout(PAIRED_OWNER_TIMEOUT, lookup).await {
         Ok(Ok(descriptor)) => descriptor?,
@@ -3347,7 +3350,8 @@ mod tests {
             &mut session_meta,
             "local",
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
+                    .to_string(),
                 payload: serde_json::json!({ "sessionId": "shared-1" }),
             },
             1_100,
@@ -3442,7 +3446,8 @@ mod tests {
             &mut session_meta,
             "local",
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 1,
                     "sessionId": "bk-sup-flag",
@@ -3480,7 +3485,8 @@ mod tests {
             &mut session_meta,
             "local",
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 2,
                     "sessionId": "bk-sup-cached",
@@ -3505,7 +3511,8 @@ mod tests {
             &mut session_meta,
             "local",
             DaemonRemoteEvent {
-                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+                event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                    .to_string(),
                 payload: serde_json::json!({
                     "sequence": 3,
                     "sessionId": "bk-dur",
@@ -3572,16 +3579,14 @@ mod tests {
         let (app, actor, _dir) = test_actor();
         let main = app.get_webview_window("main").unwrap();
         let (nav_tx, nav_rx) = std::sync::mpsc::channel();
-        main.listen(
-            TEST_ATTENTION_NAVIGATE_EVENT,
-            move |ev| {
-                let _ = nav_tx.send(ev.payload().to_string());
-            },
-        );
+        main.listen(TEST_ATTENTION_NAVIGATE_EVENT, move |ev| {
+            let _ = nav_tx.send(ev.payload().to_string());
+        });
 
         // Active agent prompt on local:bk-1.
         actor.ingest_remote_event(DaemonRemoteEvent {
-            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA.to_string(),
+            event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
+                .to_string(),
             payload: serde_json::json!({
                 "sequence": 1,
                 "sessionId": "bk-1",
@@ -3902,12 +3907,9 @@ mod tests {
             .insert("daemon-session:p-cold".into(), "ws-2".into());
 
         let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel();
-        secondary.listen(
-            TEST_ATTENTION_NAVIGATE_EVENT,
-            move |ev| {
-                let _ = nav_tx.send(ev.payload().to_string());
-            },
-        );
+        secondary.listen(TEST_ATTENTION_NAVIGATE_EVENT, move |ev| {
+            let _ = nav_tx.send(ev.payload().to_string());
+        });
 
         let activations = Arc::new(NotificationActivations::new());
         let client = Arc::new(DaemonClient::new_with_socket(socket));

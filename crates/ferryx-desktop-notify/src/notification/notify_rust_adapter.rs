@@ -937,7 +937,7 @@ mod tests {
             waiter_registration(&content).expect("targetless tagged banner registers waiter");
         assert_eq!(key, tag_waiter_key(&mic_key.stable_id()));
         assert!(payload.is_none());
-            }
+    }
 
     #[test]
     fn default_named_action_routes_the_target() {

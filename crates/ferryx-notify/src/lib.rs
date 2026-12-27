@@ -39,8 +39,8 @@ pub use kernel::{
 pub use model::{
     sanitize_text, truncate_text, AlertLoudness, AttentionCounts, AttentionItem, AttentionKey,
     AttentionKind, AttentionShelf, AttentionSnapshot, AttentionStatus, ChattyPrompt, FinishedMode,
-    InitialTriage, LoudnessOverrides, NavigationTarget, NotificationSettings, NotifyError, PromptAction,
-    SystemNoticeKind, LONG_TURN_MS, MAX_BODY_LEN, MAX_TITLE_LEN,
+    InitialTriage, LoudnessOverrides, NavigationTarget, NotificationSettings, NotifyError,
+    PromptAction, SystemNoticeKind, LONG_TURN_MS, MAX_BODY_LEN, MAX_TITLE_LEN,
 };
 pub use mute::{ChattyTracker, MuteStore, CHATTY_THRESHOLD, CHATTY_WINDOW_MS};
 pub use presence::{DesktopPresenceMap, WindowPresence, AWAY_TIMEOUT_MS};
