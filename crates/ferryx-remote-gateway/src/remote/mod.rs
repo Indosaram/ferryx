@@ -21,6 +21,7 @@ pub use ferryx_terminal_runtime::remote_backend as backend;
 
 pub mod api_catalog;
 pub mod attach_router;
+pub mod browser_agent_ws;
 pub mod browser_command_service;
 pub mod cloud_socket;
 pub mod dag_api;
@@ -36,6 +37,9 @@ pub mod machine_operation_journal;
 pub mod mail_api;
 pub mod push_actor;
 pub mod reference_chat;
+pub mod remote_approval;
+#[cfg(test)]
+mod remote_approval_tests;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop;
 pub mod repo_discovery;

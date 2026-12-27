@@ -20,6 +20,7 @@ pub use ferryx_browser::browser::hard_reload;
 pub use ferryx_browser::browser::import;
 pub use ferryx_browser::browser::library;
 pub use ferryx_browser::browser::load_error;
+pub mod login_handoff;
 pub use ferryx_browser::browser::manager;
 pub use ferryx_browser::browser::model;
 #[cfg(all(
@@ -29,6 +30,7 @@ pub use ferryx_browser::browser::model;
 pub use ferryx_browser::browser::pick_hover;
 pub mod picker;
 pub use ferryx_browser::browser::popup;
+pub mod profile_lock;
 pub use ferryx_browser::browser::remote_bridge_protocol;
 pub use ferryx_browser::browser::remote_driver;
 pub use ferryx_browser::browser::remote_input;

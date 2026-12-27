@@ -93,6 +93,9 @@ pub mod hard_reload {
 pub use ferryx_browser::browser::import;
 pub use ferryx_browser::browser::library;
 pub use ferryx_browser::browser::load_error;
+pub use ferryx_browser_host::browser::login_handoff;
+#[cfg(test)]
+mod login_handoff_tests;
 pub use ferryx_browser::browser::manager;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub use ferryx_browser_desktop::browser::linux;
@@ -129,6 +132,7 @@ pub use ferryx_browser::browser::remote_bridge_protocol;
 pub use ferryx_browser::browser::remote_driver;
 pub use ferryx_browser::browser::remote_input;
 pub use ferryx_browser_host::browser::picker;
+pub use ferryx_browser_host::browser::profile_lock;
 pub use ferryx_browser_host::browser::remote_service;
 #[cfg(feature = "desktop")]
 pub mod screenshot;

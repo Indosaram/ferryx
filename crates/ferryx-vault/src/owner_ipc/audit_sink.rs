@@ -63,7 +63,7 @@ impl AuditEntry {
     }
 }
 
-pub(crate) struct BrokerAuditSink<'a> {
+pub struct BrokerAuditSink<'a> {
     home: &'a Path,
     writer_epoch: u64,
     identity: &'a Identity,
@@ -71,7 +71,7 @@ pub(crate) struct BrokerAuditSink<'a> {
 }
 
 impl<'a> BrokerAuditSink<'a> {
-    pub(crate) fn new(broker: &'a Broker, identity: &'a Identity) -> Self {
+    pub fn new(broker: &'a Broker, identity: &'a Identity) -> Self {
         Self {
             home: broker.home(),
             writer_epoch: broker.writer_epoch(),

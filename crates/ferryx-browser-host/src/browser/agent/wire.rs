@@ -65,6 +65,91 @@ pub enum AgentResponse {
     },
 }
 
+pub fn error(error: ferryx_foundation::ipc_error::IpcError) -> AgentResponse {
+    let code = serde_json::to_value(&error.code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", error.code));
+    AgentResponse::Error {
+        code,
+        message: error.message,
+        details: error.details,
+    }
+}
+
+pub async fn execute(
+    host: std::sync::Arc<dyn super::host::BrowserAgentHost>,
+    auth: Option<&crate::browser_cli::ControllerAuth>,
+    request: AgentRequest,
+) -> AgentResponse {
+    use super::runtime as service;
+    use super::AuthorityError;
+    let need_auth = || {
+        auth.ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::from(AuthorityError::PairingRequired)
+        })
+    };
+    let outcome = match request {
+        AgentRequest::Pair { id, label, secret } => {
+            service::request_pairing(host, &id, &label, &secret)
+                .await
+                .map(|approval| AgentResponse::Pending {
+                    approval_id: approval.to_string(),
+                })
+        }
+        AgentRequest::Grant {
+            origin,
+            scopes,
+            tool,
+            path,
+        } => match need_auth() {
+            Ok(auth) => service::request_grant(
+                host,
+                auth,
+                origin.as_deref(),
+                &scopes,
+                tool.as_deref(),
+                path.as_deref(),
+            )
+            .await
+            .map(|approval| AgentResponse::Pending {
+                approval_id: approval.to_string(),
+            }),
+            Err(error) => Err(error),
+        },
+        AgentRequest::Await { approval_id } => {
+            service::await_resolution_for_host(host.as_ref(), &approval_id)
+                .await
+                .map(|resolution| AgentResponse::Resolved {
+                    resolution: serde_json::to_value(resolution)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_string))
+                        .unwrap_or_default(),
+                })
+        }
+        AgentRequest::Controllers => match need_auth() {
+            Ok(auth) => service::controller_summary_for_host(host.as_ref(), auth)
+                .await
+                .map(|list| AgentResponse::Controllers {
+                    controllers: serde_json::to_value(list).unwrap_or_default(),
+                }),
+            Err(error) => Err(error),
+        },
+        AgentRequest::Revoke => match need_auth() {
+            Ok(auth) => service::revoke_self(host.as_ref(), auth)
+                .await
+                .map(|()| AgentResponse::Revoked),
+            Err(error) => Err(error),
+        },
+        // Served by the connection handler, which holds the connection open.
+        AgentRequest::Presence => Err(ferryx_foundation::ipc_error::IpcError::new(
+            ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
+            "presence is held on its own connection",
+        )),
+    };
+    outcome.unwrap_or_else(error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

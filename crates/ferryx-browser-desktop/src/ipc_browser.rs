@@ -1002,11 +1002,14 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let cache_dir = if state.profile_id.is_private() {
         None
     } else {
-        match engine_data_dir(app) {
-            Ok(root) => Some(crate::browser::data_paths::cef_profile_dir(&root, &profile)),
+        match resolve_desktop_cef_profile_dir(app, &profile).await {
+            Ok(dir) => Some(dir),
             Err(error) => return Err(fail(error.message)),
         }
     };
+    if let Some(dir) = cache_dir.as_deref() {
+        acquire_desktop_profile_lock(app, &profile, dir).await?;
+    }
     let sink = cef_event_sink(app.clone(), Arc::clone(manager));
     let open_id = browser_id.clone();
     let visible = state.visible;
@@ -1021,6 +1024,7 @@ async fn open_cef_tab<R: tauri::Runtime>(
             false,
         );
     }
+    let lock_profile = profile.clone();
     let open = ferryx_foundation::blocking::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
@@ -1040,17 +1044,210 @@ async fn open_cef_tab<R: tauri::Runtime>(
         )
         .map_err(IpcError::from)
     });
-    open_within(open, ENGINE_OPEN_TIMEOUT, || {
+    if let Err(error) = open_within(open, ENGINE_OPEN_TIMEOUT, || {
         // The open still runs; abandoned, it leaves no tab whenever it gets through.
         cef_engine::abandon_open(&browser_id, &request);
     })
-    .await?;
+    .await
+    {
+        if !state.profile_id.is_private() {
+            release_desktop_profile_lock_if_idle(&lock_profile);
+        }
+        return Err(error);
+    }
+    if !state.profile_id.is_private() {
+        update_desktop_profile_lock_engine_pid(&lock_profile).await;
+    }
     crate::hooks::record_window_owner(app, &browser_id, host_window.label());
     #[cfg(target_os = "linux")]
     if parent == cef_engine::OFFSCREEN_PARENT {
         place_offscreen_tab(&host_window, &browser_id, &bounds, visible);
     }
     Ok(())
+}
+
+/// Exclusive per-profile owner locks held by the desktop app while its Chromium engines run.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static DESKTOP_PROFILE_LOCKS: std::sync::LazyLock<
+    parking_lot::Mutex<
+        std::collections::HashMap<
+            String,
+            Arc<parking_lot::Mutex<ferryx_browser_host::browser::profile_lock::ProfileOwnerLock>>,
+        >,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Resolves the Chromium profile directory for `profile`, consulting `profileDirs` in the daemon
+/// browser registry when available and keeping `"remote-headless"` in place without renaming it.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn resolve_desktop_cef_profile_dir<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    profile: &str,
+) -> Result<std::path::PathBuf, IpcError> {
+    let root = engine_data_dir(app)?;
+    if profile == ferryx_browser_host::browser::profile_lock::LEGACY_HEADLESS_PROFILE_ID {
+        return Ok(
+            ferryx_browser_host::remote::headless_browser_backend::headless_profile_dir(&root),
+        );
+    }
+    let mut dir_id = profile.to_string();
+    if let Some(daemon) = crate::hooks::daemon_client(app) {
+        if let Ok(snapshot) = daemon.browser_registry_get(None).await {
+            if let Some(mapped) = snapshot.profile_dirs.get(profile) {
+                if ferryx_browser_host::browser::profile_lock::is_safe_profile_dir_segment(mapped) {
+                    dir_id = mapped.to_string();
+                }
+            }
+        }
+    }
+    ferryx_browser_host::browser::profile_lock::resolve_profile_storage_dir(&root, &dir_id).map_err(
+        |error| {
+            IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
+                error.to_string(),
+            )
+        },
+    )
+}
+
+/// Acquires `<cache_dir>/ferryx-owner.lock` for the desktop app, requesting safe handover from
+/// the daemon if the daemon currently owns `profile`. Returns typed `BROWSER_PROFILE_IN_USE`
+/// with `blockingTabs` if the daemon profile has active leases, viewers, or unsaved form input.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn acquire_desktop_profile_lock<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    profile: &str,
+    cache_dir: &std::path::Path,
+) -> Result<(), IpcError> {
+    use ferryx_browser_host::browser::profile_lock::{
+        ProfileLockError, ProfileOwnerKind, ProfileOwnerLock,
+    };
+    use ferryx_daemon_client::daemon::protocol::ProfileHandoverResult;
+
+    if DESKTOP_PROFILE_LOCKS.lock().contains_key(profile) {
+        return Ok(());
+    }
+
+    let try_lock = |dir: std::path::PathBuf| async move {
+        ferryx_foundation::blocking::run_blocking(move || {
+            Ok(ProfileOwnerLock::try_acquire(
+                &dir,
+                ProfileOwnerKind::Desktop,
+                None,
+            ))
+        })
+        .await
+        .unwrap_or_else(|error| Err(ProfileLockError::Io(error.message)))
+    };
+
+    match try_lock(cache_dir.to_path_buf()).await {
+        Ok(lock) => {
+            DESKTOP_PROFILE_LOCKS
+                .lock()
+                .insert(profile.to_string(), Arc::new(parking_lot::Mutex::new(lock)));
+            Ok(())
+        }
+        Err(ProfileLockError::Held { holder }) => {
+            let owned_by_daemon = holder
+                .as_ref()
+                .is_some_and(|rec| rec.owner == ProfileOwnerKind::Daemon);
+            if owned_by_daemon {
+                if let Some(daemon) = crate::hooks::daemon_client(app) {
+                    match daemon.browser_profile_handover(profile).await {
+                        Ok(ProfileHandoverResult::HandedOver { .. }) => {
+                            if let Ok(lock) = try_lock(cache_dir.to_path_buf()).await {
+                                DESKTOP_PROFILE_LOCKS.lock().insert(
+                                    profile.to_string(),
+                                    Arc::new(parking_lot::Mutex::new(lock)),
+                                );
+                                return Ok(());
+                            }
+                        }
+                        Ok(ProfileHandoverResult::InUse { blocking_tabs, .. }) => {
+                            return Err(IpcError::new(
+                                ferryx_foundation::ipc_error::IpcErrorCode::Custom("BROWSER_PROFILE_IN_USE".into()),
+                                format!(
+                                    "browser profile '{profile}' is currently in use by the headless daemon"
+                                ),
+                            )
+                            .with_details(serde_json::json!({
+                                "profileId": profile,
+                                "owner": "daemon",
+                                "blockingTabs": blocking_tabs,
+                            })));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %profile,
+                                %error,
+                                "could not request daemon handover for browser profile"
+                            );
+                        }
+                    }
+                }
+            }
+            let owner = holder
+                .map(|rec| rec.owner.as_str().to_string())
+                .unwrap_or_else(|| "other".to_string());
+            Err(IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::Custom("BROWSER_PROFILE_IN_USE".into()),
+                format!("browser profile '{profile}' is currently owned by {owner}"),
+            )
+            .with_details(serde_json::json!({
+                "profileId": profile,
+                "owner": owner,
+            })))
+        }
+        Err(error) => Err(IpcError::new(
+            ferryx_foundation::ipc_error::IpcErrorCode::InternalError,
+            format!("failed to acquire profile owner lock for '{profile}': {error}"),
+        )),
+    }
+}
+
+/// Records the desktop Chromium engine's PID inside `<profile dir>/ferryx-owner.lock`.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn update_desktop_profile_lock_engine_pid(profile: &str) {
+    let Some(pid) = crate::browser::cef_engine::engine_pid(profile) else {
+        return;
+    };
+    let Some(lock) = DESKTOP_PROFILE_LOCKS.lock().get(profile).cloned() else {
+        return;
+    };
+    let _ = ferryx_foundation::blocking::run_blocking(move || {
+        let _ = lock.lock().update_engine_pid(Some(pid));
+        Ok(())
+    })
+    .await;
+}
+
+/// Releases the desktop's `<profile dir>/ferryx-owner.lock` once its Chromium engine has
+/// exited cleanly (flushing cookies/storage). Re-checks whether the engine restarted before
+/// dropping the lock.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn release_desktop_profile_lock_if_idle(profile: &str) {
+    if crate::browser::cef_engine::is_running(profile) {
+        return;
+    }
+    if !DESKTOP_PROFILE_LOCKS.lock().contains_key(profile) {
+        return;
+    }
+    let profile = profile.to_string();
+    let release = move || {
+        crate::browser::cef_engine::wait_profile_engine_exited(
+            &profile,
+            crate::browser::cef_engine::PREVIOUS_ENGINE_EXIT_TIMEOUT,
+        );
+        if !crate::browser::cef_engine::is_running(&profile) {
+            let removed = DESKTOP_PROFILE_LOCKS.lock().remove(&profile);
+            drop(removed);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(release);
+    } else {
+        release();
+    }
 }
 
 /// How long a tab create waits for its engine to take the tab: past the up to 10 s a quitting
@@ -1293,10 +1490,14 @@ pub async fn ensure_cef_engine<R: tauri::Runtime>(
     let cache_dir = if profile.is_private() {
         None
     } else {
-        Some(engine_data_dir(app)?.join("browser-cef").join(&profile_id))
+        Some(resolve_desktop_cef_profile_dir(app, &profile_id).await?)
     };
+    if let Some(dir) = cache_dir.as_deref() {
+        acquire_desktop_profile_lock(app, &profile_id, dir).await?;
+    }
     let sink = cef_event_sink(app.clone(), Arc::clone(manager));
-    ferryx_foundation::blocking::run_blocking(move || {
+    let lock_profile = profile_id.clone();
+    let result = ferryx_foundation::blocking::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
             cache_dir: cache_dir.as_deref(),
@@ -1304,7 +1505,13 @@ pub async fn ensure_cef_engine<R: tauri::Runtime>(
         };
         cef_engine::ensure_running(&launch, &profile_id, sink).map_err(IpcError::from)
     })
-    .await
+    .await;
+    if result.is_err() && !profile.is_private() {
+        release_desktop_profile_lock_if_idle(&lock_profile);
+    } else if result.is_ok() && !profile.is_private() {
+        update_desktop_profile_lock_engine_pid(&lock_profile).await;
+    }
+    result
 }
 
 /// Applies a Chromium engine's events: page state to the tab, a closed browser to a closed tab,
@@ -1425,6 +1632,9 @@ fn cef_event_sink<R: tauri::Runtime>(
                         session_sequence,
                     },
                 );
+                if reason == BrowserCloseReason::EngineExited {
+                    release_desktop_profile_lock_if_idle(profile);
+                }
                 return;
             }
             // The tabs stay open: a restarting engine reloads them, otherwise the UI offers Reload.
@@ -1447,14 +1657,18 @@ fn cef_event_sink<R: tauri::Runtime>(
                         url: crashed.url,
                     });
                 }
+                let will_retry = cef_engine::will_restart(profile);
                 let _ = app.emit(
                     crate::browser::model::BROWSER_ENGINE_CRASHED_EVENT,
                     crate::browser::model::BrowserEngineCrashedPayload {
                         profile: profile.to_string(),
                         tabs: crashed_tabs,
-                        will_retry: cef_engine::will_restart(profile),
+                        will_retry,
                     },
                 );
+                if !will_retry {
+                    release_desktop_profile_lock_if_idle(profile);
+                }
                 return;
             }
             Event::Popup {
@@ -5299,6 +5513,9 @@ pub async fn close_browser_session<R: tauri::Runtime>(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::close(browser_id) {
         crate::browser::popup::forget_opener(browser_id);
+        if !session.profile_id.is_private() {
+            release_desktop_profile_lock_if_idle(session.profile_id.as_str());
+        }
         return Ok(());
     }
     // As an opener, this tab's pending closes and popup links can never be consumed again.
@@ -6894,6 +7111,281 @@ pub async fn load_browser_state_session<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Exports one desktop tab's cookies and `localStorage` strictly in memory for single-site login
+/// handoff (zero files written to disk). Refuses private profiles.
+pub async fn export_login_handoff_state_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<ferryx_browser_host::browser::login_handoff::ExportedSiteState, IpcError> {
+    let state = manager.get_state(browser_id)?;
+    if state.profile_id.is_private() {
+        return Err(IpcError::new(
+            IpcErrorCode::from_code_str(
+                ferryx_browser_host::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+            ),
+            "private browsing profiles are refused for login handoff",
+        ));
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let engine_cookies = if crate::browser::agent::page::is_engine_tab(browser_id) {
+        Some(crate::browser::agent::cef_backend::cookies(browser_id, &[]).await?)
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let engine_cookies: Option<Vec<cookie::Cookie<'static>>> = None;
+    let raw_cookies = match engine_cookies {
+        Some(cookies) => cookies,
+        None => {
+            let webview = app
+                .get_webview(&state.webview_label)
+                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+            ferryx_foundation::blocking::run_blocking(move || {
+                webview.cookies().map_err(|e| {
+                    IpcError::new(
+                        IpcErrorCode::InternalError,
+                        format!("failed to read cookies from webview: {e}"),
+                    )
+                })
+            })
+            .await?
+        }
+    };
+    let cookies = raw_cookies
+        .into_iter()
+        .map(|c| crate::browser::state_cookies::PersistedCookie::from_cookie(&c))
+        .collect::<Vec<_>>();
+
+    let raw_storage = crate::browser::agent::page::eval(
+        app,
+        manager,
+        browser_id,
+        ferryx_browser_host::browser::login_handoff::LOCAL_STORAGE_ONLY_DUMP_SCRIPT.to_string(),
+    )
+    .await
+    .ok();
+    let local_storage = raw_storage
+        .as_deref()
+        .and_then(|raw| {
+            ferryx_browser_host::browser::login_handoff::parse_origin_local_storage_dump(
+                raw, &state.url,
+            )
+        })
+        .into_iter()
+        .collect();
+
+    Ok(
+        ferryx_browser_host::browser::login_handoff::ExportedSiteState {
+            browser_id: state.browser_id,
+            tab_id: None,
+            profile_id: state.profile_id.as_str().to_string(),
+            url: state.url,
+            cookies,
+            local_storage,
+        },
+    )
+}
+
+/// Imports a verified, decrypted single-site login handoff payload into a desktop tab in the
+/// exact matching `profileId`, strictly in memory (zero files written to disk).
+pub async fn prepare_and_import_login_handoff_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    payload: &ferryx_browser_host::browser::login_handoff::LoginHandoffPayload,
+) -> Result<String, IpcError> {
+    if ferryx_browser_host::browser::login_handoff::is_private_profile_id(&payload.profile_id) {
+        return Err(IpcError::new(
+            IpcErrorCode::from_code_str(
+                ferryx_browser_host::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+            ),
+            "private browsing profiles are refused for login handoff",
+        ));
+    }
+
+    let existing_id = manager
+        .list_sessions()
+        .into_iter()
+        .find(|session| {
+            session.profile_id.as_str() == payload.profile_id
+                && !session.profile_id.is_private()
+                && (payload.tab_id.as_deref() == Some(session.browser_id.as_str())
+                    || ferryx_browser_host::browser::login_handoff::extract_registrable_domain_from_url(
+                        &session.url,
+                    )
+                    .is_ok_and(|reg| reg == payload.registrable_domain))
+        })
+        .map(|session| session.browser_id);
+
+    let browser_id = match existing_id {
+        Some(id) => id,
+        None => {
+            let profile = crate::browser::model::BrowserProfileId::from_id(&payload.profile_id)
+                .filter(|p| !p.is_private())
+                .ok_or_else(|| {
+                    IpcError::new(
+                        IpcErrorCode::from_code_str(
+                            ferryx_browser_host::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+                        ),
+                        "invalid or private profile for login handoff",
+                    )
+                })?;
+            let created = create_browser_session(
+                app,
+                manager,
+                CreateBrowserRequest {
+                    browser_id: None,
+                    workspace_id: None,
+                    worktree_path: None,
+                    url: payload.tab_url.clone(),
+                    profile: Some(profile),
+                    zoom_factor: None,
+                    bounds: None,
+                    visible: Some(false),
+                },
+            )
+            .await?;
+            created.browser_id
+        }
+    };
+
+    let state = manager.get_state(&browser_id)?;
+    if state.profile_id.is_private() {
+        return Err(IpcError::new(
+            IpcErrorCode::from_code_str(
+                ferryx_browser_host::browser::login_handoff::LOGIN_HANDOFF_PRIVATE_REFUSED,
+            ),
+            "private browsing profiles are refused for login handoff",
+        ));
+    }
+
+    let engine_tab = crate::browser::agent::page::is_engine_tab(&browser_id);
+    if engine_tab {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        for cookie in &payload.cookies {
+            crate::browser::agent::cef_backend::set_cookie(&browser_id, cookie, &payload.tab_url)
+                .await?;
+        }
+    } else {
+        let webview = app
+            .get_webview(&state.webview_label)
+            .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+        for persisted in &payload.cookies {
+            let cookie = persisted.to_cookie_for_url(&payload.tab_url).map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::InternalError,
+                    format!("invalid cookie in login handoff: {e}"),
+                )
+            })?;
+            webview.set_cookie(cookie).map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::InternalError,
+                    format!("failed to set cookie in webview: {e}"),
+                )
+            })?;
+        }
+    }
+
+    if !payload.local_storage.is_empty() {
+        if !ferryx_browser_host::ipc_browser_pure::same_web_origin(&state.url, &payload.tab_url) {
+            navigate_browser_session(app, manager, &browser_id, &payload.tab_url).await?;
+        }
+        let current_url = manager
+            .get_state(&browser_id)
+            .map(|s| s.url)
+            .unwrap_or_else(|_| payload.tab_url.clone());
+        if let Some(script) =
+            ferryx_browser_host::browser::login_handoff::build_local_storage_import_script(
+                &payload.local_storage,
+                &current_url,
+            )
+        {
+            if engine_tab {
+                let _ = crate::browser::agent::page::eval(
+                    app,
+                    manager,
+                    &browser_id,
+                    script.as_str().to_string(),
+                )
+                .await;
+            } else if let Some(webview) = app.get_webview(&state.webview_label) {
+                let _ = eval_webview(webview, script.as_str().to_string()).await;
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if engine_tab {
+        let _ =
+            crate::browser::agent::cdp_automation::network_list(&browser_id, Some(1), true).await;
+    }
+
+    Ok(browser_id)
+}
+
+/// Inspects a desktop tab after reload to classify whether the handed-off login worked, was
+/// refused, or remained unknown without capturing page text or secrets.
+pub async fn inspect_login_handoff_after_reload<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    initial_url: &str,
+    tab_id: Option<String>,
+) -> ferryx_browser_host::browser::login_handoff::ImportedReloadSummary {
+    let engine_tab = crate::browser::agent::page::is_engine_tab(browser_id);
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let status_code = if engine_tab {
+        crate::browser::agent::cdp_automation::network_list(browser_id, Some(32), false)
+            .await
+            .ok()
+            .and_then(|listing| {
+                listing
+                    .entries
+                    .into_iter()
+                    .rev()
+                    .find(|entry| {
+                        entry.resource_type.as_deref() == Some("Document") && entry.status.is_some()
+                    })
+                    .and_then(|entry| entry.status)
+            })
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let status_code: Option<u16> = {
+        let _ = engine_tab;
+        None
+    };
+
+    let inspect_raw = crate::browser::agent::page::eval(
+        app,
+        manager,
+        browser_id,
+        ferryx_browser_host::browser::login_handoff::POST_RELOAD_INSPECT_SCRIPT.to_string(),
+    )
+    .await
+    .ok();
+    let fallback_url = manager
+        .get_state(browser_id)
+        .map(|s| s.url)
+        .unwrap_or_else(|_| initial_url.to_string());
+    let (final_url, has_password_field_after_reload) = inspect_raw
+        .as_deref()
+        .and_then(ferryx_browser_host::browser::login_handoff::parse_post_reload_inspection)
+        .unwrap_or((fallback_url, false));
+
+    ferryx_browser_host::browser::login_handoff::ImportedReloadSummary {
+        browser_id: Some(browser_id.to_string()),
+        tab_id,
+        inspection: ferryx_browser_host::browser::login_handoff::ReloadInspection {
+            initial_url: initial_url.to_string(),
+            final_url,
+            status_code,
+            has_password_field_after_reload,
+        },
+    }
+}
+
 pub async fn cmd_browser_remote_reclaim<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<u64, IpcError> {
@@ -6921,7 +7413,7 @@ pub async fn cmd_browser_remote_reclaim<R: tauri::Runtime>(
             if let Some(broker) =
                 app.try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
             {
-                let _ = broker.desktop_reclaim();
+                let _ = broker.desktop_reclaim_all();
             }
             e
         }
@@ -6931,7 +7423,7 @@ pub async fn cmd_browser_remote_reclaim<R: tauri::Runtime>(
                 if let Some(broker) =
                     app.try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
                 {
-                    broker.desktop_reclaim()
+                    broker.desktop_reclaim_all()
                 } else {
                     1
                 }

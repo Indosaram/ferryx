@@ -142,3 +142,15 @@ Linux has no Chromium engine yet.
   false at the timeout. CLI:
   `--expect-text|--expect-selector|--expect-url <value> [--expect-timeout-ms <ms>]` on any act
   command.
+
+## Remote browser concurrency limits
+
+Remote browser driver leases are scoped per tab rather than one global lease per machine
+(`crates/ferryx-browser/src/browser/remote_driver.rs`, `src-tauri/src/remote/browser_admission.rs`,
+`src-tauri/src/browser/remote_service.rs`):
+
+| Limit | Constant | Value |
+| --- | --- | --- |
+| Concurrent drivers per machine | `MAX_GLOBAL_DRIVERS` | 8 (per-tab driver lease, 1 driver per tab, 15 s idle TTL) |
+| Concurrently captured browsers per machine | `MAX_CAPTURED_BROWSERS` | 4 |
+| Viewers per browser | `MAX_VIEWERS_PER_BROWSER` | 4 |

@@ -18,6 +18,14 @@ pub use ferryx_browser_host::browser::agent::client;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub use ferryx_browser_host::browser::agent::fake_cdp;
+pub mod host;
+pub use ferryx_browser_host::browser::agent::host::{
+    engine_not_in_build_error, headless_unsupported_error, BrowserAgentHost, EventSink, HostFuture,
+    NoEngineBrowserAgentHost, ResolvedTab,
+};
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub use ferryx_browser_host::browser::agent::DaemonBrowserAgentHost;
+pub use host::DesktopBrowserAgentHost;
 pub mod page;
 pub use ferryx_browser_host::browser::agent::pipe;
 pub mod platform;
@@ -38,8 +46,9 @@ pub use policy::{
 pub use protocol::{
     ApprovalId, ApprovalKind, ApprovalResolution, AuthorityError, ControllerDirectory,
     ControllerId, ControllerStanding, Principal, PrincipalKind, SessionEpoch, VaultAction,
-    APP_CHROME_WEBVIEW_LABEL, BROWSER_CLI_REQUEST_INVALID, BROWSER_CONTROLLER_PAIRING_REQUIRED,
-    BROWSER_CONTROLLER_REVOKED, BROWSER_CONTROLLER_SESSION_STALE, BROWSER_FORBIDDEN,
+    APPROVAL_NEEDS_APP, APP_CHROME_WEBVIEW_LABEL, BROWSER_CLI_REQUEST_INVALID,
+    BROWSER_CONTROLLER_PAIRING_REQUIRED, BROWSER_CONTROLLER_REVOKED,
+    BROWSER_CONTROLLER_SESSION_STALE, BROWSER_ENGINE_NOT_IN_BUILD, BROWSER_FORBIDDEN,
     BROWSER_UNKNOWN_CAPABILITY, MAX_PENDING_APPROVALS_PER_CONTROLLER, PAIRING_APPROVAL_TTL,
     PAIRING_COMMAND,
 };

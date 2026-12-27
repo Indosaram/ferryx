@@ -872,7 +872,30 @@ fn edit_beats_concurrent_delete() {
 
         // Between A and B, B's concurrent edit beats A's delete regardless of arrival order.
         if delete_first {
-            apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &batches_a[0]).unwrap();
+            // B already holds the winning live head at equal version 2, so applying A's
+            // concurrent delete leaves B's merged state unchanged (written == 0); sending
+            // B's live record to A then replaces A's tombstone (written == 1).
+            assert_eq!(
+                apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &batches_a[0])
+                    .unwrap()
+                    .written,
+                0
+            );
+            let live_b = build_sync_batches(&home_b, &mut store_b, &dev_b.identity).unwrap();
+            assert_eq!(
+                apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &live_b[0])
+                    .unwrap()
+                    .written,
+                1
+            );
+            // A resealed at version 3; B stores A's identical-state version 3 verbatim.
+            let live_a = build_sync_batches(&home_a, &mut store_a, &dev_a.identity).unwrap();
+            assert_eq!(
+                apply_sync_batch(&home_b, &mut store_b, &dev_b.device_id(), &live_a[0])
+                    .unwrap()
+                    .written,
+                1
+            );
         } else {
             apply_sync_batch(&home_a, &mut store_a, &dev_a.device_id(), &batches_b[0]).unwrap();
         }

@@ -21,7 +21,11 @@ pub mod browser_import;
 #[cfg(feature = "desktop")]
 pub mod browser_library;
 #[cfg(feature = "desktop")]
+pub mod browser_login;
+#[cfg(feature = "desktop")]
 pub mod browser_osr;
+#[cfg(feature = "desktop")]
+pub mod browser_registry;
 #[cfg(feature = "desktop")]
 pub mod browser_sync;
 #[cfg(feature = "desktop")]
@@ -94,6 +98,8 @@ pub mod qa_barrier;
 #[cfg(feature = "desktop")]
 pub mod reference_chat;
 pub mod remote;
+#[cfg(feature = "desktop")]
+pub mod remote_approval;
 #[cfg(feature = "desktop")]
 pub mod remote_auto_trust;
 #[cfg(feature = "desktop")]

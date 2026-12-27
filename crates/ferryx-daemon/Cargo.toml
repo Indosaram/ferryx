@@ -11,7 +11,7 @@ publish = false
 default = []
 # Modules enabled on desktop/workstation hosts (headless CEF backend + Windows Store check).
 # Never pulls in tauri, wgpu, winit, raw-window-handle, or ferryx-native-terminal.
-desktop-host = ["ferryx-browser-host/desktop"]
+desktop-host = ["ferryx-browser-host/desktop", "ferryx-remote-gateway/desktop-host"]
 hub = ["dep:ferryx-hub", "dep:ferryx-hub-runtime", "calendar", "ferryx-agent-accounts/hub"]
 hub-slack = ["hub", "ferryx-hub/hub-slack", "ferryx-hub-runtime?/hub-slack"]
 hub-discord = ["hub", "ferryx-hub/hub-discord", "ferryx-hub-runtime?/hub-discord"]

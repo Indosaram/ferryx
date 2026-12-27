@@ -48,10 +48,11 @@ pub(crate) mod browser {
     pub use ferryx_browser::browser::model::*;
     pub use ferryx_browser_host::browser::{
         adoption, bridge, certificate_overrides, cookies, data_paths, download, engine_install,
-        extensions, find, guest, hard_reload, import, library, load_error, manager, model, picker,
-        popup, remote_bridge_protocol, remote_driver, remote_input, remote_service, security,
-        sign_in_handoff, site_permissions, snapshot_source, state_cookies, sync, system,
-        validate_url, vault, webview_ready, BrowserError, BrowserManager,
+        extensions, find, guest, hard_reload, import, library, load_error, login_handoff, manager,
+        model, picker, popup, profile_lock, remote_bridge_protocol, remote_driver, remote_input,
+        remote_service, security, sign_in_handoff, site_permissions, snapshot_source,
+        state_cookies, sync, system, validate_url, vault, webview_ready, BrowserError,
+        BrowserManager,
     };
 
     pub mod agent {

@@ -1,5 +1,5 @@
 use super::remote_bridge_protocol::MAX_FRAME_PAYLOAD_BYTES;
-use super::remote_driver::*;
+use super::remote_driver::{RemoteDriverBroker, RemoteDriverError};
 use crate::browser::manager::BrowserManager;
 use crate::browser::model::*;
 use crate::browser::security::BrowserError;
@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
-// Binding budgets from §8.1 override:
-pub const MAX_VIEWERS_PER_BROWSER: usize = 2;
-pub const MAX_CONCURRENT_CAPTURED_BROWSERS: usize = 1;
-pub const MAX_GLOBAL_DRIVERS: usize = 1;
+// Canonical concurrency budgets re-exported from `remote_driver`.
+pub use super::remote_driver::{
+    MAX_CAPTURED_BROWSERS, MAX_CONCURRENT_CAPTURED_BROWSERS, MAX_GLOBAL_DRIVERS,
+    MAX_VIEWERS_PER_BROWSER,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteServiceError {
@@ -345,7 +346,7 @@ impl BrowserRemoteService {
     }
 
     /// Subscribes a viewer to a browser's shared screencast producer.
-    /// Enforces budget: max 2 viewers per browser, max 1 concurrently-captured browser.
+    /// Enforces budget: max 4 viewers per browser, max 4 concurrently-captured browsers.
     pub fn subscribe(
         &self,
         browser_id: &str,
@@ -376,20 +377,20 @@ impl BrowserRemoteService {
         let browser_subs = subs_map.entry(browser_id.to_string()).or_default();
         let was_empty = browser_subs.is_empty();
 
-        // Check viewer limit per browser (max 2)
+        // Check viewer limit per browser (max 4)
         if browser_subs.len() >= MAX_VIEWERS_PER_BROWSER {
             return Err(RemoteServiceError::QuotaExceeded(
-                "max 2 viewers per browser reached",
+                "max 4 viewers per browser reached",
             ));
         }
 
-        // Check concurrent captured browser limit (max 1)
+        // Check concurrent captured browser limit (max 4)
         let is_currently_captured = active_map.get(browser_id).copied().unwrap_or(false);
         if !is_currently_captured {
             let active_browser_count = active_map.values().filter(|&&active| active).count();
             if active_browser_count >= MAX_CONCURRENT_CAPTURED_BROWSERS {
                 return Err(RemoteServiceError::QuotaExceeded(
-                    "max 1 concurrently captured browser reached",
+                    "max 4 concurrently captured browsers reached",
                 ));
             }
             // Activate producer for this browser

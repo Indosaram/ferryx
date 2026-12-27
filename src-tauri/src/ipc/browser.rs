@@ -688,8 +688,8 @@ impl DaemonReclaimTransport for ProductionDaemonReclaimTransport {
         Box::pin(async move {
             // 1. Authoritative in-process state if present
             if let Some(state) = self.remote_manager.state() {
-                let lease = state.admission_controller.reclaim_desktop();
-                return Ok(lease.map(|l| l.lease_epoch).unwrap_or(1));
+                let leases = state.admission_controller.reclaim_desktop_all();
+                return Ok(leases.iter().map(|l| l.lease_epoch).max().unwrap_or(1));
             }
 
             // 2. Authoritative daemon-side reclaim: revoke control permissions & clear active selection.

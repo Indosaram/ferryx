@@ -2014,9 +2014,27 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
             tx
         };
         loop {
-            match daemon_client.subscribe_remote_events().await {
-                Ok(events) => {
+            match daemon_client
+                .subscribe_remote_events_as_lock_aware_desktop_with_capabilities(vec![
+                    crate::daemon::protocol::BROWSER_SYNC_CAPABILITY.to_string(),
+                    crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY.to_string(),
+                ])
+                .await
+            {
+                Ok((events, daemon_capabilities)) => {
+                    crate::ipc::browser_sync::set_daemon_browser_sync_active(
+                        !crate::ipc::browser_sync::should_run_app_sync_loop(&daemon_capabilities),
+                    );
                     let _ = app.emit("desktop_local_projects_resync", ());
+                    if daemon_capabilities
+                        .iter()
+                        .any(|cap| cap == crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY)
+                    {
+                        let _ = app.emit(
+                            crate::daemon::protocol::DAEMON_EVENT_BROWSER_REGISTRY_CHANGED,
+                            serde_json::json!({ "revision": 0, "resync": true }),
+                        );
+                    }
                     let opened = std::time::Instant::now();
                     let daemon_confirmed_modern =
                         Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2693,7 +2711,10 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             ipc::native_menu::register_menu_event_forwarder(app.handle());
             crate::browser::download::register_download_event_forwarder(app.handle());
             if !demo_mode {
-                ipc::browser_sync::start_sync_loop(app.handle().clone());
+                ipc::browser_sync::start_sync_loop(
+                    app.handle().clone(),
+                    Arc::clone(&bridge_daemon_client),
+                );
                 start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
                 // P10/P11: schedule the ambiguous-close and pending-create reapers
                 // for the whole app lifetime. Both run their first pass immediately
@@ -3272,9 +3293,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::browser_vault::cmd_browser_vault_fill,
         crate::ipc::browser_vault::cmd_browser_vault_save_pending,
         crate::ipc::browser_vault::cmd_browser_vault_dismiss_pending,
+        crate::ipc::browser_login::cmd_browser_login_send,
         crate::ipc::vault_mcp::cmd_vault_mcp_list,
         crate::ipc::vault_mcp::cmd_vault_mcp_set,
         crate::ipc::vault_owner::cmd_vault_owner_op,
+        crate::ipc::remote_approval::cmd_vault_remote_approvals_list,
+        crate::ipc::remote_approval::cmd_vault_remote_approval_decide,
         cmd_browser_open_external,
         cmd_browser_open_external_scheme,
         cmd_browser_dismiss_new_window_offer,
@@ -3305,6 +3329,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         dag_unwatch_project,
         dag_discover_watch_roots,
         ipc::browser_library::cmd_browser_bookmarks_get,
+        ipc::browser_registry::cmd_browser_registry_get,
+        ipc::browser_registry::cmd_browser_registry_apply,
+        ipc::browser_registry::cmd_browser_registry_local_profile_dirs,
         ipc::browser_sync::cmd_browser_sync_status,
         ipc::browser_sync::cmd_browser_sync_devices,
         ipc::browser_sync::cmd_browser_sync_enable,
@@ -3314,6 +3341,10 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::browser_sync::cmd_browser_sync_recovery_secret,
         ipc::browser_sync::cmd_browser_sync_now,
         ipc::browser_sync::cmd_browser_sync_remove_device,
+        ipc::browser_sync::cmd_browser_sync_remove_machine,
+        ipc::browser_sync::cmd_browser_sync_remove_machine_confirm_text,
+        ipc::browser_sync::cmd_browser_sync_set_vault_account_sync,
+        ipc::browser_sync::cmd_browser_sync_vault_status,
         ipc::browser_sync::cmd_browser_sync_publish_tabs,
         ipc::browser_sync::cmd_browser_sync_publish_settings,
         ipc::browser_sync::cmd_browser_sync_remote_tabs,
@@ -4729,6 +4760,7 @@ fn handle_run_event<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, event: 
         }
     }
     if let tauri::RunEvent::Exit = event {
+        crate::browser::agent::runtime::release_authority_sync();
         if let Some(watchdog) = app_handle.try_state::<crate::watchdog::WatchdogHandle>() {
             watchdog.stop();
         }

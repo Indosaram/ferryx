@@ -606,6 +606,18 @@ pub struct VaultBrokerSlot {
     /// Where pending-approval changes go (the daemon's desktop event channel). Set once per
     /// daemon generation; without it the approval card only sees what it read at mount.
     approvals_sink: std::sync::OnceLock<ApprovalsSink>,
+    /// Remote-attested approval coordinator (plan todo 13), wired once by the daemon.
+    remote_approvals: std::sync::OnceLock<Arc<dyn RemoteApprovalBrokerHook>>,
+}
+
+/// Hook implemented by `RemoteApprovalService` so `VaultBrokerSlot` can mirror pending broker
+/// approvals without depending on `ferryx-remote-gateway`.
+pub trait RemoteApprovalBrokerHook: Send + Sync {
+    fn sync_broker_approvals<'a>(
+        &'a self,
+        broker: &'a Arc<Broker>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+    fn clear_vault_approvals(&self);
 }
 
 /// Receives `(event name, payload)` for every change to the broker's pending approvals.
@@ -634,6 +646,7 @@ impl VaultBrokerSlot {
             approved_fills: Arc::default(),
             approver_requests: std::sync::Mutex::new(ApproverRequests::default()),
             approvals_sink: std::sync::OnceLock::new(),
+            remote_approvals: std::sync::OnceLock::new(),
         }
     }
 
@@ -646,6 +659,14 @@ impl VaultBrokerSlot {
             .and_then(|host| host.broker().cloned())
     }
 
+    /// Non-blocking attempt to clone the live broker handle when the host mutex is uncontended.
+    #[must_use]
+    pub fn try_broker(&self) -> Option<Arc<Broker>> {
+        self.host
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|host| host.broker().cloned()))
+    }
     /// Records a broker that is not serving, with the reason it is not.
     ///
     /// Any live local host is drained first so its writer lock is released rather than dropped:
@@ -694,24 +715,68 @@ impl VaultBrokerSlot {
         let _ = self.approvals_sink.set(sink);
     }
 
+    /// Installs the remote-attested approval service for this daemon generation. Later calls are
+    /// ignored.
+    pub fn set_remote_approvals(&self, service: Arc<dyn RemoteApprovalBrokerHook>) {
+        let _ = self.remote_approvals.set(service);
+    }
+
+    /// Remote-attested approval service installed on this slot, if any.
+    #[must_use]
+    pub fn remote_approvals(&self) -> Option<Arc<dyn RemoteApprovalBrokerHook>> {
+        self.remote_approvals.get().cloned()
+    }
+
+    /// Loads this vault slot's local device identity on a blocking worker using its configured
+    /// identity store (platform keystore in production, injected `MemoryStore` in tests).
+    pub async fn load_identity_async(
+        &self,
+    ) -> Result<keyferryx_core::identity::Identity, VaultBrokerError> {
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(VaultBrokerError::Unavailable)?;
+        blocking(move || {
+            let store = target
+                .identity_store()
+                .map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+            let device =
+                device_id(&target.home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+            keyferryx_core::identity::load_for_broker(store.as_ref(), device)
+                .map_err(|_| VaultBrokerError::KeychainUnavailable)
+        })
+        .await
+    }
+
     /// Pushes the broker's pending approvals to the sink now and on every change, until the
     /// broker is dropped. The task holds the broker weakly so it never keeps a drained
     /// generation's broker (and its writer lock) alive.
     fn relay_approvals(&self, broker: &Arc<Broker>) {
-        let Some(sink) = self.approvals_sink.get().cloned() else {
+        let sink = self.approvals_sink.get().cloned();
+        let remote_approvals = self.remote_approvals.get().cloned();
+        if sink.is_none() && remote_approvals.is_none() {
             return;
-        };
+        }
         let mut changes = broker.subscribe_approvals();
         let broker = Arc::downgrade(broker);
         ferryx_foundation::task::spawn(async move {
             loop {
                 let Some(live) = broker.upgrade() else { break };
-                match live.owner_approvals_list() {
-                    Ok(list) => match serde_json::to_value(list) {
-                        Ok(payload) => sink(VAULT_APPROVALS_EVENT, payload),
-                        Err(error) => tracing::warn!(%error, "Vault approvals did not serialize"),
-                    },
-                    Err(error) => tracing::warn!(?error, "Vault approvals could not be listed"),
+                if let Some(remote) = remote_approvals.as_ref() {
+                    remote.sync_broker_approvals(&live).await;
+                }
+                if let Some(sink) = sink.as_ref() {
+                    match live.owner_approvals_list() {
+                        Ok(list) => match serde_json::to_value(list) {
+                            Ok(payload) => sink(VAULT_APPROVALS_EVENT, payload),
+                            Err(error) => {
+                                tracing::warn!(%error, "Vault approvals did not serialize")
+                            }
+                        },
+                        Err(error) => tracing::warn!(?error, "Vault approvals could not be listed"),
+                    }
                 }
                 drop(live);
                 if changes.changed().await.is_err() {
@@ -719,7 +784,12 @@ impl VaultBrokerSlot {
                 }
             }
             // The broker is gone (drain or handover): nothing it listed can be decided any more.
-            sink(VAULT_APPROVALS_EVENT, serde_json::Value::Array(Vec::new()));
+            if let Some(remote) = remote_approvals.as_ref() {
+                remote.clear_vault_approvals();
+            }
+            if let Some(sink) = sink.as_ref() {
+                sink(VAULT_APPROVALS_EVENT, serde_json::Value::Array(Vec::new()));
+            }
         });
     }
 
@@ -746,6 +816,27 @@ impl VaultBrokerSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
+    }
+
+    /// Vault home directory of the live/last broker target, without blocking on an async lock.
+    #[must_use]
+    pub fn home(&self) -> Option<PathBuf> {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|target| target.home.clone())
+    }
+
+    /// Presence boundary owned by the live/last broker target (falls back to `broker_presence()`).
+    #[must_use]
+    pub fn presence(&self) -> Arc<dyn Presence> {
+        self.target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|target| Arc::clone(&target.presence))
+            .unwrap_or_else(super::broker_presence)
     }
 
     /// Starts the broker in `home` and publishes its state. A failed start is recorded, not
@@ -1194,6 +1285,63 @@ impl VaultBrokerSlot {
             super::auto_sync::local_change();
         }
         result
+    }
+
+    /// Exports this vault's portable owner policy as one signed, age-sealed record.
+    ///
+    /// Internal sync surface used by direct paired-host exchange (`GET /api/v1/vault/policy`);
+    /// never exposes local-only rules, internal cloud rules, leases, or audit logs.
+    pub async fn export_sealed_policy(
+        &self,
+    ) -> Result<
+        Option<super::account_mailbox_state::SealedVaultPolicyRecord>,
+        super::policy_sync::PolicySyncError,
+    > {
+        let broker = self
+            .broker()
+            .await
+            .ok_or(super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+        ferryx_foundation::task::spawn_blocking(move || {
+            let home = broker.home();
+            let identity = super::owner_ipc::load_identity(home)
+                .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+            let _lock = super::store_lock::acquire(home)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            let store = super::device_sync::open_authorized_store(home, &identity)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            super::policy_sync::export_sealed_policy(home, &store, &identity)
+        })
+        .await
+        .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?
+    }
+
+    /// Verifies, merges, and applies a peer-signed sealed policy record through
+    /// [`Broker::apply_synced_policy`].
+    ///
+    /// Deliberately NOT reachable through `VaultOwnerV1` / `dispatch_owner` or agent sockets:
+    /// only the authenticated paired-host `Control` route and `auto_sync` invoke this.
+    pub async fn apply_sealed_policy(
+        &self,
+        sealed: super::account_mailbox_state::SealedVaultPolicyRecord,
+    ) -> Result<super::policy_sync::PolicySyncOutcome, super::policy_sync::PolicySyncError> {
+        let broker = self
+            .broker()
+            .await
+            .ok_or(super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+        ferryx_foundation::task::spawn_blocking(move || {
+            let home = broker.home();
+            let identity = super::owner_ipc::load_identity(home)
+                .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?;
+            let _lock = super::store_lock::acquire(home)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            let store = super::device_sync::open_authorized_store(home, &identity)
+                .map_err(|e| super::policy_sync::PolicySyncError::Storage(e.to_string()))?;
+            super::policy_sync::apply_sealed_policy_with_broker(
+                home, &store, &identity, &broker, &sealed,
+            )
+        })
+        .await
+        .map_err(|_| super::policy_sync::PolicySyncError::BrokerUnavailable)?
     }
 
     /// Runs one presence-gated owner operation with access to the daemon's paired-host service.

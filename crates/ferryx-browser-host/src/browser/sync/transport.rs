@@ -2,18 +2,24 @@
 //! seals the sync key to other devices ([`KeyBroker`]), and the OS keystore slot that keeps
 //! this device's copy of the key ([`KeySlot`]).
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::browser::vault::keystore::{self, KeyStore};
-use crate::browser::vault::owner_client::OwnerTransport;
+use crate::browser::vault::owner_client::{wire_error, OwnerTransport};
+use crate::browser::vault::store::VaultError;
 use ferryx_remote_core::browser_sync::{
-    PutSyncDevice, PutSyncKey, SyncChange, SyncChanges, SyncMeta, SyncWriteBatch, SyncWriteResult,
-    SYNC_KEY_HEADER,
+    PutSyncDevice, PutSyncKey, SyncChange, SyncChanges, SyncDeleteCollectionResult, SyncMeta,
+    SyncWriteBatch, SyncWriteResult, SYNC_KEY_HEADER,
 };
 use ferryx_vault::browser_sync_keys::SealedSyncKey;
 
@@ -21,13 +27,53 @@ use super::crypto::SyncKey;
 use super::SyncError;
 
 /// The account service's sync routes.
-pub trait SyncServer: Send + Sync {
+pub trait SyncServer: Send + Sync + 'static {
     fn meta(&self) -> Result<SyncMeta, SyncError>;
     fn put_key(&self, expected_key_id: Option<&str>, key_id: &str) -> Result<SyncMeta, SyncError>;
     fn put_device(&self, device_id: &str, name: &str) -> Result<(), SyncError>;
     fn delete_device(&self, device_id: &str) -> Result<(), SyncError>;
     fn delete_all(&self) -> Result<(), SyncError>;
+    /// Deletes every record in one collection (`DELETE /api/account/v1/sync/collections/{name}`).
+    fn delete_collection(
+        &self,
+        _key_id: &str,
+        _collection: &str,
+    ) -> Result<SyncDeleteCollectionResult, SyncError> {
+        Err(SyncError::Server {
+            status: 501,
+            code: "SYNC_UNSUPPORTED".into(),
+            message: "collection delete is not supported by this server".into(),
+        })
+    }
     fn changes(&self, since: i64, limit: usize) -> Result<SyncChanges, SyncError>;
+    /// Like [`Self::changes`], optionally long-polling on the server for up to `wait_ms` ms.
+    fn changes_wait(
+        &self,
+        since: i64,
+        limit: usize,
+        _wait_ms: Option<u64>,
+    ) -> Result<SyncChanges, SyncError> {
+        self.changes(since, limit)
+    }
+    /// Cancellable async long-poll for changes beyond `since` (up to `wait_ms` ms).
+    ///
+    /// Dropping the returned future cancels an in-flight HTTP long-poll immediately so local edits
+    /// (300 ms debounce), pause (old app attach), or daemon handover never wait for the park to
+    /// time out.
+    fn changes_wait_async(
+        self: Arc<Self>,
+        since: i64,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<SyncChanges, SyncError>> + Send>> {
+        Box::pin(async move {
+            ferryx_foundation::task::spawn_blocking(move || {
+                self.changes_wait(since, limit, Some(wait_ms))
+            })
+            .await
+            .map_err(SyncError::local)?
+        })
+    }
     fn record(&self, collection: &str, id: &str) -> Result<Option<SyncChange>, SyncError>;
     /// Writes a batch; a stale `expectedVersion` answers [`SyncError::Conflict`] with the
     /// server's current versions.
@@ -73,21 +119,36 @@ impl HttpSyncServer {
     /// # Errors
     /// [`SyncError::Network`] when the HTTP client cannot be built.
     pub fn new(origin: &str, bearer: &str) -> Result<Self, SyncError> {
+        static SHARED_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+            std::sync::OnceLock::new();
+        static LOOPBACK_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+            std::sync::OnceLock::new();
+
         let origin = origin.trim_end_matches('/');
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none());
         // A self-hosted account service on this machine must not be routed through a proxy.
-        if reqwest::Url::parse(origin)
+        let is_loopback = reqwest::Url::parse(origin)
             .ok()
             .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-            .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]")
-        {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|error| SyncError::Network(error.to_string()))?;
+            .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+        let client_slot = if is_loopback {
+            &LOOPBACK_CLIENT
+        } else {
+            &SHARED_CLIENT
+        };
+        let client = client_slot
+            .get_or_init(|| {
+                let mut builder = reqwest::Client::builder()
+                    // Exceeds the 25 s server long-poll park (`MAX_LONG_POLL_MS`) with comfortable headroom.
+                    .timeout(Duration::from_secs(40))
+                    .redirect(reqwest::redirect::Policy::none());
+                if is_loopback {
+                    builder = builder.no_proxy();
+                }
+                builder.build().map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .cloned()
+            .map_err(|error| SyncError::Network(error.clone()))?;
         Ok(Self {
             origin: origin.to_string(),
             bearer: bearer.to_string(),
@@ -119,7 +180,7 @@ impl HttpSyncServer {
         }
     }
 
-    fn call<T: DeserializeOwned + Send>(
+    async fn call_async<T: DeserializeOwned + Send>(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -127,42 +188,50 @@ impl HttpSyncServer {
         body: Option<Value>,
     ) -> Result<Option<T>, (u16, Value, SyncError)> {
         let url = format!("{}{path}", self.origin);
-        self.run(async {
-            let mut request = self.client.request(method, url).bearer_auth(&self.bearer);
-            if let Some(key_id) = key_id {
-                request = request.header(SYNC_KEY_HEADER, key_id);
+        let mut request = self.client.request(method, url).bearer_auth(&self.bearer);
+        if let Some(key_id) = key_id {
+            request = request.header(SYNC_KEY_HEADER, key_id);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| (0, Value::Null, SyncError::Network(error.to_string())))?;
+        let status = response.status().as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| (status, Value::Null, SyncError::Network(error.to_string())))?;
+        if (200..300).contains(&status) {
+            if status == 204 || text.trim().is_empty() {
+                return Ok(None);
             }
-            if let Some(body) = body {
-                request = request.json(&body);
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| (0, Value::Null, SyncError::Network(error.to_string())))?;
-            let status = response.status().as_u16();
-            let text = response
-                .text()
-                .await
-                .map_err(|error| (status, Value::Null, SyncError::Network(error.to_string())))?;
-            if (200..300).contains(&status) {
-                if status == 204 || text.trim().is_empty() {
-                    return Ok(None);
-                }
-                return serde_json::from_str(&text).map(Some).map_err(|error| {
-                    (
+            return serde_json::from_str(&text).map(Some).map_err(|error| {
+                (
+                    status,
+                    Value::Null,
+                    SyncError::Server {
                         status,
-                        Value::Null,
-                        SyncError::Server {
-                            status,
-                            code: "SYNC_BAD_RESPONSE".into(),
-                            message: error.to_string(),
-                        },
-                    )
-                });
-            }
-            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            Err((status, body.clone(), server_error(status, &body)))
-        })
+                        code: "SYNC_BAD_RESPONSE".into(),
+                        message: error.to_string(),
+                    },
+                )
+            });
+        }
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Err((status, body.clone(), server_error(status, &body)))
+    }
+
+    fn call<T: DeserializeOwned + Send>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        key_id: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Option<T>, (u16, Value, SyncError)> {
+        self.run(self.call_async(method, path, key_id, body))
     }
 
     fn expect<T: DeserializeOwned + Send>(
@@ -271,12 +340,71 @@ impl SyncServer for HttpSyncServer {
             .map_err(|(_, _, error)| error)
     }
 
-    fn changes(&self, since: i64, limit: usize) -> Result<SyncChanges, SyncError> {
-        self.expect(
-            reqwest::Method::GET,
-            &format!("/api/account/v1/sync/changes?since={since}&limit={limit}"),
+    fn delete_collection(
+        &self,
+        key_id: &str,
+        collection: &str,
+    ) -> Result<SyncDeleteCollectionResult, SyncError> {
+        match self.call(
+            reqwest::Method::DELETE,
+            &format!("/api/account/v1/sync/collections/{collection}"),
+            Some(key_id),
             None,
-        )
+        ) {
+            Ok(Some(result)) => Ok(result),
+            Ok(None) => Err(SyncError::Server {
+                status: 204,
+                code: "SYNC_BAD_RESPONSE".into(),
+                message: "empty response".into(),
+            }),
+            Err((_, _, error)) => Err(error),
+        }
+    }
+
+    fn changes(&self, since: i64, limit: usize) -> Result<SyncChanges, SyncError> {
+        self.changes_wait(since, limit, None)
+    }
+
+    fn changes_wait(
+        &self,
+        since: i64,
+        limit: usize,
+        wait_ms: Option<u64>,
+    ) -> Result<SyncChanges, SyncError> {
+        let path = match wait_ms.filter(|ms| *ms > 0) {
+            Some(ms) => {
+                format!("/api/account/v1/sync/changes?since={since}&limit={limit}&waitMs={ms}")
+            }
+            None => format!("/api/account/v1/sync/changes?since={since}&limit={limit}"),
+        };
+        self.expect(reqwest::Method::GET, &path, None)
+    }
+
+    fn changes_wait_async(
+        self: Arc<Self>,
+        since: i64,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<SyncChanges, SyncError>> + Send>> {
+        Box::pin(async move {
+            let path = if wait_ms > 0 {
+                format!("/api/account/v1/sync/changes?since={since}&limit={limit}&waitMs={wait_ms}")
+            } else {
+                format!("/api/account/v1/sync/changes?since={since}&limit={limit}")
+            };
+            match self
+                .call_async(reqwest::Method::GET, &path, None, None)
+                .await
+            {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => Err(SyncError::Server {
+                    status: 204,
+                    code: "SYNC_BAD_RESPONSE".into(),
+                    message: "empty response".into(),
+                }),
+                Err((_, _, error)) => Err(error),
+            }
+        })
     }
 
     fn record(&self, collection: &str, id: &str) -> Result<Option<SyncChange>, SyncError> {
@@ -384,34 +512,116 @@ impl<T: OwnerTransport> KeyBroker for VaultKeyBroker<T> {
     }
 }
 
+/// Direct in-process [`OwnerTransport`] backed by the daemon's own [`ferryx_vault::VaultBrokerSlot`],
+/// avoiding UDS loopback calls from inside the daemon process.
+pub struct InProcessVaultOwner {
+    vault: Arc<ferryx_vault::VaultBrokerSlot>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl InProcessVaultOwner {
+    #[must_use]
+    pub fn new(vault: Arc<ferryx_vault::VaultBrokerSlot>, runtime: tokio::runtime::Handle) -> Self {
+        Self { vault, runtime }
+    }
+}
+
+impl OwnerTransport for InProcessVaultOwner {
+    fn call(&self, method: &str, params: Value) -> Result<Value, VaultError> {
+        let vault = Arc::clone(&self.vault);
+        let op = json!({ "method": method, "params": params });
+        let id = uuid::Uuid::new_v4().to_string();
+        match self.runtime.block_on(vault.owner(id, op)) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let (message, code, _) = error.to_daemon_error();
+                Err(wire_error(
+                    code.as_deref().unwrap_or("BROKER_ERROR"),
+                    message,
+                ))
+            }
+        }
+    }
+}
+
 /// The OS keystore slot (Keychain, DPAPI, Secret Service) for the sync key, one per account.
+///
+/// When `FERRYX_DATA_DIR` is explicitly overridden (isolated dev/QA daemons), the slot is scoped
+/// by a stable hash of `sync_dir` so separate isolated data directories never collide with each
+/// other or with the user's production OS keystore entry. Production runs without
+/// `FERRYX_DATA_DIR` keep the canonical `"browser-sync-{account_id}"` slot unchanged.
 pub struct OsKeySlot {
     store: Box<dyn KeyStore>,
+    scope_suffix: Option<String>,
 }
 
 impl OsKeySlot {
     #[must_use]
     pub fn new(sync_dir: &Path) -> Self {
+        let scope_suffix = std::env::var_os("FERRYX_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|_| sync_dir_scope_suffix(sync_dir));
         Self {
             store: keystore::platform(sync_dir),
+            scope_suffix,
         }
     }
 
     #[must_use]
     pub fn with_store(store: Box<dyn KeyStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            scope_suffix: None,
+        }
     }
 
-    fn slot(account_id: &str) -> String {
-        format!("browser-sync-{account_id}")
+    fn slot(&self, account_id: &str) -> String {
+        format_slot_name(account_id, self.scope_suffix.as_deref())
     }
+}
+
+fn format_slot_name(account_id: &str, scope_suffix: Option<&str>) -> String {
+    match scope_suffix {
+        Some(suffix) => format!("browser-sync-{account_id}-{suffix}"),
+        None => format!("browser-sync-{account_id}"),
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        current = parent;
+    }
+    path.to_path_buf()
+}
+
+fn sync_dir_scope_suffix(sync_dir: &Path) -> String {
+    let canonical = canonicalize_best_effort(sync_dir);
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    digest[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl KeySlot for OsKeySlot {
     fn load(&self, account_id: &str) -> Result<Option<SyncKey>, SyncError> {
         let bytes = self
             .store
-            .load(&Self::slot(account_id))
+            .load(&self.slot(account_id))
             .map_err(|error| SyncError::Local(error.to_string()))?;
         bytes
             .map(|bytes| {
@@ -423,13 +633,42 @@ impl KeySlot for OsKeySlot {
 
     fn store(&self, account_id: &str, key: &SyncKey) -> Result<(), SyncError> {
         self.store
-            .store(&Self::slot(account_id), key.bytes())
+            .store(&self.slot(account_id), key.bytes())
             .map_err(|error| SyncError::Local(error.to_string()))
     }
 
     fn delete(&self, account_id: &str) -> Result<(), SyncError> {
         self.store
-            .delete(&Self::slot(account_id))
+            .delete(&self.slot(account_id))
             .map_err(|error| SyncError::Local(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_without_scope_keeps_canonical_account_name() {
+        assert_eq!(format_slot_name("acct-42", None), "browser-sync-acct-42");
+    }
+
+    #[test]
+    fn scoped_slot_isolates_distinct_sync_dirs_and_is_stable_across_dir_creation() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir_a = root.path().join("machine-a").join("browser").join("sync");
+        let dir_b = root.path().join("machine-b").join("browser").join("sync");
+
+        let before_create = sync_dir_scope_suffix(&dir_a);
+        std::fs::create_dir_all(&dir_a).expect("create dir_a");
+        let after_create = sync_dir_scope_suffix(&dir_a);
+        assert_eq!(before_create, after_create);
+
+        let suffix_b = sync_dir_scope_suffix(&dir_b);
+        assert_ne!(before_create, suffix_b);
+        assert_ne!(
+            format_slot_name("acct-1", Some(&before_create)),
+            format_slot_name("acct-1", Some(&suffix_b))
+        );
     }
 }

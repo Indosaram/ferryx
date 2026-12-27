@@ -10,7 +10,8 @@ use crate::browser::sync::SyncReport;
 use crate::ipc::error::IpcError;
 
 pub use ferryx_browser_desktop::ipc_browser_sync::{
-    poke, start_sync_loop, SyncStatusView, BROWSER_SYNC_CHANGED_EVENT,
+    daemon_browser_sync_active, poke, set_daemon_browser_sync_active, should_run_app_sync_loop,
+    start_sync_loop, SyncStatusView, BROWSER_SYNC_CHANGED_EVENT,
 };
 
 #[tauri::command]
@@ -88,6 +89,38 @@ pub async fn cmd_browser_sync_remove_device<R: tauri::Runtime>(
 ) -> Result<(), IpcError> {
     crate::browser::desktop_hooks::ensure_installed();
     ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_remove_device(app, device_id).await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_sync_remove_machine<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    device_id: String,
+) -> Result<ferryx_vault::account_mailbox_state::UnifiedRemovalOutcome, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_remove_machine(app, device_id).await
+}
+
+#[tauri::command]
+pub fn cmd_browser_sync_remove_machine_confirm_text() -> String {
+    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_remove_machine_confirm_text()
+}
+
+#[tauri::command]
+pub async fn cmd_browser_sync_set_vault_account_sync<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    enabled: bool,
+) -> Result<serde_json::Value, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_set_vault_account_sync(app, enabled)
+        .await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_sync_vault_status<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<ferryx_vault::account_mailbox_state::VaultSyncStatusReport, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser_sync::cmd_browser_sync_vault_status(app).await
 }
 
 #[tauri::command]

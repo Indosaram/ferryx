@@ -9,6 +9,11 @@ pub const ROTATED_TOKEN_HEADER: &str = "x-ferryx-rotated-token";
 pub const MAX_DAG_FRAME_BYTES: usize = 512 * 1024;
 
 pub const MAIL_EVENTS_SOCKET_TARGET: &str = "/api/v1/mail/events";
+pub const BROWSER_AGENT_SOCKET_TARGET: &str = "/api/v1/browser/agent";
+/// Event emitted over `/api/v1/events` when a remote approval is offered.
+pub const REMOTE_APPROVAL_OFFERED_EVENT: &str = "remoteApprovalOffered";
+/// Event emitted over `/api/v1/events` when a remote approval is decided, expired, or cancelled.
+pub const REMOTE_APPROVAL_RESOLVED_EVENT: &str = "remoteApprovalResolved";
 pub const SOCKET_FORWARD_TARGET: &str = "/api/v1/cloud/socket";
 pub const EXEC_SOCKET_TARGET: &str = "/api/v1/exec/stream";
 pub const TCP_FORWARD_TARGET: &str = "/api/v1/tunnel/tcp";
@@ -24,6 +29,7 @@ pub fn valid_socket_target(target: &str) -> bool {
                     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':')
                 })
         })
+        || target == BROWSER_AGENT_SOCKET_TARGET
         || target.strip_prefix("/api/v1/browser/").is_some_and(|id| {
             !id.is_empty()
                 && id.bytes().all(|b| {

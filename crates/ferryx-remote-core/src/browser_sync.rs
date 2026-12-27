@@ -1,8 +1,25 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 /// Collections a client may write. `keys` holds per-device sealed copies of the sync key
 /// (encrypted to that device's vault identity, never to the sync key itself).
-pub const SYNC_COLLECTIONS: &[&str] = &["bookmarks", "history", "tabs", "settings", "keys"];
+pub const SYNC_COLLECTIONS: &[&str] = &[
+    "bookmarks",
+    "history",
+    "tabs",
+    "settings",
+    "keys",
+    "profiles",
+    "spaces",
+    "folders",
+    "sharedTabs",
+    "vault",
+];
+/// Collection storing end-to-end encrypted vault items under an independent quota.
+pub const VAULT_COLLECTION: &str = "vault";
+/// Server capabilities reported in [`SyncMeta::features`] so clients detect older servers.
+pub const SYNC_FEATURES: &[&str] = &["longPoll", "sharedTabs", "vault"];
 /// Header naming the key id the writer encrypted with.
 pub const SYNC_KEY_HEADER: &str = "x-ferryx-sync-key-id";
 /// Largest single ciphertext.
@@ -13,8 +30,16 @@ pub const MAX_BATCH_RECORDS: usize = 200;
 pub const MAX_SYNC_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Most changes one feed page returns.
 pub const MAX_FEED_PAGE: usize = 500;
+/// Longest `waitMs` accepted on `GET /api/account/v1/sync/changes` (below 30 s proxy idle limits).
+pub const MAX_LONG_POLL_MS: u64 = 25_000;
+/// How often a parked `GET /changes` re-reads a read-only standby replica.
+pub const STANDBY_RECHECK: Duration = Duration::from_secs(5);
+/// Maximum concurrent parked long-poll requests per account (`429` beyond).
+pub const MAX_SYNC_PARKED_WAITERS_PER_USER: usize = 40;
 /// Default per-account storage quota; override with `FERRYX_SYNC_QUOTA_BYTES`.
 pub const DEFAULT_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+/// Default per-account `vault` collection storage quota; override with `FERRYX_VAULT_SYNC_QUOTA_BYTES`.
+pub const DEFAULT_VAULT_QUOTA_BYTES: u64 = 32 * 1024 * 1024;
 /// Default per-account record quota; override with `FERRYX_SYNC_QUOTA_RECORDS`.
 pub const DEFAULT_QUOTA_RECORDS: u64 = 100_000;
 /// Most syncing devices per account.
@@ -41,6 +66,8 @@ pub struct SyncMeta {
     pub quota_bytes: u64,
     pub quota_records: u64,
     pub devices: Vec<SyncDeviceView>,
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,11 +136,21 @@ pub struct SyncChanges {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChangesQuery {
     #[serde(default)]
     pub since: i64,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeleteCollectionResult {
+    pub deleted: u64,
+    pub cursor: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

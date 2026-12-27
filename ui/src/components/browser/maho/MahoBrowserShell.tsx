@@ -29,6 +29,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -38,7 +39,25 @@ import { listen } from "@tauri-apps/api/event";
 
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { openBrowserExtensionPage, openSettingsSection } from "../../../lib/browserExtensions";
+import { getBrowserScroll } from "../../../lib/browserHistory";
+import {
+  formatLoginHandoffHeadline,
+  listSendLoginTargets,
+  sendBrowserLoginToMachine,
+  type LoginHandoffNoticeState,
+} from "../../../lib/browserLoginHandoff";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
+import { fillVaultItem, vaultMatchesForBrowser } from "../../../lib/browserVault";
+import { indexRemoteLiveTabs, listLiveTabsAcrossPairedHosts } from "../../../lib/pairedBrowserTabs";
+import {
+  buildLiveViewOffer,
+  findRemoteLiveTabForTab,
+  isForeignLocalhostTab,
+  PageStateThrottle,
+  type LiveViewOffer,
+  type LocalWorkspaceKeysLookup,
+  type RemoteLiveTabInfo,
+} from "../../../lib/syncedTabBehavior";
 import { printBrowser, stepBrowserZoom } from "../../../lib/browserSystem";
 import {
   BROWSER_SHORTCUT_EVENT,
@@ -84,6 +103,8 @@ import {
   type BrowserStore,
 } from "../../../state/browserStore";
 import { useGlobalBrowserStoreSync } from "../../../state/browserSessionHydration";
+import { remoteHostStore, selectHostList } from "../../../state/remoteHostStore";
+import { RemoteBrowserPane } from "../../RemoteBrowserPane";
 import { toast } from "../../ui/sonner";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
 import {
@@ -93,6 +114,8 @@ import {
   type BrowserAgentActivity,
 } from "./MahoAgentControl";
 import { MahoBrowserSidebar } from "./MahoBrowserSidebar";
+import type { SendLoginToMachineTarget, SyncedTabActions } from "./mahoTabContextMenu";
+import { LoginHandoffResultNotice } from "../LoginHandoffResultNotice";
 import { MahoCommandBar, type MahoCommandBarMode, type MahoCommandBarTarget } from "./MahoCommandBar";
 import { MahoLibraryMode } from "./MahoLibraryMode";
 import { MahoMiniPane } from "./MahoMiniPane";
@@ -262,6 +285,12 @@ export function useMahoBrowserRuntime(enabled: boolean, store: BrowserStore = br
 
   useEffect(() => {
     if (!enabled) return;
+    const pageStateThrottle = new PageStateThrottle({
+      autoSchedule: true,
+      onEmit: (op) => {
+        store.updateTabPageState(op.tabId, op.pageState ?? null);
+      },
+    });
     const stopNavListener = onBrowserStateChanged((event) => {
       if (event.loading !== false) return;
       const current = store.getState();
@@ -272,11 +301,30 @@ export function useMahoBrowserRuntime(enabled: boolean, store: BrowserStore = br
         ? PRIVATE_BROWSER_PROFILE.id
         : tab.profileId;
       browserTabNavigation.record(event.browserId, event.url, event.title, profileId);
+      if (
+        current.registryMode === "registry"
+        && !tab.private
+        && !isPrivateBrowserProfileId(tab.profileId)
+        && event.url
+      ) {
+        const scroll = getBrowserScroll(event.browserId, event.url);
+        const rawZoom = (event as { zoomFactor?: unknown }).zoomFactor;
+        const zoom = typeof rawZoom === "number" && Number.isFinite(rawZoom)
+          ? rawZoom
+          : (tab.pageState?.forUrl === event.url ? tab.pageState.zoom : 1);
+        pageStateThrottle.record(tab.browserId, {
+          scrollX: scroll?.x ?? (tab.pageState?.forUrl === event.url ? tab.pageState.scrollX : 0),
+          scrollY: scroll?.y ?? (tab.pageState?.forUrl === event.url ? tab.pageState.scrollY : 0),
+          zoom,
+          forUrl: event.url,
+        });
+      }
     });
     const stopOpener = registerMiniBrowserLinkOpener(async (url) => {
       await openMiniBrowserTab(url, store).catch(() => undefined);
     });
     return () => {
+      pageStateThrottle.dispose();
       stopOpener();
       void stopNavListener.then((stop) => stop(), () => undefined);
     };
@@ -300,6 +348,10 @@ export type MahoBrowserShellOptions = {
   onOpenBesideTerminal?: (browserId: string) => void;
   /** A tab closed here ended its session; the host drops any pane that still shows it. */
   onSessionClosed?: (browserId: string) => void;
+  /** Local workspace keys on this machine (gates worktree tag visibility on synced tabs). */
+  localWorkspaceKeys?: LocalWorkspaceKeysLookup;
+  /** Extension hook for synced-tab context-menu actions (Todo 15 send-login drop-in). */
+  syncedTabActions?: SyncedTabActions;
   store?: BrowserStore;
 };
 
@@ -326,11 +378,71 @@ export function useMahoBrowserShell({
   onToggleSidebar,
   onOpenBesideTerminal,
   onSessionClosed,
+  localWorkspaceKeys,
+  syncedTabActions,
   store = browserStore,
 }: MahoBrowserShellOptions): MahoBrowserShellElements {
   const onSessionClosedRef = useRef(onSessionClosed);
   onSessionClosedRef.current = onSessionClosed;
   const state = useBrowserStore((snapshot) => snapshot, store);
+  const remoteHostState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const pairedHosts = useMemo(() => selectHostList(remoteHostState), [remoteHostState]);
+  const onlineMachineHostsKey = useMemo(
+    () => pairedHosts
+      .filter((host) => host.online && host.authStatus === "paired" && host.grantScope === "machine")
+      .map((host) => `${host.hostId}:${host.generation ?? ""}`)
+      .join("|"),
+    [pairedHosts],
+  );
+  const [remoteLiveTabsByTabId, setRemoteLiveTabsByTabId] = useState<
+    ReadonlyMap<string, readonly RemoteLiveTabInfo[]>
+  >(() => new Map());
+  const [liveViewByTabId, setLiveViewByTabId] = useState<Readonly<Record<string, LiveViewOffer>>>({});
+  const [sendLoginTargets, setSendLoginTargets] = useState<readonly SendLoginToMachineTarget[]>([]);
+  const [loginHandoffNotice, setLoginHandoffNotice] = useState<LoginHandoffNoticeState | null>(null);
+
+  const refreshRemoteLiveTabs = useCallback(() => {
+    const hosts = selectHostList(remoteHostStore.getState());
+    if (hosts.every((host) => !host.online || host.authStatus !== "paired" || host.grantScope !== "machine")) {
+      setRemoteLiveTabsByTabId((prev) => (prev.size === 0 ? prev : new Map()));
+      setSendLoginTargets((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    void listLiveTabsAcrossPairedHosts(hosts)
+      .then((entries) => {
+        setRemoteLiveTabsByTabId(indexRemoteLiveTabs(entries));
+      })
+      .catch(() => undefined);
+    void listSendLoginTargets(hosts)
+      .then((targets) => {
+        setSendLoginTargets(targets);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    refreshRemoteLiveTabs();
+  }, [active, onlineMachineHostsKey, refreshRemoteLiveTabs]);
+
+  // Drop explicit live-view overrides whose tab closed or whose remote host went offline.
+  useEffect(() => {
+    setLiveViewByTabId((prev) => {
+      const entries = Object.entries(prev);
+      if (entries.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, LiveViewOffer> = {};
+      for (const [browserId, offer] of entries) {
+        const host = remoteHostState.hosts[offer.hostId];
+        if (!state.tabs[browserId] || (host && !host.online)) {
+          changed = true;
+          continue;
+        }
+        next[browserId] = offer;
+      }
+      return changed ? next : prev;
+    });
+  }, [remoteHostState.hosts, state.tabs]);
   const focusedBrowserId = selectFocusedBrowserId(state);
   const focusedTab = focusedBrowserId ? state.tabs[focusedBrowserId] ?? null : null;
   const splitSecondaryId = selectSplitSecondaryId(state);
@@ -609,6 +721,10 @@ export function useMahoBrowserShell({
       const current = store.getState();
       const tab = current.tabs[browserId];
       if (!tab) return;
+      if (isForeignLocalhostTab(tab, current.localMachineId)) {
+        landOnMahoTab(store, browserId);
+        return;
+      }
       if (tab.suspended) {
         void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
         return;
@@ -616,6 +732,151 @@ export function useMahoBrowserShell({
       landOnMahoTab(store, browserId);
     },
     [store],
+  );
+
+  const handleViewLiveOnMachine = useCallback(
+    (browserId: string, offer: LiveViewOffer) => {
+      setLiveViewByTabId((prev) => ({ ...prev, [browserId]: offer }));
+      landOnMahoTab(store, browserId);
+    },
+    [store],
+  );
+
+  const handleSendLoginToMachine = useCallback(
+    (browserId: string, target: SendLoginToMachineTarget) => {
+      const tab = store.getState().tabs[browserId];
+      if (!tab) return;
+      if (tab.private || isPrivateBrowserProfileId(tab.profileId)) {
+        toast.error("Private browsing profiles cannot send logins to another machine");
+        return;
+      }
+      const liveBrowserId = tab.liveBrowserId ?? browserId;
+      const targetHost = target.hostId ?? target.machineId;
+      void sendBrowserLoginToMachine(liveBrowserId, targetHost).then(
+        (result) => {
+          setLoginHandoffNotice({ browserId, target, result });
+          const headline = formatLoginHandoffHeadline(target.machineName, result.outcome);
+          if (result.outcome === "works") {
+            toast.success(headline);
+          } else if (result.outcome === "refused") {
+            toast.error(headline);
+          } else {
+            toast.info(headline);
+          }
+          if (result.outcome !== "refused") {
+            refreshRemoteLiveTabs();
+          }
+        },
+        (error: unknown) => {
+          reportMahoActionFailure(`Send login to ${target.machineName}`)(error);
+        },
+      );
+    },
+    [refreshRemoteLiveTabs, store],
+  );
+
+  const handleLoginHandoffViewLive = useCallback(() => {
+    if (!loginHandoffNotice) return;
+    const { browserId, target, result } = loginHandoffNotice;
+    const tab = store.getState().tabs[browserId];
+    const matchedRemote = tab
+      ? findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, store.getState().localMachineId)
+      : null;
+    const offer: LiveViewOffer = matchedRemote && matchedRemote.machineId === target.machineId
+      ? buildLiveViewOffer(matchedRemote)!
+      : {
+          hostId: target.hostId ?? target.machineId,
+          machineId: target.machineId,
+          machineName: target.machineName,
+          remoteBrowserId: result.browserId ?? result.tabId ?? browserId,
+          owner: "desktop",
+          label: `View live on ${target.machineName}`,
+        };
+    setLoginHandoffNotice(null);
+    handleViewLiveOnMachine(browserId, offer);
+  }, [handleViewLiveOnMachine, loginHandoffNotice, remoteLiveTabsByTabId, store]);
+
+  const handleLoginHandoffSignInWithVault = useCallback(() => {
+    if (!loginHandoffNotice) return;
+    const { browserId } = loginHandoffNotice;
+    const tab = store.getState().tabs[browserId];
+    const liveBrowserId = tab?.liveBrowserId ?? browserId;
+    void vaultMatchesForBrowser(liveBrowserId)
+      .then((matches) => {
+        if (matches.length > 0) {
+          return fillVaultItem(liveBrowserId, matches[0].id).then(() => {
+            setLoginHandoffNotice(null);
+            toast.success("Filled saved login from Vault");
+          });
+        }
+        openSettingsSection("browser", "browser-passwords");
+        toast.info("No saved Vault login matched this page");
+        return undefined;
+      })
+      .catch(reportMahoActionFailure("Sign in with Vault"));
+  }, [loginHandoffNotice, store]);
+
+  const effectiveSyncedTabActions = useMemo<SyncedTabActions>(
+    () => ({
+      ...syncedTabActions,
+      sendLoginTargets: syncedTabActions?.sendLoginTargets ?? sendLoginTargets,
+      onSendLoginToMachine: syncedTabActions?.onSendLoginToMachine ?? handleSendLoginToMachine,
+    }),
+    [handleSendLoginToMachine, sendLoginTargets, syncedTabActions],
+  );
+
+  const handleExitLiveView = useCallback(
+    (browserId: string) => {
+      setLiveViewByTabId((prev) => {
+        if (!(browserId in prev)) return prev;
+        const { [browserId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      activateTab(browserId);
+    },
+    [activateTab],
+  );
+
+  const handleGoToRemoteNavigation = useCallback(
+    (browserId: string) => {
+      const accepted = store.acceptRemoteNavigation(browserId);
+      if (!accepted.ok) return;
+      const targetId = accepted.value.tab.liveBrowserId ?? browserId;
+      void navigateBrowser(targetId, accepted.value.url).catch(reportMahoActionFailure("Navigate"));
+    },
+    [store],
+  );
+
+  const handleDismissRemoteNavigation = useCallback(
+    (browserId: string) => {
+      store.dismissRemoteNavigation(browserId);
+    },
+    [store],
+  );
+
+  const handleKeepRemotelyClosed = useCallback(
+    (browserId: string) => {
+      store.undoRemoteClose(browserId);
+    },
+    [store],
+  );
+
+  const handleCloseRemotelyClosed = useCallback(
+    (browserId: string) => {
+      const liveId = store.getState().tabs[browserId]?.liveBrowserId ?? browserId;
+      const closed = store.dismissRemotelyClosedTab(browserId);
+      if (!closed.ok) return;
+      onSessionClosedRef.current?.(browserId);
+      void closeBrowser(liveId).catch(() => undefined);
+    },
+    [store],
+  );
+
+  const renderRemoteBrowserPane = useCallback(
+    (props: { hostId: string; browserId: string; visible: boolean }) => (
+      <RemoteBrowserPane {...props} />
+    ),
+    [],
   );
 
   const retrySession = useCallback(
@@ -931,6 +1192,10 @@ export function useMahoBrowserShell({
           onNewTab={handleNewTab}
           onTidy={handleTidy}
           onCopyUrl={copyUrl}
+          localWorkspaceKeys={localWorkspaceKeys}
+          remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+          onViewLiveOnMachine={handleViewLiveOnMachine}
+          syncedTabActions={effectiveSyncedTabActions}
           agentPanelOpen={agentPanelOpen}
           onToggleAgentPanel={() => setAgentPanelOpen((open) => !open)}
           controlActivity={(
@@ -987,7 +1252,20 @@ export function useMahoBrowserShell({
         store={store}
         active
         bannerSlot={
-          focusedBrowserId ? <MahoAgentControlledBanner activity={activity} browserId={focusedBrowserId} /> : null
+          focusedBrowserId || loginHandoffNotice ? (
+            <>
+              {focusedBrowserId ? <MahoAgentControlledBanner activity={activity} browserId={focusedBrowserId} /> : null}
+              {loginHandoffNotice && (!focusedBrowserId || loginHandoffNotice.browserId === focusedBrowserId) ? (
+                <LoginHandoffResultNotice
+                  machineName={loginHandoffNotice.target.machineName}
+                  result={loginHandoffNotice.result}
+                  onViewLiveOnMachine={handleLoginHandoffViewLive}
+                  onSignInWithVault={handleLoginHandoffSignInWithVault}
+                  onDismiss={() => setLoginHandoffNotice(null)}
+                />
+              ) : null}
+            </>
+          ) : null
         }
         rightOverlayPane={
           agentPanelOpen || miniBrowserId ? (
@@ -1036,6 +1314,17 @@ export function useMahoBrowserShell({
         }}
         onCopyUrl={copyUrl}
         scheme={scheme}
+        remoteLiveTabsByTabId={remoteLiveTabsByTabId}
+        pairedHosts={pairedHosts}
+        liveViewByTabId={liveViewByTabId}
+        onViewLiveOnMachine={handleViewLiveOnMachine}
+        onExitLiveView={handleExitLiveView}
+        onRefreshRemoteTabs={refreshRemoteLiveTabs}
+        onGoToRemoteNavigation={handleGoToRemoteNavigation}
+        onDismissRemoteNavigation={handleDismissRemoteNavigation}
+        onKeepRemotelyClosed={handleKeepRemotelyClosed}
+        onCloseRemotelyClosed={handleCloseRemotelyClosed}
+        renderRemoteBrowserPane={renderRemoteBrowserPane}
       />
     </section>
   ) : null;

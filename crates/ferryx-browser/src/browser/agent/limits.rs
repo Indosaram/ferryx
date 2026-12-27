@@ -33,6 +33,9 @@ pub enum AutomationLimit {
     /// A trusted input step was dispatched on the tab's UI thread but did not report back in
     /// time, so whether the page saw it is unknown: observe before retrying.
     InputUnconfirmed,
+    /// The operation requires a visible desktop window (focus, native input, tab activation),
+    /// and the daemon's browser host is running headless without a desktop window.
+    Headless,
 }
 
 impl AutomationLimit {
@@ -46,6 +49,7 @@ impl AutomationLimit {
             Self::TabHidden => "tab_hidden",
             Self::UiThreadBusy => "ui_thread_busy",
             Self::InputUnconfirmed => "input_unconfirmed",
+            Self::Headless => "headless",
         }
     }
 
@@ -69,6 +73,9 @@ impl AutomationLimit {
             Self::InputUnconfirmed => {
                 "the trusted input was dispatched but the tab did not confirm it in time; observe the page before retrying"
             }
+            Self::Headless => {
+                "this operation requires a desktop window and cannot run in headless mode"
+            }
         }
     }
 
@@ -90,6 +97,7 @@ impl AutomationLimit {
             Self::TabHidden,
             Self::UiThreadBusy,
             Self::InputUnconfirmed,
+            Self::Headless,
         ]
         .into_iter()
         .find(|limit| limit.as_token() == token)
@@ -146,6 +154,7 @@ mod tests {
             AutomationLimit::TabHidden,
             AutomationLimit::UiThreadBusy,
             AutomationLimit::InputUnconfirmed,
+            AutomationLimit::Headless,
         ] {
             assert_eq!(AutomationLimit::from_token(limit.as_token()), Some(limit));
             let json = serde_json::to_value(limit).unwrap();

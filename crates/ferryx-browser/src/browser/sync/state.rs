@@ -17,6 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::hlc::HlcClock;
 use super::model::{newer, SettingRecord, TabsRecord, MAX_SETTING_BYTES, SYNCED_SETTING_KEYS};
 use super::SyncError;
 
@@ -382,5 +383,29 @@ impl SyncState {
             )
             .map_err(SyncError::local)?;
         Ok(true)
+    }
+
+    /// Loads this device's persisted hybrid logical clock, binding it to `device_id`.
+    ///
+    /// # Errors
+    /// [`SyncError::Local`] on a database failure.
+    pub fn hlc_clock(&self, device_id: &str) -> Result<HlcClock, SyncError> {
+        let mut clock = match self.meta("hlc")? {
+            Some(text) => serde_json::from_str(&text).unwrap_or_else(|_| HlcClock::new(device_id)),
+            None => HlcClock::new(device_id),
+        };
+        if !device_id.is_empty() && clock.device_id != device_id {
+            clock.device_id = device_id.to_string();
+        }
+        Ok(clock)
+    }
+
+    /// Persists this device's hybrid logical clock.
+    ///
+    /// # Errors
+    /// [`SyncError::Local`] on a database failure.
+    pub fn set_hlc_clock(&self, clock: &HlcClock) -> Result<(), SyncError> {
+        let text = serde_json::to_string(clock).map_err(SyncError::local)?;
+        self.set_meta("hlc", &text)
     }
 }

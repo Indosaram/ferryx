@@ -7,16 +7,23 @@
 
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
+import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, Monitor, PanelRight, X } from "lucide-react";
 import { useEffect, useId, useRef } from "react";
 import { toast } from "sonner";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
 import { useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
+import {
+  buildLiveViewOffer,
+  resolveVisibleWorkspaceTag,
+  type LiveViewOffer,
+  type LocalWorkspaceKeysLookup,
+  type RemoteLiveTabInfo,
+} from "../../../lib/syncedTabBehavior";
 
 import { browserStore, type BrowserStore, type BrowserStoreTab } from "../../../state/browserStore";
 import { activateMahoTab, displayUrl, mahoDragId, suspendMahoTab, tabErrorText, worktreeTagLabel } from "./mahoBrowserTabActions";
-import { openMahoTabContextMenu } from "./mahoTabContextMenu";
+import { openMahoTabContextMenu, type SyncedTabActions } from "./mahoTabContextMenu";
 
 export type MahoBrowserTabRowProps = {
   tab: BrowserStoreTab;
@@ -28,6 +35,14 @@ export type MahoBrowserTabRowProps = {
   onOpenBesideTerminal?: (browserId: string) => void;
   /** Prefixes the row's accessible name, e.g. "Pinned". */
   sectionLabel?: string;
+  /** Local workspace keys on this machine; hides workspace tags where the workspace does not exist locally. */
+  localWorkspaceKeys?: LocalWorkspaceKeysLookup;
+  /** Live instance of this tab on another online machine, if any. */
+  remoteLiveTab?: RemoteLiveTabInfo | null;
+  /** Opens this tab through the existing `RemoteBrowserPane` on the remote machine. */
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  /** Extension hook for synced-tab context-menu actions (Todo 14 & Todo 15). */
+  syncedTabActions?: SyncedTabActions;
 };
 
 export function MahoBrowserTabRow({
@@ -38,6 +53,10 @@ export function MahoBrowserTabRow({
   onClose,
   onOpenBesideTerminal,
   sectionLabel,
+  localWorkspaceKeys,
+  remoteLiveTab,
+  onViewLiveOnMachine,
+  syncedTabActions,
 }: MahoBrowserTabRowProps) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id: mahoDragId({ kind: "tab", tabId: tab.browserId }),
@@ -47,10 +66,19 @@ export function MahoBrowserTabRow({
   const unload = tab.section === "pinned" && !tab.suspended;
   const label = tab.title.trim() || displayUrl(tab.url);
   const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
-  const worktree = tab.worktreeTag ? worktreeTagLabel(tab.worktreeTag) : null;
+  const worktree = localWorkspaceKeys !== undefined
+    ? (() => {
+        const workspaceKey = tab.originWorkspaceKey ?? tab.worktreeTag?.workspaceId;
+        const visible = resolveVisibleWorkspaceTag(workspaceKey, localWorkspaceKeys);
+        if (visible === null) return null;
+        return tab.worktreeTag ? worktreeTagLabel(tab.worktreeTag) : visible;
+      })()
+    : (tab.worktreeTag ? worktreeTagLabel(tab.worktreeTag) : null);
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
   const attachment = useBrowserAgentAttachment(tab.browserId);
+  const liveViewOffer = syncedTabActions?.liveViewOffer ?? buildLiveViewOffer(remoteLiveTab);
+  const handleViewLive = syncedTabActions?.onViewLiveOnMachine ?? onViewLiveOnMachine;
 
   const openTabMenu = (position: NativeMenuPoint) => {
     menuAbort.current?.abort();
@@ -64,6 +92,13 @@ export function MahoBrowserTabRow({
       attachment,
       onOpenBesideTerminal,
       onClose,
+      syncedActions: syncedTabActions || liveViewOffer || handleViewLive
+        ? {
+            ...syncedTabActions,
+            liveViewOffer,
+            onViewLiveOnMachine: handleViewLive,
+          }
+        : undefined,
     }).catch(() => toast.error("Could not open tab menu"));
   };
 
@@ -124,8 +159,21 @@ export function MahoBrowserTabRow({
           </span>
         ) : null}
         {worktree ? (
-          <span className="maho-worktree-tag" title={`Worktree ${tab.worktreeTag?.worktreePath ?? ""}`}>
+          <span
+            className="maho-worktree-tag"
+            title={`Worktree ${tab.worktreeTag?.worktreePath ?? worktree}`}
+            data-testid={`maho-worktree-tag-${tab.browserId}`}
+          >
             {worktree}
+          </span>
+        ) : null}
+        {tab.remotelyClosed ? (
+          <span
+            className="maho-tab-row__remote-closed"
+            title={`Closed on ${tab.remotelyClosed.machineName}`}
+            data-testid={`maho-tab-remote-closed-${tab.browserId}`}
+          >
+            {`Closed on ${tab.remotelyClosed.machineName}`}
           </span>
         ) : null}
         {tab.agentControlled ? <span className="maho-agent-badge" title="Agent controlled" aria-hidden="true" /> : null}
@@ -149,6 +197,21 @@ export function MahoBrowserTabRow({
           description is real (visually hidden) text the main button points at. */}
       {errorText ? <span id={errorTextId} className="sr-only">{errorText}</span> : null}
       <span className="maho-tab-row__actions">
+        {liveViewOffer && handleViewLive ? (
+          <button
+            type="button"
+            className="maho-row__action maho-tab-row__live-view"
+            aria-label={liveViewOffer.label}
+            title={liveViewOffer.label}
+            data-testid={`maho-view-live-${tab.browserId}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              handleViewLive(tab.browserId, liveViewOffer);
+            }}
+          >
+            <Monitor aria-hidden="true" />
+          </button>
+        ) : null}
         {onOpenBesideTerminal ? (
           <button
             type="button"

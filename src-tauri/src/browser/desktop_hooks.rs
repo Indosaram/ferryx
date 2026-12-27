@@ -55,10 +55,10 @@ fn reclaim_remote_gateway_for<R: tauri::Runtime>(
     if let Some(state) =
         tauri::Manager::try_state::<Arc<crate::remote::state::RemoteGatewayState>>(app)
     {
-        let lease = state.admission_controller.reclaim_desktop();
+        let leases = state.admission_controller.reclaim_desktop_all();
         let sharing = state.admission_controller.sharing_registry().current();
         return Some(GatewayReclaimOutcome {
-            lease_epoch: lease.map(|l| l.lease_epoch).unwrap_or(1),
+            lease_epoch: leases.iter().map(|l| l.lease_epoch).max().unwrap_or(1),
             sharing_state: Some(
                 crate::browser::remote_bridge_protocol::BrowserSharingState::from(&sharing),
             ),
@@ -68,10 +68,10 @@ fn reclaim_remote_gateway_for<R: tauri::Runtime>(
         tauri::Manager::try_state::<Arc<crate::ipc::remote::RemoteGatewayManager>>(app)
     {
         if let Some(state) = mgr.state() {
-            let lease = state.admission_controller.reclaim_desktop();
+            let leases = state.admission_controller.reclaim_desktop_all();
             let sharing = state.admission_controller.sharing_registry().current();
             return Some(GatewayReclaimOutcome {
-                lease_epoch: lease.map(|l| l.lease_epoch).unwrap_or(1),
+                lease_epoch: leases.iter().map(|l| l.lease_epoch).max().unwrap_or(1),
                 sharing_state: Some(
                     crate::browser::remote_bridge_protocol::BrowserSharingState::from(&sharing),
                 ),
@@ -219,6 +219,29 @@ impl DesktopHooks for FerryxDesktopHooks {
         stream: &'a tokio::net::TcpStream,
     ) -> BoxFuture<'a, bool> {
         Box::pin(ferryx_daemon::daemon::browser_cli_endpoint::daemon_peer_verified_windows(stream))
+    }
+
+    fn daemon_client(
+        &self,
+        app_any: &dyn Any,
+    ) -> Option<
+        Arc<
+            ferryx_daemon_client::daemon::client::DaemonClient<
+                ferryx_daemon_client::daemon::client::RegisteredLifecycle,
+            >,
+        >,
+    > {
+        use ferryx_daemon_client::daemon::client::RegisteredLifecycle;
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::Wry>>() {
+            return tauri::Manager::try_state::<Arc<crate::daemon::DaemonClient>>(app)
+                .map(|state| Arc::new(state.inner().with_lifecycle::<RegisteredLifecycle>()));
+        }
+        #[cfg(test)]
+        if let Some(app) = app_any.downcast_ref::<tauri::AppHandle<tauri::test::MockRuntime>>() {
+            return tauri::Manager::try_state::<Arc<crate::daemon::DaemonClient>>(app)
+                .map(|state| Arc::new(state.inner().with_lifecycle::<RegisteredLifecycle>()));
+        }
+        None
     }
 }
 
