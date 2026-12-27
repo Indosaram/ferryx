@@ -480,6 +480,22 @@ async fn a_cut_off_turn_runs_again_once_nothing_runs_it() {
     );
 }
 
+/// Two hubs in one process store the same source id: a turn of one holds back no request of the
+/// other.
+#[tokio::test]
+async fn a_request_runs_again_while_another_hub_runs_one_of_the_same_id() {
+    let mine = memory_pool_long_timeout().await;
+    let other = memory_pool_long_timeout().await;
+    for pool in [&mine, &other] {
+        telegram_request(pool, "7205", 1, "status").await;
+    }
+    let source = "telegram:7205:1";
+    let _running = OpenRequest::hold(&other, "telegram", source);
+    let now = Utc::now();
+    assert!(take_due(&other, now).await.unwrap().is_empty());
+    assert_eq!(take_due(&mine, now).await.unwrap().len(), 1);
+}
+
 /// Stores the owner's Telegram message `text` in `chat` as a request nothing carried out yet.
 async fn telegram_request(pool: &SqlitePool, chat: &str, message_id: i64, text: &str) {
     let resume = Resume::Telegram(crate::chat::telegram::OwnerText {

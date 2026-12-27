@@ -6,6 +6,7 @@
 //! row and however much later. A failed turn tells the owner once and runs again by itself; a
 //! turn cut off by a crash, a restart or a dropped connection runs again the same way.
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -89,27 +90,40 @@ pub enum Resume {
 
 type RequestId = (String, String);
 
+/// A request and the database it is stored in: two hubs in one process may store the same id.
+type StoredRequest = (PathBuf, RequestId);
+
 /// The requests a turn of this process is running or waiting to run, with how many hold each.
-static RUNNING: LazyLock<Mutex<HashMap<RequestId, usize>>> = LazyLock::new(Default::default);
+static RUNNING: LazyLock<Mutex<HashMap<StoredRequest, usize>>> = LazyLock::new(Default::default);
 
 /// Holds a request as running in this process.
-struct Running(RequestId);
+struct Running(StoredRequest);
 
 impl Running {
-    fn hold(id: RequestId) -> Self {
+    fn stored(pool: &SqlitePool, id: RequestId) -> StoredRequest {
+        (pool.connect_options().get_filename().to_owned(), id)
+    }
+
+    fn hold(pool: &SqlitePool, id: RequestId) -> Self {
+        let stored = Self::stored(pool, id);
         *RUNNING
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(id.clone())
+            .entry(stored.clone())
             .or_default() += 1;
-        Self(id)
+        Self(stored)
     }
 
-    fn held(id: &RequestId) -> bool {
+    fn held(pool: &SqlitePool, id: &RequestId) -> bool {
         RUNNING
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(id)
+            .contains_key(&Self::stored(pool, id.clone()))
+    }
+
+    fn request(&self) -> &RequestId {
+        let (_, request) = &self.0;
+        request
     }
 }
 
@@ -137,7 +151,7 @@ impl OpenRequest {
     pub(super) fn hold(pool: &SqlitePool, adapter: &str, source_message_id: &str) -> Self {
         Self {
             pool: pool.clone(),
-            running: Running::hold((adapter.to_owned(), source_message_id.to_owned())),
+            running: Running::hold(pool, (adapter.to_owned(), source_message_id.to_owned())),
             recorded: false,
         }
     }
@@ -154,7 +168,7 @@ impl OpenRequest {
 
     /// The turn left its queue and runs now.
     pub async fn started(&self) {
-        let (adapter, source) = &self.running.0;
+        let (adapter, source) = self.running.request();
         super::note_status(&self.pool, adapter, source, "running").await;
     }
 
@@ -168,7 +182,7 @@ impl OpenRequest {
     ) -> Option<PostedMessage> {
         settle(
             &self.pool,
-            std::slice::from_ref(&self.running.0),
+            std::slice::from_ref(self.running.request()),
             session,
             end,
         )
@@ -583,7 +597,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
     .await?;
     for request in spent {
         let id = (request.adapter.clone(), request.source_message_id.clone());
-        if Running::held(&id) {
+        if Running::held(pool, &id) {
             continue;
         }
         let session = super::chat_session(&request);
@@ -633,7 +647,7 @@ pub(super) async fn settle_cut_off(pool: &SqlitePool) -> Result<()> {
     )
     .fetch_all(pool)
     .await?;
-    for id in rows.into_iter().filter(|id| !Running::held(id)) {
+    for id in rows.into_iter().filter(|id| !Running::held(pool, id)) {
         let mut tx = pool.begin_write().await?;
         questions::settle_turn(&mut tx, &id.0, &id.1, TurnEnded::RunsAgain).await?;
         tx.commit().await?;
@@ -672,7 +686,7 @@ async fn claim(pool: &SqlitePool, now: DateTime<Utc>, commands_only: bool) -> Re
     for row in rows {
         let id = row.id;
         let key = (row.adapter.clone(), row.source_message_id);
-        if Running::held(&key) {
+        if Running::held(pool, &key) {
             continue;
         }
         let resume: serde_json::Result<Resume> = serde_json::from_str(&row.resume_json);
@@ -690,7 +704,7 @@ async fn claim(pool: &SqlitePool, now: DateTime<Utc>, commands_only: bool) -> Re
                 continue;
             }
         }
-        let running = Running::hold(key);
+        let running = Running::hold(pool, key);
         let claimed = sqlx::query(
             "UPDATE owner_answer_obligations
                 SET turn_status = 'queued', attempts = attempts + 1, retry_at = ?
