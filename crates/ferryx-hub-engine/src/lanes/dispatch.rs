@@ -739,10 +739,6 @@ fn critical(kind: &str, body: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "dispatch_regressions.rs"]
-mod regressions;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 

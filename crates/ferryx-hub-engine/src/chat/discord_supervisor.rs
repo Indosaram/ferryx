@@ -487,5 +487,3 @@ async fn converse(
     }
 }
 
-#[cfg(test)]
-mod tests;

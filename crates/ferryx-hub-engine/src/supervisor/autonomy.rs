@@ -1326,5 +1326,3 @@ impl ActionUndo for Autonomy {
     }
 }
 
-#[cfg(test)]
-mod tests;

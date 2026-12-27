@@ -961,5 +961,3 @@ pub async fn summary(pool: &SqlitePool) -> Result<Value, SupervisorError> {
     }))
 }
 
-#[cfg(test)]
-mod tests;

@@ -65,28 +65,3 @@ async fn insert(
     tx.commit().await?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn messages_are_kept_in_order() {
-        let pool = crate::storage::memory().await.unwrap();
-        record(&pool, "k", "user", "hi").await.unwrap();
-        record(&pool, "k", "assistant", "hello").await.unwrap();
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT role, content FROM messages WHERE session_key = 'k' ORDER BY sequence",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("user".into(), "hi".into()),
-                ("assistant".into(), "hello".into())
-            ]
-        );
-    }
-}

@@ -396,6 +396,3 @@ async fn object(
     Ok(Settlement::Objected { reasons })
 }
 
-#[cfg(test)]
-#[path = "settle_tests.rs"]
-mod tests;

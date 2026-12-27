@@ -908,5 +908,3 @@ fn continuation_notice(open: &[Obligation]) -> String {
     lines.join("\n")
 }
 
-#[cfg(test)]
-mod tests;

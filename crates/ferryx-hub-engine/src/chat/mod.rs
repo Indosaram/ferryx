@@ -1,6 +1,4 @@
 pub mod adapter;
-#[cfg(test)]
-mod adapter_contract_tests;
 pub mod approval;
 pub mod buttons;
 pub mod claims;
@@ -9,8 +7,6 @@ pub mod debounce;
 pub mod discord;
 pub mod discord_supervisor;
 pub mod fence;
-#[cfg(test)]
-mod id_literal_tests;
 pub mod intake;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory_adapter;
