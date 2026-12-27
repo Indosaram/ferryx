@@ -493,6 +493,8 @@ pub async fn serve(
     // Subscribed before the inventory boundary, so a frame published after that boundary is queued.
     let mut history_rx = state.agent_events.subscribe_history();
     let mut history_open = true;
+    let mut released_rx = state.released_panes.subscribe();
+    let mut released_panes = released_rx.borrow_and_update().clone();
     let mut prompts = crate::agent_control::events::PromptChangeFilter::default();
     let mut panel = PanelTransitions::default();
     let mut tombstones = PanelTombstones::default();
@@ -787,6 +789,20 @@ pub async fn serve(
                         if !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
                     },
                     Err(broadcast::error::RecvError::Closed) => agent_open = false,
+                },
+                // An agent that left an idle pane, or a program started where it was, moves no
+                // reading: the pane's latest one goes out again with the new `agentReleased`.
+                Ok(()) = released_rx.changed() => {
+                    let released = released_rx.borrow_and_update().clone();
+                    for id in released.symmetric_difference(&released_panes) {
+                        let Some(observation) = state.agent_events.latest(id) else { continue };
+                        if tombstones.admits(&observation) && work_tx.try_send(observation).is_err() {
+                            panel.clear();
+                            if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await { return; }
+                            break;
+                        }
+                    }
+                    released_panes = released;
                 },
                 removed = removed_rx.recv(), if removed_open => match removed {
                     Ok((session_id, head)) => {

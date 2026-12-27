@@ -901,17 +901,20 @@ async fn a_mid_turn_failure_has_an_error_outcome_and_return_timestamp() {
 }
 
 #[tokio::test]
-async fn a_pane_its_agent_left_takes_a_persons_send_and_refuses_the_supervisors() {
+async fn an_agent_is_released_only_with_its_shell_in_front_and_its_pane_takes_every_send() {
     use crate::daemon::protocol::AgentStateOrigin;
 
     let id = "agent-control-released";
     let (root, backend, state) = durable_prompt_pane(id, "$ ").await;
     let services = state.machine_services.as_ref().unwrap();
     let hub = services.sessions.agent_state_hub();
-    for (origin, released) in [
-        (AgentStateOrigin::ProcessObserved, false),
-        (AgentStateOrigin::ProcessReleased, true),
+    // The last case is an agent that left and has another program (ssh, tmux) in front.
+    for (origin, shell_in_front, released) in [
+        (AgentStateOrigin::ProcessObserved, true, false),
+        (AgentStateOrigin::ProcessReleased, true, true),
+        (AgentStateOrigin::ProcessReleased, false, false),
     ] {
+        state.note_released_pane(id, shell_in_front);
         hub.publish_canonical(crate::daemon::agent_state::AgentState {
             session_id: id.into(),
             state: "idle".into(),
@@ -938,21 +941,11 @@ async fn a_pane_its_agent_left_takes_a_persons_send_and_refuses_the_supervisors(
         assert_eq!(fleet[0].agent_released, Some(released));
     }
 
-    for request_id in [
-        "sup-tool-released",
-        "lane-oversight-released-1",
-        "inbox-mail:released",
-    ] {
-        let error = handle(&state, send_op(id, request_id))
-            .await
-            .expect_err("the shell must not get the agent's instruction");
-        assert_eq!(error.code, ScopeErrorCode::Unsupported, "{}", error.message);
-    }
-    assert!(backend.writes.lock().expect("writes").is_empty());
-
-    handle(&state, send_op(id, "released-send"))
+    state.note_released_pane(id, true);
+    assert_eq!(state.agent_released(id), Some(true));
+    handle(&state, send_op(id, "sup-tool-released"))
         .await
-        .expect("a person's send is typed");
+        .expect("a send to a pane its agent left is typed");
     let typed = backend.writes.lock().expect("writes").concat();
     assert!(String::from_utf8_lossy(&typed).contains("echo hi"));
     ferryx_foundation::blocking::run_blocking(move || {

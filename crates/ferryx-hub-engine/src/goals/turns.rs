@@ -15,9 +15,8 @@ use crate::storage::now_rfc3339;
 /// Longest text excerpt a turn row keeps.
 pub const TURN_EXCERPT_MAX_CHARS: usize = 240;
 
-pub use ferryx_hub_proto::agent_control::{
-    relayed_from_a_person, GOAL_REQUEST_PREFIX as SUPERVISOR_REQUEST_PREFIX,
-};
+/// Request-id prefix of every supervisor goal-loop send: `hub-goal-{lane}-{turn}`.
+pub const SUPERVISOR_REQUEST_PREFIX: &str = "hub-goal-";
 
 /// The (goal, revision, ordinal) of a unified-supervisor dispatch request id,
 /// `sv-{goal uuid}-r{revision}-d{ordinal}` (see `supervisor::dispatch_request_id`).
@@ -48,6 +47,15 @@ pub struct Turn {
     pub text_excerpt: Option<String>,
     pub screen_revision: Option<String>,
     pub at: String,
+}
+
+/// The hub also relays a person's own words into panes over the owner socket: a Slack
+/// approval click, a chat message, a reply in a lane thread.
+pub fn relayed_from_a_person(request_id: Option<&str>) -> bool {
+    let Some(id) = request_id else { return false };
+    id.starts_with("slack-approval:")
+        || id.starts_with("chat-")
+        || (id.starts_with("lane-") && id.contains("-owner-"))
 }
 
 /// Who a send with this request id speaks for, when it drives a lane turn at all.

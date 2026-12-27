@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferryx_hub_proto::agent_control::CRON_REQUEST_PREFIX;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -162,7 +161,7 @@ pub async fn execute(
             AgentOp::Send {
                 session_id,
                 text,
-                request_id: format!("{CRON_REQUEST_PREFIX}{job_id}"),
+                request_id: format!("cron-{job_id}"),
             },
         )
         .await?;

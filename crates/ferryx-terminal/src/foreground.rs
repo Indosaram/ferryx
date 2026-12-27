@@ -44,6 +44,8 @@ pub struct ProcessTransition {
     agent: Option<&'static str>,
     /// Consecutive listings that showed a non-agent, non-shell foreground while an agent was held.
     other_streak: u8,
+    /// An agent the daemon before this one knew and no listing here has shown yet.
+    handed_over: bool,
 }
 
 /// Whether two process-derived agent names are the same program for tracking purposes.
@@ -74,12 +76,13 @@ pub fn published_agent_id(name: &str) -> String {
 }
 
 impl ProcessTransition {
-    /// A pane whose agent another daemon saw before this one lists the pane for the first time:
-    /// when the agent is gone by then, its exit is still an edge.
-    pub fn holding(agent: &str) -> Self {
+    /// A pane whose agent another daemon knew before this one lists the pane for the first time:
+    /// when its shell is in front by then, the exit is still an edge. Another program in front
+    /// says nothing of an agent no listing has shown: it may run inside that program (tmux).
+    pub fn handed_over(agent: &str) -> Self {
         Self {
-            agent: ferryx_agent_detect::registry::resolve(agent).map(|spec| spec.id),
-            other_streak: 0,
+            handed_over: ferryx_agent_detect::registry::resolve(agent).is_some(),
+            ..Self::default()
         }
     }
 
@@ -89,6 +92,7 @@ impl ProcessTransition {
         match current {
             Foreground::Agent { agent, .. } => {
                 self.other_streak = 0;
+                self.handed_over = false;
                 match self.agent.replace(agent) {
                     None => Some(AgentProcessEdge::Observed),
                     // The same program family still owns the pane (a restarted `claude` from the
@@ -105,9 +109,10 @@ impl ProcessTransition {
             // runs whatever came next in the command line, and only then prompts. Releasing only
             // on an immediate agent -> shell edge therefore misses real exits and pins the pane
             // to its last activity forever. The shell owning the foreground is the evidence.
-            Foreground::Shell if self.agent.is_some() => {
+            Foreground::Shell if self.agent.is_some() || self.handed_over => {
                 self.agent = None;
                 self.other_streak = 0;
+                self.handed_over = false;
                 Some(AgentProcessEdge::Released)
             }
             // A non-agent, non-shell foreground while no agent is a child of the shell nor in the
@@ -2246,28 +2251,34 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_seen_by_another_daemon_is_released_once_it_is_gone() {
+    fn an_agent_only_another_daemon_saw_is_released_by_its_shell_alone() {
         let shell = Some(Foreground::Shell);
         let claude = Some(Foreground::Agent {
             pid: 42,
             agent: "claude",
         });
-        let mut left = ProcessTransition::holding("claude");
+        let mut left = ProcessTransition::handed_over("claude");
         assert_eq!(left.observe(None), None, "unknown is no evidence");
         assert_eq!(left.observe(shell), Some(AgentProcessEdge::Released));
         assert_eq!(left.observe(shell), None);
         assert_eq!(left.observe(claude), Some(AgentProcessEdge::Observed));
 
-        let mut replaced = ProcessTransition::holding("claude");
-        assert_eq!(replaced.observe(Some(Foreground::Other)), None);
+        // The agent runs inside tmux: the listing shows only the tmux client.
+        let mut in_tmux = ProcessTransition::handed_over("claude");
+        for _ in 0..=OTHER_RELEASE_LISTINGS {
+            assert_eq!(in_tmux.observe(Some(Foreground::Other)), None);
+        }
+        assert_eq!(in_tmux.observe(shell), Some(AgentProcessEdge::Released));
+
+        // Once a listing here showed the agent, it is followed like any other.
+        let mut running = ProcessTransition::handed_over("claude");
+        assert_eq!(running.observe(claude), Some(AgentProcessEdge::Observed));
+        assert_eq!(running.observe(Some(Foreground::Other)), None);
         assert_eq!(
-            replaced.observe(Some(Foreground::Other)),
+            running.observe(Some(Foreground::Other)),
             Some(AgentProcessEdge::Released)
         );
-
-        let mut running = ProcessTransition::holding("claude");
-        assert_eq!(running.observe(claude), None);
-        assert_eq!(running.observe(shell), Some(AgentProcessEdge::Released));
+        assert_eq!(running.observe(shell), None);
     }
 
     #[test]

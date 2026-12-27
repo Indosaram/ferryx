@@ -324,18 +324,8 @@ async fn output_until(
     .expect("pane marker");
 }
 
-/// An agent whose conversation the previous daemon handed over left before this daemon listed its
-/// pane: the first listing releases it, the listing says so, and the supervisor types nothing into
-/// its shell.
-#[tokio::test]
-async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing() {
-    use crate::agent_control::AgentControlOp;
-    use crate::remote::server::agent_control_service::handle;
-
-    let directory = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
-        .await
-        .unwrap();
-    let server = Arc::new(DaemonServer::new());
+/// A bash pane at its prompt.
+async fn pane_at_its_prompt(server: &DaemonServer, root: &Path) -> String {
     let mut command = portable_pty::CommandBuilder::new("/bin/bash");
     command.args(["--noprofile", "--norc", "-i"]);
     let (id, _lifecycle) = server
@@ -346,8 +336,8 @@ async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing()
             80,
             24,
             crate::terminal::pty::ResolvedSpawnContext {
-                root: directory.path().to_owned(),
-                cwd: directory.path().to_owned(),
+                root: root.to_owned(),
+                cwd: root.to_owned(),
                 managed_workspace_id: None,
             },
         )
@@ -362,9 +352,27 @@ async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing()
         .write_input(&id, b"stty -echo; PS1='SHELL_''READY>'\n")
         .unwrap();
     output_until(&mut output, "SHELL_READY>").await;
+    id
+}
 
+/// Puts a program that is no agent in front of the pane until it reads a line, as ssh or tmux.
+async fn start_other_program(server: &DaemonServer, id: &str) {
+    let (_history, mut output) = server
+        .terminal_service
+        .output_hub()
+        .observe_for_test(id)
+        .unwrap();
+    server
+        .terminal_service
+        .write_input(id, b"/bin/sh -c 'printf IN_\"\"FRONT; read line; exit 0'\n")
+        .unwrap();
+    output_until(&mut output, "IN_FRONT").await;
+}
+
+/// The previous daemon hands over the conversation of a claude it knew in the pane.
+fn hand_over_claude(server: &DaemonServer, id: &str) {
     server.adopt_learned_conversations(vec![crate::daemon::agent_state::LearnedConversation {
-        session_id: id.clone(),
+        session_id: id.to_owned(),
         agent: Some("claude".into()),
         provider_session: crate::daemon::protocol::AgentProviderSession {
             launcher: None,
@@ -374,17 +382,38 @@ async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing()
         },
         released: false,
     }]);
-    assert_eq!(server.remote_state.agent_released(&id), Some(false));
-    let mut states = server.agent_states.subscribe(&id);
-    server.spawn_foreground_observer();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while states.receiver.recv().await.unwrap().state.origin
-            != AgentStateOrigin::ProcessReleased
-        {}
-    })
-    .await
-    .expect("the first listing releases the agent that left");
+}
 
+/// Waits until the pane is listed as released, or no longer is.
+async fn listed_released(server: &DaemonServer, id: &str, released: bool) {
+    let mut panes = server.remote_state.released_panes.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        panes.wait_for(|panes| panes.contains(id) == released),
+    )
+    .await
+    .expect("a listing shows what is in front of the pane")
+    .unwrap();
+    assert_eq!(server.remote_state.agent_released(id), Some(released));
+}
+
+/// An agent whose conversation the previous daemon handed over left before this daemon listed its
+/// pane: the first listing releases it. It is listed as released while its shell is in front and
+/// not behind another program, which may hold an agent of its own (ssh).
+#[tokio::test]
+async fn an_agent_that_left_during_a_handover_is_released_while_its_shell_is_in_front() {
+    use crate::agent_control::AgentControlOp;
+    use crate::remote::server::agent_control_service::handle;
+
+    let directory = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let server = Arc::new(DaemonServer::new());
+    let id = pane_at_its_prompt(&server, directory.path()).await;
+    hand_over_claude(&server, &id);
+    assert_eq!(server.remote_state.agent_released(&id), Some(false));
+    server.spawn_foreground_observer();
+    listed_released(&server, &id, true).await;
     let read = handle(
         &server.remote_state,
         AgentControlOp::Read {
@@ -394,20 +423,50 @@ async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing()
     .await
     .unwrap();
     assert_eq!(read["session"]["agentReleased"], true);
-    let refused = handle(
-        &server.remote_state,
-        AgentControlOp::Send {
-            session_id: id.clone(),
-            text: "continue".into(),
-            request_id: Some("sup-tool-handover".into()),
-        },
-    )
+
+    start_other_program(&server, &id).await;
+    listed_released(&server, &id, false).await;
+    server.terminal_service.write_input(&id, b"\n").unwrap();
+    listed_released(&server, &id, true).await;
+
+    server.terminal_service.close_session(&id).await.unwrap();
+}
+
+/// An agent inside tmux is no process of the pane's shell, so after a handover this daemon's
+/// listings show only the program in front. That is no evidence the agent left; its shell is.
+#[tokio::test]
+async fn an_agent_inside_another_program_survives_a_handover() {
+    let directory = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let server = Arc::new(DaemonServer::new());
+    let id = pane_at_its_prompt(&server, directory.path()).await;
+    start_other_program(&server, &id).await;
+    hand_over_claude(&server, &id);
+
+    // A listing is taken only after the one before it was classified.
+    let (listed_tx, mut listed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    server.spawn_foreground_observer_with(Arc::new(move || {
+        let _ = listed_tx.send(());
+        crate::terminal::foreground::capture_process_snapshot()
+    }));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for _ in 0..3 {
+            listed_rx.recv().await.unwrap();
+            server.terminal_service.output_hub().touch_activity(&id);
+        }
+        listed_rx.recv().await.unwrap();
+    })
     .await
-    .expect_err("the shell must not get the agent's instruction");
+    .expect("the observer lists processes four times");
     assert_eq!(
-        refused.code,
-        crate::scoped_contracts::ScopeErrorCode::Unsupported
+        server.agent_states.retained_state(&id).unwrap().origin,
+        AgentStateOrigin::ProcessObserved
     );
+    assert_eq!(server.remote_state.agent_released(&id), Some(false));
+
+    server.terminal_service.write_input(&id, b"\n").unwrap();
+    listed_released(&server, &id, true).await;
 
     server.terminal_service.close_session(&id).await.unwrap();
 }

@@ -3045,15 +3045,6 @@ async fn send_text_async(
         ));
     }
     live(state, &session_id).await?;
-    // What the supervisor sends by itself is for the agent. A person may type into the pane it
-    // left, for example the command that starts it again.
-    let for_agent = ferryx_hub_proto::agent_control::sent_by_supervisor(request_id.as_deref());
-    if for_agent && state.agent_released(&session_id) == Some(true) {
-        return Err(reference_chat_scope(
-            ScopeErrorCode::Unsupported,
-            "the agent left this pane, so the text would go to a shell or another program; start an agent first",
-        ));
-    }
     refuse_if_human_typing(&session_id)?;
     let hub = Arc::clone(state.terminal_service.output_hub());
     // A pane this hub does not hold has a paste mode this host cannot read; a multi-line
@@ -3095,13 +3086,8 @@ async fn send_text_async(
             if !matches!(seen, reference_input::ReferencePromptProbe::Clear) {
                 return seen;
             }
-            // Asked after the awaited screen read, so an exit, a reading or an input that arrived
-            // during it is still seen before the first byte.
-            if for_agent && state.agent_released(&session_id) == Some(true) {
-                return reference_input::ReferencePromptProbe::Blocked(
-                    "the agent left this pane".to_string(),
-                );
-            }
+            // Asked after the awaited screen read, so a reading or an input that arrived during
+            // it is still seen before the first byte.
             if ready.as_ref().is_some_and(|ready| !ready()) {
                 return reference_input::ReferencePromptProbe::Blocked(
                     "the pane is no longer observed ready".to_string(),

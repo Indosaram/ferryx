@@ -154,7 +154,8 @@ impl crate::terminal::program_status_ingest::ProgramStatusPublisher for ProgramS
 
 impl DaemonServer {
     /// Where a pane's transitions start at its first listing: with the agent whose conversation
-    /// the daemon before this one handed over, so an exit neither daemon saw is still released.
+    /// the daemon before this one handed over, so an exit neither daemon saw is still released
+    /// once the shell is in front.
     fn first_transition(&self, id: &str) -> crate::terminal::foreground::ProcessTransition {
         self.agent_states
             .retained_state(id)
@@ -163,7 +164,7 @@ impl DaemonServer {
                     && state.provider_session.is_some()
             })
             .and_then(|state| state.agent)
-            .map(|agent| crate::terminal::foreground::ProcessTransition::holding(&agent))
+            .map(|agent| crate::terminal::foreground::ProcessTransition::handed_over(&agent))
             .unwrap_or_default()
     }
 
@@ -274,6 +275,9 @@ impl DaemonServer {
                     sampled_markers.retain(|id, _| live_ids.contains(id.as_str()));
                     markers.retain(|id, _| live_ids.contains(id.as_str()));
                     server.protocol_reporters.retain(|id| live_ids.contains(id));
+                    server
+                        .remote_state
+                        .retain_released_panes(|id| live_ids.contains(id));
                 }
                 while let Ok((id, agent_pid, finished)) = probe_done.try_recv() {
                     if let Some(probe) = probes.get_mut(&id).filter(|p| p.agent_pid == agent_pid) {
@@ -516,6 +520,15 @@ impl DaemonServer {
                                         }
                                         None => {}
                                     }
+                                        // Unknown ownership keeps what the last listing said.
+                                        if let Some(foreground) = observation {
+                                            let left = foreground
+                                                == crate::terminal::foreground::Foreground::Shell
+                                                && server
+                                                    .session_service
+                                                    .session_agent_released(&id);
+                                            server.remote_state.note_released_pane(&id, left);
+                                        }
                                     }
                                 }
                                 Err(error) => {

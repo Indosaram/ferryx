@@ -731,6 +731,8 @@ pub struct RemoteGatewayState {
     pub reference_screens: Arc<crate::remote::reference_chat::screen_cache::ReferenceScreenCache>,
     /// Output-driven per-session observer. Installed by the daemon after the gateway exists.
     pub agent_observers: Arc<crate::daemon::agent_observer::AgentObserverHub>,
+    /// The panes whose agent left and whose own shell the last process listing showed in front.
+    pub released_panes: watch::Sender<std::collections::HashSet<String>>,
     /// Machine switch on top of the machine Control grant, plus excluded devices. Off on a fresh
     /// install; loaded from and saved to `agent-control.json` beside the auth store.
     pub agent_control_policy: Arc<crate::agent_control::policy::AgentControlPolicy>,
@@ -915,15 +917,35 @@ impl RemoteGatewayState {
         self
     }
 
-    /// Whether the agent of `session_id` was seen leaving its pane, as an entry reports it
-    /// (`agentReleased`). `false` for an SSH pane: its processes run elsewhere, and its release is
-    /// a guess from its silence. `None` without the machine's daemon.
+    /// Whether the agent of `session_id` left its pane and the pane's own shell is in front now, as
+    /// an entry reports it (`agentReleased`). `false` behind any other program, which may hold an
+    /// agent this machine cannot see (tmux, ssh). `None` without the machine's daemon.
     pub fn agent_released(&self, session_id: &str) -> Option<bool> {
         let services = self.machine_services.as_ref()?;
         Some(
-            !self.terminal_service.remote().contains(session_id)
+            self.released_panes.borrow().contains(session_id)
                 && services.sessions.session_agent_released(session_id),
         )
+    }
+
+    /// Records what a process listing showed of one pane, see [`Self::released_panes`].
+    pub fn note_released_pane(&self, session_id: &str, released: bool) {
+        self.released_panes.send_if_modified(|panes| {
+            if released {
+                panes.insert(session_id.to_owned())
+            } else {
+                panes.remove(session_id)
+            }
+        });
+    }
+
+    /// Forgets the released panes `live` does not name.
+    pub fn retain_released_panes(&self, live: impl Fn(&str) -> bool) {
+        self.released_panes.send_if_modified(|panes| {
+            let before = panes.len();
+            panes.retain(|id| live(id));
+            panes.len() != before
+        });
     }
 
     /// Attaches the daemon's vault broker slot so `vaultSyncV1` routes can reach the owner
@@ -1179,6 +1201,7 @@ impl RemoteGatewayState {
             reference_screens:
                 crate::remote::reference_chat::screen_cache::ReferenceScreenCache::new(),
             agent_observers,
+            released_panes: watch::channel(std::collections::HashSet::new()).0,
             agent_control_policy,
             agent_control_path,
             agent_control_audit,
